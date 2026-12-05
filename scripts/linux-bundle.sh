@@ -54,7 +54,7 @@ if [ -n "$daemons" ]; then
   done
 fi
 jq -n --arg id "$build_id" --arg version "$version" \
-  '{CFBundleIdentifier: "ai.river.pilot", RiverPilotBuildID: $id, RiverPilotVersion: $version, RiverPilotCapabilities: ["bg_verify_sweep", "river_pilot_events"]}' > "$bundle/bundle.json"
+  '{CFBundleIdentifier: "ai.river.pilot", RiverPilotBuildID: $id, RiverPilotVersion: $version, RiverPilotCapabilities: ["bg_verify_sweep", "migration_recovery", "river_pilot_events"]}' > "$bundle/bundle.json"
 if [ "$(uname -s)" = Linux ] && file -b "$bundle/river-pilot" | grep -q "$(uname -m | sed 's/_/-/')"; then
   "$bundle/river-pilot" --river-pilot-launch-check
 fi

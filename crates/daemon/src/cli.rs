@@ -714,7 +714,14 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(caps, vec!["bg_verify_sweep", "river_pilot_events"]);
+        assert_eq!(
+            caps,
+            vec![
+                "bg_verify_sweep",
+                "migration_recovery",
+                "river_pilot_events"
+            ]
+        );
     }
 
     #[test]

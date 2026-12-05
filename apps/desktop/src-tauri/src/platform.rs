@@ -114,6 +114,49 @@ pub fn set_badge(app: &AppHandle, count: Option<i64>) {
     }
 }
 
+/// Aligns WebKitGTK's `ui-monospace` / `monospace` family with the desktop's
+/// `org.gnome.desktop.interface` `monospace-font-name` setting when present and
+/// installed, matching how WebKitGTK already maps `system-ui` to `gtk-font-name`.
+#[cfg(target_os = "linux")]
+pub fn sync_linux_webview_fonts(window: &tauri::WebviewWindow) -> Result<()> {
+    use gtk::{
+        gio::{self, prelude::SettingsExt as _},
+        pango,
+        prelude::WidgetExt as _,
+    };
+    use webkit2gtk::SettingsExt as _;
+
+    window
+        .with_webview(|webview| {
+            let Some(web_settings) = webkit2gtk::WebViewExt::settings(&webview.inner()) else {
+                return;
+            };
+            let Some(source) = gio::SettingsSchemaSource::default() else {
+                return;
+            };
+            let Some(schema) = source.lookup("org.gnome.desktop.interface", true) else {
+                return;
+            };
+            if schema.path().is_none() || !schema.has_key("monospace-font-name") {
+                return;
+            }
+            let desktop = gio::Settings::new_full(&schema, gio::SettingsBackend::NONE, None);
+            let value = desktop.string("monospace-font-name");
+            let desc = pango::FontDescription::from_string(&value);
+            let family = desc.family();
+            if let Some(name) = family.as_deref().and_then(preferred_linux_monospace_family) {
+                let target = name.to_lowercase();
+                if let Some(installed) = pango_font_families(&webview.inner().pango_context())
+                    .into_iter()
+                    .find(|candidate| candidate.to_lowercase() == target)
+                {
+                    web_settings.set_monospace_font_family(&installed);
+                }
+            }
+        })
+        .context("Reaching the main webview to configure Linux fonts")
+}
+
 /// Enumerate on the desktop, even when its threads run on a remote host.
 #[cfg(target_os = "macos")]
 #[tauri::command]
@@ -126,12 +169,195 @@ pub async fn installed_font_families(app: AppHandle) -> Result<Vec<String>, Stri
     receive.await.map_err(|error| error.to_string())?
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub async fn installed_font_families(app: AppHandle) -> Result<Vec<String>, String> {
+    let handle = app.clone();
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        drop(send.send(linux_font_families(&handle)));
+    })
+    .map_err(|error| error.to_string())?;
+    receive.await.map_err(|error| error.to_string())?
+}
+
+#[cfg(windows)]
 #[tauri::command]
 pub async fn installed_font_families() -> Result<Vec<String>, String> {
-    // Non-macOS targets fall back cleanly to the default system monospace font
-    // without displaying an error banner in Settings → Editor.
+    tokio::task::spawn_blocking(windows_font_families)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+#[tauri::command]
+pub async fn installed_font_families() -> Result<Vec<String>, String> {
     Ok(Vec::new())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
+fn normalize_font_families<I>(families: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut names: Vec<String> = families
+        .into_iter()
+        .filter(|name| {
+            let trimmed = name.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('.')
+        })
+        .collect();
+    names.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+    names.dedup_by(|left, right| left.to_lowercase() == right.to_lowercase());
+    names
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_pango_generic_family(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "sans"
+            | "sans-serif"
+            | "serif"
+            | "monospace"
+            | "system-ui"
+            | "ui-sans-serif"
+            | "ui-serif"
+            | "ui-monospace"
+            | "ui-rounded"
+            | "cursive"
+            | "fantasy"
+            | "emoji"
+            | "math"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn preferred_linux_monospace_family(family: &str) -> Option<&str> {
+    let candidate = family
+        .split(',')
+        .next()?
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim();
+    if candidate.is_empty() || candidate.starts_with('.') || is_pango_generic_family(candidate) {
+        return None;
+    }
+    Some(candidate)
+}
+
+#[cfg(target_os = "linux")]
+fn pango_font_families(context: &gtk::pango::Context) -> Vec<String> {
+    use gtk::pango::prelude::FontFamilyExt as _;
+
+    let raw = context
+        .list_families()
+        .into_iter()
+        .map(|family| family.name().as_str().to_owned())
+        .filter(|name| !is_pango_generic_family(name));
+    normalize_font_families(raw)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_font_families(app: &AppHandle) -> Result<Vec<String>, String> {
+    use gtk::prelude::WidgetExt as _;
+
+    if !gtk::is_initialized_main_thread() {
+        return Err("GTK is not initialized on the main thread".into());
+    }
+    let context = app
+        .get_webview_window("main")
+        .and_then(|window| window.gtk_window().ok())
+        .map(|window| window.pango_context())
+        .unwrap_or_else(|| gtk::Label::new(None).pango_context());
+    Ok(pango_font_families(&context))
+}
+
+#[cfg(any(windows, test))]
+fn decode_windows_face_name(face: &[u16]) -> Option<String> {
+    let end = face
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(face.len());
+    let decoded = String::from_utf16(&face[..end]).ok()?;
+    let trimmed = decoded.trim();
+    // Win32 GDI synthesizes `@`-prefixed vertical-writing aliases (e.g. `@Yu Gothic`)
+    // alongside the normal horizontal family; editors only offer horizontal families.
+    if trimmed.is_empty() || trimmed.starts_with('@') || trimmed.starts_with('.') {
+        return None;
+    }
+    Some(decoded)
+}
+
+#[cfg(windows)]
+fn windows_font_families() -> Result<Vec<String>, String> {
+    use windows_sys::Win32::{
+        Foundation::LPARAM,
+        Graphics::Gdi::{
+            CreateCompatibleDC, DEFAULT_CHARSET, DeleteDC, EnumFontFamiliesExW, HDC, LOGFONTW,
+            TEXTMETRICW,
+        },
+    };
+
+    struct MemoryDc(HDC);
+    impl Drop for MemoryDc {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a non-null memory DC created by `CreateCompatibleDC`.
+            unsafe {
+                DeleteDC(self.0);
+            }
+        }
+    }
+
+    unsafe extern "system" fn collect_font_family(
+        logfont: *const LOGFONTW,
+        _metric: *const TEXTMETRICW,
+        _font_type: u32,
+        lparam: LPARAM,
+    ) -> i32 {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if logfont.is_null() || lparam == 0 {
+                return 1;
+            }
+            // SAFETY: GDI passes a valid `LOGFONTW` pointer for the duration of
+            // this callback, and `lparam` points to the caller's `Vec<String>`
+            // on the same thread during synchronous `EnumFontFamiliesExW`.
+            let face = unsafe { &(*logfont).lfFaceName };
+            if let Some(name) = decode_windows_face_name(face) {
+                // SAFETY: `lparam` was cast from `&mut names` below and is
+                // accessed exclusively by this synchronous callback.
+                let names = unsafe { &mut *(lparam as *mut Vec<String>) };
+                names.push(name);
+            }
+            1
+        }));
+        result.unwrap_or(0)
+    }
+
+    // SAFETY: Passing null creates a memory DC compatible with the application's current screen.
+    let hdc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+    if hdc.is_null() {
+        return Err("Could not create a device context to enumerate installed fonts".into());
+    }
+    let _dc = MemoryDc(hdc);
+
+    let query = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..LOGFONTW::default()
+    };
+    let mut names = Vec::new();
+    // SAFETY: `hdc` is valid for `_dc`'s lifetime, `query` and `names` live on this
+    // stack frame for the entire synchronous `EnumFontFamiliesExW` call, and `dwflags` must be 0.
+    unsafe {
+        EnumFontFamiliesExW(
+            hdc,
+            &query,
+            Some(collect_font_family),
+            std::ptr::from_mut(&mut names) as LPARAM,
+            0,
+        );
+    }
+    Ok(normalize_font_families(names))
 }
 
 #[cfg(target_os = "macos")]
@@ -163,14 +389,9 @@ fn macos_font_families() -> Result<Vec<String>, String> {
                 .map_err(|error| error.to_string())?
                 .to_owned()
         };
-        if !name.is_empty() {
-            names.push(name);
-        }
+        names.push(name);
     }
-    names.sort_unstable();
-    names.dedup();
-    names.sort_by_cached_key(|name| name.to_lowercase());
-    Ok(names)
+    Ok(normalize_font_families(names))
 }
 
 pub struct TauriPlatform {
@@ -411,5 +632,138 @@ mod tests {
         }
         // Standard window connected to a shared daemon still rejects even https.
         assert!(check_open_url(false, &shared, "https://example.com/oauth").is_err());
+    }
+
+    #[test]
+    fn font_family_normalization_sorts_deduplicates_and_filters_hidden_names() {
+        let families = normalize_font_families(
+            [
+                "zlib Mono",
+                "Cascadia Mono",
+                "cascadia mono",
+                "Arial",
+                "",
+                "   ",
+                ".AppleSystemUIFont",
+                ".LastResort",
+                "Ubuntu Sans Mono",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+        assert_eq!(
+            families,
+            vec!["Arial", "Cascadia Mono", "Ubuntu Sans Mono", "zlib Mono",]
+        );
+    }
+
+    #[test]
+    fn linux_font_helpers_reject_generic_aliases_and_extract_desktop_monospace() {
+        for generic in [
+            "Sans",
+            "sans-serif",
+            "Serif",
+            "Monospace",
+            "System-ui",
+            "ui-monospace",
+        ] {
+            assert!(is_pango_generic_family(generic), "{generic}");
+            assert_eq!(preferred_linux_monospace_family(generic), None, "{generic}");
+        }
+        assert!(!is_pango_generic_family("Ubuntu Sans"));
+        assert!(!is_pango_generic_family("Ubuntu Sans Mono"));
+        assert_eq!(
+            preferred_linux_monospace_family("Ubuntu Sans Mono"),
+            Some("Ubuntu Sans Mono")
+        );
+        assert_eq!(
+            preferred_linux_monospace_family("'JetBrains Mono', Noto Color Emoji"),
+            Some("JetBrains Mono")
+        );
+        assert_eq!(preferred_linux_monospace_family(".HiddenMono"), None);
+        assert_eq!(preferred_linux_monospace_family("   "), None);
+    }
+
+    #[test]
+    fn windows_face_decoder_handles_nul_termination_and_skips_vertical_aliases() {
+        let mut padded = [0u16; 32];
+        for (slot, unit) in padded.iter_mut().zip("Consolas".encode_utf16()) {
+            *slot = unit;
+        }
+        padded[10] = b'X' as u16;
+        assert_eq!(
+            decode_windows_face_name(&padded).as_deref(),
+            Some("Consolas")
+        );
+
+        let full: Vec<u16> = "A".repeat(32).encode_utf16().collect();
+        assert_eq!(
+            decode_windows_face_name(&full).as_deref(),
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        );
+
+        let vertical: Vec<u16> = "@Yu Gothic\0".encode_utf16().collect();
+        assert_eq!(decode_windows_face_name(&vertical), None);
+
+        let hidden: Vec<u16> = ".System\0".encode_utf16().collect();
+        assert_eq!(decode_windows_face_name(&hidden), None);
+
+        assert_eq!(decode_windows_face_name(&[0u16; 32]), None);
+        assert_eq!(decode_windows_face_name(&[0xD800, 0]), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_enumerates_sorted_unique_font_families() {
+        // NSFontManager requires the main thread; off-main-thread libtest workers
+        // defer live enumeration coverage to the native settings desktop spec.
+        if objc2::MainThreadMarker::new().is_none() {
+            return;
+        }
+        let families = macos_font_families().expect("macOS font enumeration succeeds");
+        assert!(families.iter().any(|name| name == "Menlo"));
+        assert!(
+            families
+                .iter()
+                .all(|name| !name.is_empty() && !name.starts_with('.'))
+        );
+        let mut expected = families.clone();
+        expected.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+        expected.dedup_by(|left, right| left.to_lowercase() == right.to_lowercase());
+        assert_eq!(families, expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_enumerates_sorted_unique_font_families() {
+        let families = windows_font_families().expect("Windows font enumeration succeeds");
+        assert!(!families.is_empty());
+        assert!(families.iter().any(|name| matches!(
+            name.as_str(),
+            "Arial" | "Consolas" | "Courier New" | "Segoe UI"
+        )));
+        assert!(
+            families
+                .iter()
+                .all(|name| !name.is_empty() && !name.starts_with('@') && !name.starts_with('.'))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_enumerates_non_generic_font_families_when_gtk_initializes() {
+        use gtk::prelude::WidgetExt as _;
+
+        if gtk::init().is_err() {
+            return;
+        }
+        let families = pango_font_families(&gtk::Label::new(None).pango_context());
+        assert!(families.iter().all(|name| !name.is_empty()
+            && !name.starts_with('.')
+            && !is_pango_generic_family(name)));
+        let mut expected = families.clone();
+        expected.sort_by_cached_key(|name| (name.to_lowercase(), name.clone()));
+        expected.dedup_by(|left, right| left.to_lowercase() == right.to_lowercase());
+        assert_eq!(families, expected);
     }
 }

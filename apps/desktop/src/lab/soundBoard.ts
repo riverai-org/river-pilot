@@ -52,7 +52,7 @@ const STYLE = `
   padding: 32px;
   background: #0a0603;
   color: #ff8a1f;
-  font: 15px/1.5 Menlo, Monaco, monospace;
+  font: 15px/1.5 ui-monospace, SFMono-Regular, Menlo, Monaco, 'Cascadia Mono', Consolas, 'Ubuntu Sans Mono', 'Ubuntu Mono', 'DejaVu Sans Mono', monospace;
   letter-spacing: 0.04em;
 }
 .sound-board h1 {

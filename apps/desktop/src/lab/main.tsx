@@ -42,7 +42,8 @@ function index(root: HTMLElement) {
   note.textContent =
     'Each scene is the real window on a fake host. Nothing here reaches a daemon or a model.';
   root.replaceChildren(heading, note, list);
-  root.style.cssText = 'font: 14px/1.6 -apple-system, sans-serif; padding: 32px; max-width: 720px';
+  root.style.cssText =
+    'font: 14px/1.6 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "Ubuntu Sans", Ubuntu, Cantarell, "Noto Sans", "Liberation Sans", sans-serif; padding: 32px; max-width: 720px';
 }
 
 async function open(scene: SceneName) {

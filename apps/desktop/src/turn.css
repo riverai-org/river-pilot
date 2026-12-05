@@ -4,7 +4,7 @@
 /* A command card whose title is the command itself shows it as code. */
 .run-block:not([data-described]) .run-title,
 .run-line {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono);
   font-size: 12px;
 }
 .run-block:not([data-described]) .run-title {
@@ -37,7 +37,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono);
   font-size: 12px;
   color: var(--accent);
   text-decoration: none;
@@ -67,7 +67,7 @@
 .diff-added,
 .diff-removed {
   flex: none;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono);
   font-variant-numeric: tabular-nums;
 }
 .diff-added {
@@ -91,7 +91,7 @@
 }
 .diff-sign {
   text-align: center;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono);
   color: var(--subtle);
   user-select: none;
 }

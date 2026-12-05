@@ -2,7 +2,8 @@ import { useSyncExternalStore } from 'react';
 
 const KEY = 'river-pilot-editor-font';
 const CHANGED = 'river-pilot-editor-font-changed';
-export const defaultEditorFont = 'ui-monospace, SFMono-Regular, Menlo, monospace';
+export const defaultEditorFont =
+  'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, "Cascadia Mono", "Segoe UI Mono", Consolas, "Ubuntu Sans Mono", "Ubuntu Mono", "Adwaita Mono", "Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono", monospace';
 
 function savedFont() {
   return localStorage.getItem(KEY) ?? '';

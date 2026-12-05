@@ -27,6 +27,7 @@
 	<key>RiverPilotCapabilities</key>
 	<array>
 		<string>bg_verify_sweep</string>
+		<string>migration_recovery</string>
 		<string>river_pilot_events</string>
 	</array>
 	<!-- river-pilot://thread/… links open a thread at its question (docs/daemon-and-cli.md, "Links into River Pilot"). -->

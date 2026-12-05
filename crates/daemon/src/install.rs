@@ -990,6 +990,17 @@ reach() {{
   unset XDG_RUNTIME_DIR XDG_STATE_HOME
   exec "$@" {args}
 }}
+for pf in "${{XDG_STATE_HOME:-$HOME/.local/state}}/{slug}/migration-progress.json" "$HOME/.local/state/{slug}/migration-progress.json"; do
+  if [ -f "$pf" ]; then
+    pj=$(tr '\r\n' '  ' < "$pf" 2>/dev/null || true)
+    case "$pj" in
+      *'"phase":"needs_recovery"'*|*'"phase": "needs_recovery"'*)
+        printf 'RIVER_PILOT_MIGRATING %s\n' "$pj"
+        exit 0
+        ;;
+    esac
+  fi
+done
 if command -v systemctl >/dev/null 2>&1; then
   s_exec=$(XDG_RUNTIME_DIR="$user_runtime" systemctl --user show -p ExecStart --value {unit} 2>/dev/null || true)
   u_bin=""
@@ -1042,11 +1053,19 @@ if [ -x "{app_bin}" ]; then {DAEMON_BRIDGE_UNSET}; reach default "$HOME/.local/s
 b="$d/daemon/current/{daemon}"
 if [ -x "$b" ]; then {DAEMON_BRIDGE_DEV_UNSET}; reach strict "$d" "$b"; fi
 for pf in "${{XDG_STATE_HOME:-$HOME/.local/state}}/{slug}/migration-progress.json" "$HOME/.local/state/{slug}/migration-progress.json"; do
-  if [ -f "$pf" ] && [ -n "$(find "$pf" -mmin -2 2>/dev/null)" ]; then
+  if [ -f "$pf" ]; then
     pj=$(tr '\r\n' '  ' < "$pf" 2>/dev/null || true)
     if [ -n "$pj" ]; then
-      printf 'RIVER_PILOT_MIGRATING %s\n' "$pj"
-      exit 0
+      case "$pj" in
+        *'"phase":"needs_recovery"'*|*'"phase": "needs_recovery"'*)
+          printf 'RIVER_PILOT_MIGRATING %s\n' "$pj"
+          exit 0
+          ;;
+      esac
+      if [ -n "$(find "$pf" -mmin -2 2>/dev/null)" ]; then
+        printf 'RIVER_PILOT_MIGRATING %s\n' "$pj"
+        exit 0
+      fi
     fi
   fi
 done{fallback}
@@ -2612,6 +2631,52 @@ printf 'exec:%s|rt=%s|st=%s|data=%s' "$*" "${XDG_RUNTIME_DIR-unset}" "${XDG_STAT
             "RIVER_PILOT_MISSING",
             "stale (>2m) migration-progress.json must fall through to RIVER_PILOT_MISSING"
         );
+
+        // Aged `needs_recovery` status (mtime > 2 minutes old) MUST stay visible
+        // through the discovery script even when a target executable is already
+        // installed on disk (e.g. target activation failed after publishing
+        // `daemon/current`), so remote clients surface recovery instructions
+        // instead of executing a broken target or showing "click Update to install"!
+        let installed_bin = home
+            .path()
+            .join(".local/share")
+            .join(flavor.slug)
+            .join("daemon/current")
+            .join(flavor.daemon_name);
+        fs_err::create_dir_all(installed_bin.parent().unwrap())?;
+        fs_err::write(
+            &installed_bin,
+            "#!/bin/sh\necho BROKEN_TARGET_EXECUTED\nexit 1\n",
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs_err::set_permissions(&installed_bin, std::fs::Permissions::from_mode(0o755))?;
+        }
+        fs_err::write(
+            &progress,
+            r#"{"version":1,"phase":"needs_recovery","phaseLabel":"Manual recovery required","reason":"Legacy store is already claimed","detail":"See NEEDS-RECOVERY.txt"}"#,
+        )?;
+        let aged_recovery_touch = std::process::Command::new("touch")
+            .args(["-t", "202001010000"])
+            .arg(&progress)
+            .status()?;
+        assert!(aged_recovery_touch.success(), "touch -t failed");
+        let out_aged_recovery = session(&script, home.path(), &bin, &[])?;
+        assert!(out_aged_recovery.status.success(), "{out_aged_recovery:?}");
+        let recovery_line = String::from_utf8(out_aged_recovery.stdout)?;
+        let recovery_line = recovery_line.trim();
+        assert!(
+            recovery_line.starts_with("RIVER_PILOT_MIGRATING "),
+            "aged needs_recovery must emit RIVER_PILOT_MIGRATING even with installed target bin, got: {recovery_line:?}"
+        );
+        let parsed_recovery: serde_json::Value = serde_json::from_str(
+            recovery_line
+                .strip_prefix("RIVER_PILOT_MIGRATING ")
+                .unwrap(),
+        )?;
+        assert_eq!(parsed_recovery["phase"], "needs_recovery");
+        fs_err::remove_file(&installed_bin)?;
 
         // Once migration-progress.json is removed and daemon still absent -> RIVER_PILOT_MISSING.
         fs_err::remove_file(&progress)?;

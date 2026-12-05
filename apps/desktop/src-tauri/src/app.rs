@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -50,6 +50,67 @@ static SIGN_IN_RELAYS: std::sync::LazyLock<river_pilot_core::oauth::Relays> =
     std::sync::LazyLock::new(river_pilot_core::oauth::Relays::default);
 
 struct StartupFailed;
+
+/// Set once the process has committed to exiting so destroying its windows
+/// during teardown does not re-trigger `ExitRequested`'s draft-save prompt.
+#[derive(Default)]
+struct Quitting(AtomicBool);
+
+fn is_quitting(app: &tauri::AppHandle) -> bool {
+    app.try_state::<Quitting>()
+        .is_some_and(|quitting| quitting.0.load(Ordering::Acquire))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseAction {
+    /// Already tearing down; ignore duplicate close requests.
+    Ignore,
+    /// Hide the window and keep the app running in the Dock (macOS).
+    Hide,
+    /// Ask the window to save drafts and invoke `quit`.
+    PromptQuit,
+    /// Frontend quit listener is not ready yet; tear down and exit directly.
+    ExitNow,
+}
+
+fn close_action(is_macos: bool, quitting: bool, ready: bool) -> CloseAction {
+    if quitting {
+        return CloseAction::Ignore;
+    }
+    if is_macos {
+        return CloseAction::Hide;
+    }
+    if ready {
+        CloseAction::PromptQuit
+    } else {
+        CloseAction::ExitNow
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExitDecision {
+    /// Let Tauri proceed with exit (for example `app.exit(code)`).
+    Allow,
+    /// Keep the event loop alive while `exit_cleanly` finishes tearing down
+    /// windows before calling `app.exit(code)`.
+    HoldForTeardown,
+    /// Ask the window to flush drafts and confirm before invoking `quit`.
+    PromptWindow,
+}
+
+fn exit_decision(quitting: bool, has_hub: bool, loaded: bool, code: Option<i32>) -> ExitDecision {
+    if code.is_some() {
+        return ExitDecision::Allow;
+    }
+    if quitting {
+        return ExitDecision::HoldForTeardown;
+    }
+    if has_hub && loaded {
+        ExitDecision::PromptWindow
+    } else {
+        ExitDecision::Allow
+    }
+}
 
 struct StartupWindow {
     ready: Mutex<bool>,
@@ -660,19 +721,35 @@ where
     let default_product_name_for_setup = resolved.default_product_name.clone();
     let app = builder
         .setup(move |app| {
+            app.manage(Quitting::default());
             app.manage(crate::update::record_launch());
             crate::window_events::start(app.handle());
-            if instance_for_setup.is_some() {
+            if cfg!(unix) || instance_for_setup.is_some() {
                 let signal_app = app.handle().clone();
+                let is_renamed = instance_for_setup.is_some();
                 tauri::async_runtime::spawn(async move {
                     let Ok(mut stops) = river_pilot_harness::stop_signal::listen() else {
                         return;
                     };
-                    if stops.next().await.is_ok() {
-                        info!("received stop signal on renamed instance; shutting down isolated daemon");
+                    let Ok(stop) = stops.next().await else {
+                        return;
+                    };
+                    if is_renamed {
+                        info!(
+                            signal = %stop.signal,
+                            "received stop signal on renamed instance; shutting down isolated daemon"
+                        );
+                    } else {
+                        info!(signal = %stop.signal, "received stop signal; shutting down");
+                    }
+                    tauri::async_runtime::spawn(async move {
                         crate::simulator::quitting(&signal_app).await;
                         shutdown_isolated_daemon(&signal_app).await;
-                        signal_app.exit(0);
+                        exit_cleanly(&signal_app, 0).await;
+                    });
+                    if stops.next().await.is_ok() {
+                        warn!("received second stop signal during shutdown; exiting immediately");
+                        std::process::exit(130);
                     }
                 });
             }
@@ -794,6 +871,10 @@ where
                     error = %format!("{error:#}"),
                     "macOS Writing Tools affordance suppression unavailable"
                 );
+            }
+            #[cfg(target_os = "linux")]
+            if let Err(error) = crate::platform::sync_linux_webview_fonts(&window) {
+                error!(error = %format!("{error:#}"), "Linux webview font sync unavailable");
             }
             #[cfg(target_os = "linux")]
             if let Err(error) = crate::pinch::forward(&window) {
@@ -992,14 +1073,44 @@ where
             // A browser tab's page is a window of its own, which is not the app's window.
             _ if crate::browser::is_page(window.label()) => {},
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                api.prevent_close();
-                // A hidden window must not keep the menu bar and Dock hidden.
-                #[cfg(target_os = "macos")]
-                if let Some(window) = window.app_handle().get_webview_window(window.label()) {
-                    crate::window_fit::leave_edge_to_edge(&window);
-                }
-                if let Err(err) = window.hide() {
-                    error!(%err,"hiding window");
+                let app = window.app_handle();
+                let ready = app
+                    .try_state::<StartupWindow>()
+                    .is_some_and(|startup| *startup.ready.lock());
+                match close_action(cfg!(target_os = "macos"), is_quitting(app), ready) {
+                    CloseAction::Ignore => {
+                        api.prevent_close();
+                    }
+                    CloseAction::Hide => {
+                        api.prevent_close();
+                        // A hidden window must not keep the menu bar and Dock hidden.
+                        #[cfg(target_os = "macos")]
+                        if let Some(window) = app.get_webview_window(window.label()) {
+                            crate::window_fit::leave_edge_to_edge(&window);
+                        }
+                        if let Err(err) = window.hide() {
+                            error!(%err, "hiding window");
+                        }
+                    }
+                    CloseAction::PromptQuit => {
+                        api.prevent_close();
+                        if let Err(error) = app.emit("river-pilot-quit", ()) {
+                            error!(%error, "emitting quit on window close; exiting directly");
+                            let exit_app = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                shutdown_isolated_daemon(&exit_app).await;
+                                exit_cleanly(&exit_app, 0).await;
+                            });
+                        }
+                    }
+                    CloseAction::ExitNow => {
+                        api.prevent_close();
+                        let exit_app = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            shutdown_isolated_daemon(&exit_app).await;
+                            exit_cleanly(&exit_app, 0).await;
+                        });
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
@@ -1078,18 +1189,28 @@ where
             crate::single_instance::destroy(handle);
             return;
         }
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+            let has_hub = handle.try_state::<Hub>().is_some();
+            let loaded = handle
+                .try_state::<StartupWindow>()
+                .is_some_and(|startup| *startup.loaded.lock());
+            match exit_decision(is_quitting(handle), has_hub, loaded, code) {
+                ExitDecision::Allow => {}
+                ExitDecision::HoldForTeardown => {
+                    api.prevent_exit();
+                }
+                ExitDecision::PromptWindow => {
+                    api.prevent_exit();
+                    let _ = handle.emit("river-pilot-quit", ());
+                }
+            }
+            return;
+        }
         let Some(hub) = handle.try_state::<Hub>() else {
             return;
         };
         if matches!(event, tauri::RunEvent::Resumed) {
             hub.0.reconnect_now();
-        }
-        if let tauri::RunEvent::ExitRequested { api, code, .. } = event
-            && code.is_none()
-            && *handle.state::<StartupWindow>().loaded.lock()
-        {
-            api.prevent_exit();
-            let _ = handle.emit("river-pilot-quit", ());
         }
     });
     std::process::ExitCode::SUCCESS
@@ -2431,12 +2552,76 @@ async fn save_attachment_as(
     Ok(Some(destination.display().to_string()))
 }
 
+/// Maximum time to wait for GTK to finish destroying open webview windows
+/// (`TaoWindowEvent::Destroyed` drops `InnerWebView` and destroys `WebKitWebView`).
+#[cfg(target_os = "linux")]
+const LINUX_WEBVIEW_DESTROY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Poll interval while waiting for `app.webview_windows()` to drain after `destroy()`.
+#[cfg(target_os = "linux")]
+const LINUX_WEBVIEW_DESTROY_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Brief settle window after every `WebKitWebView` is destroyed so WebKitGTK can
+/// deliver `WebPage::Close` on the live GTK main loop before `app.exit()` runs.
+#[cfg(target_os = "linux")]
+const LINUX_WEBVIEW_CLOSE_SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
+
+#[cfg(target_os = "linux")]
+async fn teardown_linux_webviews(app: &tauri::AppHandle) {
+    let windows: Vec<tauri::WebviewWindow> = app.webview_windows().into_values().collect();
+    if windows.is_empty() {
+        return;
+    }
+    for window in windows {
+        if let Err(error) = window.destroy() {
+            debug!(%error, label = window.label(), "destroying webview window on exit");
+        }
+    }
+    let deadline = std::time::Instant::now() + LINUX_WEBVIEW_DESTROY_TIMEOUT;
+    while !app.webview_windows().is_empty() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            debug!("timed out waiting for Linux webview windows to finish destroying");
+            break;
+        }
+        tokio::time::sleep(LINUX_WEBVIEW_DESTROY_POLL.min(remaining)).await;
+    }
+    // Drain one GTK main-loop turn after `WebKitWebView` disposal, then allow
+    // a brief window for `WebPage::Close` IPC to settle before `app.exit()`.
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    if app
+        .run_on_main_thread(move || {
+            let _ = done_tx.send(());
+        })
+        .is_ok()
+    {
+        let _ = tokio::time::timeout(LINUX_WEBVIEW_DESTROY_TIMEOUT, done_rx).await;
+    }
+    tokio::time::sleep(LINUX_WEBVIEW_CLOSE_SETTLE).await;
+}
+
+/// Tears down open webviews before exiting the Tauri event loop.
+///
+/// On Linux, calling `app.exit(code)` while `WebKitWebView` widgets are still
+/// alive terminates the UI process without completing WebKitGTK's `Close`
+/// handshake, leaving `WebKitWebProcess` to abort on its disconnect watchdog.
+pub(crate) async fn exit_cleanly(app: &tauri::AppHandle, code: i32) {
+    if let Some(quitting) = app.try_state::<Quitting>()
+        && quitting.0.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    teardown_linux_webviews(app).await;
+    app.exit(code);
+}
+
 #[tauri::command]
 async fn quit(app: tauri::AppHandle) {
     // What this window's Simulator pane alone booted is shut down as the user quits.
     crate::simulator::quitting(&app).await;
     shutdown_isolated_daemon(&app).await;
-    app.exit(0);
+    exit_cleanly(&app, 0).await;
 }
 
 /// How long River Pilot > Reload Window waits for the window to say it heard,
@@ -2534,7 +2719,41 @@ fn offer_reload_discarding_drafts(app: &tauri::AppHandle, why: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReloadAsks, dev_env, logger};
+    use super::{
+        CloseAction, ExitDecision, ReloadAsks, close_action, dev_env, exit_decision, logger,
+    };
+
+    #[test]
+    fn close_requested_hides_on_macos_and_quits_elsewhere() {
+        assert_eq!(close_action(true, false, true), CloseAction::Hide);
+        assert_eq!(close_action(true, false, false), CloseAction::Hide);
+        assert_eq!(close_action(false, false, true), CloseAction::PromptQuit);
+        assert_eq!(close_action(false, false, false), CloseAction::ExitNow);
+        assert_eq!(close_action(false, true, true), CloseAction::Ignore);
+        assert_eq!(close_action(true, true, true), CloseAction::Ignore);
+    }
+
+    #[test]
+    fn exit_requested_holds_event_loop_during_teardown_until_exit_code_arrives() {
+        assert_eq!(
+            exit_decision(true, true, true, None),
+            ExitDecision::HoldForTeardown
+        );
+        assert_eq!(
+            exit_decision(true, false, false, None),
+            ExitDecision::HoldForTeardown
+        );
+        assert_eq!(
+            exit_decision(true, true, true, Some(0)),
+            ExitDecision::Allow
+        );
+        assert_eq!(
+            exit_decision(false, true, true, None),
+            ExitDecision::PromptWindow
+        );
+        assert_eq!(exit_decision(false, true, false, None), ExitDecision::Allow);
+        assert_eq!(exit_decision(false, false, true, None), ExitDecision::Allow);
+    }
 
     #[test]
     fn a_reload_is_answered_only_once_the_window_hears_it() {

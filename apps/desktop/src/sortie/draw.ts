@@ -5,7 +5,8 @@
 
 /** The displays' clock: eleven steps a second, the beat such consoles are cut to. */
 export const FRAME_MS = 90;
-export const LABEL_FACE = "'Sortie Label', 'Helvetica Neue', Helvetica, Arial, sans-serif";
+export const LABEL_FACE =
+  "'Sortie Label', 'Helvetica Neue', Helvetica, Arial, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Ubuntu Sans', Ubuntu, Cantarell, 'Noto Sans', 'Liberation Sans', sans-serif";
 
 /** A number from nought to one that is the same each time for the same `seed`: a frame's own chance. */
 export function chance(seed: number) {

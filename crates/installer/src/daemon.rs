@@ -26,6 +26,70 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// restart. An upgrade at a moment no turn runs neither waits for it nor
 /// starts it again.
 const COOLDOWN: u64 = 6 * 60 * 60;
+/// Interrupted-migration marker written under `Paths::root` while a daemon
+/// migration has not yet committed. While present (or unreadable), or while
+/// `migration-progress.json` records `phase == "needs_recovery"`, automated
+/// heal/update/stage/install stay paused so recovery is never mutated.
+const MIGRATION_RECOVERY_MARKER: &str = ".bridge-install-in-progress-daemon";
+const MIGRATION_PROGRESS_FILE: &str = "migration-progress.json";
+const NEEDS_RECOVERY_PHASE: &str = "needs_recovery";
+const PAUSED_MIGRATION_RECOVERY: &str = "paused: migration recovery pending";
+
+fn migration_recovery_marker(paths: &Paths) -> PathBuf {
+    paths.root.join(MIGRATION_RECOVERY_MARKER)
+}
+
+fn migration_progress_candidates(paths: &Paths) -> Vec<PathBuf> {
+    let slug = crate::flavor::current().slug;
+    let mut candidates = Vec::new();
+    if let Some(parent) = paths.root.parent() {
+        candidates.push(parent.join(MIGRATION_PROGRESS_FILE));
+    }
+    let canonical = paths
+        .home
+        .join(".local/state")
+        .join(slug)
+        .join(MIGRATION_PROGRESS_FILE);
+    if !candidates.contains(&canonical) {
+        candidates.push(canonical);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        let xdg_dir = PathBuf::from(xdg);
+        let env_home_matches =
+            std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == paths.home.as_path());
+        if env_home_matches || xdg_dir.starts_with(&paths.home) {
+            let xdg_path = xdg_dir.join(slug).join(MIGRATION_PROGRESS_FILE);
+            if !candidates.contains(&xdg_path) {
+                candidates.push(xdg_path);
+            }
+        }
+    }
+    candidates
+}
+
+fn progress_file_needs_recovery(path: &Path) -> bool {
+    let raw = match fs_err::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("phase").and_then(|p| p.as_str()).map(str::to_owned))
+        .is_some_and(|phase| phase == NEEDS_RECOVERY_PHASE)
+}
+
+fn migration_recovery_pending(paths: &Paths) -> bool {
+    let marker_present = match fs_err::symlink_metadata(migration_recovery_marker(paths)) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    };
+    marker_present
+        || migration_progress_candidates(paths)
+            .iter()
+            .any(|path| progress_file_needs_recovery(path))
+}
 /// How long an upgrade waits for a moment no agent turn runs on the daemon
 /// before it restarts the daemon under them anyway, once `COOLDOWN` allows.
 const BUSY_WAIT: Duration = Duration::from_secs(30 * 60);
@@ -220,6 +284,18 @@ struct HeldDrain(river_pilot_process::Owned);
 
 pub fn install(paths: &Paths, host: &dyn Host, channel: Channel) -> Result<Build> {
     let locked = Locked::require(paths, LOCK_WAIT)?;
+    if migration_recovery_pending(paths) {
+        let marker = migration_recovery_marker(paths);
+        warn!(
+            marker = %marker.display(),
+            reason = PAUSED_MIGRATION_RECOVERY,
+            "skipping river-pilot-daemon install while migration recovery is pending"
+        );
+        bail!(
+            "{PAUSED_MIGRATION_RECOVERY}; remove {} once recovery is complete",
+            marker.display()
+        );
+    }
     let mut state = locked.load()?;
     state.channel = Some(channel);
     state.disabled = false;
@@ -299,6 +375,14 @@ fn heal_once(paths: &Paths, host: &dyn Host, deadline: Instant, units: Units) ->
         info!("another installer operation is running");
         return Ok(Healed::Done);
     };
+    if migration_recovery_pending(paths) {
+        warn!(
+            marker = %migration_recovery_marker(paths).display(),
+            reason = PAUSED_MIGRATION_RECOVERY,
+            "skipping river-pilot-daemon heal while migration recovery is pending"
+        );
+        return Ok(Healed::Done);
+    }
     let mut state = locked.load()?;
     if state.disabled {
         info!("river-pilot-daemon updates are disabled");
@@ -403,6 +487,18 @@ pub fn stage(
     signature: &str,
 ) -> Result<Staged> {
     let locked = Locked::require(paths, LOCK_WAIT)?;
+    if migration_recovery_pending(paths) {
+        let marker = migration_recovery_marker(paths);
+        warn!(
+            marker = %marker.display(),
+            reason = PAUSED_MIGRATION_RECOVERY,
+            "skipping river-pilot-daemon stage while migration recovery is pending"
+        );
+        bail!(
+            "{PAUSED_MIGRATION_RECOVERY}; remove {} once recovery is complete",
+            marker.display()
+        );
+    }
     let state = &mut locked.load()?;
     let verify = || host.verify(archive, signature);
     place(paths, host, &locked, state, build, archive, &verify)
@@ -977,12 +1073,33 @@ fn clear(root: &Path, state: &State) -> Result<()> {
     Ok(())
 }
 
+/// Reads `state.json` without renaming a corrupt file aside (used by
+/// `status()` while migration recovery is pending so inspection is strictly
+/// read-only).
+fn read_state_readonly(paths: &Paths) -> State {
+    fs_err::read_to_string(paths.state())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
 /// The daemon's builds and health as one JSON object.
 pub fn status(paths: &Paths, host: &dyn Host) -> Result<serde_json::Value> {
-    let state = crate::state::read(paths)?;
+    let paused = migration_recovery_pending(paths);
+    let state = if paused {
+        read_state_readonly(paths)
+    } else {
+        crate::state::read(paths)?
+    };
     let root = paths.daemon_root();
-    let runs = current_directory(&root).is_some() && check(&root.join("current")).is_ok();
-    let healthy = state.activation.is_none() && runs && host.daemon_running()?;
+    let runs =
+        !paused && current_directory(&root).is_some() && check(&root.join("current")).is_ok();
+    let reason = if paused {
+        Some(PAUSED_MIGRATION_RECOVERY.to_owned())
+    } else {
+        state.error
+    };
+    let healthy = !paused && state.activation.is_none() && runs && host.daemon_running()?;
     Ok(serde_json::json!({
         "installed": state.installed,
         "staged": state.staged,
@@ -990,7 +1107,8 @@ pub fn status(paths: &Paths, host: &dyn Host) -> Result<serde_json::Value> {
         "healthy": healthy,
         "rolled_back": state.rolled_back,
         "rejected": state.rejected,
-        "reason": state.error,
+        "reason": reason,
+        "paused": paused,
         "current": current_build(&root),
         "frozen": state.disabled,
         "upgrade": state.upgrade,
@@ -1086,6 +1204,21 @@ fn update(
     force: bool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<()> {
+    if migration_recovery_pending(paths) {
+        let marker = migration_recovery_marker(paths);
+        warn!(
+            marker = %marker.display(),
+            reason = PAUSED_MIGRATION_RECOVERY,
+            "skipping river-pilot-daemon update while migration recovery is pending"
+        );
+        if force {
+            bail!(
+                "{PAUSED_MIGRATION_RECOVERY}; remove {} once recovery is complete",
+                marker.display()
+            );
+        }
+        return Ok(());
+    }
     let root = paths.daemon_root();
     let release = host.published(state.channel.unwrap_or_default())?;
     let published = release.build.clone();
@@ -1997,6 +2130,132 @@ mod tests {
             (fake.fetches.get(), fake.ensures.get(), fake.restarts.get()),
             (1, 1, 1)
         );
+    }
+
+    #[test]
+    fn migration_recovery_marker_pauses_heal_stage_update_and_reports_status() {
+        let (_root, paths, fake) = setup("261002-bbbbbbbb", RUNS);
+        install(&paths, &fake, Channel::Release).unwrap();
+        let initial_status = status(&paths, &fake).unwrap();
+        assert_eq!(initial_status["paused"], false);
+        assert_eq!(initial_status["healthy"], true);
+        assert!(initial_status["reason"].is_null());
+
+        let marker = migration_recovery_marker(&paths);
+        fs_err::write(&marker, "261002-bbbbbbbb\n").unwrap();
+        *fake.published.borrow_mut() = build("261003-cccccccc");
+
+        // Assert marker alone marks even a running daemon unhealthy & paused.
+        let running_paused = status(&paths, &fake).unwrap();
+        assert_eq!(running_paused["paused"], true);
+        assert_eq!(running_paused["healthy"], false);
+        assert_eq!(running_paused["reason"], PAUSED_MIGRATION_RECOVERY);
+
+        // Corrupt state.json while paused: neither heal nor status may rename it aside.
+        let state_backup = fs_err::read_to_string(paths.state()).unwrap();
+        fs_err::write(paths.state(), "{not-json").unwrap();
+        let corrupt_status = status(&paths, &fake).unwrap();
+        assert_eq!(corrupt_status["paused"], true);
+        assert_eq!(corrupt_status["reason"], PAUSED_MIGRATION_RECOVERY);
+        heal(&paths, &fake).unwrap();
+        assert_eq!(fs_err::read_to_string(paths.state()).unwrap(), "{not-json");
+        fs_err::write(paths.state(), &state_backup).unwrap();
+
+        fake.stopped.set(true);
+        let paused_status = status(&paths, &fake).unwrap();
+        assert_eq!(paused_status["paused"], true);
+        assert_eq!(paused_status["healthy"], false);
+        assert_eq!(paused_status["reason"], PAUSED_MIGRATION_RECOVERY);
+
+        // Marker present -> heal is a visible no-op changing nothing.
+        heal(&paths, &fake).unwrap();
+        assert_eq!(current(&paths.daemon_root()), Some(id("261002-bbbbbbbb")));
+        assert_eq!(
+            (fake.fetches.get(), fake.ensures.get(), fake.restarts.get()),
+            (1, 1, 1)
+        );
+
+        // Marker present -> stage and install refuse with the paused reason and mutate nothing.
+        let stage_err = stage(&paths, &fake, &build("261003-cccccccc"), &[], "sig").unwrap_err();
+        assert!(
+            format!("{stage_err:#}").contains(PAUSED_MIGRATION_RECOVERY),
+            "{stage_err:#}"
+        );
+        let install_err = install(&paths, &fake, Channel::Release).unwrap_err();
+        assert!(
+            format!("{install_err:#}").contains(PAUSED_MIGRATION_RECOVERY),
+            "{install_err:#}"
+        );
+        assert!(state(&paths).staged.is_none());
+        assert_eq!(
+            (fake.fetches.get(), fake.ensures.get(), fake.restarts.get()),
+            (1, 1, 1)
+        );
+
+        // Marker manually removed while `migration-progress.json` still reports
+        // `phase == "needs_recovery"` -> status and heal MUST stay paused!
+        let progress = paths.root.parent().unwrap().join(MIGRATION_PROGRESS_FILE);
+        fs_err::write(
+            &progress,
+            r#"{"version":1,"phase":"needs_recovery","detail":"manual recovery required"}"#,
+        )
+        .unwrap();
+        fs_err::remove_file(&marker).unwrap();
+
+        let status_only_paused = status(&paths, &fake).unwrap();
+        assert_eq!(status_only_paused["paused"], true);
+        assert_eq!(status_only_paused["healthy"], false);
+        assert_eq!(status_only_paused["reason"], PAUSED_MIGRATION_RECOVERY);
+        heal(&paths, &fake).unwrap();
+        assert_eq!(current(&paths.daemon_root()), Some(id("261002-bbbbbbbb")));
+        assert_eq!(
+            (fake.fetches.get(), fake.ensures.get(), fake.restarts.get()),
+            (1, 1, 1)
+        );
+        let stage_status_err =
+            stage(&paths, &fake, &build("261003-cccccccc"), &[], "sig").unwrap_err();
+        assert!(format!("{stage_status_err:#}").contains(PAUSED_MIGRATION_RECOVERY));
+
+        // Non-recovery progress phase does not keep heal paused once marker is gone.
+        fs_err::write(
+            &progress,
+            r#"{"version":1,"phase":"migrating_captures","percent":50}"#,
+        )
+        .unwrap();
+        let non_recovery_status = status(&paths, &fake).unwrap();
+        assert_eq!(non_recovery_status["paused"], false);
+
+        // Canonical `$HOME/.local/state/<slug>/migration-progress.json` with
+        // `needs_recovery` also pauses heal independently of `paths.root.parent()`.
+        fs_err::remove_file(&progress).unwrap();
+        let canonical_progress = paths
+            .home
+            .join(".local/state")
+            .join(crate::flavor::current().slug)
+            .join(MIGRATION_PROGRESS_FILE);
+        fs_err::create_dir_all(canonical_progress.parent().unwrap()).unwrap();
+        fs_err::write(
+            &canonical_progress,
+            r#"{"version":1,"phase":"needs_recovery","detail":"canonical state dir"}"#,
+        )
+        .unwrap();
+        assert_eq!(status(&paths, &fake).unwrap()["paused"], true);
+        heal(&paths, &fake).unwrap();
+        assert_eq!(
+            (fake.fetches.get(), fake.ensures.get(), fake.restarts.get()),
+            (1, 1, 1)
+        );
+
+        // Both marker and `needs_recovery` status cleared after recovery -> heal resumes!
+        fs_err::remove_file(&canonical_progress).unwrap();
+        let resumed_status = status(&paths, &fake).unwrap();
+        assert_eq!(resumed_status["paused"], false);
+        assert!(resumed_status["reason"].is_null());
+
+        heal(&paths, &fake).unwrap();
+        assert_eq!(current(&paths.daemon_root()), Some(id("261003-cccccccc")));
+        assert_eq!(fake.fetches.get(), 2);
+        assert_eq!(fake.restarts.get(), 2);
     }
 
     #[test]

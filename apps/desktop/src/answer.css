@@ -100,7 +100,7 @@
 .approval-command pre,
 .approval-fields dd,
 .approval-answered code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--mono);
   font-size: 12px;
 }
 .approval-command pre {

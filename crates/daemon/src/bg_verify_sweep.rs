@@ -33,7 +33,8 @@ use tracing::{debug, info};
 const BG_VERIFY_SNAP_PREFIX: &str = ".threads.sqlite.bg-verify-";
 
 /// Deterministic JSON payload printed by `--capabilities` / `capabilities`.
-pub const CAPABILITIES_JSON: &str = r#"{"capabilities":["bg_verify_sweep","river_pilot_events"]}"#;
+pub const CAPABILITIES_JSON: &str =
+    r#"{"capabilities":["bg_verify_sweep","migration_recovery","river_pilot_events"]}"#;
 
 /// Log message emitted once the one-shot startup sweep finishes removing one or
 /// more abandoned prior-boot snapshots and all of their sidecars.
@@ -41,7 +42,7 @@ pub const STARTUP_SWEEP_DONE_LOG: &str =
     "swept abandoned prior-boot background SQLite verification snapshot(s)";
 
 const CAPABILITIES_MARKER_BYTES: &[u8] =
-    b"RIVER_PILOT_CAPABILITIES_V1:bg_verify_sweep,river_pilot_events\n";
+    b"RIVER_PILOT_CAPABILITIES_V1:bg_verify_sweep,migration_recovery,river_pilot_events\n";
 
 /// Explicit non-elided capability marker embedded in compiled binaries for
 /// cross-architecture archive inspection when executing `--capabilities` fails

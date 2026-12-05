@@ -232,6 +232,52 @@ pub fn retire_mac_store(dirs: &Dirs) -> Result<Value> {
     }
 }
 
+/// Returns a single-line `RIVER_PILOT_MIGRATING <json>` wire status when
+/// `<state_dir>/migration-progress.json` OR the canonical bridge location
+/// `$HOME/.local/state/<slug>/migration-progress.json` records persistent
+/// `"needs_recovery"` so remote `link`/`attach` calls still surface recovery
+/// instructions if the target daemon socket is unavailable (including under
+/// custom `XDG_STATE_HOME` / `RIVER_PILOT_HOME` overrides or older probes).
+fn read_needs_recovery_progress_line_with_home(
+    state_dir: &Path,
+    home_dir: Option<&Path>,
+    slug: &str,
+) -> Option<String> {
+    let mut candidates = vec![state_dir.join("migration-progress.json")];
+    if let Some(home) = home_dir {
+        let canonical = home
+            .join(".local/state")
+            .join(slug)
+            .join("migration-progress.json");
+        if canonical != candidates[0] {
+            candidates.push(canonical);
+        }
+    }
+    for path in candidates {
+        let Ok(raw) = fs_err::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if val.get("phase").and_then(|p| p.as_str()) != Some("needs_recovery") {
+            continue;
+        }
+        if let Ok(compact) = serde_json::to_string(&val) {
+            return Some(format!("RIVER_PILOT_MIGRATING {compact}"));
+        }
+    }
+    None
+}
+
+fn read_needs_recovery_progress_line(state_dir: &Path) -> Option<String> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let slug = river_pilot_core::config::folder(river_pilot_core::config::dev_build());
+    read_needs_recovery_progress_line_with_home(state_dir, home.as_deref(), slug)
+}
+
 /// Bridges stdin and stdout to the running daemon's socket until either
 /// side closes, after writing `prefix` as the first line when given.
 /// `ssh <host> river-pilot-daemon link` is how a River Pilot on another machine opens
@@ -239,14 +285,21 @@ pub fn retire_mac_store(dirs: &Dirs) -> Result<Value> {
 /// older River Pilot opens.
 pub async fn attach(dirs: &Dirs, prefix: Option<&str>) -> Result<()> {
     use tokio::io::{AsyncWriteExt, copy};
-    let stream = crate::dirs::connect_unix_async(&dirs.socket)
-        .await
-        .with_context(|| {
-            format!(
-                "connecting to {}; is river-pilot-daemon running?",
-                dirs.socket.display()
-            )
-        })?;
+    let stream = match crate::dirs::connect_unix_async(&dirs.socket).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            if let Some(line) = read_needs_recovery_progress_line(&dirs.state) {
+                println!("{line}");
+                return Ok(());
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "connecting to {}; is river-pilot-daemon running?",
+                    dirs.socket.display()
+                )
+            });
+        }
+    };
     let (mut from_daemon, mut to_daemon) = stream.into_split();
     if let Some(prefix) = prefix {
         to_daemon
@@ -2038,6 +2091,66 @@ mod tests {
         assert!(!daemon_in_group(&json!({ "pid": "not-a-pid" }), own_pgid));
         assert!(!daemon_in_group(&json!({ "pid": 0 }), own_pgid));
         assert!(!daemon_in_group(&json!({ "pid": -1 }), own_pgid));
+    }
+
+    #[test]
+    fn read_needs_recovery_progress_line_surfaces_aged_recovery_and_ignores_other_phases() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let progress = state.join("migration-progress.json");
+        assert!(super::read_needs_recovery_progress_line(state).is_none());
+
+        fs_err::write(
+            &progress,
+            r#"{"version":1,"phase":"migrating_captures","percent":50}"#,
+        )
+        .unwrap();
+        assert!(super::read_needs_recovery_progress_line(state).is_none());
+
+        fs_err::write(
+            &progress,
+            r#"{"version":1,"phase":"needs_recovery","phaseLabel":"Manual recovery required","detail":"See NEEDS-RECOVERY.txt"}"#,
+        )
+        .unwrap();
+        assert!(
+            std::process::Command::new("touch")
+                .args(["-t", "202001010000"])
+                .arg(&progress)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let line = super::read_needs_recovery_progress_line(state)
+            .expect("aged needs_recovery must be surfaced when daemon socket is down");
+        assert!(line.starts_with("RIVER_PILOT_MIGRATING "));
+        let parsed: serde_json::Value =
+            serde_json::from_str(line.strip_prefix("RIVER_PILOT_MIGRATING ").unwrap()).unwrap();
+        assert_eq!(parsed["phase"], "needs_recovery");
+
+        // Also prove custom `XDG_STATE_HOME` / `RIVER_PILOT_HOME` falls back to
+        // canonical `$HOME/.local/state/<slug>/migration-progress.json`!
+        let custom_dir = tempfile::tempdir().unwrap();
+        let custom_state = custom_dir.path().join("custom-profile/state");
+        let fake_home = custom_dir.path().join("home");
+        let canonical = fake_home.join(".local/state/river-pilot/migration-progress.json");
+        fs_err::create_dir_all(&custom_state).unwrap();
+        fs_err::create_dir_all(canonical.parent().unwrap()).unwrap();
+        fs_err::write(
+            &canonical,
+            r#"{"version":1,"phase":"needs_recovery","detail":"canonical path"}"#,
+        )
+        .unwrap();
+        let line_custom = super::read_needs_recovery_progress_line_with_home(
+            &custom_state,
+            Some(&fake_home),
+            "river-pilot",
+        )
+        .expect("canonical $HOME/.local/state/<slug>/migration-progress.json must be found under custom state-dir overrides");
+        let parsed_custom: serde_json::Value =
+            serde_json::from_str(line_custom.strip_prefix("RIVER_PILOT_MIGRATING ").unwrap())
+                .unwrap();
+        assert_eq!(parsed_custom["phase"], "needs_recovery");
+        assert_eq!(parsed_custom["detail"], "canonical path");
     }
 }
 

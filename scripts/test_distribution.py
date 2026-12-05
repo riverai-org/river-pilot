@@ -1303,7 +1303,11 @@ class DistributionTests(unittest.TestCase):
         plist = plistlib.loads((out_dir / "River Pilot.app" / "Contents" / "Info.plist").read_bytes())
         assert plist["RiverPilotBuildID"] == BUILD_ID
         assert plist["RiverPilotVersion"] == VERSION
-        assert plist["RiverPilotCapabilities"] == ["bg_verify_sweep", "river_pilot_events"]
+        assert plist["RiverPilotCapabilities"] == [
+            "bg_verify_sweep",
+            "migration_recovery",
+            "river_pilot_events",
+        ]
         assert plist["NSAppTransportSecurity"] == {"NSAllowsArbitraryLoadsInWebContent": True}
 
         assert plist["CFBundleIconName"] == "Pilot"
@@ -1685,7 +1689,11 @@ class DistributionTests(unittest.TestCase):
                     carried = archive.extractfile("River Pilot/THIRD-PARTY-NOTICES.txt").read()
                 assert info["RiverPilotBuildID"] == BUILD_ID
                 assert info["RiverPilotVersion"] == version
-                assert info["RiverPilotCapabilities"] == ["bg_verify_sweep", "river_pilot_events"]
+                assert info["RiverPilotCapabilities"] == [
+                    "bg_verify_sweep",
+                    "migration_recovery",
+                    "river_pilot_events",
+                ]
                 assert carried == notices.read_bytes()
 
     def test_linux_bundles_require_the_notices(self):

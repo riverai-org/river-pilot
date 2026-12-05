@@ -1256,9 +1256,9 @@ pub async fn install(
         build_id = reviewed_build,
         "river-pilot-installer is restarting River Pilot"
     );
-    app.exit(0);
     // The installer holds its own drain from here (`apply`).
     drop(drain);
+    crate::app::exit_cleanly(app, 0).await;
     Ok(InstallOutcome::Restarting)
 }
 

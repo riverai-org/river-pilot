@@ -300,7 +300,7 @@ try {
             CFBundleVersion            = $bundleVersion
             RiverPilotBuildID          = $buildId
             RiverPilotVersion          = $version
-            RiverPilotCapabilities     = @("bg_verify_sweep", "river_pilot_events")
+            RiverPilotCapabilities     = @("bg_verify_sweep", "migration_recovery", "river_pilot_events")
             channel                    = $Channel
             commit_sha                 = $commitSha
         } | ConvertTo-Json -Depth 4

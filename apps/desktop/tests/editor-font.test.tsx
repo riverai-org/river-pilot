@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readdirSync, readFileSync } from 'node:fs';
 import { act, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { EditorView } from '@codemirror/view';
@@ -168,4 +169,30 @@ it('tracks storage updates from another window', async () => {
 it('quotes a font as one CSS family, escaping quotes, backslashes and line breaks', () => {
   expect(editorFontFamily('A, B')).toBe(`"A, B", ${defaultEditorFont}`);
   expect(editorFontFamily('A"B\\C\nD')).toBe(`"A\\22 B\\5c C\\a D", ${defaultEditorFont}`);
+});
+
+it('keeps defaultEditorFont aligned with --mono and avoids diverging inline mono stacks', () => {
+  const srcDir = `${import.meta.dirname}/../src`;
+  const styleCss = readFileSync(`${srcDir}/style.css`, 'utf8');
+  const style = document.createElement('style');
+  const monoProbe = document.createElement('span');
+  style.textContent = styleCss;
+  document.head.append(style);
+  try {
+    monoProbe.style.fontFamily = getComputedStyle(document.documentElement).getPropertyValue(
+      '--mono',
+    );
+    expect(monoProbe.style.fontFamily).toBe(defaultEditorFont);
+    const rootFont = getComputedStyle(document.documentElement).fontFamily;
+    expect(rootFont).toContain('system-ui');
+    expect(rootFont).toContain('Ubuntu Sans');
+  } finally {
+    style.remove();
+  }
+  for (const entry of readdirSync(srcDir)) {
+    if (!entry.endsWith('.css')) continue;
+    const css = readFileSync(`${srcDir}/${entry}`, 'utf8');
+    const matches = css.match(/SFMono-Regular/g) ?? [];
+    expect(matches.length, entry).toBe(entry === 'style.css' ? 1 : 0);
+  }
 });
