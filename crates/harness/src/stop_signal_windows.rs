@@ -300,11 +300,20 @@ fn verify_kernel_object_owner_only(
         return Err(std::io::Error::last_os_error());
     }
     for i in 0..size_info.AceCount {
-        let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-        if unsafe { GetAce(dacl, i, &raw mut ace_ptr) } == 0 || ace_ptr.is_null() {
+        let mut ace_ptr = std::mem::MaybeUninit::<*mut std::ffi::c_void>::zeroed();
+        if unsafe { GetAce(dacl, i, ace_ptr.as_mut_ptr()) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        let header = unsafe { &*(ace_ptr.cast::<ACE_HEADER>()) };
+        // SAFETY: `ace_ptr` was zero-initialized and populated by `GetAce`.
+        let Some(ace_ptr) = std::ptr::NonNull::new(unsafe { ace_ptr.assume_init() }) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("GetAce returned null ACE pointer for {label}"),
+            ));
+        };
+        // SAFETY: `GetAce` succeeded and returned a non-null ACE within `dacl`; every ACE begins
+        // with an `ACE_HEADER`.
+        let header = unsafe { std::ptr::read_unaligned(ace_ptr.as_ptr().cast::<ACE_HEADER>()) };
         if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -314,10 +323,25 @@ fn verify_kernel_object_owner_only(
                 ),
             ));
         }
-        let ace = unsafe { &*(ace_ptr.cast::<ACCESS_ALLOWED_ACE>()) };
-        let trustee_sid = (&raw const ace.SidStart)
-            .cast_mut()
-            .cast::<std::ffi::c_void>();
+        if usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "refusing pre-existing {label} with truncated ACE size {}",
+                    header.AceSize
+                ),
+            ));
+        }
+        // SAFETY: `header.AceSize >= size_of::<ACCESS_ALLOWED_ACE>()`, and offsetting the raw
+        // pointer directly preserves the ACL buffer's provenance across the variable-length SID
+        // instead of narrowing it through `&ACCESS_ALLOWED_ACE`.
+        let trustee_sid = unsafe {
+            ace_ptr
+                .as_ptr()
+                .cast::<u8>()
+                .add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
+                .cast::<std::ffi::c_void>()
+        };
         let trustee = sid_to_string(trustee_sid)?;
         let allowed = trustee.eq_ignore_ascii_case(expected_sid)
             || trustee.eq_ignore_ascii_case(LOCAL_SYSTEM_SID);

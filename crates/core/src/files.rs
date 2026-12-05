@@ -1891,6 +1891,7 @@ mod scan_tests {
         let flip_dir_a = dir_a.clone();
         let flip_dir_b = dir_b.clone();
         let flip_saved = base.join("a-flip-saved");
+        let page_a_saved = flip_saved.join("sub").join("page.html");
         let flipper = std::thread::spawn(move || {
             while !flip_stop.load(Ordering::Relaxed) {
                 if fs_err::rename(&flip_dir_a, &flip_saved).is_ok() {
@@ -1919,7 +1920,20 @@ mod scan_tests {
                         "ordinary read leaked b's bytes under a's path"
                     );
                 } else {
-                    assert_eq!(Path::new(&doc.path), page_a);
+                    assert!(
+                        doc.content.contains("from-a"),
+                        "ordinary read returned unexpected content: {}",
+                        doc.content
+                    );
+                    // On macOS, `canonicalize` (`realpath` / `F_GETPATH`) can observe the
+                    // flipper's concurrent `rename(a, a-flip-saved)` of the opened inode,
+                    // returning `a-flip-saved/sub/page.html` — still `a`'s file, never `b`'s.
+                    let doc_path = Path::new(&doc.path);
+                    assert!(
+                        doc_path == page_a || doc_path == page_a_saved,
+                        "ordinary read stamped a's bytes with unexpected path: {}",
+                        doc.path
+                    );
                 }
             }
         }

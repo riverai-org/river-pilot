@@ -10964,6 +10964,262 @@ button.attachment-file:hover {
   text-overflow: ellipsis;
 }
 
+/* Model latency analytics section. */
+.analytics-latency {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.analytics-latency-heading {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.analytics-latency-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.analytics-latency-filters .segmented button {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+.analytics-latency-bars {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.analytics-latency-bar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.analytics-latency-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.analytics-latency-row:hover,
+.analytics-latency-row:focus-visible {
+  border-color: var(--border);
+  background: var(--panel);
+  outline: none;
+}
+.analytics-latency-row[data-pinned='true'] {
+  border-color: var(--accent);
+  background: color-mix(in oklab, var(--accent) 8%, var(--surface));
+}
+.analytics-latency-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.analytics-latency-row-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+.analytics-latency-row-name .analytics-swatch {
+  flex: none;
+  margin-right: 0;
+}
+.analytics-latency-model {
+  flex: 0 1 auto;
+  min-width: 84px;
+  font-size: 11.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.analytics-latency-effort {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 10px;
+}
+.analytics-latency-provider {
+  flex: 0 2 auto;
+  min-width: 0;
+  max-width: 86px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.analytics-latency-row-metrics {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.analytics-latency-n {
+  padding: 0 4px;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 10px;
+}
+.analytics-low-sample {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--warning-bg);
+  color: var(--warning);
+  font-weight: 500;
+}
+.analytics-low-sample-note {
+  color: var(--warning);
+}
+.analytics-latency-bar-svg {
+  display: block;
+}
+.analytics-latency-track {
+  fill: var(--border);
+  opacity: 0.45;
+}
+.analytics-latency-bar-axis {
+  display: flex;
+  justify-content: space-between;
+  padding: 0 8px;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.analytics-latency-bar-legend {
+  margin: 0;
+  font-size: 10px;
+}
+.analytics-latency-tooltip {
+  top: 4px;
+  right: 4px;
+  max-width: 260px;
+}
+.analytics-latency-trend {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.analytics-latency-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+.analytics-latency-unpin {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 10px;
+  cursor: pointer;
+}
+.analytics-latency-unpin:hover {
+  background: var(--panel);
+}
+.analytics-latency-p95-swatch {
+  height: 0;
+  border-top: 1.5px dashed var(--muted);
+  vertical-align: middle;
+}
+.analytics-latency-table-wrap {
+  overflow-x: auto;
+}
+.analytics-latency-table {
+  font-size: 11px;
+}
+.analytics-latency-table th {
+  padding: 2px 3px;
+}
+.analytics-latency-table td {
+  padding: 4px 3px;
+  white-space: nowrap;
+}
+.analytics-latency-table tbody tr {
+  cursor: pointer;
+}
+.analytics-latency-table tbody tr:hover {
+  background: var(--surface);
+}
+.analytics-latency-table tbody tr[data-pinned='true'] {
+  background: color-mix(in oklab, var(--accent) 8%, var(--surface));
+}
+.analytics-latency-table td.analytics-latency-model-cell {
+  max-width: 112px;
+  white-space: normal;
+}
+.analytics-latency-table-primary {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.analytics-latency-table-primary .analytics-swatch {
+  flex: none;
+}
+.analytics-latency-table-model {
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.analytics-latency-table-sub {
+  display: block;
+  padding-left: 13px;
+  font-size: 9.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.analytics-latency-retry {
+  font-size: 10px;
+}
+.analytics-latency-muted-tail {
+  color: var(--muted);
+}
+.analytics-sort-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 3px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.analytics-sort-button:hover {
+  color: var(--text);
+}
+.analytics-latency-table th[aria-sort='ascending'] .analytics-sort-button::after {
+  content: ' ↑';
+}
+.analytics-latency-table th[aria-sort='descending'] .analytics-sort-button::after {
+  content: ' ↓';
+}
+
 /* Split view: one or two chats in the main area. */
 .thread-panes {
   flex: 1;

@@ -9,13 +9,16 @@
 )]
 
 use std::{
+    io::{BufRead, BufReader},
     os::unix::fs::OpenOptionsExt,
     path::Path,
     process::{Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use river_pilot_daemon::bg_verify_sweep::STARTUP_SWEEP_DONE_LOG;
 
 fn daemon_cmd(home: &Path, runtime: &Path, data: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_river-pilot-daemon"));
@@ -24,7 +27,9 @@ fn daemon_cmd(home: &Path, runtime: &Path, data: &Path) -> Command {
         .env("XDG_RUNTIME_DIR", runtime)
         .env("XDG_DATA_HOME", data)
         .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_STATE_HOME", home.join(".local/state"));
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("RIVER_PILOT_TEST_USER_RUNTIME_DIR", runtime)
+        .env("RIVER_PILOT_TEST_MODE", "1");
     cmd
 }
 
@@ -60,6 +65,8 @@ fn target_only_daemon_startup_after_reboot_sweeps_prior_boot_snapshot_and_leaves
     let prior_reused = data_dir.join(format!(".threads.sqlite.bg-verify-{live_pid}-1002"));
     let prior_reused_owner =
         data_dir.join(format!(".threads.sqlite.bg-verify-{live_pid}-1002.owner"));
+    let prior_reused_lock =
+        data_dir.join(format!(".threads.sqlite.bg-verify-{live_pid}-1002.lock"));
     fs_err::write(&prior_reused, b"prior-boot-reused-pid")?;
     fs_err::write(
         &prior_reused_owner,
@@ -114,55 +121,150 @@ fn target_only_daemon_startup_after_reboot_sweeps_prior_boot_snapshot_and_leaves
     )?;
 
     // Start the real target-only `river-pilot-daemon run` process (no bridge present).
-    let daemon = daemon_cmd(&home, &runtime, &data_home)
+    let mut daemon = daemon_cmd(&home, &runtime, &data_home)
         .arg("run")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
 
-    struct KillOnDrop(Option<std::process::Child>);
-    impl Drop for KillOnDrop {
-        fn drop(&mut self) {
-            if let Some(mut c) = self.0.take() {
+    enum DaemonEvent {
+        SweepDone,
+        Running,
+    }
+    let stderr = daemon
+        .stderr
+        .take()
+        .context("river-pilot-daemon stderr must be piped")?;
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    let stderr_buf_reader = Arc::clone(&stderr_buf);
+    let (event_tx, event_rx) = mpsc::channel();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+            if line.contains(STARTUP_SWEEP_DONE_LOG) {
+                let _ = event_tx.send(DaemonEvent::SweepDone);
+            }
+            if line.contains("river-pilot-daemon running") {
+                let _ = event_tx.send(DaemonEvent::Running);
+            }
+            if let Ok(mut buf) = stderr_buf_reader.lock() {
+                buf.push_str(&line);
+            }
+            line.clear();
+        }
+    });
+
+    struct DaemonGuard {
+        child: Option<std::process::Child>,
+        stderr_reader: Option<std::thread::JoinHandle<()>>,
+    }
+    impl DaemonGuard {
+        fn stop(&mut self) {
+            if let Some(mut c) = self.child.take() {
                 let _ = c.kill();
                 let _ = c.wait();
             }
+            if let Some(reader) = self.stderr_reader.take() {
+                let _ = reader.join();
+            }
         }
     }
-    let mut daemon_guard = KillOnDrop(Some(daemon));
-
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut daemon_ready = false;
-    while Instant::now() < deadline {
-        if let Some(status) = daemon_guard.0.as_mut().unwrap().try_wait()? {
-            bail!("river-pilot-daemon exited early with {status}");
+    impl Drop for DaemonGuard {
+        fn drop(&mut self) {
+            self.stop();
         }
-        if !daemon_ready {
+    }
+    let mut daemon_guard = DaemonGuard {
+        child: Some(daemon),
+        stderr_reader: Some(stderr_reader),
+    };
+    let captured_stderr = || stderr_buf.lock().map(|buf| buf.clone()).unwrap_or_default();
+
+    // Wait for BOTH the daemon control socket to become ready AND the
+    // off-serving-path startup sweep task to finish its entire pass (not just
+    // the base snapshot unlinks, which precede sidecar removal and later
+    // entries in `sweep_prior_boot_snapshots`).
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut sweep_done = false;
+    let mut daemon_running = false;
+    let mut daemon_ready = false;
+    let mut probe_status = false;
+    while Instant::now() < deadline && !(sweep_done && daemon_ready) {
+        if let Some(status) = daemon_guard.child.as_mut().unwrap().try_wait()? {
+            daemon_guard.stop();
+            bail!(
+                "river-pilot-daemon exited early with {status}\nstderr:\n{}",
+                captured_stderr()
+            );
+        }
+        if probe_status && !daemon_ready {
+            probe_status = false;
             let out = daemon_cmd(&home, &runtime, &data_home)
                 .arg("status")
                 .output()?;
             if out.status.success() {
                 daemon_ready = true;
+                continue;
             }
         }
-        if daemon_ready && !prior_dead.exists() && !prior_reused.exists() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             break;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let wait = if daemon_running && !daemon_ready {
+            remaining.min(Duration::from_millis(25))
+        } else {
+            remaining.min(Duration::from_millis(250))
+        };
+        match event_rx.recv_timeout(wait) {
+            Ok(DaemonEvent::SweepDone) => sweep_done = true,
+            Ok(DaemonEvent::Running) => {
+                daemon_running = true;
+                probe_status = true;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if !daemon_ready {
+                    probe_status = true;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // Stderr reached EOF; wait briefly for the exiting child's status.
+                if let Some(status) = daemon_guard.child.as_mut().unwrap().try_wait()? {
+                    daemon_guard.stop();
+                    bail!(
+                        "river-pilot-daemon exited early with {status}\nstderr:\n{}",
+                        captured_stderr()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 
-    ensure!(daemon_ready, "river-pilot-daemon never became ready");
+    ensure!(
+        daemon_ready,
+        "river-pilot-daemon never became ready\nstderr:\n{}",
+        captured_stderr()
+    );
+    ensure!(
+        sweep_done,
+        "startup sweep never reported completion\nstderr:\n{}",
+        captured_stderr()
+    );
     ensure!(
         !prior_dead.exists()
             && !prior_dead_wal.exists()
             && !prior_dead_owner.exists()
             && !prior_dead_lock.exists(),
-        "prior-boot abandoned snapshot and sidecars must be reclaimed at target startup"
+        "prior-boot abandoned snapshot and sidecars must be reclaimed at target startup\nstderr:\n{}",
+        captured_stderr()
     );
     ensure!(
-        !prior_reused.exists() && !prior_reused_owner.exists(),
-        "prior-boot snapshot with reused live PID must be reclaimed at target startup"
+        !prior_reused.exists() && !prior_reused_owner.exists() && !prior_reused_lock.exists(),
+        "prior-boot snapshot with reused live PID must be reclaimed at target startup\nstderr:\n{}",
+        captured_stderr()
     );
     ensure!(
         same_boot.exists() && same_boot_owner.exists(),
@@ -177,10 +279,7 @@ fn target_only_daemon_startup_after_reboot_sweeps_prior_boot_snapshot_and_leaves
         "live threads.sqlite database must remain intact"
     );
 
-    if let Some(mut child) = daemon_guard.0.take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    daemon_guard.stop();
     rustix::fs::flock(&active_lock, rustix::fs::FlockOperation::Unlock)?;
     drop(active_lock);
     Ok(())

@@ -2730,13 +2730,6 @@ impl Link {
     }
 
     fn control_up(&self, hello: &Hello) {
-        let (gap_since, was_upgrade_wait) = match &*self.state.lock() {
-            State::Reconnecting {
-                since, migration, ..
-            } => (Some(since.clone()), migration.is_some()),
-            State::Incompatible { .. } => (None, true),
-            _ => (None, false),
-        };
         let mut daemon = json!({
             "host": hello.host,
             "name": hello.name,
@@ -2751,20 +2744,32 @@ impl Link {
         if let Some(home) = &hello.home {
             daemon["home"] = json!(home);
         }
-        self.set_state(State::Connected {
-            host: self.label.clone(),
-            rtt_ms: None,
-            samples: Vec::new(),
-            daemon: Some(daemon),
-            syncing: self.syncing.lock().clone(),
-            gap_since,
-            data: if self.data.up() {
-                Updown::Up
-            } else {
-                Updown::Down
-            },
-            quiet_since: None,
-        });
+        let (snapshot, was_upgrade_wait) = {
+            let mut state = self.state.lock();
+            let (gap_since, was_upgrade_wait) = match &*state {
+                State::Reconnecting {
+                    since, migration, ..
+                } => (Some(since.clone()), migration.is_some()),
+                State::Incompatible { .. } => (None, true),
+                _ => (None, false),
+            };
+            *state = State::Connected {
+                host: self.label.clone(),
+                rtt_ms: None,
+                samples: Vec::new(),
+                daemon: Some(daemon),
+                syncing: self.syncing.lock().clone(),
+                gap_since,
+                data: if self.data.up() {
+                    Updown::Up
+                } else {
+                    Updown::Down
+                },
+                quiet_since: None,
+            };
+            (self.state_json(&state), was_upgrade_wait)
+        };
+        let _ = self.events.emit("river-pilot-attach", snapshot);
         // If we just recovered from `Missing` (15s `MISSING_POLL`) or
         // `Migrating`, wake `Role::Data` immediately if it is still sleeping so
         // events resume without lag (never interrupting a normal initial

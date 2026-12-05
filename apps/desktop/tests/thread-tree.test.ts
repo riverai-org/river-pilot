@@ -685,6 +685,20 @@ describe('lastUsedModel', () => {
     });
   });
 
+  it('preserves a saved effort such as max before the catalog has loaded that model', () => {
+    const threads = [
+      thread('cold-max', {
+        model: 'hosted/unloaded-max-model',
+        effort: 'max',
+        userModelAt: '2026-01-01T00:00:00Z',
+      }),
+    ];
+    expect(lastUsedModel(threads, fallback)).toEqual({
+      model: 'hosted/unloaded-max-model',
+      effort: 'max',
+    });
+  });
+
   it('uses the configured defaults until the user has chosen a model', () => {
     expect(lastUsedModel([], fallback)).toEqual(fallback);
     expect(

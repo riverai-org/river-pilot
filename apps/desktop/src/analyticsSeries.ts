@@ -1,4 +1,5 @@
 import type { AnalyticsGroup, AnalyticsSeries, Warp } from './types';
+import { joinLatency } from './analyticsLatency';
 
 export const WINDOWS = [
   { id: '6h', label: '6h', ms: 6 * 3_600_000 },
@@ -158,6 +159,7 @@ export function joinSeries(older: AnalyticsSeries, newer: AnalyticsSeries): Anal
       subagent: older.peaks.subagent.concat(newer.peaks.subagent),
     },
     peaksSummed: older.peaksSummed || newer.peaksSummed,
+    latency: joinLatency(older.latency, older.count, newer.latency),
   };
 }
 

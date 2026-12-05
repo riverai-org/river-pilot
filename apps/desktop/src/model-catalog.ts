@@ -43,24 +43,43 @@ type CatalogState = {
 const catalogs = new Map<string, ReturnType<typeof createCatalog>>();
 const MAX_AGE = 5 * 60_000;
 
+/** The catalog map key for this computer's providers or a linked host. */
+function catalogKey(config: Config, host: string | undefined) {
+  return host ? hostKey(host) : JSON.stringify(config.providers);
+}
+
+function catalogFor(key: string, host: string | undefined) {
+  let entry = catalogs.get(key);
+  if (!entry) {
+    entry = host
+      ? createCatalog([], host)
+      : createCatalog(key ? (JSON.parse(key) as ProviderConfig[]) : []);
+    catalogs.set(key, entry);
+  }
+  return entry;
+}
+
 /**
  * The model list of this window's own daemon, by its providers, or of the
  * linked host `host` names, whose providers are its own and not `config`'s.
  */
 function useCatalog(config: Config, host: string | undefined) {
-  const key = host ? hostKey(host) : JSON.stringify(config.providers);
-  const catalog = useMemo(() => {
-    let entry = catalogs.get(key);
-    if (!entry) {
-      entry = host
-        ? createCatalog([], host)
-        : createCatalog(key ? (JSON.parse(key) as ProviderConfig[]) : []);
-      catalogs.set(key, entry);
-    }
-    return entry;
-  }, [key, host]);
+  const key = catalogKey(config, host);
+  const catalog = useMemo(() => catalogFor(key, host), [key, host]);
   useEffect(watchSignIns, []);
   return catalog;
+}
+
+/**
+ * Loads the model list for `config` and `host` when it is missing, stale, or
+ * invalidated (sharing any in-flight request with `useModelCatalog`), so
+ * keyboard shortcuts outside React have each listed model's effort metadata.
+ * Returns `undefined` synchronously while the catalog is fresh.
+ */
+export function ensureModelCatalog(config: Config, host?: string): Promise<void> | undefined {
+  const entry = catalogFor(catalogKey(config, host), host);
+  if (entry.fresh()) return undefined;
+  return entry.refresh();
 }
 
 const noRefetch = () => Promise.resolve();
@@ -323,19 +342,20 @@ function createCatalog(providers: readonly ProviderConfig[], host?: string) {
     }
     publish({ ...state, loading: [...awaited.keys()] });
   };
+  const isFresh = () => {
+    // A provider that failed, or waits for a sign-in, is asked again sooner.
+    const waiting = !!state.list?.errors.length || !!state.list?.unavailable?.length;
+    const maxAge = waiting ? 30_000 : MAX_AGE;
+    return loadedAfter === changes && Date.now() - loadedAt < maxAge;
+  };
   return {
     snapshot: () => state,
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    refresh: () => {
-      // A provider that failed, or waits for a sign-in, is asked again sooner.
-      const waiting = !!state.list?.errors.length || !!state.list?.unavailable?.length;
-      const maxAge = waiting ? 30_000 : MAX_AGE;
-      if (loadedAfter === changes && Date.now() - loadedAt < maxAge) return Promise.resolve();
-      return load(false);
-    },
+    fresh: isFresh,
+    refresh: () => (isFresh() ? Promise.resolve() : load(false)),
     /** Asks every provider again, past the daemon's cache; one at a time. */
     refetch: () => load(true),
     /**

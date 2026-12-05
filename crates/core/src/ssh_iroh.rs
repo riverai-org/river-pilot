@@ -15,6 +15,7 @@ use std::{
     sync::{Arc, LazyLock, Weak},
 };
 
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
 use river_pilot_net::{
     Close, CloseCode, EndpointId, Protocol, Unwelcomed, Welcomed,
@@ -24,7 +25,6 @@ use river_pilot_net::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    task::JoinSet,
 };
 use tracing::{debug, info};
 
@@ -267,10 +267,15 @@ impl Protocol for SshProtocol {
                 connection = stable_id,
                 "accepted river-pilot/ssh/1 connection"
             );
-            let mut streams = JoinSet::new();
+            // Drive stream forwarders inline in `FuturesUnordered` rather than
+            // spawning them into a `JoinSet`: if `Endpoint::close` aborts this
+            // `serve` future, dropping `FuturesUnordered` synchronously drops
+            // every `SendStream`/`RecvStream` instead of leaving detached tasks
+            // holding the UDP socket past `Endpoint::shut`.
+            let mut streams = FuturesUnordered::new();
             loop {
                 tokio::select! {
-                    Some(_) = streams.join_next(), if !streams.is_empty() => {}
+                    Some(()) = streams.next(), if !streams.is_empty() => {}
                     accepted = welcomed.connection().accept_bi() => {
                         let Ok((send, recv)) = accepted else { break };
                         if !allowed.contains(&peer_id) {
@@ -278,12 +283,11 @@ impl Protocol for SshProtocol {
                             break;
                         }
                         let ssh_port = allowed.ssh_port();
-                        streams.spawn(forward_to_sshd(send, recv, ssh_port, peer_id));
+                        streams.push(Box::pin(forward_to_sshd(send, recv, ssh_port, peer_id)));
                     }
                 }
             }
-            streams.abort_all();
-            while streams.join_next().await.is_some() {}
+            drop(streams);
         })
     }
 }

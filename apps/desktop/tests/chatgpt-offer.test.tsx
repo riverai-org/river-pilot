@@ -99,6 +99,29 @@ it('offers ChatGPT only where this desktop and its host both have it, and nothin
   expect((await offered(['openai'], undefined)).at(-1)).toBeUndefined();
 });
 
+it('serves cached desktop vendor sign-ins synchronously on later mounts', async () => {
+  native.desktop = ['openai'];
+  vi.resetModules();
+  const { useDesktopVendorSignIns } = await import('../src/ChatgptControls');
+  const first: (readonly string[] | undefined)[] = [];
+  const second: (readonly string[] | undefined)[] = [];
+  function Probe({ seen }: { seen: (readonly string[] | undefined)[] }) {
+    seen.push(useDesktopVendorSignIns());
+    return null;
+  }
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const root = createRoot(document.createElement('div'));
+  await act(async () => root.render(<Probe seen={first} />));
+  expect(first).toEqual([undefined, ['openai']]);
+  await act(async () => root.unmount());
+  const next = createRoot(document.createElement('div'));
+  await act(async () => next.render(<Probe seen={second} />));
+  // Already resolved on the first mount: no undefined flash on remount.
+  expect(second).toEqual([['openai']]);
+  await act(async () => next.unmount());
+  vi.unstubAllGlobals();
+});
+
 it('says a sign-in the host leaves out cannot be used, and offers no way to sign in', async () => {
   native.status = {
     signedIn: false,

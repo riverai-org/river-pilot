@@ -8,6 +8,7 @@ import type { ChatgptAccount, ChatgptStatus } from '../src/ChatgptControls';
 import { DaemonCapabilities } from '../src/hooks';
 import { problemOf, problemText } from '../src/providerCheck';
 import { search } from '../src/AddProvider';
+import { loadPresets } from '../src/ProviderSettings';
 import { Settings } from '../src/Settings';
 import {
   defaultConfig,
@@ -1551,4 +1552,67 @@ it('offers Finish sign-out before signing in when adding ChatGPT after a failed 
   expect(sheet()!.textContent).toContain('Previous sign-out didn’t finish.');
   await click(button('Finish sign-out', sheet()!));
   expect(vi.mocked(revoked.act).mock.calls).toEqual([['sign_out'], ['begin']]);
+});
+
+it('updates sign-in rows in place without unmounting when presets or sign-in config arrive', async () => {
+  const chatgpt = {
+    id: 'chatgpt',
+    name: 'ChatGPT',
+    preset: 'chatgpt',
+    api: 'responses' as const,
+    baseUrl: 'https://chatgpt.example/v1',
+    credential: 'session:chatgpt',
+  };
+  const chatgptPreset = preset('chatgpt', 'sign-in', 10, {
+    name: 'ChatGPT',
+    signIn: 'chatgpt',
+    providers: [chatgpt],
+  });
+  // Seed the preset cache without ChatGPT so the initial render starts in the
+  // unavailable branch, then resolve host presets with ChatGPT asynchronously.
+  await loadPresets(async () => PRESETS);
+  host.presets = PRESETS;
+  const presetsReady = deferred<ProviderPreset[]>();
+  const baseBackend = vi.mocked(backend).getMockImplementation()!;
+  vi.mocked(backend).mockImplementation(async (method, params) => {
+    if (method === 'provider_presets') return presetsReady.promise;
+    return baseBackend(method, params);
+  });
+  await show(
+    { providers: [chatgpt, hosted()], signIns: {} },
+    { chatgpt: chatgptAccount(signedOut()) },
+  );
+  expect(status('chatgpt')).toBe('This build of River Pilot can’t sign in to it');
+  expect(status('hosted')).toBe('Sign-in not set up');
+  // Gated OAuth rows must not query sign_in_status while their sign-in is missing.
+  expect(native.calls).not.toContainEqual(['sign_in_status', { account: 'hosted' }]);
+  const chatgptRowBefore = row('chatgpt');
+  const chatgptSummaryBefore = chatgptRowBefore.querySelector<HTMLElement>('.provider-summary')!;
+  const hostedRowBefore = row('hosted');
+  const hostedSummaryBefore = hostedRowBefore.querySelector<HTMLElement>('.provider-summary')!;
+  chatgptSummaryBefore.focus();
+  expect(document.activeElement).toBe(chatgptSummaryBefore);
+
+  // Resolving presets activates ChatGPT's AccountRow in place without replacing the DOM node.
+  presetsReady.settle([...PRESETS, chatgptPreset]);
+  await settle();
+  expect(row('chatgpt')).toBe(chatgptRowBefore);
+  expect(row('chatgpt').querySelector('.provider-summary')).toBe(chatgptSummaryBefore);
+  expect(document.activeElement).toBe(chatgptSummaryBefore);
+  expect(status('chatgpt')).toBe('Not signed in');
+  expect(button('Sign in', row('chatgpt'))).toBeDefined();
+
+  // Adding the OAuth sign-in activates OAuthRow in place without replacing its DOM node either.
+  hostedSummaryBefore.focus();
+  vi.mocked(backend).mockImplementation(baseBackend);
+  host.presets = [...PRESETS, chatgptPreset];
+  await show(
+    { providers: [chatgpt, hosted()], signIns: { hosted: signIn } },
+    { chatgpt: chatgptAccount(signedOut()) },
+  );
+  expect(native.calls).toContainEqual(['sign_in_status', { account: 'hosted' }]);
+  expect(row('hosted')).toBe(hostedRowBefore);
+  expect(row('hosted').querySelector('.provider-summary')).toBe(hostedSummaryBefore);
+  expect(document.activeElement).toBe(hostedSummaryBefore);
+  expect(status('hosted')).toBe('Not signed in');
 });

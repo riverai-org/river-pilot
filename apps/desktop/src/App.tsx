@@ -301,6 +301,7 @@ import { Welcome, type WelcomeState } from './Welcome';
 import { PrivacyPrompt, promptUpdates } from './PrivacySettings';
 import { usePresets } from './ProviderSettings';
 import { useModelAvailability } from './model-availability';
+import { ensureModelCatalog, HOST_MODELS } from './model-catalog';
 import { needsSetup, ProviderSetup, SetupPrompt } from './SetupPrompt';
 import { UpdateDialog, useUpdates } from './UpdateControls';
 import { DebugPanel } from './DebugPanel';
@@ -3567,6 +3568,58 @@ export function App() {
     },
     [fail],
   );
+  type CycleAction = 'cycle_favorite_model' | 'cycle_effort' | 'cycle_context';
+  type PendingCycle = {
+    threadId: string;
+    host: string | undefined;
+    model: string;
+    effort: string;
+    contextWindow: number | null;
+    actions: CycleAction[];
+  };
+  const pendingCycle = useRef<PendingCycle | null>(null);
+  const cycleMounted = useRef(true);
+  useEffect(() => {
+    cycleMounted.current = true;
+    return () => {
+      cycleMounted.current = false;
+      pendingCycle.current = null;
+    };
+  }, []);
+  const cycleBlocked = Boolean(
+    settings ||
+    palette ||
+    sleeping ||
+    killing ||
+    confirmingMove ||
+    history ||
+    changingWorkspace ||
+    warpDialog ||
+    renameDialog,
+  );
+  const configRef = useRef(config);
+  useLayoutEffect(() => {
+    configRef.current = config;
+  }, [config]);
+  // Discard queued cold-catalog shortcut presses as soon as an overlay opens,
+  // selection changes, or the target thread's state changes.
+  useLayoutEffect(() => {
+    const queued = pendingCycle.current;
+    if (!queued) return;
+    if (
+      cycleBlocked ||
+      !thread ||
+      thread.id !== queued.threadId ||
+      thread.deleted ||
+      thread.status === 'running' ||
+      thread.status === 'waiting' ||
+      thread.model !== queued.model ||
+      thread.effort !== queued.effort ||
+      threadContextWindow(thread) !== queued.contextWindow ||
+      fileHost(thread) !== queued.host
+    )
+      pendingCycle.current = null;
+  }, [cycleBlocked, thread]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       const hit = resolve(config, e);
@@ -3697,42 +3750,114 @@ export function App() {
           if (!local || settings || palette) break;
           e.preventDefault();
           if (e.repeat || local.status === 'running' || local.status === 'waiting') break;
-          let model = local.model || config.defaultModel;
-          let effort = local.effort || config.defaultEffort;
-          let contextWindow = threadContextWindow(local);
+          const action = hit.action;
+          const initialModel = local.model || config.defaultModel;
+          const initialWindow = threadContextWindow(local);
           // The efforts a model takes on the host that runs the thread.
           const host = fileHost(local);
-          // What the thread runs with now, as each choice takes effect.
-          const effective = (model: string, effort: string, contextWindow: number | null) =>
-            [
-              model,
-              modelEffort(model, effort, host),
-              contextWindow ?? modelWindow(config, model),
-            ].join('\u0000');
-          const before = effective(model, effort, contextWindow);
-          if (hit.action === 'cycle_favorite_model') {
-            const next = nextFavoriteModel(model, favoriteModels());
-            if (!next || next === model) break;
-            model = next;
-            effort = modelEffort(model, effort, host);
-            if (contextWindow !== null && !windowChoices(config, model).includes(contextWindow))
-              contextWindow = null;
-          } else if (hit.action === 'cycle_effort') {
-            const efforts = modelEfforts(model, host);
-            if (efforts.length === 0) break;
-            effort =
-              efforts[(efforts.indexOf(modelEffort(model, effort, host)) + 1) % efforts.length];
-          } else {
-            const windows = windowChoices(config, model);
-            const defaultWindow = modelWindow(config, model);
-            const next =
-              windows[(windows.indexOf(contextWindow ?? defaultWindow) + 1) % windows.length];
-            contextWindow = next === defaultWindow ? null : next;
+          // Accumulate successive cycle shortcuts while a catalog load for this
+          // thread is already in flight so every press applies in order.
+          const existing = pendingCycle.current;
+          if (
+            existing &&
+            existing.threadId === local.id &&
+            existing.model === local.model &&
+            existing.effort === local.effort &&
+            existing.contextWindow === initialWindow &&
+            existing.host === host
+          ) {
+            existing.actions.push(action);
+            break;
           }
-          // One choice only, or the one in use already: nothing changes,
-          // so nothing is asked of the host and nothing counts.
-          if (effective(model, effort, contextWindow) === before) break;
-          commit({ action: 'set_model', id: local.id, model, effort, contextWindow });
+          pendingCycle.current = null;
+          // No favorites to cycle to: stop before fetching any model metadata.
+          if (action === 'cycle_favorite_model') {
+            const next = nextFavoriteModel(initialModel, favoriteModels());
+            if (!next || next === initialModel) break;
+          }
+          const applyCycles = (
+            target: Thread,
+            currentConfig: Config,
+            actions: readonly CycleAction[],
+          ) => {
+            let model = target.model || currentConfig.defaultModel;
+            let effort = target.effort || currentConfig.defaultEffort;
+            let contextWindow = threadContextWindow(target);
+            // What the thread runs with now, as each choice takes effect.
+            const effective = (model: string, effort: string, contextWindow: number | null) =>
+              [
+                model,
+                modelEffort(model, effort, host),
+                contextWindow ?? modelWindow(currentConfig, model),
+              ].join('\u0000');
+            const before = effective(model, effort, contextWindow);
+            for (const step of actions) {
+              if (step === 'cycle_favorite_model') {
+                const next = nextFavoriteModel(model, favoriteModels());
+                if (!next || next === model) continue;
+                model = next;
+                effort = modelEffort(model, effort, host);
+                if (
+                  contextWindow !== null &&
+                  !windowChoices(currentConfig, model).includes(contextWindow)
+                )
+                  contextWindow = null;
+              } else if (step === 'cycle_effort') {
+                const efforts = modelEfforts(model, host);
+                if (efforts.length === 0) continue;
+                effort =
+                  efforts[(efforts.indexOf(modelEffort(model, effort, host)) + 1) % efforts.length];
+              } else {
+                const windows = windowChoices(currentConfig, model);
+                const defaultWindow = modelWindow(currentConfig, model);
+                const next =
+                  windows[(windows.indexOf(contextWindow ?? defaultWindow) + 1) % windows.length];
+                contextWindow = next === defaultWindow ? null : next;
+              }
+            }
+            // One choice only, or the net result matches what is in use already:
+            // nothing changes, so nothing is asked of the host and nothing counts.
+            if (effective(model, effort, contextWindow) === before) return;
+            commit({ action: 'set_model', id: target.id, model, effort, contextWindow });
+          };
+          // Ensure listed effort metadata is loaded before cycling efforts or
+          // switching to a favorite model on a cold launch without the picker.
+          const canListHost = !host || daemonCapabilities.includes(HOST_MODELS);
+          const loading =
+            action !== 'cycle_context' && canListHost
+              ? ensureModelCatalog(config, host)
+              : undefined;
+          if (!loading) {
+            applyCycles(local, config, [action]);
+            break;
+          }
+          const queued: PendingCycle = {
+            threadId: local.id,
+            host,
+            model: local.model,
+            effort: local.effort,
+            contextWindow: initialWindow,
+            actions: [action],
+          };
+          pendingCycle.current = queued;
+          void loading.then(() => {
+            if (!cycleMounted.current || pendingCycle.current !== queued) return;
+            pendingCycle.current = null;
+            const latest = stateRef.current;
+            const current = latest.threads.find((candidate) => candidate.id === queued.threadId);
+            if (
+              !current ||
+              current.deleted ||
+              current.status === 'running' ||
+              current.status === 'waiting' ||
+              current.model !== queued.model ||
+              current.effort !== queued.effort ||
+              threadContextWindow(current) !== queued.contextWindow ||
+              fileHost(current) !== queued.host
+            )
+              return;
+            applyCycles(current, configRef.current, queued.actions);
+          });
           break;
         }
         case 'cycle_host': {
@@ -3888,6 +4013,7 @@ export function App() {
     swapPanes,
     openChief,
     showDestination,
+    daemonCapabilities,
   ]);
   useEffect(() => {
     if (!menu) return;

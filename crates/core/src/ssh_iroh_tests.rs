@@ -181,12 +181,17 @@ async fn revoking_allowed_endpoint_immediately_cuts_live_connection_and_frees_po
     set.insert(client.id());
     let allowed = Arc::new(AllowedHosts::new(set, tcp_port));
     let lines = Arc::new(SshLines::default());
+    // Reserve a dedicated port below every OS's ephemeral range (Linux 32768,
+    // macOS 49152) with a cross-process file lock so parallel tests binding
+    // port 0 cannot steal `server_port` between `server.shut()` and the bind
+    // probe below.
+    let server_port = crate::phones_live_tests::free_port_below_ephemeral()?;
     let server = Endpoint::bind(
-        Options::new(loopback_connections(0), SecretKey::generate())
+        Options::new(loopback_connections(server_port), SecretKey::generate())
             .protocol(SshProtocol::new(allowed.clone(), lines.clone())),
     )
     .await?;
-    let server_port = server.port();
+    assert_eq!(server.port(), server_port);
 
     let conn = timeout(WAIT, client.connect(direct_addr(&server), ALPN)).await??;
     let (mut send, mut recv) = timeout(WAIT, conn.open_bi()).await??;
@@ -223,8 +228,25 @@ async fn revoking_allowed_endpoint_immediately_cuts_live_connection_and_frees_po
     client.shut(Close::restarting()).await;
     server.shut(Close::restarting()).await;
 
-    // Server UDP port must be free immediately after `shut` (no leaked Connection).
-    let rebound = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, server_port));
+    // Server UDP port must be free after `shut` (no leaked `Connection` or
+    // detached stream forwarder). Because `server_port` is reserved below every
+    // OS's ephemeral range, `AddrInUse` here means our own process still holds
+    // the socket; retry briefly to tolerate iroh's asynchronous `actor_task`
+    // unwind when its 100 ms internal close timeout fires under load, while
+    // still failing on any real socket leak.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let rebound = loop {
+        match std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, server_port)) {
+            Ok(sock) => break Ok(sock),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => break Err(err),
+        }
+    };
     assert!(
         rebound.is_ok(),
         "server port {server_port} leaked after shut: {rebound:?}"

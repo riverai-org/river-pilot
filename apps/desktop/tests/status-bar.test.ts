@@ -225,9 +225,8 @@ describe('a worktree cleanup removed', () => {
         thread,
       }),
     );
-    const text = html.replace(/<[^>]*>/g, '');
-    expect(text).toContain('Worktree removed after PR #7 merged');
-    expect(text).toContain('river-pilot/feature-2');
+    expect(html).toContain('Worktree removed after PR #7 merged');
+    expect(html).toContain('river-pilot/feature-2');
     expect(html).toContain('aria-label="Recreate the worktree now"');
     expect(html).toContain('aria-label="Dismiss the removed worktree note"');
     expect(html).not.toContain('role="alert"');

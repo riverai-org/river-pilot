@@ -4,6 +4,13 @@ import { report } from './report';
 import { useHosts } from './hosts';
 import { rowsStore } from './rows';
 import { ThreadReference } from './ThreadReference';
+import { LatencySection } from './LatencySection';
+import {
+  formatDurationMs,
+  LATENCY_METRICS,
+  overallMedianTtft,
+  type LatencyMetric,
+} from './analyticsLatency';
 import { warpAccent } from './warpStyle';
 import {
   analyticsQuery,
@@ -63,6 +70,8 @@ interface View {
   tokens: TokenView;
   /** Add every linked host's series to this host's. */
   hosts: 'this' | 'all';
+  /** Active latency chart/table metric. */
+  latencyMetric: LatencyMetric;
 }
 
 const DEFAULT_VIEW: View = {
@@ -71,12 +80,19 @@ const DEFAULT_VIEW: View = {
   scope: 'all',
   tokens: 'type',
   hosts: 'all',
+  latencyMetric: 'ttft',
 };
 
 function savedView(): View {
   try {
     const saved = JSON.parse(localStorage.getItem(VIEW_KEY) ?? '{}') as Partial<View>;
-    const view = { ...DEFAULT_VIEW, ...saved };
+    const view: View = {
+      ...DEFAULT_VIEW,
+      ...saved,
+      latencyMetric: LATENCY_METRICS.some((entry) => entry.id === saved.latencyMetric)
+        ? saved.latencyMetric!
+        : DEFAULT_VIEW.latencyMetric,
+    };
     const valid =
       WINDOWS.some((entry) => entry.id === view.window) &&
       BUCKETS.some((entry) => entry.seconds === view.bucket) &&
@@ -245,6 +261,7 @@ export function Analytics({
         const next = await workflow<AnalyticsSeries>('', 'analytics', {
           ...analyticsQuery(view.window, view.bucket, now),
           hosts: allHosts,
+          latency: true,
         });
         if (stopped) return;
         cached.set(key, next);
@@ -362,6 +379,7 @@ export function Analytics({
       workflow<AnalyticsSeries>('', 'analytics', {
         ...rangeQuery(view.bucket, page.from, page.to, now),
         hosts: allHosts,
+        latency: true,
       })
         .then(
           (read) => {
@@ -451,6 +469,7 @@ export function Analytics({
     () => ({ visible, earlier, onVisible, join, follow, place, placed }),
     [visible, earlier, onVisible, join, follow, place, placed],
   );
+  const latencyScroll = useMemo(() => ({ ...scroll, scrollTo, echoes }), [scroll]);
 
   // Each chart's layers over every page and the live window. A page's are
   // worked out once, when it is read: a refresh redoes only the live
@@ -520,6 +539,7 @@ export function Analytics({
   const peaks = series ? peaksOf(series, view.scope) : [];
   const today = series ? todayOf(series, view.scope) : undefined;
   const searchesToday = series ? searchesTodayOf(series, view.scope) : undefined;
+  const medianTtft = useMemo(() => overallMedianTtft(series, view.scope), [series, view.scope]);
   return (
     <div className="analytics document-body" aria-label="Analytics" aria-busy={stale}>
       <div className="analytics-controls">
@@ -590,6 +610,11 @@ export function Analytics({
           label="Searches today"
           value={searchesToday === undefined ? '–' : searchesToday.toLocaleString()}
         />
+        <Stat
+          id="median-ttft"
+          label={`Median TTFT (${view.window})`}
+          value={formatDurationMs(medianTtft)}
+        />
       </div>
       {failed && !series && <p className="muted analytics-empty">Couldn't load analytics.</p>}
       {series && tracks && (
@@ -635,6 +660,16 @@ export function Analytics({
               legend={view.tokens === 'type' ? 'Token types' : 'Warps'}
             />
           </section>
+          <LatencySection
+            series={series}
+            pages={arranged}
+            chartKey={key}
+            scroll={latencyScroll}
+            scope={view.scope}
+            window={view.window}
+            metric={view.latencyMetric}
+            onMetric={(latencyMetric) => change({ latencyMetric })}
+          />
           {series.webSearch && (
             <WebSearches
               series={series}

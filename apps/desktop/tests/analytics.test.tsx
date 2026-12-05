@@ -153,6 +153,7 @@ it('asks the daemon for the default window and shows the summary', async () => {
   expect(workflow).toHaveBeenCalledWith('', 'analytics', {
     ...analyticsQuery('24h', 900, Date.now()),
     hosts: false,
+    latency: true,
   });
   expect(container.querySelector('[role="radiogroup"][aria-label="Hosts"]')).toBeNull();
   expect(radio('Window', '24h').getAttribute('aria-checked')).toBe('true');
@@ -163,7 +164,11 @@ it('asks the daemon for the default window and shows the summary', async () => {
   expect(stat('hours-today')).toBe('2.5h');
   // A host without web search analytics shows no searches section.
   expect(stat('searches-today')).toBe('–');
+  expect(stat('median-ttft')).toBe('–');
   expect(container.querySelector('section[aria-label="Web searches"]')).toBeNull();
+  expect(container.querySelector('section[aria-label="Model latency"]')!.textContent).toContain(
+    'without model latency analytics',
+  );
 });
 
 it('charts web searches by warp, lists the threads that searched most, and opens one', async () => {
@@ -692,6 +697,7 @@ it('reads the page before the oldest bucket once the reader scrolls back near it
   expect(queries().at(-1)).toEqual({
     ...rangeQuery(900, Date.parse(live.from) - 6 * 3_600_000, Date.parse(live.from), Date.now()),
     hosts: false,
+    latency: true,
   });
   expect(drawnWidth('Tokens')).toBe(1_200);
   expect(drawnWidth('Parallel sampling threads')).toBe(1_200);
@@ -886,4 +892,322 @@ it('keeps a scroll back when another chart reports the end it was clamped to', a
   await act(async () => tokens.dispatchEvent(new Event('scroll')));
   expect(drawnWidth('Tokens')).toBe(1_200);
   expect(sampling.scrollLeft).toBe(tokens.scrollLeft);
+});
+
+it('renders Model latency bars, trend, sortable table, client-side filters, and older-peer notice', async () => {
+  const hist = (values: number[], gamma = 1.02) => {
+    const counts = new Map<number, number>();
+    let min = Infinity;
+    let max = 0;
+    let sum = 0;
+    for (const v of values) {
+      min = Math.min(min, v);
+      max = Math.max(max, v);
+      sum += v;
+      const bin = v === 0 ? 0 : Math.floor(Math.log(v) / Math.log(gamma)) + 1;
+      counts.set(bin, (counts.get(bin) ?? 0) + 1);
+    }
+    return {
+      count: values.length,
+      min,
+      max,
+      sum,
+      bins: [...counts.entries()].sort((a, b) => a[0] - b[0]) as [number, number][],
+    };
+  };
+
+  setHostsForTest({
+    hosts: [{ id: 'vm', name: 'vm-alex', state: 'connected' }],
+  });
+  vi.mocked(workflow).mockImplementation(async (_thread, _operation, input) => {
+    const base = seriesFor(input as { from: string; to: string; bucket: number });
+    const lastBucket = base.count - 1;
+    const prevBucket = Math.max(0, base.count - 2);
+    base.hosts = [
+      { host: 'mac', name: 'Mac', included: true },
+      { host: 'vm', name: 'vm-alex', included: true },
+      { host: 'old', name: 'old-box', included: true },
+    ];
+    base.latency = {
+      summaryGamma: 1.02,
+      bucketGamma: 1.05,
+      missing: ['old-box'],
+      legacyMissingEffort: 2,
+      legacyMissingVisible: 3,
+      summary: [
+        {
+          host: 'mac',
+          provider: 'hosted',
+          providerName: 'Hosted Gateway',
+          route: 'gateway',
+          model: 'claude-opus-4-6',
+          effort: 'high',
+          subagent: false,
+          n: 12,
+          retried: 2,
+          ttft: hist([500, 550, 600, 620, 650, 680, 700, 750, 800, 900, 1000, 1200]),
+          firstVisible: hist([
+            1500, 1600, 1700, 1800, 1900, 2000, 2100, 2200, 2300, 2500, 2800, 3100,
+          ]),
+          total: hist([3000, 3200, 3400, 3600, 3800, 4000, 4200, 4400, 4600, 5000, 5500, 6200]),
+          decodeTps: hist([500, 520, 540, 550, 560, 580, 600, 620, 640, 660, 680, 700]),
+        },
+        {
+          host: 'mac',
+          provider: 'anthropic',
+          providerName: 'Anthropic',
+          route: 'direct',
+          model: 'claude-opus-4-6',
+          effort: 'high',
+          subagent: false,
+          n: 10,
+          retried: 0,
+          ttft: hist([350, 380, 400, 420, 440, 460, 480, 520, 580, 640]),
+          firstVisible: hist([1100, 1200, 1300, 1350, 1400, 1450, 1500, 1600, 1750, 1900]),
+          total: hist([2400, 2600, 2800, 3000, 3200, 3400, 3600, 3800, 4100, 4500]),
+          decodeTps: hist([550, 570, 590, 600, 610, 620, 640, 650, 670, 690]),
+        },
+        {
+          host: 'vm',
+          provider: 'openai',
+          providerName: 'OpenAI',
+          route: 'direct',
+          model: 'gpt-5.4',
+          effort: 'low',
+          subagent: true,
+          n: 5,
+          retried: 0,
+          ttft: hist([200, 220, 250, 280, 310]),
+          firstVisible: hist([250, 270, 300, 330, 360]),
+          total: hist([1000, 1100, 1200, 1300, 1500]),
+          decodeTps: hist([900, 920, 950, 980, 1020]),
+        },
+      ],
+      buckets: [
+        { bucket: prevBucket, cell: 0, ttft: hist([550, 650, 900], 1.05) },
+        { bucket: lastBucket, cell: 0, ttft: hist([600, 700, 1100], 1.05) },
+        { bucket: lastBucket, cell: 1, ttft: hist([400, 450, 580], 1.05) },
+        { bucket: lastBucket, cell: 2, ttft: hist([220, 260, 300], 1.05) },
+      ],
+    };
+    return base;
+  });
+
+  await render();
+  const initialCalls = vi.mocked(workflow).mock.calls.length;
+  const section = () => container.querySelector('section[aria-label="Model latency"]')!;
+  expect(stat('median-ttft')).not.toBe('–');
+
+  // Auto-disambiguates claude-opus-4-6 across Hosted Gateway vs Anthropic, and flags low-sample gpt-5.4 (n=5).
+  const rows = () => [
+    ...section().querySelectorAll<HTMLButtonElement>('button.analytics-latency-row'),
+  ];
+  expect(rows()).toHaveLength(3);
+  expect(section().textContent).toContain('Hosted Gateway');
+  expect(section().textContent).toContain('Anthropic');
+  expect(section().querySelector('[data-low-sample="true"]')).not.toBeNull();
+  expect(section().textContent).toContain(
+    'Not counted: old-box, which run a build without latency analytics.',
+  );
+  expect(section().textContent).toContain('2 earlier calls without recorded effort');
+
+  // Client-side Route, Provider, Host, and Metric switches do NOT re-query the daemon!
+  await pick('Route', 'Gateway');
+  expect(rows()).toHaveLength(1);
+  expect(rows()[0].textContent).toContain('claude-opus-4-6');
+  await pick('Route', 'All routes');
+  expect(rows()).toHaveLength(3);
+
+  await pick('Latency host', 'vm-alex');
+  expect(rows()).toHaveLength(1);
+  expect(rows()[0].textContent).toContain('gpt-5.4');
+  await pick('Latency host', 'All hosts');
+
+  await pick('Latency metric', 'First visible');
+  expect(section().textContent).toContain(
+    '3 earlier calls did not record first-visible timestamps',
+  );
+  await pick('Latency metric', 'tok/s');
+  // tok/s defaults to descending (fastest tok/s first -> gpt-5.4 at ~95/s first).
+  expect(rows()[0].textContent).toContain('gpt-5.4');
+  await pick('Latency metric', 'TTFT');
+  expect(vi.mocked(workflow).mock.calls.length).toBe(initialCalls);
+
+  // Pinning a row shows its p50-p95 trend band and Unpin button.
+  await act(async () => rows()[0].click());
+  expect(rows()[0].getAttribute('aria-pressed')).toBe('true');
+  expect(section().querySelector('.analytics-latency-unpin')).not.toBeNull();
+  await act(async () =>
+    section().querySelector<HTMLButtonElement>('.analytics-latency-unpin')!.click(),
+  );
+  expect(section().querySelector('.analytics-latency-unpin')).toBeNull();
+
+  // Sortable table header toggles aria-sort.
+  const nHeader = section().querySelector<HTMLButtonElement>('th[data-column="n"] button')!;
+  await act(async () => nHeader.click());
+  expect(nHeader.closest('th')!.getAttribute('aria-sort')).toBe('descending');
+  const firstTableRow = section().querySelector('tbody tr')!;
+  expect(firstTableRow.textContent).toContain('12');
+  expect(firstTableRow.textContent).toContain('2↻');
+
+  // Selecting a subagent-only provider (OpenAI), switching to Top-level, then returning to All
+  // must clear the unavailable selection instead of silently reactivating OpenAI.
+  await pick('Provider', 'OpenAI');
+  expect(rows()).toHaveLength(1);
+  expect(rows()[0].textContent).toContain('gpt-5.4');
+  await pick('Threads', 'Top-level');
+  await pick('Threads', 'All');
+  expect(radio('Provider', 'All providers').getAttribute('aria-checked')).toBe('true');
+  expect(rows()).toHaveLength(3);
+});
+
+it('sorts n by displayed metricN, clears unsupported pins on metric switch, and shows history-only trend models', async () => {
+  const hist = (values: number[], gamma = 1.02) => {
+    const counts = new Map<number, number>();
+    let min = Infinity;
+    let max = 0;
+    let sum = 0;
+    for (const v of values) {
+      min = Math.min(min, v);
+      max = Math.max(max, v);
+      sum += v;
+      const bin = v === 0 ? 0 : Math.floor(Math.log(v) / Math.log(gamma)) + 1;
+      counts.set(bin, (counts.get(bin) ?? 0) + 1);
+    }
+    return {
+      count: values.length,
+      min,
+      max,
+      sum,
+      bins: [...counts.entries()].sort((a, b) => a[0] - b[0]) as [number, number][],
+    };
+  };
+
+  sixHours();
+  withHistory();
+  const liveFrom = Date.parse(analyticsQuery('6h', 900, Date.now()).from);
+  vi.mocked(workflow).mockImplementation(async (_thread, _operation, input) => {
+    const query = input as { from: string; to: string; bucket: number };
+    const base = seriesFor(query);
+    base.first = new Date(liveFrom - 12 * 3_600_000).toISOString();
+    base.history = 'h1';
+    const last = base.count - 1;
+    if (Date.parse(query.from) < liveFrom) {
+      base.latency = {
+        summaryGamma: 1.02,
+        bucketGamma: 1.05,
+        summary: [
+          {
+            host: 'mac',
+            provider: 'openai',
+            providerName: 'OpenAI',
+            route: 'direct',
+            model: 'yesterday-model',
+            effort: 'high',
+            subagent: false,
+            n: 50,
+            ttft: hist([300, 350, 400]),
+            firstVisible: hist([450, 500, 550]),
+            total: hist([1200, 1400, 1600]),
+          },
+        ],
+        buckets: [
+          {
+            bucket: 1,
+            cell: 0,
+            ttft: hist([320, 360, 410], 1.05),
+            firstVisible: hist([460, 500, 540], 1.05),
+          },
+          {
+            bucket: last,
+            cell: 0,
+            ttft: hist([330, 370, 420], 1.05),
+            firstVisible: hist([470, 510, 550], 1.05),
+          },
+        ],
+      };
+      return base;
+    }
+    base.latency = {
+      summaryGamma: 1.02,
+      bucketGamma: 1.05,
+      summary: [
+        {
+          host: 'mac',
+          provider: 'anthropic',
+          providerName: 'Anthropic',
+          route: 'direct',
+          model: 'legacy-heavy',
+          effort: 'high',
+          subagent: false,
+          n: 100,
+          ttft: hist([200, 210, 220]),
+        },
+        {
+          host: 'mac',
+          provider: 'anthropic',
+          providerName: 'Anthropic',
+          route: 'direct',
+          model: 'legacy-one-vis',
+          effort: 'medium',
+          subagent: false,
+          n: 80,
+          ttft: hist([300, 310, 320]),
+          firstVisible: hist([900]),
+        },
+        {
+          host: 'mac',
+          provider: 'anthropic',
+          providerName: 'Anthropic',
+          route: 'direct',
+          model: 'modern-ten',
+          effort: 'low',
+          subagent: false,
+          n: 10,
+          ttft: hist([400, 410, 420]),
+          firstVisible: hist([500, 510, 520, 530, 540, 550, 560, 570, 580, 590]),
+        },
+      ],
+      buckets: [
+        { bucket: last, cell: 0, ttft: hist([210], 1.05) },
+        { bucket: last, cell: 1, ttft: hist([310], 1.05), firstVisible: hist([900], 1.05) },
+        {
+          bucket: last,
+          cell: 2,
+          ttft: hist([410], 1.05),
+          firstVisible: hist([540, 550, 560], 1.05),
+        },
+      ],
+    };
+    return base;
+  });
+
+  await render();
+  const section = () => container.querySelector('section[aria-label="Model latency"]')!;
+  const barRow = (model: string) =>
+    [...section().querySelectorAll<HTMLButtonElement>('button.analytics-latency-row')].find((el) =>
+      el.textContent?.includes(model),
+    )!;
+
+  // Pin legacy-heavy (0 First visible samples) under TTFT, then switch to First visible.
+  await act(async () => barRow('legacy-heavy').click());
+  expect(section().querySelector('.analytics-latency-unpin')).not.toBeNull();
+  await pick('Latency metric', 'First visible');
+  expect(section().querySelector('.analytics-latency-unpin')).toBeNull();
+  expect(section().querySelector('.analytics-latency-trend')).not.toBeNull();
+
+  // Sorting n descending under First visible puts modern-ten (10) before legacy-one-vis (1).
+  const nHeader = section().querySelector<HTMLButtonElement>('th[data-column="n"] button')!;
+  await act(async () => nHeader.click());
+  const counts = [...section().querySelectorAll('tbody tr td:nth-child(3)')].map((td) =>
+    td.textContent!.trim(),
+  );
+  expect(counts).toEqual(['10', '1', '0']);
+
+  // Scrolling back loads the earlier page and surfaces yesterday-model in the trend legend.
+  await pick('Latency metric', 'TTFT');
+  await scrollCharts(100);
+  expect(section().querySelector('ul[aria-label="Latency trend series"]')!.textContent).toContain(
+    'yesterday-model',
+  );
 });

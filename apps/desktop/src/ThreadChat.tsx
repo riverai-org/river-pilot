@@ -491,7 +491,12 @@ export function ThreadChat({
   // its own, not this computer's.
   const modelHost = fileHost(thread, hosts);
   const askAvailability = useOwnerSupports(thread.host, 'model_availability');
-  const availability = useModelAvailability(config, model, askAvailability, modelHost);
+  const availability = useModelAvailability(
+    config,
+    model,
+    askAvailability && !provisional,
+    modelHost,
+  );
   const unavailable = availability?.available === false ? availability : undefined;
   /** The send the composer held back because nothing serves the thread's model, and that model. */
   const [held, setHeldSend] = useState<{ delivery: 'steer' | 'queue'; model: string }>();
@@ -3247,8 +3252,9 @@ function ModelButtonContent({
   window: string;
 }) {
   const loaded = useLoadedModels(config, host);
-  // A thread on this computer loads its list, so the chip knows whether any model is there.
-  const own = useOwnModels(config, !host);
+  // Load this computer's list only while its model is unavailable, so the chip
+  // knows whether to ask for a provider without eagerly listing on every thread.
+  const own = useOwnModels(config, !host && unavailable);
   const list = host ? loaded : own;
   const text = useMemo(() => modelLabel(list, model), [list, model]);
   // No provider of this computer lists a model, and the host says none serves the thread's:

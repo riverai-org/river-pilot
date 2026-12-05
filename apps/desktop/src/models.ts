@@ -30,6 +30,14 @@ export function rememberEfforts(models: readonly ModelOption[], host?: string) {
 }
 
 /**
+ * Whether a catalog of this computer, or of the linked host `host` names, has
+ * reported the efforts `model` takes.
+ */
+export function hasListedEfforts(model: string, host?: string): boolean {
+  return listedEfforts.has(effortKey(model, host));
+}
+
+/**
  * The reasoning efforts `model` takes on this computer, or on the linked
  * host `host` names, as its provider's listing there gives them (the
  * provider's dialect in crates/core/src/provider.rs); empty when it takes

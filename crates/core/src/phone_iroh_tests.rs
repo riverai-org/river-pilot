@@ -47,6 +47,19 @@ async fn within<F: std::future::Future>(future: F) -> F::Output {
         .expect("a step that should finish did not")
 }
 
+/// Clears the volatile live-connection activity fields that `record_open` and
+/// the Iroh path watcher update asynchronously (`last_seen_at`, `last_ip`,
+/// `last_path`, `last_active_at`) so tests checking that a pairing row was not
+/// altered or revoked compare every pairing-identity and metadata column
+/// without racing the connection's own activity updates.
+fn without_live_activity(mut row: PairedPhone) -> PairedPhone {
+    row.last_seen_at = None;
+    row.last_ip = None;
+    row.last_path = None;
+    row.last_active_at = None;
+    row
+}
+
 /// Echoes every client frame back, but for `unpair`, which it passes to
 /// the session as D1 will.
 struct Echo;
@@ -574,14 +587,15 @@ async fn revoking_one_of_two_connected_phones_closes_it_alone_and_it_cannot_retu
     // welcome, before its session answers: a ping answered means that
     // write is done, so the snapshot is the row as connected.
     kept_line.ping(1).await?;
-    let kept_row = daemon.row(&kept.key)?;
+    let kept_row = daemon.row(&kept.key)?.context("kept phone paired")?;
 
     assert!(daemon.protocol.revoke(&gone.key.id())?);
     assert_eq!(gone_line.closed().await, (4001, "revoked".into()));
     kept_line.ping(3).await?;
+    let kept_after = daemon.row(&kept.key)?.context("kept phone still paired")?;
     assert_eq!(
-        daemon.row(&kept.key)?,
-        kept_row,
+        without_live_activity(kept_after),
+        without_live_activity(kept_row),
         "the other phone's row is untouched"
     );
     assert!(daemon.row(&gone.key)?.is_none());
@@ -678,9 +692,12 @@ async fn pairing_again_closes_the_older_connections_and_a_late_unpair_leaves_the
             .protocol
             .unpair(&phone.key.id(), old_row.generation())?
     );
+    let after_row = daemon
+        .row(&phone.key)?
+        .context("new pairing still exists")?;
     assert_eq!(
-        daemon.row(&phone.key)?.as_ref(),
-        Some(&new_row),
+        without_live_activity(after_row),
+        without_live_activity(new_row),
         "the new pairing is untouched"
     );
     assert!(daemon.transports.knows(&phone.transport()));

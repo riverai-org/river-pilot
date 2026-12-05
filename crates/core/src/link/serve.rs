@@ -3820,7 +3820,7 @@ mod forward_tests {
 
         // Start a routed WatchDocument whose reply will arrive AFTER data_closed
         // (without the task being aborted beforehand).
-        let routed_task = {
+        let mut routed_task = {
             let core_a = core_a.clone();
             let retired = retired.clone();
             let path = remote_doc.display().to_string();
@@ -3840,7 +3840,14 @@ mod forward_tests {
                 .await
             })
         };
-        installed_rx.await.unwrap();
+        tokio::select! {
+            res = installed_rx => {
+                res.expect("routed watch signal dropped before installing remote watch");
+            }
+            early = &mut routed_task => {
+                panic!("routed watch task exited before installing remote watch: {early:?}");
+            }
+        }
         assert_eq!(core_b.state.files.active_watches(), 1);
 
         // Data disconnects: removes and terminally closes `retired`.

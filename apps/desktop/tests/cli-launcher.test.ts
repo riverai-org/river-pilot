@@ -132,7 +132,7 @@ esac`,
 
 it('attaches the dev window to the installed daemon the login agent runs, without a warning when that daemon has the dev commit', async () => {
   installedAt(commits[1]);
-  agent(installed.replace("'", '&apos;'));
+  agent(installed.replaceAll("'", '&apos;'));
   const stderr = run(commits[0], ['repo']);
   expect(stderr).not.toContain('WARNING');
   expect(stderr).toContain(`attached to the installed daemon (${installed})`);
@@ -258,7 +258,7 @@ it("sends daemon commands to the installed binary, with the login agent's config
 // whatever dev overrides the session's login files export.
 it('keeps the far end of a host link on the installed daemon despite remote dev overrides', () => {
   installedAt(commits[1]);
-  agent(installed.replace("'", '&apos;'));
+  agent(installed.replaceAll("'", '&apos;'));
   const path = join(root, 'home/.local/bin/river-pilot');
   mkdirSync(join(path, '..'), { recursive: true });
   writeFileSync(

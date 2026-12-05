@@ -2566,6 +2566,20 @@ async fn queued_watch_document_after_watches_close_does_not_leak_watcher() -> Re
     Ok(())
 }
 
+/// Waits for a mock peer's oneshot signal while racing against the spawned
+/// routed-watch task, because the peer stays registered in `core.state.peers`
+/// and keeps the sender alive if the task fails or times out early.
+async fn await_signal_or_early_exit<T: std::fmt::Debug>(
+    rx: tokio::sync::oneshot::Receiver<()>,
+    task: &mut tokio::task::JoinHandle<T>,
+    stage: &str,
+) {
+    tokio::select! {
+        res = rx => res.unwrap_or_else(|_| panic!("routed watch signal dropped before {stage}")),
+        early = task => panic!("routed watch task exited before {stage}: {early:?}"),
+    }
+}
+
 #[tokio::test]
 async fn routed_watch_document_honors_watches_close_before_and_during_forward() -> Result<()> {
     let (_root, core) = crate::session_tests::core()?;
@@ -2644,7 +2658,7 @@ async fn routed_watch_document_honors_watches_close_before_and_during_forward() 
     // 2. Closed while forward is in flight: UnwatchDocument must be sent
     // strictly after WatchDocument completes.
     let live_watches = Arc::new(crate::session::Watches::default());
-    let forward_task = {
+    let mut forward_task = {
         let core = core.clone();
         let watches = live_watches.clone();
         tokio::spawn(async move {
@@ -2662,7 +2676,7 @@ async fn routed_watch_document_honors_watches_close_before_and_during_forward() 
             .await
         })
     };
-    entered_rx.await.unwrap();
+    await_signal_or_early_exit(entered_rx, &mut forward_task, "reaching peer").await;
     live_watches.close(&core);
     // Unwatch must NOT overtake the in-flight WatchDocument.
     assert_eq!(*seen.lock(), vec!["watch_document".to_owned()]);
@@ -2730,7 +2744,7 @@ async fn timed_out_routed_watch_document_still_unwatches_on_close() -> Result<()
 
     // 1. Close while Peer::call() is waiting and times out at 30s: must unwatch on peer-b.
     let watches = Arc::new(crate::session::Watches::default());
-    let task = {
+    let mut task = {
         let core = core.clone();
         let watches = watches.clone();
         tokio::spawn(async move {
@@ -2748,7 +2762,7 @@ async fn timed_out_routed_watch_document_still_unwatches_on_close() -> Result<()
             .await
         })
     };
-    entered_rx.await.unwrap();
+    await_signal_or_early_exit(entered_rx, &mut task, "reaching peer").await;
     watches.close(&core);
     assert_eq!(*seen.lock(), vec!["watch_document".to_owned()]);
     tokio::time::advance(Duration::from_secs(31)).await;
@@ -2882,7 +2896,7 @@ async fn delayed_remote_watch_handler_after_timeout_and_unwatch_leaves_no_watche
     )))?;
 
     let watches_a = Arc::new(crate::session::Watches::default());
-    let watch_task = {
+    let mut watch_task = {
         let core_a = core_a.clone();
         let watches_a = watches_a.clone();
         let path = watched.display().to_string();
@@ -2904,7 +2918,7 @@ async fn delayed_remote_watch_handler_after_timeout_and_unwatch_leaves_no_watche
     };
 
     // Remote handler is queued before installation on peer B.
-    entered_rx.await.unwrap();
+    await_signal_or_early_exit(entered_rx, &mut watch_task, "reaching peer").await;
     // Peer A stops and closes its watches; Peer::call() times out at 30s and
     // sends UnwatchDocument to peer B BEFORE peer B's watch handler runs.
     watches_a.close(&core_a);
@@ -3087,7 +3101,7 @@ async fn aborting_routed_watch_on_data_disconnect_releases_remote_watcher() -> R
     )))?;
 
     let app_watches = Arc::new(crate::session::Watches::default());
-    let forward_task = {
+    let mut forward_task = {
         let core_a = core_a.clone();
         let watches = app_watches.clone();
         let path = watched.display().to_string();
@@ -3108,7 +3122,7 @@ async fn aborting_routed_watch_on_data_disconnect_releases_remote_watcher() -> R
         })
     };
 
-    installed_rx.await.unwrap();
+    await_signal_or_early_exit(installed_rx, &mut forward_task, "installing remote watch").await;
     assert_eq!(core_b.state.files.active_watches(), 1);
 
     // Simulate serve::data releasing watches BEFORE the aborted task finishes
@@ -3220,7 +3234,7 @@ async fn unwatch_during_in_flight_routed_watch_consumes_tombstone_and_releases_r
     )))?;
 
     let app_watches = Arc::new(crate::session::Watches::default());
-    let watch_task = {
+    let mut watch_task = {
         let core_a = core_a.clone();
         let watches = app_watches.clone();
         let path = watched.display().to_string();
@@ -3241,7 +3255,7 @@ async fn unwatch_during_in_flight_routed_watch_consumes_tombstone_and_releases_r
         })
     };
 
-    installed_rx.await.unwrap();
+    await_signal_or_early_exit(installed_rx, &mut watch_task, "installing remote watch").await;
     assert_eq!(core_b.state.files.active_watches(), 1);
 
     // Caller sends normal UnwatchDocument while the routed WatchDocument reply

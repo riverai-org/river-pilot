@@ -491,7 +491,6 @@ export function ProviderSettings({
                 ? provider.credential.slice('session:'.length)
                 : undefined;
               const row = {
-                key: provider.id,
                 group,
                 preset,
                 mark: markPreset(provider, presets),
@@ -558,7 +557,7 @@ export function ProviderSettings({
                   </label>
                 ),
               };
-              if (!account || keyBacked(account)) return <ProviderRow {...row} />;
+              if (!account || keyBacked(account)) return <ProviderRow key={provider.id} {...row} />;
               const signIn = signIns[account] ?? preset?.oauth;
               const out = account === 'chatgpt' ? null : leftOut(signIn);
               const missing =
@@ -571,63 +570,68 @@ export function ProviderSettings({
                     : !signIns[account]
                       ? `No sign-in named ${account} is set up.`
                       : undefined;
-              if (missing || out === undefined || (account === 'chatgpt' && !chatgptOffered)) {
-                const fix =
-                  !missing || !preset || saving || leftOut(preset.oauth) !== null || out
-                    ? undefined
-                    : repair(preset, provider);
-                return (
-                  <ProviderRow
-                    {...row}
-                    status={
-                      missing
-                        ? {
-                            text:
-                              out || account === 'chatgpt'
-                                ? 'This build of River Pilot can’t sign in to it'
-                                : 'Sign-in not set up',
-                            tone: 'warn',
-                          }
-                        : undefined
-                    }
-                    notice={
-                      missing && (
-                        <div className="row">
-                          <p className="muted" role="status">
-                            {missing}
-                            {!fix &&
-                              !out &&
-                              account !== 'chatgpt' &&
-                              ' Remove this provider and add it again.'}
-                          </p>
-                          {fix && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                fix();
-                              }}
-                            >
-                              Set up sign-in
-                            </button>
-                          )}
-                        </div>
-                      )
-                    }
-                  />
-                );
-              }
+              const disabled =
+                !!missing || out === undefined || (account === 'chatgpt' && !chatgptOffered);
+              const fix =
+                !missing || !preset || saving || leftOut(preset.oauth) !== null || out
+                  ? undefined
+                  : repair(preset, provider);
+              const unavailable = disabled
+                ? {
+                    status: missing
+                      ? ({
+                          text:
+                            out || account === 'chatgpt'
+                              ? 'This build of River Pilot can’t sign in to it'
+                              : 'Sign-in not set up',
+                          tone: 'warn',
+                        } satisfies RowStatus)
+                      : undefined,
+                    notice: missing && (
+                      <div className="row">
+                        <p className="muted" role="status">
+                          {missing}
+                          {!fix &&
+                            !out &&
+                            account !== 'chatgpt' &&
+                            ' Remove this provider and add it again.'}
+                        </p>
+                        {fix && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              fix();
+                            }}
+                          >
+                            Set up sign-in
+                          </button>
+                        )}
+                      </div>
+                    ),
+                  }
+                : undefined;
               const label = account === 'chatgpt' ? 'ChatGPT' : signIns[account]?.name || account;
               // Every provider of one account signs in together: a group is one account.
+              // Keep the same row component while presets and desktop sign-ins resolve so
+              // ProviderRow updates in place instead of unmounting and dropping focus.
               return account === 'chatgpt' ? (
                 <AccountRow
+                  key={provider.id}
                   {...row}
                   account={chatgpt}
                   accountId="chatgpt"
                   label={label}
                   connectLabel="Sign in with ChatGPT"
+                  unavailable={unavailable}
                 />
               ) : (
-                <OAuthRow {...row} account={account} label={label} />
+                <OAuthRow
+                  key={provider.id}
+                  {...row}
+                  account={account}
+                  label={label}
+                  unavailable={unavailable}
+                />
               );
             })}
           </div>
@@ -699,16 +703,21 @@ function AccountRow({
   accountId,
   label,
   connectLabel,
+  unavailable,
   ...row
 }: RowProps & {
   account: ChatgptAccount;
   accountId: string;
   label: string;
   connectLabel?: string;
+  /** Shown in place of account controls while its sign-in is missing or still being checked. */
+  unavailable?: { status?: RowStatus; notice?: ReactNode };
 }) {
   const { status, act } = account;
-  const signedIn = !!status?.signedIn && status.ready;
+  const signedIn = !unavailable && !!status?.signedIn && status.ready;
   const limits = useAccountLimits(signedIn ? accountId : undefined);
+  if (unavailable)
+    return <ProviderRow {...row} status={unavailable.status} notice={unavailable.notice} />;
   return (
     <ProviderRow
       {...row}
@@ -756,8 +765,23 @@ function AccountRow({
 }
 
 /** An OAuth account's row (`crates/core/src/oauth.rs`), with the account's state. */
-function OAuthRow({ account, ...row }: RowProps & { account: string; label: string }) {
-  return <AccountRow {...row} account={useSignIn(account)} accountId={account} />;
+function OAuthRow({
+  account,
+  unavailable,
+  ...row
+}: RowProps & {
+  account: string;
+  label: string;
+  unavailable?: { status?: RowStatus; notice?: ReactNode };
+}) {
+  return (
+    <AccountRow
+      {...row}
+      account={useSignIn(account, !unavailable)}
+      accountId={account}
+      unavailable={unavailable}
+    />
+  );
 }
 
 /**

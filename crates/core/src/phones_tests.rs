@@ -542,3 +542,15 @@ async fn phone_test_guard_resets_global_state_even_after_a_panic() -> anyhow::Re
     assert!(!crate::config::moved_marker_path(&file).exists());
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn interfaces_returns_up_loopback_address() {
+    let found = crate::phones::interfaces();
+    assert!(
+        found
+            .iter()
+            .any(|(name, ip)| !name.is_empty() && ip.is_loopback()),
+        "expected an up loopback interface in {found:?}"
+    );
+}

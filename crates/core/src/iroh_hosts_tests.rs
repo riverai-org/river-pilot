@@ -2085,9 +2085,11 @@ for arg in "$@"; do
   esac
 done
 if [ "$has_proxy" = "1" ]; then
-  # In real SSH, data's Iroh proxy fails before READY. Use atomic mkdir so the
-  # first Iroh invocation succeeds and the second deterministically fails.
-  if mkdir '{log}.first' 2>/dev/null; then
+  # In real SSH, data's Iroh proxy fails before READY. Use POSIX noclobber
+  # (`O_CREAT|O_EXCL` directly inside `/bin/sh`) rather than `mkdir`, because
+  # uutils coreutils 0.8.0's non-recursive `mkdir` exits 0 on concurrent
+  # `EEXIST` (uutils/coreutils#13970), letting both halves win `iroh-ok`.
+  if (set -C; : > '{log}.first') 2>/dev/null; then
     echo "iroh-ok" >> '{log}'
   else
     echo "iroh-fail" >> '{log}'
@@ -2111,6 +2113,19 @@ while IFS= read -r req; do :; done
     fs_err::write(&fake_ssh, body)?;
     fs_err::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))?;
 
+    struct NotifyEvents(Arc<tokio::sync::Notify>);
+    impl Events for NotifyEvents {
+        fn emit(&self, event: &str, _payload: Value) -> Result<()> {
+            if event == "river-pilot-attach" {
+                self.0.notify_waiters();
+            }
+            Ok(())
+        }
+    }
+    let state_notify = Arc::new(tokio::sync::Notify::new());
+    let mut side = test_side();
+    side.events = Arc::new(NotifyEvents(Arc::clone(&state_notify)));
+
     let ep = SecretKey::generate().public().to_string();
     let link = Link::start(
         "peer-box".into(),
@@ -2125,13 +2140,17 @@ while IFS= read -r req; do :; done
                 fallback_ssh: true,
             }),
         },
-        test_side(),
+        side,
         &tokio::runtime::Handle::current(),
     );
 
     // Wait until BOTH halves have connected over coordinated direct-SSH fallback.
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
+        let notified = state_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         let state = link.state();
         let log = fs_err::read_to_string(&log_file).unwrap_or_default();
         if state["state"] == "connected"
@@ -2141,12 +2160,25 @@ while IFS= read -r req; do :; done
         {
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "control & data did not coordinate onto direct-SSH fallback: state={state}, log={log}"
-        );
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            let state = link.state();
+            let log = fs_err::read_to_string(&log_file).unwrap_or_default();
+            panic!(
+                "control & data did not coordinate onto direct-SSH fallback: state={state}, log={log}"
+            );
+        }
     }
+
+    let log = fs_err::read_to_string(&log_file)?;
+    assert_eq!(
+        log.lines().filter(|l| *l == "iroh-ok").count(),
+        1,
+        "exactly one half must win the initial Iroh attempt: {log}"
+    );
+    assert!(
+        log.lines().any(|l| l == "iroh-fail"),
+        "the other half must fail Iroh before READY to trigger coordinated fallback: {log}"
+    );
 
     link.stop();
     link.ended().await;

@@ -5301,7 +5301,7 @@ fn stop_all_now(core: &Core, id: &str) -> (Box<dyn FnOnce() + Send>, StopAllSlot
     let runtime = tokio::runtime::Handle::current();
     let hook = Box::new(move || {
         let stopping = core.clone();
-        *kept.lock().unwrap() = Some(std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             runtime.block_on(dispatch(
                 &stopping,
                 Actor::User,
@@ -5309,7 +5309,7 @@ fn stop_all_now(core: &Core, id: &str) -> (Box<dyn FnOnce() + Send>, StopAllSlot
                     include_acting: false,
                 },
             ))
-        }));
+        });
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let thread = core.state.store.lock().thread(&id).expect("the thread");
@@ -5322,6 +5322,7 @@ fn stop_all_now(core: &Core, id: &str) -> (Box<dyn FnOnce() + Send>, StopAllSlot
             );
             std::thread::yield_now();
         }
+        *kept.lock().unwrap() = Some(handle);
     });
     (hook, slot)
 }
@@ -5498,15 +5499,29 @@ async fn stop_all_at_the_gate(start: TurnStart) -> Result<()> {
             }
         }
     }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let started = requests.load(Ordering::SeqCst);
-    let thread = core.state.store.lock().thread(&id)?;
-    let stop_all = stopping
-        .and_then(|slot| slot.lock().unwrap().take())
-        .context("the turn reached its gate")?;
+    // Wait for the spawned turn path (e.g. `sleep::check_due` -> `queue::advance`)
+    // to reach its gate and finish committing Stop All under slow Windows NTFS
+    // I/O, join Stop All, then settle for 500ms before asserting nothing reached
+    // the model and Stop All's marks still hold.
+    let gate_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let stop_all = loop {
+        if let Some(handle) = stopping
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap().take())
+        {
+            break handle;
+        }
+        if tokio::time::Instant::now() >= gate_deadline {
+            anyhow::bail!("the turn reached its gate");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
     tokio::task::spawn_blocking(move || stop_all.join())
         .await?
         .map_err(|_| anyhow::anyhow!("Stop All's thread panicked"))??;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = requests.load(Ordering::SeqCst);
+    let thread = core.state.store.lock().thread(&id)?;
     core.state.agent.shutdown();
     anyhow::ensure!(started == 0, "{started} requests reached the model");
     anyhow::ensure!(thread.queue_paused, "Stop All's pause was undone");

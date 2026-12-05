@@ -327,8 +327,12 @@ const server = createServer((req, res) => {
         res.end(JSON.stringify({ waiting: gates.has(name) }));
       } else if (req.method === 'POST') {
         const release = gates.get(name);
-        res.writeHead(release ? 204 : 409);
-        release?.();
+        if (typeof release === 'function') {
+          res.writeHead(204);
+          release();
+        } else {
+          res.writeHead(409);
+        }
         res.end();
       } else if (req.method === 'PUT') {
         if (await waitForGate(name, res)) res.end('released');

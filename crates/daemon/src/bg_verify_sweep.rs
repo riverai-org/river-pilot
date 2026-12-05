@@ -35,6 +35,11 @@ const BG_VERIFY_SNAP_PREFIX: &str = ".threads.sqlite.bg-verify-";
 /// Deterministic JSON payload printed by `--capabilities` / `capabilities`.
 pub const CAPABILITIES_JSON: &str = r#"{"capabilities":["bg_verify_sweep","river_pilot_events"]}"#;
 
+/// Log message emitted once the one-shot startup sweep finishes removing one or
+/// more abandoned prior-boot snapshots and all of their sidecars.
+pub const STARTUP_SWEEP_DONE_LOG: &str =
+    "swept abandoned prior-boot background SQLite verification snapshot(s)";
+
 const CAPABILITIES_MARKER_BYTES: &[u8] =
     b"RIVER_PILOT_CAPABILITIES_V1:bg_verify_sweep,river_pilot_events\n";
 
@@ -99,7 +104,7 @@ pub fn spawn_startup_sweep(data_dir: PathBuf) -> StartupSweepGuard {
                     info!(
                         dir = %data_dir.display(),
                         removed,
-                        "swept abandoned prior-boot background SQLite verification snapshot(s)"
+                        "{STARTUP_SWEEP_DONE_LOG}"
                     );
                 }
                 Ok(_) => {}

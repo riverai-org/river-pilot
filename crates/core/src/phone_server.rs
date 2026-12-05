@@ -750,8 +750,10 @@ impl Server {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let bad = |reason: &str| Refusal::new(CLOSE_BAD_HELLO, reason);
-        let mut nonce = [0u8; NONCE_BYTES];
-        aws_lc_rs::rand::fill(&mut nonce).map_err(|_| bad("could not draw a challenge"))?;
+        let nonce: [u8; NONCE_BYTES] =
+            aws_lc_rs::rand::generate(&aws_lc_rs::rand::SystemRandom::new())
+                .map_err(|_| bad("could not draw a challenge"))?
+                .expose();
         let challenge = DaemonFrame::Challenge {
             protocol: DIRECT_PROTOCOL,
             nonce: URL_SAFE_NO_PAD.encode(nonce),

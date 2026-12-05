@@ -409,3 +409,61 @@ it('names the thread’s model in the chip while a provider waits for its sign-i
   expect(chip().textContent).toContain('claude-opus-5-5');
   expect(chip().textContent).not.toContain('Connect a provider');
 });
+
+it('keeps the model list lazy when the thread model is served or the thread is still provisional', async () => {
+  const freshConfig: Config = {
+    ...defaultConfig,
+    providers: [
+      {
+        id: 'lazy-check',
+        name: 'Lazy Check',
+        api: 'responses',
+        baseUrl: 'https://lazy-check.test/v1',
+        credential: 'none',
+      },
+    ],
+  };
+  await mount('hosted/gpt-5.5', ['model_availability'], freshConfig);
+  expect(backend).toHaveBeenCalledWith('model_availability', { model: 'hosted/gpt-5.5' });
+  expect(backend).not.toHaveBeenCalledWith('models', expect.anything());
+  await act(async () => root.render(null));
+
+  // A provisional thread carrying an unserved placeholder default must not
+  // query availability or eagerly list models before the host confirms its model.
+  vi.mocked(backend).mockClear();
+  const thread: Thread = { ...idleThread('claude-opus-5-5'), provisional: {} };
+  const transcripts = createTranscriptCache(async () => ({
+    threadId: thread.id,
+    items: [],
+    before: null,
+  }));
+  await transcripts.ensure(thread.id);
+  const render = (current: Thread) =>
+    act(async () =>
+      root.render(
+        <DaemonCapabilities value={['model_availability']}>
+          <ThreadChat
+            thread={current}
+            transcripts={transcripts}
+            controlItems={[]}
+            queued={[]}
+            detailsError=""
+            save={vi.fn(async () => current)}
+            fail={fail}
+            config={freshConfig}
+            openPalette={openPalette}
+          />
+        </DaemonCapabilities>,
+      ),
+    );
+  await render(thread);
+  expect(backend).not.toHaveBeenCalledWith('model_availability', expect.anything());
+  expect(backend).not.toHaveBeenCalledWith('models', expect.anything());
+  expect(chip().classList.contains('unavailable')).toBe(false);
+
+  // Once confirmed with the host's served model, availability checks that model
+  // and still keeps the full model catalog lazy.
+  await render({ ...thread, model: 'hosted/gpt-5.5', provisional: undefined });
+  expect(backend).toHaveBeenCalledWith('model_availability', { model: 'hosted/gpt-5.5' });
+  expect(backend).not.toHaveBeenCalledWith('models', expect.anything());
+});

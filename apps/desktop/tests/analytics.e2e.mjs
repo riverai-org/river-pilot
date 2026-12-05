@@ -52,26 +52,38 @@ function seed({ child, parent, calls, searches }) {
       parent,
     );
     const insert = db.prepare('INSERT INTO events(at,thread_id,body) VALUES(?,?,?)');
-    for (const { thread, start, end, input, output } of calls)
-      insert.run(
-        iso(end),
-        thread,
-        JSON.stringify({
-          kind: 'call',
-          threadId: thread,
-          responseId: `resp_${randomUUID()}`,
-          requestedAt: iso(start),
-          startedAt: iso(start + 500),
-          firstItemAt: iso(start + 600),
-          completedAt: iso(end),
-          usage: {
-            input_tokens: input,
-            cached_input_tokens: 0,
-            cache_creation_input_tokens: 0,
-            output_tokens: output,
-          },
-        }),
-      );
+    for (const {
+      thread,
+      start,
+      end,
+      input,
+      output,
+      ttftMs = 600,
+      firstVisibleMs,
+      attempts,
+      routing,
+    } of calls) {
+      const body = {
+        kind: 'call',
+        threadId: thread,
+        responseId: `resp_${randomUUID()}`,
+        requestedAt: iso(start),
+        attemptRequestedAt: iso(start),
+        startedAt: iso(start + Math.floor(ttftMs * 0.8)),
+        firstItemAt: iso(start + ttftMs),
+        completedAt: iso(end),
+        usage: {
+          input_tokens: input,
+          cached_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+          output_tokens: output,
+        },
+      };
+      if (firstVisibleMs !== undefined) body.firstVisibleAt = iso(start + firstVisibleMs);
+      if (attempts !== undefined) body.attempts = attempts;
+      if (routing !== undefined) body.routing = routing;
+      insert.run(iso(end), thread, JSON.stringify(body));
+    }
     for (const { thread, at } of searches)
       insert.run(iso(at), thread, JSON.stringify({ kind: 'webSearch', threadId: thread }));
     db.exec('COMMIT');
@@ -132,9 +144,59 @@ describe('River Pilot analytics', () => {
       child,
       parent: lead,
       calls: [
-        { thread: lead, start: minutes(20), end: minutes(10), input: 5000, output: 1000 },
-        { thread: other, start: minutes(15), end: minutes(12), input: 3000, output: 0 },
-        { thread: child, start: minutes(14), end: minutes(13), input: 1000, output: 0 },
+        {
+          thread: lead,
+          start: minutes(20),
+          end: minutes(10),
+          input: 5000,
+          output: 1000,
+          ttftMs: 650,
+          firstVisibleMs: 1800,
+          attempts: 2,
+          routing: {
+            baseUrl: 'https://gw.example/v1',
+            model: 'claude-opus-4-6',
+            effort: 'high',
+            provider: 'hosted',
+            providerName: 'Hosted Gateway',
+            route: 'gateway',
+            auth: 'session',
+          },
+        },
+        {
+          thread: other,
+          start: minutes(15),
+          end: minutes(12),
+          input: 3000,
+          output: 0,
+          ttftMs: 420,
+          firstVisibleMs: 1100,
+          routing: {
+            baseUrl: 'https://api.anthropic.com/v1',
+            model: 'claude-opus-4-6',
+            effort: 'high',
+            provider: 'anthropic',
+            providerName: 'Anthropic',
+            route: 'direct',
+            auth: 'env',
+          },
+        },
+        {
+          thread: child,
+          start: minutes(14),
+          end: minutes(13),
+          input: 1000,
+          output: 0,
+          ttftMs: 300,
+          routing: {
+            baseUrl: 'https://api.openai.com/v1',
+            model: 'gpt-5.4',
+            provider: 'openai',
+            providerName: 'OpenAI',
+            route: 'direct',
+            auth: 'env',
+          },
+        },
       ],
       searches: [
         ...[19, 17, 16, 11].map((ago) => ({ thread: lead, at: minutes(ago) })),
@@ -172,6 +234,36 @@ describe('River Pilot analytics', () => {
       'input',
       'output',
     ]);
+
+    // Model latency: range bars, auto-disambiguated providers, low-sample badges,
+    // client-side Route/metric switches, and sortable summary table.
+    const latencySection = `${page} section[aria-label="Model latency"]`;
+    await $(`${latencySection} .analytics-latency-row`).waitForExist();
+    assert.notEqual(await stat('median-ttft').getText(), '–');
+    const latencyBarCount = () =>
+      browser.execute(
+        (selector) => document.querySelectorAll(`${selector} button.analytics-latency-row`).length,
+        latencySection,
+      );
+    assert.equal(await latencyBarCount(), 3);
+    const latencyText = await $(latencySection).getText();
+    assert.ok(latencyText.includes('Hosted Gateway'), latencyText);
+    assert.ok(latencyText.includes('Anthropic'), latencyText);
+    assert.equal(await $(`${latencySection} [data-low-sample="true"]`).isExisting(), true);
+    await pick('Route', 'Gateway');
+    assert.equal(await latencyBarCount(), 1);
+    await pick('Route', 'All routes');
+    assert.equal(await latencyBarCount(), 3);
+    await pick('Latency metric', 'First visible');
+    // Child call has no firstVisibleAt, so First visible shows 2 bars + legacy footnote.
+    assert.equal(await latencyBarCount(), 2);
+    await pick('Latency metric', 'TTFT');
+    assert.equal(await latencyBarCount(), 3);
+    await $(`${latencySection} th[data-column="n"] button`).click();
+    assert.equal(
+      await $(`${latencySection} th[data-column="n"]`).getAttribute('aria-sort'),
+      'descending',
+    );
 
     // Web searches: stacked by warp and the threads that searched most.
     // The seeded events bypass the usage counter, so no quota is used.
@@ -242,6 +334,16 @@ describe('River Pilot analytics', () => {
           end: now - 40 * day + 60_000,
           input: 7000,
           output: 0,
+          ttftMs: 510,
+          routing: {
+            baseUrl: 'https://api.openai.com/v1',
+            model: 'archive-model',
+            effort: 'high',
+            provider: 'openai',
+            providerName: 'OpenAI',
+            route: 'direct',
+            auth: 'env',
+          },
         },
       ],
       searches: [],
@@ -275,6 +377,15 @@ describe('River Pilot analytics', () => {
     await browser.waitUntil(async () => (await earlierBars()) > 0, {
       timeoutMsg: 'no token bar before the live window',
     });
+    // The latency trend chart scrolls synchronously with Tokens and surfaces
+    // models recorded only on the loaded historical scrollback page.
+    await browser.waitUntil(
+      async () =>
+        (await $(`${latencySection} ul[aria-label="Latency trend series"]`).getText()).includes(
+          'archive-model',
+        ),
+      { timeoutMsg: 'history-only latency model did not appear after scrollback' },
+    );
     assert.equal(await $('[aria-label="Reported error"]').isExisting(), false);
 
     // A real turn's model call (the fake provider reports 1200 input tokens,

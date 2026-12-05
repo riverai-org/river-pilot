@@ -1873,6 +1873,60 @@ export interface AnalyticsSearchThread {
   last: string;
 }
 
+/** How a provider reached a model (`river_pilot_harness::RouteKind`). */
+export type LatencyRouteKind = 'direct' | 'gateway' | 'local';
+
+/** Sparse logarithmic histogram (`analytics::LogHistogram`). */
+export interface LatencyHistogram {
+  count: number;
+  min: number;
+  max: number;
+  sum: number;
+  bins?: [number, number][];
+}
+
+/** One active `(host, provider, route, model, effort, subagent)` latency cell. */
+export interface LatencyCell {
+  host: string;
+  provider: string;
+  providerName: string;
+  route: LatencyRouteKind;
+  model: string;
+  effort?: string;
+  subagent: boolean;
+  n: number;
+  retried?: number;
+  ttft?: LatencyHistogram;
+  firstVisible?: LatencyHistogram;
+  total?: LatencyHistogram;
+  /** Decode speed in tenths of output tokens/sec (`DECODE_TPS_SCALE = 10`). */
+  decodeTps?: LatencyHistogram;
+}
+
+/** Sparse non-empty per-bucket latency entry referencing `AnalyticsLatency.summary[cell]`. */
+export interface LatencyBucket {
+  bucket: number;
+  cell: number;
+  ttft?: LatencyHistogram;
+  firstVisible?: LatencyHistogram;
+  total?: LatencyHistogram;
+  decodeTps?: LatencyHistogram;
+}
+
+/** Model latency histograms for one analytics window (`analytics::Latency`). */
+export interface AnalyticsLatency {
+  summaryGamma: number;
+  bucketGamma: number;
+  summary?: LatencyCell[];
+  buckets?: LatencyBucket[];
+  /** Included hosts whose build omitted latency analytics. */
+  missing?: string[];
+  /** Eligible window calls lacking a recorded `effort` (legacy rows). */
+  legacyMissingEffort?: number;
+  /** Eligible window calls lacking a recorded `firstVisibleAt` (legacy rows). */
+  legacyMissingVisible?: number;
+}
+
 /** The daemon's `analytics` answer: bucketed series for one window. */
 export interface AnalyticsSeries {
   from: string;
@@ -1905,6 +1959,8 @@ export interface AnalyticsSeries {
     /** Included hosts whose build records no searches. */
     missing?: string[];
   };
+  /** Per-(model, effort, provider, route) latency histograms; omitted by older daemons. */
+  latency?: AnalyticsLatency;
   /**
    * When the counted hosts' first recorded request was made (RFC 3339):
    * how far back the page scrolls. Missing from a host without history.

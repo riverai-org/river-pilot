@@ -1846,18 +1846,30 @@ fn is_link_local(ip: IpAddr) -> bool {
 /// Every address on this machine's interfaces that are up, with the
 /// interface's name.
 #[cfg(unix)]
-fn interfaces() -> Vec<(String, IpAddr)> {
+pub(crate) fn interfaces() -> Vec<(String, IpAddr)> {
+    struct IfAddrs(*mut libc::ifaddrs);
+    impl Drop for IfAddrs {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` came from `getifaddrs` and is freed once.
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+    }
+
     let mut found = Vec::new();
-    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: `getifaddrs` fills `list` with a linked list it allocates,
-    // which `freeifaddrs` frees below; nothing outlives that.
-    if unsafe { libc::getifaddrs(&raw mut list) } != 0 {
+    let mut list = std::mem::MaybeUninit::<*mut libc::ifaddrs>::zeroed();
+    // SAFETY: `getifaddrs` writes the head of its allocated linked list into
+    // `list` on success; `IfAddrs` frees it on drop, and nothing outlives that.
+    if unsafe { libc::getifaddrs(list.as_mut_ptr()) } != 0 {
         return found;
     }
-    let mut cursor = list;
-    while !cursor.is_null() {
-        // SAFETY: `cursor` is a node of the list `getifaddrs` returned.
-        let entry = unsafe { &*cursor };
+    // SAFETY: `list` was zero-initialized and populated by `getifaddrs`.
+    let list = IfAddrs(unsafe { list.assume_init() });
+    let mut cursor = list.0;
+    while let Some(node) = std::ptr::NonNull::new(cursor) {
+        // SAFETY: `node` is a non-null entry in the list owned by `list`.
+        let entry = unsafe { std::ptr::read_unaligned(node.as_ptr()) };
         cursor = entry.ifa_next;
         let up = entry.ifa_flags & (libc::IFF_UP as libc::c_uint) != 0;
         if !up || entry.ifa_addr.is_null() || entry.ifa_name.is_null() {
@@ -1868,30 +1880,32 @@ fn interfaces() -> Vec<(String, IpAddr)> {
             .to_string_lossy()
             .into_owned();
         // SAFETY: `ifa_addr` is non-null and points at a sockaddr whose
-        // family says which struct it is.
-        let family = i32::from(unsafe { (*entry.ifa_addr).sa_family });
+        // `sa_family` says which struct it is.
+        let family =
+            i32::from(unsafe { (&raw const (*entry.ifa_addr).sa_family).read_unaligned() });
         let ip = match family {
             libc::AF_INET => {
                 // SAFETY: an AF_INET sockaddr is a sockaddr_in.
-                let address = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
+                let address =
+                    unsafe { std::ptr::read_unaligned(entry.ifa_addr.cast::<libc::sockaddr_in>()) };
                 IpAddr::from(u32::from_be(address.sin_addr.s_addr).to_be_bytes())
             }
             libc::AF_INET6 => {
                 // SAFETY: an AF_INET6 sockaddr is a sockaddr_in6.
-                let address = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in6) };
+                let address = unsafe {
+                    std::ptr::read_unaligned(entry.ifa_addr.cast::<libc::sockaddr_in6>())
+                };
                 IpAddr::from(address.sin6_addr.s6_addr)
             }
             _ => continue,
         };
         found.push((name, ip));
     }
-    // SAFETY: `list` came from `getifaddrs` and is freed once.
-    unsafe { libc::freeifaddrs(list) };
     found
 }
 
 #[cfg(windows)]
-fn interfaces() -> Vec<(String, IpAddr)> {
+pub(crate) fn interfaces() -> Vec<(String, IpAddr)> {
     use windows_sys::Win32::{
         Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR},
         NetworkManagement::IpHelper::{

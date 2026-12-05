@@ -80,6 +80,7 @@ export function vendorOf(signIn: SignInConfig | undefined): VendorSignIn | undef
 }
 
 let desktopSignIns: Promise<string[]> | undefined;
+let desktopSignInsCache: readonly string[] | undefined;
 
 /**
  * The vendor sign-ins this desktop build has its own commands for
@@ -87,10 +88,15 @@ let desktopSignIns: Promise<string[]> | undefined;
  * where it cannot say.
  */
 export function desktopVendorSignIns(): Promise<string[]> {
-  desktopSignIns ??= invoke<string[]>('vendor_sign_ins').then(
-    (list) => (Array.isArray(list) ? list : []),
-    () => [],
-  );
+  desktopSignIns ??= invoke<string[]>('vendor_sign_ins')
+    .then(
+      (list) => (Array.isArray(list) ? list : []),
+      () => [],
+    )
+    .then((list) => {
+      desktopSignInsCache = list;
+      return list;
+    });
   return desktopSignIns;
 }
 
@@ -100,7 +106,7 @@ export function desktopVendorSignIns(): Promise<string[]> {
  * desktop leaves out, as either may be a build without it.
  */
 export function useDesktopVendorSignIns(): readonly string[] | undefined {
-  const [list, setList] = useState<string[]>();
+  const [list, setList] = useState<readonly string[] | undefined>(desktopSignInsCache);
   useEffect(() => {
     let active = true;
     void desktopVendorSignIns().then((answer) => {
@@ -126,9 +132,9 @@ export function useChatgptOffered(presets: readonly { signIn?: string }[] | unde
 
 /**
  * The OAuth sign-in `account` (crates/core/src/oauth.rs): its status, kept
- * current by `river-pilot-sign-in` events, and its operations.
+ * current by `river-pilot-sign-in` events, and its operations, while `enabled`.
  */
-export function useSignIn(account: string) {
+export function useSignIn(account: string, enabled = true) {
   const status = useCallback(() => invoke<ChatgptStatus>('sign_in_status', { account }), [account]);
   const run = useCallback(
     (operation: Operation, code?: string) =>
@@ -138,7 +144,7 @@ export function useSignIn(account: string) {
       }),
     [account],
   );
-  return useAccount(status, run, 'river-pilot-sign-in');
+  return useAccount(status, run, 'river-pilot-sign-in', enabled);
 }
 
 function useAccount(

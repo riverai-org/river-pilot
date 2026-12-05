@@ -168,7 +168,7 @@ fn free_port() -> Result<u16> {
 /// port 0 can take it between this check and the endpoint's own bind. Where
 /// it starts looking differs from process to process, so tests running at
 /// once seldom look at the same ports.
-fn free_port_below_ephemeral() -> Result<u16> {
+pub(crate) fn free_port_below_ephemeral() -> Result<u16> {
     free_port_in(20_000, 12_000)
 }
 
@@ -189,9 +189,11 @@ fn free_port_in(first: u16, count: u16) -> Result<u16> {
         let Some(reservation) = reserve(port)? else {
             continue;
         };
-        let udp = std::net::UdpSocket::bind(("::", port))
-            .or_else(|_| std::net::UdpSocket::bind(("0.0.0.0", port)));
-        if udp.is_ok() && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        let udp_any = std::net::UdpSocket::bind(("::", port))
+            .or_else(|_| std::net::UdpSocket::bind(("0.0.0.0", port)))
+            .is_ok();
+        let udp_lo = std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok();
+        if udp_any && udp_lo && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
             RESERVED.lock().push(reservation);
             return Ok(port);
         }
