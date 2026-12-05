@@ -8014,3 +8014,203 @@ async fn admit_wakes_immediately_on_unregister_and_never_allows_two_live_links()
     );
     Ok(())
 }
+
+/// A disconnected or mid-reconnect peer whose capabilities are unknown must
+/// fail capability-gated peer calls with a retryable `[link]` error, never
+/// misreport that the peer runs an outdated daemon; once reconnected with the
+/// capability the call succeeds, while a connected peer that truly lacks the
+/// capability still reports the update message.
+#[tokio::test]
+async fn disconnected_or_reconnecting_peer_returns_link_error_for_capability_gated_calls()
+-> Result<()> {
+    struct ReconnectingSession {
+        connected: std::sync::atomic::AtomicBool,
+        state: Mutex<Value>,
+        reply: Mutex<Value>,
+    }
+
+    impl Session for ReconnectingSession {
+        fn request(
+            &self,
+            _request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            let reply = self.reply.lock().clone();
+            Box::pin(async move { Ok(reply) })
+        }
+
+        fn connected(&self) -> bool {
+            self.connected.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn state(&self) -> Value {
+            self.state.lock().clone()
+        }
+
+        fn data_lane(&self) -> bool {
+            true
+        }
+    }
+
+    let (_root, hub) = crate::session_tests::core()?;
+    let session = Arc::new(ReconnectingSession {
+        connected: std::sync::atomic::AtomicBool::new(false),
+        state: Mutex::new(json!({
+            "state": "reconnecting",
+            "host": "vm-test",
+            "attempts": 1,
+            "error": "the connection ended with exit status: 0",
+        })),
+        reply: Mutex::new(json!({
+            "provider": "hosted",
+            "providerName": "Hosted",
+            "model": "gpt-test",
+            "baseUrl": "https://hosted.example/v1",
+            "api": "Responses",
+            "auth": "session:hosted",
+        })),
+    });
+    let peer = Arc::new(Peer::new(
+        "vm-host".into(),
+        "vm-test".into(),
+        session.clone(),
+    ));
+    hub.state.peers.register(peer.clone())?;
+
+    // 1. Disconnected / reconnecting peer: capabilities are unknown -> [link] error, never "from before".
+    assert_eq!(peer.capability(crate::link::REFRESH_MODELS), None);
+    for (cap, method) in [
+        (crate::link::REFRESH_MODELS, "model_route"),
+        (crate::link::REFRESH_MODELS, "models"),
+        (crate::link::MODEL_AVAILABILITY, "model_availability"),
+    ] {
+        let err = crate::peers::backend(
+            &hub,
+            "vm-host",
+            cap,
+            method,
+            json!({"model": "gpt-test", "host": "vm-host"}),
+        )
+        .await
+        .expect_err("disconnected peer must fail");
+        let text = format!("{err:#}");
+        assert!(
+            text.starts_with(crate::link::LINK_ERROR),
+            "{method} while disconnected must return a [link] error, got: {text}"
+        );
+        assert!(
+            !text.contains("from before") && !text.contains("update it"),
+            "{method} while disconnected must not blame an old daemon, got: {text}"
+        );
+    }
+    let search_err = crate::peers::search(&hub, "vm-host", json!({"query": "hello"}))
+        .await
+        .expect_err("disconnected peer search must fail");
+    assert!(
+        format!("{search_err:#}").starts_with(crate::link::LINK_ERROR),
+        "search while disconnected must return a [link] error, got: {search_err:#}"
+    );
+    let exec_err = crate::host_exec::forward(
+        &peer,
+        crate::host_exec::Run {
+            command: "true".into(),
+            stdin: Vec::new(),
+            timeout: Duration::from_secs(5),
+        },
+    )
+    .await
+    .expect_err("disconnected peer host_exec must fail");
+    assert!(
+        format!("{exec_err:#}").starts_with(crate::link::LINK_ERROR),
+        "host_exec while disconnected must return a [link] error, got: {exec_err:#}"
+    );
+
+    // 2. Link-up race window: `connected()` flipped true before `state` has `daemon.capabilities`.
+    session
+        .connected
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(peer.capability(crate::link::REFRESH_MODELS), None);
+    let race_err = crate::peers::backend(
+        &hub,
+        "vm-host",
+        crate::link::REFRESH_MODELS,
+        "model_route",
+        json!({"model": "gpt-test", "host": "vm-host"}),
+    )
+    .await
+    .expect_err("link-up window without capabilities must fail");
+    assert!(
+        format!("{race_err:#}").starts_with(crate::link::LINK_ERROR),
+        "link-up race must return a [link] error, got: {race_err:#}"
+    );
+
+    // Also when state is "connected" but daemon capabilities have not been populated.
+    *session.state.lock() = json!({"state": "connected", "host": "vm-test"});
+    assert_eq!(peer.capability(crate::link::REFRESH_MODELS), None);
+    let no_caps_err = crate::peers::backend(
+        &hub,
+        "vm-host",
+        crate::link::REFRESH_MODELS,
+        "model_route",
+        json!({"model": "gpt-test", "host": "vm-host"}),
+    )
+    .await
+    .expect_err("missing daemon capabilities must fail");
+    assert!(
+        format!("{no_caps_err:#}").starts_with(crate::link::LINK_ERROR),
+        "missing daemon capabilities must return a [link] error, got: {no_caps_err:#}"
+    );
+
+    // 3. Peer reconnects with capabilities -> route succeeds.
+    *session.state.lock() = json!({
+        "state": "connected",
+        "data": "up",
+        "host": "vm-test",
+        "daemon": {
+            "capabilities": [
+                crate::session::HOSTS_CAPABILITY,
+                crate::link::REFRESH_MODELS,
+                crate::link::MODEL_AVAILABILITY,
+            ]
+        }
+    });
+    assert_eq!(peer.capability(crate::link::REFRESH_MODELS), Some(true));
+    let route = crate::peers::backend(
+        &hub,
+        "vm-host",
+        crate::link::REFRESH_MODELS,
+        "model_route",
+        json!({"model": "gpt-test", "host": "vm-host"}),
+    )
+    .await?;
+    assert_eq!(route["provider"], "hosted");
+
+    // 4. Connected peer that genuinely lacks the capability still reports the update error.
+    *session.state.lock() = json!({
+        "state": "connected",
+        "data": "up",
+        "host": "vm-test",
+        "daemon": {
+            "capabilities": [crate::session::HOSTS_CAPABILITY]
+        }
+    });
+    assert_eq!(peer.capability(crate::link::REFRESH_MODELS), Some(false));
+    let old_err = crate::peers::backend(
+        &hub,
+        "vm-host",
+        crate::link::REFRESH_MODELS,
+        "model_route",
+        json!({"model": "gpt-test", "host": "vm-host"}),
+    )
+    .await
+    .expect_err("connected old peer must be refused");
+    let old_text = format!("{old_err:#}");
+    assert!(
+        !old_text.starts_with(crate::link::LINK_ERROR),
+        "connected old peer must not be a link error, got: {old_text}"
+    );
+    assert!(
+        old_text.contains("from before model_route; update it"),
+        "connected old peer must keep the update message, got: {old_text}"
+    );
+    Ok(())
+}

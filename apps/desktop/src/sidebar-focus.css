@@ -129,10 +129,15 @@
   order: 2;
 }
 
-/* The project's name keeps its width; the summary beside it gives way first. */
+/* The project's name uses the full header width when idle; when a summary sits
+   beside it, the name keeps a clear majority while leaving room for counts. */
 .warp-name {
-  flex: 0 0 auto;
-  max-width: 60%;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: none;
+}
+.warp-header:has(.warp-summary:not(:empty)) .warp-name {
+  max-width: 65%;
 }
 .warp-summary {
   flex: 0 1 auto;
@@ -194,7 +199,7 @@
   flex: 0 1 auto;
   field-sizing: content;
   min-width: 2ch;
-  max-width: 60%;
+  max-width: none;
   margin: 0;
   padding: 0;
   border: 0;

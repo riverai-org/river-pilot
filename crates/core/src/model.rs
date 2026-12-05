@@ -412,6 +412,30 @@ pub struct ThreadRetry {
     pub unreachable_since: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limited_since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_busy_scope"
+    )]
+    pub busy_scope: Option<river_pilot_harness::BusyScope>,
+}
+
+/// Accepts unknown future `busyScope` values as `None` so older daemons can
+/// read retry rows written by a newer release during rollback or sync.
+fn deserialize_busy_scope<'de, D>(
+    deserializer: D,
+) -> Result<Option<river_pilot_harness::BusyScope>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    Ok(raw.and_then(|value| match value.as_str() {
+        "account" => Some(river_pilot_harness::BusyScope::Account),
+        "service" => Some(river_pilot_harness::BusyScope::Service),
+        _ => None,
+    }))
 }
 
 /// A failure River Pilot recovers from without a human: the model endpoint at
@@ -905,9 +929,21 @@ pub enum RuntimeEvent {
         /// first stream event, so the gap between them is the prefill wait.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_at: Option<String>,
+        /// When the winning HTTP attempt left the client, excluding any prior
+        /// retry backoff sleep.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_requested_at: Option<String>,
         started_at: String,
         first_item_at: Option<String>,
+        /// When the first visible assistant text delta or tool call arrived on
+        /// the winning attempt (after any leading reasoning/thinking block).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_visible_at: Option<String>,
         completed_at: String,
+        /// Total attempts made before this call succeeded; omitted for
+        /// first-attempt calls (`<= 1`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempts: Option<u32>,
         usage: river_pilot_harness::Usage,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         routing: Option<Box<river_pilot_harness::Routing>>,

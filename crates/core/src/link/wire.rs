@@ -400,6 +400,12 @@ pub const LINKED_SIGN_IN: &str = "linked_sign_in";
 /// output. A window falls back to quoting into the composer for older hosts.
 pub const PAGE_REPLY: &str = "page_reply";
 
+/// A daemon capability: every document read, preview, and watch emission
+/// verifies canonical file paths without following ancestor or leaf symlink
+/// swaps (`files::open_canonical_regular`), so clients may safely scope HTML
+/// preview view state by `Document.path`.
+pub const CANONICAL_DOCUMENT_PATHS: &str = "canonical_document_paths";
+
 /// A daemon capability: it says where each message a window sent stands.
 /// A message the user takes off a thread's queue is named in the `queue`
 /// event's `canceled` (and its `requests` row's outcome is `canceled`),

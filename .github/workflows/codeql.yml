@@ -1,0 +1,178 @@
+name: CodeQL
+
+# Code scanning for River Pilot's languages.
+#
+# Action pins are full-length commit SHAs. Interpreted languages and Rust use
+# `build-mode: none`. Kotlin requires a traced build (`build-mode: manual`)
+# because `build-mode: none` for `java-kotlin` extracts Java only; Android's
+# Kotlin sources compile on Linux with no Android NDK or signing keys. Swift
+# also requires a traced macOS build and runs weekly and on manual dispatch so
+# routine pushes and pull requests stay off hosted macOS runners.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '23 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 90
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    env:
+      # The Rust extractor enables cfg(test) by default. Analyze the production
+      # configuration so test-only fixtures do not produce security alerts.
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: '["-test"]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: actions
+            build-mode: none
+          - language: java-kotlin
+            build-mode: manual
+          - language: javascript-typescript
+            build-mode: none
+          - language: python
+            build-mode: none
+          - language: ruby
+            build-mode: none
+          - language: rust
+            build-mode: none
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 25
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      # Generate the UniFFI Kotlin binding before initializing CodeQL so the
+      # Java/Kotlin tracer only wraps Kotlin compilation, not Cargo.
+      - name: Generate Android Kotlin binding
+        if: matrix.language == 'java-kotlin'
+        working-directory: apps/android
+        run: |
+          rustup show active-toolchain
+          ./gradlew --no-daemon --console=plain :kit:kotlinBinding
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+          trap-caching: false
+
+      - name: Build Android Kotlin sources
+        if: matrix.language == 'java-kotlin'
+        working-directory: apps/android
+        run: ./gradlew --no-daemon --no-build-cache --console=plain :kit:compileKotlin :app:compileDebugKotlin
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:${{ matrix.language }}
+
+  analyze-swift:
+    name: Analyze (swift)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Traced Swift extraction is supported on macOS 26 (not macOS 27+).
+    runs-on: macos-26
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Traced Swift extraction requires Xcode 26 or earlier (not Xcode 27+).
+      - name: Select Xcode 26
+        run: |
+          xcode="$(python3 -c '
+          import glob, os, re, sys
+          apps = glob.glob("/Applications/Xcode_26*.app")
+          if not apps:
+              sys.exit("no Xcode 26 installation found under /Applications")
+          def key(path):
+              name = os.path.basename(path)
+              stable = bool(re.fullmatch(r"Xcode_26(?:\.\d+)*\.app", name))
+              return (stable, [int(n) for n in re.findall(r"\d+", name)])
+          print(max(apps, key=key))
+          ')"
+          sudo xcode-select -s "$xcode/Contents/Developer"
+          xcodebuild -version
+
+      # Restore the iOS sync binding when cached by the iOS workflow; never
+      # save a cache from CodeQL runs (scripts/test_cache_saves.py).
+      - name: Restore the built iOS sync binding
+        id: binding
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            apps/ios/RiverPilotSync/Artifacts
+            apps/ios/RiverPilotSync/Sources
+          key: river-pilot-ios-sync-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/sync/**', 'crates/mobile-ffi/**', 'crates/phone-client/**', 'crates/net/**', 'crates/relay-protocol/**', 'crates/sync-bindgen/**', 'apps/ios/scripts/build-sync.sh', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+
+      - uses: dtolnay/rust-toolchain@59a558e8c538bf4a23bbffa19e5a278b703f2920 # 1.97.1
+        if: steps.binding.outputs.cache-hit != 'true'
+
+      # Build the Rust XCFramework and generated Swift binding before CodeQL
+      # initialization so the Swift tracer only wraps the Xcode build.
+      - name: Build the iOS sync binding
+        if: steps.binding.outputs.cache-hit != 'true'
+        working-directory: apps/ios
+        run: scripts/build-sync.sh
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: swift
+          build-mode: manual
+          trap-caching: false
+
+      - name: Build iOS app for analysis
+        working-directory: apps/ios
+        run: >-
+          xcodebuild build
+          -project RiverPilot.xcodeproj
+          -scheme RiverPilot
+          -configuration Release
+          -destination generic/platform=iOS
+          -derivedDataPath "$RUNNER_TEMP/codeql-ios"
+          -disableAutomaticPackageResolution
+          CODE_SIGNING_ALLOWED=NO
+          CODE_SIGNING_REQUIRED=NO
+          COMPILATION_CACHE_ENABLE_CACHING=NO
+          SWIFT_ENABLE_COMPILE_CACHE=NO
+          SWIFT_USE_INTEGRATED_DRIVER=NO
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:swift

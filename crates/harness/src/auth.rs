@@ -3,7 +3,15 @@
 //! `Authorizer`, which every wire client sends through so a session
 //! credential is refreshed once when the provider rejects it.
 
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -190,6 +198,13 @@ enum Secret {
     Session(SessionCredentials),
 }
 
+/// An HTTP response from [`Authorizer`], paired with when its winning HTTP
+/// send started (after credential resolution and any 401 refresh).
+pub struct SentResponse {
+    pub response: reqwest::Response,
+    pub sent_at: SystemTime,
+}
+
 impl Authorizer {
     /// An authorizer for `endpoint`. A session credential needs HTTPS, except
     /// for a loopback test server.
@@ -277,14 +292,20 @@ impl Authorizer {
 
     /// Sends the request `build` makes with the credential applied. A
     /// session's rejected access token is refreshed and the request sent
-    /// once more. `what` names the request in errors.
+    /// once more. `what` names the request in errors. When `resends` is given,
+    /// each rejected-token resend increments it.
     pub async fn send(
         &self,
         what: &str,
         build: impl Fn() -> reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, RequestError> {
-        self.send_described(build, |error| format!("request to {what} failed: {error}"))
-            .await
+        resends: Option<&AtomicU32>,
+    ) -> Result<SentResponse, RequestError> {
+        self.send_described(
+            build,
+            |error| format!("request to {what} failed: {error}"),
+            resends,
+        )
+        .await
     }
 
     /// `send`, with `describe` wording a request that could not be sent in
@@ -295,11 +316,13 @@ impl Authorizer {
         &self,
         build: impl Fn() -> reqwest::RequestBuilder,
         describe: impl Fn(&reqwest::Error) -> String,
-    ) -> Result<reqwest::Response, RequestError> {
+        resends: Option<&AtomicU32>,
+    ) -> Result<SentResponse, RequestError> {
         let terminal = |error: anyhow::Error| RequestError::Terminal(format!("{error:#}"));
         let mut secret = self.secret(None).await.map_err(terminal)?;
         let mut refreshed = false;
         loop {
+            let sent_at = SystemTime::now();
             let response = self.apply(build(), &secret).send().await.map_err(|error| {
                 let message = describe(&error);
                 RequestError::from_send(error, message, &self.endpoint.base_url)
@@ -315,9 +338,12 @@ impl Authorizer {
                     .await
                     .map_err(|error| terminal(error.context("refreshing a rejected sign-in")))?;
                 refreshed = true;
+                if let Some(resends) = resends {
+                    resends.fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             }
-            return Ok(response);
+            return Ok(SentResponse { response, sent_at });
         }
     }
 
@@ -330,15 +356,17 @@ impl Authorizer {
         &self,
         what: &str,
         build: impl Fn() -> reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, RequestError> {
+    ) -> Result<SentResponse, RequestError> {
         let secret = self
             .secret(None)
             .await
             .map_err(|error| RequestError::Terminal(format!("{error:#}")))?;
-        self.apply(build(), &secret).send().await.map_err(|error| {
+        let sent_at = SystemTime::now();
+        let response = self.apply(build(), &secret).send().await.map_err(|error| {
             let message = format!("request to {what} failed: {error}");
             RequestError::from_send(error, message, &self.endpoint.base_url)
-        })
+        })?;
+        Ok(SentResponse { response, sent_at })
     }
 
     /// `send` for a request that is not retried, such as a model listing:
@@ -348,8 +376,9 @@ impl Authorizer {
         what: &str,
         build: impl Fn() -> reqwest::RequestBuilder,
     ) -> Result<reqwest::Response> {
-        self.send(what, build)
+        self.send(what, build, None)
             .await
+            .map(|sent| sent.response)
             .map_err(|error| anyhow::anyhow!("{error}"))
     }
 }

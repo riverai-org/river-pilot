@@ -488,15 +488,18 @@ pub async fn offer(core: &Core, host: &str, account: &str, explicit: bool) -> Re
         }
         return Ok(());
     }
-    if !peer.session.connected() {
-        if explicit {
-            bail!("{} is offline", peer.name);
+    match peer.capability(link::LINKED_SIGN_IN) {
+        Some(true) => {}
+        Some(false) => {
+            record(Kind::Older, None);
+            return Ok(());
         }
-        return Ok(());
-    }
-    if !peer.runs(link::LINKED_SIGN_IN) {
-        record(Kind::Older, None);
-        return Ok(());
+        None => {
+            if explicit {
+                bail!("{} is offline", peer.name);
+            }
+            return Ok(());
+        }
     }
     retry_revocations(core, &session, account).await;
     session.retry_ends().await;
@@ -871,13 +874,14 @@ pub async fn release(core: &Core, host: &str, account: &str) -> Result<()> {
 }
 
 fn ensure_peer_runs(peer: &Peer) -> Result<()> {
-    if !peer.runs(link::LINKED_SIGN_IN) {
-        bail!(
+    match peer.capability(link::LINKED_SIGN_IN) {
+        Some(true) => Ok(()),
+        Some(false) => bail!(
             "{} runs a River Pilot from before linked sign-in; update it first",
             peer.name
-        );
+        ),
+        None => bail!("{} is offline", peer.name),
     }
-    Ok(())
 }
 
 /// Answers a linked host's `op`. `from` is the host's id, as its link says,

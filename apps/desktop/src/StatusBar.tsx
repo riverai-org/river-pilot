@@ -1,11 +1,13 @@
 import { Fragment, type ReactNode, useEffect, useMemo, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { backend as callBackend, workflow } from './api';
 import { isLinkError } from './linkError';
 import { dismissNotice, useNotice } from './report';
 import type { AttachState } from './HostChip';
 import { HostChip, manageHosts } from './HostChip';
 import { HostsBlock } from './HostsBlock';
-import { fileHost, hostOf, useHosts } from './hosts';
+import { fileHost, hostEpoch, hostOf, hostReady, useHosts } from './hosts';
+import { linkReturns } from './linkEpoch';
 import { useAsksHost } from './model-catalog';
 import { groupLead } from './providerGroups';
 import { StatusLimitsWidget } from './UsageLimits';
@@ -134,6 +136,14 @@ function rememberRoute(key: string, route: ModelRoute) {
     /* storage full or unavailable; the in-memory map still serves this launch */
   }
 }
+function forgetRoute(key: string) {
+  if (!routes.delete(key)) return;
+  try {
+    localStorage.setItem(ROUTES_KEY, JSON.stringify([...routes].slice(-32)));
+  } catch {
+    /* storage full or unavailable; the in-memory map is already updated */
+  }
+}
 
 /** The configured provider a `<provider>/<model>` reference names, if any. */
 export function providerOf(config: Config, model: string): ProviderConfig | undefined {
@@ -190,8 +200,10 @@ const ROUTE_STATES = {
  * The route of a model named without its provider, which only the host can
  * resolve: the first provider that lists it. On a linked host (`host`) every
  * model's route is asked of it: its providers are its own, not `config`'s.
- * Asked again each time that host's link comes up (`up`), so one asked while
- * it was away resolves once it is back.
+ * Asked only while the host's link is ready (`up`), and asked again whenever
+ * the link comes back (`epoch`), its capabilities change (`capabilities`), or
+ * a resync / peer-sync arrives, clearing any stale route error first so a
+ * reconnect or upgrade cannot stay latched on "Route unavailable".
  */
 function useModelRoute(
   config: Config,
@@ -199,29 +211,67 @@ function useModelRoute(
   host?: string,
   up = true,
   active = true,
+  epoch = 0,
+  capabilities = '',
 ): { route?: ModelRoute; error?: string; pending?: boolean } {
   const enabled = active && !!model && (!!host || !providerOf(config, model));
   const key = JSON.stringify(host ? [model, host] : [model, config.providers, enabled]);
-  const [current, setCurrent] = useState<{ key: string; route?: ModelRoute; error?: string }>();
+  const [resync, setResync] = useState(0);
+  // Any link drop, reconnect, capability change, or resync invalidates a prior
+  // route error immediately on render while keeping a valid resolved route.
+  const errorGen = JSON.stringify([up, epoch, capabilities, resync]);
+  const [current, setCurrent] = useState<{
+    key: string;
+    route?: ModelRoute;
+    error?: string;
+    errorGen?: string;
+  }>();
   useEffect(() => {
     if (!enabled) return;
     let disposed = false;
+    const bump = () => {
+      if (!disposed) setResync((count) => count + 1);
+    };
+    const stops = [
+      listen('river-pilot-resync', bump),
+      ...(host
+        ? [
+            listen<{ host?: string } | null>('river-pilot-peer-synced', ({ payload }) => {
+              if (payload?.host === host) bump();
+            }),
+          ]
+        : []),
+    ];
+    for (const stop of stops) void stop.catch(() => {});
+    return () => {
+      disposed = true;
+      for (const stop of stops) void stop.then((unlisten) => unlisten()).catch(() => {});
+    };
+  }, [enabled, host]);
+  useEffect(() => {
+    if (!enabled || !up) return;
+    let disposed = false;
     void callBackend<ModelRoute>('model_route', host ? { model, host } : { model })
       .then((route) => {
+        if (disposed) return;
         rememberRoute(key, route);
-        if (!disposed) setCurrent({ key, route });
+        setCurrent({ key, route });
       })
       .catch((error: unknown) => {
         // A dead link is not a routing failure: keep showing whatever the
         // route was; the status bar's chip already says the host is away.
-        if (!disposed && !isLinkError(error)) setCurrent({ key, error: String(error) });
+        if (!disposed && !isLinkError(error)) {
+          forgetRoute(key);
+          setCurrent({ key, error: String(error), errorGen });
+        }
       });
     return () => {
       disposed = true;
     };
-  }, [enabled, key, model, host, up]);
+  }, [enabled, key, model, host, up, errorGen]);
+  const staleError = current?.error !== undefined && (!up || current.errorGen !== errorGen);
   const value: { route?: ModelRoute; error?: string } =
-    current?.key === key ? current : { route: routes.get(key) };
+    current?.key === key && !staleError ? current : { route: routes.get(key) };
   return enabled ? { ...value, pending: !value.route && !value.error } : {};
 }
 
@@ -289,12 +339,29 @@ export function StatusBar({
   const hosts = useHosts();
   const linkedHost = fileHost(thread, hosts);
   const modelHost = useAsksHost(linkedHost) === true ? linkedHost : undefined;
+  const link = modelHost ? hostOf(thread, hosts) : null;
+  const attachUp =
+    attach.state === 'local' || (attach.state === 'connected' && attach.data !== 'down');
+  const routeUp = modelHost ? attachUp && hostReady(link) : attachUp;
+  const routeEpoch = modelHost ? hostEpoch(modelHost) + linkReturns() : linkReturns();
+  const routeCapabilities =
+    (modelHost
+      ? link?.daemon?.capabilities
+      : attach.state === 'connected'
+        ? attach.daemon?.capabilities
+        : undefined
+    )
+      ?.slice()
+      .sort()
+      .join(',') ?? '';
   const resolution = useModelRoute(
     config,
     model,
     modelHost,
-    hostOf(thread, hosts)?.state === 'connected',
+    routeUp,
     showsBackend || (showsLimits && !linkedHost),
+    routeEpoch,
+    routeCapabilities,
   );
   // Local usage limits reflect this computer's signed-in providers; never
   // match a linked remote host's account ID against this computer's limits.

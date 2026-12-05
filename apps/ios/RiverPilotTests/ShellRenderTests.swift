@@ -115,6 +115,7 @@ struct ShellRenderTests {
             VStack(alignment: .leading, spacing: 14) {
                 PullRequestStrip(pr: draft)
                 PullRequestStrip(pr: approved)
+                UserBubble(text: "Use the staging key instead.", note: "Joining turn")
                 UserBubble(text: "The March export is a few cents off the ledger. Find out why and fix it.", note: "Queued")
                 WorkLine(summary: WorkSummary(items: items), live: false)
                 MarkdownView(text: "The export rounds each line and then adds them up; the ledger adds first and rounds once.")

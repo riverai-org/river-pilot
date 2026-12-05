@@ -168,7 +168,6 @@ export type WorkspaceTab =
         | 'work'
         | 'changes'
         | 'plans'
-        | 'briefs'
         | 'instructions'
         | 'scratchpad'
         | 'daily'
@@ -179,10 +178,21 @@ export type WorkspaceTab =
     }
   | {
       id: string;
+      kind: 'briefs';
+      /** When set, shows this brief in-place inside the Briefs tab (Gmail-style) instead of the list. */
+      briefId?: string;
+      briefThreadId?: string;
+      /** Originating filtered/sorted brief IDs for Prev/Next cycling; omitted from localStorage. */
+      briefOrder?: readonly string[];
+    }
+  | {
+      id: string;
       kind: 'plan';
       threadId: string;
       artifactId: string;
       artifactKind?: Artifact['kind'];
+      /** Originating filtered/sorted brief IDs for Prev/Next cycling; omitted from localStorage. */
+      briefOrder?: readonly string[];
     }
   | { id: string; kind: 'new-plan'; threadId: string }
   | {
@@ -350,13 +360,15 @@ export function openTab(state: WorkspaceState, tab: WorkspaceTab): WorkspaceStat
       ? state.tabs.map((item) =>
           // A browser tab's page has moved on since any copy of the tab was taken, such as
           // the one a history entry holds: the open tab's own address and title stand.
+          // A briefs tab replaces cleanly so returning to `{ id: 'briefs', kind: 'briefs' }`
+          // clears any in-place `briefId`.
           item.id !== tab.id
             ? item
             : item.kind === 'browser'
               ? item
-              : item.kind === tab.kind
-                ? { ...item, ...tab }
-                : tab,
+              : item.kind === 'briefs' || item.kind !== tab.kind
+                ? tab
+                : { ...item, ...tab },
         )
       : [...state.tabs, tab],
     active: tab.id,

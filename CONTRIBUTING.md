@@ -28,7 +28,7 @@ If you are building a fork or preparing an invited pull request:
 - [docs/building.md](docs/building.md) covers prerequisites, build commands, and
   test suites.
 - [AGENTS.md](AGENTS.md) holds the project's engineering rules (responsiveness,
-  errors, telemetry, testing).
+  errors, privacy, testing).
 - Keep secrets and credentials out of commits and test fixtures (CI runs gitleaks).
 - New files are covered by [REUSE.toml](REUSE.toml) as Apache-2.0; any code or
   assets adapted from elsewhere need their own annotation in `REUSE.toml` and

@@ -463,6 +463,8 @@ fn fixtures(store: &Store) -> Result<Vec<(&'static str, Value)>> {
                         reason: "model gateway 502".into(),
                         unreachable_since: None,
                         rate_limited_since: None,
+                        provider: None,
+                        busy_scope: None,
                     }),
                     discarded: vec!["a2".into()],
                 }

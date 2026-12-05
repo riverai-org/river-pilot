@@ -14,10 +14,11 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use parking_lot::{Mutex, RwLock};
 use river_pilot_harness::{
     ChatClient, HttpClient, InteractionsClient, MessagesClient, ResponsesClient, RetryPolicy,
-    SessionAuth,
+    SessionAuth, SharedBackoff,
     dialect::Dialect,
     responses::{
-        Completion, EventSink, ModelEntry, Request, RequestError, SHARING_REQUIRED, TERMS_REQUIRED,
+        CLIENT_REQUIRED, Completion, EventSink, ModelEntry, Request, RequestError,
+        SHARING_REQUIRED, StreamEvent, TERMS_REQUIRED,
     },
     tools::BoxFuture,
 };
@@ -261,9 +262,333 @@ pub struct CatalogState {
     /// takes.
     flights: Mutex<Vec<Flight>>,
     flight_ids: AtomicU64,
+    /// Explicit per-account / per-provider epochs and shared backoff gates.
+    /// Shared with `EpochSession` so active retries check the current epoch
+    /// in memory without secret I/O.
+    ///
+    /// Canonical lock order (strictly acyclic):
+    /// - `State::notices_publisher` -> `State::notices`
+    /// - `CatalogState::account_epochs` -> `State::notices` -> `SharedBackoff`
+    /// - `CatalogState::account_epochs` -> driver session locks (`sign_ins` / `chatgpt`)
+    account_epochs: Arc<Mutex<HashMap<String, AccountEpochEntry>>>,
     /// How many callers joined a listing in flight, for tests.
     #[cfg(test)]
     joined: std::sync::atomic::AtomicUsize,
+}
+
+/// Driver-reported in-memory session revision for OAuth and ChatGPT accounts,
+/// used to detect real credential changes (sign-in, sign-out, switch, re-auth)
+/// without bumping on routine token refreshes or unrelated error text updates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SourceRevision {
+    pub generation: u64,
+    pub signed_in: bool,
+    pub requires_reauth: bool,
+    pub account_id: Option<String>,
+}
+
+struct AccountEpochEntry {
+    epoch: u64,
+    backoff: Arc<SharedBackoff>,
+    source: Option<SourceRevision>,
+}
+
+impl AccountEpochEntry {
+    fn new() -> Self {
+        Self {
+            epoch: 1,
+            backoff: Arc::new(SharedBackoff::new()),
+            source: None,
+        }
+    }
+}
+
+impl CatalogState {
+    /// Captures the current explicit epoch and shared backoff gate for
+    /// `scope_key` in memory (never reads secrets).
+    pub(crate) fn account_epoch_and_backoff(&self, scope_key: &str) -> (u64, Arc<SharedBackoff>) {
+        let mut entries = self.account_epochs.lock();
+        let entry = entries
+            .entry(scope_key.to_owned())
+            .or_insert_with(AccountEpochEntry::new);
+        (entry.epoch, entry.backoff.clone())
+    }
+
+    pub(crate) fn current_epoch(&self, scope_key: &str) -> u64 {
+        self.account_epochs
+            .lock()
+            .get(scope_key)
+            .map_or(1, |entry| entry.epoch)
+    }
+
+    /// Read-only busy check for background polls (such as usage-limit meters)
+    /// that must not allocate entries.
+    pub(crate) fn is_backoff_busy(&self, scope_key: &str) -> bool {
+        self.account_epochs
+            .lock()
+            .get(scope_key)
+            .is_some_and(|entry| entry.backoff.is_busy())
+    }
+
+    /// Records the initial driver revision for `scope_key` if not yet seeded,
+    /// without bumping its epoch.
+    pub(crate) fn seed_source_revision(&self, scope_key: &str, rev: SourceRevision) {
+        let mut entries = self.account_epochs.lock();
+        let entry = entries
+            .entry(scope_key.to_owned())
+            .or_insert_with(AccountEpochEntry::new);
+        if entry.source.is_none() {
+            entry.source = Some(rev);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_backoff(&self, scope_key: &str, backoff: Arc<SharedBackoff>) {
+        let mut entries = self.account_epochs.lock();
+        let entry = entries
+            .entry(scope_key.to_owned())
+            .or_insert_with(AccountEpochEntry::new);
+        entry.backoff = backoff;
+    }
+}
+
+/// Scope key for a session-backed account (`"session:<account>"`).
+pub(crate) fn session_scope_key(account: &str) -> String {
+    format!("session:{account}")
+}
+
+fn provider_scope_key(provider: &Provider) -> String {
+    match provider.account() {
+        Some(account) => session_scope_key(account),
+        None => format!("provider:{}", provider.id),
+    }
+}
+
+/// Atomically advances `scope_key`'s explicit epoch, replaces its shared
+/// backoff gate with a fresh one, and withdraws any status notice for
+/// `notice_tag` under the canonical `account_epochs -> notices` lock order.
+pub(crate) fn reset_account_state(core: &Core, scope_key: &str, notice_tag: &str) -> u64 {
+    let (new_epoch, withdrew) = {
+        let mut entries = core.state.catalog.account_epochs.lock();
+        let entry = entries
+            .entry(scope_key.to_owned())
+            .or_insert_with(AccountEpochEntry::new);
+        entry.epoch = entry.epoch.saturating_add(1);
+        entry.backoff = Arc::new(SharedBackoff::new());
+        let mut notices = core.state.notices.lock();
+        let before = notices.len();
+        notices.retain(|notice| notice.account.as_deref() != Some(notice_tag));
+        (entry.epoch, notices.len() != before)
+    };
+    if withdrew {
+        crate::errors::emit_notices(core);
+    }
+    new_epoch
+}
+
+/// Explicit in-daemon credential-change event for session account `account`
+/// (API key added, replaced, or removed in settings).
+pub(crate) fn credential_changed(core: &Core, account: &str) -> u64 {
+    reset_account_state(
+        core,
+        &session_scope_key(account),
+        &status_notice_account_for(account),
+    )
+}
+
+/// Explicit in-daemon credential-change event for a standalone non-session
+/// provider (`provider:<id>`).
+pub(crate) fn provider_credential_changed(core: &Core, provider_id: &str) -> u64 {
+    reset_account_state(
+        core,
+        &format!("provider:{provider_id}"),
+        &format!("status:provider:{provider_id}"),
+    )
+}
+
+/// Advances `account`'s explicit epoch and atomically resets its backoff gate
+/// and status notices if and only if its driver-reported `SourceRevision`
+/// moved forward (strictly monotonic on `generation`, ignoring any delayed
+/// callback with `rev.generation < prev.generation` or equal revision).
+///
+/// `read_rev` runs under `account_epochs` so overlapping driver notifications
+/// observe the latest in-memory session state in lock order (`account_epochs`
+/// -> driver session lock, zero secret or disk I/O).
+pub(crate) fn sync_session_source(
+    core: &Core,
+    account: &str,
+    read_rev: impl FnOnce() -> SourceRevision,
+) {
+    let scope_key = session_scope_key(account);
+    let notice_tag = status_notice_account_for(account);
+    let withdrew = {
+        let mut entries = core.state.catalog.account_epochs.lock();
+        let rev = read_rev();
+        let entry = entries
+            .entry(scope_key)
+            .or_insert_with(AccountEpochEntry::new);
+        if let Some(prev) = entry.source.as_ref()
+            && (rev.generation < prev.generation || *prev == rev)
+        {
+            return;
+        }
+        entry.source = Some(rev);
+        entry.epoch = entry.epoch.saturating_add(1);
+        entry.backoff = Arc::new(SharedBackoff::new());
+        let mut notices = core.state.notices.lock();
+        let before = notices.len();
+        notices.retain(|notice| notice.account.as_deref() != Some(notice_tag.as_str()));
+        notices.len() != before
+    };
+    if withdrew {
+        crate::errors::emit_notices(core);
+    }
+}
+
+/// Publishes `notice` only if `scope_key`'s explicit epoch is still
+/// `expected_epoch` (and, when `refusal` is provided for a refusal/pause
+/// notice, that specific `refusal_generation` is still active and neither
+/// recovered nor superseded by a newer refusal), checked atomically under
+/// the canonical `account_epochs -> notices -> SharedBackoff` lock order.
+fn show_status_notice_for_epoch(
+    core: &Core,
+    scope_key: &str,
+    expected_epoch: u64,
+    refusal: Option<(&SharedBackoff, Option<u64>)>,
+    notice: crate::errors::Notice,
+) {
+    {
+        let entries = core.state.catalog.account_epochs.lock();
+        let current_epoch = entries.get(scope_key).map_or(1, |entry| entry.epoch);
+        if current_epoch != expected_epoch {
+            return;
+        }
+        let mut notices = core.state.notices.lock();
+        if let Some((backoff, refusal_generation)) = refusal {
+            let still_current = match refusal_generation {
+                Some(generation) => backoff.is_refusal_current(generation),
+                None => backoff.has_unrecovered_refusal(),
+            };
+            if !still_current {
+                return;
+            }
+        }
+        crate::errors::insert_notice_locked(&mut notices, notice);
+    }
+    crate::errors::emit_notices(core);
+}
+
+/// Withdraws any status notice for `notice_tag` only if `scope_key`'s explicit
+/// epoch is still `expected_epoch` and `backoff` has no unrecovered refusal,
+/// checked atomically under `account_epochs -> notices -> backoff`.
+fn withdraw_status_notice_for_epoch(
+    core: &Core,
+    scope_key: &str,
+    expected_epoch: u64,
+    notice_tag: &str,
+    backoff: &SharedBackoff,
+) {
+    let withdrew = {
+        let entries = core.state.catalog.account_epochs.lock();
+        let current_epoch = entries.get(scope_key).map_or(1, |entry| entry.epoch);
+        if current_epoch != expected_epoch {
+            return;
+        }
+        let mut notices = core.state.notices.lock();
+        if !notices
+            .iter()
+            .any(|notice| notice.account.as_deref() == Some(notice_tag))
+        {
+            return;
+        }
+        if backoff.has_unrecovered_refusal() {
+            return;
+        }
+        notices.retain(|notice| notice.account.as_deref() != Some(notice_tag));
+        true
+    };
+    if withdrew {
+        crate::errors::emit_notices(core);
+    }
+}
+
+/// Builds the epoch-pinned `SessionAuth` for `provider`. For pinned accounts
+/// (such as saved API keys), reads the secret strictly OUTSIDE every lock and
+/// strictly AFTER the caller has captured `expected_epoch` so an old secret
+/// can never pair with a newer epoch.
+fn scoped_session(
+    state: &State,
+    provider: &Provider,
+    scope_key: &str,
+    expected_epoch: u64,
+) -> Option<Arc<dyn SessionAuth>> {
+    let account_name = provider.account()?;
+    let account = state.catalog.accounts.get(account_name)?;
+    let label = account.label();
+    let inner: Arc<dyn SessionAuth> = if account.pins() {
+        account
+            .clone()
+            .pinned()
+            .map(|(pinned, _)| pinned)
+            .unwrap_or(account)
+    } else {
+        account
+    };
+    Some(Arc::new(EpochSession {
+        inner,
+        label,
+        account_epochs: state.catalog.account_epochs.clone(),
+        scope_key: scope_key.to_owned(),
+        expected_epoch,
+    }))
+}
+
+/// Pins a session's `SessionAuth` to the explicit `AccountEpoch` captured when
+/// its client and `SharedBackoff` were bound so mid-backoff sign-out, account
+/// switch, or API-key replacement stops retries immediately in memory without
+/// reading secrets under any lock.
+struct EpochSession {
+    inner: Arc<dyn SessionAuth>,
+    label: String,
+    account_epochs: Arc<Mutex<HashMap<String, AccountEpochEntry>>>,
+    scope_key: String,
+    expected_epoch: u64,
+}
+
+impl SessionAuth for EpochSession {
+    fn credentials<'a>(
+        &'a self,
+        rejected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<river_pilot_harness::SessionCredentials>> {
+        Box::pin(async move {
+            let current = || {
+                self.account_epochs
+                    .lock()
+                    .get(&self.scope_key)
+                    .map_or(1, |entry| entry.epoch)
+            };
+            anyhow::ensure!(
+                current() == self.expected_epoch,
+                "{} sign-in changed; send the thread a message to retry",
+                self.label
+            );
+            let credentials = self.inner.credentials(rejected).await?;
+            anyhow::ensure!(
+                current() == self.expected_epoch,
+                "{} sign-in changed; send the thread a message to retry",
+                self.label
+            );
+            Ok(credentials)
+        })
+    }
+
+    fn rejected(&self, status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
+        self.inner.rejected(status, headers)
+    }
+
+    fn conversation_headers(&self, key: &str) -> Vec<(String, String)> {
+        self.inner.conversation_headers(key)
+    }
 }
 
 /// A listing's result once it ends, for every caller that awaits it.
@@ -1796,7 +2121,11 @@ struct CachedClient {
     route: Route,
     retry: RetryPolicy,
     settings: WindowOverride,
-    session: Option<Arc<dyn SessionAuth>>,
+    raw_session: Option<Arc<dyn SessionAuth>>,
+    scope_key: String,
+    epoch: u64,
+    provider_name: String,
+    backoff: Arc<SharedBackoff>,
     client: Arc<dyn ResponsesClient>,
 }
 
@@ -1806,6 +2135,22 @@ fn same_session(left: &Option<Arc<dyn SessionAuth>>, right: &Option<Arc<dyn Sess
         (None, None) => true,
         _ => false,
     }
+}
+
+struct ResolvedClient {
+    client: Arc<dyn ResponsesClient>,
+    route: Route,
+    settings: WindowOverride,
+    backoff: Arc<SharedBackoff>,
+    scope_key: String,
+    epoch: u64,
+}
+
+fn provider_endpoint_matches(left: &Provider, right: &Provider) -> bool {
+    left.api == right.api
+        && left.base_url == right.base_url
+        && left.auth == right.auth
+        && left.credential == right.credential
 }
 
 impl RoutedClient {
@@ -1831,13 +2176,54 @@ impl RoutedClient {
         self
     }
 
-    async fn client(
-        &self,
-        model: &str,
-    ) -> Result<(Arc<dyn ResponsesClient>, Route, WindowOverride)> {
+    fn client_for(&self, mut route: Route, model: &str) -> Result<ResolvedClient> {
         let state = &self.core.state;
-        let mut route = route(state, model).await?;
-        let config = state.config.lock().clone();
+        // Re-verify the live `state.config` entry matches `route.provider`
+        // (for both standalone and session/saved-key providers) both before
+        // and after capturing `(epoch, backoff)` so an endpoint/credential
+        // edit between `route()` and `client_for()` never pairs an old URL
+        // with the replacement endpoint's epoch or backoff gate.
+        let (config, scope_key, epoch, backoff) = {
+            let mut attempt = 0;
+            loop {
+                let config = state.config.lock().clone();
+                let live = config
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == route.provider.id)
+                    .with_context(|| {
+                        format!("Provider {} is no longer configured", route.provider.id)
+                    })?;
+                if !provider_endpoint_matches(&route.provider, live) {
+                    route.provider = live.clone();
+                    route.dialect = route
+                        .provider
+                        .dialect_for(&route.model, route.owned_by.as_deref());
+                }
+                let scope_key = provider_scope_key(&route.provider);
+                // Capture `(epoch, backoff)` BEFORE reading any pinned secret
+                // so a concurrent key replacement can never pair an older
+                // secret with a newer epoch.
+                let (epoch, backoff) = state.catalog.account_epoch_and_backoff(&scope_key);
+                let unchanged = state
+                    .config
+                    .lock()
+                    .providers
+                    .iter()
+                    .find(|provider| provider.id == route.provider.id)
+                    .is_some_and(|live| provider_endpoint_matches(&route.provider, live));
+                if !unchanged {
+                    attempt += 1;
+                    anyhow::ensure!(
+                        attempt < 4,
+                        "Provider {} configuration changed repeatedly while starting the request",
+                        route.provider.id
+                    );
+                    continue;
+                }
+                break (config, scope_key, epoch, backoff);
+            }
+        };
         let settings = config
             .model_info(model)
             .windows
@@ -1852,43 +2238,81 @@ impl RoutedClient {
             unreachable_window: config.harness.connect_retry_window(),
             ..RetryPolicy::default()
         };
-        let session = state.catalog.accounts.session(&route.provider);
-        let mut cached = self.cached.lock();
-        if let Some(entry) = cached.as_ref()
-            && entry.route == route
-            && entry.retry == retry
-            && entry.settings == settings
-            && same_session(&entry.session, &session)
+        let raw_session = state.catalog.accounts.session(&route.provider);
+        let provider_name = self.group_name(&route.provider);
         {
-            return Ok((entry.client.clone(), route, settings));
+            let cached = self.cached.lock();
+            if let Some(entry) = cached.as_ref()
+                && entry.route == route
+                && entry.retry == retry
+                && entry.settings == settings
+                && same_session(&entry.raw_session, &raw_session)
+                && entry.scope_key == scope_key
+                && entry.epoch == epoch
+                && Arc::ptr_eq(&entry.backoff, &backoff)
+                && entry.provider_name == provider_name
+            {
+                return Ok(ResolvedClient {
+                    client: entry.client.clone(),
+                    route,
+                    settings,
+                    backoff,
+                    scope_key,
+                    epoch,
+                });
+            }
         }
-        let client = wire_client(
+        let session = scoped_session(state, &route.provider, &scope_key, epoch);
+        let client = wire_client_with(
             &route.provider,
             route.dialect.clone(),
             retry.clone(),
             settings.header.as_deref(),
-            session.clone(),
-        )?;
-        *cached = Some(CachedClient {
-            route: route.clone(),
-            retry,
-            settings: settings.clone(),
             session,
-            client: client.clone(),
-        });
-        Ok((client, route, settings))
+            Some(backoff.clone()),
+            Some(provider_name.clone()),
+        )?;
+        {
+            let mut cached = self.cached.lock();
+            if state.catalog.current_epoch(&scope_key) == epoch {
+                *cached = Some(CachedClient {
+                    route: route.clone(),
+                    retry,
+                    settings: settings.clone(),
+                    raw_session,
+                    scope_key: scope_key.clone(),
+                    epoch,
+                    provider_name,
+                    backoff: backoff.clone(),
+                    client: client.clone(),
+                });
+            }
+        }
+        Ok(ResolvedClient {
+            client,
+            route,
+            settings,
+            backoff,
+            scope_key,
+            epoch,
+        })
+    }
+
+    /// The provider group's id and display name (`provider::group_leads`), so
+    /// the providers one sign-in adds (one per wire API) read as one in
+    /// Settings, the model picker, and latency analytics.
+    fn group_identity(&self, provider: &Provider) -> (String, String) {
+        let config = self.core.state.config.lock();
+        let leads = crate::provider::group_leads(&config.providers);
+        let lead = leads.get(provider.id.as_str()).copied().unwrap_or(provider);
+        (lead.id.clone(), lead.display_name().to_owned())
     }
 
     /// What Settings and the model picker call `provider`: its group's name
     /// (`provider::group_leads`), so a card about one of the providers one
     /// sign-in adds names them as the user knows them.
     fn group_name(&self, provider: &Provider) -> String {
-        let config = self.core.state.config.lock();
-        let leads = crate::provider::group_leads(&config.providers);
-        leads
-            .get(provider.id.as_str())
-            .map_or(provider.display_name(), |lead| lead.display_name())
-            .to_owned()
+        self.group_identity(provider).1
     }
 }
 
@@ -1902,7 +2326,7 @@ impl ResponsesClient for RoutedClient {
         sink: EventSink,
     ) -> BoxFuture<'a, Result<Completion>> {
         Box::pin(async move {
-            let (client, route, settings) = self.client(&request.model).await?;
+            let route = route(&self.core.state, &request.model).await?;
             let accounts = &self.core.state.catalog.accounts;
             accounts.try_recover(&route.provider, false).await;
             if let Err(error) = accounts.require_ready(&route.provider) {
@@ -1923,30 +2347,105 @@ impl ResponsesClient for RoutedClient {
             if let Some(name) = route.provider.account() {
                 crate::errors::withdraw_account(&self.core, name);
             }
+            let ResolvedClient {
+                client,
+                route,
+                settings,
+                backoff,
+                scope_key,
+                epoch,
+            } = self.client_for(route, &request.model)?;
             let request = routed_request(
                 request,
                 settings.model_id.unwrap_or(route.model.clone()),
                 &route.dialect,
             );
-            let result = client.stream(&request, sink).await;
-            if self.notify
-                && let Err(error) = &result
-            {
-                if let Some(RequestError::Refused { code, message, url }) = error.downcast_ref() {
-                    crate::errors::show(
+            let (provider_id, provider_name) = self.group_identity(&route.provider);
+            let routed_provider = route.provider.clone();
+            let (inner_tx, mut inner_rx) = mpsc::channel(64);
+            let forward = async move {
+                while let Some(mut event) = inner_rx.recv().await {
+                    if let StreamEvent::Answered(routing) = &mut event {
+                        routing.provider = Some(provider_id.clone());
+                        routing.provider_name = Some(provider_name.clone());
+                        routing.route =
+                            Some(crate::provider::classify_route(&routed_provider, routing));
+                    }
+                    if sink.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let (result, ()) = tokio::join!(client.stream(&request, inner_tx), forward);
+            let provider = self.group_name(&route.provider);
+            match &result {
+                Ok(_) => {
+                    withdraw_status_notice_for_epoch(
                         &self.core,
-                        refusal_card(
-                            &self.group_name(&route.provider),
-                            &route.provider,
-                            code,
-                            message,
-                            url.as_deref(),
-                        ),
+                        &scope_key,
+                        epoch,
+                        &status_notice_account(&route.provider),
+                        &backoff,
                     );
-                } else if let Some(RequestError::Terminal(detail)) = error.downcast_ref()
-                    && let Some(card) = limit_card(&self.group_name(&route.provider), detail)
-                {
-                    crate::errors::show(&self.core, card);
+                }
+                Err(error) => {
+                    if let Some(RequestError::Paused {
+                        message,
+                        refusal_generation,
+                    }) = error.downcast_ref()
+                    {
+                        if self.notify {
+                            show_status_notice_for_epoch(
+                                &self.core,
+                                &scope_key,
+                                epoch,
+                                Some((&backoff, *refusal_generation)),
+                                paused_card(&provider, &route.provider, message),
+                            );
+                        }
+                        return Err(RequestError::Paused {
+                            message: paused_message(&provider, message),
+                            refusal_generation: *refusal_generation,
+                        }
+                        .into());
+                    }
+                    if let Some(RequestError::Refused {
+                        code,
+                        message,
+                        url,
+                        refusal_generation,
+                    }) = error.downcast_ref()
+                    {
+                        if self.notify {
+                            show_status_notice_for_epoch(
+                                &self.core,
+                                &scope_key,
+                                epoch,
+                                Some((&backoff, *refusal_generation)),
+                                refusal_card(
+                                    &provider,
+                                    &route.provider,
+                                    code,
+                                    message,
+                                    url.as_deref(),
+                                ),
+                            );
+                        }
+                        if code == CLIENT_REQUIRED {
+                            return Err(RequestError::Refused {
+                                code: code.clone(),
+                                message: client_required_message(&provider, message),
+                                url: url.clone(),
+                                refusal_generation: *refusal_generation,
+                            }
+                            .into());
+                        }
+                    } else if self.notify
+                        && let Some(RequestError::Terminal(detail)) = error.downcast_ref()
+                        && let Some(card) = limit_card(&provider, detail)
+                    {
+                        show_status_notice_for_epoch(&self.core, &scope_key, epoch, None, card);
+                    }
                 }
             }
             result
@@ -2000,6 +2499,7 @@ fn sign_in_notice(
 
 /// The client for `provider`'s wire API, reading `dialect`, with the
 /// signed-in account a `session:` credential names.
+#[cfg(test)]
 pub(crate) fn wire_client(
     provider: &Provider,
     dialect: Dialect,
@@ -2007,31 +2507,51 @@ pub(crate) fn wire_client(
     header: Option<&str>,
     session: Option<Arc<dyn SessionAuth>>,
 ) -> Result<Arc<dyn ResponsesClient>> {
+    wire_client_with(provider, dialect, retry, header, session, None, None)
+}
+
+fn wire_client_with(
+    provider: &Provider,
+    dialect: Dialect,
+    retry: RetryPolicy,
+    header: Option<&str>,
+    session: Option<Arc<dyn SessionAuth>>,
+    backoff: Option<Arc<SharedBackoff>>,
+    provider_name: Option<String>,
+) -> Result<Arc<dyn ResponsesClient>> {
     let endpoint = provider.endpoint();
     Ok(match provider.api {
         Api::Responses => Arc::new(
             HttpClient::new(endpoint, retry)?
                 .with_header(header)?
                 .with_dialect(dialect)
-                .with_session(session),
+                .with_session(session)
+                .with_backoff(backoff)
+                .with_provider_name(provider_name),
         ),
         Api::Messages => Arc::new(
             MessagesClient::new(endpoint, retry)?
                 .with_header(header)?
                 .with_dialect(dialect)?
-                .with_session(session),
+                .with_session(session)
+                .with_backoff(backoff)
+                .with_provider_name(provider_name),
         ),
         Api::Interactions => Arc::new(
             InteractionsClient::new(endpoint, retry)?
                 .with_header(header)?
                 .with_dialect(dialect)
-                .with_session(session),
+                .with_session(session)
+                .with_backoff(backoff)
+                .with_provider_name(provider_name),
         ),
         Api::Chat => Arc::new(
             ChatClient::new(endpoint, retry)?
                 .with_header(header)?
                 .with_dialect(dialect)
-                .with_session(session),
+                .with_session(session)
+                .with_backoff(backoff)
+                .with_provider_name(provider_name),
         ),
     })
 }
@@ -2078,11 +2598,22 @@ fn refusal_card(
     let url = url
         .filter(|url| crate::sharing::https(url))
         .filter(|_| sharing.is_none());
+    let account = (!matches!(
+        code,
+        river_pilot_harness::responses::USAGE_REFUSAL
+            | "not_allowed"
+            | "staff_check_failed"
+            | SHARING_REQUIRED
+            | TERMS_REQUIRED
+    ))
+    .then(|| status_notice_account(provider));
     crate::errors::Notice {
         url: url.map(str::to_owned),
         url_label: (code == TERMS_REQUIRED && url.is_some()).then(|| "Read the terms".to_owned()),
         sharing: sharing.map(str::to_owned),
         sign_in: sign_in.map(str::to_owned),
+        open_update: code == CLIENT_REQUIRED,
+        account,
         ..crate::errors::Notice::new(&title, &text)
     }
 }
@@ -2154,12 +2685,122 @@ fn refusal(
                 ),
             )
         }
-        _ => (
-            format!("Your {provider} account is blocked"),
-            format!(
-                "{provider} refuses requests from your account. Ask its administrators to unblock it."
-            ),
-        ),
+        CLIENT_REQUIRED => {
+            let lead = said_or(
+                said,
+                format!("This River Pilot build isn't accepted by {provider}."),
+            );
+            let text = if lead.to_ascii_lowercase().contains("update") {
+                format!("{lead} Then send the thread a message to retry.")
+            } else {
+                format!("{lead} Update River Pilot, then send the thread a message to retry.")
+            };
+            (client_required_title(provider), text)
+        }
+        "blocked" => {
+            let lead = said_or(
+                said,
+                format!("{provider} refuses requests from your account."),
+            );
+            let text = if lead.to_ascii_lowercase().contains("support") {
+                lead
+            } else {
+                format!("{lead} Contact {provider} support if you think this is a mistake.")
+            };
+            (blocked_title(provider), text)
+        }
+        _ => {
+            let lead = said_or(said, format!("{provider} refused the request."));
+            let lower = lead.to_ascii_lowercase();
+            let text = if lower.contains("support") || lower.contains("administrator") {
+                lead
+            } else {
+                format!("{lead} Contact {provider} support if you think this is a mistake.")
+            };
+            (refused_title(provider), text)
+        }
+    }
+}
+
+/// Scoped `Notice.account` tag for one signed-in account's pause/refusal status
+/// cards so each account holds at most one status card via `errors::show` and
+/// clears it via `errors::withdraw_account` without colliding with sign-in
+/// readiness withdrawals (`withdraw_account(core, account)`).
+pub(crate) fn status_notice_account_for(account: &str) -> String {
+    format!("status:{account}")
+}
+
+fn status_notice_account(provider: &Provider) -> String {
+    match provider.account() {
+        Some(name) => status_notice_account_for(name),
+        None => format!("status:provider:{}", provider.id),
+    }
+}
+
+fn paused_title(provider: &str) -> String {
+    format!("{provider} inference is paused")
+}
+
+fn blocked_title(provider: &str) -> String {
+    format!("Your {provider} account is blocked")
+}
+
+fn refused_title(provider: &str) -> String {
+    format!("{provider} refused the request")
+}
+
+fn client_required_title(provider: &str) -> String {
+    format!("Update River Pilot to use {provider}")
+}
+
+fn client_required_message(provider: &str, message: &str) -> String {
+    let said = sentence(message);
+    if said.is_empty() {
+        format!("This River Pilot build isn't accepted by {provider}; update River Pilot.")
+    } else if said.to_ascii_lowercase().contains("update") {
+        said
+    } else {
+        format!("This River Pilot build isn't accepted by {provider}; update River Pilot. {said}")
+    }
+}
+
+/// Clear thread error message when a provider reports inference is paused.
+fn paused_message(provider: &str, message: &str) -> String {
+    let said = sentence(message);
+    let prefix = paused_title(provider);
+    if said.is_empty() {
+        format!(
+            "{prefix}. Try again later, or add another provider in Settings → Providers meanwhile."
+        )
+    } else if said
+        .to_ascii_lowercase()
+        .starts_with(&prefix.to_ascii_lowercase())
+    {
+        said
+    } else {
+        format!("{prefix}. {said}")
+    }
+}
+
+/// Needs-you card when a provider reports inference is temporarily paused,
+/// offering to open Settings → Providers so the user can switch providers.
+fn paused_card(provider: &str, target: &Provider, message: &str) -> crate::errors::Notice {
+    let said = sentence(message);
+    let lower = said.to_ascii_lowercase();
+    let mentions_providers = lower.contains("provider") || lower.contains("settings");
+    let text = if said.is_empty() {
+        format!(
+            "{provider} inference is temporarily paused. Try again later, or add another provider in Settings → Providers meanwhile."
+        )
+    } else if mentions_providers {
+        said
+    } else {
+        format!("{said} You can add another provider in Settings → Providers meanwhile.")
+    };
+    crate::errors::Notice {
+        open_providers: true,
+        account: Some(status_notice_account(target)),
+        ..crate::errors::Notice::new(&paused_title(provider), &text)
     }
 }
 

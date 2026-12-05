@@ -139,7 +139,7 @@
  */
 .app[data-pane='takeover']
   .workspace-panel
-  > :is(.document-body, .status-board):not(.html-file-preview)
+  > :is(.document-body, .status-board):not(.html-file-preview, .brief-list)
   > * {
   width: 100%;
   max-width: var(--page-width);

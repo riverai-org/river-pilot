@@ -952,6 +952,14 @@ impl SessionAuth for PinnedAuth {
             .context("ChatGPT refresh task failed")?
         })
     }
+
+    fn rejected(&self, status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
+        self.session.rejected(status, headers)
+    }
+
+    fn conversation_headers(&self, key: &str) -> Vec<(String, String)> {
+        self.session.conversation_headers(key)
+    }
 }
 
 impl SessionAuth for Session {
@@ -1041,6 +1049,32 @@ impl crate::providers::Account for Session {
     fn identity(&self) -> Option<String> {
         let (generation, account_id) = self.preview_session()?;
         Some(format!("{generation}:{account_id}"))
+    }
+}
+
+impl Session {
+    pub(crate) fn source_revision(&self) -> crate::providers::SourceRevision {
+        let inner = self.inner.lock();
+        let signed_in = !inner.revoked && inner.credentials.is_some();
+        let requires_reauth = !inner.revoked
+            && inner
+                .credentials
+                .as_ref()
+                .is_some_and(|credentials| credentials.requires_reauth);
+        let account_id = if inner.revoked {
+            None
+        } else {
+            inner
+                .credentials
+                .as_ref()
+                .map(|credentials| credentials.account_id.clone())
+        };
+        crate::providers::SourceRevision {
+            generation: inner.generation,
+            signed_in,
+            requires_reauth,
+            account_id,
+        }
     }
 }
 

@@ -38,6 +38,7 @@ import { workspacePath } from './workspace';
 import { fileHost } from './hosts';
 import { FileThread } from './hooks';
 import { registerPlanDraft } from './planDrafts';
+import { rememberSavedPlan } from './planStore';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { copyRichSelection } from './richCopy';
 import { KeyConfig, pressed } from './keys';
@@ -313,6 +314,7 @@ function PlanSession({
         localStorage.setItem(storageKey, JSON.stringify({ ...rest, revision: value.revision }));
       else localStorage.removeItem(storageKey);
       saveReturned(storageKey, value);
+      rememberSavedPlan(value);
       setLocal(value);
       saved(value);
     } catch (e) {
@@ -454,6 +456,7 @@ function PlanSession({
   useImperativeHandle(commands, (): EditorCommands => ({
     name: editing ? draft.name : (latest?.title ?? draft.name),
     save: persist,
+    flushDraft: storeNow,
     rename,
     actions: [
       ...documentViewActions(mode, changeMode, !!latest),

@@ -2405,6 +2405,10 @@ impl SessionAuth for PinnedAuth {
     fn rejected(&self, status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
         self.session.rejected(status, headers)
     }
+
+    fn conversation_headers(&self, key: &str) -> Vec<(String, String)> {
+        self.session.conversation_headers(key)
+    }
 }
 
 impl Account for Session {
@@ -2460,6 +2464,24 @@ impl Account for Session {
     }
 }
 
+impl Session {
+    pub(crate) fn source_revision(&self) -> crate::providers::SourceRevision {
+        let inner = self.0.inner.lock();
+        let signed_in = !inner.retired && inner.credentials.is_some();
+        let requires_reauth = !inner.retired
+            && inner
+                .credentials
+                .as_ref()
+                .is_some_and(|credentials| credentials.requires_reauth);
+        crate::providers::SourceRevision {
+            generation: inner.epoch,
+            signed_in,
+            requires_reauth,
+            account_id: None,
+        }
+    }
+}
+
 /// Every configured sign-in's session, by account.
 pub struct SignIns {
     root: PathBuf,
@@ -2480,6 +2502,14 @@ impl SignIns {
             left_out: Mutex::new(BTreeMap::new()),
             notify: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn source_revisions(&self) -> Vec<(String, crate::providers::SourceRevision)> {
+        self.sessions
+            .lock()
+            .iter()
+            .map(|(account, session)| (account.clone(), session.source_revision()))
+            .collect()
     }
 
     /// Calls `notify` with the account whenever a sign-in's status changes.

@@ -38,6 +38,7 @@ fn query(from: &str, to: &str, bucket: i64) -> Query {
         today: None,
         hosts: false,
         starts: None,
+        latency: false,
     }
 }
 
@@ -48,6 +49,7 @@ fn call(thread: &str, start: &str, end: &str) -> Call {
         start: at(start),
         end: at(end),
         tokens: Tokens::default(),
+        ..Call::default()
     }
 }
 
@@ -268,6 +270,7 @@ fn day_buckets_follow_the_local_days_the_window_names_across_a_clock_change() ->
             "2026-11-01T07:00:00Z".into(),
             "2026-11-02T08:00:00Z".into(),
         ]),
+        latency: false,
     };
     let mut late = Call {
         thread: "a".into(),
@@ -986,6 +989,7 @@ fn a_window_older_than_the_cache_reads_its_calls_from_the_store() -> Result<()> 
         today: Some("2026-11-05T00:00:00Z".into()),
         hosts: false,
         starts: None,
+        latency: false,
     };
     let series = analytics::read(root.path(), &store.host, &query, now, QUOTA)?;
     let lead_group = group(&series, Some("w"), false);
@@ -1216,6 +1220,7 @@ fn the_store_reads_any_window_as_the_cache_does_across_its_chunks() -> Result<()
             today: Some("2026-11-05T00:00:00Z".into()),
             hosts: false,
             starts: None,
+            latency: false,
         };
         let cached = analytics::read(root.path(), &store.host, &query, now, QUOTA)?;
         assert!(
@@ -1298,6 +1303,7 @@ fn window(from: &str, minutes: i64) -> Query {
         today: None,
         hosts: false,
         starts: None,
+        latency: false,
     }
 }
 
@@ -1452,5 +1458,966 @@ fn the_history_token_changes_when_older_history_or_its_grouping_does() -> Result
     );
     assert!(both.history.as_deref().unwrap().contains("vm=theirs"));
     assert_ne!(both.history, alone.history);
+    Ok(())
+}
+
+#[test]
+fn log_histogram_quantiles_are_accurate_associative_and_bounded() {
+    use crate::analytics::{LATENCY_BUCKET_GAMMA, LATENCY_SUMMARY_GAMMA, LogHistogram};
+
+    // Deterministic skewed distribution spanning 10 ms to 300_000 ms (5 min).
+    let mut raw: Vec<u32> = Vec::new();
+    for i in 0..1_000u32 {
+        let value = match i % 20 {
+            0..=11 => 120 + (i * 17) % 1_800,
+            12..=17 => 2_000 + (i * 131) % 18_000,
+            18 => 25_000 + (i * 997) % 90_000,
+            _ => 120_000 + (i * 1_511) % 180_000,
+        };
+        raw.push(value);
+    }
+    let mut sorted = raw.clone();
+    sorted.sort_unstable();
+    let exact = |p: f64| -> f64 {
+        let rank = ((p * sorted.len() as f64).ceil().max(1.0) as usize).min(sorted.len()) - 1;
+        f64::from(sorted[rank])
+    };
+
+    for (gamma, max_rel_err) in [
+        (LATENCY_SUMMARY_GAMMA, 0.011),
+        (LATENCY_BUCKET_GAMMA, 0.026),
+    ] {
+        let mut whole = LogHistogram::default();
+        for &v in &raw {
+            whole.add(v, gamma);
+        }
+        for p in [0.5, 0.9, 0.95, 0.99] {
+            let est = whole.quantile(p, gamma).unwrap();
+            let truth = exact(p);
+            let rel = (est - truth).abs() / truth;
+            assert!(
+                rel <= max_rel_err,
+                "gamma={gamma} p={p}: est={est}, truth={truth}, rel={rel}"
+            );
+        }
+        // Monotonicity and clamping to [min, max].
+        let p50 = whole.quantile(0.5, gamma).unwrap();
+        let p90 = whole.quantile(0.9, gamma).unwrap();
+        let p95 = whole.quantile(0.95, gamma).unwrap();
+        assert!(
+            f64::from(whole.min) <= p50 && p50 <= p90 && p90 <= p95 && p95 <= f64::from(whole.max)
+        );
+
+        // Multi-host associativity & commutativity: splitting arbitrarily across 3 hosts
+        // and merging in either order produces the EXACT same LogHistogram as whole.
+        let (mut a, mut b, mut c) = (
+            LogHistogram::default(),
+            LogHistogram::default(),
+            LogHistogram::default(),
+        );
+        for (idx, &v) in raw.iter().enumerate() {
+            match idx % 3 {
+                0 => a.add(v, gamma),
+                1 => b.add(v, gamma),
+                _ => c.add(v, gamma),
+            }
+        }
+        let mut ab_c = a.clone();
+        ab_c.merge(&b);
+        ab_c.merge(&c);
+        let mut c_ba = c.clone();
+        let mut ba = b.clone();
+        ba.merge(&a);
+        c_ba.merge(&ba);
+        assert_eq!(ab_c, whole);
+        assert_eq!(c_ba, whole);
+    }
+
+    // Single-sample and zero-ms edge cases return exact values.
+    let mut single = LogHistogram::default();
+    single.add(1_234, LATENCY_SUMMARY_GAMMA);
+    assert_eq!(single.quantile(0.5, LATENCY_SUMMARY_GAMMA), Some(1_234.0));
+    assert_eq!(single.quantile(0.95, LATENCY_SUMMARY_GAMMA), Some(1_234.0));
+
+    let mut zero = LogHistogram::default();
+    zero.add(0, LATENCY_SUMMARY_GAMMA);
+    assert_eq!(zero.quantile(0.5, LATENCY_SUMMARY_GAMMA), Some(0.0));
+    assert_eq!(
+        LogHistogram::default().quantile(0.5, LATENCY_SUMMARY_GAMMA),
+        None
+    );
+}
+
+#[test]
+fn latency_aggregation_handles_modern_legacy_retries_compaction_and_chunk_parity() -> Result<()> {
+    use river_pilot_harness::{Credential, RouteKind};
+
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let main_thread = create(&mut store, Some("w"), None)?;
+    let sub_thread = create(&mut store, Some("w"), Some(&main_thread))?;
+
+    // 1. Modern PR 1 call (effort, firstVisibleAt, attemptRequestedAt after retry backoff,
+    // explicit provider/route, decode_ms = 2000 ms, output = 100 tok -> 50.0 tok/s -> 500 deci-tps).
+    record(
+        &store,
+        &main_thread,
+        "2026-11-05T00:01:00.000Z",
+        json!({"kind": "context"}),
+    )?;
+    record(
+        &store,
+        &main_thread,
+        "2026-11-05T00:01:05.000Z",
+        json!({"kind": "retry", "retry": {"attempt": 2}, "discarded": []}),
+    )?;
+    record(
+        &store,
+        &main_thread,
+        "2026-11-05T00:01:33.000Z",
+        json!({
+            "kind": "call",
+            "requestedAt": "2026-11-05T00:01:00.000Z",
+            "attemptRequestedAt": "2026-11-05T00:01:30.000Z",
+            "startedAt": "2026-11-05T00:01:30.400Z",
+            "firstItemAt": "2026-11-05T00:01:31.000Z",
+            "firstVisibleAt": "2026-11-05T00:01:32.000Z",
+            "completedAt": "2026-11-05T00:01:33.000Z",
+            "attempts": 2,
+            "usage": {"input_tokens": 500, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 100},
+            "routing": {
+                "baseUrl": "https://relay.example/v1",
+                "model": "claude-opus-4-6",
+                "effort": "high",
+                "provider": "acme-gw",
+                "providerName": "Acme Gateway",
+                "route": "gateway",
+                "auth": "session"
+            }
+        }),
+    )?;
+
+    // 2. Legacy call (no effort, no firstVisibleAt, no attemptRequestedAt, no provider/route):
+    // resolved read-time via ProviderResolver, counts toward TTFT/Total/decode_tps and legacy counters.
+    record(
+        &store,
+        &sub_thread,
+        "2026-11-05T00:06:00.000Z",
+        json!({"kind": "context"}),
+    )?;
+    record(
+        &store,
+        &sub_thread,
+        "2026-11-05T00:06:02.500Z",
+        json!({
+            "kind": "call",
+            "requestedAt": "2026-11-05T00:06:00.000Z",
+            "startedAt": "2026-11-05T00:06:00.200Z",
+            "firstItemAt": "2026-11-05T00:06:00.500Z",
+            "completedAt": "2026-11-05T00:06:02.500Z",
+            "usage": {"input_tokens": 200, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 80},
+            "routing": {
+                "baseUrl": "https://api.anthropic.com/v1/",
+                "model": "claude-opus-4-6",
+                "auth": "env"
+            }
+        }),
+    )?;
+
+    // 3. Legacy retried call (no attemptRequestedAt + preceding retry event): excluded from latency
+    // so retry backoff sleep does not skew percentiles, while still counted in tokens/sampling.
+    record(
+        &store,
+        &main_thread,
+        "2026-11-05T00:07:00.000Z",
+        json!({"kind": "context"}),
+    )?;
+    record(
+        &store,
+        &main_thread,
+        "2026-11-05T00:07:02.000Z",
+        json!({"kind": "retry", "retry": {"attempt": 2}, "discarded": ["m1"]}),
+    )?;
+    record(
+        &store,
+        &main_thread,
+        "2026-11-05T00:07:45.000Z",
+        json!({
+            "kind": "call",
+            "requestedAt": "2026-11-05T00:07:00.000Z",
+            "startedAt": "2026-11-05T00:07:40.000Z",
+            "firstItemAt": "2026-11-05T00:07:41.000Z",
+            "completedAt": "2026-11-05T00:07:45.000Z",
+            "usage": {"input_tokens": 100, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 20},
+            "routing": {
+                "baseUrl": "https://api.anthropic.com/v1",
+                "model": "claude-opus-4-6",
+                "auth": "env"
+            }
+        }),
+    )?;
+
+    // 4. Compaction call & short-output decode guard (< 10 tokens or < 100 ms):
+    // compaction is excluded from latency entirely; tiny call counts in latency but omits decode_tps.
+    record(
+        &store,
+        &main_thread,
+        "2026-11-05T00:08:05.000Z",
+        json!({
+            "kind": "call",
+            "requestedAt": "2026-11-05T00:08:00.000Z",
+            "attemptRequestedAt": "2026-11-05T00:08:00.000Z",
+            "startedAt": "2026-11-05T00:08:00.500Z",
+            "firstItemAt": "2026-11-05T00:08:01.000Z",
+            "completedAt": "2026-11-05T00:08:05.000Z",
+            "compaction": true,
+            "usage": {"input_tokens": 1000, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 200},
+            "routing": {
+                "baseUrl": "https://relay.example/v1",
+                "model": "claude-opus-4-6",
+                "provider": "acme-gw",
+                "providerName": "Acme Gateway",
+                "route": "gateway",
+                "auth": "session"
+            }
+        }),
+    )?;
+    record(
+        &store,
+        &main_thread,
+        "2026-11-05T00:09:00.550Z",
+        json!({
+            "kind": "call",
+            "requestedAt": "2026-11-05T00:09:00.000Z",
+            "attemptRequestedAt": "2026-11-05T00:09:00.000Z",
+            "startedAt": "2026-11-05T00:09:00.400Z",
+            "firstItemAt": "2026-11-05T00:09:00.500Z",
+            "firstVisibleAt": "2026-11-05T00:09:00.510Z",
+            "completedAt": "2026-11-05T00:09:00.550Z",
+            "usage": {"input_tokens": 50, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 5},
+            "routing": {
+                "baseUrl": "https://relay.example/v1",
+                "model": "tiny-model",
+                "effort": "low",
+                "provider": "acme-gw",
+                "providerName": "Acme Gateway",
+                "route": "gateway",
+                "auth": "session"
+            }
+        }),
+    )?;
+
+    let mut anthropic = crate::provider::Provider::new(
+        "anthropic",
+        crate::provider::Api::Messages,
+        "https://api.anthropic.com/v1",
+        Credential::Env("ANTHROPIC_API_KEY".into()),
+    );
+    anthropic.name = "Anthropic".into();
+    anthropic.preset = "anthropic".into();
+    let resolver = analytics::ProviderResolver::from_providers(&[anthropic]);
+
+    let now = chrono::DateTime::parse_from_rfc3339("2026-11-05T00:10:00Z")?.to_utc();
+
+    // Without latency=true (older callers), Series::latency is omitted completely.
+    let without = analytics::read_with_providers(
+        root.path(),
+        &store.host,
+        &query("00:00", "00:10", 300),
+        now,
+        QUOTA,
+        &resolver,
+    )?;
+    assert!(without.latency.is_none());
+    assert!(serde_json::to_value(&without)?.get("latency").is_none());
+
+    // With latency=true, both cached and chunked history reads match exactly.
+    let mut with_latency = query("00:00", "00:10", 300);
+    with_latency.latency = true;
+    let cached = analytics::read_with_providers(
+        root.path(),
+        &store.host,
+        &with_latency,
+        now,
+        QUOTA,
+        &resolver,
+    )?;
+    let chunked = analytics::read_history_with_providers(
+        root.path(),
+        &store.host,
+        &with_latency,
+        now,
+        QUOTA,
+        &resolver,
+        300_000,
+    )?;
+    assert_eq!(chunked, cached);
+
+    let lat = cached.latency.as_ref().expect("latency returned");
+    assert!(lat.missing.is_empty());
+    assert_eq!(lat.legacy_missing_effort, 1);
+    assert_eq!(lat.legacy_missing_visible, 1);
+    assert_eq!(lat.summary.len(), 3);
+
+    // Modern retried call used attemptRequestedAt (TTFT=1000ms, firstVisible=2000ms, total=3000ms,
+    // NOT 33000ms with 30s backoff), decode=50.0 tok/s (500 deci-tps), retried=1.
+    let modern = lat
+        .summary
+        .iter()
+        .find(|c| c.model == "claude-opus-4-6" && c.effort.as_deref() == Some("high"))
+        .expect("modern cell");
+    assert_eq!(modern.provider, "acme-gw");
+    assert_eq!(modern.provider_name, "Acme Gateway");
+    assert_eq!(modern.route, RouteKind::Gateway);
+    assert!(!modern.subagent);
+    assert_eq!(modern.n, 1);
+    assert_eq!(modern.retried, 1);
+    assert_eq!(modern.ttft.min, 1_000);
+    assert_eq!(modern.first_visible.min, 2_000);
+    assert_eq!(modern.total.min, 3_000);
+    assert_eq!(modern.decode_tps.min, 500);
+
+    // Legacy subagent call resolved via ProviderResolver -> Anthropic Direct, effort=None,
+    // first_visible empty, TTFT=500ms, total=2500ms, decode=40.0 tok/s (400 deci-tps).
+    let legacy = lat
+        .summary
+        .iter()
+        .find(|c| c.model == "claude-opus-4-6" && c.effort.is_none())
+        .expect("legacy cell");
+    assert_eq!(legacy.provider, "anthropic");
+    assert_eq!(legacy.provider_name, "Anthropic");
+    assert_eq!(legacy.route, RouteKind::Direct);
+    assert!(legacy.subagent);
+    assert_eq!(legacy.n, 1);
+    assert_eq!(legacy.retried, 0);
+    assert_eq!(legacy.ttft.min, 500);
+    assert!(legacy.first_visible.is_empty());
+    assert_eq!(legacy.total.min, 2_500);
+    assert_eq!(legacy.decode_tps.min, 400);
+
+    // Tiny call: total=550ms, ttft=500ms, first_visible=510ms, decode_tps skipped (< 100ms & < 10 tok).
+    let tiny = lat
+        .summary
+        .iter()
+        .find(|c| c.model == "tiny-model")
+        .expect("tiny cell");
+    assert_eq!(tiny.n, 1);
+    assert_eq!(tiny.total.min, 550);
+    assert!(tiny.decode_tps.is_empty());
+
+    // Sparse buckets match call completion buckets (0 for 00:01, 1 for 00:06 and 00:09).
+    assert_eq!(lat.buckets.len(), 3);
+    let modern_idx = lat
+        .summary
+        .iter()
+        .position(|c| c.model == "claude-opus-4-6" && c.effort.as_deref() == Some("high"))
+        .unwrap();
+    let bucket0 = lat
+        .buckets
+        .iter()
+        .find(|b| b.cell == modern_idx)
+        .expect("modern bucket");
+    assert_eq!(bucket0.bucket, 0);
+    assert_eq!(bucket0.total.count, 1);
+    Ok(())
+}
+
+#[test]
+fn combine_merges_multi_host_latency_and_marks_older_peers_missing() -> Result<()> {
+    use crate::analytics::{
+        LATENCY_BUCKET_GAMMA, LATENCY_SUMMARY_GAMMA, Latency, LatencyBucket, LatencyCell,
+        LogHistogram,
+    };
+    use river_pilot_harness::RouteKind;
+
+    let mut q = query("00:00", "00:10", 300);
+    q.latency = true;
+
+    let make_cell = |host: &str, model: &str, ttft_ms: u32, total_ms: u32| -> LatencyCell {
+        let mut ttft = LogHistogram::default();
+        ttft.add(ttft_ms, LATENCY_SUMMARY_GAMMA);
+        let mut total = LogHistogram::default();
+        total.add(total_ms, LATENCY_SUMMARY_GAMMA);
+        LatencyCell {
+            host: host.into(),
+            provider: "acme".into(),
+            provider_name: "Acme".into(),
+            route: RouteKind::Gateway,
+            model: model.into(),
+            effort: Some("high".into()),
+            subagent: false,
+            n: 1,
+            retried: 0,
+            ttft,
+            first_visible: LogHistogram::default(),
+            total,
+            decode_tps: LogHistogram::default(),
+        }
+    };
+
+    let mut mine = series(&q, &[], &[], &HashMap::new(), at("00:10"))?;
+    let mut b0 = LogHistogram::default();
+    b0.add(800, LATENCY_BUCKET_GAMMA);
+    mine.latency = Some(Latency {
+        summary: vec![make_cell("local-placeholder", "m1", 800, 2_000)],
+        buckets: vec![LatencyBucket {
+            bucket: 0,
+            cell: 0,
+            ttft: b0,
+            first_visible: LogHistogram::default(),
+            total: LogHistogram::default(),
+            decode_tps: LogHistogram::default(),
+        }],
+        legacy_missing_effort: 2,
+        legacy_missing_visible: 3,
+        ..Latency::default()
+    });
+
+    let mut peer_new = series(&q, &[], &[], &HashMap::new(), at("00:10"))?;
+    let mut b1 = LogHistogram::default();
+    b1.add(1_500, LATENCY_BUCKET_GAMMA);
+    peer_new.latency = Some(Latency {
+        summary: vec![make_cell("vm-internal-id", "m1", 1_500, 4_000)],
+        buckets: vec![LatencyBucket {
+            bucket: 1,
+            cell: 0,
+            ttft: b1,
+            first_visible: LogHistogram::default(),
+            total: LogHistogram::default(),
+            decode_tps: LogHistogram::default(),
+        }],
+        legacy_missing_effort: 4,
+        legacy_missing_visible: 5,
+        ..Latency::default()
+    });
+
+    // Older peer daemon omits `latency` altogether.
+    let mut peer_old = serde_json::to_value(series(&q, &[], &[], &HashMap::new(), at("00:10"))?)?;
+    peer_old.as_object_mut().unwrap().remove("latency");
+
+    let combined = analytics::combine(
+        mine,
+        analytics::HostPart {
+            host: "mac".into(),
+            name: "Mac".into(),
+            included: true,
+            reason: None,
+        },
+        vec![
+            (
+                "vm".into(),
+                "vm-alex".into(),
+                Ok(serde_json::to_value(&peer_new)?),
+            ),
+            ("old".into(), "old-box".into(), Ok(peer_old)),
+        ],
+    );
+
+    let lat = combined.latency.as_ref().expect("combined latency");
+    assert_eq!(lat.missing, vec!["old-box"]);
+    assert_eq!(lat.legacy_missing_effort, 6);
+    assert_eq!(lat.legacy_missing_visible, 8);
+    assert_eq!(lat.summary.len(), 2);
+    assert_eq!(lat.summary[0].host, "mac");
+    assert_eq!(lat.summary[1].host, "vm");
+    // Bucket indices are remapped to the combined summary indices.
+    assert_eq!(lat.buckets.len(), 2);
+    assert_eq!((lat.buckets[0].bucket, lat.buckets[0].cell), (0, 0));
+    assert_eq!((lat.buckets[1].bucket, lat.buckets[1].cell), (1, 1));
+    // Merging both hosts' histograms yields the exact combined count/min/max.
+    let mut merged = lat.summary[0].ttft.clone();
+    merged.merge(&lat.summary[1].ttft);
+    assert_eq!((merged.count, merged.min, merged.max), (2, 800, 1_500));
+    Ok(())
+}
+
+#[test]
+fn latency_cache_reclaims_expired_strings_tracks_resolver_in_history_token_and_orders_provider_names()
+-> Result<()> {
+    use chrono::Duration as ChronoDuration;
+    use river_pilot_harness::Credential;
+
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let t1 = create(&mut store, None, None)?;
+    let t2 = create(&mut store, None, None)?;
+
+    // 1. High model-name churn across 40 days (past the 32-day cache retention):
+    // seed 100 distinct model names on day 0, then advance past retention and verify
+    // expired strings are reclaimed and cached vs history reads match on the latest day.
+    let day0 = chrono::DateTime::parse_from_rfc3339("2026-09-01T12:00:00Z")?.to_utc();
+    for i in 0..100u32 {
+        let start = (day0 + ChronoDuration::seconds(i64::from(i)))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let end = (day0 + ChronoDuration::seconds(i64::from(i) + 1))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        record(
+            &store,
+            &t1,
+            &end,
+            json!({
+                "kind": "call",
+                "requestedAt": start,
+                "attemptRequestedAt": start,
+                "startedAt": start,
+                "firstItemAt": start,
+                "completedAt": end,
+                "usage": {"input_tokens": 10, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 10},
+                "routing": {
+                    "baseUrl": "https://api.example/v1",
+                    "model": format!("old-burst-model-{i}"),
+                    "effort": "high",
+                    "provider": "acme",
+                    "providerName": "Acme",
+                    "route": "direct",
+                    "auth": "env"
+                }
+            }),
+        )?;
+    }
+    let day0_q = Query {
+        from: (day0 - ChronoDuration::hours(1)).to_rfc3339(),
+        to: (day0 + ChronoDuration::hours(1)).to_rfc3339(),
+        bucket: 3_600,
+        today: None,
+        hosts: false,
+        starts: None,
+        latency: true,
+    };
+    let _ = analytics::read(
+        root.path(),
+        &store.host,
+        &day0_q,
+        day0 + ChronoDuration::hours(1),
+        QUOTA,
+    )?;
+    assert!(analytics::cached_strings(root.path()) >= 100);
+
+    for day in 1..40i64 {
+        let base = day0 + ChronoDuration::days(day);
+        let start = base.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let first = (base + ChronoDuration::milliseconds(400))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let end = (base + ChronoDuration::milliseconds(1_200))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        record(
+            &store,
+            &t1,
+            &end,
+            json!({
+                "kind": "call",
+                "requestedAt": start,
+                "attemptRequestedAt": start,
+                "startedAt": start,
+                "firstItemAt": first,
+                "firstVisibleAt": first,
+                "completedAt": end,
+                "usage": {"input_tokens": 100, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 30},
+                "routing": {
+                    "baseUrl": "https://api.example/v1",
+                    "model": format!("churn-model-{day}"),
+                    "effort": "high",
+                    "provider": "acme",
+                    "providerName": "Acme",
+                    "route": "direct",
+                    "auth": "env"
+                }
+            }),
+        )?;
+        // Advance `now` day-by-day so cache retention prunes and compacts strings incrementally.
+        let win_start = (base - ChronoDuration::hours(1)).to_rfc3339();
+        let win_end = (base + ChronoDuration::hours(1)).to_rfc3339();
+        let q = Query {
+            from: win_start,
+            to: win_end,
+            bucket: 3_600,
+            today: None,
+            hosts: false,
+            starts: None,
+            latency: true,
+        };
+        let _ = analytics::read(
+            root.path(),
+            &store.host,
+            &q,
+            base + ChronoDuration::hours(1),
+            QUOTA,
+        )?;
+    }
+    assert!(
+        analytics::cached_strings(root.path()) < 50,
+        "expired day-0 model strings must be reclaimed after retention window passes, got {}",
+        analytics::cached_strings(root.path())
+    );
+
+    // 2. Two threads record calls with the same provider id but different display names
+    // (as happens across a provider rename): cached and per-thread chunked history must
+    // produce identical canonical summary ordering.
+    let final_day = day0 + ChronoDuration::days(39);
+    for (thread, name, offset_s) in [(&t2, "Zeta Name", 10), (&t1, "Alpha Name", 20)] {
+        let start = (final_day + ChronoDuration::seconds(offset_s))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        let end = (final_day + ChronoDuration::seconds(offset_s + 2))
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
+        record(
+            &store,
+            thread,
+            &end,
+            json!({
+                "kind": "call",
+                "requestedAt": start,
+                "attemptRequestedAt": start,
+                "startedAt": start,
+                "firstItemAt": start,
+                "completedAt": end,
+                "usage": {"input_tokens": 10, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 10},
+                "routing": {
+                    "baseUrl": "https://api.example/v1",
+                    "model": "shared-model",
+                    "effort": "medium",
+                    "provider": "renamed-prov",
+                    "providerName": name,
+                    "route": "direct",
+                    "auth": "env"
+                }
+            }),
+        )?;
+    }
+
+    let final_q = Query {
+        from: (final_day - ChronoDuration::hours(1)).to_rfc3339(),
+        to: (final_day + ChronoDuration::hours(1)).to_rfc3339(),
+        bucket: 3_600,
+        today: None,
+        hosts: false,
+        starts: None,
+        latency: true,
+    };
+    let final_now = final_day + ChronoDuration::hours(1);
+    let cached = analytics::read(root.path(), &store.host, &final_q, final_now, QUOTA)?;
+    let chunked = analytics::read_history(
+        root.path(),
+        &store.host,
+        &final_q,
+        final_now,
+        QUOTA,
+        3_600_000,
+    )?;
+    assert_eq!(chunked, cached);
+    let names: Vec<&str> = cached
+        .latency
+        .as_ref()
+        .unwrap()
+        .summary
+        .iter()
+        .filter(|cell| cell.model == "shared-model")
+        .map(|cell| cell.provider_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["Alpha Name", "Zeta Name"]);
+
+    // 3. Changing a configured provider's display name changes Series::history for
+    // latency queries so cached historical pages re-read with the new resolved name.
+    let mut old_provider = crate::provider::Provider::new(
+        "custom",
+        crate::provider::Api::Responses,
+        "https://legacy.example/v1",
+        Credential::Env("KEY".into()),
+    );
+    old_provider.name = "Old Name".into();
+    let mut new_provider = old_provider.clone();
+    new_provider.name = "New Name".into();
+    let old_resolver = analytics::ProviderResolver::from_providers(&[old_provider]);
+    let new_resolver = analytics::ProviderResolver::from_providers(&[new_provider]);
+
+    let old_series = analytics::read_with_providers(
+        root.path(),
+        &store.host,
+        &final_q,
+        final_now,
+        QUOTA,
+        &old_resolver,
+    )?;
+    let new_series = analytics::read_with_providers(
+        root.path(),
+        &store.host,
+        &final_q,
+        final_now,
+        QUOTA,
+        &new_resolver,
+    )?;
+    assert_ne!(old_series.history, new_series.history);
+
+    // Non-latency queries keep an identical history token when only the resolver changes.
+    let plain_q = Query {
+        latency: false,
+        ..final_q
+    };
+    let plain_old = analytics::read_with_providers(
+        root.path(),
+        &store.host,
+        &plain_q,
+        final_now,
+        QUOTA,
+        &old_resolver,
+    )?;
+    let plain_new = analytics::read_with_providers(
+        root.path(),
+        &store.host,
+        &plain_q,
+        final_now,
+        QUOTA,
+        &new_resolver,
+    )?;
+    assert_eq!(plain_old.history, plain_new.history);
+    Ok(())
+}
+
+#[test]
+fn legacy_loopback_gateway_matches_modern_route_and_boundary_retries_survive_cache_rebuild()
+-> Result<()> {
+    use chrono::Duration as ChronoDuration;
+    use river_pilot_harness::{Credential, RouteKind, Routing};
+
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let t_gw = create(&mut store, None, None)?;
+    let t_local = create(&mut store, None, None)?;
+    let t_bound_a = create(&mut store, None, None)?;
+    let t_bound_b = create(&mut store, None, None)?;
+
+    // 1. Custom loopback provider returning `x-gateway-*` headers must resolve to Gateway
+    // on legacy rows (matching `provider::classify_route` on modern rows), while an explicit
+    // local preset (`ollama`) stays Local.
+    let mut custom_loopback = crate::provider::Provider::new(
+        "local-relay",
+        crate::provider::Api::Chat,
+        "http://127.0.0.1:4000/v1",
+        Credential::None,
+    );
+    custom_loopback.name = "Local Relay".into();
+
+    let mut ollama = crate::provider::Provider::new(
+        "ollama",
+        crate::provider::Api::Chat,
+        "http://127.0.0.1:11434/v1",
+        Credential::None,
+    );
+    ollama.name = "Ollama".into();
+    ollama.preset = "ollama".into();
+
+    let mut gw_routing = Routing {
+        base_url: custom_loopback.base_url.clone(),
+        ..Routing::default()
+    };
+    gw_routing
+        .headers
+        .insert("x-gateway-upstream".into(), "vendor".into());
+    assert_eq!(
+        crate::provider::classify_route(&custom_loopback, &gw_routing),
+        RouteKind::Gateway
+    );
+    assert_eq!(
+        crate::provider::classify_route(&ollama, &gw_routing),
+        RouteKind::Local
+    );
+
+    let now = chrono::DateTime::parse_from_rfc3339("2026-11-05T12:00:00Z")?.to_utc();
+    let cutoff = now - ChronoDuration::days(analytics::RETAIN_DAYS);
+    let fmt = |t: chrono::DateTime<chrono::Utc>| t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+    // Legacy call through custom loopback with `x-gateway-*` header -> Gateway.
+    let gw_start = cutoff + ChronoDuration::minutes(5);
+    record(
+        &store,
+        &t_gw,
+        &fmt(gw_start + ChronoDuration::seconds(2)),
+        json!({
+            "kind": "call",
+            "requestedAt": fmt(gw_start),
+            "startedAt": fmt(gw_start + ChronoDuration::milliseconds(200)),
+            "firstItemAt": fmt(gw_start + ChronoDuration::milliseconds(400)),
+            "completedAt": fmt(gw_start + ChronoDuration::seconds(2)),
+            "usage": {"input_tokens": 20, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 20},
+            "routing": {
+                "baseUrl": "http://127.0.0.1:4000/v1",
+                "model": "relay-model",
+                "auth": "none",
+                "headers": {"x-gateway-upstream": "vendor"}
+            }
+        }),
+    )?;
+
+    // Legacy call through explicit `ollama` local preset -> stays Local even with header.
+    record(
+        &store,
+        &t_local,
+        &fmt(gw_start + ChronoDuration::seconds(3)),
+        json!({
+            "kind": "call",
+            "requestedAt": fmt(gw_start),
+            "startedAt": fmt(gw_start + ChronoDuration::milliseconds(200)),
+            "firstItemAt": fmt(gw_start + ChronoDuration::milliseconds(500)),
+            "completedAt": fmt(gw_start + ChronoDuration::seconds(3)),
+            "usage": {"input_tokens": 20, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 20},
+            "routing": {
+                "baseUrl": "http://127.0.0.1:11434/v1",
+                "model": "local-model",
+                "auth": "none",
+                "headers": {"x-gateway-upstream": "ignored"}
+            }
+        }),
+    )?;
+
+    // 2. Boundary-spanning legacy retries across `now - RETAIN_DAYS`:
+    // Case A: context before cutoff, retry after cutoff, call after cutoff.
+    let a_ctx = cutoff - ChronoDuration::seconds(30);
+    let a_retry = cutoff + ChronoDuration::seconds(10);
+    let a_end = cutoff + ChronoDuration::seconds(45);
+    record(&store, &t_bound_a, &fmt(a_ctx), json!({"kind": "context"}))?;
+    record(
+        &store,
+        &t_bound_a,
+        &fmt(a_retry),
+        json!({"kind": "retry", "retry": {"attempt": 2}, "discarded": []}),
+    )?;
+    record(
+        &store,
+        &t_bound_a,
+        &fmt(a_end),
+        json!({
+            "kind": "call",
+            "requestedAt": fmt(a_ctx),
+            "startedAt": fmt(a_end - ChronoDuration::seconds(2)),
+            "firstItemAt": fmt(a_end - ChronoDuration::seconds(1)),
+            "completedAt": fmt(a_end),
+            "usage": {"input_tokens": 10, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 10},
+            "routing": {"baseUrl": "http://127.0.0.1:4000/v1", "model": "boundary-a", "auth": "none"}
+        }),
+    )?;
+
+    // Case B: both context AND retry occurred 4 hours before cutoff (beyond the
+    // 2h IN_FLIGHT_LIMIT_MS, e.g., across host sleep), and the call completes after cutoff.
+    let b_ctx = cutoff - ChronoDuration::hours(4);
+    let b_retry = cutoff - ChronoDuration::hours(3);
+    let b_end = cutoff + ChronoDuration::seconds(20);
+    record(&store, &t_bound_b, &fmt(b_ctx), json!({"kind": "context"}))?;
+    record(
+        &store,
+        &t_bound_b,
+        &fmt(b_retry),
+        json!({"kind": "retry", "retry": {"attempt": 2}, "discarded": ["m1"]}),
+    )?;
+    record(
+        &store,
+        &t_bound_b,
+        &fmt(b_end),
+        json!({
+            "kind": "call",
+            "requestedAt": fmt(b_ctx),
+            "startedAt": fmt(b_end - ChronoDuration::seconds(2)),
+            "firstItemAt": fmt(b_end - ChronoDuration::seconds(1)),
+            "completedAt": fmt(b_end),
+            "usage": {"input_tokens": 10, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 10},
+            "routing": {"baseUrl": "http://127.0.0.1:4000/v1", "model": "boundary-b", "auth": "none"}
+        }),
+    )?;
+
+    // Case C: a stale retry from an earlier ended turn before cutoff must NOT poison
+    // an unretried legacy call whose context started before cutoff and completed after.
+    let t_bound_c = create(&mut store, None, None)?;
+    let c_old_ctx = cutoff - ChronoDuration::hours(6);
+    let c_old_retry = cutoff - ChronoDuration::hours(5);
+    let c_old_end = cutoff - ChronoDuration::hours(4);
+    let c_ctx = cutoff - ChronoDuration::hours(3);
+    let c_end = cutoff + ChronoDuration::minutes(10);
+    record(
+        &store,
+        &t_bound_c,
+        &fmt(c_old_ctx),
+        json!({"kind": "context"}),
+    )?;
+    record(
+        &store,
+        &t_bound_c,
+        &fmt(c_old_retry),
+        json!({"kind": "retry", "retry": {"attempt": 2}, "discarded": []}),
+    )?;
+    record(
+        &store,
+        &t_bound_c,
+        &fmt(c_old_end),
+        json!({"kind": "status", "status": "idle"}),
+    )?;
+    record(&store, &t_bound_c, &fmt(c_ctx), json!({"kind": "context"}))?;
+    record(
+        &store,
+        &t_bound_c,
+        &fmt(c_end),
+        json!({
+            "kind": "call",
+            "requestedAt": fmt(c_ctx),
+            "startedAt": fmt(c_end - ChronoDuration::seconds(2)),
+            "firstItemAt": fmt(c_end - ChronoDuration::seconds(1)),
+            "completedAt": fmt(c_end),
+            "usage": {"input_tokens": 10, "cached_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens": 10},
+            "routing": {"baseUrl": "http://127.0.0.1:4000/v1", "model": "boundary-c-clean", "auth": "none"}
+        }),
+    )?;
+
+    let resolver = analytics::ProviderResolver::from_providers(&[custom_loopback, ollama]);
+    let q = Query {
+        from: fmt(cutoff),
+        to: fmt(cutoff + ChronoDuration::hours(1)),
+        bucket: 300,
+        today: None,
+        hosts: false,
+        starts: None,
+        latency: true,
+    };
+
+    // Warm cache (built when cutoff-spanning events were well inside retention),
+    // rebuilt cache (cold start at `now`), and chunked history must all agree:
+    // both boundary-spanning retried legacy calls are excluded, relay-model is Gateway,
+    // and local-model is Local.
+    analytics::forget(root.path());
+    let warm_at = cutoff + ChronoDuration::hours(2);
+    let _ =
+        analytics::read_with_providers(root.path(), &store.host, &q, warm_at, QUOTA, &resolver)?;
+    let warm = analytics::read_with_providers(root.path(), &store.host, &q, now, QUOTA, &resolver)?;
+
+    analytics::forget(root.path());
+    let rebuilt =
+        analytics::read_with_providers(root.path(), &store.host, &q, now, QUOTA, &resolver)?;
+    let history = analytics::read_history_with_providers(
+        root.path(),
+        &store.host,
+        &q,
+        now,
+        QUOTA,
+        &resolver,
+        1_800_000,
+    )?;
+    assert_eq!(warm, rebuilt);
+    assert_eq!(rebuilt, history);
+
+    let summary = &rebuilt.latency.as_ref().unwrap().summary;
+    let models: Vec<(&str, RouteKind)> = summary
+        .iter()
+        .map(|cell| (cell.model.as_str(), cell.route))
+        .collect();
+    assert_eq!(
+        models,
+        vec![
+            ("boundary-c-clean", RouteKind::Local),
+            ("local-model", RouteKind::Local),
+            ("relay-model", RouteKind::Gateway),
+        ]
+    );
     Ok(())
 }

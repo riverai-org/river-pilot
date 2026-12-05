@@ -190,8 +190,7 @@ before showing it ([Privacy](privacy.md#launch-offers-at-setup)). River Pilot ca
 provider's own API: a typed key is checked before it is saved and kept out of
 `config.toml` (on macOS it goes to Keychain). Environment variables such as
 `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `GEMINI_API_KEY` also work, for
-development and automation. Nothing else is contacted by default: there is no
-telemetry unless a build includes it and you opt in ([Privacy](privacy.md)).
+development and automation. River Pilot sends no telemetry ([Privacy](privacy.md)).
 
 On a host without a window, `river-pilot-daemon onboard` sets and checks the same
 state from a shell (`~/.local/share/river-pilot/daemon/current/river-pilot-daemon` on a

@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::{
+    backoff::BusyScope,
     context::RUNNING_PLACEHOLDER,
     dialect::Dialect,
     item::{
@@ -29,8 +30,9 @@ use crate::{
     responses::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
         PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
-        SessionAuth, SseFrames, StreamEvent, StreamPhase, Usage, http_client_awaiting_headers,
-        parse_frame, quota_error, read_error_body, retry_after, with_retries,
+        SentResponse, SessionAuth, SharedBackoff, SseFrames, StreamEvent, StreamPhase, Usage,
+        http_client_awaiting_headers, parse_frame, quota_error, read_error_body, retry_after,
+        with_retries_with,
     },
 };
 
@@ -778,6 +780,8 @@ pub struct MessagesClient {
     /// without its images: later requests of the same history leave the same
     /// images out from the start, and send any image added since.
     left_out: Mutex<Option<LeftOut>>,
+    backoff: Option<Arc<SharedBackoff>>,
+    provider_name: Option<String>,
 }
 
 impl MessagesClient {
@@ -792,6 +796,8 @@ impl MessagesClient {
                 reqwest::header::HeaderValue::from_static(ANTHROPIC_BETA),
             )]),
             left_out: Mutex::new(None),
+            backoff: None,
+            provider_name: None,
         })
     }
 
@@ -844,6 +850,19 @@ impl MessagesClient {
         self
     }
 
+    /// Coordinates rate-limit backoff and pause suppression across parallel
+    /// clients sharing the same provider account.
+    pub fn with_backoff(mut self, backoff: Option<Arc<SharedBackoff>>) -> Self {
+        self.backoff = backoff;
+        self
+    }
+
+    /// Display name of the provider for retry status lines.
+    pub fn with_provider_name(mut self, name: Option<String>) -> Self {
+        self.provider_name = name;
+        self
+    }
+
     fn endpoint(&self) -> &Endpoint {
         self.authorizer.endpoint()
     }
@@ -858,7 +877,8 @@ impl MessagesClient {
         body: &Value,
         stalled: &AtomicBool,
         one_shot: bool,
-    ) -> Result<reqwest::Response, RequestError> {
+        resends: Option<&AtomicU32>,
+    ) -> Result<SentResponse, RequestError> {
         let url = self.endpoint().url("messages");
         let upload = match image_blocks(body) {
             0 => None,
@@ -898,20 +918,24 @@ impl MessagesClient {
                 self.authorizer.send_once("messages", build).await
             } else {
                 self.authorizer
-                    .send_described(build, |error| match &upload {
-                        Some((upload, _)) if error.is_timeout() && !error.is_connect() => {
-                            stalled.store(upload.unfinished(), Ordering::Relaxed);
-                            format!(
-                                "request to messages failed: no reply began within {}s of sending {upload}",
-                                started.elapsed().as_secs()
-                            )
-                        }
-                        _ => format!("request to messages failed: {error}"),
-                    })
+                    .send_described(
+                        build,
+                        |error| match &upload {
+                            Some((upload, _)) if error.is_timeout() && !error.is_connect() => {
+                                stalled.store(upload.unfinished(), Ordering::Relaxed);
+                                format!(
+                                    "request to messages failed: no reply began within {}s of sending {upload}",
+                                    started.elapsed().as_secs()
+                                )
+                            }
+                            _ => format!("request to messages failed: {error}"),
+                        },
+                        resends,
+                    )
                     .await
             }
         };
-        let response = tokio::time::timeout(self.retry.first_event_timeout, send)
+        let sent = tokio::time::timeout(self.retry.first_event_timeout, send)
             .await
             .map_err(|_| {
                 let message = match &upload {
@@ -929,10 +953,11 @@ impl MessagesClient {
                 };
                 retryable(message)
             })??;
-        let status = response.status();
+        let status = sent.response.status();
         if status.is_success() {
-            return Ok(response);
+            return Ok(sent);
         }
+        let response = sent.response;
         if one_shot {
             // A provider error body can include the input. Record only the status.
             tracing::info!(
@@ -1031,7 +1056,7 @@ impl MessagesClient {
         drop(events);
         let stalled = AtomicBool::new(false);
         let done = self
-            .stream_once(&body, &sink, &stalled, Some(PREVIEW_STREAM_BYTES))
+            .stream_once(&body, &sink, &stalled, Some(PREVIEW_STREAM_BYTES), None)
             .await?;
         Ok(done.preview_text())
     }
@@ -1042,9 +1067,14 @@ impl MessagesClient {
         sink: &EventSink,
         stalled: &AtomicBool,
         mut byte_budget: Option<usize>,
+        resends: Option<&AtomicU32>,
     ) -> Result<Completion, RequestError> {
-        let response = self.send(body, stalled, byte_budget.is_some()).await?;
-        let routing = Routing::observe(self.endpoint(), body, response.headers());
+        let SentResponse { response, sent_at } = self
+            .send(body, stalled, byte_budget.is_some(), resends)
+            .await?;
+        let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
+        let routing = Routing::observe(self.endpoint(), body, response.headers())
+            .with_attempt(sent_at, auth_resends);
         let _ = sink.send(StreamEvent::Answered(routing)).await;
         let mut stream = response.bytes_stream();
         let mut frames = SseFrames::default();
@@ -1316,12 +1346,16 @@ impl MessagesClient {
                         let kind = event["error"]["type"].as_str();
                         let _ = sink.send(StreamEvent::Failed(message.clone())).await;
                         return Err(match kind {
-                            Some("overloaded_error" | "rate_limit_error") => {
-                                RequestError::RateLimited {
-                                    message,
-                                    after: None,
-                                }
-                            }
+                            Some("overloaded_error") => RequestError::RateLimited {
+                                message,
+                                after: None,
+                                scope: BusyScope::Service,
+                            },
+                            Some("rate_limit_error") => RequestError::RateLimited {
+                                message,
+                                after: None,
+                                scope: BusyScope::Account,
+                            },
                             Some("api_error") => retryable(message),
                             _ => RequestError::Terminal(message),
                         });
@@ -1734,11 +1768,23 @@ impl ResponsesClient for MessagesClient {
             };
             // A request too large to send in time is sent again without its
             // images: their text stays, and each image becomes a note.
-            let (body, lean, stalled) = (&body, &OnceLock::new(), &AtomicBool::new(false));
+            let (body, lean, stalled, resends) = (
+                &body,
+                &OnceLock::new(),
+                &AtomicBool::new(false),
+                &AtomicU32::new(0),
+            );
             let sink = &sink;
-            let result = with_retries(&self.retry, Some(sink), || async move {
-                let sent = lean.get().unwrap_or(body);
-                let result = self.stream_once(sent, sink, stalled, None).await;
+            let result = with_retries_with(
+                &self.retry,
+                Some(sink),
+                self.backoff.as_deref(),
+                self.provider_name.as_deref(),
+                |_| async move {
+                    let sent = lean.get().unwrap_or(body);
+                    let result = self
+                        .stream_once(sent, sink, stalled, None, Some(resends))
+                        .await;
                 if result.is_err() && stalled.swap(false, Ordering::Relaxed) {
                     let stripped = without_images(request, request.input.len());
                     let base_url = base_url.clone();
@@ -1785,9 +1831,13 @@ impl ResponsesClient for MessagesClient {
                     // not sent again without images.
                     let unused = &AtomicBool::new(false);
                     let shorter = &shorter;
-                    with_retries(&self.retry, Some(sink), || {
-                        self.stream_once(shorter, sink, unused, None)
-                    })
+                    with_retries_with(
+                        &self.retry,
+                        Some(sink),
+                        self.backoff.as_deref(),
+                        self.provider_name.as_deref(),
+                        |_| self.stream_once(shorter, sink, unused, None, Some(resends)),
+                    )
                     .await
                 }
                 None => result,

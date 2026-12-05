@@ -301,6 +301,55 @@ pub fn group_leads(providers: &[Provider]) -> HashMap<&str, &Provider> {
         .collect()
 }
 
+/// Whether `url` points at a loopback host (`localhost`, `*.localhost`, or
+/// a loopback IPv4/IPv6 address).
+pub(crate) fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.to_ascii_lowercase().ends_with(".localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Classifies how `provider` reached the model for `routing`: directly at a
+/// vendor API, through a multi-vendor gateway/relay, or on a local server.
+pub(crate) fn classify_route(
+    provider: &Provider,
+    routing: &river_pilot_harness::Routing,
+) -> river_pilot_harness::RouteKind {
+    use river_pilot_harness::RouteKind;
+    let has_gateway_header = routing
+        .headers
+        .keys()
+        .any(|name| name.starts_with("x-gateway-"));
+    if let Some(found) = preset(&provider.preset) {
+        if found.connect == Connect::Local {
+            return RouteKind::Local;
+        }
+        if found.gateway || !provider.owner_dialects.is_empty() || has_gateway_header {
+            return RouteKind::Gateway;
+        }
+        if found.connect == Connect::Custom && is_loopback_url(&routing.base_url) {
+            return RouteKind::Local;
+        }
+        return RouteKind::Direct;
+    }
+    if !provider.owner_dialects.is_empty() || has_gateway_header {
+        RouteKind::Gateway
+    } else if is_loopback_url(&routing.base_url) {
+        RouteKind::Local
+    } else {
+        RouteKind::Direct
+    }
+}
+
 /// A model reference split into its provider and the model id that
 /// provider serves; `None` when it names no configured provider.
 pub fn split<'a, 'b>(
@@ -498,6 +547,12 @@ pub struct Preset {
     /// is, so saved configurations remain compatible with older builds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub progress_keepalive_owners: Vec<String>,
+    /// Whether this preset routes requests through a multi-vendor gateway or
+    /// relay (used for latency route classification). Kept on the preset
+    /// rather than in saved provider configs so older builds never reject an
+    /// unknown key on rollback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gateway: bool,
     pub providers: Vec<Provider>,
 }
 

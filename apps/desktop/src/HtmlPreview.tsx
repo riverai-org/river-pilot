@@ -17,8 +17,10 @@ import { KeyConfig } from './keys';
 import { openLink, opensLink } from './openLink';
 import { useLinkOpeners } from './useLinkOpeners';
 import {
+  canonicalPagePath,
   decidePage,
   GestureGate,
+  isPlainObject,
   lapsePageReplies,
   pageDecision,
   pageDecisionPersisted,
@@ -31,6 +33,20 @@ import {
   type PageGrant,
   type ParsedPageMessage,
 } from './pageBridge';
+import {
+  CANONICAL_DOCUMENT_PATHS_CAPABILITY,
+  deletePageState,
+  extractPageIdentity,
+  getPageState,
+  MAX_PAGE_STATE_READS_PER_WINDOW,
+  MAX_PAGE_STATE_WRITES_PER_WINDOW,
+  PAGE_STATE_READ_WINDOW_MS,
+  PAGE_STATE_WRITE_WINDOW_MS,
+  parsePageStateMessage,
+  reconcilePageState,
+  RollingRateLimiter,
+  setValidatedPageState,
+} from './pageState';
 import { onPagePreview } from './pagePreview';
 import { submit as submitOutbox } from './outbox';
 import { quotePreviewSelection, type QuoteTarget } from './QuoteSelection';
@@ -48,8 +64,19 @@ interface ShownPreview extends PreviewOpen {
   name: string;
   /** The file's path, absolute where its folder is known. */
   path: string;
+  /** Canonical path (symlinks and `..` resolved) isolating host-held page view state. */
+  statePath: string;
+  /** Read-only identity (`<meta name="river-pilot-state-id">` or `<title>`) of the served bytes. */
+  pageId: string;
+  /** False for empty/whitespace HTML (e.g. a transient non-atomic truncate). */
+  nonEmptyHtml: boolean;
   /** The file's host; `null` for this machine. */
   host: string | null;
+  /**
+   * Whether this displayed preview session's bytes and `statePath` were
+   * verified against a serving daemon advertising `canonical_document_paths`.
+   */
+  pageStateVerified: boolean;
 }
 
 /** A reply a page posted on a click, on its way to the thread or waiting to be. */
@@ -114,17 +141,21 @@ export function HtmlPreview({
   html,
   name,
   path,
+  resolvedPath,
   dir,
   host,
   openDocument,
   quoteTarget,
   pageReplies = false,
+  pageStateEnabled = true,
   toolbar,
 }: {
   html: string;
   name: string;
   /** File path shown as attribution for `river-pilot.reply`; defaults to `name`. */
   path?: string;
+  /** Canonical path resolved on the file's host (e.g. `FileDocument.path` with symlinks resolved). */
+  resolvedPath?: string;
   dir?: string;
   /** `null`: this machine; absent: resolve from `dir`. */
   host: string | null;
@@ -134,6 +165,12 @@ export function HtmlPreview({
   quoteTarget?: QuoteTarget;
   /** Opt-in (`config.pageReplies`) enabling `river-pilot.reply` / `river-pilot.open` page messages. */
   pageReplies?: boolean;
+  /**
+   * Whether the caller verified the displayed document's canonical identity
+   * against a daemon advertising `canonical_document_paths`. Combined with the
+   * file-serving daemon's live capability check.
+   */
+  pageStateEnabled?: boolean;
   /**
    * The document's action row, where the icon for the page's answer goes;
    * absent, the icon gets a row of its own above the page.
@@ -147,6 +184,14 @@ export function HtmlPreview({
   const ownerTakesReplies = useOwnerSupports(threadHost ?? undefined, 'page_reply');
   // A typed reply goes only where every hop keeps it typed: this window's daemon and the owner.
   const typedReplies = hub.includes('page_reply') && ownerTakesReplies;
+  // Page-state isolation relies on the file-serving daemon's verified canonical paths;
+  // bind verification provenance to the displayed preview session so an in-place
+  // upgrade never authorizes a still-mounted unverified frame while its replacement opens.
+  const fileHostCanonicalPaths = useOwnerSupports(
+    host ?? undefined,
+    CANONICAL_DOCUMENT_PATHS_CAPABILITY,
+  );
+  const nextSessionVerified = pageStateEnabled && fileHostCanonicalPaths;
   const openers = useLinkOpeners(openDocument);
 
   const frame = useRef<HTMLIFrameElement>(null);
@@ -154,7 +199,19 @@ export function HtmlPreview({
   const activeSession = useRef<string | null>(null);
   /** Pairs each page message with the trusted gesture in the frame that authorizes it. */
   const [gate] = useState(() => new GestureGate<ParsedPageMessage>());
+  /** Per-session write/read flood protection for the host-held page-state channel. */
+  const [stateWriteLimiter] = useState(
+    () => new RollingRateLimiter(MAX_PAGE_STATE_WRITES_PER_WINDOW, PAGE_STATE_WRITE_WINDOW_MS),
+  );
+  const [stateReadLimiter] = useState(
+    () => new RollingRateLimiter(MAX_PAGE_STATE_READS_PER_WINDOW, PAGE_STATE_READ_WINDOW_MS),
+  );
   const [shown, setShown] = useState<ShownPreview | null>(null);
+  const shownHostCanonicalPaths = useOwnerSupports(
+    shown?.host ?? undefined,
+    CANONICAL_DOCUMENT_PATHS_CAPABILITY,
+  );
+  const pageStateAllowed = Boolean(shown?.pageStateVerified) && shownHostCanonicalPaths;
   /** The page's first reply, held while the stripe asks whether to allow the page. */
   const [asking, setAsking] = useState<PageReplyDraft | null>(null);
   /** Replies that could not be saved, kept for Retry. */
@@ -200,6 +257,10 @@ export function HtmlPreview({
   const allowed = decision === 'always' && typedReplies;
   const sourcePath = path ?? name;
   const documentPath = previewDocumentPath(sourcePath, dir);
+  const canonicalStatePath = canonicalPagePath(
+    previewDocumentPath(resolvedPath || sourcePath, dir),
+  );
+  const stateThreadId = quoteTarget?.threadId ?? thread;
 
   const reportOpenError = useEffectEvent((error: unknown) => report(error, thread));
 
@@ -220,12 +281,25 @@ export function HtmlPreview({
         activeSession.current = opened.session;
         selection.current = '';
         gate.reset(Date.now());
+        stateWriteLimiter.reset();
+        stateReadLimiter.reset();
+        const nonEmptyHtml = html.trim().length > 0;
+        const pageId = nonEmptyHtml ? extractPageIdentity(html) : '';
         setAsking((held) => (held?.session === opened.session ? held : null));
         setFailed((list) => list.filter((draft) => draft.session === opened.session));
         setLimited(null);
         setUnsupported(null);
         setSendingShown(sending.current.get(opened.session) ?? 0);
-        setShown({ ...opened, name, path: documentPath, host });
+        setShown({
+          ...opened,
+          name,
+          path: documentPath,
+          statePath: canonicalStatePath,
+          pageId,
+          nonEmptyHtml,
+          host,
+          pageStateVerified: nextSessionVerified,
+        });
         if (previous && previous !== opened.session) {
           void invoke('page_preview_close', { session: previous }).catch(() => {});
         }
@@ -237,7 +311,18 @@ export function HtmlPreview({
     return () => {
       cancelled = true;
     };
-  }, [html, dir, host, name, documentPath, gate]);
+  }, [
+    html,
+    dir,
+    host,
+    name,
+    documentPath,
+    canonicalStatePath,
+    nextSessionVerified,
+    gate,
+    stateWriteLimiter,
+    stateReadLimiter,
+  ]);
 
   useEffect(
     () => () => {
@@ -428,6 +513,71 @@ export function HtmlPreview({
     window.addEventListener('message', listener);
     return () => window.removeEventListener('message', listener);
   }, [pageReplies, shown]);
+
+  /**
+   * Handles client-side view state (`river-pilot.state` / `river-pilot.state.get`)
+   * strictly isolated from `pageReplies`, gestures, chat, outbox, and Tauri IPC.
+   * Requires neither `pageReplies` opt-in nor a user gesture nor iframe focus,
+   * and accepts messages only from this exact active top-level iframe.
+   */
+  const handlePageStateMessage = useEffectEvent((event: MessageEvent) => {
+    if (!pageStateAllowed) return;
+    const targetFrame = frame.current;
+    if (!targetFrame || !targetFrame.isConnected || !shown) return;
+    if (activeSession.current !== shown.session) return;
+    if (!targetFrame.contentWindow || event.source !== targetFrame.contentWindow) return;
+    // Sandboxed `allow-scripts` frames always have opaque origin `"null"` (empty in synthetic tests).
+    if (event.origin && event.origin !== 'null') return;
+    if (!stateThreadId) return;
+    if (!isPlainObject(event.data)) return;
+    const type = event.data.type;
+    if (type !== 'river-pilot.state' && type !== 'river-pilot.state.get') return;
+
+    const scope = { threadId: stateThreadId, host: shown.host, path: shown.statePath };
+    if (type === 'river-pilot.state.get') {
+      if (!stateReadLimiter.allow()) return;
+      const message = parsePageStateMessage(event.data);
+      if (!message || message.type !== 'river-pilot.state.get') return;
+      const saved = getPageState(scope, shown.pageId);
+      if (saved === undefined) return;
+      if (activeSession.current !== shown.session || frame.current !== targetFrame) return;
+      targetFrame.contentWindow.postMessage(
+        { type: 'river-pilot.state.restore', state: saved },
+        '*',
+      );
+      return;
+    }
+
+    if (!stateWriteLimiter.allow()) return;
+    const message = parsePageStateMessage(event.data);
+    if (!message || message.type !== 'river-pilot.state') return;
+    if (message.clear) {
+      deletePageState(scope);
+    } else {
+      setValidatedPageState(scope, shown.pageId, message);
+    }
+  });
+
+  // Attached in `useLayoutEffect` (synchronously after iframe commit) so an
+  // early inline `<script>` posting `river-pilot.state.get` is never missed.
+  useLayoutEffect(() => {
+    if (!shown || !pageStateAllowed) return;
+    const listener = (event: MessageEvent) => handlePageStateMessage(event);
+    window.addEventListener('message', listener);
+    return () => window.removeEventListener('message', listener);
+  }, [shown, pageStateAllowed]);
+
+  const handleFrameLoad = () => {
+    if (!pageStateAllowed) return;
+    const targetFrame = frame.current;
+    if (!targetFrame || !targetFrame.isConnected || !shown) return;
+    if (activeSession.current !== shown.session) return;
+    if (!stateThreadId || !shown.nonEmptyHtml) return;
+    reconcilePageState(
+      { threadId: stateThreadId, host: shown.host, path: shown.statePath },
+      shown.pageId,
+    );
+  };
 
   /**
    * After any reset of pending replies (blocking, revoking, a thread switch
@@ -666,6 +816,7 @@ export function HtmlPreview({
           sandbox="allow-scripts"
           referrerPolicy="no-referrer"
           src={shown.url}
+          onLoad={handleFrameLoad}
         />
       )}
     </>

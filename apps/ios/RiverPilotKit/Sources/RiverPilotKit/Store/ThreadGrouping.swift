@@ -165,12 +165,40 @@ public struct PendingSend: Identifiable, Hashable, Sendable, Codable {
     /// Its command went to the host at least once, so its outcome may be
     /// unknown.
     public var attempted = false
+    /// How the send asked to reach the thread; a send saved by a build from
+    /// before steering waits for the turn, as it did then.
+    public var delivery: Delivery = .queue
     public var id: String { item.id }
 
-    public init(item: Item, error: String? = nil, command: SendCommand? = nil) {
+    public init(item: Item, error: String? = nil, command: SendCommand? = nil, delivery: Delivery = .queue) {
         self.item = item
         self.error = error
         self.command = command
+        self.delivery = delivery
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case item, error, command, attempted, delivery
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        item = try container.decode(Item.self, forKey: .item)
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        command = try container.decodeIfPresent(SendCommand.self, forKey: .command)
+        attempted = try container.decodeIfPresent(Bool.self, forKey: .attempted) ?? false
+        delivery = try container.decodeIfPresent(Delivery.self, forKey: .delivery) ?? .queue
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(item, forKey: .item)
+        try container.encodeIfPresent(error, forKey: .error)
+        try container.encodeIfPresent(command, forKey: .command)
+        try container.encode(attempted, forKey: .attempted)
+        // Outbox entries always wait for the turn; omitting the default keeps
+        // the file identical to builds from before steering.
+        if delivery != .queue { try container.encode(delivery, forKey: .delivery) }
     }
 }
 

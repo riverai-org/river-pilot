@@ -82,11 +82,6 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
 ] }
 
-[build-dependencies]
-# The URL parser the exporter uses (`reqwest::Url`), so the build accepts
-# only an endpoint the exporter can use.
-url = "2"
-
 [dev-dependencies]
 axum = "0.8"
 ctor = { version = "1", default-features = false }

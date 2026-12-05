@@ -43,8 +43,6 @@
 - [Appearance](appearance.md): themes, your own theme, text sizes
 - [Keyboard shortcuts](keyboard-shortcuts.md)
 - [Privacy](privacy.md): what leaves your machine, and deleting local history
-- [Telemetry](telemetry.md): off unless a build includes it and you opt in;
-  every field it can send
 
 ---
 

@@ -218,11 +218,13 @@ pub async fn forward(peer: &Arc<Peer>, run: Run) -> Result<Value> {
             peer.name
         );
     }
-    if !peer.runs(crate::link::HOST_RUN) {
-        bail!(
+    match peer.capability(crate::link::HOST_RUN) {
+        Some(true) => {}
+        Some(false) => bail!(
             "{} runs a River Pilot that cannot run commands for another host; update River Pilot there",
             peer.name
-        );
+        ),
+        None => bail!("{}Not connected to {}", crate::link::LINK_ERROR, peer.name),
     }
     let id = uuid::Uuid::new_v4().to_string();
     let mut stop = StopUnlessAnswered(Some((peer.clone(), id.clone())));

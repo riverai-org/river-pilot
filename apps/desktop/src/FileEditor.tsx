@@ -1,8 +1,10 @@
 import {
+  useCallback,
   useContext,
   useEffect,
   useEffectEvent,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
 } from 'react';
@@ -47,6 +49,9 @@ import {
   getCachedDocument,
   rememberCachedDocument,
 } from './documentCache';
+import { DaemonCapabilities } from './hooks';
+import { ownerSupports, useOwnerSupports } from './HostChip';
+import { CANONICAL_DOCUMENT_PATHS_CAPABILITY } from './pageState';
 import { documentBasename, documentDirectory, onMachineOf } from './workspace';
 import { HtmlPreview } from './HtmlPreview';
 import { LivePreviewBlocks, useLivePreview } from './LivePreviewBlocks';
@@ -130,6 +135,23 @@ export default function FileEditor({
   const [storedMode, setMode] = useDocumentView(`river-pilot-file-view-${draftKey}`, 'preview');
   const mode = storedMode === 'live' && preview !== 'markdown' ? 'editor' : storedMode;
   const keys = useContext(KeyConfig);
+  const hub = useContext(DaemonCapabilities);
+  const hubRef = useRef(hub);
+  useLayoutEffect(() => {
+    hubRef.current = hub;
+  }, [hub]);
+  const servingCanonicalPaths = useOwnerSupports(
+    host ?? undefined,
+    CANONICAL_DOCUMENT_PATHS_CAPABILITY,
+  );
+  const isServingCanonicalNow = useCallback(
+    () => ownerSupports(host ?? undefined, CANONICAL_DOCUMENT_PATHS_CAPABILITY, hubRef.current),
+    [host],
+  );
+  const stampDocument = (doc: FileDocument, verified: boolean): FileDocument => ({
+    ...doc,
+    canonicalVerified: verified,
+  });
   const showSource = !preview || mode !== 'preview';
   const directory = documentDirectory(path, cwd);
   const openRelative = (href: string) =>
@@ -159,7 +181,8 @@ export default function FileEditor({
   const rendered = useRef<HTMLDivElement>(null);
   const contentMenu = useRef<ContentContextMenuHandle>(null);
   const dirty = !!buffer && (!!buffer.retainText || buffer.text !== buffer.base.content);
-  const conflict = !!buffer && buffer.base.hash !== buffer.disk.hash;
+  const conflict =
+    !!buffer && (buffer.base.hash !== buffer.disk.hash || buffer.base.path !== buffer.disk.path);
   const loaded = !!buffer;
   const navigated = useRef<number>(undefined);
   useEffect(() => {
@@ -229,8 +252,9 @@ export default function FileEditor({
         events++;
         generation.current++;
         if (payload.document) {
-          rememberCachedDocument(host, cwd, path, payload.document);
-          received(payload.document);
+          const doc = stampDocument(payload.document, isServingCanonicalNow());
+          rememberCachedDocument(host, cwd, path, doc);
+          received(doc);
           setRevalidated(true);
           setError('');
         } else if (payload.error) {
@@ -245,20 +269,27 @@ export default function FileEditor({
         return;
       }
       watchTicket = beginDocumentCacheRequest(host);
+      const canonicalBefore = isServingCanonicalNow();
       try {
-        const document = await invoke<FileDocument>('watch_document', {
+        const rawDocument = await invoke<FileDocument>('watch_document', {
           path,
           ...fileArgs(cwd, host === null ? null : { host }),
           token,
         });
         if (!active) return;
+        const document = stampDocument(rawDocument, canonicalBefore && isServingCanonicalNow());
         // Revalidation (from cache or after a reconnect) that finds the same
         // file on disk changes nothing on screen so an active preview keeps
         // its frame; only different bytes are applied.
         if (!events) {
           rememberCachedDocument(host, cwd, path, document, watchTicket);
           const disk = current.current?.disk;
-          if (disk?.hash !== document.hash || disk?.content !== document.content) {
+          if (
+            disk?.hash !== document.hash ||
+            disk?.content !== document.content ||
+            disk?.path !== document.path ||
+            Boolean(disk?.canonicalVerified) !== Boolean(document.canonicalVerified)
+          ) {
             received(document);
           }
           setError('');
@@ -282,7 +313,7 @@ export default function FileEditor({
       stop?.();
       void invoke('unwatch_document', { token }).catch(console.error);
     };
-  }, [path, cwd, host, session, peerSession, directory]);
+  }, [path, cwd, host, session, peerSession, directory, isServingCanonicalNow]);
   // A watch on another host ends when its link drops; once the hub has
   // that host current again, the watch is opened afresh.
   useEffect(() => {
@@ -330,28 +361,35 @@ export default function FileEditor({
     setError('');
     try {
       const saveTicket = beginDocumentCacheRequest(host);
+      const saveCanonicalBefore = isServingCanonicalNow();
       const result = await invoke<SaveResult>('write_document', {
         path,
         ...fileArgs(cwd, host === null ? null : { host }),
         content,
         hash: overwrite ? submitted.disk.hash : submitted.base.hash,
       });
+      const resultDoc = stampDocument(
+        result.document,
+        saveCanonicalBefore && isServingCanonicalNow(),
+      );
       const latest = recoverFileDraft(draftKey, localStorage) ?? submitted;
-      rememberCachedDocument(host, cwd, path, result.document, saveTicket);
-      if (result.status === 'saved') saveReturned(draftKey, result.document);
+      rememberCachedDocument(host, cwd, path, resultDoc, saveTicket);
+      if (result.status === 'saved') saveReturned(draftKey, resultDoc);
       // The draft stays for a save still waiting, which needs the new version.
       persist(
         result.status === 'saved'
-          ? { ...savedDocument(latest, result.document), retainText: savesWaiting(draftKey) }
-          : { ...latest, disk: result.document },
+          ? { ...savedDocument(latest, resultDoc), retainText: savesWaiting(draftKey) }
+          : { ...latest, disk: resultDoc },
       );
       if (!mounted.current) return;
       const version = generation.current;
       const readTicket = beginDocumentCacheRequest(host);
-      const disk = await invoke<FileDocument>('read_document', {
+      const readCanonicalBefore = isServingCanonicalNow();
+      const rawDisk = await invoke<FileDocument>('read_document', {
         path,
         ...fileArgs(cwd, host === null ? null : { host }),
       });
+      const disk = stampDocument(rawDisk, readCanonicalBefore && isServingCanonicalNow());
       if (mounted.current && version === generation.current) {
         rememberCachedDocument(host, cwd, path, disk, readTicket);
         receive(disk, savesWaiting(draftKey));
@@ -388,12 +426,14 @@ export default function FileEditor({
     const submitted = current.current;
     const version = generation.current;
     const readTicket = beginDocumentCacheRequest(host);
+    const canonicalBefore = isServingCanonicalNow();
     try {
-      const disk = await invoke<FileDocument>('read_document', {
+      const rawDisk = await invoke<FileDocument>('read_document', {
         path,
         ...fileArgs(cwd, host === null ? null : { host }),
       });
       if (!mounted.current || version !== generation.current) return;
+      const disk = stampDocument(rawDisk, canonicalBefore && isServingCanonicalNow());
       rememberCachedDocument(host, cwd, path, disk, readTicket);
       setError('');
       persist(
@@ -424,18 +464,27 @@ export default function FileEditor({
   }, [watching]);
   const renameDocument = async (name: string) => {
     const renameTicket = beginDocumentCacheRequest(host);
-    const document = await invoke<FileDocument>('rename_document', {
+    const canonicalBefore = isServingCanonicalNow();
+    const rawDocument = await invoke<FileDocument>('rename_document', {
       path,
       ...fileArgs(cwd, host === null ? null : { host }),
       name,
     });
+    const document = stampDocument(rawDocument, canonicalBefore && isServingCanonicalNow());
     deleteCachedDocument(host, cwd, path, renameTicket);
     rememberCachedDocument(host, cwd, document.path, document, renameTicket);
     const next = receiveDocument(current.current, document);
     const renamedKey = fileDraftKey(cwd, document.path, host);
     preserveFileDraft(
       renamedKey,
-      { ...next, base: { ...next.base, path: document.path } },
+      {
+        ...next,
+        base: {
+          ...next.base,
+          path: document.path,
+          canonicalVerified: Boolean(next.base.canonicalVerified && document.canonicalVerified),
+        },
+      },
       localStorage,
     );
     preserveFileDraft(
@@ -548,11 +597,13 @@ export default function FileEditor({
                 html={buffer.text}
                 name={documentBasename(path, cwd)}
                 path={path}
+                resolvedPath={buffer.base.path}
                 dir={onMachineOf(cwd, directory)}
                 host={host}
                 openDocument={openRelative}
                 quoteTarget={quoteTarget}
                 pageReplies={pageReplies}
+                pageStateEnabled={servingCanonicalPaths && buffer.base.canonicalVerified === true}
                 toolbar={fileActions}
               />
             </div>

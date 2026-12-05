@@ -90,6 +90,7 @@ struct FixtureDecodingTests {
         #expect(snapshot.warps?.map(\.name) == ["River Pilot"])
         #expect(snapshot.capabilities?.questionBatches == true)
         #expect(snapshot.capabilities?.warpEdits == true, "the host lets the phone reorder and rename warps")
+        #expect(snapshot.capabilities?.steers == true, "the host takes a steer from a phone safely")
         #expect(snapshot.alerts[Fixtures.janitor] == 1)
         #expect(snapshot.queued.map(\.prompt) == ["Also add a settings screen."])
         let kinds = snapshot.items.map(\.kind)
@@ -154,5 +155,37 @@ struct FixtureDecodingTests {
             let got = try JSONValue(encoding: call)
             #expect(got == want, "call \(call.id) \(call.call)")
         }
+    }
+
+    @Test func sendDeliveryAndQueuedSteerStatesDecodeAndEncode() throws {
+        let steerAction = Action.send(threadId: Fixtures.ship, request: "r1", prompt: "Now", delivery: .steer).json
+        #expect(steerAction["delivery"] == .string("steer"))
+        let queueAction = Action.send(threadId: Fixtures.ship, request: "r2", prompt: "Later").json
+        #expect(queueAction["delivery"] == .string("queue"))
+
+        #expect(RiverPilotThread(id: "t", title: "T", status: .running).sendDelivery == .steer)
+        #expect(RiverPilotThread(id: "t", title: "T", status: .delegating).sendDelivery == .steer)
+        #expect(RiverPilotThread(id: "t", title: "T", status: .idle).sendDelivery == .steer)
+        #expect(RiverPilotThread(id: "t", title: "T", status: .waiting).sendDelivery == .queue)
+
+        let steering: QueuedMessage = try JSONValue.object([
+            "id": "q1", "threadId": "t", "prompt": "Now", "state": "queued", "steer": true,
+        ]).decode(QueuedMessage.self)
+        #expect(steering.isSteering && !steering.isSending && !steering.isEditing)
+
+        let sending: QueuedMessage = try JSONValue.object([
+            "id": "q2", "threadId": "t", "prompt": "Now", "state": "sending",
+        ]).decode(QueuedMessage.self)
+        #expect(sending.isSteering && sending.isSending)
+
+        let editing: QueuedMessage = try JSONValue.object([
+            "id": "q3", "threadId": "t", "prompt": "Draft", "state": "editing", "steer": true,
+        ]).decode(QueuedMessage.self)
+        #expect(editing.isEditing && !editing.isSteering)
+
+        let waiting: QueuedMessage = try JSONValue.object([
+            "id": "q4", "threadId": "t", "prompt": "Later", "state": "queued",
+        ]).decode(QueuedMessage.self)
+        #expect(!waiting.isSteering && !waiting.isSending && !waiting.isEditing)
     }
 }

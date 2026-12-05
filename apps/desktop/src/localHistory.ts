@@ -51,7 +51,9 @@ export const KEPT_STORAGE = [
   'river-pilot-pane-shown',
   'river-pilot-pane-placement',
   'river-pilot-plan-hidden-columns',
+  'river-pilot-plan-hidden-columns-widths',
   'river-pilot-brief-hidden-columns',
+  'river-pilot-brief-hidden-columns-widths',
   SETTLED_KEY,
   OPENED_KEY,
 ];
@@ -73,6 +75,8 @@ export const HISTORY_STORAGE = [
   'river-pilot-chief-listed',
   'river-pilot-seen-needs',
   'river-pilot-page-grants',
+  'river-pilot-brief-state:',
+  'river-pilot-page-state',
 ];
 
 /**

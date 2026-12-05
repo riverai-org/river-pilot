@@ -15,14 +15,26 @@ export const RetryStatus = memo(function RetryStatus({ retry }: { retry: RetrySt
     }, 250);
     return () => window.clearInterval(timer);
   }, [deadline, retry.retryAt]);
-  const countdown = seconds > 0 ? ` · in ${seconds}s` : '…';
   const unreachable = clockTime(retry.unreachableSince);
   const limited = clockTime(retry.rateLimitedSince);
+  const provider = retry.provider?.trim();
+  const busy = !!limited && !!provider;
+  const countdown = busy
+    ? seconds > 0
+      ? ` in ${seconds}s`
+      : '…'
+    : seconds > 0
+      ? ` · in ${seconds}s`
+      : '…';
   const attempt = unreachable
     ? `Model gateway unreachable since ${unreachable} · retrying · attempt ${retry.attempt}`
-    : limited
-      ? `Rate limited since ${limited} · retrying · attempt ${retry.attempt}`
-      : `Retrying · attempt ${retry.attempt} of ${retry.maxAttempts}`;
+    : busy
+      ? retry.busyScope === 'service'
+        ? `${provider} is busy, retrying`
+        : `${provider} is busy for this account, retrying`
+      : limited
+        ? `Rate limited since ${limited} · retrying · attempt ${retry.attempt}`
+        : `Retrying · attempt ${retry.attempt} of ${retry.maxAttempts}`;
   return (
     <div
       className="trace activity-line retry-status"

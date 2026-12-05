@@ -17,6 +17,7 @@ icon = "M16.778 1.844v1.919q-.569-.026-1.138-.032-.708-.008-1.415.037c-1.93.126-
 # key when no session id is sent:
 # https://openrouter.ai/docs/guides/best-practices/prompt-caching
 chatCacheKey = true
+gateway = true
 
 [[providers]]
 id = "openrouter"

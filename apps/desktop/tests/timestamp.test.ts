@@ -25,6 +25,7 @@ describe('local timestamps', () => {
     vi.stubEnv('TZ', zone);
     vi.setSystemTime(new Date(now));
     expect(localTimestamp(value, 'date')).toBe(day);
+    expect(localTimestamp(value, 'datetime')).toBe(`${day}, ${localTimestamp(value, 'time')}`);
     expect(localTimestamp(value)).toBe(`${day}, ${new Date(value).toLocaleTimeString()}`);
     expect(renderToStaticMarkup(createElement(Timestamp, { at: value }))).toContain(
       `dateTime="${new Date(value).toISOString()}"`,
@@ -38,8 +39,24 @@ describe('local timestamps', () => {
       expect(localTimestamp(value, 'date')).toBe(
         new Date(value).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
       );
+      expect(localTimestamp(value, 'datetime')).toBe(
+        `${new Date(value).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}, ${localTimestamp(value, 'time')}`,
+      );
     },
   );
+
+  it('includes the year in datetime format for dates from another calendar year', () => {
+    vi.stubEnv('TZ', 'UTC');
+    const priorYear = '2026-09-26T14:05:00Z';
+    expect(localTimestamp(priorYear, 'datetime')).toBe(
+      `${new Date(priorYear).toLocaleDateString(undefined, {
+        timeZone: 'UTC',
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      })}, ${localTimestamp(priorYear, 'time')}`,
+    );
+  });
   it.each(['America/Los_Angeles', 'Asia/Tokyo', 'UTC'])(
     'displays UTC instants in %s, keeping UTC in the datetime attribute',
     (zone) => {

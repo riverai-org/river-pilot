@@ -422,3 +422,113 @@ fn notice_account_field_is_backwards_compatible_both_ways() -> Result<()> {
     assert_eq!(round_tripped, notice);
     Ok(())
 }
+
+#[tokio::test]
+async fn emitted_notice_snapshots_stay_ordered_across_concurrent_withdrawal_and_show() -> Result<()>
+{
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    struct BlockingSink {
+        hold_next_emit: AtomicBool,
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+        emitted: Mutex<Vec<Vec<crate::errors::Notice>>>,
+    }
+    impl Events for BlockingSink {
+        fn emit(&self, name: &str, payload: Value) -> Result<()> {
+            if name == "river-pilot-notices" {
+                let snapshot: Vec<crate::errors::Notice> = serde_json::from_value(payload)?;
+                if self.hold_next_emit.swap(false, Ordering::SeqCst) {
+                    self.entered.wait();
+                    self.release.wait();
+                }
+                self.emitted.lock().push(snapshot);
+            }
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let sink = Arc::new(BlockingSink {
+        hold_next_emit: AtomicBool::new(false),
+        entered: entered.clone(),
+        release: release.clone(),
+        emitted: Mutex::new(Vec::new()),
+    });
+    let state = Arc::new(State::new(
+        Install {
+            root: root.path().to_path_buf(),
+            resource_dir: root.path().to_path_buf(),
+            system_config_dir: root.path().to_path_buf(),
+            version: "0.1.0-test".into(),
+        },
+        Store::open(root.path())?,
+        Config::default(),
+        None,
+    )?);
+    let core = Core::new(state, sink.clone(), Arc::new(NoopPlatform));
+    let tag = "status:hosted";
+
+    // Seed an initial card.
+    crate::errors::show(
+        &core,
+        crate::errors::Notice {
+            open_providers: true,
+            account: Some(tag.to_owned()),
+            ..crate::errors::Notice::new("Old pause", "Old.")
+        },
+    );
+    sink.emitted.lock().clear();
+
+    // Arm the sink so Thread A's withdrawal emit pauses inside `core.emit`,
+    // simulating a delayed withdrawal event while Thread B concurrently
+    // publishes a brand-new refusal card.
+    sink.hold_next_emit.store(true, Ordering::SeqCst);
+    let core_withdraw = core.clone();
+    let withdraw_thread = std::thread::spawn(move || {
+        crate::errors::withdraw_account(&core_withdraw, tag);
+    });
+    // Wait until Thread A is inside `core.emit` with its empty snapshot.
+    entered.wait();
+
+    // Thread B mutates `notices` to publish the new refusal card (not blocked
+    // by `notices.lock()` because `emit_notices` released it!), then waits on
+    // `notices_publisher` to emit strictly after Thread A finishes.
+    let core_show = core.clone();
+    let show_thread = std::thread::spawn(move || {
+        crate::errors::show(
+            &core_show,
+            crate::errors::Notice {
+                open_providers: true,
+                account: Some(tag.to_owned()),
+                ..crate::errors::Notice::new("New refusal", "Blocked.")
+            },
+        );
+    });
+    // Wait deterministically until Thread B has written the new card into
+    // `core.state.notices` while Thread A is still paused in `core.emit`.
+    while core.state.notices.lock().is_empty() {
+        std::thread::yield_now();
+    }
+
+    // Release Thread A's delayed emit and join both threads.
+    release.wait();
+    withdraw_thread.join().expect("withdraw thread finished");
+    show_thread.join().expect("show thread finished");
+
+    let emitted = sink.emitted.lock().clone();
+    assert!(emitted.len() >= 2, "{emitted:?}");
+    let last = emitted.last().expect("final emitted snapshot");
+    assert_eq!(
+        last.len(),
+        1,
+        "delayed withdrawal snapshot must never overwrite a newer refusal card: {emitted:?}"
+    );
+    assert_eq!(last[0].title, "New refusal");
+    Ok(())
+}

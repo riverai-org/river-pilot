@@ -84,3 +84,30 @@ it('offers Open Providers on a sign-in readiness notice', async () => {
   await act(async () => open!.click());
   expect(openProviders).toHaveBeenCalledOnce();
 });
+
+it('shows Check for updates on openUpdate notices only when the updater is available', async () => {
+  const updateNotice: NeedsYouNotice = {
+    id: 'update',
+    title: 'Update River Pilot to use Example',
+    text: "This River Pilot build isn't accepted by Example. Update River Pilot, then send the thread a message to retry.",
+    openUpdate: true,
+  };
+  const checkUpdate = vi.fn();
+  await act(async () =>
+    root.render(<NoticeCards notices={[updateNotice]} fail={vi.fn()} checkUpdate={checkUpdate} />),
+  );
+  const button = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+    (entry) => entry.textContent === 'Check for updates',
+  );
+  expect(button).toBeDefined();
+  await act(async () => {
+    button!.click();
+  });
+  expect(checkUpdate).toHaveBeenCalledTimes(1);
+
+  await act(async () => root.render(<NoticeCards notices={[updateNotice]} fail={vi.fn()} />));
+  const hidden = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
+    (entry) => entry.textContent === 'Check for updates',
+  );
+  expect(hidden).toBeUndefined();
+});

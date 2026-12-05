@@ -16,7 +16,14 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import ai.river.pilot.kit.RiverPilotAddress
@@ -45,12 +52,10 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import android.content.ClipboardManager
 import android.text.format.Formatter
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -426,10 +431,16 @@ private fun address(url: String): String =
 
 /** Scans a pairing code with the camera; the result pairs at once. */
 @Composable
-private fun rememberScanner(model: AppModel): () -> Unit {
+private fun rememberScanner(
+    model: AppModel,
+    onScanned: () -> Unit = {},
+): () -> Unit {
     val launcher =
         rememberLauncherForActivityResult(ScanContract()) { result ->
-            result.contents?.let(model::pair)
+            result.contents?.let { scanned ->
+                onScanned()
+                model.pair(scanned)
+            }
         }
     return {
         launcher.launch(
@@ -443,72 +454,191 @@ private fun rememberScanner(model: AppModel): () -> Unit {
 }
 
 /**
+ * Holds a pairing link in memory only (never `rememberSaveable`: the link carries a bearer code)
+ * above any lazy item, and clears it only when a pairing attempt completes.
+ */
+@Composable
+private fun rememberPairingLinkDraft(model: AppModel): MutableState<String> {
+    val link = remember { mutableStateOf("") }
+    var lastCompletions by remember { mutableIntStateOf(model.pairingCompletions) }
+    LaunchedEffect(model.pairingCompletions) {
+        if (model.pairingCompletions != lastCompletions) {
+            lastCompletions = model.pairingCompletions
+            link.value = ""
+        }
+    }
+    return link
+}
+
+/**
  * Pairs this phone with a River Pilot: scan the code in River Pilot's Settings → Phones,
  * or paste its link. The first screen while the phone has nowhere to connect.
  */
 @Composable
 fun PairingScreen(model: AppModel) {
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    var link by rememberPairingLinkDraft(model)
+    val scrollToTop: () -> Unit = { scope.launch { listState.scrollToItem(0) } }
+    val scan = rememberScanner(model, onScanned = scrollToTop)
+    val state = model.pairingState
+    val connection by model.store.connection.collectAsStateWithLifecycle()
+    val offlineReason =
+        (connection as? ConnectionState.Offline)
+            ?.reason
+            ?.takeIf { state is AppModel.PairingState.Pairing && state.digits == null }
+    LaunchedEffect(state) {
+        if (state !is AppModel.PairingState.Idle) {
+            listState.scrollToItem(0)
+        }
+    }
+    LaunchedEffect(offlineReason) {
+        if (offlineReason != null) {
+            listState.scrollToItem(0)
+        }
+    }
     Scaffold { padding ->
-        LazyColumn(Modifier.padding(padding).fillMaxSize(), contentPadding = pagePadding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            item { Text("Connect to your River Pilot", style = MaterialTheme.typography.headlineSmall) }
-            model.notice?.let { notice -> item { Text(notice, color = StatusColors.waiting, modifier = Modifier.testTag("pairing-notice")) } }
-            item { Heading("On your computer") }
-            item { Text("1. In River Pilot, open Settings → Phones.") }
-            item { Text("2. Turn on Allow phones to connect.") }
-            item { Text("3. Choose Pair a phone, then Allow this phone there when it asks.") }
-            item { Heading("On this phone") }
-            item { PairingForm(model) }
+        LazyColumn(
+            Modifier.padding(padding).fillMaxSize().testTag("pairing-list"),
+            state = listState,
+            contentPadding = pagePadding,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "pairing-top") {
+                Text(
+                    "Connect to your River Pilot",
+                    Modifier.testTag("pairing-top"),
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+            }
+            model.notice?.let { notice ->
+                item(key = "pairing-notice") {
+                    Text(notice, color = StatusColors.waiting, modifier = Modifier.testTag("pairing-notice"))
+                }
+            }
+            if (!model.connects && state !is AppModel.PairingState.Idle) {
+                item(key = "pairing-status") { PairingStatus(model, state) }
+            }
+            item(key = "on-your-computer") { Heading("On your computer") }
+            item(key = "step-1") { Text("1. In River Pilot, open Settings → Phones.") }
+            item(key = "step-2") {
+                Text(
+                    "2. Turn on Allow phones to connect. An older River Pilot also asks for an address this phone can reach: the same Wi-Fi, Tailscale or WireGuard.",
+                )
+            }
+            item(key = "step-3") { Text("3. Choose Pair a phone.") }
+            item(key = "on-this-phone") { Heading("On this phone") }
+            item(key = "pairing-form") {
+                PairingForm(
+                    model = model,
+                    link = link,
+                    onLinkChange = { link = it },
+                    scan = scan,
+                    onSubmitted = scrollToTop,
+                )
+            }
         }
     }
 }
 
+/**
+ * The live pairing progress, 6-digit Allow confirmation, or failure, kept above the setup
+ * instructions so every row sits above the fold without clobbering child tags (`pairing-digits`,
+ * `pairing-offline`, `pairing-cancel`).
+ */
 @Composable
-private fun PairingForm(model: AppModel) {
-    // Not rememberSaveable: the link carries a bearer code, which must not
-    // reach the saved-state Bundle.
-    var link by remember { mutableStateOf("") }
-    val scan = rememberScanner(model)
+private fun PairingStatus(
+    model: AppModel,
+    state: AppModel.PairingState,
+) {
+    when (state) {
+        AppModel.PairingState.Idle -> {}
+        is AppModel.PairingState.Pairing ->
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val digits = state.digits
+                if (digits == null) {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .testTag("pairing-progress")
+                            .semantics(mergeDescendants = true) {},
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Text("Connecting to ${state.name}…")
+                    }
+                    PairingOffline(model)
+                } else {
+                    ConfirmOnComputer(state.name, digits)
+                }
+                TextButton(
+                    onClick = model::cancelPairing,
+                    modifier = Modifier.testTag("pairing-cancel"),
+                ) {
+                    Text("Cancel")
+                }
+            }
+        is AppModel.PairingState.Failed ->
+            Text(
+                state.reason,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.testTag("pairing-error"),
+            )
+    }
+}
+
+@Composable
+private fun PairingForm(
+    model: AppModel,
+    link: String,
+    onLinkChange: (String) -> Unit,
+    scan: () -> Unit,
+    onSubmitted: () -> Unit = {},
+) {
+    val context = LocalContext.current
     val pairing = model.pairingState is AppModel.PairingState.Pairing
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Button(onClick = scan, enabled = !pairing, modifier = Modifier.testTag("pairing-scan")) { Text("Scan the pairing code") }
         OutlinedTextField(
             value = link,
-            onValueChange = { link = it },
+            onValueChange = onLinkChange,
             label = { Text("Or paste the pairing link") },
             textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
             modifier = Modifier.fillMaxWidth().testTag("pairing-link"),
         )
-        TextButton(
-            onClick = {
-                model.pair(link)
-                link = ""
-            },
-            enabled = link.isNotBlank() && !pairing,
-            modifier = Modifier.testTag("pairing-connect"),
-        ) { Text("Connect") }
-        Caption("The code works once, for a few minutes. Treat it like a password: anyone with it can pair their phone instead.")
-        // A phone paired with another River Pilot shows this in PairingProgressDialog.
-        if (!model.connects) {
-            when (val state = model.pairingState) {
-                AppModel.PairingState.Idle -> {}
-                is AppModel.PairingState.Pairing ->
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        val digits = state.digits
-                        if (digits == null) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                                Text("Connecting to ${state.name}…", Modifier.weight(1f))
-                                TextButton(onClick = model::cancelPairing) { Text("Cancel") }
-                            }
-                            PairingOffline(model)
-                        } else {
-                            ConfirmOnComputer(state.name, digits)
-                            TextButton(onClick = model::cancelPairing, modifier = Modifier.testTag("pairing-cancel")) { Text("Cancel") }
-                        }
-                    }
-                is AppModel.PairingState.Failed -> Text(state.reason, color = MaterialTheme.colorScheme.error, modifier = Modifier.testTag("pairing-error"))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            TextButton(
+                onClick = {
+                    val pasted =
+                        runCatching {
+                            context
+                                .getSystemService(ClipboardManager::class.java)
+                                ?.primaryClip
+                                ?.takeIf { it.itemCount > 0 }
+                                ?.getItemAt(0)
+                                ?.text
+                                ?.toString()
+                        }.getOrNull()
+                    if (!pasted.isNullOrEmpty()) onLinkChange(pasted)
+                },
+                enabled = !pairing,
+                modifier = Modifier.testTag("pairing-paste"),
+            ) {
+                Text("Paste")
+            }
+            Spacer(Modifier.weight(1f))
+            TextButton(
+                onClick = {
+                    onSubmitted()
+                    model.pair(link)
+                },
+                enabled = link.isNotBlank() && !pairing,
+                modifier = Modifier.testTag("pairing-connect"),
+            ) {
+                Text("Connect")
             }
         }
+        Caption("The code works once, for a few minutes. Treat it like a password: anyone with it can pair their phone instead.")
     }
 }
 
@@ -522,7 +652,11 @@ private fun ConfirmOnComputer(
     digits: String,
 ) {
     Column(Modifier.testTag("pairing-confirm"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("Confirm on $name. It should show", style = MaterialTheme.typography.bodyLarge)
+        Text(
+            "Confirm on $name. It should show",
+            Modifier.testTag("pairing-approval"),
+            style = MaterialTheme.typography.bodyLarge,
+        )
         Text(
             digits.chunked(3).joinToString(" "),
             Modifier
@@ -532,7 +666,7 @@ private fun ConfirmOnComputer(
             style = MaterialTheme.typography.headlineMedium,
             fontFamily = FontFamily.Monospace,
         )
-        Caption("Allow it there only if the digits match.")
+        Caption("Choose Allow there only if the digits match.")
     }
 }
 
@@ -552,13 +686,22 @@ private fun PairingOffline(model: AppModel) {
 @Composable
 internal fun PairAnother(model: AppModel) {
     var open by rememberSaveable { mutableStateOf(false) }
+    var link by rememberPairingLinkDraft(model)
+    val scan = rememberScanner(model)
     if (!open) {
         SettingsRow(Modifier.clickable(role = Role.Button) { open = true }) {
             Text("Pair with another River Pilot", Modifier.weight(1f))
             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     } else {
-        Column(Modifier.padding(16.dp)) { PairingForm(model) }
+        Column(Modifier.padding(16.dp)) {
+            PairingForm(
+                model = model,
+                link = link,
+                onLinkChange = { link = it },
+                scan = scan,
+            )
+        }
     }
 }
 

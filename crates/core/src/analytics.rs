@@ -41,11 +41,12 @@ use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::future::join_all;
 use parking_lot::Mutex;
+use river_pilot_harness::{RouteKind, Routing};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Rows, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{peers::Peer, session::Request};
+use crate::{peers::Peer, provider::Provider, session::Request};
 
 /// The bucket sizes the page offers, in seconds: 5 minutes, 15 minutes, an
 /// hour, and a day.
@@ -74,6 +75,25 @@ const CHUNK_MS: i64 = RETAIN_DAYS * DAY_MS;
 /// or a stop) and the thread has not asked again.
 const IN_FLIGHT_LIMIT_MS: i64 = 2 * 3_600_000;
 
+/// Logarithmic histogram ratio for window-level latency summaries (`<= 1%`
+/// relative quantile error across `[1 .. u32::MAX]`).
+pub const LATENCY_SUMMARY_GAMMA: f64 = 1.02;
+
+/// Logarithmic histogram ratio for per-bucket latency trend histograms
+/// (`<= 2.5%` relative quantile error).
+pub const LATENCY_BUCKET_GAMMA: f64 = 1.05;
+
+/// Minimum decode window (ms) required before computing decode tok/s, avoiding
+/// single-chunk timing spikes.
+const MIN_DECODE_MS: i64 = 100;
+
+/// Minimum output tokens required before computing decode tok/s.
+const MIN_DECODE_OUTPUT_TOKENS: u64 = 10;
+
+/// Scale factor for storing decode tok/s as integer tenths (`deci-tok/s`) inside
+/// [`LogHistogram`].
+pub const DECODE_TPS_SCALE: f64 = 10.0;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Query {
@@ -96,6 +116,10 @@ pub struct Query {
     /// change. Without them each bucket is `bucket` seconds long.
     #[serde(default)]
     pub starts: Option<Vec<String>>,
+    /// Include per-(model, effort, provider, route) latency histograms.
+    /// Opt-in so older callers receive zero extra payload bytes.
+    #[serde(default)]
+    pub latency: bool,
 }
 
 /// One completed model call, as much as the series need.
@@ -108,6 +132,28 @@ pub struct Call {
     pub start: i64,
     pub end: i64,
     pub tokens: Tokens,
+    pub(crate) latency: Option<CallLatency>,
+}
+
+/// Compact per-call latency measurements retained in memory (zero heap
+/// allocations per call; strings are interned inside `Replay::strings`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CallLatency {
+    pub model: Option<u32>,
+    pub effort: Option<u32>,
+    pub provider: Option<u32>,
+    pub provider_name: Option<u32>,
+    pub route: Option<RouteKind>,
+    /// Legacy fallback fields populated only when `provider` or `route` is absent.
+    pub legacy_base_url: Option<u32>,
+    pub legacy_auth: Option<u32>,
+    pub has_gateway_header: bool,
+    pub ttft_ms: Option<u32>,
+    pub first_visible_ms: Option<u32>,
+    pub missing_first_visible: bool,
+    pub total_ms: u32,
+    pub decode_deci_tps: Option<u32>,
+    pub retried: bool,
 }
 
 /// A call's tokens split into parts that add up to its total input plus
@@ -231,6 +277,10 @@ pub struct Series {
     /// The window's web searches; missing from a host without them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<WebSearches>,
+    /// The window's model latency histograms; present when [`Query::latency`]
+    /// is true and missing from older daemons without latency analytics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency: Option<Latency>,
     /// When the counted hosts' first recorded request was made (RFC 3339):
     /// how far back the page can scroll. Missing from a host without
     /// history reads, or with no requests.
@@ -309,6 +359,427 @@ pub struct HostPart {
 pub struct InFlight {
     pub top_level: u32,
     pub subagent: u32,
+}
+
+fn default_summary_gamma() -> f64 {
+    LATENCY_SUMMARY_GAMMA
+}
+
+fn default_bucket_gamma() -> f64 {
+    LATENCY_BUCKET_GAMMA
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+/// Associative, commutative sparse logarithmic histogram (DDSketch-style) for
+/// bounded-error percentile aggregation across linked hosts and history chunks.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LogHistogram {
+    pub count: u64,
+    pub min: u32,
+    pub max: u32,
+    pub sum: u64,
+    /// Sorted `(bin_index, count)` pairs; empty when `count == 0`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bins: Vec<(u16, u32)>,
+}
+
+impl LogHistogram {
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Maps an integer measurement to its sparse log bin index.
+    /// `0` maps to bin `0`; `v >= 1` maps to `floor(ln(v) / ln(gamma)) + 1`.
+    pub fn bin_for(value: u32, gamma: f64) -> u16 {
+        if value == 0 {
+            0
+        } else {
+            let index = (f64::from(value).ln() / gamma.ln()).floor() as u64 + 1;
+            index.min(u64::from(u16::MAX)) as u16
+        }
+    }
+
+    /// Geometric midpoint of `bin`, covering `[gamma^(bin-1), gamma^bin)`.
+    pub fn bin_midpoint(bin: u16, gamma: f64) -> f64 {
+        if bin == 0 {
+            0.0
+        } else {
+            gamma.powf(f64::from(bin) - 0.5)
+        }
+    }
+
+    /// Records one measurement using binning ratio `gamma`.
+    pub fn add(&mut self, value: u32, gamma: f64) {
+        if self.count == 0 {
+            self.min = value;
+            self.max = value;
+        } else {
+            self.min = self.min.min(value);
+            self.max = self.max.max(value);
+        }
+        self.count = self.count.saturating_add(1);
+        self.sum = self.sum.saturating_add(u64::from(value));
+        let bin = Self::bin_for(value, gamma);
+        match self.bins.binary_search_by_key(&bin, |&(index, _)| index) {
+            Ok(pos) => self.bins[pos].1 = self.bins[pos].1.saturating_add(1),
+            Err(pos) => self.bins.insert(pos, (bin, 1)),
+        }
+    }
+
+    /// Canonicalizes `bins` into strictly ascending, non-zero `(bin, count)` pairs.
+    fn normalize(&mut self) {
+        if self.count == 0 {
+            self.min = 0;
+            self.max = 0;
+            self.sum = 0;
+            self.bins.clear();
+            return;
+        }
+        let sorted = self.bins.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && self.bins.iter().all(|&(_, count)| count > 0);
+        if sorted {
+            return;
+        }
+        self.bins.sort_unstable_by_key(|&(bin, _)| bin);
+        let mut out: Vec<(u16, u32)> = Vec::with_capacity(self.bins.len());
+        for (bin, count) in self.bins.drain(..) {
+            if count == 0 {
+                continue;
+            }
+            if let Some(last) = out.last_mut()
+                && last.0 == bin
+            {
+                last.1 = last.1.saturating_add(count);
+            } else {
+                out.push((bin, count));
+            }
+        }
+        self.bins = out;
+    }
+
+    /// Merges `other` (recorded with the same `gamma`) into `self`.
+    pub fn merge(&mut self, other: &Self) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other.clone();
+            self.normalize();
+            return;
+        }
+        self.normalize();
+        let mut rhs = other.clone();
+        rhs.normalize();
+        self.min = self.min.min(rhs.min);
+        self.max = self.max.max(rhs.max);
+        self.count = self.count.saturating_add(rhs.count);
+        self.sum = self.sum.saturating_add(rhs.sum);
+        let mut merged = Vec::with_capacity(self.bins.len() + rhs.bins.len());
+        let (mut i, mut j) = (0, 0);
+        while i < self.bins.len() && j < rhs.bins.len() {
+            let (left_bin, left_count) = self.bins[i];
+            let (right_bin, right_count) = rhs.bins[j];
+            if left_bin < right_bin {
+                merged.push((left_bin, left_count));
+                i += 1;
+            } else if right_bin < left_bin {
+                merged.push((right_bin, right_count));
+                j += 1;
+            } else {
+                merged.push((left_bin, left_count.saturating_add(right_count)));
+                i += 1;
+                j += 1;
+            }
+        }
+        merged.extend_from_slice(&self.bins[i..]);
+        merged.extend_from_slice(&rhs.bins[j..]);
+        self.bins = merged;
+    }
+
+    /// Estimates quantile `p` (`0.0..=1.0`), clamped to `[min, max]`.
+    pub fn quantile(&self, p: f64, gamma: f64) -> Option<f64> {
+        if self.count == 0 {
+            return None;
+        }
+        let p = p.clamp(0.0, 1.0);
+        if p <= 0.0 {
+            return Some(f64::from(self.min));
+        }
+        if p >= 1.0 {
+            return Some(f64::from(self.max));
+        }
+        let target = (p * self.count as f64).ceil().max(1.0) as u64;
+        let mut seen = 0u64;
+        for &(bin, count) in &self.bins {
+            seen = seen.saturating_add(u64::from(count));
+            if seen >= target {
+                let value = Self::bin_midpoint(bin, gamma);
+                return Some(value.clamp(f64::from(self.min), f64::from(self.max)));
+            }
+        }
+        Some(f64::from(self.max))
+    }
+
+    pub fn mean(&self) -> Option<f64> {
+        (self.count > 0).then(|| self.sum as f64 / self.count as f64)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Latency {
+    #[serde(default = "default_summary_gamma")]
+    pub summary_gamma: f64,
+    #[serde(default = "default_bucket_gamma")]
+    pub bucket_gamma: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary: Vec<LatencyCell>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buckets: Vec<LatencyBucket>,
+    /// Included peer host names whose build omitted latency analytics.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// Eligible window calls that lacked a recorded `effort` (legacy rows).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub legacy_missing_effort: u64,
+    /// Eligible window calls that lacked a recorded `firstVisibleAt` (legacy rows).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub legacy_missing_visible: u64,
+}
+
+impl Default for Latency {
+    fn default() -> Self {
+        Self {
+            summary_gamma: LATENCY_SUMMARY_GAMMA,
+            bucket_gamma: LATENCY_BUCKET_GAMMA,
+            summary: Vec::new(),
+            buckets: Vec::new(),
+            missing: Vec::new(),
+            legacy_missing_effort: 0,
+            legacy_missing_visible: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LatencyCell {
+    pub host: String,
+    pub provider: String,
+    pub provider_name: String,
+    pub route: RouteKind,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    pub subagent: bool,
+    pub n: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub retried: u64,
+    #[serde(default, skip_serializing_if = "LogHistogram::is_empty")]
+    pub ttft: LogHistogram,
+    #[serde(default, skip_serializing_if = "LogHistogram::is_empty")]
+    pub first_visible: LogHistogram,
+    #[serde(default, skip_serializing_if = "LogHistogram::is_empty")]
+    pub total: LogHistogram,
+    /// Decode throughput in tenths of output tokens/sec (`DECODE_TPS_SCALE`).
+    #[serde(default, skip_serializing_if = "LogHistogram::is_empty")]
+    pub decode_tps: LogHistogram,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LatencyBucket {
+    pub bucket: usize,
+    /// Index into [`Latency::summary`].
+    pub cell: usize,
+    #[serde(default, skip_serializing_if = "LogHistogram::is_empty")]
+    pub ttft: LogHistogram,
+    #[serde(default, skip_serializing_if = "LogHistogram::is_empty")]
+    pub first_visible: LogHistogram,
+    #[serde(default, skip_serializing_if = "LogHistogram::is_empty")]
+    pub total: LogHistogram,
+    #[serde(default, skip_serializing_if = "LogHistogram::is_empty")]
+    pub decode_tps: LogHistogram,
+}
+
+/// Snapshot of a host's configured providers used to resolve legacy `call`
+/// records that predate explicit `routing.provider` / `routing.route` stamping,
+/// without writing anything back to SQLite.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderResolver {
+    entries: Vec<ResolvedProvider>,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedProvider {
+    base_url: String,
+    auth: String,
+    provider_id: String,
+    provider_name: String,
+    route: RouteKind,
+    gateway_route: RouteKind,
+}
+
+impl ProviderResolver {
+    pub fn from_providers(providers: &[Provider]) -> Self {
+        let leads = crate::provider::group_leads(providers);
+        let entries = providers
+            .iter()
+            .map(|provider| {
+                let lead = leads.get(provider.id.as_str()).copied().unwrap_or(provider);
+                let plain = Routing {
+                    base_url: provider.base_url.clone(),
+                    ..Routing::default()
+                };
+                let mut with_gateway = plain.clone();
+                with_gateway
+                    .headers
+                    .insert("x-gateway-header".to_owned(), "1".to_owned());
+                ResolvedProvider {
+                    base_url: normalize_base_url(&provider.base_url),
+                    auth: provider.credential.label(),
+                    provider_id: lead.id.clone(),
+                    provider_name: lead.display_name().to_owned(),
+                    route: crate::provider::classify_route(provider, &plain),
+                    gateway_route: crate::provider::classify_route(provider, &with_gateway),
+                }
+            })
+            .collect();
+        Self { entries }
+    }
+
+    fn resolve(
+        &self,
+        base_url: Option<&str>,
+        auth: Option<&str>,
+        has_gateway_header: bool,
+    ) -> (String, String, RouteKind) {
+        let normalized = base_url.map(normalize_base_url);
+        if let Some(url) = normalized.as_deref() {
+            let matched = auth
+                .and_then(|auth| {
+                    self.entries
+                        .iter()
+                        .find(|entry| entry.base_url == url && entry.auth == auth)
+                })
+                .or_else(|| self.entries.iter().find(|entry| entry.base_url == url));
+            if let Some(entry) = matched {
+                let route = if has_gateway_header {
+                    entry.gateway_route
+                } else {
+                    entry.route
+                };
+                return (
+                    entry.provider_id.clone(),
+                    entry.provider_name.clone(),
+                    route,
+                );
+            }
+            // Fall back to compiled-in preset templates so removed/default
+            // presets still resolve cleanly on legacy calls.
+            for preset in crate::provider::presets() {
+                if let Some(provider) = preset
+                    .providers
+                    .iter()
+                    .find(|provider| normalize_base_url(&provider.base_url) == url)
+                {
+                    let mut routing = Routing {
+                        base_url: provider.base_url.clone(),
+                        ..Routing::default()
+                    };
+                    if has_gateway_header {
+                        routing
+                            .headers
+                            .insert("x-gateway-header".to_owned(), "1".to_owned());
+                    }
+                    let lead = preset.providers.first().unwrap_or(provider);
+                    let route = crate::provider::classify_route(provider, &routing);
+                    return (lead.id.clone(), preset.name.clone(), route);
+                }
+            }
+        }
+        let route = if has_gateway_header {
+            RouteKind::Gateway
+        } else if base_url.is_some_and(crate::provider::is_loopback_url) {
+            RouteKind::Local
+        } else {
+            RouteKind::Direct
+        };
+        ("unknown".to_owned(), "Unknown".to_owned(), route)
+    }
+
+    fn fingerprint(&self) -> u64 {
+        let mut acc = 0u64;
+        for (index, entry) in self.entries.iter().enumerate() {
+            acc = acc.wrapping_add(hash((
+                index,
+                &entry.base_url,
+                &entry.auth,
+                &entry.provider_id,
+                &entry.provider_name,
+                route_rank(entry.route),
+                route_rank(entry.gateway_route),
+            )));
+        }
+        acc
+    }
+}
+
+fn normalize_base_url(url: &str) -> String {
+    url.trim_end_matches('/').to_owned()
+}
+
+fn route_rank(route: RouteKind) -> u8 {
+    match route {
+        RouteKind::Direct => 0,
+        RouteKind::Gateway => 1,
+        RouteKind::Local => 2,
+    }
+}
+
+fn parse_route_kind(value: &str) -> Option<RouteKind> {
+    match value {
+        "direct" => Some(RouteKind::Direct),
+        "gateway" => Some(RouteKind::Gateway),
+        "local" => Some(RouteKind::Local),
+        _ => None,
+    }
+}
+
+fn has_gateway_header_json(raw: &str) -> bool {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) else {
+        return false;
+    };
+    map.keys().any(|key| key.starts_with("x-gateway-"))
+}
+
+#[derive(Default)]
+struct Strings {
+    values: Vec<String>,
+    index: HashMap<String, u32>,
+}
+
+impl Strings {
+    fn intern(&mut self, value: &str) -> Option<u32> {
+        if value.is_empty() {
+            return None;
+        }
+        if let Some(&id) = self.index.get(value) {
+            return Some(id);
+        }
+        let id = u32::try_from(self.values.len()).ok()?;
+        self.values.push(value.to_owned());
+        self.index.insert(value.to_owned(), id);
+        Some(id)
+    }
+
+    fn get(&self, id: u32) -> Option<&str> {
+        self.values.get(id as usize).map(String::as_str)
+    }
 }
 
 fn millis(at: &str) -> Result<i64> {
@@ -517,6 +988,7 @@ pub fn series(
         hosts: Vec::new(),
         peaks_summed: false,
         web_search: None,
+        latency: None,
         first: None,
         history: None,
     })
@@ -654,6 +1126,213 @@ fn tally(
         peaks,
         today: summary,
         in_flight,
+    }
+}
+
+/// Latency histograms tallied across one or more runs of a window's buckets.
+#[derive(Default)]
+struct LatencyTally {
+    cells: HashMap<LatencyKey, usize>,
+    summary: Vec<LatencyCell>,
+    buckets: HashMap<(usize, usize), BucketSketches>,
+    legacy_missing_effort: u64,
+    legacy_missing_visible: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LatencyKey {
+    provider: String,
+    provider_name: String,
+    route: RouteKind,
+    model: String,
+    effort: Option<String>,
+    subagent: bool,
+}
+
+#[derive(Default)]
+struct BucketSketches {
+    ttft: LogHistogram,
+    first_visible: LogHistogram,
+    total: LogHistogram,
+    decode_tps: LogHistogram,
+}
+
+impl LatencyTally {
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        host: &str,
+        offset: usize,
+        buckets: &Buckets,
+        calls: &[Call],
+        strings: &Strings,
+        threads: &HashMap<String, ThreadInfo>,
+        resolver: &ProviderResolver,
+    ) {
+        let unknown = ThreadInfo::default();
+        for call in calls {
+            let Some(lat) = call.latency else {
+                continue;
+            };
+            let Some(index) = buckets.index(call.end) else {
+                continue;
+            };
+            let Some(model) = lat.model.and_then(|id| strings.get(id)) else {
+                continue;
+            };
+            let effort = lat.effort.and_then(|id| strings.get(id)).map(str::to_owned);
+            let explicit_provider = lat.provider.and_then(|id| strings.get(id));
+            let explicit_name = lat.provider_name.and_then(|id| strings.get(id));
+            let (provider, provider_name, route) =
+                if let (Some(provider), Some(route)) = (explicit_provider, lat.route) {
+                    (
+                        provider.to_owned(),
+                        explicit_name.unwrap_or(provider).to_owned(),
+                        route,
+                    )
+                } else {
+                    let (fallback_id, fallback_name, fallback_route) = resolver.resolve(
+                        lat.legacy_base_url.and_then(|id| strings.get(id)),
+                        lat.legacy_auth.and_then(|id| strings.get(id)),
+                        lat.has_gateway_header,
+                    );
+                    let provider = explicit_provider.map(str::to_owned).unwrap_or(fallback_id);
+                    let provider_name = explicit_name
+                        .or(explicit_provider)
+                        .map(str::to_owned)
+                        .unwrap_or(fallback_name);
+                    let route = lat.route.unwrap_or(fallback_route);
+                    (provider, provider_name, route)
+                };
+            let subagent = threads.get(&call.thread).unwrap_or(&unknown).subagent;
+            let key = LatencyKey {
+                provider: provider.clone(),
+                provider_name: provider_name.clone(),
+                route,
+                model: model.to_owned(),
+                effort: effort.clone(),
+                subagent,
+            };
+            let cell_index = match self.cells.get(&key) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = self.summary.len();
+                    self.cells.insert(key, idx);
+                    self.summary.push(LatencyCell {
+                        host: host.to_owned(),
+                        provider,
+                        provider_name,
+                        route,
+                        model: model.to_owned(),
+                        effort,
+                        subagent,
+                        n: 0,
+                        retried: 0,
+                        ttft: LogHistogram::default(),
+                        first_visible: LogHistogram::default(),
+                        total: LogHistogram::default(),
+                        decode_tps: LogHistogram::default(),
+                    });
+                    idx
+                }
+            };
+            let cell = &mut self.summary[cell_index];
+            cell.n += 1;
+            if lat.retried {
+                cell.retried += 1;
+            }
+            if lat.effort.is_none() {
+                self.legacy_missing_effort += 1;
+            }
+            if lat.missing_first_visible {
+                self.legacy_missing_visible += 1;
+            }
+            cell.total.add(lat.total_ms, LATENCY_SUMMARY_GAMMA);
+            if let Some(ttft) = lat.ttft_ms {
+                cell.ttft.add(ttft, LATENCY_SUMMARY_GAMMA);
+            }
+            if let Some(visible) = lat.first_visible_ms {
+                cell.first_visible.add(visible, LATENCY_SUMMARY_GAMMA);
+            }
+            if let Some(tps) = lat.decode_deci_tps {
+                cell.decode_tps.add(tps, LATENCY_SUMMARY_GAMMA);
+            }
+
+            let bucket_entry = self
+                .buckets
+                .entry((offset + index, cell_index))
+                .or_default();
+            bucket_entry.total.add(lat.total_ms, LATENCY_BUCKET_GAMMA);
+            if let Some(ttft) = lat.ttft_ms {
+                bucket_entry.ttft.add(ttft, LATENCY_BUCKET_GAMMA);
+            }
+            if let Some(visible) = lat.first_visible_ms {
+                bucket_entry
+                    .first_visible
+                    .add(visible, LATENCY_BUCKET_GAMMA);
+            }
+            if let Some(tps) = lat.decode_deci_tps {
+                bucket_entry.decode_tps.add(tps, LATENCY_BUCKET_GAMMA);
+            }
+        }
+    }
+
+    fn finish(self) -> Latency {
+        let mut order: Vec<usize> = (0..self.summary.len()).collect();
+        order.sort_by(|&a, &b| {
+            let left = &self.summary[a];
+            let right = &self.summary[b];
+            (
+                &left.host,
+                &left.model,
+                &left.effort,
+                &left.provider,
+                &left.provider_name,
+                route_rank(left.route),
+                left.subagent,
+            )
+                .cmp(&(
+                    &right.host,
+                    &right.model,
+                    &right.effort,
+                    &right.provider,
+                    &right.provider_name,
+                    route_rank(right.route),
+                    right.subagent,
+                ))
+        });
+        let mut remap = vec![0usize; self.summary.len()];
+        for (new_idx, &old_idx) in order.iter().enumerate() {
+            remap[old_idx] = new_idx;
+        }
+        let mut old_summary: Vec<Option<LatencyCell>> =
+            self.summary.into_iter().map(Some).collect();
+        let summary: Vec<LatencyCell> = order
+            .into_iter()
+            .filter_map(|old_idx| old_summary[old_idx].take())
+            .collect();
+        let mut buckets: Vec<LatencyBucket> = self
+            .buckets
+            .into_iter()
+            .map(|((bucket, old_cell), sketches)| LatencyBucket {
+                bucket,
+                cell: remap[old_cell],
+                ttft: sketches.ttft,
+                first_visible: sketches.first_visible,
+                total: sketches.total,
+                decode_tps: sketches.decode_tps,
+            })
+            .collect();
+        buckets.sort_unstable_by_key(|entry| (entry.bucket, entry.cell));
+        Latency {
+            summary_gamma: LATENCY_SUMMARY_GAMMA,
+            bucket_gamma: LATENCY_BUCKET_GAMMA,
+            summary,
+            buckets,
+            missing: Vec::new(),
+            legacy_missing_effort: self.legacy_missing_effort,
+            legacy_missing_visible: self.legacy_missing_visible,
+        }
     }
 }
 
@@ -821,15 +1500,28 @@ fn hash(value: impl std::hash::Hash) -> u64 {
 }
 
 /// [`Series::history`] for this host: the daemon run, the times history
-/// changed, and how its threads group (warp and scope), in any order.
-fn history_token(cache: &Cache, threads: &HashMap<String, ThreadInfo>) -> String {
+/// changed, how its threads group (warp and scope), and—for latency queries—
+/// the provider resolver mappings that classify legacy rows.
+fn history_token(
+    cache: &Cache,
+    threads: &HashMap<String, ThreadInfo>,
+    resolver: Option<&ProviderResolver>,
+) -> String {
     let grouping = threads
         .iter()
         .filter(|(_, info)| info.owned)
         .fold(0u64, |sum, (id, info)| {
             sum.wrapping_add(hash((id, &info.warp, info.subagent)))
         });
-    format!("{}.{}.{grouping:x}", *RUN, cache.epoch)
+    match resolver {
+        Some(resolver) => format!(
+            "{}.{}.{grouping:x}.{:x}",
+            *RUN,
+            cache.epoch,
+            resolver.fingerprint()
+        ),
+        None => format!("{}.{}.{grouping:x}", *RUN, cache.epoch),
+    }
 }
 
 static CACHE: LazyLock<Mutex<HashMap<PathBuf, Cache>>> = LazyLock::new(Default::default);
@@ -893,15 +1585,23 @@ impl Days {
 /// that ends the turn, or the interruption a restart's status names. A
 /// `webSearch` event is one web search sent.
 const KINDS: &str =
-    "json_extract(body,'$.kind') IN ('call','context','compacting','status','webSearch')";
+    "json_extract(body,'$.kind') IN ('call','context','compacting','status','webSearch','retry')";
 
 /// The kinds in [`KINDS`], which a history read follows one by one, each
 /// in seq order on the `events_kind_thread` index.
-const REQUEST_KINDS: [&str; 5] = ["call", "context", "compacting", "status", "webSearch"];
+const REQUEST_KINDS: [&str; 6] = [
+    "call",
+    "context",
+    "compacting",
+    "status",
+    "webSearch",
+    "retry",
+];
 
 /// A request event's fields, in the order [`Event::read`] takes them.
 const COLUMNS: &str = "seq, thread_id, json_extract(body,'$.kind'), at,
-    coalesce(json_extract(body,'$.requestedAt'), json_extract(body,'$.startedAt')),
+    json_extract(body,'$.requestedAt'),
+    json_extract(body,'$.startedAt'),
     json_extract(body,'$.completedAt'),
     coalesce(json_extract(body,'$.usage.input_tokens'),0),
     coalesce(json_extract(body,'$.usage.cached_input_tokens'),0),
@@ -910,7 +1610,25 @@ const COLUMNS: &str = "seq, thread_id, json_extract(body,'$.kind'), at,
     json_extract(body,'$.compacting'),
     json_extract(body,'$.status'),
     json_extract(body,'$.interruptedAt'),
-    coalesce(json_extract(body,'$.usage.web_search_requests'),0)";
+    coalesce(json_extract(body,'$.usage.web_search_requests'),0),
+    json_extract(body,'$.attemptRequestedAt'),
+    json_extract(body,'$.firstItemAt'),
+    json_extract(body,'$.firstVisibleAt'),
+    coalesce(json_extract(body,'$.attempts'),1),
+    coalesce(json_extract(body,'$.compaction'),0),
+    json_extract(body,'$.routing.model'),
+    json_extract(body,'$.routing.effort'),
+    json_extract(body,'$.routing.provider'),
+    json_extract(body,'$.routing.providerName'),
+    json_extract(body,'$.routing.route'),
+    CASE WHEN json_extract(body,'$.routing.provider') IS NULL OR json_extract(body,'$.routing.route') IS NULL
+         THEN json_extract(body,'$.routing.baseUrl') END,
+    CASE WHEN json_extract(body,'$.routing.provider') IS NULL OR json_extract(body,'$.routing.route') IS NULL
+         THEN json_extract(body,'$.routing.auth') END,
+    CASE WHEN json_extract(body,'$.routing.route') IS NULL
+         THEN json_extract(body,'$.routing.headers') END,
+    json_extract(body,'$.retry') IS NOT NULL
+        OR (CASE WHEN json_type(body,'$.discarded')='array' THEN json_array_length(body,'$.discarded') ELSE 0 END) > 0";
 
 /// One request event, as [`Replay`] plays it.
 struct Event {
@@ -918,9 +1636,9 @@ struct Event {
     thread: String,
     kind: String,
     at: i64,
-    /// A call's request time (or, without one, its stream's start) and
-    /// completion.
-    start: Option<String>,
+    /// A call's request time, stream start, and completion.
+    requested_at: Option<String>,
+    started_at: Option<String>,
     end: Option<String>,
     /// A call's input, cached input, cache-write and output tokens.
     usage: [u64; 4],
@@ -931,6 +1649,24 @@ struct Event {
     status: Option<String>,
     /// When a restart says the daemon stopped.
     interrupted: Option<String>,
+    /// Winning attempt send time, first output item, first visible output,
+    /// total attempts, compaction flag, and routing metadata on `call` events.
+    attempt_requested_at: Option<String>,
+    first_item_at: Option<String>,
+    first_visible_at: Option<String>,
+    attempts: u32,
+    compaction: bool,
+    model: Option<String>,
+    effort: Option<String>,
+    provider: Option<String>,
+    provider_name: Option<String>,
+    route: Option<RouteKind>,
+    legacy_base_url: Option<String>,
+    legacy_auth: Option<String>,
+    has_gateway_header: bool,
+    /// On a `retry` event, whether a retry/discard actually happened (rather
+    /// than a retry-cleared marker).
+    retry_active: bool,
 }
 
 impl Event {
@@ -945,23 +1681,46 @@ impl Event {
             return Ok(None);
         };
         let text = |index| row.get::<_, Option<String>>(index).ok().flatten();
+        let headers_json = text(27);
         Ok(Some(Self {
             seq: row.get(0)?,
             thread,
             kind,
             at,
-            start: text(4),
-            end: text(5),
-            usage: [6, 7, 8, 9].map(|index| row.get::<_, i64>(index).unwrap_or(0).max(0) as u64),
-            hosted: row.get::<_, i64>(13).unwrap_or(0).clamp(0, 1_000),
+            requested_at: text(4),
+            started_at: text(5),
+            end: text(6),
+            usage: [7, 8, 9, 10].map(|index| row.get::<_, i64>(index).unwrap_or(0).max(0) as u64),
+            hosted: row.get::<_, i64>(14).unwrap_or(0).clamp(0, 1_000),
             compacting: row
-                .get::<_, Option<bool>>(10)
+                .get::<_, Option<bool>>(11)
                 .ok()
                 .flatten()
                 .unwrap_or(false),
-            status: text(11),
-            interrupted: text(12),
+            status: text(12),
+            interrupted: text(13),
+            attempt_requested_at: text(15),
+            first_item_at: text(16),
+            first_visible_at: text(17),
+            attempts: row
+                .get::<_, i64>(18)
+                .unwrap_or(1)
+                .clamp(1, i64::from(u32::MAX)) as u32,
+            compaction: row.get::<_, i64>(19).unwrap_or(0) != 0,
+            model: text(20),
+            effort: text(21).filter(|effort| !effort.is_empty()),
+            provider: text(22).filter(|provider| !provider.is_empty()),
+            provider_name: text(23).filter(|name| !name.is_empty()),
+            route: text(24).as_deref().and_then(parse_route_kind),
+            legacy_base_url: text(25),
+            legacy_auth: text(26),
+            has_gateway_header: headers_json.as_deref().is_some_and(has_gateway_header_json),
+            retry_active: row.get::<_, i64>(28).unwrap_or(0) != 0,
         }))
+    }
+
+    fn sampling_start(&self) -> Option<&str> {
+        self.requested_at.as_deref().or(self.started_at.as_deref())
     }
 }
 
@@ -971,8 +1730,15 @@ impl Event {
 struct Replay {
     calls: Vec<Call>,
     searches: Vec<Search>,
+    /// Interned model/effort/provider/legacy-routing strings referenced by
+    /// `Call::latency`.
+    strings: Strings,
     /// Thread to when its unanswered request started.
     pending: HashMap<String, i64>,
+    /// Threads whose currently pending request saw a `retry` event before its
+    /// `call` landed, mapped to the retry event timestamp (used to detect
+    /// backoff-polluted legacy calls).
+    retried: HashMap<String, i64>,
     /// Keeps only the calls and searches that reach into this window, when
     /// replaying more of the store than one chunk's.
     window: Option<(i64, i64)>,
@@ -1000,10 +1766,17 @@ impl Replay {
                 }
                 false
             }
+            "retry" => {
+                if event.retry_active {
+                    self.retried.insert(event.thread, at);
+                }
+                false
+            }
             "call" => {
                 self.pending.remove(thread);
+                let legacy_retry = self.retried.remove(thread).is_some();
                 let (Some(Ok(start)), Some(Ok(end))) = (
-                    event.start.as_deref().map(millis),
+                    event.sampling_start().map(millis),
                     event.end.as_deref().map(millis),
                 ) else {
                     return true;
@@ -1019,12 +1792,14 @@ impl Replay {
                     }));
                 }
                 let [input, cached, write, output] = event.usage;
+                let latency = self.extract_latency(&event, end, output, legacy_retry);
                 self.calls.push(Call {
                     seq,
                     thread: event.thread,
                     start: start.min(end),
                     end,
                     tokens: Tokens::from_usage(input, cached, write, output),
+                    latency,
                 });
                 true
             }
@@ -1061,6 +1836,102 @@ impl Replay {
         }
     }
 
+    fn extract_latency(
+        &mut self,
+        event: &Event,
+        end: i64,
+        output_tokens: u64,
+        legacy_retry: bool,
+    ) -> Option<CallLatency> {
+        if event.compaction {
+            return None;
+        }
+        let model_str = event.model.as_deref().filter(|m| !m.is_empty())?;
+        // A legacy row preceded by a retry event has no attemptRequestedAt, so
+        // its requestedAt includes retry backoff sleep; exclude it from latency.
+        let attempt_start = match event.attempt_requested_at.as_deref().map(millis) {
+            Some(Ok(ts)) => ts,
+            Some(Err(_)) => return None,
+            None => {
+                if legacy_retry {
+                    return None;
+                }
+                match event.requested_at.as_deref().map(millis) {
+                    Some(Ok(ts)) => ts,
+                    _ => return None,
+                }
+            }
+        };
+        let total_delta = end - attempt_start;
+        if total_delta < 0 {
+            return None;
+        }
+        let total_ms = total_delta.min(i64::from(u32::MAX)) as u32;
+        let first_item = event
+            .first_item_at
+            .as_deref()
+            .and_then(|ts| millis(ts).ok());
+        let ttft_ms = first_item.and_then(|ts| {
+            let delta = ts - attempt_start;
+            (delta >= 0 && ts <= end).then(|| delta.min(i64::from(u32::MAX)) as u32)
+        });
+        let missing_first_visible = event.first_visible_at.is_none();
+        let first_visible_ms = event
+            .first_visible_at
+            .as_deref()
+            .and_then(|ts| millis(ts).ok())
+            .and_then(|ts| {
+                let delta = ts - attempt_start;
+                (delta >= 0 && ts <= end).then(|| delta.min(i64::from(u32::MAX)) as u32)
+            });
+        let decode_deci_tps = first_item.and_then(|ts| {
+            let decode_ms = end - ts;
+            if decode_ms < MIN_DECODE_MS || output_tokens < MIN_DECODE_OUTPUT_TOKENS {
+                return None;
+            }
+            let deci =
+                ((output_tokens as f64) * 1_000.0 * DECODE_TPS_SCALE / (decode_ms as f64)).round();
+            if !deci.is_finite() || deci < 1.0 {
+                return None;
+            }
+            Some((deci as u64).min(u64::from(u32::MAX)) as u32)
+        });
+        let model = self.strings.intern(model_str);
+        let effort = event.effort.as_deref().and_then(|e| self.strings.intern(e));
+        let provider = event
+            .provider
+            .as_deref()
+            .and_then(|p| self.strings.intern(p));
+        let provider_name = event
+            .provider_name
+            .as_deref()
+            .and_then(|p| self.strings.intern(p));
+        let legacy_base_url = event
+            .legacy_base_url
+            .as_deref()
+            .and_then(|u| self.strings.intern(u));
+        let legacy_auth = event
+            .legacy_auth
+            .as_deref()
+            .and_then(|a| self.strings.intern(a));
+        Some(CallLatency {
+            model,
+            effort,
+            provider,
+            provider_name,
+            route: event.route,
+            legacy_base_url,
+            legacy_auth,
+            has_gateway_header: event.has_gateway_header,
+            ttft_ms,
+            first_visible_ms,
+            missing_first_visible,
+            total_ms,
+            decode_deci_tps,
+            retried: event.attempts > 1 || legacy_retry,
+        })
+    }
+
     /// Whether something from `start` to `end` reaches into the window:
     /// it samples there, or ends there and counts there.
     fn reaches(&self, start: i64, end: i64) -> bool {
@@ -1068,8 +1939,34 @@ impl Replay {
             .is_none_or(|(from, to)| end >= from && start < to)
     }
 
+    /// Reclaims interned strings no longer referenced by any retained call and
+    /// remaps retained `CallLatency` ids into the compacted table.
+    fn compact_strings(&mut self) {
+        if self.strings.values.is_empty() {
+            return;
+        }
+        let mut next = Strings::default();
+        let mut remap = |slot: &mut Option<u32>| {
+            if let Some(old) = *slot {
+                *slot = self.strings.get(old).and_then(|value| next.intern(value));
+            }
+        };
+        for call in &mut self.calls {
+            if let Some(lat) = &mut call.latency {
+                remap(&mut lat.model);
+                remap(&mut lat.effort);
+                remap(&mut lat.provider);
+                remap(&mut lat.provider_name);
+                remap(&mut lat.legacy_base_url);
+                remap(&mut lat.legacy_auth);
+            }
+        }
+        self.strings = next;
+    }
+
     /// A request that ends without a call still sampled until it ended.
     fn close(&mut self, thread: &str, end: i64, seq: i64) {
+        self.retried.remove(thread);
         if let Some(start) = self.pending.remove(thread)
             && end > start
             && self.reaches(start, end)
@@ -1080,9 +1977,61 @@ impl Replay {
                 start,
                 end,
                 tokens: Tokens::default(),
+                latency: None,
             });
         }
     }
+}
+
+/// Checks via `events_kind_thread` whether an active `retry` event occurred on
+/// `thread` after the newest request/turn boundary (`context`, `compacting`,
+/// `call`, or turn-ending `status`) strictly before `call_seq`. Used during
+/// cache refresh for retained legacy calls whose `requestedAt` predates the
+/// 32-day cache retention cutoff (e.g., across long host-sleep gaps).
+fn legacy_call_had_retry_before(
+    conn: &Connection,
+    thread: &str,
+    call_seq: i64,
+) -> rusqlite::Result<bool> {
+    let mut prev_kind = conn.prepare_cached(
+        "SELECT seq FROM events INDEXED BY events_kind_thread
+         WHERE json_extract(body,'$.kind')=?1 AND thread_id=?2 AND seq<?3
+         ORDER BY seq DESC LIMIT 1",
+    )?;
+    let mut boundary_seq = 0i64;
+    for kind in ["context", "compacting", "call"] {
+        if let Some(seq) = prev_kind
+            .query_row(params![kind, thread, call_seq], |row| row.get::<_, i64>(0))
+            .optional()?
+        {
+            boundary_seq = boundary_seq.max(seq);
+        }
+    }
+    let mut prev_status = conn.prepare_cached(
+        "SELECT seq FROM events INDEXED BY events_kind_thread
+         WHERE json_extract(body,'$.kind')='status' AND thread_id=?1 AND seq<?2
+           AND (json_extract(body,'$.interruptedAt') IS NOT NULL
+                OR coalesce(json_extract(body,'$.status'),'') NOT IN ('running','waiting'))
+         ORDER BY seq DESC LIMIT 1",
+    )?;
+    if let Some(seq) = prev_status
+        .query_row(params![thread, call_seq], |row| row.get::<_, i64>(0))
+        .optional()?
+    {
+        boundary_seq = boundary_seq.max(seq);
+    }
+    let mut retry_stmt = conn.prepare_cached(
+        "SELECT 1 FROM events INDEXED BY events_kind_thread
+         WHERE json_extract(body,'$.kind')='retry' AND thread_id=?1 AND seq>?2 AND seq<?3
+           AND (json_extract(body,'$.retry') IS NOT NULL
+                OR (CASE WHEN json_type(body,'$.discarded')='array'
+                         THEN json_array_length(body,'$.discarded') ELSE 0 END) > 0)
+         LIMIT 1",
+    )?;
+    Ok(retry_stmt
+        .query_row(params![thread, boundary_seq, call_seq], |_| Ok(()))
+        .optional()?
+        .is_some())
 }
 
 /// Brings `cache` up to the store's newest event and drops calls older
@@ -1160,10 +2109,26 @@ fn refresh(
         }
         backdated |= !building && event.at < cache.days.latest;
         cache.days.note(event.seq, event.at);
-        if let Some(Ok(start)) = event.start.as_deref().map(millis) {
+        if let Some(Ok(start)) = event.sampling_start().map(millis) {
             cache.days.note(event.seq, start);
         }
         if event.at >= since {
+            // Reconstruct retry state for any retained legacy call whose request
+            // started before `since` (including multi-hour/multi-day host-sleep
+            // gaps), so warm-cache, rebuilt-cache, and chunked history reads agree.
+            if event.kind == "call"
+                && event.attempt_requested_at.is_none()
+                && !event.compaction
+                && !cache.replay.retried.contains_key(&event.thread)
+                && event
+                    .requested_at
+                    .as_deref()
+                    .and_then(|ts| millis(ts).ok())
+                    .is_some_and(|start| start < since)
+                && legacy_call_had_retry_before(conn, &event.thread, event.seq)?
+            {
+                cache.replay.retried.insert(event.thread.clone(), event.at);
+            }
             cache.replay.feed(event);
         }
     }
@@ -1176,9 +2141,14 @@ fn refresh(
     }
     cache.through = newest;
     (cache.all, cache.seen) = count(cache.floor, newest)?;
+    let before_calls = cache.replay.calls.len();
     cache.replay.calls.retain(|call| call.end >= since);
+    if cache.replay.calls.len() < before_calls {
+        cache.replay.compact_strings();
+    }
     cache.replay.searches.retain(|search| search.at >= since);
     cache.replay.pending.retain(|_, start| *start >= since);
+    cache.replay.retried.retain(|_, at| *at >= since);
     Ok(())
 }
 
@@ -1200,7 +2170,7 @@ fn note_days(
     };
     let mut statement = conn.prepare_cached(
         "SELECT seq, thread_id, at FROM events INDEXED BY events_kind_thread
-         WHERE json_extract(body,'$.kind') IN ('context','compacting','status','webSearch')
+         WHERE json_extract(body,'$.kind') IN ('context','compacting','status','webSearch','retry')
             AND seq<=?1",
     )?;
     let mut rows = statement.query([newest])?;
@@ -1279,6 +2249,14 @@ pub fn forget(root: &Path) {
     CACHE.lock().remove(root);
 }
 
+#[cfg(test)]
+pub(crate) fn cached_strings(root: &Path) -> usize {
+    CACHE
+        .lock()
+        .get(root)
+        .map_or(0, |cache| cache.replay.strings.values.len())
+}
+
 /// The series for `query` from the store under `root`, on a read-only
 /// connection so no writer waits on it. `quota` is this host's web search
 /// quota today.
@@ -1289,7 +2267,29 @@ pub fn read(
     now: DateTime<Utc>,
     quota: Quota,
 ) -> Result<Series> {
-    read_with(root, None, host, query, now, quota, None)
+    read_with(
+        root,
+        None,
+        host,
+        query,
+        now,
+        quota,
+        &ProviderResolver::default(),
+        None,
+    )
+}
+
+/// [`read`] with a [`ProviderResolver`] for read-time provider/route lookup on
+/// legacy calls recorded before explicit routing metadata.
+pub fn read_with_providers(
+    root: &Path,
+    host: &str,
+    query: &Query,
+    now: DateTime<Utc>,
+    quota: Quota,
+    resolver: &ProviderResolver,
+) -> Result<Series> {
+    read_with(root, None, host, query, now, quota, resolver, None)
 }
 
 /// [`read`] in a process that holds the store's lock, `lock`: the reader's
@@ -1301,8 +2301,9 @@ pub fn read_holding(
     query: &Query,
     now: DateTime<Utc>,
     quota: Quota,
+    resolver: &ProviderResolver,
 ) -> Result<Series> {
-    read_with(root, lock, host, query, now, quota, None)
+    read_with(root, lock, host, query, now, quota, resolver, None)
 }
 
 /// [`read`], from the store even for a window the cache holds, in chunks
@@ -1316,11 +2317,35 @@ pub fn read_history(
     quota: Quota,
     chunk: i64,
 ) -> Result<Series> {
-    read_with(root, None, host, query, now, quota, Some(chunk))
+    read_with(
+        root,
+        None,
+        host,
+        query,
+        now,
+        quota,
+        &ProviderResolver::default(),
+        Some(chunk),
+    )
+}
+
+/// [`read_history`] with a [`ProviderResolver`] for legacy provider/route checks.
+#[cfg(test)]
+pub fn read_history_with_providers(
+    root: &Path,
+    host: &str,
+    query: &Query,
+    now: DateTime<Utc>,
+    quota: Quota,
+    resolver: &ProviderResolver,
+    chunk: i64,
+) -> Result<Series> {
+    read_with(root, None, host, query, now, quota, resolver, Some(chunk))
 }
 
 /// [`read`]; with `history`, from the store in chunks of that many
 /// milliseconds whatever the window.
+#[allow(clippy::too_many_arguments)]
 fn read_with(
     root: &Path,
     lock: Option<crate::store::StoreLock>,
@@ -1328,6 +2353,7 @@ fn read_with(
     query: &Query,
     now: DateTime<Utc>,
     quota: Quota,
+    resolver: &ProviderResolver,
     history: Option<i64>,
 ) -> Result<Series> {
     let buckets = Buckets::of(query)?;
@@ -1350,7 +2376,7 @@ fn read_with(
         let cache = caches.entry(root.to_path_buf()).or_default();
         refresh(&snapshot, cache, &threads, now).context("Reading model calls")?;
         let first = cache.days.first.map(rfc3339);
-        let token = history_token(cache, &threads);
+        let token = history_token(cache, &threads, query.latency.then_some(resolver));
         if buckets.from() >= now - RETAIN_DAYS * DAY_MS && history.is_none() {
             let mut series = series(
                 query,
@@ -1367,6 +2393,19 @@ fn read_with(
                 now,
                 quota,
             )?;
+            if query.latency {
+                let mut latency = LatencyTally::default();
+                latency.add(
+                    host,
+                    0,
+                    &buckets,
+                    &cache.replay.calls,
+                    &cache.replay.strings,
+                    &threads,
+                    resolver,
+                );
+                series.latency = Some(latency.finish());
+            }
             series.first = first;
             series.history = Some(token);
             return Ok(series);
@@ -1381,7 +2420,7 @@ fn read_with(
     // The store read runs without the cache's lock, so it holds up no
     // other window.
     let mut series = self::history(
-        &snapshot, query, &buckets, today, &threads, recent, now, quota,
+        &snapshot, host, query, &buckets, today, &threads, recent, now, quota, resolver,
     )
     .context("Reading model calls from history")?;
     series.first = first;
@@ -1459,6 +2498,7 @@ impl Recent {
 #[allow(clippy::too_many_arguments)]
 fn history(
     conn: &Connection,
+    host: &str,
     query: &Query,
     buckets: &Buckets,
     today: Option<i64>,
@@ -1466,6 +2506,7 @@ fn history(
     recent: Recent,
     now: i64,
     quota: Quota,
+    resolver: &ProviderResolver,
 ) -> Result<Series> {
     let count = buckets.count();
     let mut groups = Groups::new();
@@ -1475,6 +2516,7 @@ fn history(
         subagent: vec![0; count],
     };
     let mut searches = SearchTally::default();
+    let mut latency = query.latency.then(LatencyTally::default);
     for (range, bounds) in recent.chunks {
         let chunk = buckets.slice(range.clone());
         let mut replay = Replay {
@@ -1508,6 +2550,17 @@ fn history(
             threads,
             now,
         );
+        if let Some(tally) = &mut latency {
+            tally.add(
+                host,
+                range.start,
+                &chunk,
+                &replay.calls,
+                &replay.strings,
+                threads,
+                resolver,
+            );
+        }
     }
     let summary = tally(
         &Buckets::none(),
@@ -1530,6 +2583,7 @@ fn history(
         hosts: Vec::new(),
         peaks_summed: false,
         web_search: Some(searches.finish(threads, quota)),
+        latency: latency.map(LatencyTally::finish),
         first: None,
         history: None,
     })
@@ -1627,6 +2681,11 @@ pub fn combine(mut own: Series, me: HostPart, answers: Vec<Answer>) -> Series {
         me.host,
         own.history.as_deref().unwrap_or("-")
     )];
+    if let Some(mine) = &mut own.latency {
+        for cell in &mut mine.summary {
+            cell.host = me.host.clone();
+        }
+    }
     own.hosts.push(me);
     let count = own.count;
     for (host, name, answer) in answers {
@@ -1659,6 +2718,41 @@ pub fn combine(mut own: Series, me: HostPart, answers: Vec<Answer>) -> Series {
                 mine.quota.limit += theirs.quota.limit;
                 mine.threads.extend(theirs.threads);
                 mine.missing.extend(theirs.missing);
+            }
+            (Some(mine), None) => mine.missing.push(name.clone()),
+            (None, _) => {}
+        }
+        match (&mut own.latency, series.latency) {
+            (Some(mine), Some(theirs)) => {
+                if (theirs.summary_gamma - mine.summary_gamma).abs() < 1e-9
+                    && (theirs.bucket_gamma - mine.bucket_gamma).abs() < 1e-9
+                {
+                    let base = mine.summary.len();
+                    let theirs_len = theirs.summary.len();
+                    for mut cell in theirs.summary {
+                        cell.host = host.clone();
+                        cell.ttft.normalize();
+                        cell.first_visible.normalize();
+                        cell.total.normalize();
+                        cell.decode_tps.normalize();
+                        mine.summary.push(cell);
+                    }
+                    for mut bucket in theirs.buckets {
+                        if bucket.bucket < count && bucket.cell < theirs_len {
+                            bucket.cell += base;
+                            bucket.ttft.normalize();
+                            bucket.first_visible.normalize();
+                            bucket.total.normalize();
+                            bucket.decode_tps.normalize();
+                            mine.buckets.push(bucket);
+                        }
+                    }
+                    mine.missing.extend(theirs.missing);
+                    mine.legacy_missing_effort += theirs.legacy_missing_effort;
+                    mine.legacy_missing_visible += theirs.legacy_missing_visible;
+                } else {
+                    mine.missing.push(name.clone());
+                }
             }
             (Some(mine), None) => mine.missing.push(name.clone()),
             (None, _) => {}
@@ -1723,6 +2817,11 @@ pub fn combine(mut own: Series, me: HostPart, answers: Vec<Answer>) -> Series {
     }
     if let Some(searches) = &mut own.web_search {
         top_threads(&mut searches.threads);
+    }
+    if let Some(latency) = &mut own.latency {
+        latency
+            .buckets
+            .sort_unstable_by_key(|entry| (entry.bucket, entry.cell));
     }
     histories.sort();
     own.history = Some(histories.join(" "));

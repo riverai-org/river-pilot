@@ -49,7 +49,9 @@ import { ChatFontSize } from './chatTypography';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { PeerExchange, PeerMessage } from './PeerMessage';
 import { copyRichSelection } from './richCopy';
-import { QuoteSelection, quoteText, useQuoteRequests } from './QuoteSelection';
+import { QuoteSelection, quoteText, useInsertRequests, useQuoteRequests } from './QuoteSelection';
+import { briefArchived, useBriefState } from './briefState';
+import { useBriefSummaries } from './planStore';
 import { rememberable } from './Memory';
 import { RememberDialog } from './RememberDialog';
 import { groupPeers, peerExchange, type PeerRow } from './peerRows';
@@ -164,7 +166,9 @@ import { useReportOverComposer } from './reportPlacement';
 import { fileToken, lastSentText, useFileMatches, useGrowWithText } from './composerAssist';
 import { PlanStrip } from './PlanStrip';
 import {
+  briefMentionToken,
   composerText,
+  matchBriefs,
   matchThreads,
   mentionQuery,
   mentionToken,
@@ -567,7 +571,17 @@ export function ThreadChat({
     ownerOffline,
   });
   const query = completion ? draft.slice(completion.start + 1, completion.end) : '';
-  const files = useFileMatches(thread, completion?.kind === 'thread' ? query : undefined, fail);
+  const mentionOpen = completion?.kind === 'thread';
+  const files = useFileMatches(thread, mentionOpen ? query : undefined, fail);
+  useBriefState(mentionOpen);
+  const briefSummaries = useBriefSummaries(mentionOpen);
+  const matchingBriefs = mentionOpen
+    ? matchBriefs(
+        briefSummaries.filter((brief) => !briefArchived(brief)),
+        query,
+        files.length ? 4 : 5,
+      )
+    : [];
   const completions: CompletionOption[] = !completion
     ? []
     : completion.kind === 'skill'
@@ -582,16 +596,25 @@ export function ThreadChat({
             text: `/${skill.name} `,
           }))
       : [
-          ...matchThreads(directory, query, thread.id, files.length ? 5 : 8).map(
-            (candidate): CompletionOption => ({
-              key: candidate.id,
-              kind: 'thread',
-              label: `@${candidate.title}`,
-              detail:
-                candidate.placement === 'active' ? 'Thread' : `Thread · ${candidate.placement}`,
-              text: `${mentionToken(candidate)} `,
-            }),
-          ),
+          ...matchThreads(
+            directory,
+            query,
+            thread.id,
+            files.length || matchingBriefs.length ? 5 : 8,
+          ).map((candidate): CompletionOption => ({
+            key: candidate.id,
+            kind: 'thread',
+            label: `@${candidate.title}`,
+            detail: candidate.placement === 'active' ? 'Thread' : `Thread · ${candidate.placement}`,
+            text: `${mentionToken(candidate)} `,
+          })),
+          ...matchingBriefs.map((brief): CompletionOption => ({
+            key: `brief:${brief.id}`,
+            kind: 'brief',
+            label: brief.title,
+            detail: brief.summary || 'Brief',
+            text: `${briefMentionToken(brief)} `,
+          })),
           ...files.map((file): CompletionOption => ({
             key: `file:${file.path}`,
             kind: 'file',
@@ -600,6 +623,7 @@ export function ThreadChat({
             text: `${fileToken(file.path)} `,
           })),
         ];
+  const completionKinds = new Set(completions.map((option) => option.kind));
   function updateCompletion(text: string, caret: number) {
     const before = text.slice(0, caret);
     const skill = /(^|\s)\/([a-z0-9-]*)$/i.exec(before);
@@ -614,12 +638,17 @@ export function ThreadChat({
     }
     setCompletion(undefined);
   }
+  const insertWritten = useRef<
+    ((text: string, range?: { start: number; end: number }) => boolean) | null
+  >(null);
   function complete(option: CompletionOption) {
     if (!completion || composerLocked) return;
-    const next = `${draft.slice(0, completion.start)}${option.text}${draft.slice(completion.end)}`;
-    setDraft(next);
+    const range = { start: completion.start, end: completion.end };
     setCompletion(undefined);
-    const caret = shownOffset(composerText(next), completion.start + option.text.length);
+    if (insertWritten.current?.(option.text, range)) return;
+    const next = `${draft.slice(0, range.start)}${option.text}${draft.slice(range.end)}`;
+    setDraft(next);
+    const caret = shownOffset(composerText(next), range.start + option.text.length);
     requestAnimationFrame(() => composer.current?.setSelectionRange(caret, caret));
   }
   // Text the user chose to remember, with the message it came from, until
@@ -640,9 +669,24 @@ export function ThreadChat({
     (text: string, item: string) => setRemembering({ text, item }),
     [],
   );
-  // Text quoted from a document in the workspace pane, which shows this
-  // thread while its chat has the focus.
+  // Text quoted or referenced from a document in the workspace pane, which shows
+  // this thread while its chat has the focus.
   useQuoteRequests(thread.id, quote);
+  useInsertRequests(thread.id, (snippet: string) => {
+    if (composerLocked) return;
+    if (insertWritten.current?.(snippet)) return;
+    let next = '';
+    updateDraft((current) => {
+      const prefix = !current.text || /\s$/.test(current.text) ? '' : ' ';
+      next = `${current.text}${prefix}${snippet} `;
+      return { ...current, text: next };
+    });
+    const input = composer.current;
+    if (!input) return;
+    input.focus({ preventScroll: true });
+    const caret = shownOffset(composerText(next), next.length);
+    requestAnimationFrame(() => input.setSelectionRange(caret, caret));
+  });
   // A pasted or dropped file shows in the tray the instant it lands, with a
   // link to it in the text where it was put; the upload to the host runs
   // behind them, and Send waits only for uploads still in flight.
@@ -1751,23 +1795,33 @@ export function ThreadChat({
                 aria-label={
                   completion.kind === 'skill'
                     ? 'Skill completions'
-                    : files.length
-                      ? 'File and thread completions'
-                      : 'Thread completions'
+                    : files.length && matchingBriefs.length
+                      ? 'Brief, file, and thread completions'
+                      : files.length
+                        ? 'File and thread completions'
+                        : matchingBriefs.length
+                          ? 'Thread and brief completions'
+                          : 'Thread completions'
                 }
               >
                 {completions.map((option, index) => (
                   <Fragment key={option.key}>
-                    {files.length > 0 && option.kind !== completions[index - 1]?.kind && (
+                    {completionKinds.size > 1 && option.kind !== completions[index - 1]?.kind && (
                       <li role="presentation" className="completer-heading">
-                        {option.kind === 'file' ? 'Files' : 'Threads'}
+                        {option.kind === 'file'
+                          ? 'Files'
+                          : option.kind === 'brief'
+                            ? 'Briefs'
+                            : 'Threads'}
                       </li>
                     )}
                     <li
                       role="option"
                       aria-selected={index === completion.cursor}
                       className={index === completion.cursor ? 'active' : ''}
-                      data-kind={option.kind === 'file' ? 'file' : undefined}
+                      data-kind={
+                        option.kind === 'file' || option.kind === 'brief' ? option.kind : undefined
+                      }
                       onMouseDown={(e) => {
                         e.preventDefault();
                         complete(option);
@@ -1783,6 +1837,7 @@ export function ThreadChat({
             <MentionTextarea
               ref={composer}
               appendSuggestion={appendSuggestion}
+              insertWritten={insertWritten}
               id={`${suggestionId}-input`}
               aria-label="Message"
               aria-description={suggestion.text ? 'Tab inserts the suggested message.' : undefined}
@@ -3089,7 +3144,7 @@ interface Completion {
 interface CompletionOption {
   key: string;
   /** What it inserts; a list that mixes threads and files heads each kind. */
-  kind: 'skill' | 'file' | 'thread';
+  kind: 'skill' | 'file' | 'thread' | 'brief';
   label: string;
   detail: string;
   /** Replaces the trigger and query in the draft. */

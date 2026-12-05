@@ -31,6 +31,8 @@ type Props = Omit<
   ref?: Ref<HTMLTextAreaElement | null>;
   /** Append an offered suggestion as one undoable edit, preserving attachment chips. */
   appendSuggestion?: Ref<(text: string) => boolean>;
+  /** Insert written text (e.g. a completion or brief reference) as one undoable edit. */
+  insertWritten?: Ref<(text: string, range?: { start: number; end: number }) => boolean>;
 };
 
 const MIRRORED = [
@@ -83,6 +85,7 @@ export function MentionTextarea({
   onChange,
   ref,
   appendSuggestion,
+  insertWritten,
   onSelect,
   onScroll,
   onKeyDown,
@@ -109,7 +112,10 @@ export function MentionTextarea({
       for (const property of MIRRORED) mirror.style[property] = style[property];
       mirror.style.borderStyle = 'solid';
       mirror.style.borderColor = 'transparent';
-      const gutter = Math.max(0, element.offsetWidth - element.clientWidth - element.clientLeft * 2);
+      const gutter = Math.max(
+        0,
+        element.offsetWidth - element.clientWidth - element.clientLeft * 2,
+      );
       lastGutter.current = gutter;
       mirror.style.marginRight = `${gutter}px`;
       mirror.scrollTop = element.scrollTop;
@@ -245,6 +251,41 @@ export function MentionTextarea({
     return true;
   });
 
+  useImperativeHandle(
+    insertWritten,
+    () => (snippet: string, range?: { start: number; end: number }) => {
+      const element = input.current;
+      if (!element || element.readOnly || element.disabled) return false;
+      let from: number;
+      let to: number;
+      let inserted = snippet;
+      if (range) {
+        from = range.start;
+        to = range.end;
+      } else {
+        const focused = document.activeElement === element;
+        const selStart = focused ? element.selectionStart : view.shown.length;
+        const selEnd = focused ? element.selectionEnd : view.shown.length;
+        from = writtenOffset(view, selStart, selStart === selEnd ? 'end' : 'start');
+        to = writtenOffset(view, selEnd, 'end');
+        const before = value.slice(0, from);
+        const lead = before && !/\s$/.test(before) ? ' ' : '';
+        inserted = `${lead}${snippet} `;
+      }
+      const next = value.slice(0, from) + inserted + value.slice(to);
+      const nextView = composerText(next);
+      const caret = from + inserted.length;
+      const shownCaret = shownOffset(nextView, caret);
+      element.focus({ preventScroll: true });
+      commit(
+        { text: next, caret, shown: nextView.shown, shownCaret, from, to, inserted },
+        'insertReplacementText',
+        shownCaret,
+      );
+      return true;
+    },
+  );
+
   function travel(direction: 'undo' | 'redo') {
     const element = input.current;
     if (element?.readOnly || element?.disabled) return;
@@ -282,6 +323,14 @@ export function MentionTextarea({
     parts.push(
       mention.attachment ? (
         <mark key={mention.start} className="composer-mention composer-attachment">
+          {mention.label}
+        </mark>
+      ) : mention.brief ? (
+        <mark
+          key={mention.start}
+          className="composer-mention composer-brief"
+          data-brief-id={mention.id}
+        >
           {mention.label}
         </mark>
       ) : (

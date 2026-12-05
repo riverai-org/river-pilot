@@ -676,13 +676,69 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
       const callsAfterRetry = vi.mocked(backend).mock.calls.length;
       expect(callsAfterRetry).toBeGreaterThan(callsAfterFailed);
 
-      // Local thread transition `running -> idle` triggers refresh.
+      // Rate-limit / busy retries (`rateLimitedSince` set) must NOT spam `provider_limits`
+      // polls into an already-throttled account, and existing meters stay intact.
+      const callsBeforeRateLimitRetry = vi.mocked(backend).mock.calls.length;
       await act(async () => {
         rowsStore.apply({
           through: 17,
           entries: [
             {
               seq: 17,
+              tbl: 'threads',
+              key: 't1',
+              row: {
+                body: {
+                  id: 't1',
+                  host: 'local-host',
+                  status: 'running',
+                  retry: {
+                    attempt: 2,
+                    maxAttempts: 0,
+                    retryAt: '2026-12-03T20:30:05Z',
+                    reason: 'rate limited',
+                    rateLimitedSince: '2026-12-03T20:30:00Z',
+                    provider: 'Hosted',
+                    busyScope: 'account',
+                  },
+                },
+              },
+            },
+          ],
+        });
+        vi.advanceTimersByTime(1_300);
+      });
+      await settle();
+      expect(vi.mocked(backend).mock.calls.length).toBe(callsBeforeRateLimitRetry);
+      expect(host.querySelector('button.usage-limits-chip')?.textContent).toContain('72%');
+
+      // When rate-limit backoff clears (`retry` removed while still `running`), refresh ONCE
+      // so the 5h/7d meters catch up without going stale.
+      await act(async () => {
+        rowsStore.apply({
+          through: 18,
+          entries: [
+            {
+              seq: 18,
+              tbl: 'threads',
+              key: 't1',
+              row: { body: { id: 't1', host: 'local-host', status: 'running', retry: null } },
+            },
+          ],
+        });
+        vi.advanceTimersByTime(1_300);
+      });
+      await settle();
+      const callsAfterBackoffCleared = vi.mocked(backend).mock.calls.length;
+      expect(callsAfterBackoffCleared).toBe(callsBeforeRateLimitRetry + 1);
+
+      // Local thread transition `running -> idle` triggers refresh.
+      await act(async () => {
+        rowsStore.apply({
+          through: 19,
+          entries: [
+            {
+              seq: 19,
               tbl: 'threads',
               key: 't1',
               row: { body: { id: 't1', host: 'local-host', status: 'idle' } },
@@ -692,7 +748,7 @@ describe('StatusLimitsWidget and ProviderLimitsCard', () => {
         vi.advanceTimersByTime(1_300);
       });
       await settle();
-      expect(vi.mocked(backend).mock.calls.length).toBeGreaterThan(callsAfterRetry);
+      expect(vi.mocked(backend).mock.calls.length).toBeGreaterThan(callsAfterBackoffCleared);
     } finally {
       vi.useRealTimers();
     }

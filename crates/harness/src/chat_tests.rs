@@ -643,7 +643,7 @@ fn assistant_text_within_a_batch_keeps_its_calls_answered_first() {
 
 #[test]
 fn service_errors_are_classified_by_their_own_shape() {
-    use crate::responses::{REFUSALS, service_error};
+    use crate::responses::{BusyScope, REFUSALS, SERVICE_PAUSED, service_error};
     let body = |code: &str, retryable: bool| {
         json!({"error": {"code": code, "message": "said the service", "retryable": retryable, "retry_after_seconds": 7}})
             .to_string()
@@ -651,10 +651,32 @@ fn service_errors_are_classified_by_their_own_shape() {
     for code in REFUSALS {
         let error = service_error(StatusCode::FORBIDDEN, &body(code, false), "m".into(), None);
         assert!(
-            matches!(&error, Some(RequestError::Refused { code: found, message, url: None }) if found == code && message == "said the service"),
+            matches!(&error, Some(RequestError::Refused { code: found, message, url: None, .. }) if found == code && message == "said the service"),
             "{code}: {error:?}"
         );
     }
+    // Any unknown non-retryable 403 in the service error shape is refused
+    // without retrying, carrying the service's own message — except quota and
+    // capacity exhaustion codes, which stay Terminal so the limit card fires.
+    let unknown_403 = service_error(
+        StatusCode::FORBIDDEN,
+        &body("policy_denied", false),
+        "m".into(),
+        None,
+    );
+    assert!(
+        matches!(&unknown_403, Some(RequestError::Refused { code, message, url: None, .. }) if code == "policy_denied" && message == "said the service"),
+        "{unknown_403:?}"
+    );
+    for code in ["quota_exhausted", "capacity_exhausted"] {
+        let limit_403 = service_error(StatusCode::FORBIDDEN, &body(code, false), "m".into(), None);
+        assert!(
+            matches!(limit_403, Some(RequestError::Terminal(_))),
+            "{code}: {limit_403:?}"
+        );
+    }
+    // 503 `busy` (per-pod / replica capacity) enters the rate-limit backoff
+    // window with Service scope so parallel turns share jittered backoff.
     let busy = service_error(
         StatusCode::SERVICE_UNAVAILABLE,
         &body("busy", true),
@@ -663,8 +685,34 @@ fn service_errors_are_classified_by_their_own_shape() {
     );
     assert!(matches!(
         busy,
-        Some(RequestError::Retryable { after: Some(after), .. }) if after == std::time::Duration::from_secs(7)
+        Some(RequestError::RateLimited { after: Some(after), scope: BusyScope::Service, .. })
+            if after == std::time::Duration::from_secs(7)
     ));
+    // Other retryable 503 codes stay Retryable and honour Retry-After.
+    let unavailable = service_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &body("unavailable", true),
+        "m".into(),
+        None,
+    );
+    assert!(matches!(
+        unavailable,
+        Some(RequestError::Retryable { after: Some(after), .. })
+            if after == std::time::Duration::from_secs(7)
+    ));
+    // 503 `service_paused` is never retried, even if a payload sets retryable.
+    for retryable in [false, true] {
+        let paused = service_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &body(SERVICE_PAUSED, retryable),
+            "m".into(),
+            None,
+        );
+        assert!(
+            matches!(&paused, Some(RequestError::Paused { message, .. }) if message == "said the service"),
+            "{paused:?}"
+        );
+    }
     let header = std::time::Duration::from_secs(2);
     let limited = service_error(
         StatusCode::TOO_MANY_REQUESTS,
@@ -672,9 +720,22 @@ fn service_errors_are_classified_by_their_own_shape() {
         "m".into(),
         Some(header),
     );
-    assert!(
-        matches!(limited, Some(RequestError::RateLimited { after: Some(after), .. }) if after == header)
+    assert!(matches!(
+        limited,
+        Some(RequestError::RateLimited { after: Some(after), scope: BusyScope::Account, .. })
+            if after == header
+    ));
+    let pool_busy = service_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        &body("capacity_busy", true),
+        "m".into(),
+        Some(header),
     );
+    assert!(matches!(
+        pool_busy,
+        Some(RequestError::RateLimited { after: Some(after), scope: BusyScope::Service, .. })
+            if after == header
+    ));
     // A spent quota is final, not a rate limit, even on a 429 the body calls
     // retryable and with a Retry-After.
     let spent = service_error(
@@ -759,7 +820,7 @@ fn a_service_error_says_the_service_s_own_words_first() {
         Some(std::time::Duration::from_secs(3)),
     );
     assert!(
-        matches!(&busy, Some(RequestError::RateLimited { message, after: Some(after) })
+        matches!(&busy, Some(RequestError::RateLimited { message, after: Some(after), scope: crate::responses::BusyScope::Service })
             if message.starts_with("Busy; try again shortly.\n\n") && after.as_secs() == 3),
         "{busy:?}"
     );
@@ -782,7 +843,7 @@ fn a_service_error_says_the_service_s_own_words_first() {
     )
     .unwrap();
     assert!(
-        matches!(&refused, RequestError::Refused { code, message, url: Some(url) }
+        matches!(&refused, RequestError::Refused { code, message, url: Some(url), .. }
             if code == "not_allowed" && message == "Not open yet." && url == "https://example.com/waitlist"),
         "{refused:?}"
     );
@@ -794,7 +855,7 @@ fn a_service_error_says_the_service_s_own_words_first() {
     )
     .unwrap();
     assert!(
-        matches!(&bare, RequestError::Refused { code, message, url: None } if code == SHARING_REQUIRED && message.is_empty()),
+        matches!(&bare, RequestError::Refused { code, message, url: None, .. } if code == SHARING_REQUIRED && message.is_empty()),
         "{bare:?}"
     );
     assert_eq!(bare.to_string(), SHARING_REQUIRED);

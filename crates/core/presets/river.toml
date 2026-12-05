@@ -26,6 +26,7 @@ recommendedModel = "claude-opus-5-5"
 # prefilling or thinking, extending the stream idle timer up to the silence
 # cap without weakening timeouts for relayed vendors.
 progressKeepaliveOwners = ["river"]
+gateway = true
 
 # What setup promotes beside signing in: free Kimi 3.1 Pro, within the offer's
 # usage limits. Setup shows it only while `url` reports the offer is active

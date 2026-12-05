@@ -145,21 +145,45 @@ const empty: HostsState = {
 };
 let state: HostsState = empty;
 const listeners = new Set<() => void>();
+const hostEpochs = new Map<string, number>();
 let subscription: Promise<() => void> | undefined;
 let configSubscription: Promise<() => void> | undefined;
 let hostEvents = 0;
 let loadSeq = 0;
 
+/** Whether `link` is connected with its data channel ready for calls. */
+export function hostReady(link: HostLink | null | undefined): boolean {
+  return link?.state === 'connected' && link.data !== 'down';
+}
+
+/**
+ * Counts how many times `host` has transitioned to ready (`hostReady`),
+ * updated synchronously on every host-list update outside React so a fast
+ * drop-and-reconnect batched into one render still moves the count.
+ */
+export function hostEpoch(host: string): number {
+  return hostEpochs.get(host) ?? 0;
+}
+
 function set(next: HostsState) {
   const prev = state;
   state = next;
-  if (prev.self.id && next.self.id && prev.self.id !== next.self.id) {
+  const selfChanged = !!(prev.self.id && next.self.id && prev.self.id !== next.self.id);
+  if (selfChanged) {
     clearDocumentCache();
   } else {
     for (const link of prev.hosts) {
       if (!link.id || link.state !== 'connected') continue;
       const updated = next.hosts.find((entry) => entry.id === link.id);
       if (!updated || updated.state !== 'connected') evictCachedDocumentsForHost(link.id);
+    }
+  }
+  const prevHosts = selfChanged ? [] : prev.hosts;
+  for (const link of next.hosts) {
+    if (!link.id || !hostReady(link)) continue;
+    const previous = prevHosts.find((entry) => entry.id === link.id);
+    if (!hostReady(previous)) {
+      hostEpochs.set(link.id, (hostEpochs.get(link.id) ?? 0) + 1);
     }
   }
   for (const listener of listeners) listener();

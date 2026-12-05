@@ -16,7 +16,7 @@ you in the advisory unless you prefer otherwise.
 River Pilot runs shell commands and edits files for its agents on the machines it
 is installed on. Reports about escaping the approval policy, reaching a
 user's threads through the phone listener or a linked host without being
-paired or linked, leaking secrets into telemetry, or running code through a
+paired or linked, or running code through a
 crafted transcript or repository are all in scope. `apps/ios/SECURITY.md`
 and `apps/android/SECURITY.md` are the threat models of the phone apps and
 their direct connection to the daemon.

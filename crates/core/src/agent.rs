@@ -2917,6 +2917,8 @@ fn publish_streamed(core: &Core, thread_id: &str, live: &mut Live) {
 #[derive(Default)]
 pub(crate) struct CallTiming {
     requested_at: Option<String>,
+    attempt_requested_at: Option<String>,
+    attempts: u32,
     prefix: Option<river_pilot_harness::Prefix>,
     routing: Option<river_pilot_harness::Routing>,
     attempt: Option<Attempt>,
@@ -2926,6 +2928,7 @@ pub(crate) struct Attempt {
     response_id: String,
     started_at: String,
     first_item_at: Option<String>,
+    first_visible_at: Option<String>,
 }
 
 /// Records the events of session `session`, which started at kill epoch
@@ -3038,6 +3041,8 @@ async fn forward_events(
                     rate_limited_since: retry
                         .rate_limited_since
                         .map(|since| chrono::DateTime::<chrono::Utc>::from(since).to_rfc3339()),
+                    provider: retry.provider,
+                    busy_scope: retry.busy_scope,
                 });
                 emit(&core, &thread_id, RuntimeEvent::Retry { retry, discarded });
             }
@@ -3416,18 +3421,22 @@ async fn forward_events(
     live
 }
 
+fn utc_time(time: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(time)
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
 pub(crate) fn compaction_call(call: river_pilot_harness::compaction::SummaryCall) -> RuntimeEvent {
-    let at = |time: std::time::SystemTime| {
-        chrono::DateTime::<chrono::Utc>::from(time)
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string()
-    };
     RuntimeEvent::Call {
         response_id: call.response_id,
-        requested_at: Some(at(call.requested_at)),
-        started_at: at(call.started_at.unwrap_or(call.completed_at)),
-        first_item_at: call.first_item_at.map(at),
-        completed_at: at(call.completed_at),
+        requested_at: Some(utc_time(call.requested_at)),
+        attempt_requested_at: call.attempt_requested_at.map(utc_time),
+        started_at: utc_time(call.started_at.unwrap_or(call.completed_at)),
+        first_item_at: call.first_item_at.map(utc_time),
+        first_visible_at: call.first_visible_at.map(utc_time),
+        completed_at: utc_time(call.completed_at),
+        attempts: (call.attempts > 1).then_some(call.attempts),
         usage: call.usage,
         routing: call.routing.map(Box::new),
         request_hash: Some(call.request_hash),
@@ -3444,19 +3453,34 @@ pub(crate) fn record_call(
     match event {
         Event::Context(breakdown) => {
             call.requested_at = Some(now());
+            call.attempt_requested_at = None;
+            call.attempts = 1;
             call.prefix = Some(breakdown.prefix.clone());
+            call.routing = None;
             call.attempt = None;
         }
-        Event::Answered(routing) => call.routing = Some(routing.clone()),
+        Event::Answered(routing) => {
+            let mut routing = routing.clone();
+            if let Some(sent_at) = routing.sent_at.take() {
+                call.attempt_requested_at = Some(utc_time(sent_at));
+            }
+            let auth_resends = std::mem::take(&mut routing.auth_resends);
+            call.attempts = call.attempts.max(1).saturating_add(auth_resends);
+            call.routing = Some(routing);
+        }
         Event::Usage(usage) => {
             let attempt = call.attempt.take()?;
             let prefix = call.prefix.take().unwrap_or_default();
+            let attempts = std::mem::take(&mut call.attempts);
             return Some(RuntimeEvent::Call {
                 response_id: attempt.response_id,
                 requested_at: call.requested_at.take(),
+                attempt_requested_at: call.attempt_requested_at.take(),
                 started_at: attempt.started_at,
                 first_item_at: attempt.first_item_at,
+                first_visible_at: attempt.first_visible_at,
                 completed_at: now(),
+                attempts: (attempts > 1).then_some(attempts),
                 usage: usage.clone(),
                 routing: call.routing.take().map(Box::new),
                 request_hash: Some(prefix.request_hash).filter(|hash| !hash.is_empty()),
@@ -3466,7 +3490,32 @@ pub(crate) fn record_call(
         }
         Event::Retry { discard: true, .. } => {
             call.routing = None;
+            call.attempt_requested_at = None;
             call.attempt = None;
+            call.attempts = call.attempts.max(1).saturating_add(1);
+        }
+        Event::TextDelta { delta, .. } | Event::ArgumentsDelta { delta, .. }
+            if !delta.is_empty() =>
+        {
+            if let Some(attempt) = call.attempt.as_mut()
+                && attempt.first_visible_at.is_none()
+            {
+                attempt.first_visible_at = Some(now());
+            }
+        }
+        Event::ItemAdded(item) if river_pilot_harness::responses::is_visible_added(item) => {
+            if let Some(attempt) = call.attempt.as_mut()
+                && attempt.first_visible_at.is_none()
+            {
+                attempt.first_visible_at = Some(now());
+            }
+        }
+        Event::ItemDone(item) if river_pilot_harness::responses::is_visible_done(item) => {
+            if let Some(attempt) = call.attempt.as_mut()
+                && attempt.first_visible_at.is_none()
+            {
+                attempt.first_visible_at = Some(now());
+            }
         }
         Event::Raw(payload) => {
             let kind = payload["type"]
@@ -3505,10 +3554,14 @@ pub(crate) fn record_call(
                 _ => None,
             };
             if let Some(response_id) = response_id {
+                let at = now();
+                let first_item_at =
+                    river_pilot_harness::responses::starts_item(payload).then(|| at.clone());
                 call.attempt = Some(Attempt {
                     response_id,
-                    started_at: now(),
-                    first_item_at: None,
+                    started_at: at,
+                    first_item_at,
+                    first_visible_at: None,
                 });
             } else if river_pilot_harness::responses::starts_item(payload)
                 && let Some(attempt) = call.attempt.as_mut()

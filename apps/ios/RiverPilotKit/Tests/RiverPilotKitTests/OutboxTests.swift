@@ -851,4 +851,248 @@ struct OutboxTests {
         #expect(calls == ["act"], "sent once when asked, never again on reconnect")
         #expect(store.pending[key] == nil)
     }
+
+    private static func withoutSteers(
+        _ host: @escaping @Sendable (JSONValue) -> JSONValue?, explicitFalse: Bool = false
+    ) -> @Sendable (JSONValue) -> JSONValue? {
+        { frame in
+            guard frame["call"]?.stringValue == "snapshot", case .object(var reply)? = host(frame),
+                case .object(var result)? = reply["result"], case .object(var capabilities)? = result["capabilities"]
+            else { return host(frame) }
+            if explicitFalse {
+                capabilities["steers"] = false
+            } else {
+                capabilities["steers"] = nil
+            }
+            result["capabilities"] = .object(capabilities)
+            reply["result"] = .object(result)
+            return .object(reply)
+        }
+    }
+
+    private func sentDeliveries(_ socket: ScriptedSocket, call: String) -> [(request: String, delivery: String)] {
+        socket.sentFrames
+            .filter { $0["call"]?.stringValue == call && $0["args"]?["action"]?["action"]?.stringValue == "send" }
+            .compactMap { frame in
+                guard let action = frame["args"]?["action"],
+                    let request = action["request"]?.stringValue,
+                    let delivery = action["delivery"]?.stringValue
+                else { return nil }
+                return (request, delivery)
+            }
+    }
+
+    @Test func aSteerGoesOnceWithoutOutboxAndNeverReplaysOnReconnect() async throws {
+        let outbox = outbox()
+        let host = FakeHost.responder()
+        let answering = Flag()
+        let opener = ScriptedOpener()
+        let responder: @Sendable (JSONValue) -> JSONValue? = { frame in
+            switch frame["call"]?.stringValue {
+            case "act", "command":
+                return answering.value ? host(frame) : nil
+            default:
+                return host(frame)
+            }
+        }
+        let firstSocket = ScriptedSocket()
+        firstSocket.responder = responder
+        opener.enqueue(firstSocket)
+        let store = ThreadStore(relay: RelayClient(connector: opener, timing: storeTiming), outbox: outbox, commandRetry: .milliseconds(50))
+        store.start()
+        defer { store.stop() }
+        try #require(await eventually { store.connection == .open })
+        firstSocket.deliver(FakeHost.hostsFrame)
+        try #require(await eventually { store.host(Fixtures.mac)?.syncGeneration == 1 })
+
+        let thread = try #require(store.host(Fixtures.mac)?.thread(Fixtures.ship))
+        #expect(thread.isRunning)
+        #expect(thread.sendDelivery == .steer)
+        #expect(store.queuesSends(key), "this host takes outbox commands, and a steer still is not one")
+        #expect(store.canSteer(key))
+
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "Use staging key", request: "steer-1", delivery: thread.sendDelivery)
+        try #require(await eventually { self.sentDeliveries(firstSocket, call: "act").count == 1 })
+        #expect(sentDeliveries(firstSocket, call: "act").map(\.request) == ["steer-1"])
+        #expect(sentDeliveries(firstSocket, call: "act").map(\.delivery) == ["steer"])
+        #expect(commands(firstSocket).isEmpty)
+        #expect(try await saved(outbox).isEmpty)
+        #expect(store.pending[key]?.first?.delivery == .steer)
+        #expect(store.pending[key]?.first?.command == nil)
+        #expect(!waiting(store, "steer-1"), "an in-flight steer shows as Sending…, not Waiting to send")
+
+        // Connection drops before the host confirms the steer; reconnect must never auto-replay it.
+        let secondSocket = ScriptedSocket()
+        secondSocket.responder = responder
+        opener.enqueue(secondSocket)
+        firstSocket.drop()
+        try #require(await eventually { store.pending[key]?.first?.error != nil })
+        try #require(await eventually { store.connection == .open && opener.attempts == 2 })
+        secondSocket.deliver(FakeHost.hostsFrame)
+        try #require(await eventually { store.host(Fixtures.mac)?.syncGeneration == 2 })
+        #expect(sentDeliveries(secondSocket, call: "act").isEmpty, "a failed steer never replays on its own")
+        #expect(commands(secondSocket).isEmpty)
+
+        // Explicit Retry is the user's word again: sends as a steer once more.
+        // An idempotent repeat on the daemon returns a successful result without
+        // emitting another echo, so the pending row clears on that acknowledgement.
+        answering.value = true
+        await store.retry(key, id: "steer-1").value
+        #expect(sentDeliveries(secondSocket, call: "act").map(\.request) == ["steer-1"])
+        #expect(sentDeliveries(secondSocket, call: "act").map(\.delivery) == ["steer"])
+        #expect(store.pending[key] == nil, "an acknowledged steer retry leaves even without a new echo")
+
+        // A fresh steer echoed in the queue with steer=true clears pending and marks itself as steering.
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "Also check staging", request: "steer-2", delivery: thread.sendDelivery)
+        try #require(await eventually { self.sentDeliveries(secondSocket, call: "act").count == 2 })
+        #expect(store.pending[key]?.map(\.id) == ["steer-2"])
+        secondSocket.deliver([
+            "type": "event", "host": .string(Fixtures.mac), "event": "river-pilot-event",
+            "payload": [
+                "kind": "queue", "threadId": .string(Fixtures.ship),
+                "queued": [["id": "steer-2", "threadId": .string(Fixtures.ship), "prompt": "Also check staging", "state": "queued", "steer": true]],
+            ],
+        ])
+        try #require(await eventually { store.pending[key] == nil })
+        let echoed = try #require(store.host(Fixtures.mac)?.snapshot?.queued.first { $0.id == "steer-2" })
+        #expect(echoed.isSteering)
+    }
+
+    @Test func explicitQueueUsesOutboxEvenWhenSteeringIsAvailable() async throws {
+        let outbox = outbox()
+        let (store, socket) = try await connectedStore(outbox: outbox)
+        defer { store.stop() }
+        #expect(store.canSteer(key))
+
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "After this turn", request: "after-1", delivery: .queue).value
+        #expect(sentDeliveries(socket, call: "act").isEmpty)
+        #expect(sentDeliveries(socket, call: "command").map(\.request) == ["after-1"])
+        #expect(sentDeliveries(socket, call: "command").map(\.delivery) == ["queue"])
+        #expect(store.pending[key] == nil)
+        #expect(try await saved(outbox).isEmpty)
+    }
+
+    @Test func steerOfflineOrBehindAnOutboxSendQueuesInOrder() async throws {
+        let outbox = outbox()
+        let host = FakeHost.responder()
+        let held = Held()
+        let (store, socket) = try await connectedStore(outbox: outbox) { frame in
+            guard frame["call"]?.stringValue == "command", held.frame == nil else { return host(frame) }
+            held.store(frame)
+            return nil
+        }
+        defer { store.stop() }
+
+        socket.deliver(Self.noHosts)
+        try #require(await eventually { store.host(Fixtures.mac)?.online == false })
+        #expect(!store.canSteer(key))
+
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "first", request: "held-1", delivery: .steer)
+        #expect(try await saved(outbox).map(\.send.id) == ["held-1"])
+        #expect(try await saved(outbox).map(\.send.delivery) == [.queue])
+
+        socket.deliver(FakeHost.hostsFrame)
+        try #require(await eventually { held.frame != nil })
+        #expect(!store.canSteer(key), "an unconfirmed outbox send holds back steering so sends arrive in order")
+
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "second", request: "behind-1", delivery: .steer)
+        #expect(try await saved(outbox).map(\.send.id) == ["held-1", "behind-1"])
+        #expect(sentDeliveries(socket, call: "act").isEmpty)
+
+        let firstCallId = try #require(held.frame?["id"])
+        socket.deliver(["type": "result", "host": .string(Fixtures.mac), "id": firstCallId, "result": [:]])
+        try #require(await eventually { self.commands(socket).count == 2 })
+        #expect(sentDeliveries(socket, call: "command").map(\.request) == ["held-1", "behind-1"])
+        #expect(sentDeliveries(socket, call: "command").map(\.delivery) == ["queue", "queue"])
+        #expect(await eventually { store.pending[key] == nil && store.canSteer(key) })
+    }
+
+    @Test(arguments: [false, true])
+    func anOlderHostWithoutSteersFallsBackToQueueWithoutError(explicitFalse: Bool) async throws {
+        let outbox = outbox()
+        let (store, socket) = try await connectedStore(
+            outbox: outbox, responder: Self.withoutSteers(FakeHost.responder(), explicitFalse: explicitFalse))
+        defer { store.stop() }
+        #expect(!store.canSteer(key))
+        #expect(store.queuesSends(key))
+
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "fallback", request: "legacy-1", delivery: .steer).value
+        #expect(sentDeliveries(socket, call: "act").isEmpty)
+        #expect(sentDeliveries(socket, call: "command").map(\.request) == ["legacy-1"])
+        #expect(sentDeliveries(socket, call: "command").map(\.delivery) == ["queue"])
+        #expect(store.pending[key] == nil)
+        #expect(store.error == nil)
+        #expect(try await saved(outbox).isEmpty)
+    }
+
+    @Test func anOlderHostWithoutSteersOrCommandsFallsBackToBareQueueWithoutError() async throws {
+        let outbox = outbox()
+        let (store, socket) = try await connectedStore(outbox: outbox, responder: Self.withoutCommands(FakeHost.responder()))
+        defer { store.stop() }
+        #expect(!store.canSteer(key))
+        #expect(!store.queuesSends(key))
+
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "bare fallback", request: "bare-1", delivery: .steer).value
+        #expect(sentDeliveries(socket, call: "act").map(\.request) == ["bare-1"])
+        #expect(sentDeliveries(socket, call: "act").map(\.delivery) == ["queue"])
+        #expect(commands(socket).isEmpty)
+        #expect(store.pending[key]?.first?.error == nil)
+        #expect(store.error == nil)
+        #expect(try await saved(outbox).isEmpty)
+    }
+
+    @Test func retryingAFailedSteerAfterHostDowngradeFallsBackToQueue() async throws {
+        let outbox = outbox()
+        let downgraded = Flag()
+        let failingAct = Flag()
+        failingAct.value = true
+        let normal = FakeHost.responder()
+        let legacy = Self.withoutSteers(normal)
+        let (store, socket) = try await connectedStore(outbox: outbox) { frame in
+            if frame["call"]?.stringValue == "act", failingAct.value, let id = frame["id"] {
+                return ["type": "error", "host": .string(Fixtures.mac), "id": id, "error": "temporary failure"]
+            }
+            return downgraded.value ? legacy(frame) : normal(frame)
+        }
+        defer { store.stop() }
+
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "try steer", request: "down-1", delivery: .steer).value
+        try #require(store.pending[key]?.first?.error != nil)
+        #expect(store.pending[key]?.first?.delivery == .steer)
+
+        downgraded.value = true
+        failingAct.value = false
+        store.resync(host: Fixtures.mac)
+        try #require(await eventually { store.host(Fixtures.mac)?.syncGeneration == 2 })
+        #expect(!store.canSteer(key))
+
+        await store.retry(key, id: "down-1").value
+        #expect(sentDeliveries(socket, call: "command").map(\.request) == ["down-1"])
+        #expect(sentDeliveries(socket, call: "command").map(\.delivery) == ["queue"])
+        #expect(store.pending[key] == nil)
+        #expect(try await saved(outbox).isEmpty)
+    }
+
+    @Test func pendingSendCodableIsBackwardsAndRollbackCompatible() throws {
+        // An entry saved by a build from before steering lacks `delivery` and decodes as `.queue`.
+        let legacyJSON = """
+        {"item":{"id":"old-1","threadId":"t","kind":"user","text":"hi","state":"complete"},"command":{"id":"c1","at":0},"attempted":false}
+        """
+        let decoded = try JSONDecoder().decode(PendingSend.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.id == "old-1")
+        #expect(decoded.delivery == .queue)
+        #expect(decoded.command?.id == "c1")
+
+        // A queued send omits `delivery` when encoded so an older build reads `outbox.json` identically.
+        let queuedData = try JSONEncoder().encode(decoded)
+        let queuedObject = try JSONDecoder().decode([String: JSONValue].self, from: queuedData)
+        #expect(queuedObject["delivery"] == nil)
+
+        // A steered send round-trips its delivery.
+        let steered = PendingSend(
+            item: Item(id: "s1", threadId: "t", kind: .user, text: "now", state: .complete),
+            delivery: .steer)
+        let roundTripped = try JSONDecoder().decode(PendingSend.self, from: try JSONEncoder().encode(steered))
+        #expect(roundTripped.delivery == .steer)
+    }
 }

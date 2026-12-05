@@ -20,7 +20,7 @@ import { ChatFind, type ChatFindHandle } from './ChatFind';
 import { ChiefHint } from './ChiefHint';
 import { openEditorFind, visibleEditorIn } from './editorFind';
 import type { PanePlacement } from './workspacePane';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { NavigationContext } from './navigation';
 import { BrowserPage, browserCall } from './BrowserPage';
 import { copyText } from './clipboard';
@@ -33,7 +33,9 @@ import { Activity } from './Activity';
 import { PlanPane } from './PlanPane';
 import { ThreadChanges } from './ThreadChanges';
 import { Scratchpad, ThreadInstructions } from './ThreadInstructions';
+import { BriefBar, findWarpCaptain } from './BriefBar';
 import { BriefList } from './BriefList';
+import { briefArchived, briefUnread, setBriefState, useBriefState } from './briefState';
 import { PlanList } from './PlanList';
 import { usePlanIndex, usePlans, type PlanEntry } from './planStore';
 import { Daily } from './Daily';
@@ -46,10 +48,13 @@ import { ContextMenu } from './ContextMenu';
 import { ActionMenu, below, belowEnd, type MenuAction, type MenuPlace } from './ActionMenu';
 import { DeleteMenuItem } from './DeleteDialog';
 import { DaemonCapabilities, useDismiss } from './hooks';
+import { ownerSupports } from './HostChip';
+import { CANONICAL_DOCUMENT_PATHS_CAPABILITY } from './pageState';
 import { FilePicker } from './FilePicker';
 import { ChangeWorkspace, workspaceChangeBlocked } from './ChangeWorkspace';
 import { ImagePreview } from './ImagePreview';
-import type { QuoteTarget } from './QuoteSelection';
+import { insertInMessage, type QuoteTarget } from './QuoteSelection';
+import { briefMentionToken } from './threadMentions';
 import { useLaunchCommitted } from './compose';
 import { useSubmitting } from './outbox';
 import { fileReference, type FileReference } from './fileReference';
@@ -103,6 +108,7 @@ import {
 import type { FilePreview } from './fileBuffer';
 import type {
   ActivityEvent,
+  Artifact,
   Config,
   KeyAction,
   Milestone,
@@ -353,15 +359,34 @@ async function fetchFilePreview(
   path: string,
   cwd: string,
   machine: Pick<Thread, 'host'> | null,
+  hubCapabilities: () => readonly string[],
 ): Promise<FilePreview> {
   const args = fileArgs(cwd, machine);
   const tabHost = args.host ?? null;
   const ticket = beginDocumentCacheRequest(tabHost);
+  const canonicalBefore = ownerSupports(
+    tabHost ?? undefined,
+    CANONICAL_DOCUMENT_PATHS_CAPABILITY,
+    hubCapabilities(),
+  );
   try {
     const preview = await invoke<FilePreview>('preview_document', { path, ...args });
-    if (preview.kind === 'text')
-      rememberCachedDocument(tabHost, cwd, preview.document.path, preview.document, ticket);
-    else {
+    if (preview.kind === 'text') {
+      const canonicalAfter = ownerSupports(
+        tabHost ?? undefined,
+        CANONICAL_DOCUMENT_PATHS_CAPABILITY,
+        hubCapabilities(),
+      );
+      const stamped: FilePreview = {
+        ...preview,
+        document: {
+          ...preview.document,
+          canonicalVerified: canonicalBefore && canonicalAfter,
+        },
+      };
+      rememberCachedDocument(tabHost, cwd, stamped.document.path, stamped.document, ticket);
+      return stamped;
+    } else {
       deleteCachedDocument(tabHost, cwd, preview.path, ticket);
       if (preview.path !== path) deleteCachedDocument(tabHost, cwd, path, ticket);
     }
@@ -399,6 +424,7 @@ export function RecordPane({
   inSheet = false,
   takeover = false,
   showChat,
+  revealChat = showChat,
   config,
   warps,
   threads,
@@ -408,6 +434,7 @@ export function RecordPane({
   openPalette,
   fail,
   select,
+  openThreadKeepingBrief = (id) => select(id),
   requestDelete,
   dates,
   setDates,
@@ -435,6 +462,8 @@ export function RecordPane({
   /** The pane is in the chat's place: its strip leads with the chat, which `showChat` brings back. */
   takeover?: boolean;
   showChat?(): void;
+  /** Brings the active thread's chatbox into view, closing any covering workspace sheet or takeover tab. */
+  revealChat?(): void;
   config: Config;
   warps: Warp[];
   threads: Thread[];
@@ -444,6 +473,8 @@ export function RecordPane({
   openPalette(): void;
   fail(error: unknown): void;
   select(id: string): void;
+  /** Switches the chat pane to `id` while keeping `briefTab` open in the workspace pane. */
+  openThreadKeepingBrief?(id: string, briefTab: WorkspaceTab): void;
   requestDelete?(id: string): void;
   dates: { from: string; to: string };
   setDates(dates: { from: string; to: string }): void;
@@ -465,6 +496,11 @@ export function RecordPane({
   agentSimulatorActivity?: string;
 }) {
   const capabilities = useContext(DaemonCapabilities);
+  const capabilitiesRef = useRef(capabilities);
+  useLayoutEffect(() => {
+    capabilitiesRef.current = capabilities;
+  }, [capabilities]);
+  const readCapabilities = useCallback(() => capabilitiesRef.current, []);
   /** Owns a copy's wait for a thread being created: it ends with the pane, or its thread. */
   const copyWaits = useWaitOwner(thread?.id);
   const simulators = useSimulatorAvailable();
@@ -730,6 +766,7 @@ export function RecordPane({
   };
   const pane = useRef<HTMLElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  useBriefState();
   const chatFind = useRef<ChatFindHandle>(null);
   const findViewportRef = useRef<HTMLElement | null>(null);
   const findContentRef = useRef<HTMLElement | null>(null);
@@ -740,13 +777,25 @@ export function RecordPane({
     setFindOpen(open);
     if (!open) pendingEditorFindTab.current = null;
   }, []);
-  const planIds = workspace.tabs.flatMap((tab) => (tab.kind === 'plan' ? [tab.artifactId] : []));
+  const planIds = workspace.tabs.flatMap((tab) =>
+    tab.kind === 'plan'
+      ? [tab.artifactId]
+      : tab.kind === 'briefs' && tab.briefId
+        ? [tab.briefId]
+        : [],
+  );
   const openPlans = usePlans(planIds);
   const knownPlans = planIds.flatMap((id) => openPlans.plan(id).plan ?? []);
   const plansIndex = usePlanIndex(
     visible &&
       workspace.tabs.some(
-        (tab) => tab.id === workspace.active && (tab.kind === 'plans' || tab.kind === 'briefs'),
+        (tab) =>
+          tab.id === workspace.active &&
+          (tab.kind === 'plans' ||
+            tab.kind === 'briefs' ||
+            (tab.kind === 'plan' &&
+              (openPlans.plan(tab.artifactId).plan?.kind === 'brief' ||
+                tab.artifactKind === 'brief'))),
       ),
     threads,
     warps,
@@ -761,6 +810,8 @@ export function RecordPane({
   /** The menu's ··· button: what a move chosen in the menu points back to once the menu closes. */
   const menuToggle = () => menuRef.current?.querySelector('.pane-menu-toggle') ?? undefined;
   const activeTab = tabs.find((tab) => tab.id === workspace.active);
+  const activeBriefKey = activeTab?.kind === 'briefs' ? (activeTab.briefId ?? '') : '';
+  const activeFindKey = `${workspace.active}:${activeBriefKey}`;
   const activeFile = activeTab && localFilePath(activeTab);
   const resolveActiveFind = ():
     | { kind: 'none' }
@@ -773,17 +824,29 @@ export function RecordPane({
     const editor = visibleEditorIn(panel);
     if (editor) return { kind: 'editor', editor };
     if (panel.querySelector('.html-file-preview')) return { kind: 'none' };
-    const scroller = panel.querySelector<HTMLElement>(WORKSPACE_SCROLLER_SELECTOR);
-    const target = scroller && !scroller.closest('[hidden]') ? scroller : panel;
+    const scroller = [...panel.querySelectorAll<HTMLElement>(WORKSPACE_SCROLLER_SELECTOR)].find(
+      (element) => !element.closest('[hidden]'),
+    );
+    const target = scroller ?? panel;
     return { kind: 'dom', viewport: target, content: target };
   };
   const isEditorLoading = (panel: HTMLElement): boolean => {
     if (!activeTab) return false;
-    if (activeTab.kind === 'plan' || activeTab.kind === 'new-plan') {
+    if (
+      activeTab.kind === 'plan' ||
+      activeTab.kind === 'new-plan' ||
+      (activeTab.kind === 'briefs' && activeTab.briefId)
+    ) {
       if (panel.querySelector('.plan-preview:not(.plan-live)')) return false;
+      const artifactId =
+        activeTab.kind === 'plan'
+          ? activeTab.artifactId
+          : activeTab.kind === 'briefs'
+            ? activeTab.briefId
+            : undefined;
       return !!(
         panel.querySelector('.plan-source, .plan-live, [role="status"]') ||
-        (activeTab.kind === 'plan' && !openPlans.plan(activeTab.artifactId).plan)
+        (artifactId && !openPlans.plan(artifactId).plan)
       );
     }
     if (activeTab.kind === 'file') {
@@ -800,7 +863,7 @@ export function RecordPane({
     return false;
   };
   const syncActiveTabFind = useEffectEvent(() => {
-    if (pendingEditorFindTab.current && pendingEditorFindTab.current !== workspace.active)
+    if (pendingEditorFindTab.current && pendingEditorFindTab.current !== activeFindKey)
       pendingEditorFindTab.current = null;
     const resolved = resolveActiveFind();
     if (resolved.kind === 'dom') {
@@ -814,7 +877,7 @@ export function RecordPane({
   });
   useLayoutEffect(() => {
     syncActiveTabFind();
-  }, [visible, workspace.active]);
+  }, [visible, workspace.active, activeBriefKey]);
   const refreshFindTarget = useEffectEvent(() => {
     const resolved = resolveActiveFind();
     if (resolved.kind === 'dom') {
@@ -848,7 +911,7 @@ export function RecordPane({
       stillInWorkspace &&
       resolved.kind === 'editor' &&
       !!activeTab &&
-      pendingEditorFindTab.current === activeTab.id;
+      pendingEditorFindTab.current === activeFindKey;
     const initial = handoff ? chatFind.current?.state() : undefined;
     pendingEditorFindTab.current = null;
     if (visible) chatFind.current?.close(false);
@@ -867,7 +930,7 @@ export function RecordPane({
       attributeFilter: ['hidden'],
     });
     return () => observer.disconnect();
-  }, [findOpen, visible, workspace.active]);
+  }, [findOpen, visible, workspace.active, activeBriefKey]);
   useImperativeHandle(findRef, (): WorkspaceFindHandle => ({
     canFind() {
       return resolveActiveFind().kind !== 'none';
@@ -901,7 +964,7 @@ export function RecordPane({
       if (resolved.kind === 'dom') {
         const panel = pane.current?.querySelector<HTMLElement>('.workspace-panel:not([hidden])');
         pendingEditorFindTab.current =
-          activeTab && panel && isEditorLoading(panel) ? activeTab.id : null;
+          activeTab && panel && isEditorLoading(panel) ? activeFindKey : null;
         if (
           findViewportRef.current !== resolved.viewport ||
           findContentRef.current !== resolved.content
@@ -932,6 +995,7 @@ export function RecordPane({
     planSummary(tab.artifactId)?.kind ??
     tab.artifactKind;
   function title(tab: WorkspaceTab) {
+    if (tab.kind === 'briefs') return 'Briefs';
     if (tab.kind !== 'file' && names[tab.id]) return names[tab.id];
     if ('path' in tab) return tab.path.split('/').pop() ?? tab.path;
     if (tab.kind === 'plan') {
@@ -953,7 +1017,11 @@ export function RecordPane({
   ) => {
     if (!pane.current) return;
     // Closing a tab never lands on one whose view is off.
-    const next = settled(update(latestWorkspace.current));
+    const previous = latestWorkspace.current;
+    const next = settled(update(previous));
+    if (previous.active && next.active !== previous.active) {
+      editors.get(previous.active)?.current?.flushDraft?.();
+    }
     latestWorkspace.current = next;
     setWorkspace(next);
     const document = next.tabs.find((tab) => tab.id === next.active);
@@ -971,7 +1039,9 @@ export function RecordPane({
   useEffect(() => {
     localStorage.setItem(
       storageKey,
-      JSON.stringify(workspace, (key, value) => (key === 'location' ? undefined : value)),
+      JSON.stringify(workspace, (key, value) =>
+        key === 'location' || key === 'briefOrder' ? undefined : value,
+      ),
     );
   }, [storageKey, workspace]);
   const openWorkspaceTab = (tab: WorkspaceTab) => change((state) => openTab(state, tab));
@@ -1005,7 +1075,7 @@ export function RecordPane({
     },
     [],
   );
-  const openPlan = (plan: PlanSummary) =>
+  const openPlan = (plan: PlanSummary) => {
     openWorkspaceTab({
       id: `plan:${plan.id}`,
       kind: 'plan',
@@ -1013,6 +1083,209 @@ export function RecordPane({
       threadId: plan.threadId,
       artifactKind: plan.kind,
     });
+  };
+  const openBriefInPlace = (brief: PlanSummary, orderedIds: readonly string[]) => {
+    openWorkspaceTab({
+      id: 'briefs',
+      kind: 'briefs',
+      briefId: brief.id,
+      briefThreadId: brief.threadId,
+      briefOrder: orderedIds,
+    });
+  };
+  const openBriefInNewTab = (brief: PlanSummary) => {
+    openWorkspaceTab({
+      id: `plan:${brief.id}`,
+      kind: 'plan',
+      artifactId: brief.id,
+      threadId: brief.threadId,
+      artifactKind: 'brief',
+    });
+  };
+  /** Pops an in-place brief out into its own tab and resets the Briefs tab back to the list. */
+  const moveBriefToNewTab = (brief: Artifact) => {
+    // Flush any debounced source-editor edits before unmounting the inline PlanPane so
+    // the new standalone PlanPane reads the latest draft from recovery storage on mount.
+    editors.get('briefs')?.current?.flushDraft?.();
+    editorChanged('briefs', false);
+    const newTab: WorkspaceTab = {
+      id: `plan:${brief.id}`,
+      kind: 'plan',
+      artifactId: brief.id,
+      threadId: brief.threadId,
+      artifactKind: 'brief',
+    };
+    change((state) => {
+      const resetBriefs = state.tabs.map((item) =>
+        item.kind === 'briefs' ? { id: item.id, kind: 'briefs' as const } : item,
+      );
+      return openTab({ ...state, tabs: resetBriefs }, newTab);
+    }, true);
+  };
+  const backToBriefsList = () => {
+    editors.get('briefs')?.current?.flushDraft?.();
+    editorChanged('briefs', false);
+    openWorkspaceTab({ id: 'briefs', kind: 'briefs' });
+  };
+  /** Switches from a specific standalone brief tab to the main Briefs tab, clearing any stale dirty dot. */
+  const goToBriefsTab = (currentTabId: string) => {
+    editors.get(currentTabId)?.current?.flushDraft?.();
+    editors.get('briefs')?.current?.flushDraft?.();
+    editorChanged('briefs', false);
+    openWorkspaceTab({ id: 'briefs', kind: 'briefs' });
+  };
+  /** Flushes any debounced source-editor draft before switching the chat pane to the brief's owner. */
+  const openBriefOwner = (ownerId: string, currentTab: WorkspaceTab) => {
+    editors.get(currentTab.id)?.current?.flushDraft?.();
+    openThreadKeepingBrief(ownerId, currentTab);
+  };
+  const activeBriefTab =
+    activeTab?.kind === 'briefs' && activeTab.briefId
+      ? activeTab
+      : activeTab?.kind === 'plan' && artifactKind(activeTab) === 'brief'
+        ? activeTab
+        : undefined;
+  const activeBriefId =
+    activeBriefTab?.kind === 'briefs'
+      ? activeBriefTab.briefId
+      : activeBriefTab?.kind === 'plan'
+        ? activeBriefTab.artifactId
+        : undefined;
+  const resolveTabOwner = (tab: WorkspaceTab, plan?: Artifact) => {
+    const ownerId =
+      tab.kind === 'briefs' && tab.briefId
+        ? (plan?.threadId ?? tab.briefThreadId ?? thread?.id)
+        : 'threadId' in tab
+          ? tab.threadId
+          : thread?.id;
+    const owner =
+      threads.find((item) => item.id === ownerId) ?? (ownerId === thread?.id ? thread : undefined);
+    return { ownerId, owner };
+  };
+  const activeBrief = activeBriefId ? (openPlans.plan(activeBriefId).plan ?? undefined) : undefined;
+  const activePlan =
+    activeTab?.kind === 'briefs' && activeTab.briefId
+      ? (openPlans.plan(activeTab.briefId).plan ?? undefined)
+      : activeTab?.kind === 'plan'
+        ? (openPlans.plan(activeTab.artifactId).plan ?? undefined)
+        : undefined;
+  const activePlanOwner = activeTab ? resolveTabOwner(activeTab, activePlan).owner : undefined;
+  // Explicit visibility flag avoids WebKit's stale `:has(:not(:empty))` invalidation
+  // when PlanPane or FileEditor portals Preview/Live/Editor into `.document-view-actions`.
+  const hasViewActions = Boolean(
+    activeTab &&
+    ((activeTab.kind === 'new-plan' && !!activePlanOwner) ||
+      (activeTab.kind === 'plan' && !!activePlanOwner && !!activePlan && !activePlan.trashed) ||
+      (activeTab.kind === 'briefs' &&
+        !!thread &&
+        !!activeTab.briefId &&
+        !!activePlanOwner &&
+        !!activePlan &&
+        !activePlan.trashed) ||
+      (activeTab.kind === 'file' &&
+        (/\.(md|markdown|html?)$/i.test(activeTab.path) || Boolean(activeTab.alternateHost)))),
+  );
+  const hasDocumentActions = Boolean(hasViewActions || activeFile);
+  // Automatically mark a brief read once it is opened and visible.
+  useEffect(() => {
+    if (!visible || !activeBrief || activeBrief.kind !== 'brief') return;
+    if (!briefUnread(activeBrief)) return;
+    void setBriefState(activeBrief, { unread: false }).catch(fail);
+  }, [visible, activeBrief, fail]);
+  /**
+   * Ordered sibling briefs for cycling: uses the tab's originating Briefs list
+   * order when opened from the list, otherwise every brief in the same archive
+   * bucket newest first.
+   */
+  const briefSeriesFor = (brief: Artifact, briefOrder?: readonly string[]): PlanSummary[] => {
+    const allBriefs = plansIndex.index?.plans.filter((item) => item.kind === 'brief') ?? [];
+    const byId = new Map<string, PlanSummary>(allBriefs.map((item) => [item.id, item]));
+    if (!byId.has(brief.id)) byId.set(brief.id, brief);
+    if (briefOrder && briefOrder.includes(brief.id)) {
+      const ordered: PlanSummary[] = [];
+      for (const id of briefOrder) {
+        const entry = byId.get(id);
+        if (entry) ordered.push(entry);
+      }
+      if (ordered.length > 0) return ordered;
+    }
+    const archived = briefArchived(brief);
+    const sameBucket = [...byId.values()].filter(
+      (item) => item.id === brief.id || briefArchived(item) === archived,
+    );
+    return sameBucket.sort((a, b) => {
+      const diff = (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0);
+      return diff || b.at.localeCompare(a.at) || a.id.localeCompare(b.id);
+    });
+  };
+  /** Steps to a neighboring brief in place inside the main Briefs tab without stacking history. */
+  const stepBrief = (
+    target: PlanSummary,
+    currentTab: Extract<WorkspaceTab, { kind: 'briefs' }>,
+    nextOrder = currentTab.briefOrder,
+  ) => {
+    editors.get(currentTab.id)?.current?.flushDraft?.();
+    editorChanged(currentTab.id, false);
+    const nextTab: WorkspaceTab = {
+      id: currentTab.id,
+      kind: 'briefs',
+      briefId: target.id,
+      briefThreadId: target.threadId,
+      ...(nextOrder ? { briefOrder: nextOrder } : {}),
+    };
+    change((state) => openTab(state, nextTab), true);
+  };
+  // Keyboard cycling (`[` previous / `]` next) is scoped strictly to the main
+  // Briefs tab when reading in-place and no modal, menu, or text editor has focus.
+  const handleBriefKey = useEffectEvent((event: KeyboardEvent) => {
+    if (
+      !visible ||
+      !activeBriefTab ||
+      activeBriefTab.kind !== 'briefs' ||
+      !activeBrief ||
+      activeBrief.kind !== 'brief'
+    )
+      return;
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || imeKey(event)) return;
+    if (event.key !== '[' && event.key !== ']') return;
+    const doc = window.document;
+    if (doc.querySelector('dialog[open], [aria-modal="true"], [role="dialog"], [role="menu"]'))
+      return;
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    if (
+      target &&
+      (target.closest('input, textarea, select, [contenteditable="true"], .cm-editor') ||
+        target.isContentEditable)
+    )
+      return;
+    const active = doc.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      active !== doc.body &&
+      active !== doc.documentElement &&
+      pane.current &&
+      !pane.current.contains(active)
+    )
+      return;
+    const series = briefSeriesFor(activeBrief, activeBriefTab.briefOrder);
+    const index = series.findIndex((item) => item.id === activeBrief.id);
+    const neighbor =
+      event.key === '['
+        ? index > 0
+          ? series[index - 1]
+          : undefined
+        : index >= 0 && index < series.length - 1
+          ? series[index + 1]
+          : undefined;
+    if (!neighbor) return;
+    event.preventDefault();
+    stepBrief(neighbor, activeBriefTab);
+  });
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => handleBriefKey(event);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
   // Text selected in a rendered document quotes into this thread's message box.
   const submitting = useSubmitting(thread?.id ?? '');
   const launchIsCommitted = useLaunchCommitted();
@@ -1020,6 +1293,15 @@ export function RecordPane({
     threadId: thread.id,
     locked: submitting || !launchIsCommitted,
   };
+  const referenceBrief =
+    thread && quoteTarget && !quoteTarget.locked
+      ? (brief: Pick<PlanSummary, 'id' | 'title'>) => {
+          // Commit the chat reveal synchronously so React removes `inert` from the
+          // conversation pane before MentionTextarea focuses the composer for an undoable insert.
+          if (revealChat) flushSync(() => revealChat());
+          insertInMessage(thread.id, briefMentionToken(brief));
+        }
+      : undefined;
   /** Opens the file `reference` names from `cwd` on `machine`'s host, or this machine's for `null`. */
   const openFileTab = async (
     reference: FileReference,
@@ -1060,7 +1342,7 @@ export function RecordPane({
     }
     const startMove = navigation?.history.getMove();
     try {
-      const preview = await fetchFilePreview(reference.path, cwd, machine);
+      const preview = await fetchFilePreview(reference.path, cwd, machine, readCapabilities);
       if (version !== openFileRequest.current || startMove !== navigation?.history.getMove())
         return;
       const resolvedPath = preview.kind === 'text' ? preview.document.path : preview.path;
@@ -1379,12 +1661,27 @@ export function RecordPane({
     };
   }, []);
   const document = thread?.document ?? '';
-  const pendingDocument =
-    !!document && (document !== workspace.document || documentRequest !== handledRequest);
   // Whether a request on screen asked for the thread's document (`ui open_document` while the
   // thread shows), which shows the pane. Otherwise it is the thread's own as it opens, such as
   // one its agent opened while it was off screen: it comes in front without showing the pane.
   const asked = documentRequest !== handledRequest;
+  const destinationDoc = destination?.location.document;
+  // Jumping from a brief to its generating thread must keep the brief open even if the
+  // destination thread had an older pending `thread.document` from off-screen agent activity.
+  const keepingBrief =
+    !asked &&
+    !!destinationDoc &&
+    ((destinationDoc.kind === 'briefs' && !!destinationDoc.briefId) ||
+      (destinationDoc.kind === 'plan' && destinationDoc.artifactKind === 'brief'));
+  if (keepingBrief && document && document !== workspace.document) {
+    // Consume the suppressed off-screen document so returning to the Briefs list
+    // later does not let that stale document hijack the workspace.
+    setWorkspace({ ...workspace, document });
+  }
+  const pendingDocument =
+    !keepingBrief &&
+    !!document &&
+    (document !== workspace.document || documentRequest !== handledRequest);
   const builtIn = views.find((view) => view.kind === (document === 'status' ? 'needs' : document));
   const requestedTab = useMemo<WorkspaceTab | undefined>(
     () =>
@@ -1483,7 +1780,7 @@ export function RecordPane({
     const requestedAt = navigationHistory?.getState().current;
     const reference = fileReference(document);
     const preview = reference
-      ? fetchFilePreview(reference.path, cwd, thread ?? null)
+      ? fetchFilePreview(reference.path, cwd, thread ?? null, readCapabilities)
       : Promise.reject(new Error(`Not a local file: ${document}`));
     void preview
       .then((preview) => {
@@ -1508,7 +1805,16 @@ export function RecordPane({
     return () => {
       active = false;
     };
-  }, [document, cwd, thread, documentRequest, pendingDocument, fileDocument, navigationHistory]);
+  }, [
+    document,
+    cwd,
+    thread,
+    documentRequest,
+    pendingDocument,
+    fileDocument,
+    navigationHistory,
+    readCapabilities,
+  ]);
   const currentWorkspace =
     details?.workspaces[0]?.cwd === thread?.cwd ? details?.workspaces[0] : undefined;
   const branch = currentWorkspace?.branch;
@@ -2088,8 +2394,17 @@ export function RecordPane({
           </span>
         </ChiefHint>
       )}
-      <div className="workspace-document-actions" role="group" aria-label="Document actions">
-        <div className="document-view-actions" ref={setViewActions} />
+      <div
+        className="workspace-document-actions"
+        role="group"
+        aria-label="Document actions"
+        data-view-actions={hasDocumentActions ? 'shown' : undefined}
+      >
+        <div
+          className="document-view-actions"
+          ref={setViewActions}
+          data-view-actions={hasViewActions ? 'shown' : undefined}
+        />
         <div className="document-file-actions" ref={setDocumentIcons} />
         {activeFile && (
           <div className="workspace-shortcuts workspace-file-actions">
@@ -2118,12 +2433,58 @@ export function RecordPane({
           </div>
         )}
         {tabs.map((tab) => {
-          const ownerId = 'threadId' in tab ? tab.threadId : thread?.id;
-          const owner =
-            threads.find((item) => item.id === ownerId) ??
-            (ownerId === thread?.id ? thread : undefined);
-          const planEntry = tab.kind === 'plan' ? openPlans.plan(tab.artifactId) : undefined;
+          const inlineBriefId = tab.kind === 'briefs' ? tab.briefId : undefined;
+          const planEntry =
+            tab.kind === 'plan'
+              ? openPlans.plan(tab.artifactId)
+              : inlineBriefId
+                ? openPlans.plan(inlineBriefId)
+                : undefined;
           const plan = planEntry?.plan ?? undefined;
+          const { ownerId, owner } = resolveTabOwner(tab, plan);
+          const isActiveTab = workspace.active === tab.id;
+          // If the same brief is open in both the inline Briefs tab and a standalone
+          // tab, mount only the active tab's PlanPane so two editors never hold
+          // divergent drafts against the same recovery storage key.
+          const duplicateBrief =
+            (tab.kind === 'briefs' &&
+              !!inlineBriefId &&
+              tabs.some((other) => other.kind === 'plan' && other.artifactId === inlineBriefId)) ||
+            (tab.kind === 'plan' &&
+              tabs.some((other) => other.kind === 'briefs' && other.briefId === tab.artifactId));
+          const mountBriefEditor = !duplicateBrief || isActiveTab;
+          const briefSeries =
+            isActiveTab && tab.kind === 'briefs' && plan?.kind === 'brief'
+              ? briefSeriesFor(plan, tab.briefOrder)
+              : undefined;
+          const briefIndex =
+            briefSeries && plan ? briefSeries.findIndex((item) => item.id === plan.id) : -1;
+          const ownerWarp = owner?.warp ? warps.find((warp) => warp.id === owner.warp) : undefined;
+          const ownerWarpCaptain =
+            isActiveTab && owner && ownerWarp
+              ? findWarpCaptain(ownerWarp.id, owner, threads)
+              : undefined;
+          const archiveBrief = (
+            target: Artifact,
+            archived: boolean,
+            currentTab: Extract<WorkspaceTab, { kind: 'briefs' | 'plan' }>,
+          ) => {
+            void setBriefState(target, { archived }).catch(fail);
+            if (currentTab.kind !== 'briefs') return;
+            const nextActive =
+              archived && briefSeries && briefIndex >= 0
+                ? (briefSeries[briefIndex + 1] ?? briefSeries[briefIndex - 1])
+                : undefined;
+            const nextOrder =
+              archived && currentTab.briefOrder
+                ? currentTab.briefOrder.filter((id) => id !== target.id)
+                : currentTab.briefOrder;
+            if (nextActive && nextActive.id !== target.id) {
+              stepBrief(nextActive, currentTab, nextOrder);
+            } else if (archived) {
+              backToBriefsList();
+            }
+          };
           return (
             <div
               key={tab.id}
@@ -2178,13 +2539,131 @@ export function RecordPane({
                 />
               )}
               {tab.kind === 'briefs' && thread && (
-                <BriefList
-                  index={plansIndex.index}
-                  error={plansIndex.error}
-                  retry={plansIndex.retry}
-                  threadId={thread.id}
-                  open={openPlan}
-                />
+                <>
+                  <BriefList
+                    index={plansIndex.index}
+                    error={plansIndex.error}
+                    retry={plansIndex.retry}
+                    threadId={thread.id}
+                    hidden={!!inlineBriefId}
+                    open={openBriefInPlace}
+                    openInNewTab={openBriefInNewTab}
+                    referenceBrief={referenceBrief}
+                    fail={fail}
+                  />
+                  {inlineBriefId &&
+                    (owner && plan ? (
+                      <>
+                        {planEntry?.error && !planEntry.offline && (
+                          <div className="plan-load-warning" role="alert">
+                            <span>Couldn't refresh this brief: {planEntry.error}</span>
+                            <button onClick={() => openPlans.retry(inlineBriefId)}>Retry</button>
+                          </div>
+                        )}
+                        {plan.kind === 'brief' && briefSeries ? (
+                          <BriefBar
+                            brief={plan}
+                            owner={owner}
+                            warp={ownerWarp}
+                            warpCaptain={ownerWarpCaptain}
+                            onBack={backToBriefsList}
+                            previous={briefIndex > 0 ? briefSeries[briefIndex - 1] : undefined}
+                            next={
+                              briefIndex >= 0 && briefIndex < briefSeries.length - 1
+                                ? briefSeries[briefIndex + 1]
+                                : undefined
+                            }
+                            position={
+                              briefIndex >= 0
+                                ? { index: briefIndex, total: briefSeries.length }
+                                : undefined
+                            }
+                            onStep={(neighbor) => stepBrief(neighbor, tab)}
+                            onOpenOwner={() => openBriefOwner(owner.id, tab)}
+                            onOpenWarpCaptain={
+                              ownerWarpCaptain
+                                ? () => openBriefOwner(ownerWarpCaptain.id, tab)
+                                : undefined
+                            }
+                            onReference={referenceBrief ? () => referenceBrief(plan) : undefined}
+                            onToggleArchive={(archived) => archiveBrief(plan, archived, tab)}
+                            onMoveToNewTab={() => moveBriefToNewTab(plan)}
+                          />
+                        ) : (
+                          <div className="brief-bar" role="toolbar" aria-label="Brief controls">
+                            <div className="brief-bar-nav">
+                              <button
+                                type="button"
+                                className="brief-bar-icon"
+                                aria-label="Back to briefs"
+                                title="Back to briefs"
+                                onClick={backToBriefsList}
+                              >
+                                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                                  <path
+                                    d="M12.5 8H3.8m0 0 3.7-3.7M3.8 8l3.7 3.7"
+                                    fill="none"
+                                    stroke="currentColor"
+                                    strokeWidth="1.4"
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                  />
+                                </svg>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                        {mountBriefEditor && (
+                          <PlanPane
+                            key={plan.id}
+                            thread={owner}
+                            plan={plan}
+                            commands={commandsFor(tab.id)}
+                            viewActions={workspace.active === tab.id ? viewActions : null}
+                            changed={(dirty) => editorChanged(tab.id, dirty)}
+                            view={(path) => void view(path, owner).catch(fail)}
+                            quoteTarget={quoteTarget}
+                            openPalette={() => {
+                              select(owner.id);
+                              openPalette();
+                            }}
+                            saved={() => {}}
+                            trashed={backToBriefsList}
+                          />
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <div className="brief-bar" role="toolbar" aria-label="Brief controls">
+                          <div className="brief-bar-nav">
+                            <button
+                              type="button"
+                              className="brief-bar-icon"
+                              aria-label="Back to briefs"
+                              title="Back to briefs"
+                              onClick={backToBriefsList}
+                            >
+                              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                                <path
+                                  d="M12.5 8H3.8m0 0 3.7-3.7M3.8 8l3.7 3.7"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="1.4"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                />
+                              </svg>
+                            </button>
+                          </div>
+                        </div>
+                        <PlanStatus
+                          entry={planEntry}
+                          owner={owner?.id ?? ownerId}
+                          retry={() => openPlans.retry(inlineBriefId)}
+                        />
+                      </>
+                    ))}
+                </>
               )}
               {tab.kind === 'plans' && thread && (
                 <PlanList
@@ -2294,6 +2773,23 @@ export function RecordPane({
                         </button>
                       </div>
                     )}
+                    {tab.kind === 'plan' && plan?.kind === 'brief' && (
+                      <BriefBar
+                        brief={plan}
+                        owner={owner}
+                        warp={ownerWarp}
+                        warpCaptain={ownerWarpCaptain}
+                        onOpenBriefsTab={() => goToBriefsTab(tab.id)}
+                        onOpenOwner={() => openBriefOwner(owner.id, tab)}
+                        onOpenWarpCaptain={
+                          ownerWarpCaptain
+                            ? () => openBriefOwner(ownerWarpCaptain.id, tab)
+                            : undefined
+                        }
+                        onReference={referenceBrief ? () => referenceBrief(plan) : undefined}
+                        onToggleArchive={(archived) => archiveBrief(plan, archived, tab)}
+                      />
+                    )}
                     {!!plan?.previousOwners?.length && (
                       <div className="plan-provenance">
                         Owned by{' '}
@@ -2319,42 +2815,69 @@ export function RecordPane({
                         ))}
                       </div>
                     )}
-                    <PlanPane
-                      key={plan?.id ?? owner.id}
-                      thread={owner}
-                      plan={plan}
-                      commands={commandsFor(tab.id)}
-                      viewActions={workspace.active === tab.id ? viewActions : null}
-                      changed={(dirty, name) => editorChanged(tab.id, dirty, name)}
-                      view={(path) => void view(path, owner).catch(fail)}
-                      quoteTarget={quoteTarget}
-                      openPalette={() => {
-                        select(owner.id);
-                        openPalette();
-                      }}
-                      saved={(plan) => {
-                        if (tab.kind === 'new-plan')
-                          change(
-                            (state) =>
-                              openTab(closeTab(state, tab.id), {
-                                id: `plan:${plan.id}`,
-                                kind: 'plan',
-                                artifactId: plan.id,
-                                threadId: plan.threadId,
-                                artifactKind: plan.kind,
-                              }),
-                            true,
-                          );
-                      }}
-                      trashed={() => change((state) => closeTab(state, tab.id))}
-                    />
+                    {mountBriefEditor && (
+                      <PlanPane
+                        key={plan?.id ?? owner.id}
+                        thread={owner}
+                        plan={plan}
+                        commands={commandsFor(tab.id)}
+                        viewActions={workspace.active === tab.id ? viewActions : null}
+                        changed={(dirty, name) => editorChanged(tab.id, dirty, name)}
+                        view={(path) => void view(path, owner).catch(fail)}
+                        quoteTarget={quoteTarget}
+                        openPalette={() => {
+                          select(owner.id);
+                          openPalette();
+                        }}
+                        saved={(plan) => {
+                          if (tab.kind === 'new-plan')
+                            change(
+                              (state) =>
+                                openTab(closeTab(state, tab.id), {
+                                  id: `plan:${plan.id}`,
+                                  kind: 'plan',
+                                  artifactId: plan.id,
+                                  threadId: plan.threadId,
+                                  artifactKind: plan.kind,
+                                }),
+                              true,
+                            );
+                        }}
+                        trashed={() => change((state) => closeTab(state, tab.id))}
+                      />
+                    )}
                   </>
                 ) : (
-                  <PlanStatus
-                    entry={planEntry}
-                    owner={owner?.id ?? ownerId}
-                    retry={() => tab.kind === 'plan' && openPlans.retry(tab.artifactId)}
-                  />
+                  <>
+                    {tab.kind === 'plan' && artifactKind(tab) === 'brief' && (
+                      <div className="brief-bar" role="toolbar" aria-label="Brief controls">
+                        <div className="brief-bar-nav">
+                          <button
+                            type="button"
+                            className="brief-bar-icon"
+                            aria-label="Go to Briefs"
+                            title="Go to Briefs"
+                            onClick={() => goToBriefsTab(tab.id)}
+                          >
+                            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                              <path
+                                d="M2.5 4h11M2.5 8h11M2.5 12h7.5"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="1.4"
+                                strokeLinecap="round"
+                              />
+                            </svg>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    <PlanStatus
+                      entry={planEntry}
+                      owner={owner?.id ?? ownerId}
+                      retry={() => tab.kind === 'plan' && openPlans.retry(tab.artifactId)}
+                    />
+                  </>
                 ))}
               {tab.kind === 'browser' && (
                 <BrowserPage
@@ -2480,7 +3003,7 @@ export function RecordPane({
             visible && !!activeTab && activeTab.kind !== 'browser' && activeTab.kind !== 'image'
           }
           overSheet={inSheet}
-          targetKey={`${workspace.active}:${findTargetRevision}`}
+          targetKey={`${workspace.active}:${activeTab?.kind === 'briefs' ? (activeTab.briefId ?? '') : ''}:${findTargetRevision}`}
           onOpenChange={handleFindOpenChange}
         />
       </div>

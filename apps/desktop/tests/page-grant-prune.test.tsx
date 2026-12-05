@@ -5,6 +5,13 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from '../src/App';
 import { act as appAction, backend, workflow } from '../src/api';
 import { clearPageGrants, decidePage, pageDecision, reloadPageGrants } from '../src/pageBridge';
+import {
+  clearPageState,
+  flushPageState,
+  getPageState,
+  reloadPageState,
+  setPageState,
+} from '../src/pageState';
 import { defaultConfig, type Thread } from '../src/types';
 
 // Persisted page-reply grants for peer threads deleted while the window was
@@ -107,6 +114,7 @@ beforeEach(() => {
   }));
   localStorage.clear();
   clearPageGrants();
+  clearPageState();
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
@@ -168,6 +176,7 @@ afterEach(() => {
   native.listeners.clear();
   localStorage.clear();
   clearPageGrants();
+  clearPageState();
   vi.clearAllMocks();
   vi.unstubAllGlobals();
 });
@@ -192,6 +201,10 @@ it('prunes persisted peer-thread grants from snapshot.deletedThreads on startup 
   decidePage(deletedWhileClosed, 'always');
   decidePage(deletedWhileDisconnected, 'always');
   decidePage(offlineHostThread, 'always');
+  setPageState(deletedWhileClosed, 'id:dash', { scrollY: 100 });
+  setPageState(deletedWhileDisconnected, 'id:dash', { scrollY: 200 });
+  setPageState(offlineHostThread, 'id:dash', { scrollY: 300 });
+  flushPageState();
 
   // Startup snapshot omits deleted threads from `threads` (via client_view::snapshot)
   // and lists them in `deletedThreads`. `peer-on-offline-host` is absent simply because
@@ -202,6 +215,9 @@ it('prunes persisted peer-thread grants from snapshot.deletedThreads on startup 
   await vi.waitFor(() => expect(pageDecision(deletedWhileClosed)).toBeUndefined());
   expect(pageDecision(deletedWhileDisconnected)).toBe('always');
   expect(pageDecision(offlineHostThread)).toBe('always');
+  expect(getPageState(deletedWhileClosed, 'id:dash')).toBeUndefined();
+  expect(getPageState(deletedWhileDisconnected, 'id:dash')).toEqual({ scrollY: 200 });
+  expect(getPageState(offlineHostThread, 'id:dash')).toEqual({ scrollY: 300 });
 
   // Simulate peer-live being deleted while the window was disconnected, then reconnecting.
   snapshotThreads = [];
@@ -209,12 +225,18 @@ it('prunes persisted peer-thread grants from snapshot.deletedThreads on startup 
   await act(async () => emitNative('river-pilot-peer-synced', { host: 'peer-host-1' }));
   await vi.waitFor(() => expect(pageDecision(deletedWhileDisconnected)).toBeUndefined());
 
-  // Offline host's thread grant MUST NOT be pruned merely because the host is unavailable.
+  // Offline host's thread grant & page state MUST NOT be pruned merely because the host is unavailable.
   expect(pageDecision(offlineHostThread)).toBe('always');
+  expect(getPageState(deletedWhileDisconnected, 'id:dash')).toBeUndefined();
+  expect(getPageState(offlineHostThread, 'id:dash')).toEqual({ scrollY: 300 });
 
   // Verify the prunes persisted in localStorage across reload.
   reloadPageGrants();
+  reloadPageState();
   expect(pageDecision(deletedWhileClosed)).toBeUndefined();
   expect(pageDecision(deletedWhileDisconnected)).toBeUndefined();
   expect(pageDecision(offlineHostThread)).toBe('always');
+  expect(getPageState(deletedWhileClosed, 'id:dash')).toBeUndefined();
+  expect(getPageState(deletedWhileDisconnected, 'id:dash')).toBeUndefined();
+  expect(getPageState(offlineHostThread, 'id:dash')).toEqual({ scrollY: 300 });
 });

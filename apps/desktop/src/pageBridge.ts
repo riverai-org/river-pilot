@@ -33,7 +33,7 @@ export type ParsedPageMessage =
 
 const utf8 = new TextEncoder();
 
-function utf8Bytes(text: string): number {
+export function utf8Bytes(text: string): number {
   return utf8.encode(text).length;
 }
 
@@ -60,7 +60,7 @@ function jsonDepth(value: unknown, depth: number): number {
   return depth;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value) as unknown;
   return proto === Object.prototype || proto === null;

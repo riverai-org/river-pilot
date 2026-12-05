@@ -42,6 +42,9 @@ pub struct HostedTool {
 /// The tool row for an `Item::Other` hosted record, or `None` for records
 /// with nothing to show (the pause marker, unknown blocks).
 pub fn hosted_tool(other: &Value, calls: &mut HashMap<String, ToolCall>) -> Option<HostedTool> {
+    if !river_pilot_harness::hosted_search::is_visible_hosted_tool(other) {
+        return None;
+    }
     match other["type"].as_str()? {
         OPENAI_CALL => {
             let tool = openai_call(other)?;

@@ -95,6 +95,7 @@ class BuildRequiredTests(unittest.TestCase):
             "README.md",
             "CONTRIBUTING.md",
             ".github/ISSUE_TEMPLATE/bug_report.yml",
+            ".github/workflows/codeql.yml",
             ".github/workflows/river-pilot-android.yml",
             ".github/workflows/river-pilot-ios.yml",
             ".github/workflows/desktop-scenarios.yml",

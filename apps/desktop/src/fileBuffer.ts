@@ -2,6 +2,12 @@ export interface FileDocument {
   path: string;
   content: string;
   hash: string;
+  /**
+   * Client-stamped provenance: `true` when the serving daemon advertised
+   * `canonical_document_paths` across the read/watch/save that produced this
+   * snapshot. Absent/false for older or rolled-back daemons and legacy drafts.
+   */
+  canonicalVerified?: boolean;
 }
 
 export type FilePreview =
@@ -18,7 +24,7 @@ export interface FileBuffer {
 export function receiveDocument(buffer: FileBuffer | undefined, disk: FileDocument): FileBuffer {
   if (
     !buffer ||
-    buffer.text === disk.content ||
+    (buffer.base.path === disk.path && buffer.text === disk.content) ||
     (!buffer.retainText && buffer.text === buffer.base.content)
   )
     return { text: disk.content, base: disk, disk };

@@ -92,7 +92,11 @@ struct ThreadView: View {
     private func conversation(host: HostState, snapshot: Snapshot, thread: RiverPilotThread) -> some View {
         let transcript = store.transcript(key)
         let queued = snapshot.queued.filter { $0.threadId == key.thread && $0.isOwnPrompt }
+        let steering = queued.filter(\.isSteering)
+        let afterTurn = queued.filter { !$0.isSteering }
         let pending = store.pending[key] ?? []
+        let pendingSteers = pending.filter { $0.delivery == .steer && $0.command == nil }
+        let pendingQueued = pending.filter { !($0.delivery == .steer && $0.command == nil) }
         let titles = snapshot.titles
         let queuedIds = Set(queued.map(\.id))
         let entries = queuedIds.isEmpty ? transcript.shown : ArraySlice(transcript.shown.filter { entry in
@@ -176,39 +180,21 @@ struct ThreadView: View {
                     if working {
                         WorkLine(summary: WorkSummary(items: []), live: true).accessibilityIdentifier("working")
                     }
-                    ForEach(queued) { message in
-                        UserBubble(text: message.prompt, note: "Queued")
-                            .accessibilityHint("Goes after this turn")
+                    ForEach(steering) { message in
+                        UserBubble(text: message.prompt, note: message.isSending ? "Sending…" : "Joining turn")
+                            .accessibilityHint("Joins this turn")
+                            .accessibilityIdentifier("steering-\(message.id)")
                     }
-                    ForEach(pending) { send in
-                        VStack(alignment: .trailing, spacing: 4) {
-                            let waiting = store.isWaiting(send, in: key)
-                            let unsent = send.command == nil ? nil : send.error
-                            UserBubble(text: send.item.text, note: send.error == nil && !waiting ? "Sending…" : nil)
-                                .help(waiting ? "Waiting to send" : "")
-                            if unsent != nil {
-                                HStack(spacing: 14) {
-                                    Text("Not sent").fontWeight(.semibold).foregroundStyle(Theme.Palette.error)
-                                    Button("Retry") { store.retry(key, id: send.id) }
-                                        .accessibilityIdentifier("retry-send")
-                                    Button("Delete") { store.discardPending(key, id: send.id) }
-                                }
-                                .font(.footnote)
-                                .tint(Theme.Palette.accent)
-                            } else if send.error != nil {
-                                HStack(spacing: 14) {
-                                    Text("Not sent").fontWeight(.semibold).foregroundStyle(Theme.Palette.error)
-                                    Button("Restore") {
-                                        draft = send.item.text
-                                        store.discardPending(key, id: send.id)
-                                    }
-                                    .disabled(!draft.isEmpty)
-                                    Button("Delete") { store.discardPending(key, id: send.id) }
-                                }
-                                .font(.footnote)
-                                .tint(Theme.Palette.accent)
-                            }
-                        }
+                    ForEach(pendingSteers) { send in
+                        pendingRow(send, host: host)
+                    }
+                    ForEach(afterTurn) { message in
+                        UserBubble(text: message.prompt, note: message.isEditing ? "Being edited" : "Queued")
+                            .accessibilityHint(message.isEditing ? "Being edited on another device" : "Goes after this turn")
+                            .accessibilityIdentifier("queued-\(message.id)")
+                    }
+                    ForEach(pendingQueued) { send in
+                        pendingRow(send, host: host)
                     }
                     if thread.status == .failed || thread.status == .disconnected {
                         StoppedBanner(disconnected: thread.status == .disconnected)
@@ -392,73 +378,154 @@ struct ThreadView: View {
         Task { await store.act(host: key.host, .setUnread(threadId: key.thread, unread: false)) }
     }
 
-    /// The message box: a glass capsule, Stop as a
-    /// plain square while the thread works, Send in ink once there is a
-    /// draft. With a single question docked, a message answers it.
+    @ViewBuilder
+    private func pendingRow(_ send: PendingSend, host: HostState) -> some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            let waiting = store.isWaiting(send, in: key)
+            UserBubble(text: send.item.text, note: send.error == nil && !waiting ? "Sending…" : nil)
+                .help(waiting ? "Waiting to send" : "")
+            if send.error != nil {
+                HStack(spacing: 14) {
+                    Text("Not sent").fontWeight(.semibold).foregroundStyle(Theme.Palette.error)
+                    if send.command != nil || send.delivery == .steer {
+                        Button("Retry") { store.retry(key, id: send.id) }
+                            .disabled(send.command == nil && !(host.online || store.queuesSends(key)))
+                            .accessibilityIdentifier("retry-send")
+                    }
+                    if send.command == nil {
+                        Button("Restore") {
+                            draft = send.item.text
+                            store.discardPending(key, id: send.id)
+                        }
+                        .disabled(!draft.isEmpty)
+                    }
+                    Button("Delete") { store.discardPending(key, id: send.id) }
+                }
+                .font(.footnote)
+                .tint(Theme.Palette.accent)
+            }
+        }
+    }
+
+    private func sendMessage(_ text: String, delivery: Delivery) {
+        atBottom = true
+        keeper.cancel()
+        store.send(host: key.host, threadId: key.thread, prompt: text, delivery: delivery)
+        draft = ""
+    }
+
+    /// The message box: a glass capsule, Stop as a plain square while the
+    /// thread works, Send in ink once there is a draft. Send joins a running
+    /// turn when the computer takes steers safely; "Send after the turn" holds
+    /// the message until the turn ends. With a single question docked, a
+    /// message answers it.
     @ViewBuilder
     private func composer(host: HostState, thread: RiverPilotThread, docked: Item?) -> some View {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         let question = docked.flatMap { $0.kind == .question && ($0.request?.questions?.count ?? 0) == 1 ? $0.request?.questions?.first : nil }
-        HStack(alignment: .bottom, spacing: 4) {
-            TextField(question == nil ? "Message…" : "Or answer in your own words…", text: $draft, axis: .vertical)
-                .lineLimit(1...6)
-                .padding(.vertical, 8)
-                .padding(.leading, 12)
-                .frame(minHeight: 40)
-                .focused($composerFocused)
-                .accessibilityIdentifier("composer")
-            if thread.isRunning {
-                Button {
-                    guard let request = stopAction.begin() else { return }
-                    Task {
-                        do {
-                            try await store.performAction(host: key.host, .stop(threadId: key.thread))
-                        } catch {
-                            if stopAction.fail(request, error: error) { store.resync(host: key.host) }
+        let sendable = !text.isEmpty && !answering && (host.online || store.queuesSends(key))
+        let canSteerRunning = question == nil && thread.isRunning && store.canSteer(key)
+        VStack(spacing: 6) {
+            HStack(alignment: .bottom, spacing: 4) {
+                TextField(question == nil ? "Message…" : "Or answer in your own words…", text: $draft, axis: .vertical)
+                    .lineLimit(1...6)
+                    .padding(.vertical, 8)
+                    .padding(.leading, 12)
+                    .frame(minHeight: 40)
+                    .focused($composerFocused)
+                    .accessibilityIdentifier("composer")
+                if thread.isRunning {
+                    Button {
+                        guard let request = stopAction.begin() else { return }
+                        Task {
+                            do {
+                                try await store.performAction(host: key.host, .stop(threadId: key.thread))
+                            } catch {
+                                if stopAction.fail(request, error: error) { store.resync(host: key.host) }
+                            }
                         }
-                    }
-                } label: {
-                    Group {
-                        if stopAction.feedback == .pending || stopAction.feedback == .unknown {
-                            ProgressView()
-                        } else {
-                            Image(systemName: "stop.fill").font(.system(size: 15, weight: .semibold))
+                    } label: {
+                        Group {
+                            if stopAction.feedback == .pending || stopAction.feedback == .unknown {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "stop.fill").font(.system(size: 15, weight: .semibold))
+                            }
                         }
+                        .foregroundStyle(.primary)
+                        .frame(width: 40, height: 40)
+                        .contentShape(Circle())
                     }
-                    .foregroundStyle(.primary)
-                    .frame(width: 40, height: 40)
-                    .contentShape(Circle())
+                    .buttonStyle(.plain)
+                    .disabled(!stopAction.feedback.canSubmit)
+                    .accessibilityLabel(stopAction.feedback.title("Stop", pending: "Stopping"))
+                    .accessibilityHint(stopAction.feedback.help)
+                    .accessibilityIdentifier("stop")
                 }
-                .buttonStyle(.plain)
-                .disabled(!stopAction.feedback.canSubmit)
-                .accessibilityLabel(stopAction.feedback.title("Stop", pending: "Stopping"))
-                .accessibilityHint(stopAction.feedback.help)
-                .accessibilityIdentifier("stop")
+                sendButton(
+                    text: text, question: question, docked: docked, thread: thread,
+                    sendable: sendable, canSteerRunning: canSteerRunning)
             }
-            Button {
-                guard !text.isEmpty else { return }
-                if let docked, let question {
-                    answer(docked, question: question, text: text)
-                    return
+            .padding(5)
+            .riverPilotGlass(RoundedRectangle(cornerRadius: 25, style: .continuous), interactive: true)
+            // Send joins a running turn, as Enter does on the desktop. The other choice is offered
+            // while it applies: a message for a computer out of reach or one that takes no steer
+            // from a phone, or behind an unconfirmed outbox message, waits for the turn whichever is tapped.
+            if canSteerRunning && sendable {
+                HStack(spacing: 8) {
+                    Text("Send joins the running turn.")
+                        .font(.caption)
+                        .foregroundStyle(Theme.Palette.muted)
+                    Spacer(minLength: 0)
+                    Button("Send after the turn") {
+                        sendMessage(text, delivery: .queue)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .tint(Theme.Palette.accent)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                    .accessibilityIdentifier("send-after-turn")
                 }
-                atBottom = true
-                keeper.cancel()
-                store.send(host: key.host, threadId: key.thread, prompt: text)
-                draft = ""
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundStyle(text.isEmpty ? Theme.Palette.subtle : Theme.Palette.page)
-                    .frame(width: 40, height: 40)
-                    .background(text.isEmpty ? Color.primary.opacity(0.07) : Theme.Palette.accent, in: Circle())
+                .padding(.horizontal, 12)
             }
-            .buttonStyle(.plain)
-            .disabled(text.isEmpty || answering || !(host.online || store.queuesSends(key)))
-            .accessibilityIdentifier("send")
-            .accessibilityLabel(question == nil ? "Send" : "Answer")
         }
-        .padding(5)
-        .riverPilotGlass(RoundedRectangle(cornerRadius: 25, style: .continuous), interactive: true)
+    }
+
+    @ViewBuilder
+    private func sendButton(
+        text: String, question: Question?, docked: Item?, thread: RiverPilotThread, sendable: Bool, canSteerRunning: Bool
+    ) -> some View {
+        let button = Button {
+            guard !text.isEmpty else { return }
+            if let docked, let question {
+                answer(docked, question: question, text: text)
+                return
+            }
+            sendMessage(text, delivery: thread.sendDelivery)
+        } label: {
+            Image(systemName: "arrow.up")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(text.isEmpty ? Theme.Palette.subtle : Theme.Palette.page)
+                .frame(width: 40, height: 40)
+                .background(text.isEmpty ? Color.primary.opacity(0.07) : Theme.Palette.accent, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!sendable)
+        .accessibilityIdentifier("send")
+        .accessibilityLabel(question == nil ? "Send" : "Answer")
+        .accessibilityHint(canSteerRunning ? "Joins the running turn" : "")
+
+        if canSteerRunning {
+            button.contextMenu {
+                Button("Send after the turn", systemImage: "clock") {
+                    guard !text.isEmpty else { return }
+                    sendMessage(text, delivery: .queue)
+                }
+                .disabled(!sendable)
+            }
+        } else {
+            button
+        }
     }
 
     /// Answers the docked question with what the box holds, and the option chosen, if any.

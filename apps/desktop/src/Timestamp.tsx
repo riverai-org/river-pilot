@@ -1,4 +1,4 @@
-type Format = 'full' | 'date' | 'time';
+type Format = 'full' | 'date' | 'time' | 'datetime';
 
 /**
  * The `time` format. Building a formatter for each time costs more than the
@@ -28,10 +28,21 @@ export function localTimestamp(at?: string, format: Format = 'full'): string | u
       : date.toDateString() === yesterday.toDateString()
         ? 'Yesterday'
         : undefined;
-  if (day) return format === 'date' ? day : `${day}, ${date.toLocaleTimeString()}`;
-  return format === 'date'
-    ? date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
-    : date.toLocaleString();
+  if (day) {
+    if (format === 'date') return day;
+    if (format === 'datetime') return `${day}, ${clockTime(date)}`;
+    return `${day}, ${date.toLocaleTimeString()}`;
+  }
+  if (format === 'date')
+    return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  if (format === 'datetime') {
+    const datePart =
+      date.getFullYear() === today.getFullYear()
+        ? date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+        : date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+    return `${datePart}, ${clockTime(date)}`;
+  }
+  return date.toLocaleString();
 }
 
 export function Timestamp({ at, format = 'full' }: { at?: string; format?: Format }) {

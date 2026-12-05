@@ -194,6 +194,26 @@ fn claude_version(model: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// Whether an `Item::Other` value is a displayable provider-hosted tool record
+/// (matching `river_pilot_core::hosted_search::hosted_tool`). Unknown records
+/// and pause markers return `false`.
+pub fn is_visible_hosted_tool(other: &Value) -> bool {
+    match other["type"].as_str() {
+        Some(OPENAI_CALL) => other["id"].as_str().is_some(),
+        Some(ANTHROPIC_BLOCK) => {
+            let block = &other["block"];
+            match block["type"].as_str() {
+                Some("server_tool_use") => block["id"].as_str().is_some(),
+                Some(kind) if kind.ends_with("_tool_result") => {
+                    block["tool_use_id"].as_str().is_some()
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// The function tool a provider-hosted search replaces: River Pilot's own
 /// `web_search` (Serper). A session can list both; OpenAI and Claude then
 /// get only the hosted search, and other providers only the function.

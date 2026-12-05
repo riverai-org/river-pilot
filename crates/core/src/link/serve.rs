@@ -651,6 +651,11 @@ impl peers::Session for Calls {
         request: Request,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>> {
         Box::pin(async move {
+            let lane_open =
+                self.connected() || (request.lane() == Lane::Data && self.data.lock().is_some());
+            if !lane_open {
+                bail!("{LINK_ERROR}{} disconnected", self.name);
+            }
             if let Some(refused) = self.unsupported(&request) {
                 return Err(refused);
             }
@@ -3962,5 +3967,71 @@ mod forward_tests {
         // Simulate rollback reconnect: WINDOWS_PATHS disappears -> refused again.
         calls.set_capabilities(&[crate::session::HOSTS_CAPABILITY.to_owned()]);
         assert!(calls.request(win_list).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnected_inbound_peer_returns_link_error_before_capability_check() {
+        use crate::action::Action;
+        use crate::peers::Session;
+
+        let kill = || Request::Act {
+            action: Action::KillThreadAndTools { id: "t".into() },
+        };
+        let calls = Calls::new("vm-inbound".into());
+        // Disconnected before any hello: must return a [link] error, not an update message.
+        let err = calls.request(kill()).await.unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.starts_with(LINK_ERROR),
+            "expected [link] error while disconnected, got: {text}"
+        );
+        assert!(
+            !text.contains("update it"),
+            "disconnected inbound peer must not blame an old daemon, got: {text}"
+        );
+
+        // Connected then closed: must again return a [link] error.
+        let (out, _sent) = mpsc::unbounded_channel();
+        calls.opened(out.clone());
+        calls.set_capabilities(&[crate::session::HOSTS_CAPABILITY.to_owned()]);
+        calls.closed(&out);
+        let closed_err = calls.request(kill()).await.unwrap_err();
+        assert!(
+            format!("{closed_err:#}").starts_with(LINK_ERROR),
+            "expected [link] error after close, got: {closed_err:#}"
+        );
+
+        // With control closed but data still open, a data-lane cancel still
+        // reaches the peer over data (e.g. `ForwardedHash::drop`), while a
+        // control-lane call still returns a [link] error.
+        let (data_out, mut data_sent) = mpsc::unbounded_channel();
+        calls.set_capabilities(&[
+            crate::session::HOSTS_CAPABILITY.to_owned(),
+            crate::link::PATH_HASH.to_owned(),
+        ]);
+        calls.data_opened(data_out.clone());
+        let control_err = calls.request(kill()).await.unwrap_err();
+        assert!(
+            format!("{control_err:#}").starts_with(LINK_ERROR),
+            "expected [link] error on control lane while control is closed, got: {control_err:#}"
+        );
+        let cancel = Request::CancelPathHash {
+            call: "hash-1".into(),
+            host: None,
+        };
+        let pending = calls.request(cancel.clone());
+        let line = tokio::select! {
+            line = data_sent.recv() => line.expect("cancel travels over live data connection"),
+            _ = pending => unreachable!("cancel awaits reply"),
+        };
+        assert!(line.contains("hash-1"), "{line}");
+
+        // Once data also closes, the data-lane request fails with a [link] error.
+        calls.data_closed(&data_out);
+        let both_closed_err = calls.request(cancel).await.unwrap_err();
+        assert!(
+            format!("{both_closed_err:#}").starts_with(LINK_ERROR),
+            "expected [link] error once both lanes are closed, got: {both_closed_err:#}"
+        );
     }
 }

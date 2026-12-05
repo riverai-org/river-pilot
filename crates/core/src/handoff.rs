@@ -75,11 +75,13 @@ fn target(core: &Core, id: &str, host: &str) -> Result<Arc<Peer>> {
             peer.name
         );
     }
-    if !peer.runs(link::wire::THREAD_HANDOFF) {
-        bail!(
+    match peer.capability(link::wire::THREAD_HANDOFF) {
+        Some(true) => {}
+        Some(false) => bail!(
             "Update River Pilot on {}: its daemon cannot take a thread from another host",
             peer.name
-        );
+        ),
+        None => bail!("{}Not connected to {}", link::LINK_ERROR, peer.name),
     }
     Ok(peer)
 }

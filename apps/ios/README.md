@@ -24,11 +24,17 @@ Brief connection gaps leave the page in place. A sustained outage turns the
 dot on the computer's mark red, and the computer's name then opens what to check;
 Settings holds the connection details under Advanced.
 
-A message sent to a host that lists `commands` goes through an outbox on
-disk: with no connection it shows in the thread at once and is sent when the
-connection returns, as the same command each time. One not delivered within
-24 hours shows "Not sent" with Retry and Delete. Stop is sent only while
-connected.
+Send joins a running turn on a computer that advertises `steers`, matching
+Enter on the desktop; **Send after the turn** (below the message box or from a
+long press on Send) holds the message until the turn ends. A steer is sent
+once and is never kept to replay on reconnect: if the computer does not confirm
+it, it shows "Not sent" with Retry, Restore and Delete. On an older computer
+without `steers`, offline, or behind an unconfirmed outbox message, Send waits
+for the turn as before. A message that waits for the turn on a host that lists
+`commands` goes through an outbox on disk: with no connection it shows in the
+thread at once and is sent when the connection returns, as the same command
+each time. One not delivered within 24 hours shows "Not sent" with Retry and
+Delete. Stop is sent only while connected.
 
 New message starts a thread on the computer shown, on a host that advertises
 `newThreads` (`create_thread`): its first message names it, and in a chosen

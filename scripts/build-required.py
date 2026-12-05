@@ -37,6 +37,7 @@ NOT_BUILD_INPUTS = (
     "docs/",
     ".github/ISSUE_TEMPLATE/",
     ".github/workflows/audit.yml",
+    ".github/workflows/codeql.yml",
     ".github/workflows/river-pilot-android.yml",
     ".github/workflows/river-pilot-ios.yml",
     ".github/workflows/river-pilot-ios-e2e.yml",

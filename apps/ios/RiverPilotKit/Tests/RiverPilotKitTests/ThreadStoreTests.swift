@@ -299,6 +299,31 @@ struct ThreadStoreTests {
         store.stop()
     }
 
+    @Test func steerSendsWithSteerDeliveryAndClearsWhenEchoedInQueue() async throws {
+        let (store, socket, _) = try await connectedStore()
+        defer { store.stop() }
+        #expect(await eventually { store.host(Fixtures.mac)?.snapshot != nil })
+        let key = ThreadKey(host: Fixtures.mac, thread: Fixtures.ship)
+        #expect(store.canSteer(key))
+
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "join now", request: "steer-live", delivery: .steer).value
+        let sent = socket.sentFrames.last { $0["call"]?.stringValue == "act" }?["args"]?["action"]
+        #expect(sent?["request"] == .string("steer-live"))
+        #expect(sent?["delivery"] == .string("steer"))
+        #expect(store.pending[key]?.first?.delivery == .steer)
+
+        socket.deliver([
+            "type": "event", "host": .string(Fixtures.mac), "event": "river-pilot-event",
+            "payload": [
+                "kind": "queue", "threadId": .string(Fixtures.ship),
+                "queued": [["id": "steer-live", "threadId": .string(Fixtures.ship), "prompt": "join now", "state": "queued", "steer": true]],
+            ],
+        ])
+        #expect(await eventually { store.pending[key] == nil })
+        let queued = try #require(store.host(Fixtures.mac)?.snapshot?.queued.first { $0.id == "steer-live" })
+        #expect(queued.isSteering)
+    }
+
     @Test func aDeletedThreadNeverReturnsAfterItsTombstone() async throws {
         let (store, socket, _) = try await connectedStore()
         #expect(await eventually { store.host(Fixtures.mac)?.thread(Fixtures.ship) != nil })

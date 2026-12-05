@@ -1018,8 +1018,11 @@ pub const DOCUMENT_MISSING: &str = "[missing] ";
 
 fn resolve(path: &str, cwd: &str) -> Result<PathBuf> {
     crate::legacy::reject_remote_cwd(cwd)?;
-    let path = join_path(path, cwd);
-    match std::fs::canonicalize(&path) {
+    canonicalize_document(&join_path(path, cwd))
+}
+
+fn canonicalize_document(path: &Path) -> Result<PathBuf> {
+    match std::fs::canonicalize(path) {
         Ok(path) => Ok(river_pilot_installer::ipc::strip_windows_verbatim(path)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             anyhow::bail!(
@@ -1029,6 +1032,153 @@ fn resolve(path: &str, cwd: &str) -> Result<PathBuf> {
         }
         Err(error) => Err(error).with_context(|| format!("opening document {}", path.display())),
     }
+}
+
+#[cfg(target_vendor = "apple")]
+fn open_canonical_regular(
+    canonical: &Path,
+    label: &str,
+) -> Result<(std::fs::File, std::fs::Metadata)> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    // `O_NOFOLLOW_ANY` forbids following symlinks in any ancestor or leaf
+    // component in a single syscall without requiring read permission on
+    // parent directories.
+    let file = match open(
+        canonical,
+        OFlags::RDONLY | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(error) if error == rustix::io::Errno::NOENT => {
+            bail!(
+                "{DOCUMENT_MISSING}opening document {}: no such file",
+                canonical.display()
+            );
+        }
+        Err(error) if error == rustix::io::Errno::LOOP => {
+            bail!("Refusing to follow symbolic link: {}", canonical.display());
+        }
+        Err(error) => {
+            return Err(std::io::Error::from(error))
+                .with_context(|| format!("opening {}", canonical.display()));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspecting {}", canonical.display()))?;
+    if !metadata.is_file() {
+        bail!("{label} is not a regular file: {}", canonical.display());
+    }
+    Ok((file, metadata))
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn open_canonical_regular(
+    canonical: &Path,
+    label: &str,
+) -> Result<(std::fs::File, std::fs::Metadata)> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+
+    let mut components = canonical.components();
+    if !matches!(components.next(), Some(std::path::Component::RootDir)) {
+        bail!("Document path is not absolute: {}", canonical.display());
+    }
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in components {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part),
+            _ => bail!(
+                "Refusing non-canonical path component in {}",
+                canonical.display()
+            ),
+        }
+    }
+    let Some((file_name, dirs)) = parts.split_last() else {
+        bail!("{label} is not a regular file: {}", canonical.display());
+    };
+
+    // Walk every ancestor component from `/` with anchored `openat(..., O_NOFOLLOW)`
+    // so no intermediate or leaf symlink can ever be traversed (and `O_PATH` on
+    // Linux/FreeBSD needs no directory-read permission on search-only parents).
+    let mut current = std::fs::File::from(
+        open("/", dir_flags, Mode::empty())
+            .map_err(std::io::Error::from)
+            .with_context(|| format!("opening root directory for {}", canonical.display()))?,
+    );
+    for dir_name in dirs {
+        current = match openat(&current, *dir_name, dir_flags, Mode::empty()) {
+            Ok(fd) => std::fs::File::from(fd),
+            Err(error) if error == rustix::io::Errno::NOENT => {
+                bail!(
+                    "{DOCUMENT_MISSING}opening document {}: no such file",
+                    canonical.display()
+                );
+            }
+            Err(error)
+                if error == rustix::io::Errno::LOOP || error == rustix::io::Errno::NOTDIR =>
+            {
+                bail!("Refusing to follow symbolic link: {}", canonical.display());
+            }
+            Err(error) => {
+                return Err(std::io::Error::from(error))
+                    .with_context(|| format!("opening {}", canonical.display()));
+            }
+        };
+    }
+
+    let file = match openat(
+        &current,
+        *file_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(error) if error == rustix::io::Errno::NOENT => {
+            bail!(
+                "{DOCUMENT_MISSING}opening document {}: no such file",
+                canonical.display()
+            );
+        }
+        Err(error) if error == rustix::io::Errno::LOOP => {
+            bail!("Refusing to follow symbolic link: {}", canonical.display());
+        }
+        Err(error) => {
+            return Err(std::io::Error::from(error))
+                .with_context(|| format!("opening {}", canonical.display()));
+        }
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspecting {}", canonical.display()))?;
+    if !metadata.is_file() {
+        bail!("{label} is not a regular file: {}", canonical.display());
+    }
+    Ok((file, metadata))
+}
+
+#[cfg(windows)]
+fn open_canonical_regular(
+    canonical: &Path,
+    label: &str,
+) -> Result<(std::fs::File, std::fs::Metadata)> {
+    let (file, metadata) = open_regular_nofollow(canonical, label)?;
+    let final_path = river_pilot_installer::ipc::strip_windows_verbatim(
+        final_path_by_handle(&file)
+            .with_context(|| format!("verifying opened handle for {}", canonical.display()))?,
+    );
+    if final_path != canonical {
+        bail!(
+            "Document identity changed while reading: {}",
+            canonical.display()
+        );
+    }
+    Ok((file, metadata))
 }
 
 fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -1357,8 +1507,11 @@ fn read_nofollow(path: &Path) -> Result<Document> {
     }
 }
 
-fn preview_nofollow(path: &Path) -> Result<Preview> {
-    let (mut file, metadata) = open_regular_nofollow(path, "Document")?;
+fn preview_from_open_file(
+    mut file: std::fs::File,
+    metadata: std::fs::Metadata,
+    path: &Path,
+) -> Result<Preview> {
     let resolved = path
         .to_str()
         .context("Document path is not UTF-8")?
@@ -1389,6 +1542,11 @@ fn preview_nofollow(path: &Path) -> Result<Preview> {
         }),
         Err(_) => Ok(Preview::Binary { path: resolved }),
     }
+}
+
+fn preview_nofollow(path: &Path) -> Result<Preview> {
+    let (file, metadata) = open_canonical_regular(path, "Document")?;
+    preview_from_open_file(file, metadata, path)
 }
 
 fn read(path: &Path) -> Result<Document> {
@@ -1400,42 +1558,13 @@ fn read(path: &Path) -> Result<Document> {
     }
 }
 
+/// Re-canonicalizes `path`, opens the resolved regular file anchored to its
+/// verified canonical parent directory without following a symlink swap, and
+/// stamps `Document.path` with the verified canonical path.
 fn preview(path: &Path) -> Result<Preview> {
-    let metadata = fs_err::metadata(path)?;
-    if !metadata.is_file() {
-        bail!("Document is not a regular file: {}", path.display());
-    }
-    let resolved = path
-        .to_str()
-        .context("Document path is not UTF-8")?
-        .to_owned();
-    let mut file = fs_err::File::open(path)?;
-    let mut bytes = Vec::new();
-    Read::by_ref(&mut file)
-        .take(12)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading document signature {}", path.display()))?;
-    if image_mime(&bytes).is_some() {
-        return Ok(Preview::Image { path: resolved });
-    }
-    if metadata.len() > MAX_BYTES as u64 {
-        return Ok(Preview::TooLarge { path: resolved });
-    }
-    file.take((MAX_BYTES + 1 - bytes.len()) as u64)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("reading document {}", path.display()))?;
-    if bytes.len() > MAX_BYTES {
-        return Ok(Preview::TooLarge { path: resolved });
-    }
-    if bytes.contains(&0) {
-        return Ok(Preview::Binary { path: resolved });
-    }
-    match String::from_utf8(bytes) {
-        Ok(content) => Ok(Preview::Text {
-            document: document(path, content)?,
-        }),
-        Err(_) => Ok(Preview::Binary { path: resolved }),
-    }
+    let canonical = canonicalize_document(path)?;
+    let (file, metadata) = open_canonical_regular(&canonical, "Document")?;
+    preview_from_open_file(file, metadata, &canonical)
 }
 
 fn document(path: &Path, content: String) -> Result<Document> {
@@ -1549,6 +1678,254 @@ mod scan_tests {
             scan(cwd, 10, Instant::now() + Duration::from_secs(5))?,
             ["first.rs", "second.rs"]
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watch_reports_new_canonical_path_when_replaced_with_symlink() -> Result<()> {
+        use std::sync::mpsc;
+
+        let root = tempfile::tempdir()?;
+        let dir = std::fs::canonicalize(root.path())?;
+        let a = dir.join("a.html");
+        let b = dir.join("b.html");
+        let same = dir.join("same.html");
+        let shared_html = "<!doctype html><title>Same</title><body>v1</body>";
+        fs_err::write(&a, shared_html)?;
+        fs_err::write(&b, "<!doctype html><title>Same</title><body>from-b</body>")?;
+        fs_err::write(&same, shared_html)?;
+
+        let files = Files::default();
+        let (tx, rx) = mpsc::channel();
+        let initial = files.watch(
+            a.to_str().unwrap(),
+            dir.to_str().unwrap(),
+            "tok-1".to_owned(),
+            move |change| {
+                let _ = tx.send(change);
+            },
+        )?;
+        assert_eq!(PathBuf::from(&initial.path), a);
+
+        // 1. Atomically replace watched a.html with a symlink to b.html (different bytes).
+        let tmp_link = dir.join(".tmp-link-b");
+        std::os::unix::fs::symlink(&b, &tmp_link)?;
+        fs_err::rename(&tmp_link, &a)?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_b = false;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Ok(change) = rx.recv_timeout(remaining) else {
+                break;
+            };
+            if let Some(doc) = change.document
+                && doc.content.contains("from-b")
+            {
+                assert_eq!(
+                    Path::new(&doc.path),
+                    b,
+                    "watch must never emit b.html bytes under stale canonical path a.html"
+                );
+                saw_b = true;
+                break;
+            }
+        }
+        assert!(
+            saw_b,
+            "expected watch notification for symlink swap to b.html"
+        );
+
+        // 2. Atomically replace a.html with a symlink to same.html (identical bytes and hash).
+        let tmp_link_same = dir.join(".tmp-link-same");
+        std::os::unix::fs::symlink(&same, &tmp_link_same)?;
+        fs_err::rename(&tmp_link_same, &a)?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_same = false;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Ok(change) = rx.recv_timeout(remaining) else {
+                break;
+            };
+            if let Some(doc) = change.document
+                && Path::new(&doc.path) == same
+            {
+                assert_eq!(doc.content, shared_html);
+                assert_eq!(doc.hash, initial.hash);
+                saw_same = true;
+                break;
+            }
+        }
+        assert!(
+            saw_same,
+            "expected watch notification with canonical path same.html even when content/hash match"
+        );
+
+        files.unwatch("tok-1");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_resolved_and_watch_confined_reject_ancestor_symlink_swap() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = std::fs::canonicalize(root.path())?;
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        fs_err::create_dir_all(&dir_a)?;
+        fs_err::create_dir_all(&dir_b)?;
+        let page_a = dir_a.join("page.html");
+        let page_b = dir_b.join("page.html");
+        fs_err::write(&page_a, "<title>Same</title><body>from-a</body>")?;
+        fs_err::write(&page_b, "<title>Same</title><body>from-b</body>")?;
+
+        let files = Files::default();
+        let before = files.read_resolved(&page_a)?;
+        assert_eq!(Path::new(&before.path), page_a);
+        assert!(before.content.contains("from-a"));
+
+        // Replace directory `a` with a symlink pointing to directory `b`.
+        let moved_a = base.join("a-old");
+        fs_err::rename(&dir_a, &moved_a)?;
+        std::os::unix::fs::symlink(&dir_b, &dir_a)?;
+
+        // Both preview_resolved and read_resolved MUST reject the ancestor symlink
+        // rather than returning b/page.html bytes stamped with a/page.html.
+        assert!(
+            files.preview_resolved(&page_a).is_err(),
+            "preview_resolved must reject ancestor directory symlink swap"
+        );
+        assert!(
+            files.read_resolved(&page_a).is_err(),
+            "read_resolved must reject ancestor directory symlink swap"
+        );
+        // watch_confined with a permissive confinement callback MUST still reject.
+        assert!(
+            files
+                .watch_confined(&page_a, "confined-tok".to_owned(), |_| Ok(()), |_| {})
+                .is_err(),
+            "watch_confined must reject ancestor directory symlink swap"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_reads_succeed_under_search_only_parent_directory() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir()?;
+        let base = std::fs::canonicalize(root.path())?;
+        let search_only = base.join("search-only");
+        fs_err::create_dir_all(&search_only)?;
+        let file = search_only.join("page.html");
+        fs_err::write(&file, "<title>Search Only</title><body>ok</body>")?;
+        fs_err::set_permissions(&file, std::fs::Permissions::from_mode(0o644))?;
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs_err::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore = RestoreMode(search_only.clone());
+        fs_err::set_permissions(&search_only, std::fs::Permissions::from_mode(0o111))?;
+
+        let files = Files::default();
+        let doc = files.read(file.to_str().unwrap(), base.to_str().unwrap())?;
+        assert_eq!(Path::new(&doc.path), file);
+        assert!(doc.content.contains("ok"));
+
+        let resolved = files.read_resolved(&file)?;
+        assert_eq!(Path::new(&resolved.path), file);
+        assert!(resolved.content.contains("ok"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_reads_reject_multi_level_ancestor_symlink_and_concurrent_flips() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = tempfile::tempdir()?;
+        let base = std::fs::canonicalize(root.path())?;
+        let dir_a = base.join("a");
+        let dir_a_sub = dir_a.join("sub");
+        let dir_b = base.join("b");
+        let dir_b_sub = dir_b.join("sub");
+        fs_err::create_dir_all(&dir_a_sub)?;
+        fs_err::create_dir_all(&dir_b_sub)?;
+        let page_a = dir_a_sub.join("page.html");
+        let page_b = dir_b_sub.join("page.html");
+        fs_err::write(&page_a, "<title>Same</title><body>from-a</body>")?;
+        fs_err::write(&page_b, "<title>Same</title><body>from-b</body>")?;
+
+        let files = Files::default();
+
+        // 1. Deterministic grandparent symlink swap: `a` -> `b` while opening `a/sub/page.html`.
+        let saved_a = base.join("a-saved");
+        fs_err::rename(&dir_a, &saved_a)?;
+        std::os::unix::fs::symlink(&dir_b, &dir_a)?;
+        assert!(
+            files.read_resolved(&page_a).is_err(),
+            "read_resolved must reject grandparent symlink swap"
+        );
+        assert!(
+            files.preview_resolved(&page_a).is_err(),
+            "preview_resolved must reject grandparent symlink swap"
+        );
+        let ordinary = files.read(page_a.to_str().unwrap(), base.to_str().unwrap())?;
+        assert_eq!(Path::new(&ordinary.path), page_b);
+        assert!(ordinary.content.contains("from-b"));
+
+        // Restore `a` for concurrent swap stress test.
+        fs_err::remove_file(&dir_a)?;
+        fs_err::rename(&saved_a, &dir_a)?;
+
+        // 2. Concurrent grandparent flip between real `a` and symlink `a -> b`:
+        //    no read may EVER return `from-b` stamped with `a/sub/page.html`.
+        let stop = Arc::new(AtomicBool::new(false));
+        let flip_stop = stop.clone();
+        let flip_dir_a = dir_a.clone();
+        let flip_dir_b = dir_b.clone();
+        let flip_saved = base.join("a-flip-saved");
+        let flipper = std::thread::spawn(move || {
+            while !flip_stop.load(Ordering::Relaxed) {
+                if fs_err::rename(&flip_dir_a, &flip_saved).is_ok() {
+                    let _ = std::os::unix::fs::symlink(&flip_dir_b, &flip_dir_a);
+                    let _ = fs_err::remove_file(&flip_dir_a);
+                    let _ = fs_err::rename(&flip_saved, &flip_dir_a);
+                }
+            }
+        });
+
+        let base_str = base.to_str().unwrap();
+        let page_a_str = page_a.to_str().unwrap();
+        for _ in 0..400 {
+            if let Ok(doc) = files.read_resolved(&page_a) {
+                assert_eq!(Path::new(&doc.path), page_a);
+                assert!(
+                    doc.content.contains("from-a"),
+                    "read_resolved leaked b's bytes under a's path"
+                );
+            }
+            if let Ok(doc) = files.read(page_a_str, base_str) {
+                if doc.content.contains("from-b") {
+                    assert_eq!(
+                        Path::new(&doc.path),
+                        page_b,
+                        "ordinary read leaked b's bytes under a's path"
+                    );
+                } else {
+                    assert_eq!(Path::new(&doc.path), page_a);
+                }
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        flipper.join().expect("flipper thread panicked");
+        assert!(crate::peers::DIAL_CAPABILITIES.contains(&crate::link::CANONICAL_DOCUMENT_PATHS));
         Ok(())
     }
 }

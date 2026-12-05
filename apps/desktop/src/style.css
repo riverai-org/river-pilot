@@ -2086,6 +2086,27 @@ code.markdown-math-block {
 .table-lightbox-content table {
   font-size: 12px;
 }
+.table-lightbox-content th,
+.table-lightbox-content td {
+  max-width: 60ch;
+}
+/* Brief and plan previews keep prose in the reading column while wide Markdown
+   tables expand across the full available pane/window width instead of clipping. */
+.plan-preview {
+  container-type: inline-size;
+}
+.plan-preview .markdown > div > .markdown-table-block {
+  display: flex;
+  justify-content: center;
+  width: 100cqw;
+  margin-left: calc(-1 * max(0px, (100cqw - var(--column-width)) / 2));
+}
+.plan-preview .markdown > div > .markdown-table-block > .markdown-table-frame {
+  flex: none;
+  width: max-content;
+  min-width: min(var(--column-width), 100cqw);
+  max-width: 100%;
+}
 /* Settings → Chat → Full-width tables. A table in a reply's own text may leave
    the text column for the whole transcript. It stays centered on the column,
    growing equally to both sides until it meets an edge of the transcript, and
@@ -7113,7 +7134,7 @@ body,
   border-bottom: 1px solid var(--border);
   background: var(--panel);
 }
-.workspace-document-actions:not(:has(> :not(:empty))) {
+.workspace-document-actions:not([data-view-actions='shown']):not(:has(> :not(:empty))) {
   display: none;
 }
 .workspace-document-actions > .workspace-file-actions {
@@ -7148,7 +7169,7 @@ body,
   padding: 3px 8px;
   font-size: 11px;
 }
-.document-view-actions:empty {
+.document-view-actions:not([data-view-actions='shown']):empty {
   display: none;
 }
 .document-view-switch {
@@ -7838,12 +7859,14 @@ body,
 /* Index pages keep their own padding, so they take no reading-column gutter
    either: a scrollbar takes its room only when the page scrolls. */
 .document-body.plan-index,
+.document-body.brief-list,
 .document-body.pr-list,
 .document-body.work-log-page {
   padding: 20px 24px 32px;
   scrollbar-gutter: auto;
 }
 .document-body.plan-index > *,
+.document-body.brief-list > *,
 .document-body.pr-list > *,
 .document-body.work-log-page > * {
   max-width: none;
@@ -7873,7 +7896,8 @@ body,
   margin: 6px 0 0;
   line-height: 1.6;
 }
-.plan-index-icon {
+.plan-index-icon,
+.brief-index-icon {
   width: 22px;
   height: 22px;
   fill: none;
@@ -7882,6 +7906,9 @@ body,
   stroke-linecap: round;
   stroke-linejoin: round;
   flex-shrink: 0;
+}
+.brief-index-icon {
+  stroke: var(--brief);
 }
 .attach-pr-button,
 .new-plan-button {
@@ -7969,7 +7996,8 @@ body,
   min-width: 0;
 }
 .plan-file-title strong,
-.plan-index .warp-tag {
+.plan-index .warp-tag,
+.brief-list .warp-tag {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -7982,7 +8010,8 @@ body,
   font-size: 10px;
   color: var(--muted);
 }
-.plan-index .warp-tag {
+.plan-index .warp-tag,
+.brief-list .warp-tag {
   display: inline-block;
   max-width: 100%;
   vertical-align: middle;
@@ -8003,7 +8032,11 @@ body,
   color: var(--text);
 }
 .plan-index .file-list-table {
-  min-width: 340px;
+  min-width: 420px;
+}
+/* Reserve readable space for the flexible Title column even in narrow 420px side panes. */
+.brief-list .file-list-table {
+  min-width: 660px;
 }
 .plan-state {
   padding: 1px 6px;
@@ -8015,9 +8048,302 @@ body,
   color: var(--warning);
   background: color-mix(in srgb, var(--warning) 9%, var(--panel));
 }
+.brief-title-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+.brief-unread-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--brief);
+}
+.brief-thread {
+  display: block;
+  color: var(--muted);
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.brief-thread.is-unread {
+  color: var(--text);
+  font-weight: 600;
+}
 .brief-title {
+  color: var(--text);
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.brief-title.is-unread {
+  font-weight: 650;
+}
+.file-list-entry.brief-unread {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+.file-list-entry.brief-unread:hover {
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+}
+.file-list-entry.brief-selected {
+  background: color-mix(in srgb, var(--brief) 10%, transparent);
+}
+.file-list-entry.brief-selected:hover {
+  background: color-mix(in srgb, var(--brief) 15%, transparent);
+}
+.brief-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}
+.file-list-actions .brief-row-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  opacity: 0.72;
+  transition:
+    opacity 0.12s,
+    background 0.12s,
+    color 0.12s;
+}
+.file-list-entry:hover .brief-row-icon,
+.file-list-entry:focus-within .brief-row-icon {
+  opacity: 1;
+}
+.file-list-actions .brief-row-icon:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+  opacity: 1;
+}
+.file-list-actions .brief-row-icon:focus-visible {
+  outline-offset: -2px;
+}
+.file-list-actions .brief-row-icon.active {
   color: var(--brief);
+  opacity: 1;
+}
+.brief-filters {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  white-space: nowrap;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+}
+.brief-filters button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  border-radius: 5px;
+  padding: 3px 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
   font-weight: 500;
+}
+.brief-filters button:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+.brief-filters button.active {
+  color: var(--text);
+  background: var(--canvas);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--text) 8%, transparent);
+}
+.brief-filter-count {
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.brief-archive-toggle {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  white-space: nowrap;
+  gap: 5px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 5px 10px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.brief-archive-toggle:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+.brief-archive-toggle.active {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--brief) 45%, var(--border));
+  background: color-mix(in srgb, var(--brief) 12%, var(--canvas));
+}
+.brief-bulk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding: 6px 10px;
+  border: 1px solid color-mix(in srgb, var(--brief) 32%, var(--border));
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--brief) 7%, var(--surface));
+  font-size: 11px;
+}
+.brief-bulk-count {
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  margin-right: 4px;
+}
+.brief-bulk-button,
+.brief-bulk-clear {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--canvas);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 500;
+}
+.brief-bulk-button:hover,
+.brief-bulk-clear:hover {
+  background: var(--hover);
+}
+.brief-bulk-clear {
+  margin-left: auto;
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+}
+.brief-bar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 11px;
+}
+.brief-bar-nav,
+.brief-bar-meta,
+.brief-bar-actions,
+.brief-bar-pager {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.brief-bar-meta {
+  flex: 1 1 200px;
+  color: var(--muted);
+}
+.brief-bar-meta .warp-tag {
+  flex: 0 1 auto;
+  max-width: 220px;
+  display: inline-block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+.brief-bar-meta button.brief-bar-warp {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+  border: 1px solid color-mix(in srgb, var(--warp) 32%, transparent);
+}
+.brief-bar-meta button.brief-bar-warp > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.brief-bar-meta button.brief-bar-warp:hover {
+  background: color-mix(in srgb, var(--warp) 24%, transparent);
+  border-color: color-mix(in srgb, var(--warp) 55%, transparent);
+}
+.brief-bar-owner {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 260px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-weight: 500;
+}
+.brief-bar-owner > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.brief-bar-owner:hover {
+  background: var(--hover);
+  text-decoration: underline;
+}
+.brief-bar-sep {
+  color: var(--subtle);
+}
+.brief-bar-time {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.brief-bar-actions {
+  margin-left: auto;
+}
+.brief-bar-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+}
+.brief-bar-icon:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+.brief-bar-icon.active {
+  color: var(--brief);
+  border-color: color-mix(in srgb, var(--brief) 35%, var(--border));
+  background: color-mix(in srgb, var(--brief) 10%, var(--canvas));
+}
+.brief-bar-icon:disabled {
+  opacity: 0.35;
+}
+.brief-bar-position {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .plan-state.brief {
   color: var(--brief);
@@ -10030,6 +10356,11 @@ button.attachment-file:hover {
 .composer-mention.composer-attachment {
   background: color-mix(in srgb, var(--text) 7%, transparent);
   box-shadow: 0 0 0 1px var(--border);
+}
+/* A referenced brief link (`[Title](brief:<id>)`), styled in the brief accent. */
+.composer-mention.composer-brief {
+  background: color-mix(in srgb, var(--brief) 14%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--brief) 40%, transparent);
 }
 .after-turn .mention-input {
   flex: 1;

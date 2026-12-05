@@ -1,5 +1,6 @@
 import { createContext } from 'react';
 import type { Destination } from './destinations';
+import { flushAllPlanDrafts } from './planDrafts';
 import type { ActivityEvent } from './types';
 import { retiredTab, savedTabNamesHost, type WorkspaceState, type WorkspaceTab } from './workspace';
 
@@ -59,6 +60,7 @@ function locationKey(location: Location): string {
     location.latest ?? false,
     tab?.id,
     tab?.kind,
+    tab?.kind === 'briefs' ? tab.briefId : undefined,
     tab && 'threadId' in tab ? tab.threadId : undefined,
     tab && 'path' in tab ? tab.path : undefined,
     tab && 'cwd' in tab ? tab.cwd : undefined,
@@ -119,6 +121,7 @@ export function createNavigation(
   const checkpoint = () => ({ ...state.current, view: capture() });
   const index = () => (state.base ?? 0) + state.back.length;
   const publish = (options?: NavigateOptions) => {
+    flushAllPlanDrafts();
     persist();
     listeners.forEach((listener) => listener(options));
   };

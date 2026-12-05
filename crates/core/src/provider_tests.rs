@@ -675,3 +675,88 @@ fn an_icon_is_one_path_on_the_grid_and_nothing_else() {
         assert!(error.contains(why), "{bad:?}: {error}");
     }
 }
+
+#[test]
+fn gateway_flag_stays_on_presets_and_classify_route_covers_all_paths() {
+    use river_pilot_harness::{RouteKind, Routing};
+
+    // Gateway presets carry `gateway = true`, never serialized into saved Provider configs.
+    let openrouter = preset("openrouter").unwrap();
+    assert!(openrouter.gateway);
+    let saved = toml::to_string(&openrouter.providers[0]).unwrap();
+    assert!(!saved.contains("gateway"), "{saved}");
+    assert!(
+        presets()
+            .iter()
+            .any(|preset| preset.gateway && preset.connect == Connect::SignIn),
+        "hosted sign-in gateway preset declares gateway = true"
+    );
+    for direct_id in ["anthropic", "openai", "google"] {
+        assert!(!preset(direct_id).unwrap().gateway, "{direct_id}");
+    }
+
+    let routing_at = |url: &str| Routing {
+        base_url: url.into(),
+        ..Routing::default()
+    };
+
+    // Direct vendor preset stays Direct even on loopback mock URLs unless gateway headers exist.
+    let anthropic = copy("anthropic");
+    assert_eq!(
+        classify_route(&anthropic, &routing_at("https://api.anthropic.com/v1")),
+        RouteKind::Direct
+    );
+    assert_eq!(
+        classify_route(&anthropic, &routing_at("http://127.0.0.1:8080/v1")),
+        RouteKind::Direct
+    );
+    let mut proxied = routing_at("https://proxy.example/v1");
+    proxied
+        .headers
+        .insert("x-gateway-upstream".into(), "vendor".into());
+    assert_eq!(classify_route(&anthropic, &proxied), RouteKind::Gateway);
+
+    // Gateway preset classifies as Gateway even when tested on loopback.
+    assert_eq!(
+        classify_route(&copy("openrouter"), &routing_at("http://127.0.0.1:9000/v1")),
+        RouteKind::Gateway
+    );
+
+    // Local presets classify as Local.
+    assert_eq!(
+        classify_route(&copy("ollama"), &routing_at("http://localhost:11434/v1")),
+        RouteKind::Local
+    );
+
+    // Custom provider: loopback -> Local, owner_dialects / x-gateway-* -> Gateway, remote -> Direct.
+    let mut custom = Provider::new(
+        "custom-srv",
+        Api::Chat,
+        "http://127.0.0.1:8000/v1",
+        Credential::None,
+    );
+    assert_eq!(
+        classify_route(&custom, &routing_at("http://127.0.0.1:8000/v1")),
+        RouteKind::Local
+    );
+    assert_eq!(
+        classify_route(&custom, &routing_at("http://[::1]:8000/v1")),
+        RouteKind::Local
+    );
+    assert_eq!(
+        classify_route(&custom, &routing_at("http://sub.localhost:8000/v1")),
+        RouteKind::Local
+    );
+    assert_eq!(
+        classify_route(&custom, &routing_at("https://api.custom.example/v1")),
+        RouteKind::Direct
+    );
+    assert_eq!(classify_route(&custom, &proxied), RouteKind::Gateway);
+    custom
+        .owner_dialects
+        .insert("vendor".into(), Dialect::default());
+    assert_eq!(
+        classify_route(&custom, &routing_at("https://api.custom.example/v1")),
+        RouteKind::Gateway
+    );
+}

@@ -106,6 +106,7 @@ pub(crate) const REPLAY: &[(&str, Replay)] = &[
     ("create_plan", Replay::Unsafe),
     ("create_brief", Replay::Unsafe),
     ("update_brief", Replay::Unsafe),
+    ("set_brief_state", Replay::Unsafe),
     ("read_brief", Replay::Unsafe),
     ("export_artifact", Replay::Unsafe),
     ("plan", Replay::Unsafe),
@@ -1960,6 +1961,7 @@ pub async fn execute(
                 .with_journal_actor(actor, |store| store.update_brief(id, input.clone()))?,
             agent,
         ),
+        "set_brief_state" => state.store.lock().set_brief_state(id, input)?,
         "read_brief" => crate::briefs::read_for(core, agent.then_some(id), input).await?,
         "export_artifact" => {
             let (path, text) = state
@@ -2065,9 +2067,15 @@ pub async fn execute(
                 serde_json::from_value(input.clone()).context("Invalid analytics query")?;
             let root = state.root.clone();
             let host = state.host.clone();
-            let quota = crate::analytics::Quota {
-                used: state.web_search.used_today().into(),
-                limit: state.config.lock().web_search.daily_limit.into(),
+            let (quota, resolver) = {
+                let config = state.config.lock();
+                (
+                    crate::analytics::Quota {
+                        used: state.web_search.used_today().into(),
+                        limit: config.web_search.daily_limit.into(),
+                    },
+                    crate::analytics::ProviderResolver::from_providers(&config.providers),
+                )
             };
             let own = {
                 let (host, query) = (host.clone(), query.clone());
@@ -2080,6 +2088,7 @@ pub async fn execute(
                         &query,
                         chrono::Utc::now(),
                         quota,
+                        &resolver,
                     )
                 })
             };

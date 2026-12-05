@@ -178,8 +178,11 @@ it('styles brief tabs with --brief (not --warning) before and after loading, in 
       expect(tab(viewId).classList.contains('brief-tab')).toBe(false);
     }
 
-    const row = container.querySelector<HTMLElement>('.file-list-entry')!;
-    await act(async () => row.click());
+    // Opening a brief in a new tab from the Briefs list styles that tab with --brief.
+    const openNewTab = container.querySelector<HTMLButtonElement>(
+      `button[aria-label="Open ${listedBrief.title} in new tab"]`,
+    )!;
+    await act(async () => openNewTab.click());
     expect(tab(`plan:${listedBrief.id}`).classList.contains('brief-tab')).toBe(true);
     expect(tab(`plan:${listedBrief.id}`).classList.contains('plan-tab')).toBe(false);
     expect(tab(`plan:${listedBrief.id}`).classList.contains('active')).toBe(true);

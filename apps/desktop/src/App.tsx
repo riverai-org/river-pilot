@@ -33,6 +33,13 @@ import { replayTouchpadPinches } from './touchpadPinch';
 import { attachFrameKeys } from './frameKeys';
 import { attachPagePreviews, onPreviewHistory } from './pagePreview';
 import { revokeThreadPageGrants } from './pageBridge';
+import { deleteThreadPageState } from './pageState';
+
+/** Prunes all persisted per-thread HTML preview data (reply grants and view state) on thread deletion. */
+function clearThreadPageData(threadId: string) {
+  revokeThreadPageGrants(threadId);
+  deleteThreadPageState(threadId);
+}
 import { createPigeonPost } from './pigeonPost';
 import { useFileDropZone, type FileDropTarget } from './fileDrop';
 import { SessionContext } from './session';
@@ -236,7 +243,13 @@ import { CONVERSATION_MIN, layoutMode, useLayoutMode, useSheets } from './layout
 import { destinationName, inboxCounts, type Destination } from './destinations';
 import { shownNeed } from './citationMarkers';
 import { NeedsShown, markSeen, openNeeds, readSeenNeeds, saveSeenNeeds, seenKey } from './NeedsYou';
-import { OPEN_FILE_FINDER, OPEN_WORKSPACE_VIEW } from './workspace';
+import {
+  OPEN_FILE_FINDER,
+  OPEN_WORKSPACE_VIEW,
+  openTab,
+  savedWorkspace,
+  type WorkspaceTab,
+} from './workspace';
 import {
   findTranscriptItem,
   LinkProblem,
@@ -1739,6 +1752,11 @@ export function App() {
     },
     [navigate, navigation, closeSheet, setSurface],
   );
+  /** Reveals the active thread's chatbox, closing any covering workspace sheet or takeover tab. */
+  const revealChat = useCallback(() => {
+    closeSheet();
+    setChatFront(true);
+  }, [closeSheet]);
   /** Opens `id` beside `target`, focused; see `openBeside`. */
   const openSideBySide = useCallback(
     (target: string, id: string) => {
@@ -1827,7 +1845,9 @@ export function App() {
         'new-plan': 'New plan',
         browser: 'Web page',
       };
-      return withThread(labels[tab.kind]);
+      return withThread(
+        tab.kind === 'plan' && tab.artifactKind === 'brief' ? 'Brief' : labels[tab.kind],
+      );
     }
     return threadTitle ?? 'Threads';
   };
@@ -1891,7 +1911,7 @@ export function App() {
     (id: string) => {
       const from = openedFrom.current.get(id);
       forgetCreated(id);
-      revokeThreadPageGrants(id);
+      clearThreadPageData(id);
       setState((s) => applyMetadataEvent(s, { kind: 'threadDeleted', threadId: id }));
       markUnconfirmed.current();
       const current = navigation.getState().current.location;
@@ -1929,7 +1949,7 @@ export function App() {
           settled: () => {
             closeRetries.current.delete(id);
             closedThreads.current.add(id);
-            revokeThreadPageGrants(id);
+            clearThreadPageData(id);
           },
           refused: (error) => {
             closedThreads.current.delete(id);
@@ -2025,6 +2045,83 @@ export function App() {
       });
     },
     [state.threads, setWarpCollapsed, revealWorkspace, navigate, setSurface],
+  );
+  /**
+   * Switches the chat pane to `id` while keeping `briefTab` open (never closing
+   * the brief). In wide side-by-side mode the brief stays visible on the right
+   * beside the new chat; in takeover or narrow/medium sheet modes the brief stays
+   * open in the target thread's workspace while bringing its chat to the front.
+   */
+  const openThreadKeepingBrief = useCallback(
+    (id: string, briefTab: WorkspaceTab) => {
+      const target = state.threads.find((item) => item.id === id);
+      const persistBriefForTarget = () => {
+        if (id === selectedRef.current) return;
+        const key = `river-pilot-workspace-${id || 'empty'}`;
+        const nextWorkspace = {
+          ...openTab(savedWorkspace(localStorage.getItem(key)), briefTab),
+          // Mark any older off-screen `thread.document` already seen so remounting
+          // RecordPane does not restore that document over this jump or when
+          // later returning to the Briefs list.
+          ...(target?.document ? { document: target.document } : {}),
+        };
+        localStorage.setItem(
+          key,
+          JSON.stringify(nextWorkspace, (k, value) =>
+            k === 'location' || k === 'briefOrder' ? undefined : value,
+          ),
+        );
+      };
+      const sideBySide = layout === 'wide' && !takeover;
+      if (sideBySide) {
+        persistBriefForTarget();
+        if (target) {
+          openLinkedThread(id, { document: briefTab });
+          return;
+        }
+        navigate({
+          thread: id,
+          document: briefTab,
+          destination: undefined,
+          warpFilter: navigation.getState().current.location.warpFilter,
+        });
+        revealWorkspace(id);
+        return;
+      }
+      // Takeover or narrow/medium sheet: keep the brief open in the target thread's
+      // workspace storage so it is never closed, while bringing the chat into view.
+      if (id !== selectedRef.current) {
+        persistBriefForTarget();
+        if (target) {
+          openLinkedThread(id, { document: undefined, latest: true });
+        } else {
+          navigate({
+            thread: id,
+            document: undefined,
+            destination: undefined,
+            warpFilter: navigation.getState().current.location.warpFilter,
+          });
+        }
+      } else {
+        if (takeover) showChat();
+        else closeSheet('workspace');
+        setSurface('chat');
+      }
+      closeSheet('workspace');
+      setChatFront(true);
+    },
+    [
+      layout,
+      takeover,
+      state.threads,
+      openLinkedThread,
+      navigate,
+      navigation,
+      revealWorkspace,
+      showChat,
+      closeSheet,
+      setSurface,
+    ],
   );
   const openNeed = useCallback(
     (threadId: string, itemId?: string, needId?: string) => {
@@ -2829,7 +2926,7 @@ export function App() {
         hostThreads.current.delete(id);
         closing.current.delete(id);
         forgetCreated(id);
-        revokeThreadPageGrants(id);
+        clearThreadPageData(id);
       }
       const rows = rowsStore.get();
       showRows(rows);
@@ -2852,7 +2949,7 @@ export function App() {
         hostThreads.current.delete(event.threadId);
         closing.current.delete(event.threadId);
         forgetCreated(event.threadId);
-        revokeThreadPageGrants(event.threadId);
+        clearThreadPageData(event.threadId);
       }
       rowsStore.peer({ threadId: event.threadId, event });
       // Streamed text and other events the shown threads do not hold
@@ -3059,15 +3156,15 @@ export function App() {
         });
         if (disposed || start !== peerReadStart) return;
         closableTables.current = snapshot.closableTables ?? [];
-        for (const id of snapshot.deletedThreads ?? []) revokeThreadPageGrants(id);
+        for (const id of snapshot.deletedThreads ?? []) clearThreadPageData(id);
         for (const thread of snapshot.threads ?? [])
-          if (thread.deleted) revokeThreadPageGrants(thread.id);
+          if (thread.deleted) clearThreadPageData(thread.id);
         const snapshotPeers = peersOf(snapshot, selfHostId(), peers);
         peers = replay.reduce(applyMetadataEvent, snapshotPeers);
         for (const event of replay) {
           if (event.kind === 'threadDeleted' || event.thread?.deleted) {
             forgetCreated(event.threadId);
-            revokeThreadPageGrants(event.threadId);
+            clearThreadPageData(event.threadId);
           }
         }
         peerThreadsStore.set(peers.threads);
@@ -3138,10 +3235,10 @@ export function App() {
         if (disposed) return;
         closableTables.current = snapshot.closableTables ?? [];
         const changes = rowsStore.reset(rows);
-        for (const id of changes.deletedThreads) revokeThreadPageGrants(id);
-        for (const id of snapshot.deletedThreads ?? []) revokeThreadPageGrants(id);
+        for (const id of changes.deletedThreads) clearThreadPageData(id);
+        for (const id of snapshot.deletedThreads ?? []) clearThreadPageData(id);
         for (const thread of snapshot.threads ?? [])
-          if (thread.deleted) revokeThreadPageGrants(thread.id);
+          if (thread.deleted) clearThreadPageData(thread.id);
         transcripts.applyRows(changes);
         transcripts.reconcileControls(rowsStore.get().threads.keys(), [
           ...rowsStore.get().items.values(),
@@ -3162,7 +3259,7 @@ export function App() {
           rowsStore.peer({ threadId: event.threadId, event });
           if (event.kind === 'threadDeleted' || event.thread?.deleted) {
             forgetCreated(event.threadId);
-            revokeThreadPageGrants(event.threadId);
+            clearThreadPageData(event.threadId);
           }
         }
         for (const batch of buffered)
@@ -3170,7 +3267,7 @@ export function App() {
             for (const entry of batch.entries)
               if (entry.tbl === 'threads' && (!entry.row || (entry.row.body as Thread).deleted)) {
                 forgetCreated(entry.key);
-                revokeThreadPageGrants(entry.key);
+                clearThreadPageData(entry.key);
               }
         releaseAbsent(start, false, (id) => rowsStore.get().threads.has(id));
         if (fresh) releaseAbsent(start, true, (id) => peers.threads.some((t) => t.id === id));
@@ -4932,6 +5029,14 @@ export function App() {
           fail={fail}
           settingUp={settingUp}
           openProviders={() => setSettings('endpoints')}
+          checkUpdate={
+            updates.status &&
+            !updates.status.development &&
+            !updates.status.renamedInstance &&
+            !updates.status.clientOnly
+              ? () => void updates.check()
+              : undefined
+          }
           dismissApp={(id) =>
             id === appNotice(SHORTCUTS_NOT_APPLIED).id
               ? setKeyErrorsDismissed(keyErrors)
@@ -5125,6 +5230,7 @@ export function App() {
                           roomForSidebar={layout === 'wide'}
                           takeover={takeover}
                           showChat={showChat}
+                          revealChat={revealChat}
                           config={config}
                           warps={warps}
                           threads={state.threads}
@@ -5144,6 +5250,7 @@ export function App() {
                           }}
                           fail={fail}
                           select={select}
+                          openThreadKeepingBrief={openThreadKeepingBrief}
                           requestDelete={setDeleting}
                           save={save}
                           finish={finish}

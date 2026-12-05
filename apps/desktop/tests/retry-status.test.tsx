@@ -122,6 +122,64 @@ describe('retry countdown', () => {
     expect(html).not.toContain(' of ');
   });
 
+  it('shows a calm account-busy countdown when the provider name is known', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <RetryStatus
+            retry={{
+              attempt: 4,
+              maxAttempts: 0,
+              retryAt: new Date(now.getTime() + 5_000).toISOString(),
+              reason: 'rate limited, retrying in 5s: responses: HTTP 429 Too Many Requests',
+              rateLimitedSince: new Date(now.getTime() - 10_000).toISOString(),
+              provider: 'Example',
+              busyScope: 'account',
+            }}
+          />,
+        );
+      });
+      const status = container.querySelector('[role="status"]');
+      expect(status?.textContent).toBe('Example is busy for this account, retrying in 5s');
+      expect(status?.getAttribute('aria-label')).toBe(
+        'Example is busy for this account, retrying',
+      );
+      expect(status?.textContent).not.toContain('attempt');
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      expect(status?.textContent).toBe('Example is busy for this account, retrying…');
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it('shows a calm service-busy status when busyScope is service', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    const html = renderToStaticMarkup(
+      <RetryStatus
+        retry={{
+          attempt: 3,
+          maxAttempts: 0,
+          retryAt: new Date(now.getTime() + 2_000).toISOString(),
+          reason: 'rate limited, retrying in 2s: responses: HTTP 503 Service Unavailable',
+          rateLimitedSince: new Date(now.getTime() - 4_000).toISOString(),
+          provider: 'Example',
+          busyScope: 'service',
+        }}
+      />,
+    );
+    expect(html).toContain('Example is busy, retrying in 2s');
+    expect(html).not.toContain('for this account');
+    expect(html).not.toContain('attempt');
+  });
+
   it.each([0, -1000])('shows reconnecting without a countdown at %i ms', (delay) => {
     vi.useFakeTimers();
     vi.setSystemTime(now);

@@ -4594,8 +4594,66 @@ pub async fn patch(core: &Core, patch: Value) -> Result<()> {
 pub(crate) fn patch_at(core: &Core, path: &Path, patch: Value) -> Result<()> {
     refuse_closed_patch(core, &patch)?;
     let _publish = lock_publish();
-    let config = patch_file(path, patch)?;
-    apply_published(core, config)
+    let save = lock_saves();
+    let mut stored_api_keys = Vec::new();
+    let config = match patch_locked(
+        &crate::api_keys::SystemSecrets::for_config(path),
+        path,
+        patch,
+        save,
+        &mut stored_api_keys,
+    ) {
+        Ok(config) => config,
+        Err(error) => {
+            invalidate_written_api_keys(core, &stored_api_keys);
+            return Err(error);
+        }
+    };
+    if let Err(error) = apply_published_with(core, &file(), config, &stored_api_keys) {
+        invalidate_written_api_keys(core, &stored_api_keys);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Like [`patch_at`], storing API keys in `secrets` and configuring `api_keys`
+/// against `path`: for tests that verify the real settings API-key write path
+/// without touching the OS keychain.
+#[cfg(all(test, unix))]
+pub(crate) fn patch_at_keeping_keys_in(
+    core: &Core,
+    secrets: std::sync::Arc<dyn Secrets>,
+    path: &Path,
+    patch: Value,
+) -> Result<()> {
+    refuse_closed_patch(core, &patch)?;
+    let _publish = lock_publish();
+    let save = lock_saves();
+    let mut stored_api_keys = Vec::new();
+    let config = match patch_locked(&*secrets, path, patch, save, &mut stored_api_keys) {
+        Ok(config) => config,
+        Err(error) => {
+            invalidate_written_api_keys(core, &stored_api_keys);
+            return Err(error);
+        }
+    };
+    if let Err(error) =
+        apply_published_with_secrets(core, path, config, &stored_api_keys, Some(&secrets))
+    {
+        invalidate_written_api_keys(core, &stored_api_keys);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Invalidates explicit epochs for any API-key accounts whose secrets were
+/// already persisted before a later step of a settings patch failed.
+fn invalidate_written_api_keys(core: &Core, stored_api_keys: &[String]) {
+    let unique: std::collections::BTreeSet<&str> =
+        stored_api_keys.iter().map(String::as_str).collect();
+    for account in unique {
+        crate::providers::credential_changed(core, account);
+    }
 }
 
 /// `patch`, only while `holds` says the config file still holds what the
@@ -4608,10 +4666,29 @@ pub async fn patch_where(
     {
         // Read, written and applied under the lock every apply takes.
         let _publish = lock_publish();
-        let Some(config) = patch_file_where(&file(), patch, holds)? else {
+        let path = file();
+        let save = lock_saves();
+        if !holds(&load_locked(&path)?) {
             return Ok(false);
+        }
+        let mut stored_api_keys = Vec::new();
+        let config = match patch_locked(
+            &crate::api_keys::SystemSecrets::for_config(&path),
+            &path,
+            patch,
+            save,
+            &mut stored_api_keys,
+        ) {
+            Ok(config) => config,
+            Err(error) => {
+                invalidate_written_api_keys(core, &stored_api_keys);
+                return Err(error);
+            }
         };
-        apply_published(core, config)?;
+        if let Err(error) = apply_published_with(core, &path, config, &stored_api_keys) {
+            invalidate_written_api_keys(core, &stored_api_keys);
+            return Err(error);
+        }
     }
     Ok(true)
 }
@@ -4627,10 +4704,29 @@ pub async fn patch_with(
     {
         // Read, written and applied under the lock every apply takes.
         let _publish = lock_publish();
-        let Some(config) = patch_file_with(&file(), make)? else {
+        let path = file();
+        let save = lock_saves();
+        let Some(patch) = make(&load_locked(&path)?)? else {
             return Ok(false);
         };
-        apply_published(core, config)?;
+        let mut stored_api_keys = Vec::new();
+        let config = match patch_locked(
+            &crate::api_keys::SystemSecrets::for_config(&path),
+            &path,
+            patch,
+            save,
+            &mut stored_api_keys,
+        ) {
+            Ok(config) => config,
+            Err(error) => {
+                invalidate_written_api_keys(core, &stored_api_keys);
+                return Err(error);
+            }
+        };
+        if let Err(error) = apply_published_with(core, &path, config, &stored_api_keys) {
+            invalidate_written_api_keys(core, &stored_api_keys);
+            return Err(error);
+        }
     }
     Ok(true)
 }
@@ -4645,7 +4741,28 @@ pub(crate) fn apply_for_test(core: &Core, config: Config) -> Result<()> {
 }
 
 /// Applies `config` under `PUBLISH` and tells every client.
-fn apply_published(core: &Core, mut config: Config) -> Result<()> {
+fn apply_published(core: &Core, config: Config) -> Result<()> {
+    apply_published_with(core, &file(), config, &[])
+}
+
+fn apply_published_with(
+    core: &Core,
+    config_path: &Path,
+    config: Config,
+    stored_api_keys: &[String],
+) -> Result<()> {
+    apply_published_with_secrets(core, config_path, config, stored_api_keys, None)
+}
+
+fn apply_published_with_secrets(
+    core: &Core,
+    config_path: &Path,
+    mut config: Config,
+    stored_api_keys: &[String],
+    #[cfg_attr(not(all(test, unix)), allow(unused_variables))] test_secrets: Option<
+        &std::sync::Arc<dyn Secrets>,
+    >,
+) -> Result<()> {
     let state = &core.state;
     // Closed until the restart its card asks for (`degrade`): settings
     // saved meanwhile take effect then.
@@ -4677,20 +4794,83 @@ fn apply_published(core: &Core, mut config: Config) -> Result<()> {
     }
     crate::nudge::configure(core, config.nudge.after_secs())?;
     state.sign_ins.configure(&config.sign_ins);
-    state.api_keys.configure(&file(), &config.providers);
+    for (account, rev) in state.sign_ins.source_revisions() {
+        state
+            .catalog
+            .seed_source_revision(&crate::providers::session_scope_key(&account), rev);
+    }
+    #[cfg(all(test, unix))]
+    let removed_api_keys = match test_secrets {
+        Some(secrets) => {
+            state
+                .api_keys
+                .configure_with_secrets(config_path, &config.providers, secrets)
+        }
+        None => state.api_keys.configure(config_path, &config.providers),
+    };
+    #[cfg(not(all(test, unix)))]
+    let removed_api_keys = state.api_keys.configure(config_path, &config.providers);
     state.catalog.accounts.settle(&mut config);
     state.memory.set_ceiling(crate::memory::ceiling_bytes(
         config.smallest_context_window(),
     ));
-    let (cleanup_changed, shared_changed) = {
+    let (cleanup_changed, shared_changed, changed_standalone_providers, changed_endpoint_api_keys) = {
         let current = state.config.lock();
+        let mut changed_standalone = Vec::new();
+        let mut changed_keys = Vec::new();
+        for old in &current.providers {
+            let still_same = config.providers.iter().any(|new| {
+                new.id == old.id
+                    && new.api == old.api
+                    && new.base_url == old.base_url
+                    && new.auth == old.auth
+                    && new.credential == old.credential
+            });
+            if still_same {
+                continue;
+            }
+            if let Some(account) = old.account() {
+                if account == crate::api_keys::account_for(config_path, &old.id) {
+                    changed_keys.push(account.to_owned());
+                }
+            } else {
+                changed_standalone.push(old.id.clone());
+            }
+        }
+        for new in &config.providers {
+            if let Some(account) = new.account()
+                && account == crate::api_keys::account_for(config_path, &new.id)
+                && !current
+                    .providers
+                    .iter()
+                    .any(|old| old.account() == Some(account))
+            {
+                changed_keys.push(account.to_owned());
+            }
+        }
         (
             current.worktree_cleanup != config.worktree_cleanup,
             current.shared_daemon.enabled != config.shared_daemon.enabled,
+            changed_standalone,
+            changed_keys,
         )
     };
     crate::update_setting::set(config.updates.automatic);
     *state.config.lock() = config.clone();
+    // Bump explicit per-account epochs (resetting backoff gates and status
+    // notices atomically) strictly outside `state.config.lock()`.
+    let changed_api_accounts: std::collections::BTreeSet<&str> = stored_api_keys
+        .iter()
+        .chain(removed_api_keys.iter())
+        .chain(changed_endpoint_api_keys.iter())
+        .map(String::as_str)
+        .collect();
+    for account in changed_api_accounts {
+        crate::providers::credential_changed(core, account);
+    }
+    for provider_id in changed_standalone_providers {
+        crate::providers::provider_credential_changed(core, &provider_id);
+    }
     // The daemon's broadcast platform holds opener frames (URLs, paths) back
     // from every window but an isolated shared client while it is shared.
     core.platform
@@ -4721,11 +4901,13 @@ fn apply_published(core: &Core, mut config: Config) -> Result<()> {
 /// Merges `patch` into the config file at `path` and returns the result.
 pub fn patch_file(path: &Path, patch: Value) -> Result<Config> {
     let save = lock_saves();
+    let mut stored_api_keys = Vec::new();
     patch_locked(
         &crate::api_keys::SystemSecrets::for_config(path),
         path,
         patch,
         save,
+        &mut stored_api_keys,
     )
 }
 
@@ -4738,7 +4920,8 @@ pub(crate) fn patch_file_keeping_keys_in(
     patch: Value,
 ) -> Result<Config> {
     let save = lock_saves();
-    patch_locked(secrets, path, patch, save)
+    let mut stored_api_keys = Vec::new();
+    patch_locked(secrets, path, patch, save, &mut stored_api_keys)
 }
 
 /// `patch_file`, only while `holds` says the file's settings, read under
@@ -4754,11 +4937,13 @@ pub fn patch_file_where(
     if !holds(&load_locked(path)?) {
         return Ok(None);
     }
+    let mut stored_api_keys = Vec::new();
     patch_locked(
         &crate::api_keys::SystemSecrets::for_config(path),
         path,
         patch,
         save,
+        &mut stored_api_keys,
     )
     .map(Some)
 }
@@ -4772,22 +4957,27 @@ pub fn patch_file_with(
     let Some(patch) = make(&load_locked(path)?)? else {
         return Ok(None);
     };
+    let mut stored_api_keys = Vec::new();
     patch_locked(
         &crate::api_keys::SystemSecrets::for_config(path),
         path,
         patch,
         save,
+        &mut stored_api_keys,
     )
     .map(Some)
 }
 
 /// `patch_file` for a caller holding `SAVES` as `save`, keeping the API
-/// keys the patch brings in `secrets`.
+/// keys the patch brings in `secrets`. Records every `session:` account name
+/// actually written to `secrets` in `stored_api_keys` (even if a later write
+/// step fails) so callers always invalidate mutated credentials' epochs.
 fn patch_locked(
     secrets: &dyn Secrets,
     path: &Path,
     mut patch: Value,
     save: Held,
+    stored_api_keys: &mut Vec<String>,
 ) -> Result<Config> {
     // While the phones' move waits for its address to resolve, nothing but
     // the move writes connections.toml: a file made from the defaults would
@@ -4971,7 +5161,7 @@ fn patch_locked(
             .context("Default working folder must be a path")?;
         patch["defaultWorkspace"] = serde_json::json!(workspace_directory(workspace)?);
     }
-    store_provider_tokens(secrets, path, &mut patch)?;
+    let staged_api_keys = stage_provider_tokens(path, &mut patch)?;
     let current = read_file(path)?;
     keep_stored_tokens(&current, &mut patch);
     let mut merged = merge(config_value(current, "config")?, patch);
@@ -5023,6 +5213,16 @@ fn patch_locked(
         root.insert("remotes".to_owned(), retired);
     }
     let text = toml::to_string_pretty(&merged)?;
+    // Persist staged API keys only after config validation succeeds, recording
+    // each attempted account BEFORE calling `api_keys::store` so even an error
+    // returned after committing the secret (e.g. directory fsync failure) or
+    // during file replacement / apply still invalidates its explicit epoch.
+    for (id, key) in staged_api_keys {
+        let account = crate::api_keys::account_for(path, &id);
+        stored_api_keys.push(account);
+        crate::api_keys::store(secrets, path, &id, &key)
+            .with_context(|| format!("saving {}'s API key", id))?;
+    }
     if let Some(parent) = path.parent() {
         fs_err::create_dir_all(parent)?;
     }
@@ -5041,11 +5241,11 @@ fn patch_locked(
     Ok(config)
 }
 
-/// Moves raw `token:<key>` provider credentials from a config patch into
-/// `secrets`, the profile's secret store, and leaves the config with a
-/// `session:<account>` handle. This keeps API keys out of config.toml for new
-/// provider setup while using the existing stored credential syntax.
-fn store_provider_tokens(secrets: &dyn Secrets, path: &Path, patch: &mut Value) -> Result<()> {
+/// Validates and stages raw `token:<key>` provider credentials from a config
+/// patch in memory, rewriting each to its deterministic `session:<account>`
+/// handle without mutating `secrets` until the full config patch validates.
+fn stage_provider_tokens(path: &Path, patch: &mut Value) -> Result<Vec<(String, String)>> {
+    let mut staged = Vec::new();
     for provider in patch
         .get_mut("providers")
         .and_then(Value::as_array_mut)
@@ -5063,11 +5263,17 @@ fn store_provider_tokens(secrets: &dyn Secrets, path: &Path, patch: &mut Value) 
         else {
             continue;
         };
-        let handle = crate::api_keys::store(secrets, path, id, &key)
-            .with_context(|| format!("saving {}'s API key", id))?;
+        if key.trim().is_empty() {
+            bail!(
+                "saving {}'s API key: Paste the API key before continuing",
+                id
+            );
+        }
+        let handle = format!("session:{}", crate::api_keys::account_for(path, id));
+        staged.push((id.to_owned(), key));
         provider.insert("credential".to_owned(), handle.into());
     }
-    Ok(())
+    Ok(staged)
 }
 
 /// Puts the stored key back where `patch` writes a provider's credential as

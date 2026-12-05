@@ -69,8 +69,8 @@ For huge projects, ask your agent to "plan a warp", then watch your team collabo
 - **Your phone.** The iPhone and Android apps connect straight to your
   computer over Tailscale, a VPN or your Wi-Fi, with no relay.
 - **Private by default.** Your threads stay on your machines. River Pilot talks to
-  the model providers you choose and to GitHub for updates, and has no
-  telemetry unless a build includes it and you opt in.
+  the model providers you choose and to GitHub for updates, and sends no
+  telemetry.
 - **Open source.** Apache-2.0, built in Rust and React.
 
 ## Install
@@ -165,7 +165,7 @@ All of these are optional: River Pilot works fully with your own keys.
 - [Chief of Staff](docs/chief-of-staff.md)
 - [Hosts](docs/hosts.md) and [The daemon and the CLI](docs/daemon-and-cli.md)
 - [Use River Pilot from your phone](docs/use-river-pilot-from-your-phone.md)
-- [Privacy](docs/privacy.md) and [Telemetry](docs/telemetry.md)
+- [Privacy](docs/privacy.md)
 
 [All docs](docs/README.md) has the full list.
 

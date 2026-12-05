@@ -514,3 +514,205 @@ async fn prefix_lookup_rejects_offline_or_hanging_linked_peer_while_full_id_succ
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn brief_unread_and_archived_state_updates_in_place_and_rejects_agents() -> Result<()> {
+    struct Quiet;
+    impl Events for Quiet {
+        fn emit(&self, _: &str, _: Value) -> Result<()> {
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let state = Arc::new(State::new(
+        Install {
+            root: root.path().into(),
+            resource_dir: root.path().into(),
+            system_config_dir: root.path().into(),
+            version: "test".into(),
+        },
+        Store::open(root.path())?,
+        Config::default(),
+        None,
+    )?);
+    let core = Core::new(state.clone(), Arc::new(Quiet), Arc::new(NoopPlatform));
+    let owner = {
+        let mut store = state.store.lock();
+        let id = thread(&mut store, "Owner")?;
+        let mut t = store.thread(&id)?;
+        t.status = crate::model::Status::Running;
+        t.active_turn = true;
+        store.save_thread(&t)?;
+        id
+    };
+
+    let created = execute(
+        &core,
+        &owner,
+        "create_brief",
+        json!({"title":"Hourly brief","summary":"Status","text":"# Body"}),
+        true,
+    )
+    .await?;
+    let id = created["id"].as_str().unwrap().to_owned();
+    let created_at = created["at"].as_str().unwrap().to_owned();
+    assert_eq!(created["unread"], true);
+    assert_eq!(created["archived"], false);
+
+    // Agents cannot toggle read/archive state.
+    let agent_err = execute(
+        &core,
+        &owner,
+        "set_brief_state",
+        json!({"id": id, "unread": false}),
+        true,
+    )
+    .await
+    .expect_err("agents must not update brief read/archive state");
+    assert!(agent_err.to_string().contains("not an agent tool"));
+
+    // User marks brief read and archived in place without changing revision or timestamp.
+    let updated = execute(
+        &core,
+        &owner,
+        "set_brief_state",
+        json!({"id": id, "unread": false, "archived": true}),
+        false,
+    )
+    .await?;
+    assert_eq!(updated["unread"], false);
+    assert_eq!(updated["archived"], true);
+    assert_eq!(updated["revision"], 1);
+    assert_eq!(updated["at"], created_at);
+
+    // Repeating the same state (or an empty patch) is a no-op with no new change-log row.
+    let before_changes: i64 =
+        state
+            .reader
+            .lock()
+            .conn
+            .query_row("SELECT coalesce(max(seq), 0) FROM log", [], |row| {
+                row.get(0)
+            })?;
+    let noop = execute(
+        &core,
+        &owner,
+        "set_brief_state",
+        json!({"id": id, "unread": false, "archived": true}),
+        false,
+    )
+    .await?;
+    assert_eq!(noop["unread"], false);
+    assert_eq!(noop["archived"], true);
+    let after_changes: i64 =
+        state
+            .reader
+            .lock()
+            .conn
+            .query_row("SELECT coalesce(max(seq), 0) FROM log", [], |row| {
+                row.get(0)
+            })?;
+    assert_eq!(before_changes, after_changes);
+
+    // Plan summaries carry unread and archived through.
+    let summaries = state.reader.lock().plan_summaries()?;
+    let summary = summaries["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id)
+        .unwrap();
+    assert_eq!(summary["unread"], false);
+    assert_eq!(summary["archived"], true);
+
+    // Updating the brief preserves archived and marks it unread again.
+    let revised = execute(
+        &core,
+        &owner,
+        "update_brief",
+        json!({"id": id, "revision": 1, "summary": "Updated status"}),
+        true,
+    )
+    .await?;
+    assert_eq!(revised["revision"], 2);
+    assert_eq!(revised["unread"], true);
+    assert_eq!(revised["archived"], true);
+
+    // User edits via update_note preserve both unread and archived.
+    let read_again = execute(
+        &core,
+        &owner,
+        "set_brief_state",
+        json!({"id": id, "unread": false}),
+        false,
+    )
+    .await?;
+    assert_eq!(read_again["unread"], false);
+    let edited = execute(
+        &core,
+        &owner,
+        "update_note",
+        json!({"id": id, "revision": 2, "name": "Renamed brief"}),
+        false,
+    )
+    .await?;
+    assert_eq!(edited["unread"], false);
+    assert_eq!(edited["archived"], true);
+
+    // Plans are rejected by set_brief_state.
+    let plan = state.store.lock().create_plan(
+        &owner,
+        json!({"name":"Plan","overview":"Overview","plan":"Steps"}),
+    )?;
+    let err = execute(
+        &core,
+        &owner,
+        "set_brief_state",
+        json!({"id": plan["id"], "archived": true}),
+        false,
+    )
+    .await
+    .expect_err("plans must be rejected by set_brief_state");
+    assert!(err.to_string().contains("not a brief"));
+
+    state.agent.shutdown();
+    Ok(())
+}
+
+#[test]
+fn brief_state_changes_invalidate_thread_archive_and_survive_restore() -> Result<()> {
+    let source_root = tempfile::tempdir()?;
+    let mut store = Store::open(source_root.path())?;
+    let owner = thread(&mut store, "Archive owner")?;
+    let created = store.create_brief(
+        &owner,
+        json!({"title":"Daily digest","summary":"All green","text":"# Digest"}),
+    )?;
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["revision"], 1);
+    assert_eq!(created["unread"], true);
+    assert_eq!(created["archived"], false);
+
+    // Initial sweep archives the thread; a repeat sweep is a no-op.
+    assert!(store.archive_changed()?.contains(&owner));
+    assert!(store.archive_changed()?.is_empty());
+
+    // Mutate only brief read/archive flags in place (without bumping revision).
+    let updated =
+        store.set_brief_state(&owner, json!({"id": id, "unread": false, "archived": true}))?;
+    assert_eq!(updated["revision"], 1);
+
+    // The archive sweep detects the flag change and rewrites the archive.
+    assert!(store.archive_changed()?.contains(&owner));
+    assert!(store.archive_changed()?.is_empty());
+
+    // Restoring that archive into a fresh store preserves the updated flags.
+    let restore_root = tempfile::tempdir()?;
+    let mut restored = Store::open(restore_root.path())?;
+    restored.restore_archive(&store.archive_dir(&owner))?;
+    let restored_brief = restored.plan(&id)?;
+    assert_eq!(restored_brief["revision"], 1);
+    assert_eq!(restored_brief["unread"], false);
+    assert_eq!(restored_brief["archived"], true);
+    Ok(())
+}

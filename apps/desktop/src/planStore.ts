@@ -81,6 +81,9 @@ let version = 0;
 const subscribers = new Set<() => void>();
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
+const noopSubscribe = () => () => {};
+const zeroSnapshot = () => 0;
+const EMPTY_BRIEFS: readonly PlanSummary[] = [];
 
 function publish() {
   version++;
@@ -209,8 +212,12 @@ function listenOnce() {
       if (load.watchers) void loadPlan(id);
     }
   };
-  void listen('river-pilot-resync', reloadAll);
-  void listen('river-pilot-peer-synced', reloadAll);
+  void listen('river-pilot-resync', reloadAll).catch((error) =>
+    console.debug('planStore resync listener unavailable:', error),
+  );
+  void listen('river-pilot-peer-synced', reloadAll).catch((error) =>
+    console.debug('planStore peer-synced listener unavailable:', error),
+  );
 }
 
 function startFetch(): IndexFetch {
@@ -450,4 +457,67 @@ export function usePlanIndex(enabled: boolean, threads: Thread[], warps: Warp[])
       void loadIndex();
     },
   };
+}
+
+/**
+ * Every known brief summary from the shared index. Fetches and subscribes
+ * lazily only while `enabled` (e.g. while the composer's `@` picker is open),
+ * so unrelated plan or brief updates never re-render idle surfaces.
+ */
+export function useBriefSummaries(enabled: boolean): readonly PlanSummary[] {
+  useSyncExternalStore(
+    enabled ? subscribe : noopSubscribe,
+    enabled ? snapshot : zeroSnapshot,
+    zeroSnapshot,
+  );
+  useEffect(() => {
+    if (!enabled) return;
+    listenOnce();
+    if (index.error) index.stale = true;
+    index.watchers++;
+    void loadIndex();
+    return () => {
+      index.watchers--;
+    };
+  }, [enabled]);
+  const reply = enabled ? index.value : undefined;
+  return useMemo(
+    () => (reply ? reply.plans.filter((plan) => plan.kind === 'brief') : EMPTY_BRIEFS),
+    [reply],
+  );
+}
+
+/**
+ * Updates cached brief read/archive flags immediately once the host confirms
+ * `set_brief_state`, preventing flicker before the next `plans` refresh lands.
+ */
+export function patchBriefSummary(
+  id: string,
+  patch: { unread?: boolean; archived?: boolean },
+): void {
+  let changed = false;
+  if (index.value) {
+    const next = index.value.plans.map((plan) => (plan.id === id ? { ...plan, ...patch } : plan));
+    if (next.some((plan, i) => plan !== index.value!.plans[i])) {
+      index.value = { ...index.value, plans: next };
+      changed = true;
+    }
+  }
+  const open = plans.get(id);
+  if (open?.value) {
+    open.value = { ...open.value, ...patch };
+    remember(open.value);
+    changed = true;
+  }
+  if (changed) publish();
+}
+
+/** Updates the cached artifact immediately once the editor confirms a save. */
+export function rememberSavedPlan(plan: Artifact): void {
+  const open = plans.get(plan.id);
+  if (open && (!open.value || plan.revision >= open.value.revision)) {
+    open.value = plan;
+    remember(plan);
+    publish();
+  }
 }

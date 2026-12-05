@@ -6,6 +6,7 @@
     )
 )]
 pub mod auth;
+pub mod backoff;
 pub mod build;
 pub mod chat;
 pub mod compaction;
@@ -47,6 +48,7 @@ pub mod tool_parent;
 pub mod tools;
 
 pub use auth::{AuthScheme, Credential, Endpoint, SessionAuth, SessionCredentials};
+pub use backoff::{BusyScope, SharedBackoff};
 pub use chat::ChatClient;
 pub use coordinator::{
     Attachment, Breakdown, Event, Handle, HeldItem, History, Input, Prefix, SamplingSteer,
@@ -58,6 +60,8 @@ pub use interactions::InteractionsClient;
 pub use item::Item;
 pub use messages::MessagesClient;
 pub use policy::{Auto, Class, Policy};
-pub use responses::{HttpClient, ModelEntry, ResponsesClient, RetryPolicy, Routing, Usage};
+pub use responses::{
+    HttpClient, ModelEntry, ResponsesClient, RetryPolicy, RouteKind, Routing, Usage,
+};
 pub use skills::Skill;
 pub use tools::{Approval, Effect, Host, Spec};

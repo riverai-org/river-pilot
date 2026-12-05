@@ -5,24 +5,27 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, time::Instant};
 use tracing::warn;
 
-pub use crate::auth::{
-    AuthScheme, Authorizer, Credential, Endpoint, SessionAuth, SessionCredentials,
+pub use crate::{
+    auth::{
+        AuthScheme, Authorizer, Credential, Endpoint, SentResponse, SessionAuth, SessionCredentials,
+    },
+    backoff::{BusyScope, Gate, RateLimitRecord, SharedBackoff},
 };
 use crate::{
     dialect::{Dialect, LateToolOutputs},
-    item::{FunctionCall, Item, ReasoningSource},
+    item::{FunctionCall, Item, ReasoningSource, Role},
 };
 
 impl Dialect {
@@ -357,6 +360,31 @@ pub fn starts_item(payload: &Value) -> bool {
     )
 }
 
+/// Whether a streamed `ItemAdded` starts visible model output (a tool call
+/// or displayable hosted tool record; empty assistant messages wait for
+/// `TextDelta`, and hidden/unknown `Item::Other` records are ignored).
+pub fn is_visible_added(item: &Item) -> bool {
+    match item {
+        Item::FunctionCall(_) => true,
+        Item::Other(other) => crate::hosted_search::is_visible_hosted_tool(other),
+        _ => false,
+    }
+}
+
+/// Whether a completed `ItemDone` carries visible model output (fallback for
+/// responses that emit assistant text or displayable tool calls without
+/// streaming deltas).
+pub fn is_visible_done(item: &Item) -> bool {
+    match item {
+        Item::FunctionCall(_) => true,
+        Item::Other(other) => crate::hosted_search::is_visible_hosted_tool(other),
+        Item::Message(message) if message.role == Role::Assistant => {
+            item.assistant_text().is_some_and(|text| !text.is_empty())
+        }
+        _ => false,
+    }
+}
+
 fn strip_breakpoint(item: &mut Value) {
     if let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) {
         for part in content {
@@ -417,6 +445,16 @@ impl Usage {
     }
 }
 
+/// How a provider reaches the model: directly at a vendor API, through a
+/// multi-vendor gateway/relay, or on a local server.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteKind {
+    Direct,
+    Gateway,
+    Local,
+}
+
 /// Where one answered model request went and what identified it on the
 /// wire: the facts that decide which provider cache it can hit. A ChatGPT
 /// seat and the company API key keep separate caches.
@@ -428,6 +466,21 @@ pub struct Routing {
     /// that did not record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The reasoning effort the request body carried, across wire APIs
+    /// (`reasoning.effort`, `output_config.effort`,
+    /// `generation_config.thinking_level`, or `reasoning_effort`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// The provider group id (`provider::group_leads`) that served the call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// The display name of `provider` at call time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_name: Option<String>,
+    /// Whether the provider reached the model directly, through a gateway, or
+    /// on a local server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<RouteKind>,
     /// `Credential::label` of the endpoint's credential.
     pub auth: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -444,6 +497,18 @@ pub struct Routing {
     /// from builds that did not look.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_included: Option<bool>,
+    /// When the winning HTTP attempt was sent (`SystemTime::now()` immediately
+    /// before the HTTP send, after credential resolution and any 401 refresh).
+    /// Carried transiently on `StreamEvent::Answered` and moved onto
+    /// `RuntimeEvent::Call::attempt_requested_at`; never serialized here.
+    #[serde(skip)]
+    pub sent_at: Option<SystemTime>,
+    /// Number of rejected-credential resends that preceded this answered HTTP
+    /// response inside `Authorizer`. Carried transiently on
+    /// `StreamEvent::Answered` and folded into `RuntimeEvent::Call::attempts`;
+    /// never serialized here.
+    #[serde(skip)]
+    pub auth_resends: u32,
 }
 
 impl Routing {
@@ -453,9 +518,20 @@ impl Routing {
         headers: &reqwest::header::HeaderMap,
     ) -> Self {
         let text = |key: &str| body[key].as_str().map(str::to_owned);
+        let effort = body["reasoning"]["effort"]
+            .as_str()
+            .or_else(|| body["output_config"]["effort"].as_str())
+            .or_else(|| body["generation_config"]["thinking_level"].as_str())
+            .or_else(|| body["reasoning_effort"].as_str())
+            .filter(|effort| !effort.is_empty())
+            .map(str::to_owned);
         Self {
             base_url: endpoint.base_url.clone(),
             model: text("model"),
+            effort,
+            provider: None,
+            provider_name: None,
+            route: None,
             auth: endpoint.credential.label(),
             prompt_cache_key: text("prompt_cache_key"),
             previous_response_id: text("previous_response_id")
@@ -474,7 +550,19 @@ impl Routing {
                 })
                 .collect(),
             reasoning_included: Some(headers.contains_key("x-reasoning-included")),
+            sent_at: None,
+            auth_resends: 0,
         }
+    }
+
+    pub fn with_sent_at(self, sent_at: SystemTime) -> Self {
+        self.with_attempt(sent_at, 0)
+    }
+
+    pub fn with_attempt(mut self, sent_at: SystemTime, auth_resends: u32) -> Self {
+        self.sent_at = Some(sent_at);
+        self.auth_resends = auth_resends;
+        self
     }
 }
 
@@ -653,6 +741,11 @@ pub struct Retry {
     pub reason: String,
     pub unreachable_since: Option<SystemTime>,
     pub rate_limited_since: Option<SystemTime>,
+    /// Display name of the provider being retried, when known.
+    pub provider: Option<String>,
+    /// Whether a rate limit or busy wait is scoped to this account or the
+    /// service.
+    pub busy_scope: Option<BusyScope>,
 }
 
 /// An endpoint that never answered for the whole `unreachable_window`.
@@ -684,11 +777,20 @@ pub enum RequestError {
         message: String,
         after: Option<Duration>,
     },
-    /// The provider refused for now: a rate limit or overload (HTTP 429 or
-    /// 529). Retried within `rate_limit_window`, not the attempt budget.
+    /// The provider refused for now: a rate limit, concurrency cap, or service
+    /// overload (HTTP 429, 503 `busy`, or 529). Retried within
+    /// `rate_limit_window`, not the attempt budget.
     RateLimited {
         message: String,
         after: Option<Duration>,
+        scope: BusyScope,
+    },
+    /// The service reported inference is temporarily paused (`service_paused`):
+    /// final for this request, never retried, and suppresses hammering across
+    /// concurrent threads during the shared cooldown.
+    Paused {
+        message: String,
+        refusal_generation: Option<u64>,
     },
     /// The connection could not be established, or
     /// an HTTP 408 saying the request did not arrive in time.
@@ -704,6 +806,7 @@ pub enum RequestError {
         code: String,
         message: String,
         url: Option<String>,
+        refusal_generation: Option<u64>,
     },
 }
 
@@ -713,13 +816,18 @@ pub enum RequestError {
 /// the service requires of it (the provider's data-sharing consent, which
 /// the user may turn on), or not yet agreed to terms at the refusal's
 /// `url`. None is retried or refreshed.
-pub const REFUSALS: [&str; 5] = [
+pub const REFUSALS: [&str; 6] = [
     "not_allowed",
     "staff_check_failed",
     "blocked",
+    CLIENT_REQUIRED,
     SHARING_REQUIRED,
     TERMS_REQUIRED,
 ];
+
+/// The refusal when the service rejects this client build and asks the user to
+/// update River Pilot.
+pub const CLIENT_REQUIRED: &str = "client_required";
 
 /// The refusal of an account that does not share the data its provider
 /// requires: final until the user turns on that provider's data sharing.
@@ -731,6 +839,9 @@ pub const TERMS_REQUIRED: &str = "terms_required";
 
 /// The service error code when shared capacity is exhausted for the period.
 pub const CAPACITY_EXHAUSTED: &str = "capacity_exhausted";
+
+/// The service error code when inference is temporarily paused by operators.
+pub const SERVICE_PAUSED: &str = "service_paused";
 
 /// The code of a refusal `usage_refusal` recognized.
 pub const USAGE_REFUSAL: &str = "usage";
@@ -773,6 +884,7 @@ fn usage_refused(dialect: &Dialect, message: &str) -> Option<RequestError> {
             code: USAGE_REFUSAL.to_owned(),
             message: message.to_owned(),
             url: None,
+            refusal_generation: None,
         })
 }
 
@@ -802,7 +914,18 @@ pub fn service_error(
     let code = error["code"].as_str()?;
     let retryable = error["retryable"].as_bool()?;
     let said = error["message"].as_str().map(str::trim).unwrap_or_default();
-    if REFUSALS.contains(&code) {
+    if code == SERVICE_PAUSED {
+        return Some(RequestError::Paused {
+            message: said.to_owned(),
+            refusal_generation: None,
+        });
+    }
+    if REFUSALS.contains(&code)
+        || (status == reqwest::StatusCode::FORBIDDEN
+            && !retryable
+            && !quota_code(code)
+            && code != CAPACITY_EXHAUSTED)
+    {
         return Some(RequestError::Refused {
             code: code.to_owned(),
             message: said.to_owned(),
@@ -811,6 +934,7 @@ pub fn service_error(
                 .map(str::trim)
                 .filter(|url| !url.is_empty())
                 .map(str::to_owned),
+            refusal_generation: None,
         });
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -832,7 +956,22 @@ pub fn service_error(
     Some(if !retryable {
         RequestError::Terminal(message)
     } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        RequestError::RateLimited { message, after }
+        let scope = if code == "capacity_busy" {
+            BusyScope::Service
+        } else {
+            BusyScope::Account
+        };
+        RequestError::RateLimited {
+            message,
+            after,
+            scope,
+        }
+    } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && code == "busy" {
+        RequestError::RateLimited {
+            message,
+            after,
+            scope: BusyScope::Service,
+        }
     } else {
         RequestError::Retryable { message, after }
     })
@@ -869,7 +1008,16 @@ impl RequestError {
                 after,
             },
             413 => Self::ContextLimit(message),
-            429 | 529 => Self::RateLimited { message, after },
+            429 => Self::RateLimited {
+                message,
+                after,
+                scope: BusyScope::Account,
+            },
+            529 => Self::RateLimited {
+                message,
+                after,
+                scope: BusyScope::Service,
+            },
             _ if status.is_server_error() => Self::Retryable { message, after },
             _ => Self::Terminal(message),
         }
@@ -938,6 +1086,10 @@ impl std::fmt::Display for RequestError {
                 "{message} (after {attempts} attempts; send the thread a message to retry)"
             ),
             Self::Terminal(message) | Self::ContextLimit(message) => write!(f, "{message}"),
+            Self::Paused { message, .. } if message.is_empty() => {
+                write!(f, "Inference is temporarily paused.")
+            }
+            Self::Paused { message, .. } => write!(f, "{message}"),
             Self::Refused { code, message, .. } if message.is_empty() => write!(f, "{code}"),
             Self::Refused { code, message, .. } => write!(f, "{message} ({code})"),
             Self::Retryable { message, .. }
@@ -974,16 +1126,100 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, RequestError>>,
 {
+    with_retries_with(policy, sink, None, None, |_| attempt()).await
+}
+
+/// Like [`with_retries`], coordinating backoff and pause suppression through a
+/// shared per-account [`SharedBackoff`] gate and annotating retry status
+/// updates with `provider_name`.
+pub async fn with_retries_with<T, F, Fut>(
+    policy: &RetryPolicy,
+    sink: Option<&EventSink>,
+    backoff: Option<&SharedBackoff>,
+    provider_name: Option<&str>,
+    mut attempt: F,
+) -> Result<T>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = Result<T, RequestError>>,
+{
     let attempts = policy.attempts.max(1);
     let mut answered_failures = 0;
     let mut delay = policy.base_delay;
     let mut unreachable: Option<Unreachable> = None;
     let mut rate_limit: Option<RateLimit> = None;
     let mut index = 0;
+    let provider = provider_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
     let result = loop {
+        let generation = match backoff.map(SharedBackoff::before_attempt) {
+            Some(Gate::Paused {
+                message,
+                refusal_generation,
+            }) => {
+                break Err(RequestError::Paused {
+                    message,
+                    refusal_generation: Some(refusal_generation),
+                });
+            }
+            Some(Gate::Wait {
+                delay: gate_wait,
+                since,
+                scope,
+                reason,
+            }) => {
+                let limit = rate_limit.get_or_insert_with(|| RateLimit {
+                    since,
+                    started: Instant::now(),
+                    attempts: 0,
+                });
+                let elapsed = limit.started.elapsed();
+                if elapsed >= policy.rate_limit_window {
+                    break Err(RequestError::Exhausted {
+                        message: reason,
+                        attempts: index,
+                        outage: None,
+                        rate_limited_for: Some(elapsed),
+                    });
+                }
+                let wait = gate_wait.min(policy.rate_limit_window - elapsed);
+                let retry = Retry {
+                    attempt: index + 1,
+                    max_attempts: 0,
+                    delay: wait,
+                    reason: format!(
+                        "rate limited, retrying in {}s: {reason}",
+                        wait.as_secs_f64().ceil()
+                    ),
+                    unreachable_since: None,
+                    rate_limited_since: Some(limit.since),
+                    provider: provider.clone(),
+                    busy_scope: Some(scope),
+                };
+                if let Some(sink) = sink {
+                    let _ = sink
+                        .send(StreamEvent::Retry {
+                            retry: Some(retry),
+                            discard: false,
+                        })
+                        .await;
+                }
+                sleep_retry(wait, backoff).await;
+                continue;
+            }
+            Some(Gate::Proceed { generation }) => generation,
+            None => 0,
+        };
         index += 1;
-        let error = match attempt().await {
-            Ok(value) => break Ok(value),
+        let error = match attempt(generation).await {
+            Ok(value) => {
+                if let Some(backoff) = backoff {
+                    backoff.record_success(generation);
+                }
+                break Ok(value);
+            }
             Err(RequestError::Unreachable { message, .. })
                 if policy.unreachable_window.is_zero() =>
             {
@@ -995,6 +1231,25 @@ where
             Err(error) => error,
         };
         let (message, wait, retry) = match error {
+            RequestError::Paused { message, .. } => {
+                let refusal_generation =
+                    backoff.map(|backoff| backoff.record_paused(message.clone()));
+                break Err(RequestError::Paused {
+                    message,
+                    refusal_generation,
+                });
+            }
+            RequestError::Refused {
+                code, message, url, ..
+            } => {
+                let refusal_generation = backoff.map(SharedBackoff::record_refusal);
+                break Err(RequestError::Refused {
+                    code,
+                    message,
+                    url,
+                    refusal_generation,
+                });
+            }
             RequestError::Unreachable { message, base_url } => {
                 let outage = unreachable.get_or_insert_with(|| Unreachable {
                     base_url,
@@ -1030,10 +1285,28 @@ where
                     reason: message.clone(),
                     unreachable_since: Some(outage.since),
                     rate_limited_since: None,
+                    provider: provider.clone(),
+                    busy_scope: None,
                 };
                 (message, wait, retry)
             }
-            RequestError::RateLimited { message, after } => {
+            RequestError::RateLimited {
+                message,
+                after,
+                scope,
+            } => {
+                if after.is_some_and(|after| after > MAX_RETRY_AFTER) {
+                    break Err(RequestError::Exhausted {
+                        message,
+                        attempts: index,
+                        outage: None,
+                        rate_limited_for: Some(
+                            rate_limit
+                                .as_ref()
+                                .map_or(Duration::ZERO, |limit| limit.started.elapsed()),
+                        ),
+                    });
+                }
                 let limit = rate_limit.get_or_insert_with(|| RateLimit {
                     since: SystemTime::now(),
                     started: Instant::now(),
@@ -1049,17 +1322,40 @@ where
                         rate_limited_for: Some(elapsed),
                     });
                 }
-                let wait = match after {
-                    Some(after) => {
-                        after + (after / 4).max(Duration::from_secs(1)).mul_f64(spread())
+                let (wait, since) = match backoff {
+                    Some(backoff) => match backoff.record_rate_limit(
+                        generation,
+                        after,
+                        policy.base_delay,
+                        scope,
+                        message.clone(),
+                    ) {
+                        RateLimitRecord::Wait { delay, since } => (delay, since),
+                        RateLimitRecord::Paused {
+                            message,
+                            refusal_generation,
+                        } => {
+                            break Err(RequestError::Paused {
+                                message,
+                                refusal_generation: Some(refusal_generation),
+                            });
+                        }
+                    },
+                    None => {
+                        let local_wait = match after {
+                            Some(after) => {
+                                after + (after / 4).max(Duration::from_secs(1)).mul_f64(spread())
+                            }
+                            None => policy
+                                .base_delay
+                                .saturating_mul(1 << (limit.attempts - 1).min(16))
+                                .min(MAX_BACKOFF)
+                                .mul_f64(jitter()),
+                        };
+                        (local_wait, limit.since)
                     }
-                    None => policy
-                        .base_delay
-                        .saturating_mul(1 << (limit.attempts - 1).min(16))
-                        .min(MAX_BACKOFF)
-                        .mul_f64(jitter()),
-                }
-                .min(policy.rate_limit_window - elapsed);
+                };
+                let wait = wait.min(policy.rate_limit_window - elapsed);
                 let retry = Retry {
                     attempt: index + 1,
                     max_attempts: 0,
@@ -1069,7 +1365,9 @@ where
                         wait.as_secs_f64().ceil()
                     ),
                     unreachable_since: None,
-                    rate_limited_since: Some(limit.since),
+                    rate_limited_since: Some(since),
+                    provider: provider.clone(),
+                    busy_scope: Some(scope),
                 };
                 (message, wait, retry)
             }
@@ -1089,8 +1387,13 @@ where
                     });
                 }
                 // A server's own delay is honoured, up to ten minutes; only
-                // the generated backoff is held to 30 seconds.
-                let wait = after.unwrap_or_else(|| delay.min(Duration::from_secs(30)));
+                // the generated backoff is held to 30 seconds, with positive
+                // jitter so simultaneous mid-stream cuts stagger instead of
+                // retrying in lockstep.
+                let wait = after.unwrap_or_else(|| {
+                    let base = delay.min(Duration::from_secs(30));
+                    (base + (base / 2).mul_f64(spread())).min(Duration::from_secs(30))
+                });
                 delay = delay.saturating_mul(2);
                 let retry = Retry {
                     attempt: index + 1,
@@ -1099,6 +1402,8 @@ where
                     reason: message.clone(),
                     unreachable_since: None,
                     rate_limited_since: None,
+                    provider: provider.clone(),
+                    busy_scope: None,
                 };
                 (message, wait, retry)
             }
@@ -1113,7 +1418,7 @@ where
                 })
                 .await;
         }
-        tokio::time::sleep(wait).await;
+        sleep_retry(wait, backoff).await;
     };
     if let Some(sink) = sink {
         let _ = sink
@@ -1126,8 +1431,15 @@ where
     result.map_err(Into::into)
 }
 
+async fn sleep_retry(wait: Duration, backoff: Option<&SharedBackoff>) {
+    match backoff {
+        Some(backoff) => backoff.sleep_or_paused(wait).await,
+        None => tokio::time::sleep(wait).await,
+    }
+}
+
 /// Over 0.5 up to 1.0: scales a backoff step down by a random share.
-fn jitter() -> f64 {
+pub(crate) fn jitter() -> f64 {
     0.5 + spread() / 2.0
 }
 
@@ -1136,7 +1448,7 @@ fn jitter() -> f64 {
 /// server's `retry-after` always lands after it. Each draw hashes a fresh
 /// counter with `RandomState`'s per-process random keys, so it does not
 /// depend on the clock's resolution.
-fn spread() -> f64 {
+pub(crate) fn spread() -> f64 {
     static DRAWS: AtomicU64 = AtomicU64::new(0);
     let draw = DRAWS.fetch_add(1, Ordering::Relaxed);
     let hash = RandomState::new().hash_one((std::thread::current().id(), draw));
@@ -1265,6 +1577,8 @@ pub struct HttpClient {
     retry: RetryPolicy,
     headers: reqwest::header::HeaderMap,
     breakpoints_rejected: AtomicBool,
+    backoff: Option<Arc<SharedBackoff>>,
+    provider_name: Option<String>,
 }
 
 /// The HTTP client every wire client sends through: no redirects, which
@@ -1299,6 +1613,8 @@ impl HttpClient {
             retry,
             headers: reqwest::header::HeaderMap::new(),
             breakpoints_rejected: AtomicBool::new(false),
+            backoff: None,
+            provider_name: None,
         })
     }
 
@@ -1321,6 +1637,19 @@ impl HttpClient {
         self
     }
 
+    /// Coordinates rate-limit backoff and pause suppression across parallel
+    /// clients sharing the same provider account.
+    pub fn with_backoff(mut self, backoff: Option<Arc<SharedBackoff>>) -> Self {
+        self.backoff = backoff;
+        self
+    }
+
+    /// Display name of the provider for retry status lines.
+    pub fn with_provider_name(mut self, name: Option<String>) -> Self {
+        self.provider_name = name;
+        self
+    }
+
     fn endpoint(&self) -> &Endpoint {
         self.authorizer.endpoint()
     }
@@ -1332,7 +1661,8 @@ impl HttpClient {
         path: &str,
         body: &Value,
         one_shot: bool,
-    ) -> Result<reqwest::Response, RequestError> {
+        resends: Option<&AtomicU32>,
+    ) -> Result<SentResponse, RequestError> {
         let url = self.endpoint().url(path);
         // A ChatGPT seat routes a conversation to the replica holding its
         // prompt cache by headers, not by the body's `prompt_cache_key`.
@@ -1351,10 +1681,10 @@ impl HttpClient {
             if one_shot {
                 self.authorizer.send_once(path, build).await
             } else {
-                self.authorizer.send(path, build).await
+                self.authorizer.send(path, build, resends).await
             }
         };
-        let response = tokio::time::timeout(self.retry.first_event_timeout, send)
+        let sent = tokio::time::timeout(self.retry.first_event_timeout, send)
             .await
             .map_err(|_| RequestError::Retryable {
                 message: format!(
@@ -1363,10 +1693,11 @@ impl HttpClient {
                 ),
                 after: None,
             })??;
-        let status = response.status();
+        let status = sent.response.status();
         if status.is_success() {
-            return Ok(response);
+            return Ok(sent);
         }
+        let response = sent.response;
         if one_shot {
             // A provider error body can include the input. Record only the status.
             tracing::info!(
@@ -1431,9 +1762,14 @@ impl HttpClient {
         body: &Value,
         sink: &EventSink,
         mut byte_budget: Option<usize>,
+        resends: Option<&AtomicU32>,
     ) -> Result<Completion, RequestError> {
-        let response = self.send("responses", body, byte_budget.is_some()).await?;
-        let routing = Routing::observe(self.endpoint(), body, response.headers());
+        let SentResponse { response, sent_at } = self
+            .send("responses", body, byte_budget.is_some(), resends)
+            .await?;
+        let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
+        let routing = Routing::observe(self.endpoint(), body, response.headers())
+            .with_attempt(sent_at, auth_resends);
         let _ = sink.send(StreamEvent::Answered(routing)).await;
         let mut body = response.bytes_stream();
         let mut frames = SseFrames::default();
@@ -1635,7 +1971,7 @@ impl HttpClient {
         let (sink, events) = mpsc::channel(1);
         drop(events);
         let done = self
-            .stream_once(&body, &sink, Some(PREVIEW_STREAM_BYTES))
+            .stream_once(&body, &sink, Some(PREVIEW_STREAM_BYTES), None)
             .await?;
         Ok(done.preview_text())
     }
@@ -1713,20 +2049,37 @@ fn stream_failure(event: &Value, message: String) -> RequestError {
         .filter_map(|error| error["type"].as_str())
         .collect();
     let any = |names: &[&str]| codes.iter().chain(&types).any(|name| names.contains(name));
-    if codes.contains(&"context_length_exceeded") {
+    if codes.contains(&SERVICE_PAUSED) {
+        RequestError::Paused {
+            message,
+            refusal_generation: None,
+        }
+    } else if let Some(&code) = codes.iter().find(|code| REFUSALS.contains(code)) {
+        RequestError::Refused {
+            code: code.to_owned(),
+            message,
+            url: None,
+            refusal_generation: None,
+        }
+    } else if codes.contains(&"context_length_exceeded") {
         RequestError::ContextLimit(message)
     } else if codes.iter().chain(&types).any(|code| quota_code(code)) {
         RequestError::Terminal(message)
+    } else if any(&["overloaded_error", "serving_overloaded"]) {
+        RequestError::RateLimited {
+            message,
+            after: None,
+            scope: BusyScope::Service,
+        }
     } else if any(&[
-        "overloaded_error",
         "rate_limit_error",
         "rate_limit_exceeded",
-        "serving_overloaded",
         "account_rate_limit_exceeded",
     ]) {
         RequestError::RateLimited {
             message,
             after: None,
+            scope: BusyScope::Account,
         }
     } else if any(&[
         "server_error",
@@ -1811,6 +2164,7 @@ impl ResponsesClient for HttpClient {
         sink: EventSink,
     ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
         Box::pin(async move {
+            let resends = AtomicU32::new(0);
             loop {
                 let mut body = request.body_for(&self.dialect);
                 if self.breakpoints_rejected.load(Ordering::Relaxed)
@@ -1818,9 +2172,13 @@ impl ResponsesClient for HttpClient {
                 {
                     input.iter_mut().for_each(strip_breakpoint);
                 }
-                let result = with_retries(&self.retry, Some(&sink), || {
-                    self.stream_once(&body, &sink, None)
-                })
+                let result = with_retries_with(
+                    &self.retry,
+                    Some(&sink),
+                    self.backoff.as_deref(),
+                    self.provider_name.as_deref(),
+                    |_| self.stream_once(&body, &sink, None, Some(&resends)),
+                )
                 .await;
                 let rejected = match result.as_ref().map_err(|error| error.downcast_ref()) {
                     Err(Some(RequestError::UnsupportedParameter { param, .. })) => param.clone(),
@@ -1934,7 +2292,7 @@ mod tests {
         ] {
             assert!(matches!(
                 streamed_usage_refusal(&dialect, &event),
-                Some(RequestError::Refused { code, message, url: None }) if code == USAGE_REFUSAL && message == said
+                Some(RequestError::Refused { code, message, url: None, .. }) if code == USAGE_REFUSAL && message == said
             ));
             assert!(streamed_usage_refusal(&Dialect::default(), &event).is_none());
         }
@@ -2546,7 +2904,7 @@ mod tests {
             ..request()
         };
         let (sink, mut events) = mpsc::channel(100);
-        let (result, routing) = tokio::join!(client.stream(&request, sink), async {
+        let (result, mut routing) = tokio::join!(client.stream(&request, sink), async {
             let mut routing = Vec::new();
             while let Some(event) = events.recv().await {
                 if let StreamEvent::Answered(answered) = event {
@@ -2556,11 +2914,18 @@ mod tests {
             routing
         });
         result.unwrap();
+        assert_eq!(routing.len(), 1);
+        assert!(routing[0].sent_at.take().is_some());
+        assert_eq!(routing[0].auth_resends, 0);
         assert_eq!(
             routing,
             [Routing {
                 base_url: endpoint.base_url,
                 model: Some("gpt-test".into()),
+                effort: None,
+                provider: None,
+                provider_name: None,
+                route: None,
                 auth: "token".into(),
                 prompt_cache_key: Some("t-1".into()),
                 previous_response_id: None,
@@ -2573,6 +2938,8 @@ mod tests {
                 .map(|(name, value)| (name.to_owned(), value.to_owned()))
                 .collect(),
                 reasoning_included: Some(false),
+                sent_at: None,
+                auth_resends: 0,
             }]
         );
     }
@@ -2617,6 +2984,215 @@ mod tests {
         let unnamed = Routing::observe(&endpoint, &json!({}), &HeaderMap::new());
         let stored = serde_json::to_value(&unnamed).unwrap();
         assert!(stored.get("model").is_none(), "{stored}");
+    }
+
+    #[test]
+    fn routing_observes_effort_across_all_wire_apis_and_skips_sent_at_in_json() {
+        let endpoint = Endpoint {
+            base_url: "https://api.example/v1".into(),
+            auth: AuthScheme::Bearer,
+            credential: Credential::None,
+        };
+        let cases = [
+            (
+                "responses",
+                json!({"model": "m", "reasoning": {"effort": "xhigh"}}),
+                Some("xhigh"),
+            ),
+            (
+                "messages",
+                json!({"model": "m", "output_config": {"effort": "high"}}),
+                Some("high"),
+            ),
+            (
+                "interactions",
+                json!({"model": "m", "generation_config": {"thinking_level": "medium"}}),
+                Some("medium"),
+            ),
+            (
+                "chat",
+                json!({"model": "m", "reasoning_effort": "low"}),
+                Some("low"),
+            ),
+            (
+                "empty effort ignored",
+                json!({"model": "m", "reasoning_effort": ""}),
+                None,
+            ),
+            ("absent", json!({"model": "m"}), None),
+        ];
+        for (name, body, expected) in cases {
+            let observed = Routing::observe(&endpoint, &body, &HeaderMap::new())
+                .with_sent_at(SystemTime::now());
+            assert_eq!(observed.effort.as_deref(), expected, "{name}");
+            let stored = serde_json::to_value(&observed).unwrap();
+            assert!(stored.get("sentAt").is_none(), "{name}: {stored}");
+            assert!(stored.get("sent_at").is_none(), "{name}: {stored}");
+            if let Some(expected) = expected {
+                assert_eq!(stored["effort"], expected, "{name}");
+            } else {
+                assert!(stored.get("effort").is_none(), "{name}: {stored}");
+            }
+        }
+        // RouteKind serializes as lowercase and deserializes cleanly on Routing.
+        for (route, label) in [
+            (RouteKind::Direct, "direct"),
+            (RouteKind::Gateway, "gateway"),
+            (RouteKind::Local, "local"),
+        ] {
+            let routing = Routing {
+                base_url: "https://api.example/v1".into(),
+                provider: Some("acme".into()),
+                provider_name: Some("Acme".into()),
+                route: Some(route),
+                ..Routing::default()
+            };
+            let encoded = serde_json::to_value(&routing).unwrap();
+            assert_eq!(encoded["route"], label);
+            assert_eq!(encoded["provider"], "acme");
+            assert_eq!(encoded["providerName"], "Acme");
+            let decoded: Routing = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, routing);
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_delay_and_401_refresh_stamp_winning_send_and_count_resend() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct RefreshingSession {
+            first_done: Arc<parking_lot::Mutex<Option<SystemTime>>>,
+            refresh_done: Arc<parking_lot::Mutex<Option<SystemTime>>>,
+        }
+        impl SessionAuth for RefreshingSession {
+            fn credentials<'a>(
+                &'a self,
+                rejected: Option<&'a str>,
+            ) -> Pin<Box<dyn Future<Output = Result<SessionCredentials>> + Send + 'a>> {
+                let rejected = rejected.map(str::to_owned);
+                let first_done = self.first_done.clone();
+                let refresh_done = self.refresh_done.clone();
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    let now = SystemTime::now();
+                    if rejected.is_none() {
+                        *first_done.lock() = Some(now);
+                        Ok(SessionCredentials {
+                            access_token: "stale".into(),
+                            headers: Vec::new(),
+                        })
+                    } else {
+                        *refresh_done.lock() = Some(now);
+                        Ok(SessionCredentials {
+                            access_token: "fresh".into(),
+                            headers: Vec::new(),
+                        })
+                    }
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let response = if attempt == 0 {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_owned()
+                } else {
+                    let body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"usage\":{\"total_tokens\":2}}}\n\n";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let first_done = Arc::new(parking_lot::Mutex::new(None));
+        let refresh_done = Arc::new(parking_lot::Mutex::new(None));
+        let session = Arc::new(RefreshingSession {
+            first_done: first_done.clone(),
+            refresh_done: refresh_done.clone(),
+        });
+        let endpoint = Endpoint {
+            base_url: format!("http://{address}/v1"),
+            auth: AuthScheme::Bearer,
+            credential: Credential::Session("acct".into()),
+        };
+        let client = HttpClient::new(endpoint, RetryPolicy::default())
+            .unwrap()
+            .with_session(Some(session));
+
+        let started_before = SystemTime::now();
+        let req = request();
+        let (sink, mut events) = mpsc::channel(32);
+        let (result, answered) = tokio::join!(client.stream(&req, sink), async {
+            let mut answered = None;
+            while let Some(event) = events.recv().await {
+                if let StreamEvent::Answered(routing) = event {
+                    answered = Some(routing);
+                }
+            }
+            answered
+        });
+        result.unwrap();
+        let routing = answered.expect("answered routing");
+        let sent_at = routing.sent_at.expect("winning sent_at");
+        let refresh_done = refresh_done.lock().expect("refresh ran");
+        let first_done = first_done.lock().expect("initial credential ran");
+        assert!(first_done > started_before);
+        assert!(
+            sent_at >= refresh_done,
+            "sent_at must follow the 401 token refresh, not the rejected first attempt"
+        );
+        assert_eq!(routing.auth_resends, 1);
+    }
+
+    #[test]
+    fn visibility_helpers_ignore_hidden_other_records_and_accept_hosted_tools() {
+        let hidden_unknown = Item::Other(json!({"type": "provider_internal_trace", "id": "x"}));
+        let hidden_pause = Item::Other(json!({"type": crate::hosted_search::ANTHROPIC_PAUSE}));
+        let hidden_block = Item::Other(json!({
+            "type": crate::hosted_search::ANTHROPIC_BLOCK,
+            "block": {"type": "unknown_block", "id": "b1"}
+        }));
+        let visible_openai = Item::Other(json!({
+            "type": crate::hosted_search::OPENAI_CALL,
+            "id": "ws_1",
+            "status": "in_progress"
+        }));
+        let visible_anthropic = Item::Other(json!({
+            "type": crate::hosted_search::ANTHROPIC_BLOCK,
+            "block": {"type": "server_tool_use", "id": "srv_1", "name": "web_search", "input": {}}
+        }));
+        let visible_anthropic_result = Item::Other(json!({
+            "type": crate::hosted_search::ANTHROPIC_BLOCK,
+            "block": {"type": "web_search_tool_result", "tool_use_id": "srv_1", "content": []}
+        }));
+        for hidden in [&hidden_unknown, &hidden_pause, &hidden_block] {
+            assert!(!is_visible_added(hidden), "{hidden:?}");
+            assert!(!is_visible_done(hidden), "{hidden:?}");
+        }
+        for visible in [
+            &visible_openai,
+            &visible_anthropic,
+            &visible_anthropic_result,
+        ] {
+            assert!(is_visible_added(visible), "{visible:?}");
+            assert!(is_visible_done(visible), "{visible:?}");
+        }
     }
 
     #[tokio::test]
@@ -3149,6 +3725,7 @@ mod tests {
             RequestError::RateLimited {
                 message: "HTTP 429".into(),
                 after: None,
+                scope: BusyScope::Account,
             },
             RequestError::Unreachable {
                 message: "connect refused".into(),
@@ -3157,6 +3734,7 @@ mod tests {
             RequestError::RateLimited {
                 message: "HTTP 429".into(),
                 after: None,
+                scope: BusyScope::Account,
             },
             RequestError::Unreachable {
                 message: "connect refused".into(),

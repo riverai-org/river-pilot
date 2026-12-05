@@ -66,6 +66,23 @@ public struct RiverPilotThread: Codable, Hashable, Sendable, Identifiable {
     }
 
     public var isRunning: Bool { status.isBusy }
+
+    /// How Send delivers a message the computer takes now: into the running turn,
+    /// as Enter does on the desktop, which on an idle thread starts a turn. A thread
+    /// waiting on a question keeps the message until the question is answered.
+    ///
+    /// The store sends a steer once, to a host that takes one safely
+    /// (`Capabilities.steers`), and never keeps one to send later; any other message
+    /// waits for the turn (`ThreadStore.send`).
+    public var sendDelivery: Delivery { status == .waiting ? .queue : .steer }
+}
+
+/// How a message reaches a thread that is working (`Delivery` in `core/src/queue.rs`).
+public enum Delivery: String, Codable, Hashable, Sendable {
+    /// Waits for the running turn to end, then starts the next one.
+    case queue
+    /// Joins the running turn at its next model call; on an idle thread it starts a turn.
+    case steer
 }
 
 /// Workspace setup, or a fork's history copy, still in progress.
@@ -280,8 +297,17 @@ public struct QueuedMessage: Codable, Hashable, Sendable, Identifiable {
     public var state: String
     public var from: String?
     public var scheduled: Bool?
+    /// The user steered this message: the running turn takes it at its next
+    /// model call rather than waiting for the turn to end.
+    public var steer: Bool?
 
     public var isOwnPrompt: Bool { from == nil && scheduled != true }
+    /// The host is already handing it to the thread.
+    public var isSending: Bool { state == "sending" }
+    /// Open in an editor on another client: the host holds it back until the edit ends.
+    public var isEditing: Bool { state == "editing" }
+    /// Joins the running turn instead of waiting for the next one.
+    public var isSteering: Bool { (steer == true && !isEditing) || isSending }
 }
 
 public struct OutstandingRequest: Codable, Hashable, Sendable, Identifiable {
@@ -308,6 +334,12 @@ public struct Capabilities: Codable, Hashable, Sendable {
     public var warpEdits: Bool?
     /// The host starts a thread the phone asks for (`create_thread`).
     public var newThreads: Bool?
+    /// The host takes a steer from a phone safely. One that reaches a thread a
+    /// Stop is still ending waits for the turn there and leaves that Stop's pause
+    /// alone, and one that reaches a thread with an open question leaves the
+    /// question open. A host without this may lift the pause or skip the question,
+    /// whatever the phone last saw of the thread, so the phone sends that host no steer.
+    public var steers: Bool?
 }
 
 /// The `snapshot` result: everything the thread list needs, plus the control
@@ -412,7 +444,7 @@ public struct RuntimeEvent: Codable, Hashable, Sendable {
 
 /// The `act` actions `Actor::RemoteControl` may run, as the host parses them.
 public enum Action: Sendable, Equatable {
-    case send(threadId: String, request: String, prompt: String)
+    case send(threadId: String, request: String, prompt: String, delivery: Delivery = .queue)
     case stop(threadId: String)
     case approve(threadId: String, request: String, allow: Bool)
     case setUnread(threadId: String, unread: Bool)
@@ -424,10 +456,10 @@ public enum Action: Sendable, Equatable {
 
     public var json: JSONValue {
         switch self {
-        case .send(let threadId, let request, let prompt):
+        case .send(let threadId, let request, let prompt, let delivery):
             return [
                 "action": "send", "id": .string(threadId), "request": .string(request), "prompt": .string(prompt),
-                "skills": [], "attachments": [], "delivery": "queue",
+                "skills": [], "attachments": [], "delivery": .string(delivery.rawValue),
             ]
         case .stop(let threadId):
             return ["action": "stop", "id": .string(threadId)]

@@ -3,7 +3,7 @@
  * the prompt it hands the agent (`src-tauri/src/mentions.rs`). */
 
 import { attachmentLinks } from './attachmentReferences';
-import type { Thread } from './types';
+import type { PlanSummary, Thread } from './types';
 
 export interface MentionCandidate {
   id: string;
@@ -34,6 +34,17 @@ export function threadReference(href: string | undefined): string | undefined {
 export function mentionToken(thread: Pick<MentionCandidate, 'id' | 'title'>): string {
   const label = thread.title.replace(/[[\]]/g, ' ').trim() || thread.id;
   return `[@${label}](thread:${thread.id})`;
+}
+
+/** The written form of a brief reference inserted into the composer or copied
+ * from a brief. Renders as a brief chip in the composer and in sent messages. */
+export function briefMentionToken(brief: Pick<PlanSummary, 'id' | 'title'>): string {
+  const label =
+    brief.title
+      .replace(/[[\]\\\r\n]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim() || brief.id;
+  return `[${label}](brief:${brief.id})`;
 }
 
 /** The `@query` under the caret, as the span it occupies in `text`. */
@@ -78,6 +89,38 @@ export function matchThreads<T extends MentionCandidate>(
   return ranked.slice(0, limit).map((entry) => entry.thread);
 }
 
+/** Briefs matching `query`, best first: title prefix, word prefix, title
+ * substring, then summary substring, each group newest first. */
+export function matchBriefs<T extends Pick<PlanSummary, 'id' | 'title' | 'summary' | 'at'>>(
+  briefs: readonly T[],
+  query: string,
+  limit = 5,
+): T[] {
+  const needle = fold(query);
+  const ranked = briefs.flatMap((brief) => {
+    const title = fold(brief.title);
+    const summary = fold(brief.summary);
+    const rank = !needle
+      ? 0
+      : title.startsWith(needle)
+        ? 0
+        : title.split(/\s+/).some((word) => word.startsWith(needle))
+          ? 1
+          : title.includes(needle)
+            ? 2
+            : summary.includes(needle)
+              ? 3
+              : -1;
+    return rank < 0 ? [] : [{ brief, rank }];
+  });
+  ranked.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    const diff = (Date.parse(b.brief.at) || 0) - (Date.parse(a.brief.at) || 0);
+    return diff || b.brief.at.localeCompare(a.brief.at);
+  });
+  return ranked.slice(0, limit).map((entry) => entry.brief);
+}
+
 /** Case- and accent-insensitive comparison form. */
 function fold(text: string): string {
   return text.normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase();
@@ -90,10 +133,12 @@ function placementOrder(thread: MentionCandidate): number {
 /** A chip as it sits in the composer: `start..end` in the written text,
  * `shownStart..shownEnd` in the text the composer shows. */
 export interface ShownMention {
-  /** The thread's ID, or the file an attachment reference links. */
+  /** The thread's ID, the brief's ID, or the file an attachment reference links. */
   id: string;
   /** Set for a pasted or dropped file's reference (`attachmentReferences.ts`). */
   attachment?: true;
+  /** Set for a `[Title](brief:<id>)` reference. */
+  brief?: true;
   label: string;
   start: number;
   end: number;
@@ -102,21 +147,31 @@ export interface ShownMention {
 }
 
 /** What the composer shows for a written message: every thread link reads
- * as its `@label` and every attachment reference as the file's name, which
- * the composer draws as one chip. */
+ * as its `@label`, every brief link as its title, and every attachment
+ * reference as the file's name, which the composer draws as one chip. */
 export interface ComposerText {
   shown: string;
   mentions: ShownMention[];
 }
 
 const MENTION_LINK = /\[(@[^\]\n]*)\]\(thread:([\w-]+)\)/g;
+const BRIEF_LINK = /\[([^[\]\n]+)\]\(brief:([\w-]+)\)/g;
 
 export function composerText(text: string): ComposerText {
   const links = [
     ...[...text.matchAll(MENTION_LINK)].map((match) => ({
       id: match[2],
       label: match[1],
-      attachment: false,
+      attachment: false as const,
+      brief: false as const,
+      start: match.index,
+      end: match.index + match[0].length,
+    })),
+    ...[...text.matchAll(BRIEF_LINK)].map((match) => ({
+      id: match[2],
+      label: match[1],
+      attachment: false as const,
+      brief: true as const,
       start: match.index,
       end: match.index + match[0].length,
     })),
@@ -124,17 +179,19 @@ export function composerText(text: string): ComposerText {
       ...link,
       id: link.target,
       attachment: true as const,
+      brief: false as const,
     })),
   ].sort((a, b) => a.start - b.start);
   const mentions: ShownMention[] = [];
   let shown = '';
   let last = 0;
-  for (const { id, attachment, label, start, end } of links) {
+  for (const { id, attachment, brief, label, start, end } of links) {
     if (start < last) continue;
     shown += text.slice(last, start);
     mentions.push({
       id,
       ...(attachment && { attachment }),
+      ...(brief && { brief }),
       label,
       start,
       end,

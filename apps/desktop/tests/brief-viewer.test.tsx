@@ -1,0 +1,819 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { workflow } from '../src/api';
+import { findWarpCaptain } from '../src/BriefBar';
+import { resetBriefStateForTest } from '../src/briefState';
+import { createNavigation, NavigationContext } from '../src/navigation';
+import { patchBriefSummary } from '../src/planStore';
+import { useInsertRequests } from '../src/QuoteSelection';
+import { RecordPane } from '../src/RecordPane';
+import { defaultConfig, type Artifact, type Thread, type Warp } from '../src/types';
+import { emptyWorkspace, openTab } from '../src/workspace';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => vi.fn()) }));
+vi.mock('../src/compose', () => ({
+  useLaunchCommitted: () => true,
+  launchCommitted: () => Promise.resolve(),
+}));
+vi.mock('../src/PlanEditor', () => ({
+  default: ({ initialValue, onChange }: { initialValue: string; onChange(text: string): void }) => (
+    <textarea
+      aria-label="Brief source"
+      defaultValue={initialValue}
+      onChange={(event) => onChange(event.target.value)}
+    />
+  ),
+}));
+vi.mock('../src/api', () => ({
+  workflow: vi.fn(() => new Promise(() => {})),
+  act: vi.fn(() => new Promise(() => {})),
+  isLinkError: () => false,
+}));
+
+const warp: Warp = { id: 'w1', name: 'Devbox Infrastructure', color: 2 } as Warp;
+const chief: Thread = {
+  id: 'chief',
+  title: 'Chief of Staff',
+  cwd: '/repo',
+  model: '',
+  effort: '',
+  window: 0,
+  contextWindow: null,
+  instructions: '',
+  placement: 'active',
+  hold: '',
+  position: 0,
+  draft: '',
+  document: '',
+  scroll: 0,
+  status: 'idle',
+  unread: false,
+  untitled: false,
+  queuePaused: false,
+  warp: 'w1',
+};
+const worker: Thread = {
+  ...chief,
+  id: 'worker',
+  title: 'Kernel Bench',
+  position: 1,
+  reportsTo: 'chief',
+};
+
+const brief1: Artifact = {
+  id: 'brief-1',
+  threadId: 'worker',
+  kind: 'brief',
+  title: 'Morning brief',
+  summary: 'Latest numbers',
+  text: '# Morning\n\n| Col | Val |\n| --- | --- |\n| A | 1 |',
+  revision: 2,
+  at: '2026-12-04T18:05:00Z',
+  unread: true,
+  archived: false,
+};
+const brief2: Artifact = {
+  id: 'brief-2',
+  threadId: 'chief',
+  kind: 'brief',
+  title: 'Earlier brief',
+  summary: 'Prior hour',
+  text: '# Earlier',
+  revision: 1,
+  at: '2026-12-04T17:05:00Z',
+  unread: false,
+  archived: false,
+};
+const brief3: Artifact = {
+  id: 'brief-3',
+  threadId: 'chief',
+  kind: 'brief',
+  title: 'Oldest active brief',
+  summary: 'Baseline',
+  text: '# Oldest',
+  revision: 1,
+  at: '2026-12-04T16:05:00Z',
+  unread: true,
+  archived: false,
+};
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  localStorage.clear();
+  resetBriefStateForTest();
+  patchBriefSummary(brief1.id, { unread: true, archived: false });
+  patchBriefSummary(brief2.id, { unread: false, archived: false });
+  patchBriefSummary(brief3.id, { unread: true, archived: false });
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  container.remove();
+  vi.unstubAllGlobals();
+});
+
+function mockBriefWorkflow() {
+  vi.mocked(workflow).mockImplementation((_threadId, operation, input) => {
+    const id = (input as { id?: string } | undefined)?.id;
+    if (operation === 'plan' && id === brief1.id) return Promise.resolve({ ...brief1 });
+    if (operation === 'plan' && id === brief2.id) return Promise.resolve({ ...brief2 });
+    if (operation === 'plan' && id === brief3.id) return Promise.resolve({ ...brief3 });
+    if (operation === 'plans') {
+      return Promise.resolve({
+        plans: [brief1, brief2, brief3].map((b) => ({
+          id: b.id,
+          threadId: b.threadId,
+          kind: 'brief' as const,
+          title: b.title,
+          summary: b.summary,
+          revision: b.revision,
+          at: b.at,
+          unread: b.unread,
+          archived: b.archived,
+        })),
+      });
+    }
+    if (operation === 'set_brief_state') return Promise.resolve({});
+    return new Promise(() => {});
+  });
+}
+
+it('opens briefs in-place inside the Briefs tab (Gmail-style), supports icon actions, thread link without closing, move to new tab, and keyboard cycling', async () => {
+  const inserted: string[] = [];
+  function InsertSpy() {
+    useInsertRequests(chief.id, (text) => inserted.push(text));
+    return null;
+  }
+  mockBriefWorkflow();
+
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({
+      tabs: [{ id: 'briefs', kind: 'briefs' }],
+      active: 'briefs',
+      document: '',
+    }),
+  );
+
+  const history = createNavigation(
+    { thread: chief.id, document: { id: 'briefs', kind: 'briefs' } },
+    localStorage,
+  );
+  const openThreadKeepingBrief = vi.fn();
+  const revealChat = vi.fn();
+
+  await act(async () =>
+    root.render(
+      <NavigationContext.Provider value={{ history, entry: history.getState().current }}>
+        <InsertSpy />
+        <RecordPane
+          save={vi.fn()}
+          finish={vi.fn()}
+          actionsTarget={document.body as HTMLDivElement}
+          config={defaultConfig}
+          warps={[warp]}
+          threads={[chief, worker]}
+          reveal={() => {}}
+          takeover
+          showChat={revealChat}
+          revealChat={revealChat}
+          thread={chief}
+          openPalette={() => {}}
+          fail={() => {}}
+          select={() => {}}
+          openThreadKeepingBrief={openThreadKeepingBrief}
+          dates={{ from: '', to: '' }}
+          setDates={() => {}}
+        />
+      </NavigationContext.Provider>,
+    ),
+  );
+
+  // Clicking a brief row opens it IN-PLACE inside the Briefs tab (no new tab created)
+  // AND immediately exposes Preview / Edit / Live with explicit data-view-actions="shown".
+  expect(
+    container.querySelector('.workspace-document-actions')?.getAttribute('data-view-actions'),
+  ).toBeNull();
+  const firstRow = container.querySelector<HTMLElement>('.file-list-entry')!;
+  await act(async () => firstRow.click());
+  expect(container.querySelectorAll('.editor-tab')).toHaveLength(1);
+  expect(container.querySelectorAll('.editor-tab.brief-tab')).toHaveLength(0);
+  expect(
+    container.querySelector('.workspace-document-actions')?.getAttribute('data-view-actions'),
+  ).toBe('shown');
+  expect(
+    [...container.querySelectorAll('.document-view-actions button')].map((b) => b.textContent),
+  ).toEqual(['Preview', 'Live', 'Editor']);
+
+  // Opening an unread brief automatically marks it read.
+  expect(workflow).toHaveBeenCalledWith('worker', 'set_brief_state', {
+    id: brief1.id,
+    unread: false,
+  });
+
+  // BriefBar uses icons (no Mark unread, no r2/r3 revision badge) + Back to briefs + Move to new tab.
+  const bar = container.querySelector('.brief-bar')!;
+  expect(bar.querySelector('.warp-tag')?.textContent).toBe('Devbox Infrastructure');
+  expect(bar.querySelector('.brief-bar-position')?.textContent).toBe('1 / 3');
+  expect(bar.textContent).not.toContain('r2');
+  expect(bar.textContent).not.toContain('Mark unread');
+  expect(bar.querySelector('button[aria-label="Back to briefs"]')).not.toBeNull();
+  expect(bar.querySelector('button[aria-label="Link to chat"]')).not.toBeNull();
+  expect(bar.querySelector('button[aria-label="Archive"]')).not.toBeNull();
+  expect(bar.querySelector('button[aria-label="Move to new tab"]')).not.toBeNull();
+
+  // Clicking generating thread passes the open in-place brief tab so switching chat keeps the brief open.
+  act(() => bar.querySelector<HTMLButtonElement>('.brief-bar-owner')!.click());
+  expect(openThreadKeepingBrief).toHaveBeenCalledWith(
+    'worker',
+    expect.objectContaining({
+      id: 'briefs',
+      kind: 'briefs',
+      briefId: brief1.id,
+      briefThreadId: brief1.threadId,
+    }),
+  );
+
+  // Clicking Link to chat inserts `[Title](brief:<id>)` and reveals chat.
+  act(() => bar.querySelector<HTMLButtonElement>('button[aria-label="Link to chat"]')!.click());
+  expect(revealChat).toHaveBeenCalledTimes(1);
+  expect(inserted).toEqual([`[Morning brief](brief:${brief1.id})`]);
+
+  // Stepping Next stays inside the Briefs tab (no new tab created, replaces history entry).
+  const backCountBefore = history.getState().back.length;
+  await act(async () =>
+    bar.querySelector<HTMLButtonElement>('button[aria-label="Next brief"]')!.click(),
+  );
+  expect(container.querySelectorAll('.editor-tab')).toHaveLength(1);
+  expect(container.querySelector('.brief-bar-position')?.textContent).toBe('2 / 3');
+  expect(history.getState().back.length).toBe(backCountBefore);
+
+  // Keyboard `[` is ignored when a modal dialog is open or focus is outside the pane.
+  const dialog = document.createElement('dialog');
+  dialog.setAttribute('open', '');
+  document.body.append(dialog);
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '[', bubbles: true }));
+  });
+  expect(container.querySelector('.brief-bar-position')?.textContent).toBe('2 / 3');
+  dialog.remove();
+
+  const outsideButton = document.createElement('button');
+  document.body.append(outsideButton);
+  outsideButton.focus();
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '[', bubbles: true }));
+  });
+  expect(container.querySelector('.brief-bar-position')?.textContent).toBe('2 / 3');
+  outsideButton.remove();
+
+  // Keyboard `[` works (including Alt-composed `[` on European layouts) when pane is active.
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '[', altKey: true, bubbles: true }));
+  });
+  expect(container.querySelector('.brief-bar-position')?.textContent).toBe('1 / 3');
+
+  // Clicking Back to briefs returns straight to the Briefs list and keeps the tab titled "Briefs".
+  act(() =>
+    container
+      .querySelector<HTMLButtonElement>('.brief-bar button[aria-label="Back to briefs"]')!
+      .click(),
+  );
+  expect(container.querySelector('.brief-list:not([hidden])')).not.toBeNull();
+  expect(container.querySelector('.brief-bar')).toBeNull();
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
+
+  // Re-open in-place and click Move to new tab -> opens standalone tab, keeps Briefs tab titled "Briefs",
+  // and replaces the in-place history entry so Back returns to the list rather than reopening in-place.
+  await act(async () => container.querySelector<HTMLElement>('.file-list-entry')!.click());
+  const backLenBeforeMove = history.getState().back.length;
+  await act(async () =>
+    container
+      .querySelector<HTMLButtonElement>('.brief-bar button[aria-label="Move to new tab"]')!
+      .click(),
+  );
+  expect(document.getElementById(`tab-plan:${brief1.id}`)).not.toBeNull();
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
+  expect(history.getState().back.length).toBe(backLenBeforeMove);
+  // Standalone brief tab hides Back to briefs, Move to new tab, and Previous/Next cycling,
+  // exposes a "Go to Briefs" button, and makes the Warp badge clickable to open the Warp captain.
+  const standaloneBar = container.querySelector('.workspace-panel:not([hidden]) .brief-bar')!;
+  expect(standaloneBar.querySelector('button[aria-label="Back to briefs"]')).toBeNull();
+  expect(standaloneBar.querySelector('button[aria-label="Move to new tab"]')).toBeNull();
+  expect(standaloneBar.querySelector('button[aria-label="Previous brief"]')).toBeNull();
+  expect(standaloneBar.querySelector('button[aria-label="Next brief"]')).toBeNull();
+  expect(standaloneBar.querySelector('.brief-bar-position')).toBeNull();
+  expect(standaloneBar.querySelector('button[aria-label="Go to Briefs"]')).not.toBeNull();
+
+  // Keyboard `[` / `]` does NOT cycle a standalone specific brief tab.
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
+  });
+  expect(document.getElementById(`tab-plan:${brief1.id}`)?.getAttribute('aria-selected')).toBe(
+    'true',
+  );
+
+  // Clicking the Warp badge navigates to the warp's captain (Chief of Staff) while keeping the brief open.
+  openThreadKeepingBrief.mockClear();
+  act(() => standaloneBar.querySelector<HTMLButtonElement>('button.brief-bar-warp')!.click());
+  expect(openThreadKeepingBrief).toHaveBeenCalledWith(
+    'chief',
+    expect.objectContaining({ id: `plan:${brief1.id}`, kind: 'plan', artifactId: brief1.id }),
+  );
+
+  // Clicking "Go to Briefs" switches cleanly to the main Briefs tab.
+  act(() =>
+    standaloneBar.querySelector<HTMLButtonElement>('button[aria-label="Go to Briefs"]')!.click(),
+  );
+  expect(document.getElementById('tab-briefs')?.getAttribute('aria-selected')).toBe('true');
+  expect(container.querySelector('.brief-list:not([hidden])')).not.toBeNull();
+});
+
+it('resolves warp captain from structured thread graph (multi-hop chain, ignores retired/reviewers, no false positives)', () => {
+  const captain: Thread = {
+    ...chief,
+    id: 'cap',
+    title: 'Alpha Lead',
+    position: 2,
+    persistent: { tickSecs: 3600 },
+  };
+  const midLead: Thread = { ...chief, id: 'mid', title: 'Mid Lead', position: 0, parent: 'cap' };
+  const subWorker: Thread = {
+    ...chief,
+    id: 'sub',
+    title: 'Sub Worker',
+    position: 1,
+    reportsTo: 'mid',
+  };
+  const reviewer1: Thread = {
+    ...chief,
+    id: 'rev1',
+    title: 'Rev 1',
+    parent: 'mid',
+    placement: 'retired',
+    role: { kind: 'reviewer', author: 'mid' },
+  };
+  const reviewer2: Thread = {
+    ...chief,
+    id: 'rev2',
+    title: 'Rev 2',
+    parent: 'mid',
+    placement: 'retired',
+    role: { kind: 'reviewer', author: 'mid' },
+  };
+  const bystander: Thread = { ...chief, id: 'bys', title: 'Bystander', position: 1 };
+  const bystander2: Thread = { ...chief, id: 'bys2', title: 'Bystander 2', position: 0 };
+  const deletedLead: Thread = { ...chief, id: 'del', title: 'Deleted', position: 0, deleted: true };
+
+  // Multi-hop chain (sub -> mid -> cap) climbs to the in-warp root captain even when mid has more children/reviewers.
+  expect(
+    findWarpCaptain('w1', subWorker, [
+      midLead,
+      captain,
+      subWorker,
+      reviewer1,
+      reviewer2,
+      deletedLead,
+    ])?.id,
+  ).toBe('cap');
+  // From captain's own brief, in-warp root beats subordinate midLead despite midLead's reviewer children.
+  expect(
+    findWarpCaptain('w1', captain, [midLead, captain, subWorker, reviewer1, reviewer2, deletedLead])
+      ?.id,
+  ).toBe('cap');
+  // Without reportsTo/children, persistent/delegate thread beats non-standing lower-position thread.
+  expect(findWarpCaptain('w1', bystander, [bystander, captain, deletedLead])?.id).toBe('cap');
+  // Unrelated sibling threads with no structural leadership signal return undefined (no mislabeled captain).
+  expect(findWarpCaptain('w1', bystander, [bystander, bystander2])).toBeUndefined();
+});
+
+it('preserves originating filtered Briefs list state on Back and advances or returns to list on Archive', async () => {
+  mockBriefWorkflow();
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({
+      tabs: [{ id: 'briefs', kind: 'briefs' }],
+      active: 'briefs',
+      document: '',
+    }),
+  );
+
+  await act(async () =>
+    root.render(
+      <RecordPane
+        save={vi.fn()}
+        finish={vi.fn()}
+        actionsTarget={document.body as HTMLDivElement}
+        config={defaultConfig}
+        warps={[warp]}
+        threads={[chief, worker]}
+        reveal={() => {}}
+        thread={chief}
+        openPalette={() => {}}
+        fail={() => {}}
+        select={() => {}}
+        dates={{ from: '', to: '' }}
+        setDates={() => {}}
+      />,
+    ),
+  );
+
+  // Filter Briefs list to Unread only (brief1 and brief3, excluding read brief2).
+  const unreadFilter = [
+    ...container.querySelectorAll<HTMLButtonElement>('.brief-filters button'),
+  ].find((b) => b.textContent?.startsWith('Unread'))!;
+  act(() => unreadFilter.click());
+  const rows = [...container.querySelectorAll<HTMLElement>('.file-list-entry')];
+  expect(rows).toHaveLength(2);
+
+  // Open the first unread brief in-place -> pager reflects the 2-item Unread series.
+  await act(async () => rows[0].click());
+  expect(container.querySelector('.brief-bar-position')?.textContent).toBe('1 / 2');
+
+  // Archiving brief1 advances straight to brief3 (skipping already-read brief2).
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.brief-bar button[aria-label="Archive"]')!.click(),
+  );
+  expect(workflow).toHaveBeenCalledWith('worker', 'set_brief_state', {
+    id: brief1.id,
+    archived: true,
+  });
+  expect(container.querySelector('.brief-bar-owner')?.textContent).toContain('Chief of Staff');
+
+  // Archiving the last brief in the series returns cleanly to the Briefs list with Unread filter intact.
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.brief-bar button[aria-label="Archive"]')!.click(),
+  );
+  expect(container.querySelector('.brief-list:not([hidden])')).not.toBeNull();
+  const activeFilter = [
+    ...container.querySelectorAll<HTMLButtonElement>('.brief-filters button'),
+  ].find((b) => b.getAttribute('aria-pressed') === 'true');
+  expect(activeFilter?.textContent).toContain('Unread');
+});
+
+it('shows Back to briefs even when an in-place brief is unavailable, and keeps workspace/navigation keys distinct', async () => {
+  vi.mocked(workflow).mockImplementation((_threadId, operation) => {
+    if (operation === 'plan') return Promise.reject(new Error('Brief not found'));
+    if (operation === 'plans') return Promise.resolve({ plans: [] });
+    return Promise.resolve({});
+  });
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({
+      tabs: [{ id: 'briefs', kind: 'briefs', briefId: 'missing-brief', briefThreadId: chief.id }],
+      active: 'briefs',
+      document: '',
+    }),
+  );
+
+  await act(async () =>
+    root.render(
+      <RecordPane
+        save={vi.fn()}
+        finish={vi.fn()}
+        actionsTarget={document.body as HTMLDivElement}
+        config={defaultConfig}
+        warps={[warp]}
+        threads={[chief, worker]}
+        reveal={() => {}}
+        thread={chief}
+        openPalette={() => {}}
+        fail={() => {}}
+        select={() => {}}
+        dates={{ from: '', to: '' }}
+        setDates={() => {}}
+      />,
+    ),
+  );
+
+  const backButton = container.querySelector<HTMLButtonElement>(
+    '.brief-bar button[aria-label="Back to briefs"]',
+  );
+  expect(backButton).not.toBeNull();
+  act(() => backButton!.click());
+  expect(container.querySelector('.brief-list:not([hidden])')).not.toBeNull();
+
+  // Standalone unavailable brief tab also exposes "Go to Briefs".
+  await act(async () => root.unmount());
+  localStorage.clear();
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({
+      tabs: [
+        {
+          id: 'plan:missing-brief',
+          kind: 'plan',
+          artifactId: 'missing-brief',
+          threadId: chief.id,
+          artifactKind: 'brief',
+        },
+      ],
+      active: 'plan:missing-brief',
+      document: '',
+    }),
+  );
+  root = createRoot(container);
+  await act(async () =>
+    root.render(
+      <RecordPane
+        save={vi.fn()}
+        finish={vi.fn()}
+        actionsTarget={document.body as HTMLDivElement}
+        config={defaultConfig}
+        warps={[warp]}
+        threads={[chief, worker]}
+        reveal={() => {}}
+        thread={chief}
+        openPalette={() => {}}
+        fail={() => {}}
+        select={() => {}}
+        dates={{ from: '', to: '' }}
+        setDates={() => {}}
+      />,
+    ),
+  );
+  const goToBriefs = container.querySelector<HTMLButtonElement>(
+    '.brief-bar button[aria-label="Go to Briefs"]',
+  );
+  expect(goToBriefs).not.toBeNull();
+  act(() => goToBriefs!.click());
+  expect(document.getElementById('tab-briefs')?.getAttribute('aria-selected')).toBe('true');
+
+  // Verify openTab clears briefId on list return and navigation distinguishes list vs in-place brief.
+  const inPlace = openTab(emptyWorkspace, {
+    id: 'briefs',
+    kind: 'briefs',
+    briefId: 'b1',
+    briefThreadId: 'chief',
+  });
+  expect(inPlace.tabs[0]).toMatchObject({ kind: 'briefs', briefId: 'b1' });
+  const returned = openTab(inPlace, { id: 'briefs', kind: 'briefs' });
+  expect(returned.tabs[0]).toEqual({ id: 'briefs', kind: 'briefs' });
+  localStorage.clear();
+  const nav = createNavigation({ thread: 'chief', document: returned.tabs[0] }, localStorage);
+  nav.navigate({ thread: 'chief', document: inPlace.tabs[0] });
+  expect(nav.getState().back).toHaveLength(1);
+  expect(nav.go('back')).toBe(true);
+  expect(nav.getState().current.location.document).toEqual({ id: 'briefs', kind: 'briefs' });
+});
+
+it('opens a brief directly in a new standalone tab from the row Open in new tab icon', async () => {
+  mockBriefWorkflow();
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({
+      tabs: [{ id: 'briefs', kind: 'briefs' }],
+      active: 'briefs',
+      document: '',
+    }),
+  );
+
+  await act(async () =>
+    root.render(
+      <RecordPane
+        save={vi.fn()}
+        finish={vi.fn()}
+        actionsTarget={document.body as HTMLDivElement}
+        config={defaultConfig}
+        warps={[warp]}
+        threads={[chief, worker]}
+        reveal={() => {}}
+        thread={chief}
+        openPalette={() => {}}
+        fail={() => {}}
+        select={() => {}}
+        dates={{ from: '', to: '' }}
+        setDates={() => {}}
+      />,
+    ),
+  );
+
+  await act(async () =>
+    container
+      .querySelector<HTMLButtonElement>('button[aria-label="Open Morning brief in new tab"]')!
+      .click(),
+  );
+  expect(document.getElementById(`tab-plan:${brief1.id}`)).not.toBeNull();
+});
+
+it('preserves unsaved source-editor edits when clicking Move to new tab before the 250 ms draft timer fires', async () => {
+  vi.useFakeTimers();
+  try {
+    mockBriefWorkflow();
+    localStorage.setItem(
+      `river-pilot-workspace-${chief.id}`,
+      JSON.stringify({
+        tabs: [
+          { id: 'briefs', kind: 'briefs', briefId: brief1.id, briefThreadId: brief1.threadId },
+        ],
+        active: 'briefs',
+        document: '',
+      }),
+    );
+    // Start in editor mode for this brief so the title input is editable immediately.
+    const draftKey = `river-pilot-plan-draft-${brief1.threadId}-${brief1.id}`;
+    localStorage.setItem(`${draftKey}-view`, 'editor');
+
+    const actionsHost = document.createElement('div');
+    document.body.append(actionsHost);
+    try {
+      await act(async () =>
+        root.render(
+          <RecordPane
+            save={vi.fn()}
+            finish={vi.fn()}
+            actionsTarget={actionsHost}
+            config={defaultConfig}
+            warps={[warp]}
+            threads={[chief, worker]}
+            reveal={() => {}}
+            thread={chief}
+            openPalette={() => {}}
+            fail={() => {}}
+            select={() => {}}
+            dates={{ from: '', to: '' }}
+            setDates={() => {}}
+          />,
+        ),
+      );
+
+      const sourceInput = container.querySelector<HTMLTextAreaElement>(
+        'textarea[aria-label="Brief source"]',
+      )!;
+      expect(sourceInput.value).toContain('# Morning');
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      act(() => {
+        setter.call(sourceInput, '# Morning\n\nUnsaved edit before 250ms debounce');
+        sourceInput.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      // Do NOT advance timers: the 250 ms debounce has not fired yet.
+      expect(localStorage.getItem(draftKey)).toBeNull();
+
+      await act(async () =>
+        container
+          .querySelector<HTMLButtonElement>('.brief-bar button[aria-label="Move to new tab"]')!
+          .click(),
+      );
+
+      expect(document.getElementById(`tab-plan:${brief1.id}`)).not.toBeNull();
+      const movedInput = container.querySelector<HTMLTextAreaElement>(
+        '.workspace-panel:not([hidden]) textarea[aria-label="Brief source"]',
+      )!;
+      expect(movedInput.value).toBe('# Morning\n\nUnsaved edit before 250ms debounce');
+    } finally {
+      actionsHost.remove();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('keeps one synchronized draft when the same brief is open in both inline Briefs and a standalone tab across edit, switch, and save', async () => {
+  let savedText = brief1.text;
+  let savedRevision = brief1.revision;
+  vi.mocked(workflow).mockImplementation((_threadId, operation, input) => {
+    const payload = input as { id?: string; plan?: string; name?: string } | undefined;
+    if (operation === 'plan' && payload?.id === brief1.id) {
+      return Promise.resolve({ ...brief1, text: savedText, revision: savedRevision });
+    }
+    if (operation === 'plans') {
+      return Promise.resolve({
+        plans: [
+          {
+            id: brief1.id,
+            threadId: brief1.threadId,
+            kind: 'brief' as const,
+            title: brief1.title,
+            summary: brief1.summary,
+            revision: savedRevision,
+            at: brief1.at,
+            unread: false,
+            archived: false,
+          },
+        ],
+      });
+    }
+    if (operation === 'update_note') {
+      savedText = String(payload?.plan ?? savedText);
+      savedRevision += 1;
+      return Promise.resolve({ ...brief1, text: savedText, revision: savedRevision });
+    }
+    if (operation === 'set_brief_state') return Promise.resolve({});
+    return new Promise(() => {});
+  });
+
+  const draftKey = `river-pilot-plan-draft-${brief1.threadId}-${brief1.id}`;
+  localStorage.setItem(`${draftKey}-view`, 'editor');
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({
+      tabs: [
+        { id: 'briefs', kind: 'briefs', briefId: brief1.id, briefThreadId: brief1.threadId },
+        {
+          id: `plan:${brief1.id}`,
+          kind: 'plan',
+          artifactId: brief1.id,
+          threadId: brief1.threadId,
+          artifactKind: 'brief',
+        },
+      ],
+      active: 'briefs',
+      document: '',
+    }),
+  );
+
+  const actionsHost = document.createElement('div');
+  document.body.append(actionsHost);
+  try {
+    await act(async () =>
+      root.render(
+        <RecordPane
+          save={vi.fn()}
+          finish={vi.fn()}
+          actionsTarget={actionsHost}
+          config={defaultConfig}
+          warps={[warp]}
+          threads={[chief, worker]}
+          reveal={() => {}}
+          thread={chief}
+          openPalette={() => {}}
+          fail={() => {}}
+          select={() => {}}
+          dates={{ from: '', to: '' }}
+          setDates={() => {}}
+        />,
+      ),
+    );
+
+    // Only one PlanPane editor is mounted at a time even though both tabs hold brief1.
+    expect(container.querySelectorAll('textarea[aria-label="Brief source"]')).toHaveLength(1);
+
+    // Edit inline in Briefs tab (without waiting for the 250 ms timer).
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    const inlineInput = container.querySelector<HTMLTextAreaElement>(
+      '.workspace-panel:not([hidden]) textarea[aria-label="Brief source"]',
+    )!;
+    act(() => {
+      setter.call(inlineInput, '# Morning\n\nInline edit');
+      inlineInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    // Switch to the standalone tab: it immediately reflects the inline edit (no stale content).
+    await act(async () => {
+      document.getElementById(`tab-plan:${brief1.id}`)!.click();
+    });
+    expect(container.querySelectorAll('textarea[aria-label="Brief source"]')).toHaveLength(1);
+    const standaloneInput = container.querySelector<HTMLTextAreaElement>(
+      '.workspace-panel:not([hidden]) textarea[aria-label="Brief source"]',
+    )!;
+    expect(standaloneInput.value).toBe('# Morning\n\nInline edit');
+
+    // Append another edit in the standalone tab and save via Cmd+S.
+    act(() => {
+      setter.call(standaloneInput, '# Morning\n\nInline edit + standalone edit');
+      standaloneInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 's', metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    await vi.waitFor(() => {
+      expect(workflow).toHaveBeenCalledWith(
+        'worker',
+        'update_note',
+        expect.objectContaining({
+          id: brief1.id,
+          plan: '# Morning\n\nInline edit + standalone edit',
+        }),
+      );
+    });
+
+    // Switching back to the inline Briefs tab shows the saved combined text (no stale draft).
+    await act(async () => {
+      document.getElementById('tab-briefs')!.click();
+    });
+    const backInlineInput = container.querySelector<HTMLTextAreaElement>(
+      '.workspace-panel:not([hidden]) textarea[aria-label="Brief source"]',
+    )!;
+    expect(backInlineInput.value).toBe('# Morning\n\nInline edit + standalone edit');
+  } finally {
+    actionsHost.remove();
+  }
+});

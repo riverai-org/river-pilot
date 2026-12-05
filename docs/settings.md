@@ -26,7 +26,7 @@ after a rollback.
 | `worktree.toml`, `worktree-cleanup.toml` | Worktree setup timeout and merged-worktree cleanup ([Folders and worktrees](workspaces.md)) |
 | `web-search-mode.toml`, `web-search.toml` | Web search mode and Serper limits ([Web search](web-search.md)) |
 | `phones.toml` | Whether phones may connect, and where ([Phones](phones.md)) |
-| `telemetry.toml`, `updates.toml` | Your Privacy choices and automatic update checks ([Privacy](privacy.md), [Telemetry](telemetry.md)) |
+| `updates.toml` | Automatic update checks ([Privacy](privacy.md)) |
 | `send-after-turn.toml` | Send after the turn ([Using River Pilot](using-river-pilot.md#send-after-the-turn)) |
 | `chat.toml`, `chat-tables.toml`, `title-bar.toml` | Chat text size, full-width tables, the warp in the title bar ([Appearance](appearance.md), [Split view](using-river-pilot.md#split-view)) |
 | `status-bar.toml` | Which widgets the status bar shows, and where ([Appearance](appearance.md#status-bar-widgets)) |

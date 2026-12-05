@@ -9,7 +9,10 @@ use crate::{
     context::{Durable, RUNNING_PLACEHOLDER},
     coordinator::prompt_hashes,
     item::{Content, FunctionCall, Item, Message, ReasoningSource, Role},
-    responses::{Request, ResponsesClient, Routing, StreamEvent, Usage, starts_item},
+    responses::{
+        Request, ResponsesClient, Routing, StreamEvent, Usage, is_visible_added, is_visible_done,
+        starts_item,
+    },
 };
 
 pub const CLEAR_ABOVE_CHARS: usize = 500;
@@ -598,10 +601,15 @@ fn plan_with_request(
 pub struct SummaryCall {
     pub response_id: String,
     pub requested_at: SystemTime,
+    /// When the winning HTTP attempt was sent, excluding retry backoff.
+    pub attempt_requested_at: Option<SystemTime>,
     /// The provider's first stream event of the attempt that completed.
     pub started_at: Option<SystemTime>,
     pub first_item_at: Option<SystemTime>,
+    pub first_visible_at: Option<SystemTime>,
     pub completed_at: SystemTime,
+    /// Number of attempts made before this call succeeded (`>= 1`).
+    pub attempts: u32,
     pub usage: Usage,
     pub routing: Option<Routing>,
     pub request_hash: String,
@@ -666,13 +674,26 @@ pub async fn summarize(
     let requested_at = SystemTime::now();
     let (sink, mut events) = mpsc::channel(64);
     let watch = async {
-        let (mut routing, mut started_at, mut first_item_at) = (None, None, None);
+        let mut routing = None;
+        let mut attempt_requested_at = None;
+        let mut started_at = None;
+        let mut first_item_at = None;
+        let mut first_visible_at = None;
+        let mut attempts: u32 = 1;
         while let Some(event) = events.recv().await {
             match event {
-                StreamEvent::Answered(answered) => routing = Some(answered),
+                StreamEvent::Answered(mut answered) => {
+                    attempt_requested_at = answered.sent_at.take();
+                    attempts = attempts.saturating_add(std::mem::take(&mut answered.auth_resends));
+                    routing = Some(answered);
+                }
                 StreamEvent::Retry { discard: true, .. } => {
+                    routing = None;
+                    attempt_requested_at = None;
                     started_at = None;
                     first_item_at = None;
+                    first_visible_at = None;
+                    attempts = attempts.saturating_add(1);
                 }
                 StreamEvent::Raw(payload) => {
                     let now = SystemTime::now();
@@ -681,20 +702,44 @@ pub async fn summarize(
                         first_item_at.get_or_insert(now);
                     }
                 }
+                StreamEvent::TextDelta { delta, .. }
+                | StreamEvent::ArgumentsDelta { delta, .. }
+                    if !delta.is_empty() =>
+                {
+                    first_visible_at.get_or_insert_with(SystemTime::now);
+                }
+                StreamEvent::ItemAdded(item) if is_visible_added(&item) => {
+                    first_visible_at.get_or_insert_with(SystemTime::now);
+                }
+                StreamEvent::ItemDone(item) if is_visible_done(&item) => {
+                    first_visible_at.get_or_insert_with(SystemTime::now);
+                }
                 _ => {}
             }
         }
-        (routing, started_at, first_item_at)
+        (
+            routing,
+            attempt_requested_at,
+            started_at,
+            first_item_at,
+            first_visible_at,
+            attempts,
+        )
     };
-    let (completion, (routing, started_at, first_item_at)) =
-        tokio::join!(client.stream(&request, sink), watch);
+    let (
+        completion,
+        (routing, attempt_requested_at, started_at, first_item_at, first_visible_at, attempts),
+    ) = tokio::join!(client.stream(&request, sink), watch);
     let completion = completion?;
     let call = SummaryCall {
         response_id: completion.response_id.clone(),
         requested_at,
+        attempt_requested_at,
         started_at,
         first_item_at,
+        first_visible_at,
         completed_at: SystemTime::now(),
+        attempts,
         usage: completion.usage.clone(),
         routing,
         request_hash,
@@ -1413,5 +1458,126 @@ mod tests {
         );
         assert!(text.contains("user 3") && text.contains("user 4"), "{text}");
         assert_eq!(bound(history.clone(), u64::MAX), history);
+    }
+
+    #[tokio::test]
+    async fn summarize_records_first_visible_attempt_requested_at_and_retry_attempts() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        struct FakeClient(AtomicUsize);
+        impl ResponsesClient for FakeClient {
+            fn stream<'a>(
+                &'a self,
+                _request: &'a Request,
+                sink: crate::responses::EventSink,
+            ) -> Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<crate::responses::Completion>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                let call_no = self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    assert_eq!(call_no, 0);
+                    let first_sent = UNIX_EPOCH + Duration::from_secs(1_791_000_000);
+                    let retry_sent = UNIX_EPOCH + Duration::from_secs(1_791_000_030);
+                    let _ = sink
+                        .send(StreamEvent::Answered(
+                            Routing::default().with_sent_at(first_sent),
+                        ))
+                        .await;
+                    let _ = sink
+                        .send(StreamEvent::Raw(
+                            json!({"type": "response.output_item.added", "item": {"type": "reasoning"}}),
+                        ))
+                        .await;
+                    let _ = sink
+                        .send(StreamEvent::TextDelta {
+                            item_id: "m0".into(),
+                            delta: "discarded".into(),
+                        })
+                        .await;
+                    let _ = sink
+                        .send(StreamEvent::Retry {
+                            retry: None,
+                            discard: true,
+                        })
+                        .await;
+                    let _ = sink
+                        .send(StreamEvent::Answered(
+                            Routing {
+                                model: Some("m".into()),
+                                ..Routing::default()
+                            }
+                            .with_attempt(retry_sent, 1),
+                        ))
+                        .await;
+                    let _ = sink
+                        .send(StreamEvent::ItemAdded(Item::Other(
+                            json!({"type": "unknown_hidden_record"}),
+                        )))
+                        .await;
+                    let _ = sink
+                        .send(StreamEvent::Raw(
+                            json!({"type": "response.output_item.added", "item": {"type": "reasoning"}}),
+                        ))
+                        .await;
+                    let _ = sink
+                        .send(StreamEvent::ReasoningDelta {
+                            item_id: "r1".into(),
+                            delta: "thinking...".into(),
+                        })
+                        .await;
+                    let _ = sink
+                        .send(StreamEvent::TextDelta {
+                            item_id: "m1".into(),
+                            delta: "## Task\nDone.".into(),
+                        })
+                        .await;
+                    Ok(crate::responses::Completion {
+                        items: vec![assistant("## Task\nDone.")],
+                        usage: Usage {
+                            output_tokens: 12,
+                            ..Usage::default()
+                        },
+                        response_id: "resp_2".into(),
+                        truncated: false,
+                        paused: false,
+                    })
+                })
+            }
+        }
+
+        let client = FakeClient(AtomicUsize::new(0));
+        let summarized = summarize(
+            &client,
+            Summarize {
+                model: "m",
+                instructions: "",
+                tools: &[],
+                scratchpad: "",
+                input: &[Item::user_text("hi")],
+                thread: Some("t-1"),
+                previous_items: None,
+                web_search: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            summarized.call.attempt_requested_at,
+            Some(UNIX_EPOCH + Duration::from_secs(1_791_000_030))
+        );
+        // 1 initial + 1 discarded stream retry + 1 auth resend on the winning attempt.
+        assert_eq!(summarized.call.attempts, 3);
+        assert!(summarized.call.first_item_at.is_some());
+        assert!(summarized.call.first_visible_at.is_some());
+        assert!(summarized.call.first_visible_at >= summarized.call.first_item_at);
+        let routing = summarized.call.routing.as_ref().unwrap();
+        assert!(routing.sent_at.is_none());
+        assert_eq!(routing.auth_resends, 0);
     }
 }

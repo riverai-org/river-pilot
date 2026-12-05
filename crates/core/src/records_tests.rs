@@ -1759,6 +1759,8 @@ fn give_live_state(store: &mut Store, id: &str) -> Result<()> {
         reason: "outage".into(),
         unreachable_since: None,
         rate_limited_since: None,
+        provider: None,
+        busy_scope: None,
     });
     thread.nudge = Some(crate::model::Nudge {
         task: "Finish the task".into(),

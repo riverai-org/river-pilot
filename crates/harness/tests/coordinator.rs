@@ -167,6 +167,8 @@ impl ResponsesClient for Scripted {
                         reason: "connection closed".into(),
                         unreachable_since: None,
                         rate_limited_since: None,
+                        provider: None,
+                        busy_scope: None,
                     }),
                     discard: true,
                 })

@@ -155,8 +155,12 @@ pub struct Notice {
     /// providers (for example when a provider's quota or capacity is spent).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub open_providers: bool,
-    /// The sign-in account whose readiness supersedes this card
-    /// (`withdraw_account`).
+    /// Offers to check for a River Pilot update (for example when a provider
+    /// refuses an outdated client build with `client_required`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub open_update: bool,
+    /// The sign-in account or scoped account status key whose readiness or
+    /// recovery supersedes this card (`withdraw_account`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
 }
@@ -184,45 +188,65 @@ pub fn needs_you(core: &Core, title: &str, text: &str) {
 /// shown once, with the page this one links to. A readiness card tagged with
 /// `account` replaces any earlier readiness card for that same account so one
 /// account never shows conflicting cards.
-pub fn show(core: &Core, notice: Notice) {
-    let notices = {
-        let mut notices = core.state.notices.lock();
-        if let Some(account) = notice.account.as_deref() {
-            if let Some(shown) = notices
-                .iter_mut()
-                .find(|shown| shown.account.as_deref() == Some(account))
-            {
-                shown.title = notice.title;
-                shown.text = notice.text;
+/// Inserts or replaces `notice` inside an already-locked `notices` list.
+/// Account-tagged cards replace in place so each account has at most one card.
+pub(crate) fn insert_notice_locked(notices: &mut Vec<Notice>, notice: Notice) {
+    if let Some(account) = notice.account.as_deref() {
+        if let Some(shown) = notices
+            .iter_mut()
+            .find(|shown| shown.account.as_deref() == Some(account))
+        {
+            shown.title = notice.title;
+            shown.text = notice.text;
+            shown.url = notice.url;
+            shown.url_label = notice.url_label;
+            shown.sharing = notice.sharing;
+            shown.sign_in = notice.sign_in;
+            shown.open_providers = notice.open_providers;
+            shown.open_update = notice.open_update;
+        } else {
+            notices.push(notice);
+        }
+    } else {
+        match notices.iter_mut().find(|shown| {
+            shown.account.is_none()
+                && shown.title == notice.title
+                && shown.text == notice.text
+                && shown.sharing == notice.sharing
+                && shown.sign_in == notice.sign_in
+                && shown.open_providers == notice.open_providers
+                && shown.open_update == notice.open_update
+        }) {
+            Some(shown) => {
                 shown.url = notice.url;
                 shown.url_label = notice.url_label;
-                shown.sharing = notice.sharing;
-                shown.sign_in = notice.sign_in;
-                shown.open_providers = notice.open_providers;
-            } else {
-                notices.push(notice);
             }
-        } else {
-            match notices.iter_mut().find(|shown| {
-                shown.account.is_none()
-                    && shown.title == notice.title
-                    && shown.text == notice.text
-                    && shown.sharing == notice.sharing
-                    && shown.sign_in == notice.sign_in
-                    && shown.open_providers == notice.open_providers
-            }) {
-                Some(shown) => {
-                    shown.url = notice.url;
-                    shown.url_label = notice.url_label;
-                }
-                None => notices.push(notice),
-            }
+            None => notices.push(notice),
         }
-        notices.clone()
-    };
-    if let Err(error) = core.emit("river-pilot-notices", &notices) {
+    }
+}
+
+pub fn show(core: &Core, notice: Notice) {
+    {
+        let mut notices = core.state.notices.lock();
+        insert_notice_locked(&mut notices, notice);
+    }
+    emit_notices(core);
+}
+
+/// Emits the current `core.state.notices` snapshot serialized under
+/// `notices_publisher` so concurrent mutations never deliver a stale snapshot
+/// after a newer one, without holding `core.state.notices` across `core.emit`.
+pub(crate) fn emit_notices(core: &Core) {
+    if let Err(error) = try_emit_notices(core) {
         error!(error = format!("{error:#}"), "emitting Needs-you notices");
     }
+}
+
+fn try_emit_notices(core: &Core) -> Result<()> {
+    let _publishing = core.state.notices_publisher.lock();
+    let snapshot = core.state.notices.lock().clone();
+    core.emit("river-pilot-notices", &snapshot)
 }
 
 /// The one Needs-you card listing every file and folder River Pilot could not use.
@@ -307,34 +331,28 @@ pub fn list_startup_problem(
 
 /// Removes the Needs-you card titled `title`, if one is shown.
 pub fn withdraw(core: &Core, title: &str) {
-    let notices = {
+    {
         let mut notices = core.state.notices.lock();
         let before = notices.len();
         notices.retain(|notice| notice.title != title);
         if notices.len() == before {
             return;
         }
-        notices.clone()
-    };
-    if let Err(error) = core.emit("river-pilot-notices", &notices) {
-        error!(error = format!("{error:#}"), "emitting Needs-you notices");
     }
+    emit_notices(core);
 }
 
 /// Removes any Needs-you card waiting on `account`'s readiness, if one is shown.
 pub fn withdraw_account(core: &Core, account: &str) {
-    let notices = {
+    {
         let mut notices = core.state.notices.lock();
         let before = notices.len();
         notices.retain(|notice| notice.account.as_deref() != Some(account));
         if notices.len() == before {
             return;
         }
-        notices.clone()
-    };
-    if let Err(error) = core.emit("river-pilot-notices", &notices) {
-        error!(error = format!("{error:#}"), "emitting Needs-you notices");
     }
+    emit_notices(core);
 }
 
 /// Removes the Needs-you card `id`.
@@ -344,6 +362,6 @@ pub fn dismiss(core: &Core, id: &str) -> Result<Vec<Notice>> {
         notices.retain(|notice| notice.id != id);
         notices.clone()
     };
-    core.emit("river-pilot-notices", &notices)?;
+    try_emit_notices(core)?;
     Ok(notices)
 }

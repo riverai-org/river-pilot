@@ -1040,6 +1040,9 @@ impl Link {
     /// Whether the connected daemon listed `capability` in its hello;
     /// `None` until a daemon has said hello on this connection.
     pub fn capability(&self, capability: &str) -> Option<bool> {
+        if !self.connected() {
+            return None;
+        }
         match &*self.state.lock() {
             State::Connected {
                 daemon: Some(daemon),
@@ -2509,6 +2512,7 @@ impl Link {
         }
         if legacy || role == Role::Control {
             if legacy {
+                let _bulk = self.bulk.lock();
                 *self.data.capabilities.lock() = hello.capabilities.clone();
                 *self.data.writer.lock() = Some(writer.clone());
             }
@@ -2518,9 +2522,12 @@ impl Link {
                 self.data_up();
             }
         } else {
-            *half.capabilities.lock() =
-                self.effective_capabilities(&hello.capabilities, hello.shared);
-            *half.writer.lock() = Some(writer.clone());
+            {
+                let _bulk = self.bulk.lock();
+                *half.capabilities.lock() =
+                    self.effective_capabilities(&hello.capabilities, hello.shared);
+                *half.writer.lock() = Some(writer.clone());
+            }
             self.data_up();
             // Nothing of this end goes up to a shared daemon.
             if let Some(frames) = frames
@@ -2839,8 +2846,11 @@ impl Link {
             Role::Data => {
                 self.platform.keep_awake(false, false);
                 self.data_shared.store(false, Ordering::Release);
-                self.data.capabilities.lock().clear();
-                let waiting: Vec<_> = self.bulk.lock().drain().collect();
+                let waiting: Vec<_> = {
+                    let mut bulk = self.bulk.lock();
+                    self.data.capabilities.lock().clear();
+                    bulk.drain().collect()
+                };
                 for (_, reply) in waiting {
                     let _ = reply.send(Err(anyhow!(link_error(&format!(
                         "{} is migrating to River Pilot",
@@ -2887,8 +2897,11 @@ impl Link {
             Role::Data => {
                 self.platform.keep_awake(false, false);
                 self.data_shared.store(false, Ordering::Release);
-                self.data.capabilities.lock().clear();
-                let waiting: Vec<_> = self.bulk.lock().drain().collect();
+                let waiting: Vec<_> = {
+                    let mut bulk = self.bulk.lock();
+                    self.data.capabilities.lock().clear();
+                    bulk.drain().collect()
+                };
                 for (_, reply) in waiting {
                     let _ = reply.send(Err(anyhow!(link_error(&format!(
                         "River Pilot is not installed on {} yet",
@@ -2990,9 +3003,14 @@ impl Link {
                 // work; until then, release the window's sleep lock at once.
                 self.platform.keep_awake(false, false);
                 self.data_shared.store(false, Ordering::Release);
-                // The next daemon may be older: forget what this one did.
-                self.data.capabilities.lock().clear();
-                let waiting: Vec<_> = self.bulk.lock().drain().collect();
+                let waiting: Vec<_> = {
+                    let mut bulk = self.bulk.lock();
+                    // The next daemon may be older: forget what this one did,
+                    // serialized with `Link::call` so an in-flight call checking
+                    // capabilities against the prior writer never sees an empty set.
+                    self.data.capabilities.lock().clear();
+                    bulk.drain().collect()
+                };
                 for (_, reply) in waiting {
                     let _ = reply.send(Err(anyhow!(link_error(&format!(
                         "The data connection to {} dropped",
@@ -7523,6 +7541,44 @@ sleep 30
                 assert_eq!(own.requires(), None, "{method}");
             }
         }
+    }
+
+    #[test]
+    fn link_capability_is_unknown_while_disconnected_or_before_control_up() {
+        let link = link();
+        assert_eq!(link.capability(crate::link::REFRESH_MODELS), None);
+
+        // Between `control_opened` and `control_up`, `connected()` is true while
+        // `state` has not published `daemon.capabilities` yet: still unknown.
+        let (control, _sent) = writer();
+        let current = hello(&[
+            crate::session::HOSTS_CAPABILITY,
+            crate::link::REFRESH_MODELS,
+        ]);
+        link.control_opened(control, &current);
+        assert!(link.connected());
+        assert_eq!(link.capability(crate::link::REFRESH_MODELS), None);
+
+        // Once `control_up` publishes `State::Connected`, capability is known.
+        link.control_up(&current);
+        assert_eq!(link.capability(crate::link::REFRESH_MODELS), Some(true));
+
+        // On disconnect, capability returns to unknown (`None`), never `Some(false)`.
+        link.disconnected(
+            Role::Control,
+            "the connection ended with exit status: 0".into(),
+            1,
+            false,
+        );
+        assert!(!link.connected());
+        assert_eq!(link.capability(crate::link::REFRESH_MODELS), None);
+
+        // Reconnecting to an older daemon that truly omits the capability reports `Some(false)`.
+        let (control2, _sent2) = writer();
+        let older = hello(&[crate::session::HOSTS_CAPABILITY]);
+        link.control_opened(control2, &older);
+        link.control_up(&older);
+        assert_eq!(link.capability(crate::link::REFRESH_MODELS), Some(false));
     }
 
     /// A hub's window, whose focus the test sets.

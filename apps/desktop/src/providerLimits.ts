@@ -160,8 +160,11 @@ const listeners = new Set<() => void>();
 const byAccount = new Map<string, ProviderLimits>();
 /** Last ready `signIn` epoch seen per account (even when unmetered or transiently failing). */
 const seenSignIn = new Map<string, number>();
-/** Last seen local thread status and retry attempt so idle metadata edits never trigger refreshes. */
-const threadStates = new Map<string, { status: string; retryAttempt?: number }>();
+/** Last seen local thread status and retry state so idle metadata edits never trigger refreshes. */
+const threadStates = new Map<
+  string,
+  { status: string; retryAttempt?: number; rateLimited?: boolean }
+>();
 let loading: Promise<void> | undefined;
 let pendingAgain = false;
 let generation = 0;
@@ -427,6 +430,7 @@ function seedThreadStates() {
       threadStates.set(id, {
         status: thread.status,
         retryAttempt: thread.retry?.attempt,
+        rateLimited: !!thread.retry?.rateLimitedSince,
       });
     }
   }
@@ -454,14 +458,20 @@ function shouldRefreshFromRows(changes: Changes): boolean {
       if (!isLocalThread(thread)) continue;
       const prev = threadStates.get(thread.id);
       const retryAttempt = thread.retry?.attempt;
+      const rateLimitedRetry = !!thread.retry?.rateLimitedSince;
       if (
         (thread.status === 'failed' && prev?.status !== 'failed') ||
         (thread.status === 'idle' && prev !== undefined && prev.status !== 'idle') ||
-        (retryAttempt !== undefined && retryAttempt !== prev?.retryAttempt)
+        (retryAttempt !== undefined && retryAttempt !== prev?.retryAttempt && !rateLimitedRetry) ||
+        (prev?.rateLimited && !rateLimitedRetry && thread.status === 'running')
       ) {
         refresh = true;
       }
-      threadStates.set(thread.id, { status: thread.status, retryAttempt });
+      threadStates.set(thread.id, {
+        status: thread.status,
+        retryAttempt,
+        rateLimited: rateLimitedRetry,
+      });
     }
   }
   if (!refresh && changes.keys?.has('events')) {

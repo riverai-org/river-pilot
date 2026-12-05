@@ -4859,3 +4859,2320 @@ async fn availability_runs_healthy_listing_concurrently_with_stalled_recovery_wi
     task.abort();
     task2.abort();
 }
+
+#[tokio::test]
+async fn routed_client_stamps_group_provider_route_effort_and_sent_at_on_answered() {
+    use river_pilot_harness::{RouteKind, responses::StreamEvent};
+
+    struct OkAccount;
+    impl SessionAuth for OkAccount {
+        fn credentials<'a>(
+            &'a self,
+            _rejected: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<river_pilot_harness::SessionCredentials>> + Send + 'a>,
+        > {
+            Box::pin(async {
+                Ok(river_pilot_harness::SessionCredentials {
+                    access_token: "tok".into(),
+                    headers: Vec::new(),
+                })
+            })
+        }
+    }
+    impl Account for OkAccount {
+        fn ready(&self) -> bool {
+            true
+        }
+        fn label(&self) -> String {
+            "Hosted".into()
+        }
+    }
+
+    let server = ModelServer::serving(&[("m", "openai")]).await;
+    let mut openai = Provider::new(
+        "openai",
+        Api::Responses,
+        server.base_url.clone(),
+        Credential::None,
+    );
+    openai.name = "OpenAI".into();
+    openai.preset = "openai".into();
+    openai.dialect.efforts = vec!["low".into(), "xhigh".into()];
+
+    let mut anthropic = Provider::new(
+        "anthropic",
+        Api::Messages,
+        server.base_url.clone(),
+        Credential::None,
+    );
+    anthropic.name = "Anthropic".into();
+    anthropic.preset = "anthropic".into();
+    anthropic.dialect.efforts = vec!["low".into(), "high".into()];
+
+    let mut google = Provider::new(
+        "google",
+        Api::Interactions,
+        server.base_url.clone(),
+        Credential::None,
+    );
+    google.name = "Google".into();
+    google.preset = "google".into();
+    google.dialect.efforts = vec!["low".into(), "medium".into(), "high".into()];
+
+    let mut gateway = Provider::new(
+        "openrouter",
+        Api::Chat,
+        server.base_url.clone(),
+        Credential::None,
+    );
+    gateway.name = "OpenRouter".into();
+    gateway.preset = "openrouter".into();
+    gateway.dialect.efforts = vec!["low".into(), "medium".into()];
+
+    // Two providers sharing a preset and session account collapse under the lead's identity.
+    let mut lead = Provider::new(
+        "hosted-lead",
+        Api::Responses,
+        server.base_url.clone(),
+        Credential::Session("hosted-acct".into()),
+    );
+    lead.name = "Hosted".into();
+    lead.preset = "openrouter".into();
+    let mut sibling = Provider::new(
+        "hosted-messages",
+        Api::Messages,
+        server.base_url.clone(),
+        Credential::Session("hosted-acct".into()),
+    );
+    sibling.name = "Hosted · Messages".into();
+    sibling.preset = "openrouter".into();
+    sibling.dialect.efforts = vec!["medium".into()];
+
+    let (_root, core) = core_with(
+        config_with(vec![openai, anthropic, google, gateway, lead, sibling]),
+        None,
+    );
+    core.state
+        .catalog
+        .accounts
+        .register("hosted-acct", Arc::new(OkAccount));
+    let client = RoutedClient::new(core.clone());
+
+    for (
+        model_ref,
+        req_effort,
+        expected_provider,
+        expected_name,
+        expected_route,
+        expected_effort,
+    ) in [
+        (
+            "openai/m",
+            Some("xhigh"),
+            "openai",
+            "OpenAI",
+            RouteKind::Direct,
+            Some("xhigh"),
+        ),
+        (
+            "anthropic/m",
+            Some("high"),
+            "anthropic",
+            "Anthropic",
+            RouteKind::Direct,
+            Some("high"),
+        ),
+        (
+            "google/m",
+            Some("medium"),
+            "google",
+            "Google",
+            RouteKind::Direct,
+            Some("medium"),
+        ),
+        (
+            "openrouter/m",
+            Some("low"),
+            "openrouter",
+            "OpenRouter",
+            RouteKind::Gateway,
+            Some("low"),
+        ),
+        (
+            "hosted-messages/m",
+            Some("medium"),
+            "hosted-lead",
+            "Hosted",
+            RouteKind::Gateway,
+            Some("medium"),
+        ),
+    ] {
+        let request = Request {
+            model: model_ref.into(),
+            instructions: String::new(),
+            input: vec![river_pilot_harness::Item::user_text("ping")],
+            tools: Vec::new(),
+            effort: req_effort.map(str::to_owned),
+            thread: Some("t-route".into()),
+            tools_read_only: false,
+            web_search: None,
+        };
+        let (sink, mut events) = mpsc::channel(64);
+        let (result, answered) = tokio::join!(client.stream(&request, sink), async {
+            let mut answered = None;
+            while let Some(event) = events.recv().await {
+                if let StreamEvent::Answered(routing) = event {
+                    answered = Some(routing);
+                }
+            }
+            answered
+        });
+        result.unwrap();
+        let routing = answered.expect("StreamEvent::Answered emitted");
+        assert_eq!(
+            routing.provider.as_deref(),
+            Some(expected_provider),
+            "{model_ref}"
+        );
+        assert_eq!(
+            routing.provider_name.as_deref(),
+            Some(expected_name),
+            "{model_ref}"
+        );
+        assert_eq!(routing.route, Some(expected_route), "{model_ref}");
+        assert_eq!(routing.effort.as_deref(), expected_effort, "{model_ref}");
+        assert!(routing.sent_at.is_some(), "{model_ref}");
+    }
+}
+
+#[tokio::test]
+async fn service_paused_raises_paused_card_and_suppresses_parallel_hammering() {
+    let all = Coexisting::new(false).await;
+    let hosted_name = all.hosted.preset.name.clone();
+    let account = all.hosted.preset.sign_in.clone();
+    let key = session_scope_key(&account);
+    all.core.state.catalog.set_backoff(
+        &key,
+        Arc::new(SharedBackoff::with_timings(
+            Duration::from_millis(120),
+            Duration::from_millis(10),
+        )),
+    );
+    let client_a = RoutedClient::new(all.core.clone());
+    let client_b = RoutedClient::new(all.core.clone());
+
+    all.hosted.service.lock().inference_answer = Some((
+        503,
+        Vec::new(),
+        json!({"error": {
+            "code": "service_paused",
+            "message": "Hosted free tier is temporarily paused. Try again later, or add your own provider in Settings meanwhile.",
+            "retryable": false,
+            "retry_after_seconds": null,
+        }}),
+    ));
+
+    // First thread hits `503 service_paused`: tried once, clear message + Needs-you card.
+    let before = all.hosted.service.lock().inference.len();
+    let error = turn(&client_a, &all.hosted_model()).await.unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        matches!(
+            error.downcast_ref::<RequestError>(),
+            Some(RequestError::Paused { .. })
+        ),
+        "{error:#}"
+    );
+    assert!(
+        text.starts_with(&format!("{hosted_name} inference is paused.")),
+        "{text}"
+    );
+    assert_eq!(all.hosted.service.lock().inference.len(), before + 1);
+
+    let notices = all.core.state.notices.lock().clone();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0].title,
+        format!("{hosted_name} inference is paused")
+    );
+    assert!(
+        notices[0].text.contains("temporarily paused"),
+        "{notices:?}"
+    );
+    assert!(notices[0].open_providers);
+
+    // Second thread (separate RoutedClient) on the same account fails fast via
+    // shared pause cooldown with zero additional HTTP calls and no duplicate card.
+    let second = turn(&client_b, &all.hosted_model()).await.unwrap_err();
+    assert!(
+        matches!(
+            second.downcast_ref::<RequestError>(),
+            Some(RequestError::Paused { .. })
+        ),
+        "{second:#}"
+    );
+    assert!(
+        format!("{second:#}").starts_with(&format!("{hosted_name} inference is paused.")),
+        "{second:#}"
+    );
+    assert_eq!(
+        all.hosted.service.lock().inference.len(),
+        before + 1,
+        "shared pause cooldown suppressed sibling thread without hitting the server"
+    );
+    assert_eq!(all.core.state.notices.lock().len(), 1);
+
+    // Once the pause lifts and the cooldown expires, a successful request
+    // withdraws the Needs-you pause card automatically.
+    all.hosted.service.lock().inference_answer = None;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    turn(&client_a, &all.hosted_model()).await.unwrap();
+    assert!(
+        all.core.state.notices.lock().is_empty(),
+        "pause card withdrawn once inference succeeds"
+    );
+}
+
+#[tokio::test]
+async fn blocked_and_unknown_403_refusals_point_at_support_without_retrying() {
+    let all = Coexisting::new(false).await;
+    let hosted_name = all.hosted.preset.name.clone();
+    let client = RoutedClient::new(all.core.clone());
+
+    let expected_account_tag = format!("status:{}", all.hosted.preset.sign_in);
+    let before = all.hosted.service.lock().inference.len();
+    all.hosted.service.lock().inference_answer = Some((
+        403,
+        Vec::new(),
+        json!({"error": {
+            "code": "blocked",
+            "message": "This account is blocked.",
+            "retryable": false,
+        }}),
+    ));
+    let err = turn(&client, &all.hosted_model()).await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<RequestError>(),
+        Some(RequestError::Refused { code, .. }) if code == "blocked"
+    ));
+    let notices = all.core.state.notices.lock().clone();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0].title,
+        format!("Your {hosted_name} account is blocked")
+    );
+    assert!(notices[0].text.contains("support"), "{notices:?}");
+    assert_eq!(
+        notices[0].account.as_deref(),
+        Some(expected_account_tag.as_str())
+    );
+
+    all.hosted.service.lock().inference_answer = Some((
+        403,
+        Vec::new(),
+        json!({"error": {
+            "code": "custom_denied",
+            "message": "Access from this network is restricted.",
+            "retryable": false,
+        }}),
+    ));
+    let err = turn(&client, &all.hosted_model()).await.unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<RequestError>(),
+        Some(RequestError::Refused { code, .. }) if code == "custom_denied"
+    ));
+
+    // Neither was retried (1 HTTP request each), and the second refusal
+    // replaced the first in place via `Notice.account` (strictly 1 card/account).
+    assert_eq!(all.hosted.service.lock().inference.len(), before + 2);
+    let notices = all.core.state.notices.lock().clone();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0].title,
+        format!("{hosted_name} refused the request")
+    );
+    assert!(
+        notices[0]
+            .text
+            .contains("Access from this network is restricted."),
+        "{notices:?}"
+    );
+    assert!(notices[0].text.contains("support"), "{notices:?}");
+    assert_eq!(
+        notices[0].account.as_deref(),
+        Some(expected_account_tag.as_str())
+    );
+
+    // Withdrawn automatically via `withdraw_account` once a request succeeds.
+    all.hosted.service.lock().inference_answer = None;
+    turn(&client, &all.hosted_model()).await.unwrap();
+    assert!(all.core.state.notices.lock().is_empty());
+}
+
+#[tokio::test]
+async fn client_required_403_is_non_retryable_raises_single_update_card_and_withdraws_on_recovery()
+{
+    let all = Coexisting::new(false).await;
+    let hosted_name = all.hosted.preset.name.clone();
+    let client_a = RoutedClient::new(all.core.clone());
+    let client_b = RoutedClient::new(all.core.clone());
+
+    let before = all.hosted.service.lock().inference.len();
+    all.hosted.service.lock().inference_answer = Some((
+        403,
+        Vec::new(),
+        json!({"error": {
+            "code": "client_required",
+            "message": "This client build is not accepted.",
+            "retryable": false,
+        }}),
+    ));
+
+    let err_a = turn(&client_a, &all.hosted_model()).await.unwrap_err();
+    let err_b = turn(&client_b, &all.hosted_model()).await.unwrap_err();
+    for err in [&err_a, &err_b] {
+        assert!(
+            matches!(
+                err.downcast_ref::<RequestError>(),
+                Some(RequestError::Refused { code, .. }) if code == "client_required"
+            ),
+            "{err:#}"
+        );
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&format!(
+                "This River Pilot build isn't accepted by {hosted_name}; update River Pilot."
+            )),
+            "{text}"
+        );
+    }
+    // Neither call was retried (1 HTTP request per client).
+    assert_eq!(all.hosted.service.lock().inference.len(), before + 2);
+
+    // Strictly ONE account-level card with `openUpdate: true` across both threads.
+    let notices = all.core.state.notices.lock().clone();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0].title,
+        format!("Update River Pilot to use {hosted_name}")
+    );
+    assert!(
+        notices[0].text.contains("Update River Pilot"),
+        "{notices:?}"
+    );
+    assert!(notices[0].open_update);
+    assert_eq!(
+        serde_json::to_value(&notices[0]).unwrap()["openUpdate"],
+        true
+    );
+
+    // Withdrawn automatically once a request succeeds.
+    all.hosted.service.lock().inference_answer = None;
+    turn(&client_a, &all.hosted_model()).await.unwrap();
+    assert!(all.core.state.notices.lock().is_empty());
+}
+
+#[tokio::test]
+async fn shared_account_backoff_coordinates_across_clients_and_isolates_sign_in_epochs() {
+    let all = Coexisting::new(false).await;
+    let account = all.hosted.preset.sign_in.clone();
+    let key = session_scope_key(&account);
+    let shared = Arc::new(SharedBackoff::with_timings(
+        Duration::from_secs(30),
+        Duration::from_millis(20),
+    ));
+    all.core.state.catalog.set_backoff(&key, shared.clone());
+
+    // Put the signed-in account into a short busy window; a RoutedClient
+    // hitting it must wait out the shared gate and emit provider + Account scope.
+    let _ = shared.record_rate_limit(
+        0,
+        Some(Duration::from_millis(120)),
+        Duration::from_millis(20),
+        river_pilot_harness::BusyScope::Account,
+        "account busy".into(),
+    );
+    let client = RoutedClient::new(all.core.clone());
+    let started = Instant::now();
+    let (sink, mut rx) = mpsc::channel(64);
+    let req = Request {
+        model: all.hosted_model(),
+        instructions: String::new(),
+        input: vec![river_pilot_harness::Item::user_text("hi")],
+        tools: vec![],
+        effort: None,
+        thread: None,
+        tools_read_only: false,
+        web_search: None,
+    };
+    let (res, events) = tokio::join!(client.stream(&req, sink), async {
+        let mut seen = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            seen.push(ev);
+        }
+        seen
+    });
+    res.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(110));
+    let retry_event = events.iter().find_map(|ev| match ev {
+        river_pilot_harness::responses::StreamEvent::Retry {
+            retry: Some(retry), ..
+        } => Some(retry),
+        _ => None,
+    });
+    let retry = retry_event.expect("emitted shared backoff retry event");
+    assert_eq!(
+        retry.provider.as_deref(),
+        Some(all.hosted.preset.name.as_str())
+    );
+    assert_eq!(
+        retry.busy_scope,
+        Some(river_pilot_harness::BusyScope::Account)
+    );
+    assert!(retry.rate_limited_since.is_some());
+
+    // An explicit credential change bumps the epoch, replaces the backoff gate
+    // with a fresh unpaused one, and withdraws any status notice atomically.
+    shared.record_paused("paused".into());
+    let (epoch_before, gate_before) = all.core.state.catalog.account_epoch_and_backoff(&key);
+    assert!(gate_before.is_paused());
+    let epoch_after = credential_changed(&all.core, &account);
+    assert_eq!(epoch_after, epoch_before + 1);
+    let (cur_epoch, next_gate) = all.core.state.catalog.account_epoch_and_backoff(&key);
+    assert_eq!(cur_epoch, epoch_after);
+    assert!(!next_gate.is_paused());
+    assert!(!Arc::ptr_eq(&gate_before, &next_gate));
+
+    // Read-only busy check must not allocate entries for unknown keys.
+    let unknown_key = session_scope_key("never-configured-account");
+    assert!(!all.core.state.catalog.is_backoff_busy(&unknown_key));
+    assert!(
+        !all.core
+            .state
+            .catalog
+            .account_epochs
+            .lock()
+            .contains_key(&unknown_key)
+    );
+
+    // Mid-backoff account switch (sign-out + sign into a new account bumping
+    // the explicit epoch) pins active retries to their original epoch so a
+    // sleeping retry fails instead of sending the new account's token under the
+    // old epoch's SharedBackoff, while a subsequent turn uses the new gate.
+    let all = Coexisting::new(false).await;
+    let account = all.hosted.preset.sign_in.clone();
+    let session = all.core.state.sign_ins.get(&account).unwrap();
+    let key = session_scope_key(&account);
+    let shared = Arc::new(SharedBackoff::with_timings(
+        Duration::from_secs(30),
+        Duration::from_millis(10),
+    ));
+    all.core.state.catalog.set_backoff(&key, shared.clone());
+    let epoch_before_switch = all.core.state.catalog.current_epoch(&key);
+    let client = RoutedClient::new(all.core.clone());
+    let model = all.hosted_model();
+    turn(&client, &model).await.unwrap();
+    let _ = shared.record_rate_limit(
+        0,
+        Some(Duration::from_millis(350)),
+        Duration::from_millis(10),
+        river_pilot_harness::BusyScope::Account,
+        "busy before account switch".into(),
+    );
+    let before_hits = all.hosted.service.lock().inference.len();
+    let (sink, mut rx) = mpsc::channel(32);
+    let req = Request {
+        model: model.clone(),
+        instructions: String::new(),
+        input: vec![river_pilot_harness::Item::user_text("hi")],
+        tools: vec![],
+        effort: None,
+        thread: None,
+        tools_read_only: false,
+        web_search: None,
+    };
+    let in_flight = tokio::spawn(async move { (client.stream(&req, sink).await, client) });
+    let entered_backoff = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(ev) = rx.recv().await {
+            if matches!(
+                ev,
+                river_pilot_harness::responses::StreamEvent::Retry { retry: Some(_), .. }
+            ) {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(entered_backoff, "in_flight entered shared backoff");
+    session.sign_out().await.unwrap();
+    crate::first_run_tests::sign_in_with(&all.hosted, &session).await;
+    assert!(all.core.state.catalog.current_epoch(&key) > epoch_before_switch);
+    let (res, client) = in_flight.await.unwrap();
+    let err = res.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("sign-in changed"),
+        "expected epoch-pin failure after account switch mid-backoff: {err:#}"
+    );
+    assert_eq!(
+        all.hosted.service.lock().inference.len(),
+        before_hits,
+        "stale retry after account switch must not send the new account's token"
+    );
+    turn(&client, &model).await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_in_flight_success_does_not_withdraw_newer_pause_or_refusal_card() {
+    use axum::{Router, body::Body, http::StatusCode, response::Response, routing::post};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{Barrier, Notify};
+
+    let paused = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Notify::new());
+    let app = Router::new().route(
+        "/v1/responses",
+        post({
+            let paused = paused.clone();
+            let entered = entered.clone();
+            let release = release.clone();
+            move || {
+                let paused = paused.clone();
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    if paused.load(Ordering::SeqCst) {
+                        return Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"error": {
+                                    "code": "service_paused",
+                                    "message": "Paused meanwhile.",
+                                    "retryable": false,
+                                }})
+                                .to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    let stream = futures_util::stream::unfold(
+                        (0u8, Some((entered, release))),
+                        move |(step, ctx)| async move {
+                            match step {
+                                0 => Some((
+                                    Ok::<_, std::io::Error>(
+                                        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[]}}\n\n"
+                                            .to_owned(),
+                                    ),
+                                    (1, ctx),
+                                )),
+                                1 => {
+                                    let (entered, release) = ctx.unwrap();
+                                    entered.wait().await;
+                                    release.notified().await;
+                                    Some((
+                                        Ok(concat!(
+                                            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n",
+                                            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"m1\",\"usage\":{\"total_tokens\":1}}}\n\n"
+                                        )
+                                        .to_owned()),
+                                        (2, None),
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        },
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut provider = Provider::new(
+        "hosted",
+        Api::Responses,
+        base_url,
+        river_pilot_harness::Credential::Token("key".into()),
+    );
+    provider.name = "Hosted".into();
+    let root = tempfile::tempdir().unwrap();
+    let core = core_in(root.path(), config_with(vec![provider]), None);
+    core.state.catalog.set_backoff(
+        "provider:hosted",
+        Arc::new(SharedBackoff::with_timings(
+            Duration::from_millis(120),
+            Duration::from_millis(10),
+        )),
+    );
+
+    // 1. Stream A opens in generation 0 and stays open on the server.
+    let client_a = RoutedClient::new(core.clone());
+    let task_a = tokio::spawn(async move { turn(&client_a, "hosted/m").await });
+    entered.wait().await;
+
+    // 2. Service pauses; Stream B hits `503 service_paused`, bumping generation
+    //    and showing the Needs-you pause card.
+    paused.store(true, Ordering::SeqCst);
+    let client_b = RoutedClient::new(core.clone());
+    let err_b = turn(&client_b, "hosted/m").await.unwrap_err();
+    assert!(matches!(
+        err_b.downcast_ref::<RequestError>(),
+        Some(RequestError::Paused { .. })
+    ));
+    assert_eq!(core.state.notices.lock().len(), 1);
+    assert_eq!(
+        core.state.notices.lock()[0].title,
+        "Hosted inference is paused"
+    );
+
+    // 3. Pre-existing Stream A now finishes `Ok`: it MUST NOT withdraw the live
+    //    pause card created after it began.
+    release.notify_one();
+    task_a.await.unwrap().unwrap();
+    assert_eq!(
+        core.state.notices.lock().len(),
+        1,
+        "stale in-flight success must not withdraw a newer pause notice"
+    );
+
+    // 4. After pause lifts and cooldown elapses, a new request completes and
+    //    withdraws the pause card automatically.
+    paused.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let client_c = RoutedClient::new(core.clone());
+    let task_c = tokio::spawn(async move { turn(&client_c, "hosted/m").await });
+    entered.wait().await;
+    release.notify_one();
+    task_c.await.unwrap().unwrap();
+    assert!(
+        core.state.notices.lock().is_empty(),
+        "post-recovery success withdraws the pause card"
+    );
+}
+
+#[tokio::test]
+async fn stream_from_previous_sign_in_epoch_does_not_withdraw_new_account_notice() {
+    use axum::{Router, body::Body, http::StatusCode, response::Response, routing::post};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::{Barrier, watch};
+
+    let blocked = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(Barrier::new(2));
+    let (release_tx, release_rx) = watch::channel(false);
+    let app = Router::new().route(
+        "/v1/responses",
+        post({
+            let blocked = blocked.clone();
+            let entered = entered.clone();
+            let release_rx = release_rx.clone();
+            move || {
+                let blocked = blocked.clone();
+                let entered = entered.clone();
+                let release_rx = release_rx.clone();
+                async move {
+                    if blocked.load(Ordering::SeqCst) {
+                        return Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"error": {
+                                    "code": "blocked",
+                                    "message": "New account is blocked.",
+                                    "retryable": false,
+                                }})
+                                .to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    let stream = futures_util::stream::unfold(
+                        (0u8, Some((entered, release_rx))),
+                        move |(step, ctx)| async move {
+                            match step {
+                                0 => Some((
+                                    Ok::<_, std::io::Error>(
+                                        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[]}}\n\n"
+                                            .to_owned(),
+                                    ),
+                                    (1, ctx),
+                                )),
+                                1 => {
+                                    let (entered, mut release_rx) = ctx.unwrap();
+                                    entered.wait().await;
+                                    let _ = release_rx.wait_for(|released| *released).await;
+                                    Some((
+                                        Ok(concat!(
+                                            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n",
+                                            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"m1\",\"usage\":{\"total_tokens\":1}}}\n\n"
+                                        )
+                                        .to_owned()),
+                                        (2, None),
+                                    ))
+                                }
+                                _ => None,
+                            }
+                        },
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let held_base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // Set up a signed-in OAuth account whose Responses provider points at our
+    // held mock server so stream A stays open across an account switch.
+    let all = Coexisting::new(false).await;
+    let hosted_name = all.hosted.preset.name.clone();
+    let account = all.hosted.preset.sign_in.clone();
+    let model = all.hosted_model();
+    let hosted_responses_id = model.split_once('/').unwrap().0.to_owned();
+    {
+        let mut config = all.core.state.config.lock();
+        let provider = config
+            .providers
+            .iter_mut()
+            .find(|p| p.id == hosted_responses_id)
+            .unwrap();
+        provider.base_url = held_base_url;
+    }
+
+    // 1. Stream A opens on sign-in epoch 1 and stays open on the server.
+    let client_a = RoutedClient::new(all.core.clone());
+    let model_a = model.clone();
+    let task_a = tokio::spawn(async move { turn(&client_a, &model_a).await });
+    entered.wait().await;
+
+    // 2. User switches to a new sign-in (epoch 2), and the new account gets `403 blocked`.
+    let session = all.core.state.sign_ins.get(&account).unwrap();
+    let epoch1 = session.epoch();
+    session.sign_out().await.unwrap();
+    crate::first_run_tests::sign_in_with(&all.hosted, &session).await;
+    assert!(session.epoch() > epoch1);
+    blocked.store(true, Ordering::SeqCst);
+    let client_b = RoutedClient::new(all.core.clone());
+    let err_b = turn(&client_b, &model).await.unwrap_err();
+    assert!(matches!(
+        err_b.downcast_ref::<RequestError>(),
+        Some(RequestError::Refused { code, .. }) if code == "blocked"
+    ));
+    assert_eq!(all.core.state.notices.lock().len(), 1);
+    assert_eq!(
+        all.core.state.notices.lock()[0].title,
+        format!("Your {hosted_name} account is blocked")
+    );
+
+    // 3. Stream A (opened on epoch 1) now finishes `Ok`: it MUST NOT withdraw
+    //    epoch 2's active blocked notice even though epoch 1's own backoff gate
+    //    never recorded a refusal.
+    let _ = release_tx.send(true);
+    task_a.await.unwrap().unwrap();
+    assert_eq!(
+        all.core.state.notices.lock().len(),
+        1,
+        "completion from a previous sign-in epoch must not withdraw the current account's notice"
+    );
+
+    // 4. Once epoch 2 itself recovers and completes a request, epoch 2 withdraws the card.
+    blocked.store(false, Ordering::SeqCst);
+    let client_c = RoutedClient::new(all.core.clone());
+    let model_c = model.clone();
+    let task_c = tokio::spawn(async move { turn(&client_c, &model_c).await });
+    entered.wait().await;
+    task_c.await.unwrap().unwrap();
+    assert!(
+        all.core.state.notices.lock().is_empty(),
+        "current sign-in epoch success withdraws its own notice"
+    );
+}
+
+#[tokio::test]
+async fn explicit_epoch_stale_refusal_after_key_replacement_does_not_publish() {
+    use axum::{
+        Router,
+        body::Body,
+        http::{HeaderMap, StatusCode},
+        response::Response,
+        routing::post,
+    };
+    use tokio::sync::Notify;
+
+    struct MemorySecrets(Mutex<std::collections::BTreeMap<String, String>>);
+    impl crate::api_keys::Secrets for MemorySecrets {
+        fn save(&self, account: &str, key: &str) -> Result<()> {
+            self.0.lock().insert(account.to_owned(), key.to_owned());
+            Ok(())
+        }
+        fn read(&self, account: &str) -> Result<String> {
+            self.0
+                .lock()
+                .get(account)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing key"))
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            self.0.lock().remove(account);
+            Ok(())
+        }
+    }
+
+    let first_entered = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let app = Router::new().route(
+        "/v1/responses",
+        post({
+            let first_entered = first_entered.clone();
+            let release_first = release_first.clone();
+            move |headers: HeaderMap| {
+                let first_entered = first_entered.clone();
+                let release_first = release_first.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer key-a" {
+                        first_entered.notify_one();
+                        release_first.notified().await;
+                        return Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"error": {
+                                    "code": "blocked",
+                                    "message": "Key A is blocked.",
+                                    "retryable": false,
+                                }})
+                                .to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(concat!(
+                            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"m1\",\"usage\":{\"total_tokens\":1}}}\n\n"
+                        )))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    let secrets = Arc::new(MemorySecrets(Mutex::new(std::collections::BTreeMap::new())));
+    let core = core_in(root.path(), config_with(Vec::new()), None);
+    let patch_provider = |token: &str| {
+        json!({
+            "providers": [{
+                "id": "keyed",
+                "name": "Keyed",
+                "api": "responses",
+                "baseUrl": base_url,
+                "credential": format!("token:{token}"),
+            }]
+        })
+    };
+
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        patch_provider("key-a"),
+    )
+    .unwrap();
+    let account = crate::api_keys::account_for(&config_path, "keyed");
+    let scope_key = session_scope_key(&account);
+    let epoch_a = core.state.catalog.current_epoch(&scope_key);
+    let client_a = RoutedClient::new(core.clone());
+    let in_flight_a = tokio::spawn(async move { turn(&client_a, "keyed/m").await });
+    first_entered.notified().await;
+
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        patch_provider("key-b"),
+    )
+    .unwrap();
+    assert_eq!(core.state.catalog.current_epoch(&scope_key), epoch_a + 1);
+
+    release_first.notify_one();
+    let err = in_flight_a.await.unwrap().unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<RequestError>(),
+        Some(RequestError::Refused { code, .. }) if code == "blocked"
+    ));
+    assert!(
+        core.state.notices.lock().is_empty(),
+        "stale refusal from key A after replacement with key B must not publish a card"
+    );
+
+    let client_b = RoutedClient::new(core.clone());
+    turn(&client_b, "keyed/m").await.unwrap();
+    assert!(core.state.notices.lock().is_empty());
+}
+
+#[tokio::test]
+async fn explicit_epoch_stale_success_does_not_withdraw_new_card_and_never_reads_secrets_under_lock()
+ {
+    use axum::{
+        Router,
+        body::Body,
+        http::{HeaderMap, StatusCode},
+        response::Response,
+        routing::post,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct GuardedSecrets {
+        core: Core,
+        values: Mutex<std::collections::BTreeMap<String, String>>,
+        reads: AtomicUsize,
+    }
+    impl crate::api_keys::Secrets for GuardedSecrets {
+        fn save(&self, account: &str, key: &str) -> Result<()> {
+            assert!(
+                self.core.state.notices.try_lock().is_some(),
+                "secret save must never run under core.state.notices"
+            );
+            assert!(
+                self.core.state.catalog.account_epochs.try_lock().is_some(),
+                "secret save must never run under account_epochs"
+            );
+            self.values
+                .lock()
+                .insert(account.to_owned(), key.to_owned());
+            Ok(())
+        }
+        fn read(&self, account: &str) -> Result<String> {
+            assert!(
+                self.core.state.notices.try_lock().is_some(),
+                "secret read must never run under core.state.notices"
+            );
+            assert!(
+                self.core.state.catalog.account_epochs.try_lock().is_some(),
+                "secret read must never run under account_epochs"
+            );
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.values
+                .lock()
+                .get(account)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing key"))
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            self.values.lock().remove(account);
+            Ok(())
+        }
+    }
+
+    let first_entered = Arc::new(Notify::new());
+    let release_first = Arc::new(Notify::new());
+    let app = Router::new().route(
+        "/v1/responses",
+        post({
+            let first_entered = first_entered.clone();
+            let release_first = release_first.clone();
+            move |headers: HeaderMap| {
+                let first_entered = first_entered.clone();
+                let release_first = release_first.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer key-a" {
+                        first_entered.notify_one();
+                        release_first.notified().await;
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(concat!(
+                                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n",
+                                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"m1\",\"usage\":{\"total_tokens\":1}}}\n\n"
+                            )))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"error": {
+                                "code": "blocked",
+                                "message": "Key B is blocked.",
+                                "retryable": false,
+                            }})
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    let core = core_in(root.path(), config_with(Vec::new()), None);
+    let secrets = Arc::new(GuardedSecrets {
+        core: core.clone(),
+        values: Mutex::new(std::collections::BTreeMap::new()),
+        reads: AtomicUsize::new(0),
+    });
+    let patch_provider = |token: &str| {
+        json!({
+            "providers": [{
+                "id": "keyed",
+                "name": "Keyed",
+                "api": "responses",
+                "baseUrl": base_url,
+                "credential": format!("token:{token}"),
+            }]
+        })
+    };
+
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        patch_provider("key-a"),
+    )
+    .unwrap();
+    let client_a = RoutedClient::new(core.clone());
+    let in_flight_a = tokio::spawn(async move { turn(&client_a, "keyed/m").await });
+    first_entered.notified().await;
+
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        patch_provider("key-b"),
+    )
+    .unwrap();
+    let client_b = RoutedClient::new(core.clone());
+    let _ = turn(&client_b, "keyed/m").await.unwrap_err();
+    let notices_before = core.state.notices.lock().clone();
+    assert_eq!(notices_before.len(), 1);
+    assert!(notices_before[0].text.contains("Key B is blocked."));
+
+    let reads_before_completion = secrets.reads.load(Ordering::SeqCst);
+    release_first.notify_one();
+    in_flight_a.await.unwrap().unwrap();
+    assert_eq!(
+        secrets.reads.load(Ordering::SeqCst),
+        reads_before_completion,
+        "post-success withdrawal must never read secrets"
+    );
+    let remaining = core.state.notices.lock().clone();
+    assert_eq!(remaining.len(), 1);
+    assert!(remaining[0].text.contains("Key B is blocked."));
+}
+
+#[tokio::test]
+async fn explicit_epoch_cold_start_delayed_secret_read_never_poisons_replacement_key() {
+    use axum::{
+        Router,
+        body::Body,
+        http::{HeaderMap, StatusCode},
+        response::Response,
+        routing::post,
+    };
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    struct StagedColdStartSecrets {
+        core: Core,
+        values: Mutex<std::collections::BTreeMap<String, String>>,
+        hold_first_pinned_read: AtomicBool,
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+    impl crate::api_keys::Secrets for StagedColdStartSecrets {
+        fn save(&self, account: &str, key: &str) -> Result<()> {
+            self.values
+                .lock()
+                .insert(account.to_owned(), key.to_owned());
+            Ok(())
+        }
+        fn read(&self, account: &str) -> Result<String> {
+            assert!(self.core.state.notices.try_lock().is_some());
+            assert!(self.core.state.catalog.account_epochs.try_lock().is_some());
+            let value = self
+                .values
+                .lock()
+                .get(account)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing key"))?;
+            if value == "key-a" && self.hold_first_pinned_read.swap(false, Ordering::SeqCst) {
+                self.entered.wait();
+                self.release.wait();
+            }
+            Ok(value)
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            self.values.lock().remove(account);
+            Ok(())
+        }
+    }
+
+    let key_a_hits = Arc::new(AtomicUsize::new(0));
+    let app = Router::new().route(
+        "/v1/responses",
+        post({
+            let key_a_hits = key_a_hits.clone();
+            move |headers: HeaderMap| {
+                let key_a_hits = key_a_hits.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer key-a" {
+                        key_a_hits.fetch_add(1, Ordering::SeqCst);
+                        return Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"error": {
+                                    "code": "blocked",
+                                    "message": "Key A is blocked.",
+                                    "retryable": false,
+                                }})
+                                .to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"error": {
+                                "code": "service_paused",
+                                "message": "Key B paused.",
+                                "retryable": false,
+                            }})
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    let core = core_in(root.path(), config_with(Vec::new()), None);
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let secrets = Arc::new(StagedColdStartSecrets {
+        core: core.clone(),
+        values: Mutex::new(std::collections::BTreeMap::new()),
+        hold_first_pinned_read: AtomicBool::new(false),
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let patch_provider = |token: &str| {
+        json!({
+            "providers": [{
+                "id": "keyed",
+                "name": "Keyed",
+                "api": "responses",
+                "baseUrl": base_url,
+                "credential": format!("token:{token}"),
+            }]
+        })
+    };
+
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        patch_provider("key-a"),
+    )
+    .unwrap();
+    let account = crate::api_keys::account_for(&config_path, "keyed");
+    let scope_key = session_scope_key(&account);
+    let epoch_a = core.state.catalog.current_epoch(&scope_key);
+
+    let route = Route {
+        provider: core.state.config.lock().providers[0].clone(),
+        model: "m".into(),
+        owned_by: None,
+        dialect: river_pilot_harness::dialect::Dialect::default(),
+    };
+    let client_a = RoutedClient::new(core.clone());
+    secrets.hold_first_pinned_read.store(true, Ordering::SeqCst);
+    let delayed = std::thread::spawn(move || client_a.client_for(route, "keyed/m").unwrap());
+    entered.wait();
+
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        patch_provider("key-b"),
+    )
+    .unwrap();
+    let (epoch_b, gate_b) = core.state.catalog.account_epoch_and_backoff(&scope_key);
+    assert_eq!(epoch_b, epoch_a + 1);
+    let client_b = RoutedClient::new(core.clone());
+    let _ = turn(&client_b, "keyed/m").await.unwrap_err();
+    assert!(gate_b.is_paused());
+    assert_eq!(core.state.notices.lock().len(), 1);
+    assert_eq!(
+        core.state.notices.lock()[0].title,
+        "Keyed inference is paused"
+    );
+
+    release.wait();
+    let resolved_a = delayed.join().unwrap();
+    assert_eq!(resolved_a.epoch, epoch_a);
+    let (cur_epoch, cur_gate) = core.state.catalog.account_epoch_and_backoff(&scope_key);
+    assert_eq!(cur_epoch, epoch_b);
+    assert!(Arc::ptr_eq(&cur_gate, &gate_b));
+    assert!(cur_gate.is_paused());
+
+    let (sink, _rx) = mpsc::channel(8);
+    let req = Request {
+        model: "m".into(),
+        instructions: String::new(),
+        input: vec![river_pilot_harness::Item::user_text("hi")],
+        tools: vec![],
+        effort: None,
+        thread: None,
+        tools_read_only: false,
+        web_search: None,
+    };
+    let err = resolved_a.client.stream(&req, sink).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("sign-in changed"),
+        "cold-start stale client must stop at EpochSession without sending key A: {err:#}"
+    );
+    assert_eq!(key_a_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(core.state.notices.lock().len(), 1);
+    assert_eq!(
+        core.state.notices.lock()[0].title,
+        "Keyed inference is paused"
+    );
+}
+
+#[tokio::test]
+async fn explicit_epoch_sign_out_clears_cards_and_late_refusal_does_not_restore_one() {
+    use tokio::sync::Notify;
+
+    let all = Coexisting::new(false).await;
+    let account = all.hosted.preset.sign_in.clone();
+    let session = all.core.state.sign_ins.get(&account).unwrap();
+    let scope_key = session_scope_key(&account);
+    let notice_tag = status_notice_account_for(&account);
+
+    crate::errors::show(
+        &all.core,
+        crate::errors::Notice {
+            open_providers: true,
+            account: Some(notice_tag.clone()),
+            ..crate::errors::Notice::new("Hosted inference is paused", "Paused.")
+        },
+    );
+    assert_eq!(all.core.state.notices.lock().len(), 1);
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let app = axum::Router::new().route(
+        "/v1/responses",
+        axum::routing::post({
+            let entered = entered.clone();
+            let release = release.clone();
+            move || {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    axum::response::Response::builder()
+                        .status(axum::http::StatusCode::FORBIDDEN)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            json!({"error": {
+                                "code": "blocked",
+                                "message": "Late refusal after sign-out.",
+                                "retryable": false,
+                            }})
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    {
+        let mut config = all.core.state.config.lock();
+        for p in &mut config.providers {
+            if p.account() == Some(account.as_str()) {
+                p.base_url = slow_url.clone();
+            }
+        }
+    }
+
+    let epoch_before = all.core.state.catalog.current_epoch(&scope_key);
+    let client = RoutedClient::new(all.core.clone());
+    let model = all.hosted_model();
+    let in_flight = tokio::spawn(async move { turn(&client, &model).await });
+    entered.notified().await;
+
+    session.sign_out().await.unwrap();
+    assert!(all.core.state.catalog.current_epoch(&scope_key) > epoch_before);
+    assert!(
+        all.core.state.notices.lock().is_empty(),
+        "sign-out must clear existing status notice immediately"
+    );
+
+    release.notify_one();
+    let err = in_flight.await.unwrap().unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<RequestError>(),
+        Some(RequestError::Refused { code, .. }) if code == "blocked"
+    ));
+    assert!(
+        all.core.state.notices.lock().is_empty(),
+        "late refusal finishing after sign-out must not restore a status card"
+    );
+}
+
+#[tokio::test]
+async fn explicit_epoch_api_key_a_b_a_revert_and_recovery_work_cleanly() {
+    use axum::{
+        Router,
+        body::Body,
+        http::{HeaderMap, StatusCode},
+        response::Response,
+        routing::post,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MemorySecrets(Mutex<std::collections::BTreeMap<String, String>>);
+    impl crate::api_keys::Secrets for MemorySecrets {
+        fn save(&self, account: &str, key: &str) -> Result<()> {
+            self.0.lock().insert(account.to_owned(), key.to_owned());
+            Ok(())
+        }
+        fn read(&self, account: &str) -> Result<String> {
+            self.0
+                .lock()
+                .get(account)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing key"))
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            self.0.lock().remove(account);
+            Ok(())
+        }
+    }
+
+    let key_a_unblocked = Arc::new(AtomicBool::new(false));
+    let app = Router::new().route(
+        "/v1/responses",
+        post({
+            let key_a_unblocked = key_a_unblocked.clone();
+            move |headers: HeaderMap| {
+                let key_a_unblocked = key_a_unblocked.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer key-b"
+                        || (auth == "Bearer key-a" && !key_a_unblocked.load(Ordering::SeqCst))
+                    {
+                        return Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .header("content-type", "application/json")
+                            .body(Body::from(
+                                json!({"error": {
+                                    "code": "blocked",
+                                    "message": format!("{auth} blocked."),
+                                    "retryable": false,
+                                }})
+                                .to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(concat!(
+                            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"m1\",\"usage\":{\"total_tokens\":1}}}\n\n"
+                        )))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    let secrets = Arc::new(MemorySecrets(Mutex::new(std::collections::BTreeMap::new())));
+    let core = core_in(root.path(), config_with(Vec::new()), None);
+    let patch_provider = |token: &str| {
+        json!({
+            "providers": [{
+                "id": "keyed",
+                "name": "Keyed",
+                "api": "responses",
+                "baseUrl": base_url,
+                "credential": format!("token:{token}"),
+            }]
+        })
+    };
+
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        patch_provider("key-a"),
+    )
+    .unwrap();
+    let account = crate::api_keys::account_for(&config_path, "keyed");
+    let scope_key = session_scope_key(&account);
+    let epoch_1 = core.state.catalog.current_epoch(&scope_key);
+    let client = RoutedClient::new(core.clone());
+    let _ = turn(&client, "keyed/m").await.unwrap_err();
+    assert_eq!(core.state.notices.lock().len(), 1);
+    assert!(
+        core.state.notices.lock()[0]
+            .text
+            .contains("Bearer key-a blocked.")
+    );
+
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        patch_provider("key-b"),
+    )
+    .unwrap();
+    let epoch_2 = core.state.catalog.current_epoch(&scope_key);
+    assert_eq!(epoch_2, epoch_1 + 1);
+    assert!(core.state.notices.lock().is_empty());
+    let _ = turn(&client, "keyed/m").await.unwrap_err();
+    assert_eq!(core.state.notices.lock().len(), 1);
+    assert!(
+        core.state.notices.lock()[0]
+            .text
+            .contains("Bearer key-b blocked.")
+    );
+
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        patch_provider("key-a"),
+    )
+    .unwrap();
+    let epoch_3 = core.state.catalog.current_epoch(&scope_key);
+    assert_eq!(epoch_3, epoch_2 + 1);
+    assert!(core.state.notices.lock().is_empty());
+
+    let _ = turn(&client, "keyed/m").await.unwrap_err();
+    assert_eq!(core.state.notices.lock().len(), 1);
+    key_a_unblocked.store(true, Ordering::SeqCst);
+    turn(&client, "keyed/m").await.unwrap();
+    assert!(
+        core.state.notices.lock().is_empty(),
+        "reverted key A must still auto-withdraw its status card on recovery"
+    );
+}
+
+#[tokio::test]
+async fn pinned_epoch_session_preserves_conversation_headers_and_rejected() {
+    use axum::{Router, body::Body, http::HeaderMap, response::Response, routing::post};
+
+    struct HeaderPinnedAuth;
+    impl SessionAuth for HeaderPinnedAuth {
+        fn credentials<'a>(
+            &'a self,
+            _rejected: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<river_pilot_harness::SessionCredentials>> {
+            Box::pin(async {
+                Ok(river_pilot_harness::SessionCredentials {
+                    access_token: "tok".into(),
+                    headers: Vec::new(),
+                })
+            })
+        }
+        fn conversation_headers(&self, key: &str) -> Vec<(String, String)> {
+            vec![
+                ("session-id".to_owned(), key.to_owned()),
+                ("thread-id".to_owned(), key.to_owned()),
+            ]
+        }
+    }
+
+    struct PinningHeaderAccount;
+    impl SessionAuth for PinningHeaderAccount {
+        fn credentials<'a>(
+            &'a self,
+            rejected: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<river_pilot_harness::SessionCredentials>> {
+            HeaderPinnedAuth.credentials(rejected)
+        }
+        fn conversation_headers(&self, key: &str) -> Vec<(String, String)> {
+            HeaderPinnedAuth.conversation_headers(key)
+        }
+    }
+    impl Account for PinningHeaderAccount {
+        fn ready(&self) -> bool {
+            true
+        }
+        fn signed_in(&self) -> bool {
+            true
+        }
+        fn label(&self) -> String {
+            "Pinning".into()
+        }
+        fn pins(&self) -> bool {
+            true
+        }
+        fn pinned(self: Arc<Self>) -> Option<(Arc<dyn SessionAuth>, String)> {
+            Some((Arc::new(HeaderPinnedAuth), "1:acct".into()))
+        }
+    }
+
+    let seen_headers = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+    let app = Router::new().route(
+        "/v1/responses",
+        post({
+            let seen_headers = seen_headers.clone();
+            move |headers: HeaderMap| {
+                let seen_headers = seen_headers.clone();
+                async move {
+                    let s = headers
+                        .get("session-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let t = headers
+                        .get("thread-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    seen_headers.lock().push((s, t));
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(concat!(
+                            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"m1\",\"usage\":{\"total_tokens\":1}}}\n\n"
+                        )))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut provider = Provider::new(
+        "pinned-hdr",
+        Api::Responses,
+        base_url,
+        Credential::Session("pinned-hdr".into()),
+    );
+    provider.name = "Pinning".into();
+    let (_root, core) = core_with(config_with(vec![provider]), None);
+    core.state
+        .catalog
+        .accounts
+        .register("pinned-hdr", Arc::new(PinningHeaderAccount));
+    let client = RoutedClient::new(core.clone());
+
+    let (sink, _rx) = mpsc::channel(16);
+    let req = Request {
+        model: "pinned-hdr/m".into(),
+        instructions: String::new(),
+        input: vec![river_pilot_harness::Item::user_text("hi")],
+        tools: vec![],
+        effort: None,
+        thread: Some("thread-cache-key".into()),
+        tools_read_only: false,
+        web_search: None,
+    };
+    client.stream(&req, sink).await.unwrap();
+    assert_eq!(
+        seen_headers.lock().as_slice(),
+        &[(
+            Some("thread-cache-key".to_owned()),
+            Some("thread-cache-key".to_owned()),
+        )],
+        "EpochSession wrapping account.pinned() must preserve session-id/thread-id routing headers"
+    );
+
+    // Also verify ChatGPT's real `PinnedAuth` preserves `session-id` / `thread-id`
+    // headers when built with `river_pilot_chatgpt_sign_in`.
+    #[cfg(river_pilot_chatgpt_sign_in)]
+    {
+        core.state
+            .chatgpt
+            .replace_test_account("acct-1", "chatgpt-token");
+        let pinned = Account::pinned(core.state.chatgpt.clone()).expect("pinned chatgpt auth");
+        assert_eq!(
+            pinned.0.conversation_headers("k1"),
+            vec![
+                ("session-id".to_owned(), "k1".to_owned()),
+                ("thread-id".to_owned(), "k1".to_owned()),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_epoch_monotonic_source_revision_ignores_out_of_order_callback() {
+    let (_root, core) = core_with(config_with(Vec::new()), None);
+    let account = "oauth-test";
+    let scope_key = session_scope_key(account);
+    let notice_tag = status_notice_account_for(account);
+
+    // Advance account to generation 2 and seed an active pause gate + status card.
+    sync_session_source(&core, account, || SourceRevision {
+        generation: 2,
+        signed_in: true,
+        requires_reauth: false,
+        account_id: Some("acct-2".into()),
+    });
+    let (epoch_2, gate_2) = core.state.catalog.account_epoch_and_backoff(&scope_key);
+    let pause_gen = gate_2.record_paused("Active pause on gen 2.".into());
+    show_status_notice_for_epoch(
+        &core,
+        &scope_key,
+        epoch_2,
+        Some((&gate_2, Some(pause_gen))),
+        crate::errors::Notice {
+            open_providers: true,
+            account: Some(notice_tag.clone()),
+            ..crate::errors::Notice::new("Hosted inference is paused", "Active pause on gen 2.")
+        },
+    );
+    assert_eq!(core.state.notices.lock().len(), 1);
+
+    // Delayed out-of-order callback carrying generation 1 (older than 2) must
+    // be ignored: epoch, active gate, and status card all stay intact.
+    sync_session_source(&core, account, || SourceRevision {
+        generation: 1,
+        signed_in: true,
+        requires_reauth: false,
+        account_id: Some("acct-1".into()),
+    });
+    let (epoch_after_stale, gate_after_stale) =
+        core.state.catalog.account_epoch_and_backoff(&scope_key);
+    assert_eq!(epoch_after_stale, epoch_2);
+    assert!(Arc::ptr_eq(&gate_after_stale, &gate_2));
+    assert!(gate_after_stale.is_paused());
+    assert_eq!(core.state.notices.lock().len(), 1);
+
+    // Duplicate callback with the same generation & state is also a no-op.
+    sync_session_source(&core, account, || SourceRevision {
+        generation: 2,
+        signed_in: true,
+        requires_reauth: false,
+        account_id: Some("acct-2".into()),
+    });
+    let (epoch_after_dup, gate_after_dup) =
+        core.state.catalog.account_epoch_and_backoff(&scope_key);
+    assert_eq!(epoch_after_dup, epoch_2);
+    assert!(Arc::ptr_eq(&gate_after_dup, &gate_2));
+    assert_eq!(core.state.notices.lock().len(), 1);
+
+    // Same-generation `requires_reauth` transition still advances epoch & resets state.
+    sync_session_source(&core, account, || SourceRevision {
+        generation: 2,
+        signed_in: true,
+        requires_reauth: true,
+        account_id: Some("acct-2".into()),
+    });
+    let (epoch_after_reauth, gate_after_reauth) =
+        core.state.catalog.account_epoch_and_backoff(&scope_key);
+    assert_eq!(epoch_after_reauth, epoch_2 + 1);
+    assert!(!Arc::ptr_eq(&gate_after_reauth, &gate_2));
+    assert!(core.state.notices.lock().is_empty());
+}
+
+#[tokio::test]
+async fn explicit_epoch_standalone_route_re_resolves_before_binding_new_epoch() {
+    use axum::{Router, body::Body, http::StatusCode, response::Response, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let app_a = Router::new().route(
+        "/v1/responses",
+        post({
+            let hits_a = hits_a.clone();
+            move || {
+                let hits_a = hits_a.clone();
+                async move {
+                    hits_a.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"error": {
+                                "code": "service_paused",
+                                "message": "Endpoint A paused.",
+                                "retryable": false,
+                            }})
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url_a = format!("http://{}/v1", listener_a.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener_a, app_a).await.unwrap() });
+    let server_b = ModelServer::serving(&[("m", "openai")]).await;
+
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    let mut provider_a = Provider::new("custom", Api::Responses, url_a.clone(), Credential::None);
+    provider_a.name = "Custom".into();
+    let core = core_in(root.path(), config_with(vec![provider_a.clone()]), None);
+    let stale_route_a = Route {
+        provider: provider_a,
+        model: "m".into(),
+        owned_by: None,
+        dialect: river_pilot_harness::dialect::Dialect::default(),
+    };
+
+    // Endpoint changes from A to B in settings BEFORE `client_for` runs on the
+    // stale route captured for A.
+    crate::config::patch_at(
+        &core,
+        &config_path,
+        json!({
+            "providers": [{
+                "id": "custom",
+                "name": "Custom",
+                "api": "responses",
+                "baseUrl": server_b.base_url,
+                "credential": "none",
+            }]
+        }),
+    )
+    .unwrap();
+    let (epoch_b, gate_b) = core
+        .state
+        .catalog
+        .account_epoch_and_backoff("provider:custom");
+
+    // `client_for` must detect the stale standalone route, re-resolve it to
+    // live endpoint B, and bind B (never A) to `epoch_b` / `gate_b`.
+    let client = RoutedClient::new(core.clone());
+    let resolved = client.client_for(stale_route_a, "custom/m").unwrap();
+    assert_eq!(resolved.route.provider.base_url, server_b.base_url);
+    assert_eq!(resolved.epoch, epoch_b);
+    assert!(Arc::ptr_eq(&resolved.backoff, &gate_b));
+
+    let (sink, _rx) = mpsc::channel(16);
+    let req = Request {
+        model: "m".into(),
+        instructions: String::new(),
+        input: vec![river_pilot_harness::Item::user_text("hi")],
+        tools: vec![],
+        effort: None,
+        thread: None,
+        tools_read_only: false,
+        web_search: None,
+    };
+    resolved.client.stream(&req, sink).await.unwrap();
+    assert_eq!(
+        hits_a.load(Ordering::SeqCst),
+        0,
+        "stale standalone route must never hit the replaced endpoint A"
+    );
+    assert!(!gate_b.is_paused());
+    assert!(core.state.notices.lock().is_empty());
+}
+
+#[tokio::test]
+async fn explicit_epoch_recovered_refusal_does_not_publish_late_card() {
+    let (_root, core) = core_with(config_with(Vec::new()), None);
+    let scope_key = session_scope_key("hosted");
+    let notice_tag = status_notice_account_for("hosted");
+    let (epoch, backoff) = core.state.catalog.account_epoch_and_backoff(&scope_key);
+
+    // 1. Request A records a refusal (`blocked`) on `backoff`, obtaining `refusal_gen_a`.
+    let refusal_gen_a = backoff.record_refusal();
+    assert!(backoff.is_refusal_current(refusal_gen_a));
+
+    // 2. Before Request A reaches `show_status_notice_for_epoch`, Request B starts
+    //    in the new backoff generation and succeeds, clearing the refusal.
+    let gen_after_refusal = match backoff.before_attempt() {
+        river_pilot_harness::responses::Gate::Proceed { generation } => generation,
+        other => panic!("expected Gate::Proceed after refusal, got {other:?}"),
+    };
+    backoff.record_success(gen_after_refusal);
+    assert!(!backoff.has_unrecovered_refusal());
+    assert!(!backoff.is_refusal_current(refusal_gen_a));
+
+    // 3. Request A now attempts to publish its late refusal card under the same
+    //    epoch: must be suppressed because `refusal_gen_a` already recovered.
+    show_status_notice_for_epoch(
+        &core,
+        &scope_key,
+        epoch,
+        Some((&backoff, Some(refusal_gen_a))),
+        crate::errors::Notice {
+            open_providers: true,
+            account: Some(notice_tag.clone()),
+            ..crate::errors::Notice::new("Your Hosted account is blocked", "Blocked.")
+        },
+    );
+    assert!(
+        core.state.notices.lock().is_empty(),
+        "late refusal finishing after a newer request already recovered must not publish a card"
+    );
+
+    // 4. Request C now hits `service_paused` (`refusal_gen_c > refusal_gen_a`)
+    //    and publishes its pause card. Even though `has_unrecovered_refusal()`
+    //    is true again, Request A's superseded `refusal_gen_a` must NOT
+    //    overwrite Request C's newer pause card.
+    let refusal_gen_c = backoff.record_paused("Paused.".into());
+    assert!(refusal_gen_c > refusal_gen_a);
+    show_status_notice_for_epoch(
+        &core,
+        &scope_key,
+        epoch,
+        Some((&backoff, Some(refusal_gen_c))),
+        crate::errors::Notice {
+            open_providers: true,
+            account: Some(notice_tag.clone()),
+            ..crate::errors::Notice::new("Hosted inference is paused", "Paused.")
+        },
+    );
+    show_status_notice_for_epoch(
+        &core,
+        &scope_key,
+        epoch,
+        Some((&backoff, Some(refusal_gen_a))),
+        crate::errors::Notice {
+            open_providers: true,
+            account: Some(notice_tag.clone()),
+            ..crate::errors::Notice::new("Your Hosted account is blocked", "Obsolete blocked.")
+        },
+    );
+    let notices = core.state.notices.lock().clone();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].title, "Hosted inference is paused",
+        "superseded refusal generation must never overwrite a newer pause card"
+    );
+
+    // 5. Conversely, if a newer refusal (`blocked`, `refusal_gen_d`) arrives
+    //    while `refusal_gen_c`'s pause cooldown is still cached, gated callers
+    //    observe `paused_generation == refusal_gen_c` (NOT `refusal_gen_d`) so
+    //    the older cached pause cannot overwrite the newer blocked card.
+    let refusal_gen_d = backoff.record_refusal();
+    assert!(refusal_gen_d > refusal_gen_c);
+    show_status_notice_for_epoch(
+        &core,
+        &scope_key,
+        epoch,
+        Some((&backoff, Some(refusal_gen_d))),
+        crate::errors::Notice {
+            open_providers: true,
+            account: Some(notice_tag.clone()),
+            ..crate::errors::Notice::new("Your Hosted account is blocked", "Newer blocked.")
+        },
+    );
+    let cached_pause_gen = match backoff.before_attempt() {
+        river_pilot_harness::responses::Gate::Paused {
+            refusal_generation, ..
+        } => refusal_generation,
+        other => panic!("expected cached Gate::Paused, got {other:?}"),
+    };
+    assert_eq!(cached_pause_gen, refusal_gen_c);
+    show_status_notice_for_epoch(
+        &core,
+        &scope_key,
+        epoch,
+        Some((&backoff, Some(cached_pause_gen))),
+        crate::errors::Notice {
+            open_providers: true,
+            account: Some(notice_tag.clone()),
+            ..crate::errors::Notice::new("Hosted inference is paused", "Stale cached pause.")
+        },
+    );
+    let notices = core.state.notices.lock().clone();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        notices[0].title, "Your Hosted account is blocked",
+        "cached pause from earlier generation must not overwrite a newer blocked notice"
+    );
+
+    // 6. Subsequent recovery clears the active card cleanly.
+    backoff.record_success(gen_after_refusal + 2);
+    withdraw_status_notice_for_epoch(&core, &scope_key, epoch, &notice_tag, &backoff);
+    assert!(core.state.notices.lock().is_empty());
+}
+
+#[tokio::test]
+async fn explicit_epoch_saved_key_base_url_edit_resets_gate_and_re_resolves_stale_route() {
+    use axum::{Router, body::Body, http::StatusCode, response::Response, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct MemorySecrets(Mutex<std::collections::BTreeMap<String, String>>);
+    impl crate::api_keys::Secrets for MemorySecrets {
+        fn save(&self, account: &str, key: &str) -> Result<()> {
+            self.0.lock().insert(account.to_owned(), key.to_owned());
+            Ok(())
+        }
+        fn read(&self, account: &str) -> Result<String> {
+            self.0
+                .lock()
+                .get(account)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing key"))
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            self.0.lock().remove(account);
+            Ok(())
+        }
+    }
+
+    let hits_a = Arc::new(AtomicUsize::new(0));
+    let app_a = Router::new().route(
+        "/v1/responses",
+        post({
+            let hits_a = hits_a.clone();
+            move || {
+                let hits_a = hits_a.clone();
+                async move {
+                    hits_a.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({"error": {
+                                "code": "service_paused",
+                                "message": "Saved-key endpoint A paused.",
+                                "retryable": false,
+                            }})
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }
+        }),
+    );
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url_a = format!("http://{}/v1", listener_a.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener_a, app_a).await.unwrap() });
+    let server_b = ModelServer::serving(&[("m", "openai")]).await;
+
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    let secrets = Arc::new(MemorySecrets(Mutex::new(std::collections::BTreeMap::new())));
+    let core = core_in(root.path(), config_with(Vec::new()), None);
+
+    // 1. Configure saved-key provider pointing at endpoint A and hit `service_paused`.
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        json!({
+            "providers": [{
+                "id": "keyed",
+                "name": "Keyed",
+                "api": "responses",
+                "baseUrl": url_a,
+                "credential": "token:secret-key",
+            }]
+        }),
+    )
+    .unwrap();
+    let account = crate::api_keys::account_for(&config_path, "keyed");
+    let scope_key = session_scope_key(&account);
+    let epoch_a = core.state.catalog.current_epoch(&scope_key);
+    let client = RoutedClient::new(core.clone());
+    let _ = turn(&client, "keyed/m").await.unwrap_err();
+    assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+    assert_eq!(core.state.notices.lock().len(), 1);
+
+    // Capture a stale route still pointing at endpoint A before editing Base URL.
+    let stale_route_a = Route {
+        provider: core.state.config.lock().providers[0].clone(),
+        model: "m".into(),
+        owned_by: None,
+        dialect: river_pilot_harness::dialect::Dialect::default(),
+    };
+
+    // 2. Edit ONLY `baseUrl` to working endpoint B (keeping existing `session:` handle).
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        json!({
+            "providers": [{
+                "id": "keyed",
+                "name": "Keyed",
+                "api": "responses",
+                "baseUrl": server_b.base_url,
+                "credential": format!("session:{account}"),
+            }]
+        }),
+    )
+    .unwrap();
+    let (epoch_b, gate_b) = core.state.catalog.account_epoch_and_backoff(&scope_key);
+    assert_eq!(
+        epoch_b,
+        epoch_a + 1,
+        "editing only Base URL of a saved-key provider must bump its explicit epoch"
+    );
+    assert!(!gate_b.is_paused());
+    assert!(
+        core.state.notices.lock().is_empty(),
+        "editing Base URL must clear endpoint A's pause card"
+    );
+
+    // 3. Passing the stale route for endpoint A into `client_for` must re-resolve
+    //    to live endpoint B and bind B (never A) to `epoch_b` / `gate_b`.
+    let resolved = client.client_for(stale_route_a, "keyed/m").unwrap();
+    assert_eq!(resolved.route.provider.base_url, server_b.base_url);
+    assert_eq!(resolved.epoch, epoch_b);
+    assert!(Arc::ptr_eq(&resolved.backoff, &gate_b));
+    let (sink, _rx) = mpsc::channel(16);
+    let req = Request {
+        model: "m".into(),
+        instructions: String::new(),
+        input: vec![river_pilot_harness::Item::user_text("hi")],
+        tools: vec![],
+        effort: None,
+        thread: None,
+        tools_read_only: false,
+        web_search: None,
+    };
+    resolved.client.stream(&req, sink).await.unwrap();
+    assert_eq!(
+        hits_a.load(Ordering::SeqCst),
+        1,
+        "stale saved-key route must never send a second request to endpoint A"
+    );
+    assert!(!gate_b.is_paused());
+    assert!(core.state.notices.lock().is_empty());
+}
+
+#[tokio::test]
+async fn explicit_epoch_rejected_or_failed_patch_preserves_or_invalidates_secrets_cleanly() {
+    struct MemorySecrets(Mutex<std::collections::BTreeMap<String, String>>);
+    impl crate::api_keys::Secrets for MemorySecrets {
+        fn save(&self, account: &str, key: &str) -> Result<()> {
+            self.0.lock().insert(account.to_owned(), key.to_owned());
+            Ok(())
+        }
+        fn read(&self, account: &str) -> Result<String> {
+            self.0
+                .lock()
+                .get(account)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing key"))
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            self.0.lock().remove(account);
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let config_path = root.path().join("config.toml");
+    let secrets = Arc::new(MemorySecrets(Mutex::new(std::collections::BTreeMap::new())));
+    let core = core_in(root.path(), config_with(Vec::new()), None);
+
+    // Seed valid key A.
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        json!({
+            "providers": [{
+                "id": "keyed",
+                "name": "Keyed",
+                "api": "responses",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "credential": "token:key-a",
+            }]
+        }),
+    )
+    .unwrap();
+    let account = crate::api_keys::account_for(&config_path, "keyed");
+    let scope_key = session_scope_key(&account);
+    let epoch_a = core.state.catalog.current_epoch(&scope_key);
+
+    // 1. Key replacement bundled with a rejected config patch (invalid provider
+    //    API name) fails validation BEFORE touching `secrets`, keeping key A
+    //    and `epoch_a` intact (no split state).
+    let err = crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &config_path,
+        json!({
+            "providers": [{
+                "id": "keyed",
+                "name": "Keyed",
+                "api": "not-a-real-api",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "credential": "token:key-b",
+            }]
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("config patch rejected"),
+        "{err:#}"
+    );
+    assert_eq!(
+        crate::api_keys::Secrets::read(&*secrets, &account).unwrap(),
+        "key-a",
+        "rejected config patch must not mutate the secret store"
+    );
+    assert_eq!(core.state.catalog.current_epoch(&scope_key), epoch_a);
+
+    // 2. Partial failure AFTER secret persistence: if `replace_file` fails
+    //    because the parent directory is read-only after key B is saved to
+    //    `secrets`, `patch_at_keeping_keys_in` must still invalidate the
+    //    mutated account's epoch so stale key-A clients cannot share a gate
+    //    with key-B.
+    use std::os::unix::fs::PermissionsExt as _;
+    let readonly_dir = tempfile::tempdir().unwrap();
+    let readonly_cfg = readonly_dir.path().join("config.toml");
+    crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &readonly_cfg,
+        json!({
+            "providers": [{
+                "id": "keyed",
+                "name": "Keyed",
+                "api": "responses",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "credential": "token:key-a",
+            }]
+        }),
+    )
+    .unwrap();
+    let ro_account = crate::api_keys::account_for(&readonly_cfg, "keyed");
+    let ro_scope = session_scope_key(&ro_account);
+    let ro_epoch_before = core.state.catalog.current_epoch(&ro_scope);
+    fs_err::set_permissions(readonly_dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let io_err = crate::config::patch_at_keeping_keys_in(
+        &core,
+        secrets.clone(),
+        &readonly_cfg,
+        json!({
+            "providers": [{
+                "id": "keyed",
+                "name": "Keyed",
+                "api": "responses",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "credential": "token:key-b",
+            }]
+        }),
+    );
+    fs_err::set_permissions(readonly_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        io_err.is_err(),
+        "expected replace_file to fail on read-only dir"
+    );
+    assert_eq!(
+        crate::api_keys::Secrets::read(&*secrets, &ro_account).unwrap(),
+        "key-b"
+    );
+    assert_eq!(
+        core.state.catalog.current_epoch(&ro_scope),
+        ro_epoch_before + 1,
+        "partial failure after saving key B must still bump the account's explicit epoch"
+    );
+
+    // 3. Secret-store write that mutates the key before returning an error
+    //    (e.g. Linux directory fsync failure after atomic file rename) must
+    //    still invalidate the account's explicit epoch.
+    struct WriteThenFailSecrets(Mutex<std::collections::BTreeMap<String, String>>);
+    impl crate::api_keys::Secrets for WriteThenFailSecrets {
+        fn save(&self, account: &str, key: &str) -> Result<()> {
+            self.0.lock().insert(account.to_owned(), key.to_owned());
+            anyhow::bail!("simulated fsync error after committing key");
+        }
+        fn read(&self, account: &str) -> Result<String> {
+            self.0
+                .lock()
+                .get(account)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("missing key"))
+        }
+        fn delete(&self, account: &str) -> Result<()> {
+            self.0.lock().remove(account);
+            Ok(())
+        }
+    }
+    let fail_secrets = Arc::new(WriteThenFailSecrets(Mutex::new(
+        std::collections::BTreeMap::new(),
+    )));
+    let epoch_before_save_err = core.state.catalog.current_epoch(&scope_key);
+    let save_err = crate::config::patch_at_keeping_keys_in(
+        &core,
+        fail_secrets.clone(),
+        &config_path,
+        json!({
+            "providers": [{
+                "id": "keyed",
+                "name": "Keyed",
+                "api": "responses",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "credential": "token:key-c",
+            }]
+        }),
+    );
+    assert!(save_err.is_err());
+    assert_eq!(
+        crate::api_keys::Secrets::read(&*fail_secrets, &account).unwrap(),
+        "key-c"
+    );
+    assert_eq!(
+        core.state.catalog.current_epoch(&scope_key),
+        epoch_before_save_err + 1,
+        "failing Secrets::save that already committed a key must still invalidate epoch"
+    );
+}

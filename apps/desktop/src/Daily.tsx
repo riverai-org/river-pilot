@@ -1122,6 +1122,7 @@ export function FileView({ file }: { file: DailyFile }) {
               html={loaded.value}
               name={file.name}
               path={file.path ?? file.name}
+              resolvedPath={file.path ?? `daily:${file.id}`}
               host={null}
               quoteTarget={quoteTarget}
               pageReplies={pageReplies}

@@ -642,9 +642,6 @@ jobs:
           AUTO_RELEASE: ${{ needs.release-mode.outputs.auto_release }}
           # As the macOS job's build: the vendor sign-ins this release offers.
           RIVER_PILOT_PROVIDER_SIGNIN: ${{ vars.RIVER_PILOT_PROVIDER_SIGNIN }}
-          # The Mixpanel project usage analytics report to, once a user opts
-          # in (docs/releasing.md, "Build-time settings"); unset, none.
-          RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
         run: |
           version=$(python3 scripts/build-metadata.py --channel "$RIVER_PILOT_CHANNEL" | jq -er .version)
           pnpm=(npx --yes "$(node -p 'require("./apps/desktop/package.json").packageManager')")
@@ -876,7 +873,6 @@ jobs:
         shell: pwsh
         env:
           RIVER_PILOT_PROVIDER_SIGNIN: ${{ vars.RIVER_PILOT_PROVIDER_SIGNIN }}
-          RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -1023,10 +1019,6 @@ jobs:
           # The vendor sign-ins this release offers; unset, none
           # (docs/releasing.md, "Build-time settings").
           RIVER_PILOT_PROVIDER_SIGNIN: ${{ vars.RIVER_PILOT_PROVIDER_SIGNIN }}
-          # The Mixpanel project usage analytics report to, once a user opts
-          # in (docs/releasing.md, "Build-time settings"); unset, none. Only
-          # the release builds get it: the tests above build without it.
-          RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
         run: |
           scripts/build-macos-app.sh "$RUNNER_TEMP/river-pilot-build"
           if [ "$AUTO_RELEASE" = true ]; then

@@ -204,6 +204,17 @@ fn session_still_current(core: &Core, account: &str, expected_epoch: u64) -> boo
 }
 
 async fn read_one(core: &Core, source: &Source<'_>) -> Outcome {
+    let scope_key = crate::providers::session_scope_key(source.account);
+    if core.state.catalog.is_backoff_busy(&scope_key) {
+        debug!(
+            account = source.account,
+            "skipping usage limits poll while account is in shared rate-limit backoff"
+        );
+        return Outcome::Transient {
+            account: source.account.to_owned(),
+            sign_in: source.sign_in,
+        };
+    }
     let response = river_pilot_harness::auth::json_at(
         Endpoint {
             auth: AuthScheme::Bearer,

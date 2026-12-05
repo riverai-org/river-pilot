@@ -197,7 +197,7 @@ struct NewMessageView: View {
             Button {
                 guard !text.isEmpty, !starting else { return }
                 guard let recipient else { return start(text) }
-                model.store.send(host: recipient.hostId, threadId: recipient.thread.id, prompt: text)
+                model.store.send(host: recipient.hostId, threadId: recipient.thread.id, prompt: text, delivery: recipient.thread.sendDelivery)
                 dismiss()
                 model.open(host: recipient.hostId, thread: recipient.thread.id)
             } label: {

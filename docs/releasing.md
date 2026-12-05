@@ -154,9 +154,6 @@ value.
 | Name | Default | What |
 | --- | --- | --- |
 | `RIVER_PILOT_PROVIDER_SIGNIN` | empty: no vendor sign-in | The sign-in to a vendor's own account the build offers beside API keys: `openai` (ChatGPT sign-in, `crates/core/src/chatgpt.rs`, and its preset, tool and desktop commands). A build without it contains no code that offers it, and leaves it out of the default providers and Settings. The release workflow passes the repository variable of this name when set; unset, released builds omit vendor sign-in. CI runs the tests with and without it. |
-| `RIVER_PILOT_TELEMETRY_URL` | empty: no telemetry | An OTLP/HTTP collector's base URL, `http://` or `https://`; daemons post to `<url>/v1/traces` and `<url>/v1/metrics`. Only a build with one offers telemetry, and sends only what each user opts into ([Telemetry](telemetry.md)). No workflow passes it, so released builds have none. |
-| `RIVER_PILOT_TELEMETRY_AUTH` | empty: no header | The `Authorization` header value sent with it, such as `Bearer <token>`. It is compiled into the binaries, so use a credential that can only submit telemetry. No workflow passes it. |
-| `RIVER_PILOT_MIXPANEL_TOKEN` | empty: no usage analytics | The Mixpanel project token the daemon sends usage analytics to, 32 lowercase hex digits, unless a user sets their own in Settings → Privacy. A project token only lets its holder send events. Each user still opts in ([Privacy](privacy.md#usage-analytics)). The release workflow passes the repository variable of this name to the builds it releases, and to nothing else; unset, as in a fork, a release has none. |
 
 Cargo rebuilds when one of these environment variables or an existing `.env`
 file changes. After creating a `.env` or `.env.local` that was not there

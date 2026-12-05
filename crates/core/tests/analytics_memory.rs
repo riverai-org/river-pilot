@@ -128,9 +128,21 @@ fn seed(root: &Path, days: i64, now: i64) -> Result<(String, usize)> {
                     json!({
                         "kind": "call",
                         "requestedAt": iso(start),
+                        "attemptRequestedAt": iso(start),
                         "startedAt": iso(start),
+                        "firstItemAt": iso(start + 1),
+                        "firstVisibleAt": iso(start + 2),
                         "completedAt": iso(end),
                         "usage": {"input_tokens": 1_000, "cached_input_tokens": 600, "cache_creation_input_tokens": 0, "output_tokens": 50},
+                        "routing": {
+                            "baseUrl": "https://api.openai.com/v1",
+                            "model": if index % 2 == 0 { "gpt-5.4" } else { "claude-opus-4-6" },
+                            "effort": if index % 3 == 0 { "high" } else { "medium" },
+                            "provider": "openai",
+                            "providerName": "OpenAI",
+                            "route": "direct",
+                            "auth": "env"
+                        }
                     }),
                 )?;
                 row(end, json!({"kind":"status","status":"idle"}))?;
@@ -148,6 +160,7 @@ fn query(from: i64, to: i64, bucket: i64) -> Query {
         "to": iso(to),
         "bucket": bucket,
         "today": iso(to - to.rem_euclid(DAY)),
+        "latency": true,
     }))
     .unwrap()
 }
@@ -215,6 +228,13 @@ fn measure(days: i64) -> Result<Measured> {
             tokens(&series)
         );
         assert!(series.first.is_some());
+        assert!(
+            series
+                .latency
+                .as_ref()
+                .is_some_and(|latency| !latency.summary.is_empty()),
+            "old month reads latency histograms too"
+        );
         Ok((peak, sqlite, millis))
     };
     let old_read = measure()?;

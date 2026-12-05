@@ -3,7 +3,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use anyhow::Result;
@@ -13,6 +16,7 @@ use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use crate::{
+    backoff::BusyScope,
     dialect::{Dialect, LateToolOutputs},
     item::{
         Content, FunctionCall, FunctionCallTag, Item, Message, MessageTag, Reasoning, ReasoningTag,
@@ -20,9 +24,9 @@ use crate::{
     },
     responses::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, Request, RequestError,
-        ResponsesClient, RetryPolicy, Routing, SessionAuth, SseFrames, StreamEvent, StreamPhase,
-        Usage, affordable_output, http_client_awaiting_headers, quota_error, read_error_body,
-        retry_after, with_retries,
+        ResponsesClient, RetryPolicy, Routing, SentResponse, SessionAuth, SharedBackoff, SseFrames,
+        StreamEvent, StreamPhase, Usage, affordable_output, http_client_awaiting_headers,
+        quota_error, read_error_body, retry_after, with_retries_with,
     },
     tools::BoxFuture,
 };
@@ -46,6 +50,8 @@ pub struct ChatClient {
     retry: RetryPolicy,
     headers: reqwest::header::HeaderMap,
     refused: Mutex<HashSet<String>>,
+    backoff: Option<Arc<SharedBackoff>>,
+    provider_name: Option<String>,
 }
 
 impl ChatClient {
@@ -57,6 +63,8 @@ impl ChatClient {
             retry,
             headers: reqwest::header::HeaderMap::new(),
             refused: Mutex::new(HashSet::new()),
+            backoff: None,
+            provider_name: None,
         })
     }
 
@@ -79,6 +87,19 @@ impl ChatClient {
         self
     }
 
+    /// Coordinates rate-limit backoff and pause suppression across parallel
+    /// clients sharing the same provider account.
+    pub fn with_backoff(mut self, backoff: Option<Arc<SharedBackoff>>) -> Self {
+        self.backoff = backoff;
+        self
+    }
+
+    /// Display name of the provider for retry status lines.
+    pub fn with_provider_name(mut self, name: Option<String>) -> Self {
+        self.provider_name = name;
+        self
+    }
+
     fn endpoint(&self) -> &Endpoint {
         self.authorizer.endpoint()
     }
@@ -89,15 +110,23 @@ impl ChatClient {
         crate::auth::list_models(&self.authorizer, &url, || self.http.get(&url)).await
     }
 
-    async fn send(&self, body: &Value) -> Result<reqwest::Response, RequestError> {
+    async fn send(
+        &self,
+        body: &Value,
+        resends: Option<&AtomicU32>,
+    ) -> Result<SentResponse, RequestError> {
         let url = self.endpoint().url("chat/completions");
-        let send = self.authorizer.send("chat/completions", || {
-            self.http
-                .post(&url)
-                .headers(self.headers.clone())
-                .json(body)
-        });
-        let response = tokio::time::timeout(self.retry.first_event_timeout, send)
+        let send = self.authorizer.send(
+            "chat/completions",
+            || {
+                self.http
+                    .post(&url)
+                    .headers(self.headers.clone())
+                    .json(body)
+            },
+            resends,
+        );
+        let sent = tokio::time::timeout(self.retry.first_event_timeout, send)
             .await
             .map_err(|_| {
                 retryable(format!(
@@ -105,10 +134,11 @@ impl ChatClient {
                     self.retry.first_event_timeout
                 ))
             })??;
-        let status = response.status();
+        let status = sent.response.status();
         if status.is_success() {
-            return Ok(response);
+            return Ok(sent);
         }
+        let response = sent.response;
         let quota = self.dialect.quota_exhausted(response.headers());
         let after = retry_after(response.headers());
         let text = read_error_body(response, self.retry.idle_timeout).await;
@@ -160,9 +190,12 @@ impl ChatClient {
         &self,
         body: &Value,
         sink: &EventSink,
+        resends: Option<&AtomicU32>,
     ) -> Result<Completion, RequestError> {
-        let response = self.send(body).await?;
-        let routing = Routing::observe(self.endpoint(), body, response.headers());
+        let SentResponse { response, sent_at } = self.send(body, resends).await?;
+        let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
+        let routing = Routing::observe(self.endpoint(), body, response.headers())
+            .with_attempt(sent_at, auth_resends);
         let _ = sink.send(StreamEvent::Answered(routing)).await;
         let mut stream = response.bytes_stream();
         let mut frames = SseFrames::default();
@@ -250,6 +283,7 @@ impl ResponsesClient for ChatClient {
             // The reply length a refusal said the caller's credit covers,
             // once one has (`affordable_output`).
             let mut affordable: Option<u64> = None;
+            let resends = AtomicU32::new(0);
             loop {
                 let mut body = body(request, &self.dialect);
                 if let Some(object) = body.as_object_mut() {
@@ -260,8 +294,14 @@ impl ResponsesClient for ChatClient {
                         object.insert("max_tokens".to_owned(), json!(tokens));
                     }
                 }
-                let result =
-                    with_retries(&self.retry, Some(&sink), || self.stream_once(&body, &sink)).await;
+                let result = with_retries_with(
+                    &self.retry,
+                    Some(&sink),
+                    self.backoff.as_deref(),
+                    self.provider_name.as_deref(),
+                    |_| self.stream_once(&body, &sink, Some(&resends)),
+                )
+                .await;
                 let refused = match result.as_ref().map_err(|error| error.downcast_ref()) {
                     Err(Some(RequestError::UnsupportedParameter { param, .. })) => param.clone(),
                     Err(Some(error)) if affordable.is_none() => {
@@ -839,16 +879,21 @@ fn stream_error(error: &Value, message: String) -> RequestError {
         RequestError::ContextLimit(message)
     } else if quota_error(&json!({"error": error}).to_string()) {
         RequestError::Terminal(message)
-    } else if names.iter().any(|name| {
-        matches!(
-            *name,
-            "rate_limit_exceeded" | "rate_limit_error" | "overloaded_error"
-        )
-    }) || matches!(numeric, Some(429 | 529))
+    } else if names.contains(&"overloaded_error") || numeric == Some(529) {
+        RequestError::RateLimited {
+            message,
+            after: None,
+            scope: BusyScope::Service,
+        }
+    } else if names
+        .iter()
+        .any(|name| matches!(*name, "rate_limit_exceeded" | "rate_limit_error"))
+        || numeric == Some(429)
     {
         RequestError::RateLimited {
             message,
             after: None,
+            scope: BusyScope::Account,
         }
     } else if names
         .iter()

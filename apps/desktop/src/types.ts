@@ -11,6 +11,10 @@ export interface RetryState {
   reason: string;
   unreachableSince?: string;
   rateLimitedSince?: string;
+  /** Display name of the provider being retried, when known. */
+  provider?: string;
+  /** Whether a busy wait is scoped to this account or the service. */
+  busyScope?: 'account' | 'service';
 }
 
 export interface Thread {
@@ -461,6 +465,10 @@ export interface Artifact {
   todos?: PlanTask[];
   state?: 'active' | 'completed';
   trashed?: boolean;
+  /** Whether a brief has not yet been read by the user. */
+  unread?: boolean;
+  /** Whether a brief has been archived out of the active Briefs list. */
+  archived?: boolean;
   /** The revision Build last started the owner on. */
   builtRevision?: number;
   /** The request that Build started the owner on. */
@@ -889,8 +897,10 @@ export interface NeedsYouNotice {
   signIn?: string;
   /** Offers a button to open Settings → Providers (e.g. quota or capacity spent). */
   openProviders?: boolean;
-  /** The sign-in account whose readiness supersedes this card. */
+  /** The sign-in account whose readiness or status supersedes this card. */
   account?: string;
+  /** Offers a button to check for a River Pilot update (e.g. `client_required`). */
+  openUpdate?: boolean;
 }
 
 /**

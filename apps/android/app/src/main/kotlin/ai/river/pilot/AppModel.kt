@@ -44,8 +44,9 @@ import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.content.edit
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -100,6 +101,10 @@ class AppModel(
 
     /** Pairing from a link now, or how the last attempt ended. */
     var pairingState by mutableStateOf<PairingState>(PairingState.Idle)
+        private set
+
+    /** Counts completed pairing attempts so pairing forms clear consumed links even on same-host re-pairing. */
+    var pairingCompletions by mutableIntStateOf(0)
         private set
 
     /** Why this phone is no longer paired, for the pairing screen to say. */
@@ -391,6 +396,7 @@ class AppModel(
         if (failure != null) {
             pairingState = PairingState.Failed(failure)
         } else if (outcome.attemptEnded) {
+            if (event is DirectLink.Event.Paired) pairingCompletions += 1
             pairingState = PairingState.Idle
         }
         (pairingState as? PairingState.Pairing)?.let { attempt -> if (outcome.confirms) pairingState = attempt.copy(digits = outcome.digits) }

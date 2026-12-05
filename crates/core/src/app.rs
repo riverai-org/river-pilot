@@ -82,6 +82,9 @@ pub struct State {
     pub startup_error: Mutex<Option<String>>,
     /// Needs-you cards for things only the user can do (`errors::needs_you`).
     pub notices: Mutex<Vec<crate::errors::Notice>>,
+    /// Serializes `river-pilot-notices` snapshot reads and emissions so a
+    /// delayed withdrawal snapshot can never overwrite a newer refusal card.
+    pub(crate) notices_publisher: Mutex<()>,
     /// The files and folders River Pilot could not use, and why (`errors::startup_problem`).
     pub startup_problems: Mutex<Vec<(std::path::PathBuf, &'static str)>>,
     /// Its settings did not load, so River Pilot runs closed (`config::degrade`).
@@ -220,6 +223,7 @@ impl State {
             launch_threads: Mutex::new(None),
             startup_error: Mutex::new(startup_error),
             notices: Mutex::new(Vec::new()),
+            notices_publisher: Mutex::new(()),
             startup_problems: Mutex::new(Vec::new()),
             settings_closed: std::sync::atomic::AtomicBool::new(false),
             sharing: crate::sharing::Held::default(),
@@ -387,6 +391,10 @@ impl Core {
         };
         #[cfg(river_pilot_chatgpt_sign_in)]
         {
+            core.state.catalog.seed_source_revision(
+                &crate::providers::session_scope_key(crate::oauth::CHATGPT),
+                core.state.chatgpt.source_revision(),
+            );
             let notifier = core.events.clone();
             let weak = core.downgrade();
             core.state.chatgpt.set_notify(Arc::new(move || {
@@ -396,8 +404,16 @@ impl Core {
                     if status.ready || status.pending || !status.signed_in {
                         crate::errors::withdraw_account(&core, crate::oauth::CHATGPT);
                     }
+                    crate::providers::sync_session_source(&core, crate::oauth::CHATGPT, || {
+                        core.state.chatgpt.source_revision()
+                    });
                 }
             }));
+        }
+        for (account, rev) in core.state.sign_ins.source_revisions() {
+            core.state
+                .catalog
+                .seed_source_revision(&crate::providers::session_scope_key(&account), rev);
         }
         let notifier = core.events.clone();
         let linked = core.state.linked_sign_ins.clone();
@@ -410,17 +426,31 @@ impl Core {
                     serde_json::json!({"account": account, "signIn": sign_in, "ready": ready}),
                 );
                 if let Some(core) = weak.upgrade() {
+                    let signed_out = match core.state.sign_ins.get(account) {
+                        Ok(session) => !session.status().signed_in,
+                        Err(_) => true,
+                    };
                     let withdraw = ready
-                        || match core.state.sign_ins.get(account) {
-                            Ok(session) => {
-                                let status = session.status();
-                                status.pending || !status.signed_in
-                            }
-                            Err(_) => true,
-                        };
+                        || signed_out
+                        || core
+                            .state
+                            .sign_ins
+                            .get(account)
+                            .is_ok_and(|session| session.status().pending);
                     if withdraw {
                         crate::errors::withdraw_account(&core, account);
                     }
+                    crate::providers::sync_session_source(&core, account, || {
+                        match core.state.sign_ins.get(account) {
+                            Ok(session) => session.source_revision(),
+                            Err(_) => crate::providers::SourceRevision {
+                                generation: sign_in,
+                                signed_in: false,
+                                requires_reauth: false,
+                                account_id: None,
+                            },
+                        }
+                    });
                 }
                 linked.own_changed(account);
             }));

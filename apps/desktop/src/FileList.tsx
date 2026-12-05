@@ -1,5 +1,12 @@
 import { Fzf, extendedMatch } from 'fzf';
-import { Fragment, useRef, useState, type ReactNode } from 'react';
+import {
+  Fragment,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
 import { useDismiss } from './hooks';
 import { imeKey } from './keys';
 import './fileList.css';
@@ -27,13 +34,40 @@ export interface FileListProps<T> {
   rowKey(row: T): string;
   rowLabel(row: T): string;
   searchText(row: T): string;
-  open(row: T): void;
+  open(row: T, orderedRows: readonly T[], options?: { newTab?: boolean }): void;
   toolbar?: ReactNode;
   summary?(matches: T[]): ReactNode;
-  actions?(row: T): ReactNode;
+  actions?(row: T, orderedRows: readonly T[]): ReactNode;
+  actionsWidth?: string;
+  selection?: {
+    selectedKeys: ReadonlySet<string>;
+    onToggle(row: T): void;
+    onToggleAll(visibleRows: readonly T[], checked: boolean): void;
+    bar?(selectedVisibleRows: readonly T[]): ReactNode;
+  };
   detail?(row: T): ReactNode;
   section?(row: T): string | undefined;
+  rowClassName?(row: T): string | undefined;
   empty: ReactNode;
+}
+
+const MIN_COLUMN_WIDTH = 64;
+const MAX_COLUMN_WIDTH = 600;
+
+function readWidths(key: string): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(`${key}-widths`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const result: Record<string, number> = {};
+    for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'number' && Number.isFinite(value)) result[id] = value;
+    }
+    return result;
+  } catch {
+    return {};
+  }
 }
 
 const collate = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -47,7 +81,94 @@ export function FileList<T>(p: FileListProps<T>) {
   const [hidden, setHidden] = useState(() =>
     (localStorage.getItem(p.preferenceKey) ?? '').split(','),
   );
+  const [widths, setWidths] = useState<Record<string, number>>(() => readWidths(p.preferenceKey));
+  const stopDrag = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => stopDrag.current?.(), []);
+  const saveWidths = (next: Record<string, number>) => {
+    setWidths(next);
+    try {
+      if (Object.keys(next).length)
+        localStorage.setItem(`${p.preferenceKey}-widths`, JSON.stringify(next));
+      else localStorage.removeItem(`${p.preferenceKey}-widths`);
+    } catch {
+      // Ignore storage quota errors during resize.
+    }
+  };
+  const startResize = (columnId: string, event: ReactPointerEvent<HTMLSpanElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    stopDrag.current?.();
+    const handle = event.currentTarget;
+    const header = handle.closest('th');
+    if (!header) return;
+    const pointerId = event.pointerId;
+    const startX = event.clientX;
+    const startWidth = header.getBoundingClientRect().width || widths[columnId] || 120;
+    let latest = widths;
+    let frame = 0;
+    try {
+      handle.setPointerCapture?.(pointerId);
+    } catch {
+      // Synthetic pointer events in tests may not have an active pointer id.
+    }
+    const previousSelect = document.body.style.userSelect;
+    document.body.style.userSelect = 'none';
+    const flush = () => {
+      frame = 0;
+      setWidths(latest);
+    };
+    const move = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
+      const clamped = Math.round(
+        Math.max(MIN_COLUMN_WIDTH, Math.min(MAX_COLUMN_WIDTH, startWidth + (e.clientX - startX))),
+      );
+      latest = { ...latest, [columnId]: clamped };
+      if (!frame) frame = window.requestAnimationFrame(flush);
+    };
+    let active = true;
+    const stop = (persist: boolean) => {
+      if (!active) return;
+      active = false;
+      if (frame) {
+        window.cancelAnimationFrame(frame);
+        frame = 0;
+      }
+      document.body.style.userSelect = previousSelect;
+      try {
+        if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
+      } catch {
+        // Ignore release errors if element detached.
+      }
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onBlur);
+      handle.removeEventListener('lostpointercapture', onLostCapture);
+      stopDrag.current = undefined;
+      if (persist) saveWidths(latest);
+    };
+    const onUp = (e: PointerEvent) => {
+      if (e.pointerId === pointerId) stop(true);
+    };
+    const onCancel = (e: PointerEvent) => {
+      if (e.pointerId === pointerId) stop(true);
+    };
+    const onBlur = () => stop(true);
+    const onLostCapture = () => stop(true);
+    stopDrag.current = () => stop(false);
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onBlur);
+    handle.addEventListener('lostpointercapture', onLostCapture);
+  };
   const visible = p.columns.filter((c) => !hidden.includes(c.id));
+  // Only fixed-width columns to the left of the flexible column resize intuitively
+  // from their right edge; columns to the right (like Time) would grow leftward.
+  const flexIndex = visible.findIndex((c) => c.width === undefined);
+  const canResize = (c: FileColumn<T>, index: number) =>
+    c.width !== undefined && (flexIndex < 0 ? index < visible.length - 1 : index < flexIndex);
   const [choosing, setChoosing] = useState(false);
   const picker = useRef<HTMLDivElement>(null);
   useDismiss(choosing, picker, () => setChoosing(false));
@@ -83,73 +204,198 @@ export function FileList<T>(p: FileListProps<T>) {
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group)!.push(row);
   }
+  const selectedRanked = p.selection
+    ? ranked.filter((row) => p.selection!.selectedKeys.has(p.rowKey(row)))
+    : [];
   const direction = term && byScore ? undefined : desc ? 'descending' : 'ascending';
-  const table = (rows: T[], label: string) => (
-    <div className="file-list-scroll">
-      <table className="file-list-table" aria-label={label}>
-        <thead>
-          <tr>
-            {visible.map((c) => (
-              <th
-                key={c.id}
-                scope="col"
-                style={{ width: c.width }}
-                aria-sort={sort === c.id ? direction : undefined}
-              >
-                <button
-                  onClick={() => {
-                    setSort(c.id);
-                    setDesc(c.id === sort ? !desc : !!c.descending);
-                    setByScore(false);
+  const table = (rows: T[], label: string) => {
+    const selectedInTable = p.selection
+      ? rows.filter((row) => p.selection!.selectedKeys.has(p.rowKey(row))).length
+      : 0;
+    const allSelected = rows.length > 0 && selectedInTable === rows.length;
+    const someSelected = selectedInTable > 0 && selectedInTable < rows.length;
+    return (
+      <div className="file-list-scroll">
+        <table className="file-list-table" aria-label={label}>
+          <thead>
+            <tr>
+              {p.selection && (
+                <th scope="col" className="file-list-select-column" style={{ width: 32 }}>
+                  <input
+                    ref={(node) => {
+                      if (node) node.indeterminate = someSelected;
+                    }}
+                    type="checkbox"
+                    aria-label="Select all"
+                    title={allSelected ? 'Deselect all' : 'Select all'}
+                    checked={allSelected}
+                    disabled={rows.length === 0}
+                    onChange={(event) => p.selection!.onToggleAll(rows, event.target.checked)}
+                  />
+                </th>
+              )}
+              {visible.map((c, index) => (
+                <th
+                  key={c.id}
+                  scope="col"
+                  style={{
+                    width:
+                      canResize(c, index) && widths[c.id] !== undefined
+                        ? `${widths[c.id]}px`
+                        : c.width,
                   }}
+                  aria-sort={sort === c.id ? direction : undefined}
                 >
-                  {c.label}
-                </button>
-              </th>
-            ))}
-            {p.actions && <th scope="col" aria-label="Actions" style={{ width: 30 }} />}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row) => {
-            const detail = p.detail?.(row);
-            return (
-              <Fragment key={p.rowKey(row)}>
-                <tr
-                  className="file-list-entry"
-                  tabIndex={0}
-                  aria-label={p.rowLabel(row)}
-                  onClick={() => p.open(row)}
-                  onKeyDown={(e) => {
-                    if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                      e.preventDefault();
-                      p.open(row);
-                    }
-                  }}
-                >
-                  {visible.map((c) => (
-                    <td key={c.id} data-column={c.id}>
-                      {c.cell(row)}
-                    </td>
-                  ))}
-                  {p.actions && (
-                    <td className="file-list-actions" onClick={(e) => e.stopPropagation()}>
-                      {p.actions(row)}
-                    </td>
+                  <button
+                    onClick={() => {
+                      setSort(c.id);
+                      setDesc(c.id === sort ? !desc : !!c.descending);
+                      setByScore(false);
+                    }}
+                  >
+                    <span>{c.label}</span>
+                    {sort === c.id && direction && (
+                      <svg
+                        className="file-list-sort-icon"
+                        viewBox="0 0 12 12"
+                        width="10"
+                        height="10"
+                        aria-hidden="true"
+                      >
+                        <path
+                          d={desc ? 'M2.5 4.5 6 8l3.5-3.5' : 'M2.5 7.5 6 4l3.5 3.5'}
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.4"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    )}
+                  </button>
+                  {canResize(c, index) && (
+                    <span
+                      className="file-list-resize"
+                      role="separator"
+                      tabIndex={0}
+                      aria-orientation="vertical"
+                      aria-label={`Resize ${c.label} column`}
+                      aria-valuemin={MIN_COLUMN_WIDTH}
+                      aria-valuemax={MAX_COLUMN_WIDTH}
+                      aria-valuenow={widths[c.id] ?? (parseInt(c.width!, 10) || undefined)}
+                      title="Drag to resize column (double-click to reset)"
+                      onPointerDown={(event) => startResize(c.id, event)}
+                      onClick={(event) => event.stopPropagation()}
+                      onDoubleClick={(event) => {
+                        event.stopPropagation();
+                        const next = { ...widths };
+                        delete next[c.id];
+                        saveWidths(next);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          const current =
+                            widths[c.id] ??
+                            (event.currentTarget.closest('th')?.getBoundingClientRect().width ||
+                              parseInt(c.width ?? '120', 10) ||
+                              120);
+                          const delta = event.key === 'ArrowRight' ? 12 : -12;
+                          const clamped = Math.round(
+                            Math.max(MIN_COLUMN_WIDTH, Math.min(MAX_COLUMN_WIDTH, current + delta)),
+                          );
+                          saveWidths({ ...widths, [c.id]: clamped });
+                        } else if (event.key === 'Home') {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          const next = { ...widths };
+                          delete next[c.id];
+                          saveWidths(next);
+                        }
+                      }}
+                    />
                   )}
-                </tr>
-                {detail && (
-                  <tr>
-                    <td colSpan={visible.length + Number(!!p.actions)}>{detail}</td>
+                </th>
+              ))}
+              {p.actions && (
+                <th scope="col" aria-label="Actions" style={{ width: p.actionsWidth ?? 30 }} />
+              )}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((row) => {
+              const detail = p.detail?.(row);
+              return (
+                <Fragment key={p.rowKey(row)}>
+                  <tr
+                    className={
+                      p.rowClassName?.(row)
+                        ? `file-list-entry ${p.rowClassName(row)}`
+                        : 'file-list-entry'
+                    }
+                    tabIndex={0}
+                    aria-label={p.rowLabel(row)}
+                    onClick={(e) =>
+                      p.open(row, rows, e.metaKey || e.ctrlKey ? { newTab: true } : undefined)
+                    }
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        p.open(row, rows, { newTab: true });
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        p.open(row, rows, e.metaKey || e.ctrlKey ? { newTab: true } : undefined);
+                      }
+                    }}
+                  >
+                    {p.selection && (
+                      <td
+                        className="file-list-select"
+                        onClick={(e) => e.stopPropagation()}
+                        onAuxClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          aria-label={`Select ${p.rowLabel(row)}`}
+                          checked={p.selection.selectedKeys.has(p.rowKey(row))}
+                          onChange={() => p.selection!.onToggle(row)}
+                        />
+                      </td>
+                    )}
+                    {visible.map((c) => (
+                      <td key={c.id} data-column={c.id}>
+                        {c.cell(row)}
+                      </td>
+                    ))}
+                    {p.actions && (
+                      <td
+                        className="file-list-actions"
+                        onClick={(e) => e.stopPropagation()}
+                        onAuxClick={(e) => e.stopPropagation()}
+                      >
+                        {p.actions(row, rows)}
+                      </td>
+                    )}
                   </tr>
-                )}
-              </Fragment>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
-  );
+                  {detail && (
+                    <tr>
+                      <td colSpan={visible.length + Number(!!p.selection) + Number(!!p.actions)}>
+                        {detail}
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  };
   return (
     <div className="file-list">
       <div className="index-filters">
@@ -221,6 +467,7 @@ export function FileList<T>(p: FileListProps<T>) {
           )}
         </div>
       </div>
+      {p.selection && selectedRanked.length > 0 && p.selection.bar?.(selectedRanked)}
       {p.summary?.(groups.get('')!)}
       {Array.from(groups, ([group, rows]) =>
         group ? (

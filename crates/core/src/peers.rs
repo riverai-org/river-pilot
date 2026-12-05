@@ -1179,11 +1179,13 @@ pub async fn backend(
     let Some(peer) = core.state.peers.get(host) else {
         bail!("{}{host} is not linked to this daemon", link::LINK_ERROR);
     };
-    if !peer.runs(capability) {
-        bail!(
+    match peer.capability(capability) {
+        Some(true) => {}
+        Some(false) => bail!(
             "{} runs a River Pilot daemon from before {method}; update it",
             peer.name
-        );
+        ),
+        None => bail!("{}Not connected to {}", link::LINK_ERROR, peer.name),
     }
     if let Some(params) = params.as_object_mut() {
         params.remove("host");
@@ -1201,8 +1203,10 @@ pub async fn search(core: &Core, host: &str, mut params: Value) -> Result<Value>
     let Some(peer) = core.state.peers.get(host) else {
         bail!("{}{host} is not linked to this daemon", link::LINK_ERROR);
     };
-    if !peer.runs(link::SEARCH_OWNED) {
-        bail!("{} cannot search its own threads", peer.name);
+    match peer.capability(link::SEARCH_OWNED) {
+        Some(true) => {}
+        Some(false) => bail!("{} cannot search its own threads", peer.name),
+        None => bail!("{}Not connected to {}", link::LINK_ERROR, peer.name),
     }
     if !peer.session.data_lane() {
         bail!(
@@ -1650,6 +1654,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::LINKED_SIGN_IN,
     link::REQUEST_OUTCOMES,
     link::PAGE_REPLY,
+    link::CANONICAL_DOCUMENT_PATHS,
     link::PEER_ANSWER,
     link::WINDOWS_PATHS,
     // It links to a shared daemon one way, as its client (`link::client`).
@@ -1681,10 +1686,25 @@ impl Peer {
         self.session.is_shared() || self.session.state()["daemon"]["shared"] == true
     }
 
+    /// Whether the connected peer's daemon said, in its latest hello, that it
+    /// runs `capability`; `None` while the peer is offline or its hello
+    /// capabilities are not yet known on the current connection.
+    pub fn capability(&self, capability: &str) -> Option<bool> {
+        if !self.session.connected() {
+            return None;
+        }
+        let state = self.session.state();
+        if matches!(state.get("state").and_then(Value::as_str), Some(s) if s != "connected") {
+            return None;
+        }
+        let capabilities = state.get("daemon")?.get("capabilities")?.as_array()?;
+        Some(capabilities.iter().any(|entry| entry == capability))
+    }
+
     /// Whether the peer's daemon said, in its latest hello, that it runs
     /// `capability`.
     pub fn runs(&self, capability: &str) -> bool {
-        self.capabilities().iter().any(|entry| entry == capability)
+        self.capability(capability).unwrap_or(false)
     }
 
     /// What the peer's daemon said, in its latest hello, that it runs.

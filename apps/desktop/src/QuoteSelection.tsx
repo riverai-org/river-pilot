@@ -16,6 +16,7 @@ const GAP = 6;
 const EDGE = 4;
 
 const QUOTE_IN_MESSAGE = 'river-pilot-quote-in-message';
+const INSERT_IN_MESSAGE = 'river-pilot-insert-in-message';
 /**
  * A `QUOTE_IN_MESSAGE` request: text selected outside a transcript, for the
  * message box of the thread the workspace pane shows. A chat showing another
@@ -35,6 +36,13 @@ export function rememberSelectionClicked(run: () => void) {
 export function quoteInMessage(threadId: string, text: string) {
   window.dispatchEvent(
     new CustomEvent(QUOTE_IN_MESSAGE, { detail: { text, threadId } satisfies QuoteRequest }),
+  );
+}
+
+/** Asks the chat showing `threadId` to insert `text` (such as a brief reference) into its message box. */
+export function insertInMessage(threadId: string, text: string) {
+  window.dispatchEvent(
+    new CustomEvent(INSERT_IN_MESSAGE, { detail: { text, threadId } satisfies QuoteRequest }),
   );
 }
 
@@ -95,6 +103,18 @@ export function useQuoteRequests(threadId: string, quote: (text: string) => void
     const listener = (event: Event) => take((event as CustomEvent<QuoteRequest>).detail);
     window.addEventListener(QUOTE_IN_MESSAGE, listener);
     return () => window.removeEventListener(QUOTE_IN_MESSAGE, listener);
+  }, []);
+}
+
+/** Gives `insert` the text of each `insertInMessage` request for `threadId`. */
+export function useInsertRequests(threadId: string, insert: (text: string) => void) {
+  const take = useEffectEvent((request: QuoteRequest) => {
+    if (request.threadId === threadId) insert(request.text);
+  });
+  useEffect(() => {
+    const listener = (event: Event) => take((event as CustomEvent<QuoteRequest>).detail);
+    window.addEventListener(INSERT_IN_MESSAGE, listener);
+    return () => window.removeEventListener(INSERT_IN_MESSAGE, listener);
   }, []);
 }
 

@@ -611,9 +611,12 @@ fn call_lifecycle_usage_persists_across_store_reopen() -> Result<()> {
         let RuntimeEvent::Call {
             response_id,
             requested_at,
+            attempt_requested_at,
             started_at,
             first_item_at,
+            first_visible_at,
             completed_at,
+            attempts,
             usage: persisted_usage,
             routing,
             request_hash,
@@ -624,6 +627,9 @@ fn call_lifecycle_usage_persists_across_store_reopen() -> Result<()> {
             panic!("expected persisted call event");
         };
         assert!(!compaction);
+        assert!(attempt_requested_at.is_none());
+        assert!(first_visible_at.is_none());
+        assert!(attempts.is_none());
         assert_eq!(routing.as_deref(), Some(&gateway_routing()));
         assert_eq!(request_hash.as_deref(), Some("00000000000000aa"));
         assert_eq!(prefix_hash.as_deref(), Some("00000000000000bb"));
@@ -646,11 +652,17 @@ fn gateway_routing() -> river_pilot_harness::Routing {
     river_pilot_harness::Routing {
         base_url: "https://gateway.example/chatgpt/backend-api/codex".into(),
         model: Some("gpt-test".into()),
+        effort: None,
+        provider: None,
+        provider_name: None,
+        route: None,
         auth: "chatgpt".into(),
         prompt_cache_key: Some("thread-1".into()),
         previous_response_id: Some("response_0".into()),
         headers: [("x-codex-primary-used-percent".to_owned(), "8".to_owned())].into(),
         reasoning_included: Some(true),
+        sent_at: None,
+        auth_resends: 0,
     }
 }
 
@@ -718,6 +730,9 @@ fn call_lifecycle_discards_retry_timing_and_resets_first_item() {
         legacy,
         RuntimeEvent::Call {
             requested_at: None,
+            attempt_requested_at: None,
+            first_visible_at: None,
+            attempts: None,
             routing: None,
             request_hash: None,
             prefix_hash: None,
@@ -725,6 +740,311 @@ fn call_lifecycle_discards_retry_timing_and_resets_first_item() {
             ..
         }
     ));
+}
+
+#[test]
+fn record_call_captures_first_visible_retries_and_chat_first_chunk_ttft() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    // 1. Chat Completions first chunk carrying content must set BOTH started_at and first_item_at.
+    let mut call = CallTiming::default();
+    let chat_first = Event::Raw(json!({
+        "id": "chatcmpl_1",
+        "object": river_pilot_harness::chat::CHUNK,
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}}]
+    }));
+    record_call(
+        &mut call,
+        &Event::Context(river_pilot_harness::Breakdown::default()),
+        || "2026-10-13T20:00:00.000Z".into(),
+    );
+    record_call(
+        &mut call,
+        &Event::Answered(
+            gateway_routing().with_sent_at(UNIX_EPOCH + Duration::from_millis(1_791_921_600_050)),
+        ),
+        || panic!("answered uses sent_at directly"),
+    );
+    record_call(&mut call, &chat_first, || "2026-10-13T20:00:00.400Z".into());
+    record_call(
+        &mut call,
+        &Event::TextDelta {
+            item_id: "m1".into(),
+            delta: "hi".into(),
+        },
+        || "2026-10-13T20:00:00.401Z".into(),
+    );
+    let Some(RuntimeEvent::Call {
+        requested_at,
+        attempt_requested_at,
+        started_at,
+        first_item_at,
+        first_visible_at,
+        completed_at,
+        attempts,
+        routing,
+        ..
+    }) = record_call(&mut call, &Event::Usage(Usage::default()), || {
+        "2026-10-13T20:00:00.600Z".into()
+    })
+    else {
+        panic!("expected chat completion call");
+    };
+    assert_eq!(requested_at.as_deref(), Some("2026-10-13T20:00:00.000Z"));
+    assert_eq!(
+        attempt_requested_at.as_deref(),
+        Some("2026-10-13T20:00:00.050Z")
+    );
+    assert_eq!(started_at, "2026-10-13T20:00:00.400Z");
+    assert_eq!(
+        first_item_at.as_deref(),
+        Some("2026-10-13T20:00:00.400Z"),
+        "single/first Chat Completions chunk with output sets firstItemAt"
+    );
+    assert_eq!(
+        first_visible_at.as_deref(),
+        Some("2026-10-13T20:00:00.401Z")
+    );
+    assert_eq!(completed_at, "2026-10-13T20:00:00.600Z");
+    assert_eq!(attempts, None, "first-attempt call omits attempts");
+    assert!(routing.unwrap().sent_at.is_none());
+
+    // 2. Reasoning then tool call after a discarded retry: requested_at keeps first attempt,
+    // attempt_requested_at keeps winning attempt, first_item_at marks reasoning,
+    // first_visible_at marks tool call, and attempts == Some(2).
+    let mut call = CallTiming::default();
+    let created = Event::Raw(json!({"type": "response.created", "response": {"id": "resp_1"}}));
+    let reasoning_start =
+        Event::Raw(json!({"type": "response.output_item.added", "item": {"type": "reasoning"}}));
+    let tool_added = Event::ItemAdded(river_pilot_harness::Item::FunctionCall(
+        river_pilot_harness::item::FunctionCall {
+            kind: river_pilot_harness::item::FunctionCallTag::FunctionCall,
+            call_id: "c1".into(),
+            name: "read_file".into(),
+            arguments: String::new(),
+            id: Some("fc_1".into()),
+            native_step: None,
+        },
+    ));
+    record_call(
+        &mut call,
+        &Event::Context(river_pilot_harness::Breakdown::default()),
+        || "2026-10-13T20:00:00.000Z".into(),
+    );
+    record_call(
+        &mut call,
+        &Event::Answered(
+            gateway_routing().with_sent_at(UNIX_EPOCH + Duration::from_millis(1_791_921_600_100)),
+        ),
+        || panic!("unused"),
+    );
+    record_call(&mut call, &created, || "2026-10-13T20:00:00.200Z".into());
+    record_call(&mut call, &tool_added, || "2026-10-13T20:00:00.300Z".into());
+    record_call(
+        &mut call,
+        &Event::Retry {
+            retry: None,
+            discard: true,
+        },
+        || panic!("unused"),
+    );
+    // Winning attempt starts 30s later after rate-limit backoff.
+    record_call(
+        &mut call,
+        &Event::Answered(
+            gateway_routing().with_sent_at(UNIX_EPOCH + Duration::from_millis(1_791_921_630_000)),
+        ),
+        || panic!("unused"),
+    );
+    record_call(
+        &mut call,
+        &Event::Raw(json!({"type": "response.created", "response": {"id": "resp_2"}})),
+        || "2026-10-13T20:00:30.200Z".into(),
+    );
+    record_call(&mut call, &reasoning_start, || {
+        "2026-10-13T20:00:30.500Z".into()
+    });
+    // Empty message shell and reasoning deltas must NOT set first_visible_at.
+    record_call(
+        &mut call,
+        &Event::ReasoningDelta {
+            item_id: "r1".into(),
+            delta: "plan".into(),
+        },
+        || panic!("reasoning delta must not mark visible output"),
+    );
+    record_call(
+        &mut call,
+        &Event::ItemAdded(river_pilot_harness::Item::Message(
+            river_pilot_harness::item::Message {
+                kind: river_pilot_harness::item::MessageTag::Message,
+                role: river_pilot_harness::item::Role::Assistant,
+                content: Vec::new(),
+                phase: None,
+                id: Some("msg_1".into()),
+                native_step: None,
+            },
+        )),
+        || panic!("empty message shell must not mark visible output"),
+    );
+    record_call(
+        &mut call,
+        &Event::TextDelta {
+            item_id: "msg_1".into(),
+            delta: String::new(),
+        },
+        || panic!("empty delta must not mark visible output"),
+    );
+    record_call(&mut call, &tool_added, || "2026-10-13T20:00:34.000Z".into());
+    record_call(
+        &mut call,
+        &Event::TextDelta {
+            item_id: "msg_1".into(),
+            delta: "later text".into(),
+        },
+        || panic!("first_visible_at already set by tool call"),
+    );
+    let Some(RuntimeEvent::Call {
+        requested_at,
+        attempt_requested_at,
+        started_at,
+        first_item_at,
+        first_visible_at,
+        completed_at,
+        attempts,
+        ..
+    }) = record_call(&mut call, &Event::Usage(Usage::default()), || {
+        "2026-10-13T20:00:35.000Z".into()
+    })
+    else {
+        panic!("expected retried call");
+    };
+    assert_eq!(requested_at.as_deref(), Some("2026-10-13T20:00:00.000Z"));
+    assert_eq!(
+        attempt_requested_at.as_deref(),
+        Some("2026-10-13T20:00:30.000Z")
+    );
+    assert_eq!(started_at, "2026-10-13T20:00:30.200Z");
+    assert_eq!(first_item_at.as_deref(), Some("2026-10-13T20:00:30.500Z"));
+    assert_eq!(
+        first_visible_at.as_deref(),
+        Some("2026-10-13T20:00:34.000Z")
+    );
+    assert_eq!(completed_at, "2026-10-13T20:00:35.000Z");
+    assert_eq!(attempts, Some(2));
+
+    // 3. Hidden `Item::Other` records must NOT stamp first_visible_at before
+    // real assistant text arrives, while recognized hosted tool records DO,
+    // and auth_resends on Event::Answered folds into attempts.
+    let mut call = CallTiming::default();
+    let hidden = json!({"type": "unknown_server_metadata", "id": "u1"});
+    assert!(
+        crate::hosted_search::hosted_tool(&hidden, &mut std::collections::HashMap::new()).is_none()
+    );
+    record_call(
+        &mut call,
+        &Event::Context(river_pilot_harness::Breakdown::default()),
+        || "2026-10-13T20:01:00.000Z".into(),
+    );
+    record_call(
+        &mut call,
+        &Event::Answered(
+            gateway_routing()
+                .with_attempt(UNIX_EPOCH + Duration::from_millis(1_791_921_660_200), 1),
+        ),
+        || panic!("unused"),
+    );
+    record_call(
+        &mut call,
+        &Event::Raw(json!({"type": "response.created", "response": {"id": "resp_h"}})),
+        || "2026-10-13T20:01:00.300Z".into(),
+    );
+    record_call(
+        &mut call,
+        &Event::ItemAdded(river_pilot_harness::Item::Other(hidden.clone())),
+        || panic!("hidden Item::Other must not mark visible output"),
+    );
+    record_call(
+        &mut call,
+        &Event::ItemDone(river_pilot_harness::Item::Other(hidden)),
+        || panic!("hidden Item::Other done must not mark visible output"),
+    );
+    record_call(
+        &mut call,
+        &Event::ReasoningDelta {
+            item_id: "r1".into(),
+            delta: "thinking".into(),
+        },
+        || panic!("reasoning delta must not mark visible output"),
+    );
+    record_call(
+        &mut call,
+        &Event::TextDelta {
+            item_id: "m1".into(),
+            delta: "answer".into(),
+        },
+        || "2026-10-13T20:01:02.000Z".into(),
+    );
+    let Some(RuntimeEvent::Call {
+        attempt_requested_at,
+        first_visible_at,
+        attempts,
+        routing,
+        ..
+    }) = record_call(&mut call, &Event::Usage(Usage::default()), || {
+        "2026-10-13T20:01:02.500Z".into()
+    })
+    else {
+        panic!("expected hidden-record test call");
+    };
+    assert_eq!(
+        attempt_requested_at.as_deref(),
+        Some("2026-10-13T20:01:00.200Z")
+    );
+    assert_eq!(
+        first_visible_at.as_deref(),
+        Some("2026-10-13T20:01:02.000Z")
+    );
+    assert_eq!(attempts, Some(2));
+    assert_eq!(routing.unwrap().auth_resends, 0);
+
+    // Recognized hosted tool record stamps first_visible_at immediately.
+    let mut call = CallTiming::default();
+    let hosted = json!({
+        "type": river_pilot_harness::hosted_search::OPENAI_CALL,
+        "id": "ws_1",
+        "status": "in_progress"
+    });
+    assert!(
+        crate::hosted_search::hosted_tool(&hosted, &mut std::collections::HashMap::new()).is_some()
+    );
+    record_call(
+        &mut call,
+        &Event::Context(river_pilot_harness::Breakdown::default()),
+        || "2026-10-13T20:02:00.000Z".into(),
+    );
+    record_call(
+        &mut call,
+        &Event::Raw(json!({"type": "response.created", "response": {"id": "resp_ws"}})),
+        || "2026-10-13T20:02:00.100Z".into(),
+    );
+    record_call(
+        &mut call,
+        &Event::ItemAdded(river_pilot_harness::Item::Other(hosted)),
+        || "2026-10-13T20:02:00.500Z".into(),
+    );
+    let Some(RuntimeEvent::Call {
+        first_visible_at, ..
+    }) = record_call(&mut call, &Event::Usage(Usage::default()), || {
+        "2026-10-13T20:02:01.000Z".into()
+    })
+    else {
+        panic!("expected hosted-tool call");
+    };
+    assert_eq!(
+        first_visible_at.as_deref(),
+        Some("2026-10-13T20:02:00.500Z")
+    );
 }
 
 #[test]
@@ -740,9 +1060,12 @@ fn compaction_calls_persist_as_typed_calls_with_route_and_hashes() -> Result<()>
     let event = crate::agent::compaction_call(river_pilot_harness::compaction::SummaryCall {
         response_id: "resp_summary".into(),
         requested_at: at(1_791_000_000_000),
+        attempt_requested_at: Some(at(1_791_000_000_100)),
         started_at: Some(at(1_791_000_000_250)),
-        first_item_at: None,
+        first_item_at: Some(at(1_791_000_000_300)),
+        first_visible_at: Some(at(1_791_000_000_500)),
         completed_at: at(1_791_000_001_500),
+        attempts: 2,
         usage: usage.clone(),
         routing: Some(gateway_routing()),
         request_hash: "00000000000000cc".into(),
@@ -751,11 +1074,17 @@ fn compaction_calls_persist_as_typed_calls_with_route_and_hashes() -> Result<()>
     let value = serde_json::to_value(&event)?;
     assert_eq!(value["kind"], "call");
     assert_eq!(value["compaction"], true);
+    assert_eq!(value["attemptRequestedAt"], "2026-10-03T04:00:00.100Z");
+    assert_eq!(value["firstVisibleAt"], "2026-10-03T04:00:00.500Z");
+    assert_eq!(value["attempts"], 2);
     let RuntimeEvent::Call {
         response_id,
         requested_at,
+        attempt_requested_at,
         started_at,
+        first_visible_at,
         completed_at,
+        attempts,
         usage: recorded,
         routing,
         request_hash,
@@ -767,6 +1096,15 @@ fn compaction_calls_persist_as_typed_calls_with_route_and_hashes() -> Result<()>
         panic!("expected a call event");
     };
     assert!(compaction);
+    assert_eq!(
+        attempt_requested_at.as_deref(),
+        Some("2026-10-03T04:00:00.100Z")
+    );
+    assert_eq!(
+        first_visible_at.as_deref(),
+        Some("2026-10-03T04:00:00.500Z")
+    );
+    assert_eq!(attempts, Some(2));
     assert_eq!(response_id, "resp_summary");
     assert_eq!(requested_at.as_deref(), Some("2026-10-03T04:00:00.000Z"));
     assert_eq!(started_at, "2026-10-03T04:00:00.250Z");

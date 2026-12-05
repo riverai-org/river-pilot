@@ -51,6 +51,7 @@ export function NoticeCards({
   dismissApp,
   settingUp = false,
   openProviders,
+  checkUpdate,
 }: {
   notices: NeedsYouNotice[];
   fail(error: unknown): void;
@@ -59,6 +60,8 @@ export function NoticeCards({
   settingUp?: boolean;
   /** Opens Settings → Providers from a notice whose fix is adding or switching providers. */
   openProviders?(): void;
+  /** Checks for a River Pilot update when the updater is available in this build. */
+  checkUpdate?(): void;
 }) {
   // Keeps the providers' data sharing read while the window shows, for the
   // model menu to ask what a model needs and the refusals' fixes to show it.
@@ -79,6 +82,17 @@ export function NoticeCards({
           <div className="notice-actions">
             {notice.sharing && <SharingReview account={notice.sharing} />}
             {notice.signIn && <SignInAgain account={notice.signIn} />}
+            {notice.openUpdate && checkUpdate && (
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  checkUpdate();
+                }}
+              >
+                Check for updates
+              </button>
+            )}
             {notice.openProviders && openProviders && (
               <button
                 type="button"

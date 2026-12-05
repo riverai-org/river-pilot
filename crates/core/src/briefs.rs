@@ -37,6 +37,13 @@ pub struct ReadBrief {
     pub id: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct SetBriefState {
+    pub id: String,
+    pub unread: Option<bool>,
+    pub archived: Option<bool>,
+}
+
 impl Store {
     pub fn create_brief(&mut self, owner: &str, input: Value) -> Result<Value> {
         let input: CreateBrief = serde_json::from_value(input).context("Invalid brief")?;
@@ -45,6 +52,7 @@ impl Store {
             &json!({
                 "kind": "brief", "revision": 0, "title": input.title,
                 "summary": input.summary, "text": input.text,
+                "unread": true, "archived": false,
             }),
         )
     }
@@ -73,7 +81,49 @@ impl Store {
                 brief[field] = json!(value);
             }
         }
+        // A new revision from the agent brings new content to read while keeping archive status.
+        brief["unread"] = json!(true);
         self.update_artifact(owner, &brief)
+    }
+
+    /// Updates a brief's read/archived state in place without creating a new
+    /// revision or changing its timestamp, so users can triage briefs while
+    /// the owning thread is busy.
+    pub fn set_brief_state(&mut self, owner: &str, input: Value) -> Result<Value> {
+        self.writable(owner)?;
+        let input: SetBriefState =
+            serde_json::from_value(input).context("Invalid brief state update")?;
+        let mut brief = rows(
+            &self.conn,
+            "SELECT body FROM artifacts WHERE id=?1 AND thread_id=?2",
+            params![input.id, owner],
+        )?
+        .pop()
+        .context("Brief not found in this thread")?;
+        if brief["kind"] != "brief" {
+            bail!("{} is not a brief", input.id);
+        }
+        let mut changed = false;
+        if let Some(unread) = input.unread
+            && brief["unread"].as_bool() != Some(unread)
+        {
+            brief["unread"] = json!(unread);
+            changed = true;
+        }
+        if let Some(archived) = input.archived
+            && brief["archived"].as_bool() != Some(archived)
+        {
+            brief["archived"] = json!(archived);
+            changed = true;
+        }
+        if !changed {
+            return Ok(brief);
+        }
+        self.conn.execute(
+            "UPDATE artifacts SET body=?2 WHERE id=?1",
+            params![input.id, brief.to_string()],
+        )?;
+        Ok(brief)
     }
 }
 

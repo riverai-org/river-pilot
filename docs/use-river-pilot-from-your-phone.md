@@ -170,7 +170,7 @@ active first. Each shows:
 - **Paired**: the date.
 
 **Rename** changes the name the computer shows. The list stays on this
-computer: it is never sent to linked hosts, with usage analytics, or
+computer: it is never sent to linked hosts or
 anywhere else. Headless: `river-pilot-daemon phones`, and `river-pilot-daemon phones
 rename <id> <name>`.
 

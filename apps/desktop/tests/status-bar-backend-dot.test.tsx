@@ -4,14 +4,36 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { backend } from '../src/api';
 import { setHostsForTest } from '../src/hosts';
+import { LinkError } from '../src/linkError';
 import { StatusBar, type ModelRoute } from '../src/StatusBar';
 import { defaultConfig, type Config, type Thread } from '../src/types';
 
-vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
+const eventListeners = vi.hoisted(
+  () => new Map<string, Set<(event: { payload: unknown }) => void>>(),
+);
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (event: string, handler: (event: { payload: unknown }) => void) => {
+    let set = eventListeners.get(event);
+    if (!set) {
+      set = new Set();
+      eventListeners.set(event, set);
+    }
+    set.add(handler);
+    return () => {
+      set.delete(handler);
+    };
+  }),
+}));
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }));
 vi.mock('../src/api', () => ({ backend: vi.fn(), workflow: vi.fn(), act: vi.fn() }));
 // This computer's daemon asks a linked host its routes.
 vi.mock('../src/model-catalog', () => ({ useAsksHost: () => true }));
+
+function emitEvent(event: string, payload: unknown = null) {
+  for (const handler of eventListeners.get(event) ?? []) {
+    handler({ payload });
+  }
+}
 
 /** How the host answers `model_route`; every other call stays unanswered. */
 let answerRoute: () => Promise<ModelRoute>;
@@ -38,17 +60,23 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  eventListeners.clear();
   vi.mocked(backend).mockReset();
   vi.unstubAllGlobals();
 });
 
 /** Shows the bar for a thread on `host`, this computer by default, whose model is `model`. */
-async function renderBar(model: string, config: Config = defaultConfig, host = 'mac') {
+async function renderBar(
+  model: string,
+  config: Config = defaultConfig,
+  host = 'mac',
+  attach: Parameters<typeof StatusBar>[0]['attach'] = { state: 'local' },
+) {
   const thread = { id: 't', host, model, status: 'idle', placement: 'active' } as Thread;
   await act(async () =>
     root.render(
       <StatusBar
-        attach={{ state: 'local' }}
+        attach={attach}
         refreshAll={() => {}}
         openHosts={() => {}}
         thread={thread}
@@ -164,4 +192,329 @@ it('shows a backend that is not set up grey, and says so', async () => {
     title: 'Not set up',
   });
   expect(button().title).toBe('Click to set up providers.');
+});
+
+const HOSTED_ROUTE: ModelRoute = {
+  provider: 'hosted-messages',
+  providerName: 'Hosted · Messages',
+  groupName: 'Hosted',
+  model: 'reconnect-fixture',
+  baseUrl: 'https://hosted.example/v1',
+  api: 'Messages',
+  auth: 'session:hosted',
+};
+
+it('waits until a reconnecting linked host has control and data up before calling model_route', async () => {
+  setHostsForTest({
+    self: { id: 'mac', name: 'studio-mini' },
+    hosts: [
+      {
+        id: 'vm',
+        name: 'vm-1',
+        state: 'connected',
+        data: 'up',
+        synced: true,
+        daemon: { capabilities: ['hosts', 'refresh_models'] },
+      },
+    ],
+  });
+  answerRoute = async () => HOSTED_ROUTE;
+  await renderBar('reconnect-fixture-gap', defaultConfig, 'vm');
+  expect(button().textContent).toBe('Hosted · hosted.example');
+  expect(dot().className).toBe('status-dot connected');
+
+  // Drop into reconnecting, then control-up while data is still down:
+  // neither transition fires model_route or latches Route unavailable.
+  vi.mocked(backend).mockClear();
+  answerRoute = () => Promise.reject(new Error('must not be called while link is not ready'));
+  await act(async () =>
+    setHostsForTest({
+      self: { id: 'mac', name: 'studio-mini' },
+      hosts: [{ id: 'vm', name: 'vm-1', state: 'reconnecting', since: new Date().toISOString() }],
+    }),
+  );
+  expect(backend).not.toHaveBeenCalledWith('model_route', expect.anything());
+  expect(button().textContent).toBe('Hosted · hosted.example');
+  expect(dot().className).toBe('status-dot connected');
+
+  await act(async () =>
+    setHostsForTest({
+      self: { id: 'mac', name: 'studio-mini' },
+      hosts: [
+        {
+          id: 'vm',
+          name: 'vm-1',
+          state: 'connected',
+          data: 'down',
+          synced: false,
+          daemon: { capabilities: ['hosts', 'refresh_models'] },
+        },
+      ],
+    }),
+  );
+  expect(backend).not.toHaveBeenCalledWith('model_route', expect.anything());
+  expect(dot().className).toBe('status-dot connected');
+
+  // Once data comes up, model_route fires cleanly and resolves.
+  answerRoute = async () => HOSTED_ROUTE;
+  await act(async () =>
+    setHostsForTest({
+      self: { id: 'mac', name: 'studio-mini' },
+      hosts: [
+        {
+          id: 'vm',
+          name: 'vm-1',
+          state: 'connected',
+          data: 'up',
+          synced: true,
+          daemon: { capabilities: ['hosts', 'refresh_models'] },
+        },
+      ],
+    }),
+  );
+  expect(backend).toHaveBeenCalledWith('model_route', {
+    model: 'reconnect-fixture-gap',
+    host: 'vm',
+  });
+  expect(button().textContent).toBe('Hosted · hosted.example');
+  expect(dot().className).toBe('status-dot connected');
+});
+
+it('clears Route unavailable and recovers when a linked host upgrades or reconnects', async () => {
+  setHostsForTest({
+    self: { id: 'mac', name: 'studio-mini' },
+    hosts: [
+      {
+        id: 'vm',
+        name: 'vm-1',
+        state: 'connected',
+        data: 'up',
+        synced: true,
+        daemon: { capabilities: ['hosts'] },
+      },
+    ],
+  });
+  const oldDaemonError = 'vm-1 runs a River Pilot daemon from before model_route; update it';
+  answerRoute = () => Promise.reject(new Error(oldDaemonError));
+  await renderBar('upgrade-fixture', defaultConfig, 'vm');
+  expect(dot().className).toBe('status-dot failed');
+  expect(button().textContent).toBe('Route unavailable');
+  expect(button().title).toContain(oldDaemonError);
+
+  // Disconnecting clears the stale red error instead of leaving it latched.
+  vi.mocked(backend).mockClear();
+  await act(async () =>
+    setHostsForTest({
+      self: { id: 'mac', name: 'studio-mini' },
+      hosts: [{ id: 'vm', name: 'vm-1', state: 'reconnecting', since: new Date().toISOString() }],
+    }),
+  );
+  expect(backend).not.toHaveBeenCalledWith('model_route', expect.anything());
+  expect(dot().className).toBe('status-dot connecting');
+  expect(button().textContent).toBe('Resolving route…');
+
+  // Reconnecting with the upgraded daemon resolves the route cleanly.
+  answerRoute = async () => HOSTED_ROUTE;
+  await act(async () =>
+    setHostsForTest({
+      self: { id: 'mac', name: 'studio-mini' },
+      hosts: [
+        {
+          id: 'vm',
+          name: 'vm-1',
+          state: 'connected',
+          data: 'up',
+          synced: true,
+          daemon: { capabilities: ['hosts', 'refresh_models'] },
+        },
+      ],
+    }),
+  );
+  expect(backend).toHaveBeenCalledWith('model_route', { model: 'upgrade-fixture', host: 'vm' });
+  expect(dot().className).toBe('status-dot connected');
+  expect(button().textContent).toBe('Hosted · hosted.example');
+});
+
+it('recovers from Route unavailable across a fast restart batched into one render', async () => {
+  setHostsForTest({
+    self: { id: 'mac', name: 'studio-mini' },
+    hosts: [
+      {
+        id: 'vm',
+        name: 'vm-1',
+        state: 'connected',
+        data: 'up',
+        synced: true,
+        daemon: { capabilities: ['hosts', 'refresh_models'] },
+      },
+    ],
+  });
+  answerRoute = () => Promise.reject(new Error('No provider lists "fast-restart-fixture"'));
+  await renderBar('fast-restart-fixture', defaultConfig, 'vm');
+  expect(dot().className).toBe('status-dot failed');
+  expect(button().textContent).toBe('Route unavailable');
+
+  // A fast drop + reconnect arriving before React renders `up === false` still
+  // bumps the host's connection epoch and triggers a clean re-resolve.
+  vi.mocked(backend).mockClear();
+  answerRoute = async () => HOSTED_ROUTE;
+  await act(async () => {
+    setHostsForTest({
+      self: { id: 'mac', name: 'studio-mini' },
+      hosts: [{ id: 'vm', name: 'vm-1', state: 'reconnecting', since: new Date().toISOString() }],
+    });
+    setHostsForTest({
+      self: { id: 'mac', name: 'studio-mini' },
+      hosts: [
+        {
+          id: 'vm',
+          name: 'vm-1',
+          state: 'connected',
+          data: 'up',
+          synced: true,
+          daemon: { capabilities: ['hosts', 'refresh_models'] },
+        },
+      ],
+    });
+  });
+  expect(backend).toHaveBeenCalledWith('model_route', {
+    model: 'fast-restart-fixture',
+    host: 'vm',
+  });
+  expect(dot().className).toBe('status-dot connected');
+  expect(button().textContent).toBe('Hosted · hosted.example');
+});
+
+it('recovers from Route unavailable on peer-synced even without an observed state drop', async () => {
+  setHostsForTest({
+    self: { id: 'mac', name: 'studio-mini' },
+    hosts: [
+      {
+        id: 'vm',
+        name: 'vm-1',
+        state: 'connected',
+        data: 'up',
+        synced: true,
+        daemon: { capabilities: ['hosts', 'refresh_models'] },
+      },
+    ],
+  });
+  answerRoute = () => Promise.reject(new Error('No provider lists "peer-sync-fixture"'));
+  await renderBar('peer-sync-fixture', defaultConfig, 'vm');
+  expect(dot().className).toBe('status-dot failed');
+  expect(button().textContent).toBe('Route unavailable');
+
+  // Another host's sync does not disturb this host's state.
+  vi.mocked(backend).mockClear();
+  await act(async () => emitEvent('river-pilot-peer-synced', { host: 'other-vm' }));
+  expect(backend).not.toHaveBeenCalledWith('model_route', expect.anything());
+  expect(dot().className).toBe('status-dot failed');
+
+  // First retry after sync hits a transient link error: must clear red instead of latching.
+  answerRoute = () => Promise.reject(new LinkError('Not connected to vm-1'));
+  await act(async () => emitEvent('river-pilot-peer-synced', { host: 'vm' }));
+  expect(backend).toHaveBeenCalledWith('model_route', { model: 'peer-sync-fixture', host: 'vm' });
+  expect(dot().className).toBe('status-dot connecting');
+  expect(button().textContent).toBe('Resolving route…');
+
+  // Next sync succeeds cleanly.
+  answerRoute = async () => HOSTED_ROUTE;
+  await act(async () => emitEvent('river-pilot-peer-synced', { host: 'vm' }));
+  expect(dot().className).toBe('status-dot connected');
+  expect(button().textContent).toBe('Hosted · hosted.example');
+});
+
+it('re-resolves and clears Route unavailable when a connected host gains capabilities', async () => {
+  setHostsForTest({
+    self: { id: 'mac', name: 'studio-mini' },
+    hosts: [
+      {
+        id: 'vm',
+        name: 'vm-1',
+        state: 'connected',
+        data: 'up',
+        synced: true,
+        daemon: { capabilities: ['hosts'] },
+      },
+    ],
+  });
+  answerRoute = () =>
+    Promise.reject(new Error('vm-1 runs a River Pilot daemon from before model_route; update it'));
+  await renderBar('cap-change-fixture', defaultConfig, 'vm');
+  expect(dot().className).toBe('status-dot failed');
+
+  vi.mocked(backend).mockClear();
+  answerRoute = async () => HOSTED_ROUTE;
+  await act(async () =>
+    setHostsForTest({
+      self: { id: 'mac', name: 'studio-mini' },
+      hosts: [
+        {
+          id: 'vm',
+          name: 'vm-1',
+          state: 'connected',
+          data: 'up',
+          synced: true,
+          daemon: { capabilities: ['hosts', 'refresh_models'] },
+        },
+      ],
+    }),
+  );
+  expect(backend).toHaveBeenCalledWith('model_route', { model: 'cap-change-fixture', host: 'vm' });
+  expect(dot().className).toBe('status-dot connected');
+  expect(button().textContent).toBe('Hosted · hosted.example');
+});
+
+it('gates linked-host model_route on the window attach link as well as the peer link', async () => {
+  setHostsForTest({
+    self: { id: 'mac', name: 'studio-mini' },
+    hosts: [
+      {
+        id: 'vm',
+        name: 'vm-1',
+        state: 'connected',
+        data: 'up',
+        synced: true,
+        daemon: { capabilities: ['hosts', 'refresh_models'] },
+      },
+    ],
+  });
+  answerRoute = () => Promise.reject(new Error('No provider lists "attach-drop-fixture"'));
+  await renderBar('attach-drop-fixture', defaultConfig, 'vm', {
+    state: 'connected',
+    host: 'hub',
+    data: 'up',
+  });
+  expect(dot().className).toBe('status-dot failed');
+  expect(button().textContent).toBe('Route unavailable');
+
+  // If the window's own attach link drops while the peer link snapshot still says connected,
+  // clear the stale error and do not fire model_route until attach returns with data up.
+  vi.mocked(backend).mockClear();
+  await renderBar('attach-drop-fixture', defaultConfig, 'vm', {
+    state: 'reconnecting',
+    host: 'hub',
+    since: new Date().toISOString(),
+    attempts: 1,
+    error: 'disconnected',
+  });
+  expect(backend).not.toHaveBeenCalledWith('model_route', expect.anything());
+  expect(dot().className).toBe('status-dot connecting');
+
+  await renderBar('attach-drop-fixture', defaultConfig, 'vm', {
+    state: 'connected',
+    host: 'hub',
+    data: 'down',
+  });
+  expect(backend).not.toHaveBeenCalledWith('model_route', expect.anything());
+
+  answerRoute = async () => HOSTED_ROUTE;
+  await renderBar('attach-drop-fixture', defaultConfig, 'vm', {
+    state: 'connected',
+    host: 'hub',
+    data: 'up',
+  });
+  expect(backend).toHaveBeenCalledWith('model_route', { model: 'attach-drop-fixture', host: 'vm' });
+  expect(dot().className).toBe('status-dot connected');
+  expect(button().textContent).toBe('Hosted · hosted.example');
 });

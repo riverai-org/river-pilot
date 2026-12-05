@@ -19,6 +19,8 @@ vi.mock('../src/SessionRestore', () => ({ ResumeThread: () => null }));
 vi.mock('../src/api', () => ({
   act: vi.fn(async () => ({})),
   backend: vi.fn(async () => ({ docs: [], skills: [], invalidSkills: [] })),
+  workflow: vi.fn(async () => ({ plans: [] })),
+  isLinkError: () => false,
 }));
 
 const chief: MentionCandidate = {

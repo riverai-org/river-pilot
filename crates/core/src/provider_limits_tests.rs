@@ -394,3 +394,99 @@ async fn sign_in_configure_reconfigure_retire_and_revive_emits_metadata_without_
     let epoch2 = sign_in_events[2]["signIn"].as_u64().unwrap();
     assert!(epoch2 > epoch1, "{sign_in_events:?}");
 }
+
+#[tokio::test]
+async fn refusals_and_shared_backoff_leave_usage_limit_meters_unaffected() {
+    use std::time::Duration;
+
+    let root = tempfile::tempdir().unwrap();
+    let stand = stand().await;
+    let presets = [stand.preset.clone()];
+    let core = core_with_preset(&stand, root.path(), true).await;
+    let account = stand.preset.sign_in.clone();
+    let sign_in = core.state.sign_ins.get(&account).unwrap().epoch();
+
+    let baseline_payload = json!({
+        "windows": [
+            {
+                "id": "five_hour",
+                "label": "5-hour",
+                "used_percent": 28,
+                "remaining_percent": 72,
+                "resets_at": "2026-12-03T21:45:00Z",
+                "window_seconds": 18_000,
+            },
+            {
+                "id": "seven_day",
+                "label": "Weekly",
+                "used_percent": 16,
+                "remaining_percent": 84,
+                "resets_at": "2026-12-07T14:00:00Z",
+                "window_seconds": 604_800,
+            }
+        ],
+        "checked_at": "2026-12-03T18:30:00Z",
+    });
+    stand.service.lock().limits = Some(baseline_payload);
+
+    let baseline = read_all_in(&core, &presets).await;
+    assert_eq!(baseline.limits.len(), 1);
+    assert!(baseline.transient.is_empty());
+
+    // 1. Concurrency / RPM 429 and per-pod 503 busy on `/account/limits` are
+    //    treated as transient so existing 5h/7d meter readings stay intact.
+    for (status, code, msg) in [
+        (
+            429,
+            "rate_limited",
+            "too many concurrent requests for this account; retry shortly",
+        ),
+        (
+            429,
+            "rate_limited",
+            "too many requests for this account; retry shortly",
+        ),
+        (503, "busy", "Service is busy; retry shortly"),
+    ] {
+        stand.service.lock().limits_answer = Some((
+            status,
+            vec![("retry-after".into(), "5".into())],
+            json!({"error": {"code": code, "message": msg, "retryable": true, "retry_after_seconds": 5}}),
+        ));
+        let refused = read_all_in(&core, &presets).await;
+        assert!(refused.limits.is_empty(), "{status} {code}");
+        assert_eq!(
+            refused.transient.get(&account),
+            Some(&sign_in),
+            "{status} {code}"
+        );
+    }
+    stand.service.lock().limits_answer = None;
+
+    // 2. While the account is in shared rate-limit backoff, `read_all_in`
+    //    returns transient WITHOUT sending an HTTP request (no RPM burn).
+    let hits_before = stand.service.lock().hits.len();
+    let scope_key = crate::providers::session_scope_key(&account);
+    let (_, shared) = core.state.catalog.account_epoch_and_backoff(&scope_key);
+    let _ = shared.record_rate_limit(
+        0,
+        Some(Duration::from_secs(5)),
+        Duration::from_millis(50),
+        river_pilot_harness::BusyScope::Account,
+        "account busy".into(),
+    );
+    let during_backoff = read_all_in(&core, &presets).await;
+    assert!(during_backoff.limits.is_empty());
+    assert_eq!(during_backoff.transient.get(&account), Some(&sign_in));
+    assert_eq!(
+        stand.service.lock().hits.len(),
+        hits_before,
+        "usage-limits poll must not hit the server while account is in shared backoff"
+    );
+
+    // 3. Once backoff clears, the 5h/7d meters read back unchanged.
+    shared.record_success(1);
+    let after = read_all_in(&core, &presets).await;
+    assert_eq!(after.limits, baseline.limits);
+    assert!(after.transient.is_empty());
+}

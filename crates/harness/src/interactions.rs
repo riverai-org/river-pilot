@@ -1,6 +1,9 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -11,6 +14,7 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::{
+    backoff::BusyScope,
     dialect::Dialect,
     item::{
         Content, FunctionCall, FunctionCallTag, Item, Message, MessageTag, Reasoning,
@@ -19,8 +23,8 @@ use crate::{
     responses::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
         PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
-        SessionAuth, SseFrames, StreamEvent, StreamPhase, Usage, http_client_awaiting_headers,
-        read_error_body, retry_after, with_retries,
+        SentResponse, SessionAuth, SharedBackoff, SseFrames, StreamEvent, StreamPhase, Usage,
+        http_client_awaiting_headers, read_error_body, retry_after, with_retries_with,
     },
     tools::BoxFuture,
 };
@@ -319,6 +323,8 @@ pub struct InteractionsClient {
     http: reqwest::Client,
     retry: RetryPolicy,
     headers: reqwest::header::HeaderMap,
+    backoff: Option<Arc<SharedBackoff>>,
+    provider_name: Option<String>,
 }
 
 impl InteractionsClient {
@@ -329,6 +335,8 @@ impl InteractionsClient {
             http: http_client_awaiting_headers()?,
             retry,
             headers: reqwest::header::HeaderMap::new(),
+            backoff: None,
+            provider_name: None,
         })
     }
 
@@ -348,6 +356,19 @@ impl InteractionsClient {
     /// The signed-in account a `session:` credential names.
     pub fn with_session(mut self, session: Option<Arc<dyn SessionAuth>>) -> Self {
         self.authorizer = self.authorizer.with_session(session);
+        self
+    }
+
+    /// Coordinates rate-limit backoff and pause suppression across parallel
+    /// clients sharing the same provider account.
+    pub fn with_backoff(mut self, backoff: Option<Arc<SharedBackoff>>) -> Self {
+        self.backoff = backoff;
+        self
+    }
+
+    /// Display name of the provider for retry status lines.
+    pub fn with_provider_name(mut self, name: Option<String>) -> Self {
+        self.provider_name = name;
         self
     }
 
@@ -438,7 +459,13 @@ impl InteractionsClient {
         let (sink, events) = tokio::sync::mpsc::channel(1);
         drop(events);
         let done = self
-            .stream_once(&body, &sink, &Mutex::new(None), Some(PREVIEW_STREAM_BYTES))
+            .stream_once(
+                &body,
+                &sink,
+                &Mutex::new(None),
+                Some(PREVIEW_STREAM_BYTES),
+                None,
+            )
             .await?;
         Ok(done.preview_text())
     }
@@ -449,6 +476,7 @@ impl InteractionsClient {
         sink: &EventSink,
         output_error: &Mutex<Option<String>>,
         mut byte_budget: Option<usize>,
+        resends: Option<&AtomicU32>,
     ) -> Result<Completion, RequestError> {
         let url = self.endpoint().url("interactions");
         let build = || {
@@ -467,17 +495,18 @@ impl InteractionsClient {
             if byte_budget.is_some() {
                 self.authorizer.send_once("interactions", build).await
             } else {
-                self.authorizer.send("interactions", build).await
+                self.authorizer.send("interactions", build, resends).await
             }
         };
-        let response = tokio::time::timeout(self.retry.first_byte_timeout, send)
-            .await
-            .map_err(|_| {
-                retryable(format!(
-                    "Gemini sent no response headers within {:?}",
-                    self.retry.first_byte_timeout
-                ))
-            })??;
+        let SentResponse { response, sent_at } =
+            tokio::time::timeout(self.retry.first_byte_timeout, send)
+                .await
+                .map_err(|_| {
+                    retryable(format!(
+                        "Gemini sent no response headers within {:?}",
+                        self.retry.first_byte_timeout
+                    ))
+                })??;
         let status = response.status();
         if !status.is_success() {
             if byte_budget.is_some() {
@@ -518,7 +547,9 @@ impl InteractionsClient {
                 RequestError::from_status(status, &text, message, after, &self.endpoint().base_url)
             });
         }
-        let routing = Routing::observe(self.endpoint(), body, response.headers());
+        let auth_resends = resends.map_or(0, |counter| counter.swap(0, Ordering::Relaxed));
+        let routing = Routing::observe(self.endpoint(), body, response.headers())
+            .with_attempt(sent_at, auth_resends);
         let _ = sink.send(StreamEvent::Answered(routing)).await;
         let mut stream = response.bytes_stream();
         let mut frames = SseFrames::default();
@@ -591,17 +622,27 @@ impl ResponsesClient for InteractionsClient {
         Box::pin(async move {
             let body = &body(request)?;
             let output_error = &Mutex::new(None);
+            let resends = &AtomicU32::new(0);
             let sink = &sink;
-            with_retries(&self.retry, Some(sink), || async move {
-                let Some(error) = output_error.lock().clone() else {
-                    return self.stream_once(body, sink, output_error, None).await;
-                };
-                let mut body = body.clone();
-                if let Some(input) = body["input"].as_array_mut() {
-                    input.push(json!({"type":"user_input","content":[{"type":"text","text":format!("Your previous attempt at this response failed with this error, so it was discarded: {error}")}]}));
-                }
-                self.stream_once(&body, sink, output_error, None).await
-            })
+            with_retries_with(
+                &self.retry,
+                Some(sink),
+                self.backoff.as_deref(),
+                self.provider_name.as_deref(),
+                |_| async move {
+                    let Some(error) = output_error.lock().clone() else {
+                        return self
+                            .stream_once(body, sink, output_error, None, Some(resends))
+                            .await;
+                    };
+                    let mut body = body.clone();
+                    if let Some(input) = body["input"].as_array_mut() {
+                        input.push(json!({"type":"user_input","content":[{"type":"text","text":format!("Your previous attempt at this response failed with this error, so it was discarded: {error}")}]}));
+                    }
+                    self.stream_once(&body, sink, output_error, None, Some(resends))
+                        .await
+                },
+            )
             .await
         })
     }
@@ -1126,6 +1167,7 @@ impl Steps {
                     RequestError::RateLimited {
                         message,
                         after: retry_delay(error),
+                        scope: BusyScope::Account,
                     }
                 } else if transient || unusable_output {
                     retryable(message)

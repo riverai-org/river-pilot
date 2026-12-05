@@ -634,6 +634,7 @@ async fn a_spent_usage_refusal_is_final_with_the_server_s_own_words() {
                 code,
                 message: said,
                 url: None,
+                ..
             }) => {
                 assert_eq!(code, river_pilot_harness::responses::USAGE_REFUSAL);
                 assert!(body.contains(said.as_str()), "{said}");

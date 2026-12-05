@@ -120,7 +120,28 @@ impl ApiKeys {
         }
     }
 
-    pub fn configure(&self, config_path: &Path, providers: &[Provider]) {
+    /// Registers active key-backed session accounts and returns any previously
+    /// registered accounts that were removed.
+    pub fn configure(&self, config_path: &Path, providers: &[Provider]) -> Vec<String> {
+        self.configure_using(config_path, providers, &self.secrets)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn configure_with_secrets(
+        &self,
+        config_path: &Path,
+        providers: &[Provider],
+        secrets: &Arc<dyn Secrets>,
+    ) -> Vec<String> {
+        self.configure_using(config_path, providers, secrets)
+    }
+
+    fn configure_using(
+        &self,
+        config_path: &Path,
+        providers: &[Provider],
+        secrets: &Arc<dyn Secrets>,
+    ) -> Vec<String> {
         let wanted: BTreeSet<String> = providers
             .iter()
             .filter_map(|provider| provider.account().map(|account| (provider, account)))
@@ -131,17 +152,19 @@ impl ApiKeys {
                     Arc::new(ApiKeyAccount {
                         account: account.to_owned(),
                         label: format!("{} API key", provider.display_name()),
-                        secrets: self.secrets.clone(),
+                        secrets: secrets.clone(),
                     }),
                 );
                 account.to_owned()
             })
             .collect();
         let mut registered = self.registered.lock();
-        for stale in registered.difference(&wanted) {
+        let removed: Vec<String> = registered.difference(&wanted).cloned().collect();
+        for stale in &removed {
             self.accounts.unregister(stale);
         }
         *registered = wanted;
+        removed
     }
 }
 
