@@ -1,0 +1,524 @@
+/*
+ * A long thread list, kept readable: a switch for what it shows, quiet
+ * threads dimmed and folded away, and projects marked by a rule, not a box.
+ */
+/*
+ * The switch stands above the list, outside its scroll, so nothing passes
+ * under it and it needs no backing of its own: the sidebar's ground, glass
+ * included, shows around it unchanged.
+ */
+.sidebar-focus {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  /* 8px above, and a little room below, so rows scrolling up stop short of it. */
+  margin: 8px 8px 4px;
+  padding: 2px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+/* The first row keeps its distance from the switch at rest. */
+.sidebar-focus + nav {
+  padding-top: 0;
+}
+/* A warp at the top sits as far below the switch as the switch sits below what is above it. */
+.sidebar-focus + nav > .thread-list > .warp:first-child {
+  margin-top: 4px;
+}
+/* Scrolled, the list fades out under the switch instead of being cut off. */
+.sidebar nav[data-scrolled] {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 8px);
+}
+.sidebar-focus button {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.sidebar-focus button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  /* The two tabs share the track equally. */
+  flex: 1 1 0;
+  padding: 0 4px;
+}
+/* How many threads a narrowing tab lists, in a small pill beside its name. */
+.focus-count {
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+}
+.sidebar-focus button[aria-checked='true'] .focus-count {
+  color: var(--text);
+}
+.sidebar-focus button:hover {
+  color: var(--text);
+}
+.sidebar-focus button[aria-checked='true'] {
+  color: var(--text);
+  background: var(--selected);
+}
+
+/* The row that stands for a group's quiet threads, and opens them. */
+.thread-fold {
+  display: block;
+  width: 100%;
+  height: 24px;
+  padding: 0 8px 0 31px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--subtle);
+  background: transparent;
+  font-size: 12px;
+  text-align: left;
+}
+.thread-fold:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+/* A quiet thread steps back: its title dims and its age waits for the tooltip. */
+.thread-row[data-quiet]:not(.selected, :hover) .thread-label {
+  color: var(--muted);
+}
+.thread-row[data-quiet] .thread-meta {
+  display: none;
+}
+
+/*
+ * A project is a soft card tinted with its own colour: a faint fill and
+ * hairline, its name in plain bold with the fold caret after it. A style of
+ * the project's own still wins.
+ */
+.warp,
+:root:not([data-theme='dark']) .warp:not(.drop-target) {
+  margin: 8px 0;
+  padding: 4px 4px 6px;
+  border: 1px solid var(--warp-outline, color-mix(in oklch, var(--warp) 28%, transparent));
+  border-radius: 12px;
+  /* Faint enough that rows keep the sidebar's own contrast. */
+  background: var(--warp-background, color-mix(in oklch, var(--warp) 10%, transparent));
+}
+.warp-header {
+  min-height: 28px;
+  padding: 2px 6px 2px 8px;
+  color: var(--text);
+  font-size: 13px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.warp-toggle {
+  order: 1;
+  color: var(--subtle);
+}
+.warp-summary,
+.warp-add {
+  order: 2;
+}
+
+/* The project's name keeps its width; the summary beside it gives way first. */
+.warp-name {
+  flex: 0 0 auto;
+  max-width: 60%;
+}
+.warp-summary {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.warp-activity {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+/* A count wears the shape its threads wear in the rows below; neither shape moves. */
+.warp-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.warp-count::before {
+  content: '';
+  flex: none;
+  box-sizing: border-box;
+}
+.warp-count[data-shape='diamond']::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 1px;
+  background: var(--needs-you-mark);
+  transform: rotate(45deg);
+}
+.warp-count[data-shape='arc']::before {
+  width: 9px;
+  height: 9px;
+  border: 1.5px solid var(--text);
+  border-right-color: transparent;
+  border-radius: 50%;
+  transform: rotate(45deg);
+}
+
+/* The list scrolls without a bar, so its gutters match on both sides. */
+.sidebar nav::-webkit-scrollbar {
+  display: none;
+}
+
+.warp-name[data-toggles] {
+  cursor: pointer;
+}
+
+/* Subthreads stand clear of their guide line, their marks under the parent's title. */
+.delegated-threads {
+  padding-inline-start: 6px;
+}
+
+/*
+ * Renaming a project keeps its header as it was: the name becomes editable in
+ * place, with no box around it, and only the caret and the selection say so.
+ */
+.warp-header .rename {
+  flex: 0 1 auto;
+  field-sizing: content;
+  min-width: 2ch;
+  max-width: 60%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  outline: 0;
+  box-shadow: none;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  letter-spacing: inherit;
+}
+.warp-header .rename:focus,
+.warp-header .rename:focus-visible {
+  border: 0;
+  outline: 0;
+  box-shadow: none;
+}
+
+/* A thread renames the same way: its title, editable where it stands. */
+:is(.thread-label, .search-thread-row) .rename,
+:is(.thread-label, .search-thread-row) .rename:focus,
+:is(.thread-label, .search-thread-row) .rename:focus-visible {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  outline: 0;
+  box-shadow: none;
+  color: var(--thread-name-color, var(--warp-thread-color, inherit));
+  background: transparent;
+  font-family: var(--thread-name-font, var(--warp-thread-font, inherit));
+  font-size: var(--thread-name-size, var(--warp-thread-size, 13px));
+  font-weight: 400;
+  line-height: inherit;
+}
+
+/*
+ * One yellow says "needs you" wherever the list says it: the row's mark, a
+ * project's count and the tab's badge. The badges fill with it under dark
+ * figures in every theme. A small mark stands on the page alone, so in light
+ * mode it takes a deeper amber that keeps its shape against a pale sidebar or
+ * project card, as the red square does.
+ */
+:root {
+  --needs-you: #eeb02e;
+  --needs-you-mark: var(--needs-you);
+}
+:root:not([data-theme='dark']) {
+  --needs-you-mark: #b07200;
+}
+.sidebar .thread-indicator[data-tone='warning'] {
+  color: var(--needs-you-mark);
+}
+
+/*
+ * The top of the sidebar on one 8px rhythm: a row of the four destinations
+ * with New Thread at its right end as a soft grey button, then the search
+ * field. Each control is 30px tall.
+ */
+.sidebar-top {
+  gap: 8px;
+  padding: 6px 8px 0;
+}
+.sidebar-actions {
+  display: flex;
+  align-items: center;
+  /* One small gap through the row, New Thread included: lit neighbours sit close, never touching. */
+  gap: 4px;
+}
+.sidebar-actions .destination {
+  flex: 1;
+  height: 30px;
+  border-radius: 8px;
+}
+.sidebar-actions .new-thread-row {
+  flex: none;
+  height: 30px;
+  border-radius: 8px;
+  /* The colour a selected row or destination wears, so the button belongs to the theme. */
+  background: var(--selected);
+  color: var(--text);
+}
+.sidebar-actions .new-thread {
+  justify-content: center;
+  width: 30px;
+  padding: 0;
+  border-radius: 8px 0 0 8px;
+  color: inherit;
+}
+/* The button is its plus alone; a wide sidebar has room for the word too. */
+.sidebar-top {
+  container-type: inline-size;
+}
+.sidebar-actions .new-thread span {
+  display: none;
+}
+@container (min-width: 340px) {
+  .sidebar-actions .new-thread {
+    gap: 4px;
+    width: auto;
+    padding: 0 10px 0 8px;
+    font-weight: 600;
+  }
+  .sidebar-actions .new-thread span {
+    display: inline;
+    flex: none;
+  }
+}
+.sidebar-actions .new-thread svg,
+.sidebar-actions .new-thread-options {
+  color: inherit;
+}
+.sidebar-actions .new-thread-options {
+  width: 22px;
+  padding: 0;
+  border-left: 1px solid color-mix(in srgb, var(--text) 22%, transparent);
+  border-radius: 0 8px 8px 0;
+}
+.sidebar-actions .new-thread-options svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+.sidebar-actions .new-thread:hover,
+.sidebar-actions .new-thread-options:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+  color: inherit;
+}
+.sidebar-top .thread-search {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+}
+
+/* The pages' buttons sit straight in the row, each an equal share of it. */
+.sidebar-actions .destinations {
+  display: contents;
+}
+/* The same mark beside the window's title while that thread is open. */
+.title-thread .title-delegate {
+  flex: none;
+  color: var(--muted);
+}
+
+/* Find and the thread menu are the size of the title bar's other controls. */
+.title-thread-actions .pane-menu-toggle {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  color: var(--muted);
+}
+.title-thread-actions .pane-menu-toggle:hover:enabled {
+  color: var(--text);
+}
+
+/* The thread that acts for the user, first in the icon row. What waits shows on its row and the
+   Needs you tab; the icon only marks what is new since the user last looked. */
+.sidebar-actions .chief-icon {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  margin: 0;
+  border-radius: 8px;
+  background: none;
+}
+.sidebar-actions .chief-icon > button {
+  position: relative;
+  flex: 1;
+  justify-content: center;
+  height: 30px;
+  min-height: 0;
+  padding: 0;
+  border-radius: 8px;
+  color: var(--muted);
+}
+.sidebar-actions .chief-icon > button:hover:enabled {
+  background: var(--hover);
+}
+.sidebar-actions .chief-icon.selected > button {
+  background: var(--selected);
+  color: var(--text);
+}
+.sidebar-actions .chief-icon .chief-new {
+  /* A destination hides its first span, its name; this one is the mark, and shows. */
+  overflow: visible;
+  clip-path: none;
+  position: absolute;
+  top: 6px;
+  left: calc(50% + 4px);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--needs-you);
+}
+/*
+ * Shown once under the mark: where the Chief of Staff is, or that one can be
+ * set up. A warp's box in the accent colour, mixed over the sidebar's ground
+ * so nothing under it shows through.
+ */
+.chief-hint {
+  --hint: color-mix(in oklch, var(--accent) 20%, var(--sidebar));
+  --hint-edge: color-mix(in oklch, var(--accent) 34%, var(--sidebar));
+  /* Over the window, placed under its mark by ChiefHint. */
+  position: fixed;
+  z-index: 200;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 10px 12px;
+  /* Wide enough that the line under the title wraps once. */
+  width: 280px;
+  padding: 14px;
+  border: 1px solid var(--hint-edge);
+  border-radius: 12px;
+  background: var(--hint);
+  box-shadow: 0 10px 28px rgb(0 0 0 / 0.3);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  cursor: default;
+  /* It only says something: a press on it reaches what it covers, and its buttons alone take one. */
+  pointer-events: none;
+}
+.chief-hint button {
+  pointer-events: auto;
+}
+/*
+ * The caret: a corner of the same box, its two outer edges drawn, seated on the hint's top edge
+ * and drawn a little narrower than a square's corner is.
+ */
+.chief-hint::before {
+  content: '';
+  position: absolute;
+  top: -6.9px;
+  left: var(--caret, 15.1px);
+  box-sizing: border-box;
+  width: 12.8px;
+  height: 12.8px;
+  border-top: 1px solid var(--hint-edge);
+  border-left: 1px solid var(--hint-edge);
+  border-top-left-radius: 2px;
+  background: var(--hint);
+  transform: scaleX(0.84) rotate(45deg);
+}
+/* A hint with no mark beside its text: one column. */
+.chief-hint.plain {
+  grid-template-columns: 1fr;
+}
+.chief-hint.plain :is(.chief-hint-text, .chief-hint-actions) {
+  grid-column: 1;
+}
+/* The one solid thing on the box. */
+.chief-hint .chief-hint-actions .primary {
+  border-color: transparent;
+  background: white;
+  color: #16181d;
+  font-weight: 600;
+}
+.chief-hint .chief-hint-actions .primary:hover:enabled {
+  background: color-mix(in srgb, white 88%, transparent);
+}
+.chief-hint .chief-hint-actions button:not(.primary) {
+  border-color: var(--hint-edge);
+  background: transparent;
+  color: var(--text);
+}
+.chief-hint .chief-hint-mark {
+  color: var(--text);
+}
+.chief-hint-mark {
+  grid-row: 1;
+  grid-column: 1;
+  align-self: start;
+  margin-top: 1px;
+  color: var(--accent);
+}
+.chief-hint-text {
+  display: flex;
+  grid-row: 1;
+  grid-column: 2;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.chief-hint-text > strong {
+  font-size: 13px;
+}
+.chief-hint-text > span {
+  color: color-mix(in srgb, var(--text) 78%, transparent);
+}
+/* While the hint shows, the mark it points at is lit, with no outline of its own. */
+.sidebar-actions .chief-icon.hinted > button {
+  background: color-mix(in oklch, var(--accent) 20%, transparent);
+  color: var(--text);
+}
+/* Its shortcut, under the title, on the buttons' row. */
+.chief-hint-key {
+  grid-row: 2;
+  grid-column: 2;
+  align-self: center;
+  justify-self: start;
+  margin: 0;
+  color: color-mix(in srgb, var(--text) 62%, transparent);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  pointer-events: auto;
+}
+.chief-hint-actions {
+  display: flex;
+  grid-row: 2;
+  grid-column: 2;
+  justify-self: end;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.chief-hint-actions button {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 11px;
+}

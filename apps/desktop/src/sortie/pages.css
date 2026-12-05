@@ -1,0 +1,451 @@
+/*
+ * Sortie's pages, Overview, Pull requests, History and Inbox, set in the
+ * console's type. A page's name is a title card over its count. What names a
+ * thing is a label: condensed capitals, spaced. What counts or times one is a
+ * readout, in mono. A thread or a pull request is named as the thread list
+ * names its threads. What is chosen among a row of choices is boxed in the
+ * accent, as the open tab is. Sentences, a result, a question, what a
+ * decision turns on, are set as a reply's text is: they are read, not scanned.
+ */
+
+/* A page's head: its name, its count under it, and whatever else it has at its far end. */
+:root[data-palette='sortie'] :is(.destination-page, .workspace-panel) .destination-header {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 16px;
+  margin-bottom: 14px;
+}
+:root[data-palette='sortie'] :is(.destination-page, .workspace-panel) .destination-header > h1 {
+  grid-area: 1 / 1;
+  font-size: 36px;
+  line-height: 1;
+}
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  .destination-header
+  > .destination-counts {
+  grid-area: 2 / 1;
+}
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  .destination-header
+  > :not(h1, .destination-counts) {
+  grid-area: 1 / 2 / 3 / 3;
+  justify-self: end;
+}
+
+/* Readouts. */
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  :is(
+    .destination-counts,
+    .prs-group > h2 > span,
+    .prs-number,
+    .prs-checked,
+    .prs-detail time,
+    .prs-branch,
+    .prs-checks .prs-link,
+    .work-range-label,
+    .work-entry time,
+    .work-pr,
+    .inbox-group-count,
+    .inbox-row time,
+    .inbox-keys
+  ) {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  :is(.destination-counts, .work-range-label, .prs-checked) {
+  color: var(--subtle);
+}
+/* A branch and a check are spelt as they are named. */
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  :is(.prs-branch, .prs-checks .prs-link) {
+  text-transform: none;
+}
+
+/* Labels: a row of choices, a button that acts on the page, a kind, a state, a heading. */
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  :is(
+    .segmented button,
+    .range-presets button,
+    .inbox-filter button,
+    .prs-head > button,
+    .work-log-heading > button,
+    .prs-actions button,
+    .inbox-open,
+    .work-all-threads,
+    .work-kind,
+    .prs-state,
+    .pr-status-token,
+    .prs-check-result,
+    .prs-detail dt,
+    .prs-checks h3,
+    .work-planned > summary,
+    .work-preview > h2,
+    .inbox-row-priority
+  ) {
+  font-family: var(--sortie-label);
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  :is(.segmented button, .range-presets button, .inbox-filter button, .prs-actions button) {
+  font-size: 11px;
+}
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  :is(
+    .work-kind,
+    .prs-state,
+    .pr-status-token,
+    .prs-check-result,
+    .prs-detail dt,
+    .work-all-threads
+  ) {
+  font-size: 10.5px;
+}
+:root[data-palette='sortie'] :is(.destination-page, .workspace-panel) .prs-detail dt {
+  color: var(--subtle);
+}
+/* The choice made in a row of them is boxed in the accent, as the open tab is. */
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  :is(.segmented, .range-presets, .inbox-filter)
+  button:is(.active, [aria-pressed='true'], [aria-checked='true'], [aria-selected='true']) {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* Names: a thread's and a pull request's, as the thread list sets a thread's. */
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  :is(.prs-title, .prs-thread, .prs-detail dd > .prs-link, .work-owner, .inbox-row-thread) {
+  font-family: var(--sortie-label);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  :is(.prs-title, .inbox-row-thread) {
+  font-size: 12.5px;
+}
+:root[data-palette='sortie']
+  :is(.destination-page, .workspace-panel)
+  :is(.prs-thread, .work-owner) {
+  font-size: 11px;
+}
+/* The pull request that is open is a title card. */
+/* Beside its mark in a row, it is not shrunk back to the row's width: it is laid out as wide as the
+   squeeze then brings to what is left of the row, so a title breaks only where it must. */
+:root[data-palette='sortie'] :is(.destination-page, .workspace-panel) .prs-detail > header > h2 {
+  flex: none;
+  width: calc((100% - 24px) / var(--sortie-squeeze));
+  font-family: var(--sortie-display);
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+  transform: scaleX(var(--sortie-squeeze));
+  transform-origin: left center;
+}
+
+/* The Overview. Each total is a gauge in the colour the display gives that count. */
+:root[data-palette='sortie']
+  .status-board.overview
+  :is(
+    .destination-counts,
+    .overview-stat > small,
+    .overview-threads > header > span,
+    .overview-table
+      td:is(
+        [data-column='host'],
+        [data-column='model'],
+        [data-column='changes'],
+        [data-column='used']
+      ),
+    .status-hosts td:not(:first-child),
+    .status-event > time
+  ) {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie']
+  .status-board.overview
+  :is(.destination-counts, .overview-stat > small, .overview-threads > header > span) {
+  color: var(--subtle);
+}
+/* A model's name is spelt as its provider spells it. */
+:root[data-palette='sortie'] .status-board.overview .overview-table td[data-column='model'] {
+  text-transform: none;
+}
+
+/* The totals. */
+:root[data-palette='sortie'] .status-board.overview .overview-stat {
+  gap: 5px;
+}
+:root[data-palette='sortie'] .status-board.overview .overview-stat-name {
+  font-family: var(--sortie-label);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 14px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie'] .status-board.overview .overview-stat > strong {
+  min-height: 40px;
+  font-size: 40px;
+  line-height: 40px;
+  letter-spacing: 0.02em;
+}
+:root[data-palette='sortie']
+  .status-board.overview
+  .overview-stat:has(.status-dot.running)
+  > strong {
+  color: var(--warning);
+}
+:root[data-palette='sortie'] .status-board.overview .overview-stat:has(.thread-pr-icon) > strong {
+  color: var(--unread);
+}
+:root[data-palette='sortie'] .status-board.overview .overview-stat[data-waiting] {
+  border-color: var(--needs-you);
+}
+:root[data-palette='sortie']
+  .status-board.overview
+  .overview-stat[data-waiting]
+  :is(.overview-stat-name, strong) {
+  color: var(--needs-you);
+}
+/* What waits on you is marked in the alarm's red here too, on its total and in the table. */
+:root[data-palette='sortie'] .status-board.overview .overview-stat[data-waiting] .status-dot {
+  background: var(--needs-you);
+}
+:root[data-palette='sortie']
+  .status-board.overview
+  .overview-table
+  tr[data-asking]
+  .thread-indicator {
+  color: var(--needs-you);
+}
+
+/* What each card is: one label for the three of them. */
+:root[data-palette='sortie']
+  .status-board.overview
+  :is(.overview-threads h2, .status-history-heading h2, .section-heading .section-toggle) {
+  font-family: var(--sortie-label);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 18px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+/* The table: its heads are labels, a thread is named as the list names it, and its state is a label in that state's colour. */
+:root[data-palette='sortie'] .status-board.overview :is(.overview-table, .status-hosts) th {
+  font-size: 10.5px;
+  letter-spacing: 0.1em;
+}
+:root[data-palette='sortie'] .status-board.overview .overview-table th button {
+  letter-spacing: inherit;
+  text-transform: inherit;
+}
+:root[data-palette='sortie'] .status-board.overview .overview-table td[data-column='state'] {
+  color: var(--subtle);
+  font-family: var(--sortie-label);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie']
+  .status-board.overview
+  .overview-table
+  tr:is([data-status='running'], [data-status='delegating'])
+  td[data-column='state'] {
+  color: var(--warning);
+}
+:root[data-palette='sortie']
+  .status-board.overview
+  .overview-table
+  tr:is([data-status='failed'], [data-status='disconnected'], [data-status='killed'])
+  td[data-column='state'] {
+  color: var(--error);
+}
+:root[data-palette='sortie']
+  .status-board.overview
+  .overview-table
+  tr[data-asking]
+  td[data-column='state'] {
+  color: var(--needs-you);
+}
+:root[data-palette='sortie']
+  .status-board.overview
+  :is(.overview-table td[data-column='title'] button, .status-hosts-host) {
+  font-family: var(--sortie-label);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+/* The history: when, in a readout; what was done, a label in its own colour; the rest as it is written. */
+:root[data-palette='sortie'] .status-board.overview .status-sentence [class*='status-verb-'] {
+  font-family: var(--sortie-label);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+/*
+ * Analytics, drawn as the Overview's realtime feed is: a black plot ruled in
+ * the lines' green, its base line bright, its scale in the accent's
+ * capitals, each chart named in a label box, and what it stacks lit at
+ * night. Its totals are gauges and its table is set as the pages' are.
+ */
+:root[data-palette='sortie'] .analytics-stat {
+  gap: 2px;
+  padding: 8px 10px;
+  border-color: var(--sortie-rule);
+  background: var(--surface);
+}
+:root[data-palette='sortie'] .analytics-stat strong {
+  color: var(--warning);
+  font-family: var(--sortie-label);
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  text-shadow: var(--sortie-ink-glow);
+}
+:root[data-palette='sortie'] .analytics-stat span,
+:root[data-palette='sortie'] .analytics-legend,
+:root[data-palette='sortie'] .analytics-chart h3 .muted,
+:root[data-palette='sortie'] .analytics-note {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie'] .analytics-chart h3 {
+  margin-bottom: 8px;
+  color: var(--accent);
+  font-family: var(--sortie-label);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  text-shadow: var(--sortie-ink-glow);
+}
+:root[data-palette='sortie'] .analytics :is(.segmented button, .analytics-table th) {
+  font-family: var(--sortie-label);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie'] .analytics .segmented button.active {
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+:root[data-palette='sortie'] .analytics-plot {
+  padding: 10px 8px 4px 0;
+  border: 1px solid var(--sortie-rule);
+  background: var(--canvas);
+}
+:root[data-palette='sortie'] .analytics-axis,
+:root[data-palette='sortie'] .analytics-tick {
+  color: var(--accent);
+  fill: var(--accent);
+  font-family: var(--sortie-label);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+:root[data-palette='sortie'] .analytics-grid {
+  stroke: var(--sortie-rule);
+  stroke-dasharray: none;
+}
+:root[data-palette='sortie'] .analytics-baseline {
+  stroke: var(--text);
+  stroke-width: 1.5;
+}
+:root[data-palette='sortie'] .analytics-peak {
+  stroke: var(--text);
+  stroke-width: 1.25;
+  opacity: 0.9;
+}
+:root[data-palette='sortie'] .analytics-tooltip {
+  border: 2px solid var(--accent);
+  color: var(--text);
+  font-family: var(--mono);
+  text-transform: uppercase;
+}
+:root[data-palette='sortie'] .analytics-table td:not(:first-child) {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/*
+ * The documents a thread keeps beside its chat, its instructions, scratchpad,
+ * work log, plans, briefs and status board, are pages too: a title card for
+ * each one's name, its count a readout, its buttons and headings labels, and
+ * the status board's totals gauges.
+ */
+:root[data-palette='sortie'] .workspace-panel :is(h1, header > h2) {
+  text-transform: none;
+  width: max-content;
+  max-width: calc(100% / var(--sortie-squeeze));
+  font-family: var(--sortie-display);
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.01em;
+  transform: scaleX(var(--sortie-squeeze));
+  transform-origin: left center;
+}
+:root[data-palette='sortie']
+  .workspace-panel
+  :is(.work-counts, h1 + .muted, .status-stat-label, .status-hosts td:not(:first-child)) {
+  color: var(--subtle);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie']
+  .workspace-panel
+  :is(
+    header button,
+    .new-plan-button,
+    .status-board header,
+    .status-board h2,
+    .status-board th,
+    .work-preview span,
+    .need-declaration
+  ) {
+  font-family: var(--sortie-label);
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie'] .workspace-panel .status-stat-value {
+  color: var(--warning);
+  font-family: var(--sortie-label);
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1;
+}

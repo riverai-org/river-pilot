@@ -1,0 +1,26 @@
+{
+  "entries": [
+    {
+      "key": "44444444-4444-4444-8444-444444444444",
+      "row": {
+        "body": {
+          "compacting": false,
+          "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+          "id": "44444444-4444-4444-8444-444444444444",
+          "parent": null,
+          "placement": "retired",
+          "position": 0,
+          "status": "idle",
+          "title": "Retired last week",
+          "warp": null
+        },
+        "id": "44444444-4444-4444-8444-444444444444"
+      },
+      "seq": 480,
+      "tbl": "directory"
+    }
+  ],
+  "generation": "5a3d4c8e-b1f2-4d9e-8c7b-6a5f7b2c9e40",
+  "next": null,
+  "through": 480
+}

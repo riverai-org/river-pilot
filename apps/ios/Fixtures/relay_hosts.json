@@ -1,0 +1,17 @@
+{
+  "hosts": [
+    {
+      "id": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+      "name": "Ada's MacBook Pro",
+      "protocol": 1,
+      "version": "0.42.0"
+    },
+    {
+      "id": "7b2c9e40-5a3d-4c8e-b1f2-0d9e8c7b6a5f",
+      "name": "Mac mini",
+      "protocol": 1,
+      "version": "0.42.0"
+    }
+  ],
+  "type": "hosts"
+}

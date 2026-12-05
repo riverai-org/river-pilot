@@ -1,0 +1,38 @@
+/* A task list in a message: no bullets, a mark per task in the bullet's place. */
+.markdown .contains-task-list {
+  padding-left: 0;
+  list-style: none;
+}
+.markdown .task-list-item {
+  position: relative;
+  padding-left: 1.6em;
+}
+.markdown .task-list-item > .task-mark,
+.markdown .task-list-item > p:first-child > .task-mark {
+  position: absolute;
+  top: 0.35em;
+  left: 0.1em;
+}
+.task-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid var(--subtle);
+  border-radius: 50%;
+}
+.task-mark[data-checked] {
+  border: 0;
+  /* White on a dark ground, ink on a light one: the text's own colour. */
+  background: var(--text);
+  color: var(--canvas);
+}
+.task-list-item[data-state='in_progress'] > .task-mark,
+.task-list-item[data-state='in_progress'] > p:first-child > .task-mark,
+[data-live-tasks] .task-list-item[data-next] > .task-mark,
+[data-live-tasks] .task-list-item[data-next] > p:first-child > .task-mark {
+  border: 1.5px solid var(--border);
+  border-top-color: var(--text);
+}

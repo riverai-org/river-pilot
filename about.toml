@@ -1,0 +1,153 @@
+# cargo about: the Rust half of THIRD-PARTY-NOTICES.txt, which every build
+# ships (scripts/third-party-notices.py renders it with
+# scripts/third-party-notices.hbs).
+#
+# `accepted` is deny.toml's `allow` list, in the same order, which is also
+# the order of preference for a crate offering several licenses
+# (scripts/test_third_party_notices.py holds the two lists equal).
+accepted = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+# What the release builds compile for: the desktop app on Apple silicon,
+# Linux, and Windows, and river-pilot-daemon and river-pilot-installer.
+targets = [
+    "aarch64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+]
+
+ignore-dev-dependencies = true
+
+# The workspace's own crates are River Pilot, under LICENSE.
+private = { ignore = true }
+
+# chrono keeps its licenses in one file; rustls did in older versions.
+workarounds = ["chrono", "rustls"]
+
+# Crates whose license files cargo about cannot read, each pinned to the
+# file's SHA-256: one that changes drops its clarification, the crate falls
+# back to its license's standard text, and scripts/third-party-notices.py
+# fails until it is clarified again. `files` are the crate's own; `git` are
+# its repository's, at the commit the crate was published from.
+
+# A copyright line above the MIT text.
+[minisign-verify.clarify]
+license = "MIT"
+[[minisign-verify.clarify.files]]
+path = "LICENSE"
+checksum = "42c8695fbc468866d9756be99af0ba4e37d733f8daa3c8827c8d80b8bec1b2f9"
+
+# The MIT text with no copyright line above it, as these crates publish
+# it (iroh's netlink support, on Linux and Android). Read for
+# netlink-packet-core 0.9.0 (rust-netlink/netlink-packet-core at
+# 4652ced0cd685430a3df0207a50a95445d3b9aa5), netlink-proto 0.13.0
+# (rust-netlink/netlink-proto at cf3a2a2777dc53815b664b19cb17e230e4bb4dc5)
+# and netlink-sys 0.9.0 (rust-netlink/netlink-sys at
+# e640839036b1bacb3e98bf1761c704083211bdde), each the same file as its
+# repository's at that commit. cargo about takes a clarification by crate
+# name alone, so the checksum is what holds it to that text: a version whose
+# license file differs is not clarified, and the notices check fails.
+[netlink-packet-core.clarify]
+license = "MIT"
+[[netlink-packet-core.clarify.files]]
+path = "LICENSE-MIT"
+checksum = "964a53330f9cd970c1790311024281a994644f9b554ff6d37e233672287bf767"
+
+[netlink-proto.clarify]
+license = "MIT"
+[[netlink-proto.clarify.files]]
+path = "LICENSE-MIT"
+checksum = "964a53330f9cd970c1790311024281a994644f9b554ff6d37e233672287bf767"
+
+[netlink-sys.clarify]
+license = "MIT"
+[[netlink-sys.clarify.files]]
+path = "LICENSE-MIT"
+checksum = "964a53330f9cd970c1790311024281a994644f9b554ff6d37e233672287bf767"
+
+# The BSD 3-Clause text, its copyright held by the contributors its AUTHORS
+# file names. Read for sha1_smol 1.0.1 (mitsuhiko/sha1-smol at
+# f9d88bd70e9bd577c7c3afdc6acd0313af605324), the same file as the
+# repository's at that commit; the checksum holds it to that text, as above.
+[sha1_smol.clarify]
+license = "BSD-3-Clause"
+[[sha1_smol.clarify.files]]
+path = "LICENSE"
+checksum = "282a21b0710441c364025461a447362daf18f5798a7b72ae2f801a2aa536da51"
+
+# Winit's Apache-2.0 and the MIT of the libm code it carries.
+[dpi.clarify]
+license = "Apache-2.0 AND MIT"
+[[dpi.clarify.files]]
+path = "LICENSE"
+license = "Apache-2.0"
+checksum = "6dc0e068dcf3a5bc8e054205b85b7720e1d49265bbc64bf515d2cf79197df69a"
+[[dpi.clarify.files]]
+path = "LICENSE-LIBM-MIT"
+license = "MIT"
+checksum = "9eff396a99bafd208e7126602420d6864f6066c08b84485a5b032320a9c01997"
+
+# One file with every notice and license of AWS-LC and what it derives from.
+[aws-lc-rs.clarify]
+license = "ISC AND (Apache-2.0 OR ISC)"
+[[aws-lc-rs.clarify.files]]
+path = "LICENSE"
+checksum = "b50b376e7d24a0598488b730c3034ffcd0b58dd36c0913a24b9903a3cfd04bf7"
+
+[aws-lc-sys.clarify]
+license = "ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)"
+[[aws-lc-sys.clarify.files]]
+path = "LICENSE"
+checksum = "728536b4160e051f86d7c9c388f704866b3d512cd7df97ac3516c65279523c4e"
+
+# Published without a license file.
+[alloc-stdlib.clarify]
+license = "BSD-3-Clause"
+[[alloc-stdlib.clarify.git]]
+path = "LICENSE"
+checksum = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+
+[dlopen2.clarify]
+license = "MIT"
+[[dlopen2.clarify.git]]
+path = "LICENSE"
+checksum = "39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2"
+
+[dlopen2_derive.clarify]
+license = "MIT"
+[[dlopen2_derive.clarify.git]]
+path = "LICENSE"
+checksum = "39fa265207450e77c62e90c5594a06c085b655d8374c7ced4bf7894b6bd95dd2"
+
+[webview2-com.clarify]
+license = "MIT"
+[[webview2-com.clarify.git]]
+path = "LICENSE"
+checksum = "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+
+[webview2-com-macros.clarify]
+license = "MIT"
+[[webview2-com-macros.clarify.git]]
+path = "LICENSE"
+checksum = "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+
+[webview2-com-sys.clarify]
+license = "MIT"
+[[webview2-com-sys.clarify.git]]
+path = "LICENSE"
+checksum = "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"

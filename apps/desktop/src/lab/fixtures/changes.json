@@ -1,0 +1,85 @@
+{
+  "state": "ready",
+  "base": { "name": "main", "oid": "4f0c2d9a7b1e3c5d6f8a9b0c1d2e3f4a5b6c7d8e" },
+  "truncated": false,
+  "files": [
+    {
+      "path": "docs/tides.png",
+      "status": "modified",
+      "added": 0,
+      "removed": 0,
+      "content": "binary",
+      "hunks": []
+    },
+    {
+      "path": "src/duration.js",
+      "oldPath": "src/time.js",
+      "status": "renamed",
+      "added": 0,
+      "removed": 0,
+      "content": "text",
+      "hunks": []
+    },
+    {
+      "path": "src/format.js",
+      "status": "modified",
+      "added": 6,
+      "removed": 2,
+      "content": "text",
+      "hunks": [
+        {
+          "oldStart": 1,
+          "oldLines": 5,
+          "newStart": 1,
+          "newLines": 9,
+          "lines": [
+            " export function formatDuration(hours) {",
+            "-  const whole = Math.floor(hours);",
+            "-  const minutes = Math.round((hours - whole) * 60);",
+            "+  let whole = Math.floor(hours);",
+            "+  let minutes = Math.round((hours - whole) * 60);",
+            "+  if (minutes === 60) {",
+            "+    whole += 1;",
+            "+    minutes = 0;",
+            "+  }",
+            "   return `${whole}h ${minutes}m`;",
+            " }"
+          ]
+        }
+      ]
+    },
+    {
+      "path": "test/fixtures/stations.json",
+      "status": "added",
+      "added": 48210,
+      "removed": 0,
+      "content": "too_large",
+      "hunks": []
+    },
+    {
+      "path": "test/format.test.js",
+      "status": "modified",
+      "added": 4,
+      "removed": 0,
+      "content": "text",
+      "hunks": [
+        {
+          "oldStart": 11,
+          "oldLines": 3,
+          "newStart": 11,
+          "newLines": 7,
+          "lines": [
+            "   assert.equal(formatDuration(1.5), '1h 30m');",
+            " });",
+            " ",
+            "+test('minutes that round up carry into the hour', () => {",
+            "+  assert.equal(formatDuration(2.999), '3h 0m');",
+            "+});",
+            "+",
+            " test('formats a whole number of hours', () => {"
+          ]
+        }
+      ]
+    }
+  ]
+}

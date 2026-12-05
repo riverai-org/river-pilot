@@ -1,0 +1,4576 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "it changes the disk outside the reset paths; the spawn types stay refused (clippy::disallowed_types)"
+)]
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::Digest;
+use tracing::{debug, error, warn};
+
+use crate::{
+    action::{Action, Actor, dispatch},
+    app::Core,
+    files, model,
+};
+
+/// Everything a River Pilot client asks its core, whether the core is in the same
+/// process or behind a daemon. Each variant is one request the desktop UI
+/// makes; `handle` answers it.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(
+    tag = "request",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum Request {
+    Snapshot,
+    /// The rows an app holds, as one batch through the log's head; the
+    /// app then tails the log from there (`link::tail`).
+    Rows,
+    /// What an app derives from rows with logic that lives here:
+    /// `outstandingRequests` and the `closable` thread ids.
+    Views,
+    /// A desktop composer asks for a preview; only the owner reads the exchange.
+    SuggestNextMessage {
+        thread_id: String,
+        reply_seq: i64,
+    },
+    /// Dev-only inspector snapshot of next-message preview generation state on the owning host.
+    NextMessageDebug {
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        refresh: bool,
+    },
+    /// Syncs whether the user opted into Tab completion so background prefetch respects opt-out.
+    SetNextMessagePrefetch {
+        enabled: bool,
+        #[serde(default)]
+        seq: u64,
+    },
+    TranscriptPage {
+        thread_id: String,
+        before: Option<i64>,
+    },
+    /// A replica catching up on one thread: every item appended after
+    /// `after_seq`, plus the current body of each item in `refresh`, which
+    /// the replica holds unfinished and the owner may have changed in place.
+    ItemsSince {
+        thread_id: String,
+        after_seq: i64,
+        #[serde(default)]
+        refresh: Vec<String>,
+        /// The owner's log cursor the replica's items were last caught up
+        /// at: the answer then names the items deleted since, not every id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gone_after: Option<(String, i64)>,
+        /// Items the replica holds that no catch-up wrote: `gone` also
+        /// names those of them this host does not have.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        confirm: Vec<String>,
+        /// One page of a whole fetch: the items after `after_seq` in seq
+        /// order, up to this many bytes of them and at least one, with
+        /// `more` when others follow (`Store::items_page`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit_bytes: Option<usize>,
+        /// With `gone_after`: also every item changed after that cursor, so
+        /// pages read at different points end as the thread at one. The
+        /// answer says `changed`, or `{"rebase": true}` when the log cannot.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        changed: bool,
+    },
+    /// A hub catching up after a link came back: the rows of this host's
+    /// own threads that changed after log seq `after` of store
+    /// `generation`, and the rest of what `Snapshot` carries for a replica,
+    /// whole. `refresh` names threads whose rows the hub wants whatever
+    /// their age. `{"rebase": true}` when the cursor is void or too far
+    /// behind; the hub then takes a `Snapshot` (`Store::threads_since`).
+    SnapshotSince {
+        generation: String,
+        after: i64,
+        #[serde(default)]
+        refresh: Vec<String>,
+    },
+    /// The relay call `call` (`directory`, `sync` or `turns`) with its
+    /// `args`, over the link. A `turns` page of a peer's thread is answered
+    /// from this daemon's cache of that peer (`crate::peer_rows`). `bulk`
+    /// marks a hub's background fill, which travels on the data
+    /// connection; a reader's `turns` page travels on control.
+    Pull {
+        call: String,
+        args: Value,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        bulk: bool,
+    },
+    Act {
+        action: Action,
+    },
+    Workflow {
+        thread_id: String,
+        operation: String,
+        #[serde(default)]
+        input: Option<Value>,
+    },
+    /// `run`, an action a phone may send on one thread, once per
+    /// `command`, which its client made and sends again, unchanged, until
+    /// it hears an answer. The host that owns the thread runs it and keeps
+    /// the receipt (`crate::receipts`).
+    Command {
+        command: crate::receipts::Command,
+        run: Box<Request>,
+    },
+    Backend {
+        method: String,
+        params: Value,
+    },
+    ListWorkspaceFiles {
+        cwd: String,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+    ClassifyPath {
+        path: String,
+        cwd: String,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+    /// The remote forge page (e.g. GitHub) for a path, resolved lazily on demand
+    /// (`files::file_remote_url_on`). Needs `link::FILE_REMOTE_URL`.
+    FileRemoteUrl {
+        path: String,
+        cwd: String,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+    /// The SHA-256 of a file as it is at the call (`files::path_hash_on`).
+    /// Needs `link::PATH_HASH`.
+    PathHash {
+        path: String,
+        cwd: String,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        /// A name the window gives this hash, to cancel it by.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call: Option<String>,
+    },
+    /// Stops the `PathHash` named `call`, if it is still being read
+    /// (`files::cancel_path_hash`). Needs `link::PATH_HASH`.
+    CancelPathHash {
+        call: String,
+        /// The host the hash was asked of; absent for this daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+    PreviewDocument {
+        path: String,
+        cwd: String,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+    ReadDocument {
+        path: String,
+        cwd: String,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+    ReadImage {
+        path: String,
+        cwd: String,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+    WriteDocument {
+        path: String,
+        cwd: String,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        content: String,
+        hash: String,
+    },
+    RenameDocument {
+        path: String,
+        cwd: String,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        name: String,
+    },
+    WatchDocument {
+        path: String,
+        cwd: String,
+        /// The host whose files `cwd` names; absent for this daemon's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        token: String,
+    },
+    UnwatchDocument {
+        token: String,
+    },
+    SaveAttachment {
+        name: String,
+        media_type: String,
+        /// The host whose thread the attachment is for; the file is saved
+        /// there. Absent: this daemon.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        /// Raw bytes, as a JSON array; a quarter the size over a thin link
+        /// when sent as `bytes_base64` instead.
+        #[serde(default)]
+        bytes: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes_base64: Option<String>,
+    },
+    /// Checks that `path` is a saved attachment and returns it canonical,
+    /// as `{"path": ...}`.
+    OpenAttachment {
+        path: String,
+    },
+    /// An event for a thread this daemon owns, shipped from the host of the
+    /// thread that produced it (`peers::deliver_outbox`). `id` is the
+    /// outbox row; the body names the operation.
+    PeerEvent {
+        id: String,
+        body: Value,
+    },
+    /// A `warp` tool call from `caller`, a thread on another host, acting
+    /// on a thread this daemon owns.
+    Warp {
+        caller: String,
+        input: Value,
+    },
+    /// An `answer_question` tool call from `caller`, a thread the sending
+    /// daemon runs, answering question batch `id` of `thread_id`, a thread
+    /// this daemon owns. Needs `link::PEER_ANSWER`.
+    PeerAnswer {
+        caller: String,
+        thread_id: String,
+        id: String,
+        answers: std::collections::BTreeMap<String, crate::questions::Answer>,
+    },
+    /// A thread's manifest from the peer that owns it, to keep here
+    /// (`crate::handoff`). Needs `link::wire::THREAD_HANDOFF`.
+    ImportThread {
+        #[serde(default)]
+        manifest: Value,
+        /// Instead of `manifest`: the token of a manifest the sender offers,
+        /// which this daemon fetches over its own link (`HandoffOffer`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer: Option<String>,
+    },
+    /// The manifest this daemon offered the caller under `token`.
+    HandoffOffer {
+        token: String,
+    },
+    /// A script on this machine posting a peer event into a thread
+    /// (`river-pilot daemon send`); only the local control socket may.
+    ScriptEvent {
+        thread_id: String,
+        /// The script's name; the event comes from `script:<label>`, or
+        /// `script` without one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default)]
+        kind: crate::delegation::PeerKind,
+        text: String,
+    },
+    /// Runs `command` with `bash -lc` from the home folder, its input and
+    /// output kept in memory (`crate::host_exec`): here, or, from this
+    /// computer's user, on the linked host `host` names. A linked host's
+    /// request runs only here, never sent on. `id` names a linked host's
+    /// command for `HostRunStop`. The answer is `{exit, signal, timedOut,
+    /// stdout, stderr}`, the outputs in base64. Needs `link::HOST_RUN`.
+    HostRun {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        id: String,
+        command: String,
+        /// Everything the command reads, in base64.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        stdin: String,
+        timeout_secs: u64,
+    },
+    /// Stops the command `id` this linked host asked for, now or when it
+    /// arrives. Needs `link::HOST_RUN`.
+    HostRunStop {
+        id: String,
+    },
+    /// Legacy request from older apps sending process samples; ignored without error.
+    ProcessSample {},
+    /// Legacy request from older apps sending usage events; ignored without error.
+    UsageEvents {},
+    /// Legacy request from older apps reading usage analytics state; always reports off.
+    UsageState,
+    /// Reads or updates simulator agent consent on this daemon (which owns
+    /// `simulator-consent.json` for its agents). `local_probe` proves this
+    /// daemon runs as the same user on the same machine as the desktop window.
+    /// Only a local user session may ask it (`Actor::User`).
+    /// Needs `simulator::permissions::CONSENT_CAPABILITY`.
+    SimulatorConsent {
+        /// `"local_check"`, `"get"`, `"set_device"`, or `"set_enabled"`.
+        op: String,
+        #[serde(default)]
+        udid: Option<String>,
+        #[serde(default)]
+        allowed: Option<bool>,
+        #[serde(default)]
+        enabled: Option<bool>,
+        local_probe: String,
+    },
+    /// What this computer's Simulator pane asks of the simulators its daemon
+    /// keeps the lifecycle of (`simulator::lifecycle`): `op` is `boot`,
+    /// `shutdown`, `attach`, `detach`, or `window_exit` (the user quit the
+    /// app), for the window `owner` (`pane:<uuid>`), whose `generation`
+    /// orders its attaches and detaches. Only a local user session may ask
+    /// it (`Actor::User`, as for `UsageEvents`): when `local_probe` is
+    /// supplied it must match a same-machine probe file; omitted by Part-2
+    /// windows for backwards compatibility.
+    /// Needs `simulator::lifecycle::LIFECYCLE_CAPABILITY` (or
+    /// `simulator::permissions::CONSENT_CAPABILITY` when `local_probe` is set).
+    SimulatorLifecycle {
+        op: String,
+        #[serde(default)]
+        udid: Option<String>,
+        owner: String,
+        #[serde(default)]
+        generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_probe: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
+    },
+    /// The client's window focus, which a core with no window of its own
+    /// takes as its `Platform` focus: it marks the selected thread read and
+    /// decides whether a notification shows.
+    Focus {
+        focused: bool,
+        /// The thread the window shows; absent from an older client.
+        #[serde(default)]
+        thread: Option<String>,
+    },
+    /// A linked host signing this daemon in to one of its sign-ins, or out
+    /// of it (`crate::linked_sign_in`). Only a linked daemon may send it.
+    /// Needs `link::LINKED_SIGN_IN`.
+    LinkedSignIn {
+        op: Box<crate::linked_sign_in::Op>,
+    },
+    /// A liveness probe from an attached client; answered with `{"sentAt",
+    /// "host", "version"}` so the client measures the round trip and knows
+    /// the daemon it talks to.
+    Ping {
+        #[serde(default)]
+        sent_at: String,
+    },
+}
+
+/// Whether requests with large replies travel on the data connection;
+/// `false` puts every call on control.
+pub const BULK_ON_DATA: bool = true;
+
+/// Whether a call may run twice: what `Request::replay_safe` answers. A
+/// call whose reply the link lost is sent again; a daemon that restarted
+/// since, with no reply to repeat, runs it again only when it is `Safe`,
+/// and refuses it otherwise as one that may have run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Replay {
+    /// Running it twice leaves the same result as running it once.
+    Safe,
+    /// A second run may change something the first did.
+    Unsafe,
+}
+
+/// Every action's `Replay`. The match names each one, so a new action does
+/// not compile until it says.
+fn action_replay(action: &Action) -> Replay {
+    use Replay::{Safe, Unsafe};
+    match action {
+        Action::Send {
+            request: Some(_), ..
+        }
+        | Action::SendQueued { .. }
+        | Action::SelectThread { .. }
+        | Action::SaveDraft { .. }
+        | Action::SetTitle { .. }
+        | Action::SetModel { .. }
+        | Action::SetUnread { .. }
+        | Action::SetPlacement { .. }
+        | Action::SetHold { .. }
+        | Action::SetInstructions { .. }
+        | Action::KillRequest { .. }
+        | Action::SetUsage {} => Safe,
+        Action::Send { request: None, .. }
+        | Action::DismissNeed { .. }
+        | Action::RestoreNeed { .. }
+        | Action::CompleteNeed { .. }
+        | Action::DismissAlert { .. }
+        | Action::DismissError { .. }
+        | Action::ReportError { .. }
+        | Action::DismissNotice { .. }
+        | Action::SetScratchpad { .. }
+        | Action::OpenDocument { .. }
+        | Action::MoveThread { .. }
+        | Action::MoveWarp { .. }
+        | Action::CreateWarp { .. }
+        | Action::UpdateWarp { .. }
+        | Action::Memory { .. }
+        | Action::Daily { .. }
+        | Action::AssignWarp { .. }
+        | Action::DeleteWarp { .. }
+        | Action::FinishDelegation { .. }
+        | Action::MakeIndependent { .. }
+        | Action::ForkThread { .. }
+        | Action::ForkToHost { .. }
+        | Action::CloseThread { .. }
+        | Action::DeleteThread { .. }
+        | Action::SetReportsTo { .. }
+        | Action::SetPersistent { .. }
+        | Action::SetDelegate { .. }
+        | Action::Resume { .. }
+        | Action::EditQueued { .. }
+        | Action::DeleteQueued { .. }
+        | Action::Stop { .. }
+        | Action::StopAll { .. }
+        | Action::ResumeAll
+        | Action::KillThread { .. }
+        | Action::KillThreadAndTools { .. }
+        | Action::CancelTool { .. }
+        | Action::Approve { .. }
+        | Action::RevokeGrant { .. }
+        | Action::SetView { .. }
+        | Action::SetConfig { .. }
+        | Action::PreviewSound { .. } => Unsafe,
+    }
+}
+
+/// What a linked host's model list is waited for beyond the host's own
+/// listing budget (`providers::LISTING_TIMEOUT`): the link's round trip and
+/// the host's work around its listings. Approved by the maintainer,
+/// 2026-11-25.
+const MODELS_LINK_MARGIN: std::time::Duration = std::time::Duration::from_secs(15);
+
+impl Request {
+    /// How long a linked daemon may take to answer this request; `None` for
+    /// one with no deadline: a `PathHash`, which ends when it completes, when
+    /// the window cancels it (`CancelPathHash`), or when the link drops, so
+    /// a large file on a slow disk is never cut off as unknown.
+    pub(crate) fn peer_timeout(&self) -> Option<std::time::Duration> {
+        if let Self::PathHash { .. } = self {
+            return None;
+        }
+        Some(self.peer_deadline())
+    }
+
+    fn peer_deadline(&self) -> std::time::Duration {
+        // A linked host's model list (`link::HOST_MODELS`) answers once its
+        // slowest provider has listed or failed, which takes at most the
+        // host's listing budget, since its providers list side by side.
+        // Waiting that long and the link's margin, a stalled provider's
+        // error comes back beside the others' models, rather than the
+        // whole list lost to the default deadline. Derived from that
+        // budget, so the two never drift apart.
+        if let Self::Backend { method, .. } = self
+            && method == "models"
+        {
+            return crate::providers::LISTING_TIMEOUT + MODELS_LINK_MARGIN;
+        }
+        std::time::Duration::from_secs(match self {
+            Self::ItemsSince { .. } | Self::ImportThread { .. } | Self::HandoffOffer { .. } => 300,
+            Self::Act {
+                action: crate::action::Action::ForkToHost { .. },
+            } => 330,
+            Self::HostRun { timeout_secs, .. } => {
+                return std::time::Duration::from_secs(*timeout_secs)
+                    + crate::host_exec::ANSWER_SLACK;
+            }
+            _ => 30,
+        })
+    }
+
+    /// The link connection this request travels on: a request whose reply
+    /// can be large goes on data, so it never queues ahead of a reply the
+    /// user waits on; everything else goes on control.
+    pub fn lane(&self) -> crate::link::Lane {
+        use crate::link::Lane;
+        if !BULK_ON_DATA {
+            return Lane::Control;
+        }
+        match self {
+            Request::Snapshot
+            | Request::SnapshotSince { .. }
+            | Request::Rows
+            | Request::Views
+            | Request::TranscriptPage { .. }
+            | Request::ItemsSince { .. }
+            | Request::ListWorkspaceFiles { .. }
+            | Request::FileRemoteUrl { .. }
+            | Request::PathHash { .. }
+            // On the same connection as the hash it stops, so it follows that
+            // hash, and still goes while control is down.
+            | Request::CancelPathHash { .. }
+            | Request::PreviewDocument { .. }
+            | Request::ReadDocument { .. }
+            | Request::ReadImage { .. }
+            | Request::WriteDocument { .. }
+            | Request::RenameDocument { .. }
+            | Request::WatchDocument { .. }
+            | Request::SaveAttachment { .. }
+            | Request::ImportThread { .. }
+            | Request::HandoffOffer { .. } => Lane::Data,
+            Request::Pull { call, bulk, .. } if *bulk || call != "turns" => Lane::Data,
+            Request::Backend { method, .. }
+                if matches!(
+                    method.as_str(),
+                    "search_threads"
+                        | "context"
+                        | "models"
+                        | "model_route"
+                        | "model_availability"
+                        | "check_provider"
+                        | "welcome_connectivity"
+                        // These ask the sign-in server.
+                        | "provider_limits"
+                        | "provider_offer"
+                        | "provider_sharing"
+                        | "provider_sharing_set"
+                        | "sign_in_relay_begin"
+                        | "sign_in_code_begin"
+                        | "sign_in_sign_out"
+                        | "chatgpt_retry"
+                ) || method.starts_with("daily") =>
+            {
+                Lane::Data
+            }
+            Request::Workflow { operation, .. }
+                if matches!(
+                    operation.as_str(),
+                    "details"
+                        | "activity"
+                        | "state"
+                        | "analytics"
+                        | "status_activity"
+                        | "export"
+                        | "plans"
+                        | "pr_index"
+                        | "import_candidates"
+                        | "thread_diff"
+                ) =>
+            {
+                Lane::Data
+            }
+            _ => Lane::Control,
+        }
+    }
+
+    /// The daemon capability this request needs. A daemon without it would
+    /// drop the call unanswered, so the link refuses the call instead.
+    pub fn requires(&self) -> Option<&'static str> {
+        match self {
+            Request::Command { run, .. } => match run.as_ref() {
+                Request::Act { action } => crate::action::command_capability(action),
+                _ => None,
+            }
+            .or_else(|| run.requires()),
+            // A daemon without `page_reply` would drop `page` and take the
+            // reply as words the user typed, without its framing.
+            Request::Act {
+                action: crate::action::Action::Send { page: Some(_), .. },
+            } => Some(crate::link::PAGE_REPLY),
+            Request::Act {
+                action: crate::action::Action::KillThreadAndTools { .. },
+            } => Some(crate::link::KILL_THREAD_AND_TOOLS),
+            Request::Act {
+                action: crate::action::Action::KillRequest { .. },
+            } => Some(crate::link::KILL_REQUEST),
+            Request::Act {
+                action:
+                    crate::action::Action::RevokeGrant {
+                        rule:
+                            crate::model::ApprovalRule::SimulatorDevice
+                            | crate::model::ApprovalRule::SimulatorAction,
+                        ..
+                    },
+            } => Some(crate::simulator::permissions::CONSENT_CAPABILITY),
+            Request::Act {
+                action:
+                    crate::action::Action::Approve {
+                        for_thread: true, ..
+                    }
+                    | crate::action::Action::RevokeGrant { .. },
+            } => Some(crate::link::APPROVE_FOR_THREAD),
+            Request::SnapshotSince { .. } => Some(crate::link::SNAPSHOT_SINCE),
+            Request::Pull { .. } => Some(crate::link::PULL),
+            Request::LinkedSignIn { .. } => Some(crate::link::LINKED_SIGN_IN),
+            Request::Act {
+                action: crate::action::Action::ReportError { .. },
+            } => Some(crate::link::REPORT_ERROR),
+            Request::Workflow { operation, .. } if operation == "pr_preview" => {
+                Some(crate::link::PR_PREVIEW)
+            }
+            Request::Workflow { operation, .. } if operation == "thread_diff" => {
+                Some(crate::link::THREAD_DIFF)
+            }
+            // A daemon from before would record the answer without its
+            // pictures and say it was answered.
+            Request::Workflow {
+                operation,
+                input: Some(input),
+                ..
+            } if operation == "answer_question"
+                && input["answers"].as_object().is_some_and(|answers| {
+                    answers.values().any(|answer| {
+                        answer["attachments"]
+                            .as_array()
+                            .is_some_and(|pictures| !pictures.is_empty())
+                    })
+                }) =>
+            {
+                Some(crate::link::ANSWER_ATTACHMENTS)
+            }
+            Request::Workflow { operation, .. } if operation == "github_repositories" => {
+                Some(crate::link::GITHUB_REPOSITORIES)
+            }
+            Request::Workflow { operation, .. } if operation == "github_commits" => {
+                Some(crate::link::GITHUB_COMMITS)
+            }
+            Request::Act {
+                action:
+                    crate::action::Action::MoveThread { .. } | crate::action::Action::MoveWarp { .. },
+            } => Some(crate::link::SIDEBAR_ORDER),
+            Request::Act {
+                action:
+                    crate::action::Action::Memory {
+                        op: crate::memory::MemoryOp::Promote { .. },
+                    },
+            } => Some(crate::link::MEMORY_CONFIRM),
+            Request::Act {
+                action:
+                    crate::action::Action::Memory {
+                        op: crate::memory::MemoryOp::Journal { .. },
+                    },
+            } => Some(crate::link::MEMORY_AGENT),
+            Request::Act {
+                action:
+                    crate::action::Action::Memory {
+                        op: crate::memory::MemoryOp::Usage,
+                    },
+            } => Some(crate::link::MEMORY_USAGE),
+            Request::Act {
+                action:
+                    crate::action::Action::Memory {
+                        op: crate::memory::MemoryOp::Revert { .. },
+                    },
+            } => Some(crate::link::MEMORY_AUTONOMY),
+            Request::Act {
+                action: crate::action::Action::CompleteNeed { .. },
+            } => Some(crate::link::COMPLETE_NEED),
+            Request::Act {
+                action: crate::action::Action::DeleteThread { .. },
+            } => Some(crate::link::DELETE_THREAD),
+            Request::Act {
+                action:
+                    crate::action::Action::CloseThread {
+                        if_untitled: true, ..
+                    },
+            } => Some(crate::link::CLOSE_IF_UNTITLED),
+            Request::SimulatorConsent { .. } => {
+                Some(crate::simulator::permissions::CONSENT_CAPABILITY)
+            }
+            Request::SimulatorLifecycle {
+                local_probe: Some(_),
+                ..
+            } => Some(crate::simulator::permissions::CONSENT_CAPABILITY),
+            Request::SimulatorLifecycle {
+                local_probe: None, ..
+            } => Some(crate::simulator::lifecycle::LIFECYCLE_CAPABILITY),
+            Request::HostRun { .. } | Request::HostRunStop { .. } => Some(crate::link::HOST_RUN),
+            Request::ImportThread { .. }
+            | Request::HandoffOffer { .. }
+            | Request::Act {
+                action: crate::action::Action::ForkToHost { .. },
+            } => Some(crate::link::wire::THREAD_HANDOFF),
+            Request::Backend { method, params }
+                if method == "search_threads" && params["owned"] == true =>
+            {
+                Some(crate::link::SEARCH_OWNED)
+            }
+            Request::Backend { method, .. } if method == "process_memory" => {
+                Some(crate::link::PROCESS_MEMORY)
+            }
+            Request::Backend { method, .. } if method == "check_provider" => {
+                Some(crate::link::CHECK_PROVIDER)
+            }
+            // A daemon from before would ignore `host` and answer with its
+            // own models, which the window would take for the host's.
+            Request::Backend { method, params }
+                if matches!(
+                    method.as_str(),
+                    "models" | "model_route" | "model_availability"
+                ) && params["host"].as_str().is_some_and(|host| !host.is_empty()) =>
+            {
+                Some(crate::link::HOST_MODELS)
+            }
+            Request::SuggestNextMessage { .. } => Some(crate::link::wire::SUGGEST_NEXT_MESSAGE),
+            Request::NextMessageDebug { .. } => Some(crate::link::wire::NEXT_MESSAGE_DEBUG),
+            Request::SetNextMessagePrefetch { .. } => {
+                Some(crate::link::wire::NEXT_MESSAGE_PREFETCH)
+            }
+            Request::PeerAnswer { .. } => Some(crate::link::PEER_ANSWER),
+            // A daemon that hashes paths reads `~` as its home as well.
+            Request::PathHash { .. } | Request::CancelPathHash { .. } => {
+                Some(crate::link::PATH_HASH)
+            }
+            Request::FileRemoteUrl { .. } => Some(crate::link::FILE_REMOTE_URL),
+            Request::Act {
+                action: crate::action::Action::Memory { .. },
+            } => Some(crate::link::MEMORY),
+            // A daemon from before reads `~` as a folder in `cwd`: it would
+            // answer, or write, for a path nobody meant. A call replayed
+            // after a rollback is held to the new connection's hello too.
+            Request::ClassifyPath { path, .. }
+            | Request::PreviewDocument { path, .. }
+            | Request::ReadDocument { path, .. }
+            | Request::ReadImage { path, .. }
+            | Request::WriteDocument { path, .. }
+            | Request::RenameDocument { path, .. }
+            | Request::WatchDocument { path, .. }
+                if crate::machine::names_home(path) =>
+            {
+                Some(crate::link::HOME_PATHS)
+            }
+            Request::Backend { method, params }
+                if matches!(method.as_str(), "open_image" | "open_external")
+                    && params["path"]
+                        .as_str()
+                        .is_some_and(crate::machine::names_home) =>
+            {
+                Some(crate::link::HOME_PATHS)
+            }
+            Request::Workflow {
+                operation,
+                input: Some(input),
+                ..
+            } if (operation == "details" && input["agentRead"] == true)
+                || (matches!(operation.as_str(), "state" | "activity")
+                    && input["local"] == true) =>
+            {
+                Some(crate::link::PEER_AGENT_READS)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether running this request twice leaves the same result as once,
+    /// so a call whose reply was lost may be sent again with no reply cache
+    /// to answer the repeat.
+    pub fn replay_safe(&self) -> bool {
+        self.replay() == Replay::Safe
+    }
+
+    /// Whether this call goes only on a control connection that is up, and
+    /// is never kept for a later one (docs/privacy.md, "Usage analytics"):
+    /// a window's usage events, which wait for nothing, reading usage
+    /// analytics' state, which is the state of the daemon it was read on,
+    /// and turning usage analytics on, which is the user's word to the
+    /// daemon they saw, never to whichever daemon the link reaches next.
+    /// The desktop app sends every change of them only to the daemon it was
+    /// chosen for (`Link::request_unless`, `usage_off.rs`).
+    pub fn only_while_connected(&self) -> bool {
+        match self {
+            Request::Command { run, .. } => run.only_while_connected(),
+            // A suggestion for the reply the window shows now: one asked
+            // before a connection came is stale by then, and is never sent.
+            Request::SuggestNextMessage { .. } => true,
+            // Never kept for a later connection: a window whose daemon is
+            // down boots its device itself, quits without waiting, and drops
+            // its short-lived local probe file.
+            Request::SimulatorConsent { .. } | Request::SimulatorLifecycle { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// This request's `Replay`. Every kind of request declares one, with no
+    /// default: a new request or action does not compile until its arm here
+    /// says, and a backend method or workflow operation is answered only once
+    /// its table does (`BACKEND_REPLAY`, `workflow::REPLAY`): `handle_in`
+    /// refuses any other name as unknown before anything dispatches it
+    /// (`undeclared`).
+    pub(crate) fn replay(&self) -> Replay {
+        use Replay::{Safe, Unsafe};
+        match self {
+            Request::Snapshot
+            | Request::SnapshotSince { .. }
+            | Request::Pull { .. }
+            | Request::Rows
+            | Request::Views
+            | Request::TranscriptPage { .. }
+            | Request::ListWorkspaceFiles { .. }
+            | Request::ClassifyPath { .. }
+            | Request::FileRemoteUrl { .. }
+            | Request::PathHash { .. }
+            | Request::CancelPathHash { .. }
+            | Request::PreviewDocument { .. }
+            | Request::ReadDocument { .. }
+            | Request::ReadImage { .. }
+            | Request::Focus { .. }
+            | Request::Ping { .. }
+            | Request::HostRunStop { .. }
+            | Request::PeerAnswer { .. }
+            | Request::ProcessSample {}
+            | Request::UsageEvents {}
+            | Request::UsageState => Safe,
+            Request::ItemsSince { .. }
+            | Request::Command { .. }
+            | Request::WriteDocument { .. }
+            | Request::RenameDocument { .. }
+            | Request::WatchDocument { .. }
+            | Request::UnwatchDocument { .. }
+            | Request::SaveAttachment { .. }
+            | Request::OpenAttachment { .. }
+            | Request::PeerEvent { .. }
+            | Request::Warp { .. }
+            | Request::ImportThread { .. }
+            | Request::HandoffOffer { .. }
+            | Request::ScriptEvent { .. }
+            | Request::HostRun { .. }
+            // A boot, shutdown, or consent update is never run twice for one ask.
+            | Request::SimulatorConsent { .. }
+            | Request::SimulatorLifecycle { .. }
+            // A suggestion sends the thread's recent exchanges to a model:
+            // never twice, and never again after the daemon restarts; nor
+            // does the inspector's refresh, which makes one. The window sends
+            // its Tab preference again whenever it reconnects, so an old one
+            // is never replayed over a newer.
+            | Request::SuggestNextMessage { .. }
+            | Request::NextMessageDebug { .. }
+            | Request::SetNextMessagePrefetch { .. } => Unsafe,
+            // Asking where a host stands changes nothing. A hand-off or a
+            // sign-out is never sent twice: one whose answer the link lost
+            // is settled by asking about it (`Op::Standing::handoff`), so
+            // neither an old session nor an old sign-out lands after a newer
+            // one.
+            Request::LinkedSignIn { op } => match **op {
+                crate::linked_sign_in::Op::Standing { .. } => Safe,
+                crate::linked_sign_in::Op::Handoff(_)
+                | crate::linked_sign_in::Op::Release { .. } => Unsafe,
+            },
+            Request::Act { action } => action_replay(action),
+            // A name no table declares runs nothing: `handle_in` refuses it as
+            // unknown before anything dispatches it (`undeclared`), so sending
+            // it again is answered the same way.
+            Request::Workflow { operation, .. } => {
+                crate::workflow::replay(operation).unwrap_or(Safe)
+            }
+            Request::Backend { method, .. } => backend_replay(method).unwrap_or(Safe),
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Request::Snapshot => "snapshot",
+            Request::SnapshotSince { .. } => "snapshot_since",
+            Request::Pull { .. } => "pull",
+            Request::Rows => "rows",
+            Request::Views => "views",
+            Request::SuggestNextMessage { .. } => "suggest_next_message",
+            Request::NextMessageDebug { .. } => "next_message_debug",
+            Request::SetNextMessagePrefetch { .. } => "set_next_message_prefetch",
+            Request::TranscriptPage { .. } => "transcript_page",
+            Request::ItemsSince { .. } => "items_since",
+            Request::Act { .. } => "act",
+            Request::Workflow { .. } => "workflow",
+            Request::Command { .. } => "command",
+            Request::Backend { .. } => "backend",
+            Request::ListWorkspaceFiles { .. } => "list_workspace_files",
+            Request::ClassifyPath { .. } => "classify_path",
+            Request::FileRemoteUrl { .. } => "file_remote_url",
+            Request::PathHash { .. } => "path_hash",
+            Request::CancelPathHash { .. } => "cancel_path_hash",
+            Request::PreviewDocument { .. } => "preview_document",
+            Request::ReadDocument { .. } => "read_document",
+            Request::ReadImage { .. } => "read_image",
+            Request::WriteDocument { .. } => "write_document",
+            Request::RenameDocument { .. } => "rename_document",
+            Request::WatchDocument { .. } => "watch_document",
+            Request::UnwatchDocument { .. } => "unwatch_document",
+            Request::SaveAttachment { .. } => "save_attachment",
+            Request::OpenAttachment { .. } => "open_attachment",
+            Request::Focus { .. } => "focus",
+            Request::Ping { .. } => "ping",
+            Request::PeerEvent { .. } => "peer_event",
+            Request::Warp { .. } => "warp",
+            Request::PeerAnswer { .. } => "peer_answer",
+            Request::ImportThread { .. } => "import_thread",
+            Request::HandoffOffer { .. } => "handoff_offer",
+            Request::ScriptEvent { .. } => "script_event",
+            Request::ProcessSample { .. } => "process_sample",
+            Request::UsageEvents { .. } => "usage_events",
+            Request::UsageState => "usage_state",
+            Request::SimulatorConsent { .. } => "simulator_consent",
+            Request::SimulatorLifecycle { .. } => "simulator_lifecycle",
+            Request::HostRun { .. } => "host_run",
+            Request::HostRunStop { .. } => "host_run_stop",
+            Request::LinkedSignIn { .. } => "linked_sign_in",
+        }
+    }
+
+    /// This request, run once per `command` when its client named one.
+    pub fn once(self, command: Option<crate::receipts::Command>) -> Self {
+        match command {
+            Some(command) => Request::Command {
+                command,
+                run: Box::new(self),
+            },
+            None => self,
+        }
+    }
+
+    /// What a receipt calls this request: its action.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Request::Act { action } => action.name(),
+            request => request.name().to_owned(),
+        }
+    }
+
+    /// Drops the host a file request named, once it has reached that host.
+    fn clear_host(&mut self) {
+        match self {
+            Request::ListWorkspaceFiles { host, .. }
+            | Request::ClassifyPath { host, .. }
+            | Request::FileRemoteUrl { host, .. }
+            | Request::PathHash { host, .. }
+            | Request::CancelPathHash { host, .. }
+            | Request::PreviewDocument { host, .. }
+            | Request::ReadDocument { host, .. }
+            | Request::ReadImage { host, .. }
+            | Request::WriteDocument { host, .. }
+            | Request::RenameDocument { host, .. }
+            | Request::WatchDocument { host, .. } => *host = None,
+            _ => {}
+        }
+    }
+
+    /// The working directory a file request resolves against, if it has one.
+    pub(crate) fn cwd(&self) -> Option<&str> {
+        match self {
+            Request::ListWorkspaceFiles { cwd, .. }
+            | Request::ClassifyPath { cwd, .. }
+            | Request::FileRemoteUrl { cwd, .. }
+            | Request::PathHash { cwd, .. }
+            | Request::PreviewDocument { cwd, .. }
+            | Request::ReadDocument { cwd, .. }
+            | Request::ReadImage { cwd, .. }
+            | Request::WriteDocument { cwd, .. }
+            | Request::RenameDocument { cwd, .. }
+            | Request::WatchDocument { cwd, .. } => Some(cwd),
+            _ => None,
+        }
+    }
+}
+
+/// A `PathHash` forwarded to `host` under `call` until it is answered:
+/// dropped first (its call failed, or its caller went away), it cancels the
+/// hash there.
+struct ForwardedHash {
+    core: Core,
+    host: String,
+    /// `None` once the hash was answered.
+    call: Option<String>,
+}
+
+impl ForwardedHash {
+    /// The hash was answered: nothing is left to cancel.
+    fn disarm(mut self) {
+        self.call = None;
+    }
+}
+
+impl Drop for ForwardedHash {
+    fn drop(&mut self) {
+        let Some(call) = self.call.take() else {
+            return;
+        };
+        let (core, host) = (self.core.clone(), self.host.clone());
+        let cancel = Request::CancelPathHash { call, host: None };
+        self.core.runtime().spawn(async move {
+            // Straight to the peer's session, not `Peer::call`, which needs its
+            // control connection: the cancel goes on data, where the hash is
+            // read, and reaches it while only control is down.
+            let canceled = match core.state.peers.get(&host) {
+                Some(peer) => peer.session.request(cancel).await,
+                None => Err(anyhow::anyhow!("{host} is not linked")),
+            };
+            if let Err(error) = canceled {
+                debug!(%host, error = format!("{error:#}"), "canceling a forwarded path hash");
+            }
+        });
+    }
+}
+
+/// The most an attachment saved here may hold, 20 MiB: `save_attachment`
+/// refuses a larger one, and a client checks a file against it before it
+/// reads or sends it.
+pub const ATTACHMENT_LIMIT: usize = 20 * 1024 * 1024;
+
+/// One line either end of a session sends the other: a `Request` with the
+/// `id` its reply carries back.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Call {
+    pub id: u64,
+    #[serde(flatten)]
+    pub request: Request,
+}
+
+/// One line on a session after the handshake. Both ends send calls and
+/// replies; only a daemon sends events and platform frames.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Frame {
+    Call(Call),
+    Reply {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ok: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Event {
+        event: String,
+        payload: Value,
+        /// The host id of the peer whose event this daemon re-emitted
+        /// from its replica; absent for the daemon's own events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    Platform(PlatformFrame),
+}
+
+/// A `Platform` call the daemon has no desktop for, handed to the attached
+/// client to perform. A notification or an open request a daemon relays
+/// from a peer carries that peer in `from`, so no peer relays it again.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "platform", rename_all = "snake_case")]
+pub enum PlatformFrame {
+    Notification {
+        title: String,
+        body: String,
+        sound: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// What a click opens; absent from a daemon from before targets.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<crate::notify::NotificationTarget>,
+    },
+    Badge {
+        count: Option<i64>,
+    },
+    KeepAwake {
+        busy: bool,
+        enabled: bool,
+    },
+    OpenUrl {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+    OpenPath {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
+}
+
+/// The capability a client must declare to be served replicas: it routes
+/// file requests by the thread's host and never treats a replica as local.
+pub const HOSTS_CAPABILITY: &str = "hosts";
+
+/// The most message ids one `request_outcomes` call asks about: more than
+/// a window ever holds delivered and unsettled for one thread.
+const REQUEST_OUTCOMES_IDS: usize = 256;
+
+/// A client from before the split sends this as its first line to open
+/// one stream carrying everything; served only to say it is too old.
+pub const ATTACH: &str = r#"{"attach":true}"#;
+
+/// The daemon sends this event when a client missed frames; the client
+/// should take a fresh `Snapshot`.
+pub const RESYNC: &str = "river-pilot-resync";
+
+/// The daemon's first frame on an attached connection, answering `ATTACH`;
+/// a client treats the session as open only once it arrives.
+pub const ATTACHED: &str = "river-pilot-attached";
+
+/// The daemon's only frame to a client it will not serve; `error` says why
+/// and what to do.
+pub const REFUSED: &str = "river-pilot-refused";
+
+/// Every event name the core emits to its client; the event half of the
+/// session protocol.
+pub const EVENTS: &[&str] = &[
+    "river-pilot-event",
+    "river-pilot-changed",
+    "river-pilot-warps",
+    "river-pilot-needs-human",
+    "river-pilot-repo-urls",
+    "river-pilot-activity",
+    "river-pilot-config",
+    "river-pilot-phones",
+    "river-pilot-daily",
+    "river-pilot-error",
+    "river-pilot-notices",
+    "river-pilot-chatgpt",
+    crate::peers::HOST_MODELS_CHANGED,
+    "river-pilot-open-document",
+    "river-pilot-peer-synced",
+    "river-pilot-file-action",
+    "file-changed",
+];
+
+pub async fn handle(core: &Core, actor: Actor, request: Request) -> Result<Value> {
+    Box::pin(handle_in(core, actor, request, None)).await
+}
+
+#[derive(Default)]
+struct WatchState {
+    local: Vec<String>,
+    /// Tokens whose `UnwatchDocument` arrived before the matching
+    /// `WatchDocument` finished installing (e.g. across Control vs Data lanes
+    /// or after a caller timeout), so the late watch cancels itself.
+    canceled: std::collections::HashSet<String>,
+    remote: HashMap<String, String>,
+    closed: bool,
+}
+
+/// Document watches a session opened, released when the session ends:
+/// those on this daemon's files, and those it forwarded to a peer, which
+/// are released there. It names its client for the path hashes that
+/// client asks for (`files::register_hash`).
+pub struct Watches {
+    state: parking_lot::Mutex<WatchState>,
+    id: u64,
+}
+
+impl Default for Watches {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            state: Default::default(),
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
+impl Watches {
+    /// The client these are, for its path hashes (`files::register_hash`).
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn drain_watches(&self, core: &Core, mark_closed: bool) {
+        let (local, remote) = {
+            let mut state = self.state.lock();
+            if mark_closed {
+                state.closed = true;
+                state.canceled.clear();
+            }
+            let local: Vec<String> = state.local.drain(..).collect();
+            let remote: Vec<(String, String)> = state.remote.drain().collect();
+            (local, remote)
+        };
+        for token in local {
+            core.state.files.unwatch(&token);
+        }
+        for (token, host) in remote {
+            let core = core.clone();
+            core.runtime().clone().spawn(async move {
+                if let Err(error) =
+                    crate::peers::forward(&core, &host, Request::UnwatchDocument { token }).await
+                {
+                    debug!(%host, error = %format!("{error:#}"), "releasing a forwarded watch");
+                }
+            });
+        }
+    }
+
+    pub fn release(&self, core: &Core) {
+        self.drain_watches(core, false);
+    }
+
+    /// Permanently closes this session's watch registry and releases every
+    /// active watch. Any concurrent or later local or routed `WatchDocument`
+    /// call serialized on `state` sees `closed == true` and cleans up instead
+    /// of leaking a watcher.
+    pub fn close(&self, core: &Core) {
+        self.drain_watches(core, true);
+    }
+}
+
+/// `handle` for a request from one client session: its document watches are
+/// recorded in `watches` so they end with the session.
+/// The answer to `Request::Ping`. An attached session answers pings with
+/// this directly, ahead of queued frames and without the store lock, so
+/// the round trip measures the link.
+/// The capability a daemon's `pong` lists when its control socket answers
+/// several call lines per connection; `river-pilot-daemon cli` reuses one then.
+pub const MULTI_CALL: &str = "calls";
+
+/// The capability a daemon's `pong` lists when it answers `models` for
+/// the host a `threadId` or a `host` in the call names, as that host
+/// offers them. A daemon from before it answers with its own models
+/// whatever the call names, so a client asks only one that lists it.
+pub const MODELS_ROUTED: &str = "models_routed";
+
+pub fn pong(host: &str, version: &str, sent_at: String) -> Value {
+    json!({
+        "sentAt": sent_at,
+        "host": host,
+        "version": version,
+        // What this daemon understands beyond the oldest wire format; a
+        // desktop uses a newer form only when it is listed. `calls`: the
+        // control socket answers several call lines on one connection.
+        // `models_routed`: `models` is answered by the host the call names.
+        "capabilities": ["attachment_base64", MULTI_CALL, MODELS_ROUTED],
+    })
+}
+
+/// Whether a call no table declares has been logged as a warning: once a
+/// process, whatever its name, so refusing any number of names holds nothing
+/// of them (`log_refusal`).
+static WARNED_UNDECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The most of a refused name a log line shows, in bytes.
+pub(crate) const SHOWN_NAME: usize = 80;
+
+/// `name` cut to `SHOWN_NAME` bytes, at a character's boundary.
+pub(crate) fn shown(name: &str) -> &str {
+    let mut end = name.len().min(SHOWN_NAME);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
+/// Logs one refusal of a call no table declares, its name cut to
+/// `SHOWN_NAME` bytes: as a warning if it is the first, which sets
+/// `warned`, so one that should be declared shows at once, and at debug
+/// after that. Nothing is kept per name. Whether it warned.
+pub(crate) fn log_refusal(warned: &std::sync::atomic::AtomicBool, kind: &str, name: &str) -> bool {
+    let name = shown(name);
+    if warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        debug!(kind, name, "refused a call no table declares");
+        false
+    } else {
+        warn!(
+            kind,
+            name, "refused a call no table declares; any later one is logged at debug"
+        );
+        true
+    }
+}
+
+/// Whether this process has warned of a call no table declares.
+#[cfg(test)]
+pub(crate) fn warned_undeclared() -> bool {
+    WARNED_UNDECLARED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The refusal of a backend method or workflow operation its table does not
+/// declare (`BACKEND_REPLAY`, `workflow::REPLAY`), which the dispatcher that
+/// would answer it gives before anything else (`backend`,
+/// `workflow::execute`, `workflow::execute_in_turn`), whatever path the
+/// call came by. It names no method this daemon has, so it did not run, and
+/// is refused as one it does not know, in the words a client takes for an
+/// older daemon.
+pub(crate) fn refuse_undeclared(kind: &str, name: &str, refusal: String) -> anyhow::Error {
+    log_refusal(&WARNED_UNDECLARED, kind, name);
+    anyhow::anyhow!(refusal)
+}
+
+/// Per-connection session policy derived from a link handshake.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CallPolicy {
+    /// Whether `Request::SimulatorLifecycle` requires a verified `local_probe`
+    /// on this connection (`true` for `SHARED_CLIENT`, `CONSENT_CAPABILITY`,
+    /// or shared-daemon sessions; `false` only for a Part-2 local window
+    /// without either capability on a non-shared daemon).
+    pub require_simulator_probe: bool,
+}
+
+/// Non-admin UI and model preference keys a remote `SHARED_CLIENT` window may
+/// update via `Action::SetConfig`. Every other config key (including
+/// `sharedDaemon`, `phones`, `connections`, `hostAccess`, `providers`,
+/// `signIns`, `worktreeCleanup`,
+/// `worktrees`, `webSearch`, `webSearchMode`, `telemetry`, `defaultWorkspace`,
+/// `archiveDirectory`, `policy`, `updates`, `updateChannel`, `harness`,
+/// `keepAwake`, `memory`, `memoryAgent`, `daily`, `search`) is refused.
+const SHARED_CLIENT_CONFIG_KEYS: &[&str] = &[
+    "keys",
+    "keybindings",
+    "defaultModel",
+    "defaultEffort",
+    "models",
+    "review",
+    "reviewEffort",
+    "nextMessage",
+    "notifications",
+    "layout",
+    "editor",
+    "chat",
+    "chatTables",
+    "titleBar",
+    "webLinks",
+    "statusBar",
+    "composer",
+    "sendAfterTurn",
+    "warpStyling",
+    "nudge",
+    "pigeonPost",
+];
+
+/// Refuses host-administration and peer-only RPCs on remote shared-daemon
+/// client connections (one-way personal daemons dialing a shared daemon or
+/// isolated `SHARED_CLIENT` windows).
+fn enforce_shared_client_policy(request: &Request, shared_client: bool) -> Result<()> {
+    if !shared_client {
+        return Ok(());
+    }
+    match request {
+        Request::HostRun { .. } | Request::HostRunStop { .. } => {
+            bail!(
+                "{} is a shared daemon; run commands on it directly with `ssh` instead of `river-pilot exec`",
+                crate::remote_control::computer_name()
+            );
+        }
+        Request::LinkedSignIn { .. }
+        | Request::PeerEvent { .. }
+        | Request::Warp { .. }
+        | Request::PeerAnswer { .. }
+        | Request::ImportThread { .. }
+        | Request::HandoffOffer { .. }
+        | Request::UsageEvents { .. }
+        | Request::ScriptEvent { .. } => {
+            bail!(
+                "{} is not available on a shared-daemon client connection",
+                request.name()
+            );
+        }
+        Request::Act {
+            action: Action::SetUsage { .. },
+        } => {
+            bail!("A shared-daemon client may not change usage analytics settings");
+        }
+        Request::Act {
+            action: Action::SetConfig { patch },
+        } => {
+            let Some(object) = patch.as_object() else {
+                bail!("A shared-daemon client config patch must be a JSON object");
+            };
+            for key in object.keys() {
+                if !SHARED_CLIENT_CONFIG_KEYS.contains(&key.as_str()) {
+                    bail!(
+                        "A shared-daemon client may not change host administration setting {key:?}"
+                    );
+                }
+            }
+        }
+        Request::Workflow {
+            operation,
+            input: Some(input),
+            ..
+        } if (operation == "details" && input["agentRead"] == true)
+            || (matches!(operation.as_str(), "state" | "activity") && input["local"] == true) =>
+        {
+            bail!("{operation} peer read is not available on a shared-daemon client connection");
+        }
+        Request::Backend { method, .. } => {
+            declared_backend(method)?;
+            let refused = matches!(
+                method.as_str(),
+                "full_reset"
+                    | "delete_local_history"
+                    | "delete_local_history_status"
+                    | "delete_local_history_retry"
+                    | "add_host"
+                    | "remove_host"
+                    | "reconnect_host"
+                    | "set_default_host"
+                    | "host_check"
+                    | "host_install"
+                    | "host_install_cancel"
+                    | "ssh_hosts"
+                    | "phones"
+                    | "open_external"
+                    | "open_image"
+                    | "open_project"
+                    | "worktree_cleanup_run"
+                    | "check_provider"
+                    | "web_search_set_key"
+                    | "web_search_remove_key"
+                    | "provider_sharing_set"
+            ) || crate::iroh_hosts::METHODS.contains(&method.as_str())
+                || method.starts_with("phone_")
+                || method.starts_with("linked_sign_in");
+            if refused {
+                bail!("A shared-daemon client may not call host administration method {method}");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+pub async fn handle_in(
+    core: &Core,
+    actor: Actor,
+    request: Request,
+    watches: Option<&Watches>,
+) -> Result<Value> {
+    Box::pin(handle_in_with_policy(
+        core,
+        actor,
+        request,
+        watches,
+        CallPolicy::default(),
+    ))
+    .await
+}
+
+pub async fn handle_in_with_policy(
+    core: &Core,
+    actor: Actor,
+    request: Request,
+    watches: Option<&Watches>,
+    policy: CallPolicy,
+) -> Result<Value> {
+    Box::pin(handle_in_with_session_policy(
+        core, actor, request, watches, policy, false,
+    ))
+    .await
+}
+
+pub(crate) async fn handle_in_with_session_policy(
+    core: &Core,
+    actor: Actor,
+    request: Request,
+    watches: Option<&Watches>,
+    policy: CallPolicy,
+    shared_client: bool,
+) -> Result<Value> {
+    let (command, request) = match request {
+        Request::Command { command, run } => {
+            let Request::Act { action } = run.as_ref() else {
+                anyhow::bail!("a command names an action, not {}", run.name());
+            };
+            anyhow::ensure!(
+                crate::action::commandable(action),
+                "a command names an action a phone may send, or a rename or placement; {} is not one",
+                action.name()
+            );
+            anyhow::ensure!(
+                action.thread_id().is_some(),
+                "a command names an action on one thread; {} is not one",
+                action.name()
+            );
+            command.fresh()?;
+            (Some(command), *run)
+        }
+        request => (None, request),
+    };
+    enforce_shared_client_policy(&request, shared_client)?;
+    // A thread this computer's window creates or imports is the user's, on
+    // whichever host makes it, so it is marked before a linked host's is
+    // routed.
+    let request = match request {
+        Request::Workflow {
+            thread_id,
+            operation,
+            input,
+        } if matches!(operation.as_str(), "create" | "import") && actor == Actor::User => {
+            let mut input = input.unwrap_or_else(|| json!({}));
+            input["humanCreated"] = json!(true);
+            Request::Workflow {
+                thread_id,
+                operation,
+                input: Some(input),
+            }
+        }
+        request => request,
+    };
+    if let Some(cwd) = request.cwd() {
+        crate::legacy::reject_remote_cwd(cwd)?;
+    }
+    // A cancel is answered here, whatever host its hash went to: it cancels
+    // the hash this daemon is reading, or forwarded, for this client; a
+    // forwarded one's guard (`ForwardedHash`) then cancels it on its host,
+    // behind the hash on the same connection.
+    if let Request::CancelPathHash { call, .. } = &request {
+        let client = watches.map(|watches| watches.id);
+        return Ok(json!({"canceled": files::cancel_path_hash(client, call)}));
+    }
+    if let Request::UnwatchDocument { token } = &request
+        && let Some(host) = watches.and_then(|watches| watches.state.lock().remote.remove(token))
+    {
+        return Box::pin(crate::peers::forward(core, &host, request)).await;
+    }
+    if matches!(
+        request,
+        Request::SuggestNextMessage { .. }
+            | Request::NextMessageDebug { .. }
+            | Request::SetNextMessagePrefetch { .. }
+    ) && !matches!(actor, Actor::User | Actor::Peer(_))
+    {
+        return Ok(Value::Null);
+    }
+    // The Debug inspector's data, in a development daemon only: a release
+    // daemon answers it as a call it does not know, before anything reads
+    // or routes it, whoever asks (`next_message::debug_served`).
+    if matches!(request, Request::NextMessageDebug { .. }) && !crate::next_message::debug_served() {
+        bail!("Unknown request: {}", request.name());
+    }
+    if let Some((host, request)) = routed_to(core, request.clone())? {
+        forwardable(&request)?;
+        // Prevent transitive peer-to-third-host forwarding and stop non-user
+        // actors (or shared-daemon clients) from bypassing backend/document
+        // authorization by targeting a linked peer. Phones (`RemoteControl`)
+        // may forward only permitted thread actions and `answer_question`.
+        let may_forward = !shared_client
+            && match (&actor, &request) {
+                (Actor::User, _) | (Actor::RemoteControl, Request::Act { .. }) => true,
+                (Actor::RemoteControl, Request::Workflow { operation, .. })
+                    if operation == "answer_question" =>
+                {
+                    true
+                }
+                _ => false,
+            };
+        if !may_forward {
+            bail!(
+                "{} may not forward {} to another linked host ({host})",
+                actor.describe(),
+                request.name()
+            );
+        }
+        if let Request::Act { action } = &request
+            && !crate::action::permitted(&actor, action)
+        {
+            bail!(
+                "{} may not {} a thread on {host}",
+                actor.describe(),
+                action.name()
+            );
+        }
+        if let (Request::WatchDocument { token, .. }, Some(watches)) = (&request, watches) {
+            {
+                let mut state = watches.state.lock();
+                if state.closed {
+                    bail!("Session closed");
+                }
+                if state.canceled.remove(token) {
+                    bail!("Watch canceled");
+                }
+            }
+            let token = token.clone();
+            debug!(request = request.name(), %host, "forwarding to the thread's host");
+            if let Some(command) = command {
+                anyhow::bail!(
+                    "command {}: {} names a thread on {host}; a command runs on the host that owns its thread",
+                    command.id,
+                    request.label()
+                );
+            }
+            struct PendingRemoteWatch {
+                core: Core,
+                host: String,
+                token: String,
+                settled: bool,
+            }
+            impl Drop for PendingRemoteWatch {
+                fn drop(&mut self) {
+                    if self.settled {
+                        return;
+                    }
+                    // The caller canceled or disconnected before forwarding
+                    // finished; release the remote watch directly regardless
+                    // of whether `watches.release()` or `close()` already ran.
+                    let core = self.core.clone();
+                    let host = self.host.clone();
+                    let token = self.token.clone();
+                    core.runtime().clone().spawn(async move {
+                        if let Err(error) =
+                            crate::peers::forward(&core, &host, Request::UnwatchDocument { token })
+                                .await
+                        {
+                            debug!(
+                                %host,
+                                error = %format!("{error:#}"),
+                                "releasing an aborted forwarded watch"
+                            );
+                        }
+                    });
+                }
+            }
+            let mut pending = PendingRemoteWatch {
+                core: core.clone(),
+                host: host.clone(),
+                token: token.clone(),
+                settled: false,
+            };
+            let result = crate::peers::forward(core, &host, request).await;
+            pending.settled = true;
+            let (closed, canceled) = {
+                let mut state = watches.state.lock();
+                let canceled = state.canceled.remove(&token);
+                if state.closed || canceled {
+                    (state.closed, canceled)
+                } else {
+                    state.remote.insert(token.clone(), host.clone());
+                    (false, false)
+                }
+            };
+            if closed || canceled {
+                let _ =
+                    crate::peers::forward(core, &host, Request::UnwatchDocument { token }).await;
+                if result.is_ok() {
+                    bail!(if closed {
+                        "Session closed"
+                    } else {
+                        "Watch canceled"
+                    });
+                }
+            }
+            return result;
+        }
+        debug!(request = request.name(), %host, "forwarding to the thread's host");
+        if let Some(command) = command {
+            anyhow::bail!(
+                "command {}: {} names a thread on {host}; a command runs on the host that owns its thread",
+                command.id,
+                request.label()
+            );
+        }
+        // A hash the peer may still be reading when its forwarded call
+        // fails (a dropped link) or its caller goes away (this future is
+        // dropped) is canceled there, so it does not read on for a caller
+        // that has given up on it.
+        let Request::PathHash {
+            call: Some(call), ..
+        } = &request
+        else {
+            return Box::pin(crate::peers::forward(core, &host, request)).await;
+        };
+        // A forwarded hash is canceled here as one read here is
+        // (`files::cancel_path_hash`): its wait ends, and its guard cancels it
+        // on its host.
+        let registered = files::start_hash(watches.map(|watches| watches.id), Some(call.clone()));
+        let forwarded = ForwardedHash {
+            core: core.clone(),
+            host: host.clone(),
+            call: Some(call.clone()),
+        };
+        let answer = tokio::select! {
+            answer = Box::pin(crate::peers::forward(core, &host, request)) => answer,
+            () = registered.stopped() => return Ok(json!({"hash": null})),
+        };
+        if answer.is_ok() {
+            forwarded.disarm();
+        }
+        return answer;
+    }
+    if let Some(command) = command {
+        // A receipt answers whoever names its command, so the actor is
+        // held to what it may do before one is read.
+        if let Request::Act { action } = &request {
+            crate::action::authorize(&actor, action)?;
+        }
+        let thread = match &request {
+            Request::Act { action } => action.thread_id().map(str::to_owned),
+            _ => None,
+        };
+        let named = crate::receipts::Named::of(&request)?;
+        let run = Box::pin(handle_in_with_session_policy(
+            core,
+            actor.clone(),
+            request,
+            watches,
+            policy,
+            shared_client,
+        ));
+        let answer = crate::receipts::run(core, &actor, &command.id, named, run).await?;
+        // A repeat carries no row, so it names the thread's revision now,
+        // which includes what the command wrote.
+        return match thread {
+            Some(id) if answer[crate::receipts::REPEATED] == true => {
+                let rev = core
+                    .state
+                    .store
+                    .lock()
+                    .find_thread(&id)?
+                    .map_or(0, |row| row.rev);
+                Ok(json!({crate::receipts::REPEATED: true, "id": id, "rev": rev}))
+            }
+            _ => Ok(answer),
+        };
+    }
+    match request {
+        Request::Snapshot => snapshot(core, &actor).await,
+        Request::SuggestNextMessage {
+            thread_id,
+            reply_seq,
+        } => Ok(json!(
+            Box::pin(crate::next_message::suggest(core, &thread_id, reply_seq)).await
+        )),
+        Request::NextMessageDebug { thread_id, refresh } => Ok(Box::pin(
+            crate::next_message::debug_info(core, thread_id.as_deref(), refresh),
+        )
+        .await),
+        Request::SetNextMessagePrefetch { enabled, seq } => {
+            match &actor {
+                Actor::User => crate::next_message::broadcast_prefetch(core, enabled).await,
+                Actor::Peer(peer_host) => {
+                    core.state
+                        .previews
+                        .set_peer_prefetch(peer_host, enabled, seq);
+                }
+                _ => {}
+            }
+            Ok(json!({ "enabled": enabled }))
+        }
+        Request::SnapshotSince {
+            generation,
+            after,
+            refresh,
+        } => snapshot_since(core, generation, after, refresh).await,
+        Request::Pull { call, args, .. } => crate::peer_rows::answer(core, &call, args).await,
+        Request::Rows => crate::link::tail::rows(core).await,
+        Request::Views => crate::link::tail::views(core).await,
+        Request::TranscriptPage { thread_id, before } => {
+            transcript_page(core, thread_id, before).await
+        }
+        Request::ItemsSince {
+            thread_id,
+            after_seq,
+            refresh,
+            gone_after,
+            confirm,
+            limit_bytes,
+            changed,
+        } => {
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || {
+                let emit_seq = core
+                    .state
+                    .emit_seq
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let reader = core.state.reader.lock();
+                if reader.find_thread(&thread_id)?.is_none() {
+                    return Ok(json!({
+                        "threadId": thread_id,
+                        "missing": true,
+                        "items": [],
+                        "emitSeq": emit_seq,
+                    }));
+                }
+                let mut answer = if let Some(limit) = limit_bytes {
+                    reader.items_page(&thread_id, after_seq, limit.clamp(1, ITEMS_PAGE_MAX))?
+                } else {
+                    reader.items_since(
+                        &thread_id,
+                        after_seq,
+                        &refresh,
+                        gone_after.as_ref(),
+                        &confirm,
+                        changed,
+                    )?
+                };
+                answer["emitSeq"] = json!(emit_seq);
+                Ok(answer)
+            })
+            .await
+            .context("Joining the items catch-up")?
+        }
+        Request::Act { action } => Box::pin(dispatch(core, actor, action)).await,
+        Request::Command { .. } => anyhow::bail!("a command names an action, not a command"),
+        Request::Workflow {
+            thread_id,
+            operation,
+            input,
+        } => {
+            let input = input.unwrap_or_else(|| json!({}));
+            let peer_agent_read = (operation == "details" && input["agentRead"] == true)
+                || (matches!(operation.as_str(), "state" | "activity") && input["local"] == true);
+            if peer_agent_read && (shared_client || !matches!(actor, Actor::Peer(_))) {
+                bail!("peer agent reads require a trusted linked peer connection");
+            }
+            Box::pin(crate::workflow::execute(
+                core, &thread_id, &operation, input, false,
+            ))
+            .await
+        }
+        Request::LinkedSignIn { op } => {
+            let Actor::Peer(host) = &actor else {
+                bail!("Only a linked daemon signs this one in");
+            };
+            crate::linked_sign_in::answer(core, host, *op).await
+        }
+        Request::Backend { method, params } => {
+            backend_for_session(core, &actor, shared_client, &method, params).await
+        }
+        Request::ListWorkspaceFiles { cwd, .. } => {
+            let cwd = match confine_peer_workspace_dir(core, &actor, shared_client, &cwd).await? {
+                Some(resolved) => resolved.to_string_lossy().into_owned(),
+                None => cwd,
+            };
+            Ok(json!(files::list_workspace_files(cwd).await?))
+        }
+        Request::ClassifyPath { path, cwd, .. } => {
+            let path =
+                match confine_peer_document_path(core, &actor, shared_client, &path, &cwd).await? {
+                    Some(resolved) => resolved.to_string_lossy().into_owned(),
+                    None => path,
+                };
+            Ok(serde_json::to_value(
+                files::classify_path_on(path, cwd).await?,
+            )?)
+        }
+        Request::FileRemoteUrl { path, cwd, .. } => {
+            let path =
+                match confine_peer_document_path(core, &actor, shared_client, &path, &cwd).await? {
+                    Some(resolved) => resolved.to_string_lossy().into_owned(),
+                    None => path,
+                };
+            Ok(serde_json::to_value(
+                files::file_remote_url_on(path, cwd).await?,
+            )?)
+        }
+        Request::PathHash {
+            path, cwd, call, ..
+        } => {
+            let path =
+                match confine_peer_document_path(core, &actor, shared_client, &path, &cwd).await? {
+                    Some(resolved) => resolved.to_string_lossy().into_owned(),
+                    None => path,
+                };
+            let hashing = files::start_hash(watches.map(|watches| watches.id), call);
+            Ok(json!({"hash": files::path_hash_on(path, cwd, hashing).await?}))
+        }
+        Request::CancelPathHash { call, .. } => Ok(json!({
+            "canceled": files::cancel_path_hash(watches.map(|watches| watches.id), &call)
+        })),
+        Request::PreviewDocument { path, cwd, .. } => {
+            let preview =
+                match confine_peer_document_path(core, &actor, shared_client, &path, &cwd).await? {
+                    Some(resolved) => core.state.files.preview_resolved(&resolved)?,
+                    None => core.state.files.preview(&path, &cwd)?,
+                };
+            Ok(serde_json::to_value(preview)?)
+        }
+        Request::ReadDocument { path, cwd, .. } => {
+            let doc =
+                match confine_peer_document_path(core, &actor, shared_client, &path, &cwd).await? {
+                    Some(resolved) => core.state.files.read_resolved(&resolved)?,
+                    None => core.state.files.read(&path, &cwd)?,
+                };
+            Ok(serde_json::to_value(doc)?)
+        }
+        Request::ReadImage { path, cwd, .. } => {
+            let image =
+                match confine_peer_image_path(core, &actor, shared_client, &path, &cwd).await? {
+                    Some(ConfinedImageTarget::Anchored {
+                        root_dir,
+                        relative,
+                        resolved,
+                    }) => files::read_image_anchored(root_dir, relative, resolved).await?,
+                    Some(ConfinedImageTarget::Workspace(resolved)) => {
+                        files::read_image_resolved(resolved).await?
+                    }
+                    None => files::read_image(path, cwd).await?,
+                };
+            Ok(serde_json::to_value(image)?)
+        }
+        Request::WriteDocument {
+            path,
+            cwd,
+            content,
+            hash,
+            ..
+        } => {
+            let saved =
+                match confine_peer_document_path(core, &actor, shared_client, &path, &cwd).await? {
+                    Some(resolved) => core.state.files.write_resolved(&resolved, content, &hash)?,
+                    None => core.state.files.write(&path, &cwd, content, &hash)?,
+                };
+            Ok(serde_json::to_value(saved)?)
+        }
+        Request::RenameDocument {
+            path, cwd, name, ..
+        } => {
+            let renamed =
+                match confine_peer_rename_paths(core, &actor, shared_client, &path, &cwd, &name)
+                    .await?
+                {
+                    Some((src_resolved, dest_resolved)) => core
+                        .state
+                        .files
+                        .rename_resolved(&src_resolved, &dest_resolved)?,
+                    None => core.state.files.rename(&path, &cwd, &name)?,
+                };
+            Ok(serde_json::to_value(renamed)?)
+        }
+        Request::WatchDocument {
+            path, cwd, token, ..
+        } => {
+            if let Some(watches) = watches {
+                let mut state = watches.state.lock();
+                if state.closed {
+                    bail!("Session closed");
+                }
+                if state.canceled.remove(&token) {
+                    bail!("Watch canceled");
+                }
+            }
+            let confined =
+                confine_peer_document_path(core, &actor, shared_client, &path, &cwd).await?;
+            let emitter = core.clone();
+            let document = match confined {
+                Some(resolved) => {
+                    let check_core = core.clone();
+                    core.state.files.watch_confined(
+                        &resolved,
+                        token.clone(),
+                        move |watched| verify_live_peer_confinement(&check_core, watched),
+                        move |change| {
+                            if let Err(error) = emitter.emit("file-changed", change) {
+                                error!(%error, "emitting document change");
+                            }
+                        },
+                    )?
+                }
+                None => core
+                    .state
+                    .files
+                    .watch(&path, &cwd, token.clone(), move |change| {
+                        if let Err(error) = emitter.emit("file-changed", change) {
+                            error!(%error, "emitting document change");
+                        }
+                    })?,
+            };
+            if let Some(watches) = watches {
+                let mut state = watches.state.lock();
+                if state.closed {
+                    drop(state);
+                    core.state.files.unwatch(&token);
+                    bail!("Session closed");
+                }
+                if state.canceled.remove(&token) {
+                    drop(state);
+                    core.state.files.unwatch(&token);
+                    bail!("Watch canceled");
+                }
+                state.local.push(token);
+            }
+            Ok(serde_json::to_value(document)?)
+        }
+        Request::UnwatchDocument { token } => {
+            if let Some(watches) = watches {
+                let mut state = watches.state.lock();
+                let before = state.local.len();
+                state.local.retain(|held| *held != token);
+                if state.local.len() == before && !state.closed {
+                    state.canceled.insert(token.clone());
+                }
+            }
+            core.state.files.unwatch(&token);
+            Ok(Value::Null)
+        }
+        Request::PeerEvent { id, body } => {
+            if !matches!(actor, Actor::Peer(_)) {
+                bail!("peer_event is only for a linked daemon");
+            }
+            crate::peers::receive_outbox(core, &id, &body).await
+        }
+        Request::Warp { caller, input } => {
+            if !matches!(actor, Actor::Peer(_)) {
+                bail!("warp over a session is only for a linked daemon");
+            }
+            Box::pin(crate::warps::execute(core, &caller, input)).await
+        }
+        Request::PeerAnswer {
+            caller,
+            thread_id,
+            id,
+            answers,
+        } => {
+            let Actor::Peer(host) = &actor else {
+                bail!("peer_answer is only for a linked daemon");
+            };
+            // The thread's Stop and Kill counts as the answer arrives, as
+            // a local answer samples them as its tool call starts.
+            let epochs = core.state.agent.epochs(&thread_id);
+            // A linked daemon answers only as a thread it runs itself.
+            match core.state.store.lock().find_thread(&caller)? {
+                Some(source) if source.host == *host => {}
+                Some(source) => bail!(
+                    "Thread {caller} runs on {}, not on the host that sent its answer",
+                    source.host
+                ),
+                None => bail!(
+                    "This host has no copy of thread {caller} yet; retry once the link has synced"
+                ),
+            }
+            crate::queue::answer_question(core, &thread_id, &id, answers, Some(&caller), epochs)?;
+            Ok(json!({"thread": thread_id, "id": id, "answeredBy": caller, "status": "answered"}))
+        }
+        Request::ImportThread { manifest, offer } => {
+            let Actor::Peer(host) = &actor else {
+                bail!("import_thread is only for a linked daemon");
+            };
+            let manifest = match offer {
+                Some(token) => Box::pin(crate::handoff::fetch_offer(core, host, token)).await?,
+                None => manifest,
+            };
+            Box::pin(crate::handoff::import(core, host, manifest)).await
+        }
+        Request::HandoffOffer { token } => {
+            let Actor::Peer(host) = &actor else {
+                bail!("handoff_offer is only for a linked daemon");
+            };
+            crate::handoff::offered(host, &token)
+        }
+        Request::ScriptEvent {
+            thread_id,
+            label,
+            kind,
+            text,
+        } => {
+            if actor != Actor::User {
+                bail!("script_event is only for a script on this machine's control socket");
+            }
+            crate::script_event::post(core, &thread_id, label.as_deref(), kind, &text)
+        }
+        Request::HostRun {
+            host,
+            id,
+            command,
+            stdin,
+            timeout_secs,
+        } => {
+            anyhow::ensure!(
+                timeout_secs > 0,
+                "a command's timeout must be at least one second"
+            );
+            let run = crate::host_exec::Run {
+                command,
+                stdin: crate::host_exec::decode(&stdin)?,
+                timeout: std::time::Duration::from_secs(timeout_secs),
+            };
+            let host = host
+                .as_deref()
+                .map(str::trim)
+                .filter(|host| !host.is_empty());
+            // Shared daemons refuse `host_run` unconditionally regardless of
+            // actor or command id.
+            if core.state.config.lock().shared_daemon.enabled {
+                bail!(
+                    "{} is a shared daemon; run commands on it directly with `ssh` instead of `river-pilot exec`",
+                    crate::remote_control::computer_name()
+                );
+            }
+            match (&actor, host) {
+                (Actor::User, None) => crate::host_exec::run(core, None, run).await,
+                (Actor::User, Some(host)) => match crate::peers::named(core, host)? {
+                    Some(peer) => crate::host_exec::forward(&peer, run).await,
+                    None => crate::host_exec::run(core, None, run).await,
+                },
+                (Actor::Peer(from), None) => {
+                    anyhow::ensure!(!id.is_empty(), "a linked host's host_run names its id");
+                    crate::host_exec::run(core, Some((from, &id)), run).await
+                }
+                (Actor::Peer(_), Some(_)) => {
+                    bail!("a command runs only on the host it was sent to; it is not sent on")
+                }
+                (actor, _) => bail!("{} may not run commands", actor.describe()),
+            }
+        }
+        Request::HostRunStop { id } => {
+            let Actor::Peer(from) = &actor else {
+                bail!("only a linked host stops a command it asked for");
+            };
+            core.state.host_runs.stop(from, &id);
+            Ok(Value::Null)
+        }
+        Request::UsageEvents {} => Ok(Value::Null),
+        Request::UsageState => Ok(json!({ "usage": false, "usageSaved": true })),
+        Request::SimulatorConsent {
+            op,
+            udid,
+            allowed,
+            enabled,
+            local_probe,
+        } => {
+            ensure!(
+                actor == Actor::User,
+                "simulator_consent is only for a local user session"
+            );
+            let root = core.state.root.clone();
+            tokio::task::spawn_blocking(move || -> Result<Value> {
+                if !crate::simulator::permissions::verify_local_probe(&local_probe) {
+                    if op == "get" {
+                        return Ok(json!({ "supported": false }));
+                    }
+                    bail!(
+                        "Connected daemon is on a remote host and does not control local simulators."
+                    );
+                }
+                if op == "local_check" {
+                    return Ok(json!({ "supported": true }));
+                }
+                let state = match op.as_str() {
+                    "get" => {
+                        let udid = udid.context("simulator_consent get requires udid")?;
+                        crate::simulator::permissions::consent_state(&root, &udid)
+                    }
+                    "set_device" => {
+                        let udid = udid.context("simulator_consent set_device requires udid")?;
+                        let allowed =
+                            allowed.context("simulator_consent set_device requires allowed")?;
+                        crate::simulator::permissions::set_device_allowed(&root, &udid, allowed)?
+                    }
+                    "set_enabled" => {
+                        let enabled =
+                            enabled.context("simulator_consent set_enabled requires enabled")?;
+                        crate::simulator::permissions::set_agent_tools_enabled(&root, enabled)?
+                    }
+                    "set_isolation" => {
+                        let isolated =
+                            enabled.context("simulator_consent set_isolation requires enabled")?;
+                        let mode = if isolated {
+                            crate::simulator::permissions::IsolationMode::Isolated
+                        } else {
+                            crate::simulator::permissions::IsolationMode::Shared
+                        };
+                        crate::simulator::permissions::set_isolation_mode(
+                            &root,
+                            mode,
+                            udid.as_deref(),
+                        )?
+                    }
+                    "set_device_shared" => {
+                        let udid =
+                            udid.context("simulator_consent set_device_shared requires udid")?;
+                        let shared = allowed.or(enabled).context(
+                            "simulator_consent set_device_shared requires allowed or enabled",
+                        )?;
+                        crate::simulator::permissions::set_device_shared(&root, &udid, shared)?
+                    }
+                    other => bail!("unknown simulator_consent op {other:?}"),
+                };
+                Ok(json!({ "supported": true, "state": state }))
+            })
+            .await
+            .context("handling simulator consent")?
+        }
+        Request::SimulatorLifecycle {
+            op,
+            udid,
+            owner,
+            generation,
+            local_probe,
+            thread,
+        } => {
+            ensure!(
+                actor == Actor::User,
+                "Only a local user session asks about the simulators' lifecycle"
+            );
+            let shared =
+                core.state.config.lock().shared_daemon.enabled || core.state.peers.is_shared();
+            let require_probe = shared || policy.require_simulator_probe;
+            match local_probe {
+                Some(token) => {
+                    let verified = tokio::task::spawn_blocking(move || {
+                        crate::simulator::permissions::verify_local_probe(&token)
+                    })
+                    .await
+                    .context("verifying local simulator probe")?;
+                    if !verified {
+                        return Ok(json!({ "supported": false }));
+                    }
+                }
+                None if require_probe => {
+                    return Ok(json!({ "supported": false }));
+                }
+                None => {}
+            }
+            let is_live = crate::workflow::simulator_live_thread_fn(core);
+            let is_busy = crate::workflow::simulator_busy_thread_fn(core);
+            let mut reply = crate::simulator::lifecycle::answer_ask(
+                &core.state.root,
+                crate::simulator::lifecycle::LifecycleAsk {
+                    op,
+                    udid,
+                    owner,
+                    generation,
+                    thread,
+                    is_live_thread: is_live,
+                    is_busy_thread: is_busy,
+                },
+            )
+            .await?;
+            if let Some(obj) = reply.as_object_mut() {
+                obj.insert("supported".into(), json!(true));
+            }
+            Ok(reply)
+        }
+        Request::ProcessSample {} => Ok(Value::Null),
+        Request::Focus { focused, thread } => {
+            // A linked daemon tells focus on its link's own line, which
+            // never sets the window's focus; only a window calls this.
+            if let Actor::Peer(host) = &actor {
+                bail!("focus is a window's to report, not linked host {host}'s");
+            }
+            core.platform.set_focused(focused, thread.as_deref());
+            crate::badge::viewing(core);
+            crate::peers::focus_changed(core);
+            Ok(Value::Null)
+        }
+        Request::Ping { sent_at } => Ok(pong(&core.state.host, &core.state.version, sent_at)),
+        Request::SaveAttachment {
+            name,
+            media_type,
+            bytes,
+            bytes_base64,
+            ..
+        } => {
+            const LIMIT: usize = ATTACHMENT_LIMIT;
+            let bytes = match bytes_base64 {
+                // Refused by its length, so an over-long attachment is
+                // never decoded.
+                Some(encoded) if encoded.len() > LIMIT.div_ceil(3) * 4 => {
+                    bail!("Attachment exceeds 20 MiB")
+                }
+                Some(encoded) => base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .context("decoding the attachment")?,
+                None => bytes,
+            };
+            if bytes.len() > LIMIT {
+                bail!("Attachment exceeds 20 MiB");
+            }
+            let hash = sha2::Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            let extension = Path::new(&name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{e}"))
+                .unwrap_or_default();
+            let directory = core.state.root.join("attachments");
+            let path = directory.join(format!("{hash}{extension}"));
+            // Held only whole: a file of another length at its name is what a
+            // write cut short left there, so it is written again. The write
+            // publishes only a whole file (`atomic_write_bytes`).
+            let held = fs_err::metadata(&path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64);
+            if !held {
+                let space = river_pilot_harness::disk::Space::of(&directory)?;
+                river_pilot_harness::disk::ensure_room(space, &directory, "the attachment")?;
+                fs_err::create_dir_all(&directory)?;
+                crate::records::atomic_write_bytes(&path, &bytes)?;
+            }
+            Ok(json!(model::Attachment {
+                path: path.to_string_lossy().into_owned(),
+                name,
+                media_type,
+            }))
+        }
+        Request::OpenAttachment { path } => {
+            let directory = fs_err::canonicalize(core.state.root.join("attachments"))?;
+            let path = fs_err::canonicalize(crate::snapshot::current_attachment_path(&path))
+                .context("Attachment is no longer available")?;
+            if path.parent() != Some(directory.as_path()) || !path.is_file() {
+                bail!("Only saved attachments can be opened from a message");
+            }
+            Ok(json!({"path": path}))
+        }
+    }
+}
+
+/// The peer a request belongs to, and the request to send it: it acts on
+/// a thread this daemon only holds a replica of, or asks to create one on
+/// a named host, which is rewritten to that host's id so the owner creates
+/// it. Reads the replica answers (`Snapshot`, `TranscriptPage`,
+/// `ItemsSince`, details, search) stay here, and so does `MoveThread`: the
+/// sidebar order is this hub's own.
+fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>> {
+    let peers = &core.state.peers;
+    let linked = |host: &str| -> Result<std::sync::Arc<crate::peers::Peer>> {
+        peers.get(host).or_else(|| peers.by_name(host)).with_context(|| {
+            format!(
+                "{}{host} is not linked to this daemon; add it in Settings → Hosts or wait for it to come back",
+                crate::link::LINK_ERROR
+            )
+        })
+    };
+    let thread_id = match &request {
+        Request::SuggestNextMessage { thread_id, .. } => thread_id.clone(),
+        Request::NextMessageDebug {
+            thread_id: Some(thread_id),
+            ..
+        } => thread_id.clone(),
+        Request::NextMessageDebug {
+            thread_id: None, ..
+        }
+        | Request::SetNextMessagePrefetch { .. } => return Ok(None),
+        Request::Act {
+            action:
+                crate::action::Action::SelectThread { .. }
+                | crate::action::Action::SaveDraft { .. }
+                | crate::action::Action::MoveThread { .. },
+        } => return Ok(None),
+        Request::Act { action } => {
+            // A shared daemon's thread joins no warp but one of that host's.
+            if let crate::action::Action::AssignWarp {
+                id,
+                warp: Some(target),
+            } = action
+                && let crate::peers::Owner::Peer(host) = crate::peers::owner(core, id)
+                && crate::peers::is_shared_host(core, &host)
+                && !core
+                    .state
+                    .store
+                    .lock()
+                    .warp(target)
+                    .is_ok_and(|target| target.shared_host.as_deref() == Some(host.as_str()))
+            {
+                bail!("Cannot assign a thread on a shared host to a personal warp");
+            }
+            let Some(id) = action.thread_id() else {
+                return Ok(None);
+            };
+            id.to_owned()
+        }
+        Request::Workflow {
+            thread_id,
+            operation,
+            input,
+        } => {
+            if let Some(host) = input.as_ref().and_then(|input| input["host"].as_str()) {
+                let host = host.to_owned();
+                let own = core.state.host.clone();
+                if host == own || host.is_empty() {
+                    return Ok(None);
+                }
+                let peer = linked(&host)?;
+                let mut input = input.clone().unwrap_or_default();
+                input["host"] = json!(peer.host);
+                let Request::Workflow {
+                    thread_id,
+                    operation,
+                    ..
+                } = request
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some((
+                    peer.host.clone(),
+                    Request::Workflow {
+                        thread_id,
+                        operation,
+                        input: Some(input),
+                    },
+                )));
+            }
+            // A diff is read from the owner's checkout. An owner that is
+            // offline or predates the call is not asked: this daemon
+            // answers that it is unavailable (`thread_diff::of_thread`).
+            if operation == "thread_diff"
+                && let crate::peers::Owner::Peer(host) = crate::peers::owner(core, thread_id)
+            {
+                let asks = peers.get(&host).is_some_and(|peer| {
+                    peer.session.connected() && peer.runs(crate::link::THREAD_DIFF)
+                });
+                return Ok(asks.then(|| (host, request.clone())));
+            }
+            if matches!(operation.as_str(), "details" | "activity")
+                && let crate::peers::Owner::Peer(host) = crate::peers::owner(core, thread_id)
+            {
+                let online = peers
+                    .get(&host)
+                    .is_some_and(|peer| peer.session.connected());
+                return Ok(online.then(|| (host, request.clone())));
+            }
+            if matches!(operation.as_str(), "details" | "activity") {
+                return Ok(None);
+            }
+            thread_id.clone()
+        }
+        Request::Backend { method, params } => {
+            // `models` for the thread a call names goes to that thread's
+            // host, whose models they are. One that names a `host`, for a
+            // thread not started yet, is sent on where it is answered
+            // (`model_host`).
+            if !matches!(
+                method.as_str(),
+                "context" | "history" | "request_status" | "waiting" | "models"
+            ) {
+                return Ok(None);
+            }
+            let Some(id) = params["threadId"].as_str() else {
+                return Ok(None);
+            };
+            id.to_owned()
+        }
+        Request::ListWorkspaceFiles {
+            host: Some(host), ..
+        }
+        | Request::ClassifyPath {
+            host: Some(host), ..
+        }
+        | Request::FileRemoteUrl {
+            host: Some(host), ..
+        }
+        | Request::PathHash {
+            host: Some(host), ..
+        }
+        | Request::PreviewDocument {
+            host: Some(host), ..
+        }
+        | Request::ReadDocument {
+            host: Some(host), ..
+        }
+        | Request::ReadImage {
+            host: Some(host), ..
+        }
+        | Request::WriteDocument {
+            host: Some(host), ..
+        }
+        | Request::RenameDocument {
+            host: Some(host), ..
+        }
+        | Request::WatchDocument {
+            host: Some(host), ..
+        } => {
+            let own = core.state.host.clone();
+            if *host == own || host.is_empty() {
+                return Ok(None);
+            }
+            let peer = linked(host)?;
+            let mut forwarded = request.clone();
+            forwarded.clear_host();
+            return Ok(Some((peer.host.clone(), forwarded)));
+        }
+        Request::SaveAttachment {
+            host: Some(host), ..
+        } => {
+            let own = core.state.host.clone();
+            if *host == own || host.is_empty() {
+                return Ok(None);
+            }
+            let peer = linked(host)?;
+            let Request::SaveAttachment {
+                name,
+                media_type,
+                bytes,
+                bytes_base64,
+                ..
+            } = request
+            else {
+                return Ok(None);
+            };
+            return Ok(Some((
+                peer.host.clone(),
+                Request::SaveAttachment {
+                    name,
+                    media_type,
+                    host: None,
+                    bytes,
+                    bytes_base64,
+                },
+            )));
+        }
+        _ => return Ok(None),
+    };
+    Ok(match crate::peers::owner(core, &thread_id) {
+        crate::peers::Owner::Peer(host) => Some((host, request)),
+        crate::peers::Owner::Here | crate::peers::Owner::Unknown => None,
+    })
+}
+
+/// How far behind the log's head a `SnapshotSince` cursor may be: roughly one
+/// week of a busy host's change log (~30,000 seqs/hour) so overnight sleep
+/// stays incremental instead of rebasing to a full snapshot.
+const SINCE_SEQS: i64 = 5_000_000;
+
+/// The most thread rows a `SnapshotSince` reply carries, in bytes: under
+/// the 2.36 MB of the snapshot it replaces.
+const SINCE_BYTES: usize = 2 << 20;
+
+/// The most bytes of items a page of `ItemsSince` carries, whatever it asks.
+const ITEMS_PAGE_MAX: usize = 4 << 20;
+
+/// The most threads a `SnapshotSince` may name in `refresh`.
+pub const SINCE_REFRESH: usize = 2048;
+
+async fn snapshot_since(
+    core: &Core,
+    generation: String,
+    after: i64,
+    refresh: Vec<String>,
+) -> Result<Value> {
+    let core = core.clone();
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let state = &core.state;
+        crate::needs_human::reconcile(&core)?;
+        let emit_seq = state.emit_seq.load(std::sync::atomic::Ordering::Acquire);
+        let reader = state.reader.lock();
+        if refresh.len() > SINCE_REFRESH {
+            return Ok(json!({"rebase": true}));
+        }
+        let Some(since) =
+            reader.threads_since(&generation, after, &refresh, SINCE_SEQS, SINCE_BYTES)?
+        else {
+            return Ok(json!({"rebase": true}));
+        };
+        let open_items: Vec<Value> = {
+            let mut stmt = reader.conn.prepare(
+                "SELECT json_set(o.body, '$.seq', o.seq) FROM (
+                    SELECT thread_id, body, seq FROM items WHERE json_extract(body,'$.kind')='system' AND json_extract(body,'$.state')!='resolved'
+                    UNION ALL
+                    SELECT thread_id, body, seq FROM items WHERE json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending'
+                    UNION ALL
+                    SELECT thread_id, body, seq FROM items INDEXED BY items_pending_questions WHERE json_extract(body,'$.kind')='question' AND json_extract(body,'$.state')='pending'
+                    UNION ALL
+                    SELECT thread_id, body, seq FROM items WHERE json_extract(body,'$.kind')='tool' AND json_extract(body,'$.state') IN ('pending','running')
+                ) o
+                JOIN threads t ON t.id = o.thread_id
+                WHERE json_extract(t.body,'$.host') = ?1
+                ORDER BY o.seq",
+            )?;
+            stmt.query_map([&state.host], |row| row.get::<_, String>(0))?
+                .map(|row| Ok(serde_json::from_str(&row?)?))
+                .collect::<Result<Vec<Value>>>()?
+        };
+        let needs = json!(reader.listed_needs(None)?);
+        Ok(json!({
+            "partial": true,
+            "threadCount": since.count,
+            "threads": since.threads,
+            "deleted": since.deleted,
+            "others": since.others,
+            "itemChangedThreads": since.item_changed,
+            "openItems": open_items,
+            "queued": reader.queued(None)?,
+            "inboxPending": reader.inbox_counts()?,
+            "outstandingRequests": reader.outstanding_requests()?,
+            "needsHuman": crate::peers::merged_needs(&core, needs),
+            // Only a hub's catch-up asks for this (`link::SNAPSHOT_SINCE`); a
+            // peer takes the threads this daemon owns.
+            "repoUrls": reader.repo_urls()?,
+            "warps": reader
+                .warps()?
+                .into_iter()
+                .filter(|warp| warp.shared_host.is_none())
+                .collect::<Vec<_>>(),
+            "dissolvedWarps": reader.dissolved_warps()?,
+            "changeGeneration": generation,
+            "changeThrough": since.through,
+            "emitSeq": emit_seq,
+        }))
+    })
+    .await
+    .context("joining a snapshot since a cursor")?
+}
+
+async fn snapshot(core: &Core, requester: &Actor) -> Result<Value> {
+    let core = core.clone();
+    let requester = requester.clone();
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let state = &core.state;
+        let started = std::time::Instant::now();
+        crate::needs_human::reconcile(&core)?;
+        let emit_seq = state.emit_seq.load(std::sync::atomic::Ordering::Acquire);
+        let reader = state.reader.lock();
+        // Read before the rows, so a cursor made from it is never past them.
+        let through = crate::log::head(&reader.conn)?;
+        let mut snapshot = reader.startup_snapshot()?;
+        snapshot["emitSeq"] = json!(emit_seq);
+        // A fork staged for another host names no host; it is never shown.
+        if let Some(threads) = snapshot["threads"].as_array_mut() {
+            threads.retain(|thread| thread["host"] != "");
+        }
+        let needs = json!(reader.listed_needs(None)?);
+        snapshot["needsHuman"] = crate::peers::merged_needs(&core, needs);
+        // A peer takes the threads this daemon owns, as `repo_urls::publish` sends it.
+        snapshot["repoUrls"] = match requester {
+            Actor::Peer(_) => json!(reader.repo_urls()?),
+            _ => crate::repo_urls::merged(&core, &reader)?,
+        };
+        // A peer takes this daemon's warps, never a shared daemon's.
+        let warps = match requester {
+            Actor::Peer(_) => reader
+                .warps()?
+                .into_iter()
+                .filter(|warp| warp.shared_host.is_none())
+                .collect(),
+            _ => reader.warps()?,
+        };
+        snapshot["warps"] = json!(warps);
+        snapshot["dissolvedWarps"] = json!(reader.dissolved_warps()?);
+        snapshot["welcome"] = reader.welcome()?;
+        if matches!(requester, Actor::Peer(_)) {
+            let (generation, seqs) = reader.retired_change_seqs()?;
+            snapshot["changeGeneration"] = json!(generation);
+            snapshot["changeThrough"] = json!(through.0);
+            snapshot["retiredChangeSeq"] = json!(seqs);
+        }
+        drop(reader);
+        snapshot["view"] = serde_json::to_value(&*state.view.lock())?;
+        snapshot["config"] = state.config.lock().for_clients()?;
+        snapshot["configPath"] = json!(crate::config::file());
+        {
+            let project = state.launch_project.lock();
+            let mut threads = state.launch_threads.lock();
+            snapshot["project"] = json!(*project);
+            snapshot["launchThreads"] = json!(threads.take());
+        }
+        snapshot["error"] = json!(state.startup_error.lock().take());
+        snapshot["notices"] = json!(*state.notices.lock());
+        snapshot["home"] = json!(crate::machine::home_dir().unwrap_or_default());
+        match &requester {
+            Actor::Peer(host) => {
+                if !crate::fork::peer_reads_completed_forks(&core, host) {
+                    crate::fork::hide_copying(&mut snapshot);
+                }
+            }
+            _ => {
+                // What a window follows to learn that a thread's
+                // closability changed (`views`).
+                snapshot["closableTables"] = json!(crate::store::CLOSABLE_TABLES);
+                let deleted_threads = crate::client_view::snapshot(&mut snapshot);
+                if !deleted_threads.is_empty() {
+                    snapshot["deletedThreads"] = json!(deleted_threads);
+                }
+            }
+        }
+        debug!(
+            ?requester,
+            elapsed_ms = started.elapsed().as_millis(),
+            "startup metadata loaded"
+        );
+        let background = core.clone();
+        core.runtime().spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let activity = background.state.archive.lock().edit_activity(None);
+            match activity.and_then(|activity| background.emit("river-pilot-activity", activity)) {
+                Ok(()) => debug!(
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "startup edit activity loaded"
+                ),
+                Err(error) => {
+                    crate::errors::internal(
+                        &background,
+                        None,
+                        "Loading thread edit totals failed",
+                        &error,
+                    );
+                }
+            }
+        });
+        Ok(snapshot)
+    })
+    .await
+    .context("Joining startup snapshot")?
+}
+
+pub async fn transcript_page(core: &Core, thread_id: String, before: Option<i64>) -> Result<Value> {
+    crate::replica::complete_before_read(core, &thread_id).await?;
+    let stale = match crate::peers::owner(core, &thread_id) {
+        crate::peers::Owner::Peer(host) => {
+            let peer = core.state.peers.get(&host);
+            let synced = peer
+                .as_ref()
+                .is_some_and(|peer| peer.synced.load(std::sync::atomic::Ordering::Relaxed));
+            (!synced).then(|| {
+                json!({
+                    "host": peer.as_ref().map_or(host.clone(), |peer| peer.name.clone()),
+                    "since": peer.as_ref().and_then(|peer| peer.session.state()["since"].as_str().map(str::to_owned)),
+                })
+            })
+        }
+        _ => None,
+    };
+    let queued = std::time::Instant::now();
+    let core = core.clone();
+    tokio::task::spawn_blocking(move || {
+        let queue_ms = queued.elapsed().as_secs_f64() * 1000.0;
+        let waiting = std::time::Instant::now();
+        let store = core.state.reader.lock();
+        let lock_ms = waiting.elapsed().as_secs_f64() * 1000.0;
+        let started = std::time::Instant::now();
+        let page = store.transcript_page(&thread_id, before);
+        drop(store);
+        debug!(
+            thread_id,
+            before,
+            queue_ms,
+            lock_ms,
+            query_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "transcript page loaded"
+        );
+        let mut page = page?;
+        if let Some(stale) = stale {
+            page["stale"] = stale;
+        }
+        Ok(page)
+    })
+    .await
+    .context("Joining transcript page load")?
+}
+
+/// The sign-in account a `sign_in_*` call names.
+fn account(params: &Value) -> Result<&str> {
+    params["account"]
+        .as_str()
+        .context("A sign-in call names its account")
+}
+
+/// Every backend method's `Replay`, one entry for each method `backend`
+/// answers, and `handle_in` before it, behind the same `cfg` as its arm.
+/// It is also the list of methods there are: `handle_in` refuses any name
+/// not here as unknown before anything dispatches it (`undeclared`), and
+/// `every_declared_method_is_answered` fails while an entry names a method
+/// nothing answers.
+pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
+    ("dismiss_welcome", Replay::Unsafe),
+    ("welcome_connectivity", Replay::Safe),
+    ("models", Replay::Safe),
+    ("model_route", Replay::Safe),
+    ("model_availability", Replay::Safe),
+    ("check_provider", Replay::Safe),
+    // Lists the presets compiled into this build.
+    ("provider_presets", Replay::Safe),
+    // Asks a preset's service whether its launch offer shows now; only reads.
+    ("provider_offer", Replay::Safe),
+    // Reads the linked hosts' sign-in states, kept in memory.
+    ("linked_sign_ins", Replay::Safe),
+    ("linked_sign_in_offer", Replay::Unsafe),
+    ("linked_sign_in_release", Replay::Unsafe),
+    // Reads one configured sign-in's state, held in memory.
+    ("sign_in_status", Replay::Safe),
+    ("sign_in_relay_begin", Replay::Unsafe),
+    ("sign_in_relay_finish", Replay::Unsafe),
+    ("sign_in_code_begin", Replay::Unsafe),
+    ("sign_in_code_finish", Replay::Unsafe),
+    ("sign_in_relay_fail", Replay::Unsafe),
+    ("sign_in_cancel", Replay::Unsafe),
+    ("sign_in_sign_out", Replay::Unsafe),
+    ("provider_limits", Replay::Unsafe),
+    ("provider_sharing", Replay::Unsafe),
+    ("provider_sharing_set", Replay::Unsafe),
+    // Works the folder out from the environment; touches no file.
+    ("worktree_directory", Replay::Safe),
+    ("process_memory", Replay::Safe),
+    // Reads the last sweep's report file, if there is one.
+    ("worktree_cleanup_report", Replay::Safe),
+    ("worktree_cleanup_run", Replay::Unsafe),
+    #[cfg(river_pilot_chatgpt_sign_in)]
+    ("chatgpt_status", Replay::Unsafe),
+    #[cfg(river_pilot_chatgpt_sign_in)]
+    ("chatgpt_relay_begin", Replay::Unsafe),
+    #[cfg(river_pilot_chatgpt_sign_in)]
+    ("chatgpt_relay_finish", Replay::Unsafe),
+    #[cfg(river_pilot_chatgpt_sign_in)]
+    ("chatgpt_relay_fail", Replay::Unsafe),
+    ("web_search", Replay::Unsafe),
+    ("web_search_set_key", Replay::Unsafe),
+    ("web_search_remove_key", Replay::Unsafe),
+    #[cfg(river_pilot_chatgpt_sign_in)]
+    ("chatgpt_cancel", Replay::Unsafe),
+    #[cfg(river_pilot_chatgpt_sign_in)]
+    ("chatgpt_sign_out", Replay::Unsafe),
+    #[cfg(river_pilot_chatgpt_sign_in)]
+    ("chatgpt_retry", Replay::Unsafe),
+    ("open_external", Replay::Unsafe),
+    ("open_image", Replay::Unsafe),
+    ("open_project", Replay::Unsafe),
+    ("reconnect_host", Replay::Unsafe),
+    ("set_default_host", Replay::Unsafe),
+    ("add_host", Replay::Unsafe),
+    ("remove_host", Replay::Unsafe),
+    ("host_check", Replay::Unsafe),
+    ("host_install", Replay::Unsafe),
+    ("host_install_cancel", Replay::Unsafe),
+    // Reads the daemon's Iroh host-link state, endpoint status, and iroh-hosts.toml.
+    ("host_iroh_status", Replay::Safe),
+    ("host_iroh_allow", Replay::Unsafe),
+    ("host_iroh_disallow", Replay::Unsafe),
+    ("host_iroh_enable", Replay::Unsafe),
+    ("host_iroh_disable", Replay::Unsafe),
+    // Probes a remote host's river-pilot/ssh/1 banner without mutating config or links.
+    ("host_iroh_probe", Replay::Safe),
+    ("host_iroh_reach", Replay::Unsafe),
+    ("ssh_hosts", Replay::Unsafe),
+    // Reads this machine's name, the links' states in memory, and hosts.toml.
+    ("hosts", Replay::Safe),
+    #[cfg(feature = "desktop-test")]
+    ("test_delivery_acknowledgement", Replay::Unsafe),
+    #[cfg(feature = "desktop-test")]
+    ("test_restart", Replay::Unsafe),
+    #[cfg(feature = "desktop-test")]
+    ("test_patch_thread", Replay::Unsafe),
+    // Lists the sound files of the system's sound folder.
+    ("sounds", Replay::Safe),
+    ("delete_local_history", Replay::Unsafe),
+    ("full_reset", Replay::Unsafe),
+    ("delete_local_history_status", Replay::Unsafe),
+    ("delete_local_history_retry", Replay::Unsafe),
+    ("phones", Replay::Unsafe),
+    ("phone_addresses", Replay::Unsafe),
+    ("phone_pair", Replay::Unsafe),
+    ("phone_pair_state", Replay::Unsafe),
+    ("phone_pair_cancel", Replay::Unsafe),
+    ("phone_revoke", Replay::Unsafe),
+    ("phone_reset", Replay::Unsafe),
+    ("phone_allow", Replay::Unsafe),
+    ("phone_deny", Replay::Unsafe),
+    ("phone_rename", Replay::Unsafe),
+    ("phone_unpair_all", Replay::Unsafe),
+    ("phone_notice_dismiss", Replay::Unsafe),
+    ("phone_migrate", Replay::Unsafe),
+    ("daily", Replay::Unsafe),
+    ("daily_file_text", Replay::Unsafe),
+    ("daily_moments", Replay::Unsafe),
+    ("state", Replay::Unsafe),
+    ("request_status", Replay::Unsafe),
+    // Only reads what waits in a thread and the work it handed out.
+    ("waiting", Replay::Safe),
+    ("request_outcomes", Replay::Unsafe),
+    ("search_threads", Replay::Safe),
+    ("context", Replay::Safe),
+    // Reads which host a thread lives on, from the replicas map or the
+    // store's reader, and writes nothing. A message's or an answer's send
+    // asks it first, so refusing it after a restart as "may have run" would
+    // fail a send that never started.
+    ("thread_host", Replay::Safe),
+    ("history", Replay::Unsafe),
+];
+
+/// Backend method `method`'s `Replay`; `None` for a name that is no method.
+fn backend_replay(method: &str) -> Option<Replay> {
+    BACKEND_REPLAY
+        .iter()
+        .find(|(name, _)| *name == method)
+        .map(|(_, replay)| *replay)
+}
+
+/// The parameters of each backend operation that takes a fixed set of them.
+/// A call naming any other is refused before the operation runs, so a
+/// misspelt one (`fresh` for `models`'s `refresh`) fails rather than being
+/// ignored. An operation whose parameters a type of its own reads (`state`,
+/// `search_threads`, `context`, `daily`, the phone and host operations that
+/// take a request) is not listed: that type answers for them.
+pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
+    ("dismiss_welcome", &[]),
+    ("welcome_connectivity", &[]),
+    ("models", &["refresh", "host", "threadId"]),
+    ("model_route", &["model", "host"]),
+    ("model_availability", &["model", "host"]),
+    ("provider_presets", &[]),
+    ("provider_offer", &["preset"]),
+    ("sign_in_status", &["account"]),
+    ("sign_in_relay_begin", &["account", "port"]),
+    ("sign_in_relay_finish", &["account", "state", "code", "iss"]),
+    ("sign_in_code_begin", &["account"]),
+    ("sign_in_code_finish", &["account", "code"]),
+    ("sign_in_relay_fail", &["account", "state", "error"]),
+    ("sign_in_cancel", &["account"]),
+    ("sign_in_sign_out", &["account"]),
+    ("provider_limits", &[]),
+    ("provider_sharing", &[]),
+    (
+        "provider_sharing_set",
+        &[
+            "account", "signIn", "enabled", "version", "epoch", "subject",
+        ],
+    ),
+    ("worktree_directory", &[]),
+    ("process_memory", &["host"]),
+    ("worktree_cleanup_report", &[]),
+    ("worktree_cleanup_run", &[]),
+    ("chatgpt_status", &[]),
+    ("chatgpt_relay_begin", &[]),
+    ("chatgpt_relay_finish", &["state", "code"]),
+    ("chatgpt_relay_fail", &["state", "error"]),
+    ("chatgpt_cancel", &[]),
+    ("chatgpt_sign_out", &[]),
+    ("chatgpt_retry", &[]),
+    ("web_search", &[]),
+    ("web_search_set_key", &["key"]),
+    ("web_search_remove_key", &[]),
+    ("open_external", &["path", "cwd", "host"]),
+    ("open_image", &["path", "cwd", "host"]),
+    ("open_project", &["path"]),
+    ("reconnect_host", &["host"]),
+    ("set_default_host", &["host"]),
+    ("remove_host", &["host"]),
+    ("host_check", &["host", "id"]),
+    ("host_install", &["host", "id"]),
+    ("host_install_cancel", &["host", "id"]),
+    ("host_iroh_status", &[]),
+    ("host_iroh_allow", &["endpoint", "name"]),
+    ("host_iroh_disallow", &["endpoint"]),
+    (
+        "host_iroh_enable",
+        &["host", "endpoint", "relays", "addrs", "fallbackSsh"],
+    ),
+    ("host_iroh_disable", &["host"]),
+    ("host_iroh_probe", &["endpoint", "relays", "addrs", "host"]),
+    ("host_iroh_reach", &["host"]),
+    ("ssh_hosts", &[]),
+    ("hosts", &[]),
+    ("sounds", &[]),
+    ("delete_local_history", &["id"]),
+    ("full_reset", &["id"]),
+    ("delete_local_history_status", &[]),
+    ("delete_local_history_retry", &[]),
+    ("request_status", &["threadId", "requestId"]),
+    ("waiting", &["threadId"]),
+    ("request_outcomes", &["threadId", "ids"]),
+    ("thread_host", &["threadId"]),
+    ("history", &["threadId"]),
+];
+
+/// Refuses a call to an operation `PARAMETERS` lists that names a
+/// parameter the operation does not take, naming the ones it does. Public
+/// so a client's tests hold what it sends to what the daemon takes.
+pub fn check_parameters(method: &str, params: &Value) -> Result<()> {
+    let Some((_, accepted)) = PARAMETERS.iter().find(|(name, _)| *name == method) else {
+        return Ok(());
+    };
+    let unknown: Vec<&str> = match params {
+        Value::Null => return Ok(()),
+        Value::Object(params) => params
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !accepted.contains(name))
+            .collect(),
+        other => bail!("{method} takes named parameters, not {other}"),
+    };
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let takes = if accepted.is_empty() {
+        "takes no parameters".to_owned()
+    } else {
+        format!("takes {}", accepted.join(", "))
+    };
+    bail!("{method} {takes}; it does not take {}", unknown.join(", "))
+}
+
+/// The linked host whose models a `models`, `model_route` or
+/// `model_availability` call asks about (`link::HOST_MODELS`): the one its
+/// `host` names, unless that is none or this daemon, whose own models it
+/// asks about then.
+fn model_host(core: &Core, params: &Value) -> Option<String> {
+    params["host"]
+        .as_str()
+        .filter(|host| !host.is_empty() && *host != core.state.host)
+        .map(str::to_owned)
+}
+
+/// Refuses `method` if no table declares it (`BACKEND_REPLAY`), before
+/// anything runs it.
+fn declared_backend(method: &str) -> Result<()> {
+    if backend_replay(method).is_some() {
+        return Ok(());
+    }
+    Err(refuse_undeclared(
+        "backend method",
+        method,
+        format!("Unknown backend operation: {method}"),
+    ))
+}
+
+/// Refuses a call to forward to another host that names a backend method
+/// or workflow operation no table declares, as the dispatcher here would:
+/// this daemon forwards only calls it knows, whose replay it declares, so
+/// none it would refuse runs anywhere for its caller.
+fn forwardable(request: &Request) -> Result<()> {
+    match request {
+        Request::Backend { method, .. } => declared_backend(method),
+        Request::Workflow { operation, .. } => crate::workflow::declared(operation),
+        _ => Ok(()),
+    }
+}
+
+/// The backend methods a linked peer daemon (`Actor::Peer(_)`) may call:
+/// strictly the read-only queries a hub forwards to a peer (`routed_to`,
+/// `peers::backend`, `peers::search`). Every other backend method requires
+/// `Actor::User`, and every other non-user actor may call no backend method.
+pub(crate) const PEER_BACKEND_ALLOWLIST: &[&str] = &[
+    "models",
+    "model_route",
+    "model_availability",
+    "process_memory",
+    "request_status",
+    "waiting",
+    "request_outcomes",
+    "search_threads",
+    "context",
+    "history",
+];
+
+fn authorize_backend(actor: &Actor, method: &str) -> Result<()> {
+    match actor {
+        Actor::User => Ok(()),
+        Actor::Peer(_) if PEER_BACKEND_ALLOWLIST.contains(&method) => Ok(()),
+        _ => {
+            if method.starts_with("web_search_") {
+                bail!("Only this computer's user may change its web search key");
+            }
+            if method.starts_with("linked_sign_in") {
+                bail!("Only this computer's user may sign its linked hosts in or out");
+            }
+            if crate::host_install::METHODS.contains(&method) {
+                bail!("Only this computer's user may install River Pilot on its hosts");
+            }
+            if crate::iroh_hosts::METHODS.contains(&method) {
+                bail!("Only this computer's user may manage Iroh host links");
+            }
+            if method == "provider_limits" {
+                bail!("Only this computer's user may see its providers' usage limits");
+            }
+            if method.starts_with("provider_sharing") {
+                bail!(
+                    "Only this computer's user may see or answer what its providers ask it to share"
+                );
+            }
+            if method.starts_with("delete_local_history") || method == "full_reset" {
+                bail!("Only this computer's user may delete its history");
+            }
+            if method == "check_provider" {
+                bail!("Only this computer's user may check a provider, as only they may add one");
+            }
+            bail!(
+                "Only this computer's user may call backend method {method} ({} is not permitted)",
+                actor.describe()
+            );
+        }
+    }
+}
+
+#[cfg(any(test, not(feature = "desktop-test")))]
+pub(crate) fn reject_rpc_host_command(command: &[String]) -> Result<()> {
+    if !command.is_empty() {
+        bail!("Custom host commands cannot be configured over RPC; edit hosts.toml directly");
+    }
+    Ok(())
+}
+
+/// Answers backend method `method` for `actor`: the one function that
+/// does, whatever path the call came by. A method no table declares is
+/// refused here before anything else (`refuse_undeclared`); then only
+/// `Actor::User` (or `Actor::Peer(_)` for methods in `PEER_BACKEND_ALLOWLIST`)
+/// may proceed.
+#[cfg(test)]
+pub(crate) async fn backend(
+    core: &Core,
+    actor: &Actor,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    backend_for_session(core, actor, false, method, params).await
+}
+
+async fn backend_for_session(
+    core: &Core,
+    actor: &Actor,
+    shared_client: bool,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    declared_backend(method)?;
+    authorize_backend(actor, method)?;
+    // Reached only if the gate let an undeclared name through
+    // (`replay_tests`): one shape a method could be answered by.
+    #[cfg(test)]
+    if matches!(method, "review_guarded_one" | "review_guarded_two") {
+        return Ok(json!("dispatched"));
+    }
+    if method == "check_provider" {
+        // A check sends a key to the address the caller names: only an
+        // actor that may save a provider may check one, by the very rule
+        // that lets it save one.
+        if !crate::app::may_check_provider(actor) {
+            bail!("Only this computer's user may check a provider, as only they may add one");
+        }
+        let config = core.state.config.lock().clone();
+        return crate::app::check_provider(
+            &config,
+            &core.state.catalog,
+            params["provider"].clone(),
+        )
+        .await;
+    }
+    backend_method(core, actor, shared_client, method, params).await
+}
+
+/// The arms of `backend`, past its gate and its checks of who may call:
+/// called by `backend_for_session` alone.
+async fn backend_method(
+    core: &Core,
+    actor: &Actor,
+    shared_client: bool,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    // Reached only if the gate let an undeclared name through (`replay_tests`).
+    #[cfg(test)]
+    if method == "review_early_operation" {
+        return Ok(json!("dispatched"));
+    }
+    check_parameters(method, &params)?;
+    let state = &core.state;
+    match method {
+        "dismiss_welcome" => {
+            // First run is over. The default model stays as the file has
+            // it: only a model the user picks is saved, and a default no
+            // provider serves yet gives way to one that is, thread by thread
+            // (`Catalog::served_default`), until a provider serves it.
+            state.store.lock().dismiss_welcome()?;
+            Ok(json!({}))
+        }
+        "welcome_connectivity" => crate::providers::check_connection(core).await.inspect_err(
+            |error| {
+                tracing::warn!(error = %format!("{error:#}"), "welcome connection check failed");
+            },
+        ),
+        "models" => {
+            if let Some(host) = model_host(core, &params) {
+                ensure!(
+                    *actor == Actor::User,
+                    "Only this computer's user may query models on another linked host"
+                );
+                return crate::peers::backend(
+                    core,
+                    &host,
+                    crate::link::REFRESH_MODELS,
+                    method,
+                    params,
+                )
+                .await;
+            }
+            let config = state.config.lock().clone();
+            let fresh = params["refresh"].as_bool().unwrap_or(false);
+            crate::app::models(&config, &state.catalog, fresh).await
+        }
+        "model_route" => {
+            if let Some(host) = model_host(core, &params) {
+                ensure!(
+                    *actor == Actor::User,
+                    "Only this computer's user may query models on another linked host"
+                );
+                return crate::peers::backend(
+                    core,
+                    &host,
+                    crate::link::REFRESH_MODELS,
+                    method,
+                    params,
+                )
+                .await;
+            }
+            let config = state.config.lock().clone();
+            let model = params["model"].as_str().unwrap_or(&config.default_model);
+            crate::providers::route(state, model)
+                .await
+                .map(|route| route.description(&state.config.lock().providers))
+        }
+        "model_availability" => {
+            if let Some(host) = model_host(core, &params) {
+                ensure!(
+                    *actor == Actor::User,
+                    "Only this computer's user may query models on another linked host"
+                );
+                return crate::peers::backend(
+                    core,
+                    &host,
+                    crate::link::MODEL_AVAILABILITY,
+                    method,
+                    params,
+                )
+                .await;
+            }
+            let config = state.config.lock().clone();
+            let model = params["model"]
+                .as_str()
+                .context("model_availability names a model")?;
+            Ok(crate::providers::availability(&state.catalog, &config, model).await)
+        }
+        "provider_presets" => Ok(serde_json::to_value(crate::provider::presets())?),
+        "provider_offer" => {
+            let preset = params["preset"]
+                .as_str()
+                .context("provider_offer names its preset")?;
+            crate::launch_offer::answer(preset).await
+        }
+        "linked_sign_ins" => Ok(crate::linked_sign_in::summary(core)),
+        "linked_sign_in_offer" | "linked_sign_in_release" => {
+            let host = params["host"]
+                .as_str()
+                .context("A linked sign-in call names its host")?;
+            let account = account(&params)?;
+            if method == "linked_sign_in_offer" {
+                crate::linked_sign_in::offer(core, host, account, true).await?;
+            } else {
+                crate::linked_sign_in::release(core, host, account).await?;
+            }
+            Ok(crate::linked_sign_in::summary(core))
+        }
+        "sign_in_status" => Ok(serde_json::to_value(
+            state.sign_ins.status(account(&params)?)?,
+        )?),
+        "sign_in_relay_begin" => {
+            let port = params["port"]
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .context("sign_in_relay_begin takes the desktop's port")?;
+            let session = state.sign_ins.get(account(&params)?)?;
+            Ok(json!(session.begin_relayed(port).await?))
+        }
+        "sign_in_relay_finish" => {
+            let attempt = params["state"]
+                .as_str()
+                .context("sign_in_relay_finish takes the sign-in state")?;
+            let code = params["code"]
+                .as_str()
+                .context("sign_in_relay_finish takes the authorization code")?;
+            let callback = crate::loopback::Callback {
+                code: code.to_owned(),
+                iss: params["iss"].as_str().map(str::to_owned),
+            };
+            state
+                .sign_ins
+                .get(account(&params)?)?
+                .finish_relayed(attempt, callback)?;
+            Ok(json!({}))
+        }
+        "sign_in_code_begin" => {
+            let session = state.sign_ins.get(account(&params)?)?;
+            Ok(json!(session.begin_code().await?))
+        }
+        "sign_in_code_finish" => {
+            let code = params["code"]
+                .as_str()
+                .context("sign_in_code_finish takes the code the sign-in page showed")?;
+            state.sign_ins.get(account(&params)?)?.finish_code(code)?;
+            Ok(json!({}))
+        }
+        "sign_in_relay_fail" => {
+            let attempt = params["state"]
+                .as_str()
+                .context("sign_in_relay_fail takes the sign-in state")?;
+            let error = params["error"]
+                .as_str()
+                .context("sign_in_relay_fail takes the error")?;
+            state
+                .sign_ins
+                .get(account(&params)?)?
+                .fail_relayed(attempt, error);
+            Ok(json!({}))
+        }
+        "sign_in_cancel" => {
+            state.sign_ins.get(account(&params)?)?.cancel();
+            Ok(json!({}))
+        }
+        "sign_in_sign_out" => {
+            state.sign_ins.get(account(&params)?)?.sign_out().await?;
+            Ok(json!({}))
+        }
+        "provider_limits" => Ok(json!(crate::provider_limits::read_all(core).await)),
+        "provider_sharing" => Ok(json!(crate::sharing::offers(core).await)),
+        "provider_sharing_set" => {
+            let enabled = params["enabled"]
+                .as_bool()
+                .context("provider_sharing_set takes whether sharing is on")?;
+            let shown = crate::sharing::Shown {
+                sign_in: params["signIn"]
+                    .as_u64()
+                    .context("provider_sharing_set takes the sign-in the answer was shown for")?,
+                version: params["version"].clone(),
+                epoch: params["epoch"].as_str().map(str::to_owned),
+                subject: params["subject"].as_str().map(str::to_owned),
+            };
+            crate::sharing::set(core, account(&params)?, enabled, shown).await
+        }
+        "worktree_directory" => crate::config::managed_worktree_directory().map(|path| json!(path)),
+        "process_memory" => {
+            if let Some(host) = params["host"].as_str().map(str::to_owned) {
+                ensure!(
+                    *actor == Actor::User,
+                    "Only this computer's user may query process memory on another linked host"
+                );
+                return crate::peers::backend(
+                    core,
+                    &host,
+                    crate::link::PROCESS_MEMORY,
+                    method,
+                    params,
+                )
+                .await;
+            }
+            Ok(serde_json::to_value(crate::process::memory()?)?)
+        }
+        "worktree_cleanup_report" => Ok(json!(crate::worktree_cleanup::last_report(core)?)),
+        "worktree_cleanup_run" => {
+            crate::worktree_cleanup::run_now(core)?;
+            Ok(json!({}))
+        }
+        #[cfg(river_pilot_chatgpt_sign_in)]
+        "chatgpt_status" => Ok(serde_json::to_value(state.chatgpt.status())?),
+        #[cfg(river_pilot_chatgpt_sign_in)]
+        "chatgpt_relay_begin" => Ok(json!(state.chatgpt.begin_relayed().await?)),
+        #[cfg(river_pilot_chatgpt_sign_in)]
+        "chatgpt_relay_finish" => {
+            let attempt = params["state"]
+                .as_str()
+                .context("chatgpt_relay_finish takes the sign-in state")?;
+            let code = params["code"]
+                .as_str()
+                .context("chatgpt_relay_finish takes the authorization code")?;
+            state.chatgpt.finish_relayed(attempt, code.to_owned())?;
+            Ok(json!({}))
+        }
+        #[cfg(river_pilot_chatgpt_sign_in)]
+        "chatgpt_relay_fail" => {
+            let attempt = params["state"]
+                .as_str()
+                .context("chatgpt_relay_fail takes the sign-in state")?;
+            let error = params["error"]
+                .as_str()
+                .context("chatgpt_relay_fail takes the error")?;
+            state.chatgpt.fail_relayed(attempt, error);
+            Ok(json!({}))
+        }
+        "web_search" => {
+            let settings = state.config.lock().web_search.clone();
+            Ok(state.web_search.status(&settings))
+        }
+        "web_search_set_key" => {
+            let key = params["key"]
+                .as_str()
+                .context("web_search_set_key takes the key")?;
+            state.web_search.set_key(key)?;
+            let settings = state.config.lock().web_search.clone();
+            Ok(state.web_search.status(&settings))
+        }
+        "web_search_remove_key" => {
+            state.web_search.remove_key()?;
+            let settings = state.config.lock().web_search.clone();
+            Ok(state.web_search.status(&settings))
+        }
+        #[cfg(river_pilot_chatgpt_sign_in)]
+        "chatgpt_cancel" => {
+            state.chatgpt.cancel();
+            Ok(json!({}))
+        }
+        #[cfg(river_pilot_chatgpt_sign_in)]
+        "chatgpt_sign_out" => {
+            state.chatgpt.sign_out().await?;
+            Ok(json!({}))
+        }
+        #[cfg(river_pilot_chatgpt_sign_in)]
+        "chatgpt_retry" => {
+            state.chatgpt.try_recover(true).await?;
+            Ok(serde_json::to_value(state.chatgpt.status())?)
+        }
+        "open_external" | "open_image" => {
+            let path = params["path"].as_str().context("A path is required")?;
+            let cwd = params["cwd"].as_str().context("A cwd is required")?;
+            if let Some(host) = params["host"].as_str().filter(|host| !host.is_empty()) {
+                let name = state
+                    .peers
+                    .get(host)
+                    .map(|peer| peer.name.clone())
+                    .unwrap_or_else(|| host.to_owned());
+                bail!("{path} is on {name}; this machine has no app to open it with");
+            }
+            crate::legacy::reject_remote_cwd(cwd)?;
+            if method == "open_image" {
+                crate::files::open_image(&*core.platform, path, cwd)?;
+            } else {
+                crate::files::open_external(&*core.platform, path, cwd)?;
+            }
+            Ok(json!({}))
+        }
+        "open_project" => {
+            let path = params["path"].as_str().context("A path is required")?;
+            let project = crate::project::root(&crate::machine::Machine, path).await?;
+            let threads = {
+                let store = state.store.lock();
+                crate::project::threads_in(&store, &project)?
+            };
+            *state.launch_project.lock() = Some(project.clone());
+            *state.launch_threads.lock() = Some(threads.clone());
+            core.emit(
+                "river-pilot-open-project",
+                json!({"project": project, "threads": threads}),
+            )?;
+            Ok(json!({}))
+        }
+        "reconnect_host" => {
+            let name = params["host"].as_str().context("A host is required")?;
+            if crate::peers::reconnect_host(core, name)? {
+                crate::peers::emit_hosts(core);
+            }
+            Ok(json!({}))
+        }
+        "set_default_host" => {
+            let name = params["host"].as_str().unwrap_or_default();
+            let hosts = crate::config::Hosts::update(|hosts| {
+                hosts.default_host = name.to_owned();
+                Ok((true, hosts.clone()))
+            })?;
+            crate::peers::emit_hosts(core);
+            Ok(json!(hosts))
+        }
+        "add_host" => {
+            let mut host: crate::config::Host = serde_json::from_value(params)?;
+            #[cfg(not(feature = "desktop-test"))]
+            reject_rpc_host_command(&host.command)?;
+            let hosts = crate::config::with_apply_lock(|| -> Result<crate::config::Hosts> {
+                if state.config.lock().shared_daemon.enabled {
+                    bail!("This daemon is in shared mode; outbound host links are disabled.");
+                }
+                // A host remembered as a shared daemon stays one; read before
+                // the hosts' files are held, never under that hold.
+                let remembered = state.store.lock().remembered_shared_by_name(&host.name)?;
+                let (hosts, host) = crate::config::Hosts::update(|hosts| {
+                    host.shared =
+                        remembered || hosts.host(&host.name).is_some_and(|known| known.shared);
+                    hosts.hosts.retain(|known| known.name != host.name);
+                    hosts.hosts.push(host.clone());
+                    Ok((true, (hosts.clone(), host)))
+                })?;
+                crate::peers::dial_host_locked(core, &host)?;
+                Ok(hosts)
+            })?;
+            crate::peers::emit_hosts(core);
+            Ok(json!(hosts))
+        }
+        "remove_host" => {
+            let name = params["host"].as_str().context("A host is required")?;
+            let hosts = crate::peers::remove_host(core, name)?;
+            crate::iroh_hosts::remove_dial_on_host_removal(core, name);
+            crate::peers::emit_hosts(core);
+            Ok(json!(hosts))
+        }
+        "host_check" | "host_install" | "host_install_cancel" => {
+            crate::host_install::backend(core, method, &params).await
+        }
+        "host_iroh_status" | "host_iroh_allow" | "host_iroh_disallow" | "host_iroh_enable"
+        | "host_iroh_disable" | "host_iroh_probe" | "host_iroh_reach" => {
+            crate::iroh_hosts::backend(core, method, &params).await
+        }
+        "ssh_hosts" => Ok(json!({"hosts": crate::ssh_config::hosts().unwrap_or_default()})),
+        "hosts" => {
+            let mut self_info = json!({
+                "id": state.host,
+                "name": crate::remote_control::computer_name(),
+                "shared": state.config.lock().shared_daemon.enabled,
+                "os": std::env::consts::OS,
+            });
+            if let Some(home) = crate::machine::home_dir() {
+                self_info["home"] = json!(home);
+            }
+            let mut response = json!({
+                "self": self_info,
+                "hosts": state.peers.summary(),
+                "config": crate::config::Hosts::load()?,
+            });
+            // Only expose Iroh host-link configuration and endpoint identity to
+            // this computer's local user, never to remote peers, phone
+            // sessions, or remote SHARED_CLIENT windows.
+            if *actor == Actor::User && !shared_client {
+                let iroh = crate::iroh_hosts::hosts_summary(core);
+                response["self"]["irohEndpoint"] = json!(iroh.self_endpoint);
+                response["irohHosts"] = iroh.iroh_hosts;
+            }
+            Ok(response)
+        }
+        #[cfg(feature = "desktop-test")]
+        "test_delivery_acknowledgement" => {
+            crate::queue::test_delivery_acknowledgement(core, params).await
+        }
+        #[cfg(feature = "desktop-test")]
+        "test_restart" => crate::sleep::test_restart(core, &params).map(|()| json!({})),
+        #[cfg(feature = "desktop-test")]
+        "test_patch_thread" => crate::sleep::test_patch_thread(core, &params).map(|()| json!({})),
+        "sounds" => Ok(json!({"sounds": crate::notify::sounds()})),
+        "delete_local_history" => crate::local_history::admit(
+            core,
+            params["id"].as_str().unwrap_or_default(),
+            crate::local_history::Scope::History,
+        )
+        .await
+        .map(|id| json!({ "id": id, "root": state.root })),
+        // Its own operation, which a daemon from before full resets refuses
+        // as unknown, rather than a scope it would ignore and delete only
+        // history.
+        "full_reset" => crate::local_history::admit(
+            core,
+            params["id"].as_str().unwrap_or_default(),
+            crate::local_history::Scope::Everything,
+        )
+        .await
+        .map(|id| json!({ "id": id, "root": state.root })),
+        "delete_local_history_status" => crate::local_history::status(&state.root),
+        "delete_local_history_retry" => crate::local_history::retry(core).await.map(|()| json!({})),
+        "phones"
+        | "phone_addresses"
+        | "phone_pair"
+        | "phone_pair_state"
+        | "phone_pair_cancel"
+        | "phone_revoke"
+        | "phone_reset"
+        | "phone_allow"
+        | "phone_deny"
+        | "phone_rename"
+        | "phone_unpair_all"
+        | "phone_notice_dismiss"
+        | "phone_migrate" => crate::phones::backend(core, method, &params).await,
+        "daily" | "daily_file_text" | "daily_moments" => {
+            crate::daily::backend(core, method, &params)
+        }
+        "state" => {
+            // Needs you lists every host's needs, a retired thread's
+            // included; a filter keeps those of the threads it selects.
+            let mut params = params;
+            let filtered = !params["filter"].is_null();
+            // Whether a thread needs you is known once linked hosts' needs
+            // are in, so that filter applies here, after the merge.
+            let wanted = params
+                .get_mut("filter")
+                .and_then(Value::as_object_mut)
+                .and_then(|filter| filter.remove("needsHuman"))
+                .and_then(|needs| needs.as_bool());
+            let query = serde_json::from_value(params).context("Invalid state request")?;
+            let mut sidebar = state.store.lock().sidebar(query)?;
+            let own = sidebar["needsHuman"].take();
+            let mut needs = crate::peers::merged_needs(core, own.clone());
+            if let (Some(wanted), Some(threads)) = (wanted, sidebar["threads"].as_array_mut()) {
+                let waiting: std::collections::HashSet<&Value> = needs
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|need| need["dismissed"] != true)
+                    .map(|need| &need["threadId"])
+                    .collect();
+                threads.retain(|thread| waiting.contains(&thread["id"]) == wanted);
+            }
+            let scoped: std::collections::HashSet<String> = sidebar["threads"]
+                .as_array()
+                .into_iter()
+                .chain(own.as_array())
+                .flatten()
+                .filter_map(|row| row["threadId"].as_str().or(row["id"].as_str()))
+                .map(str::to_owned)
+                .collect();
+            if filtered && let Some(needs) = needs.as_array_mut() {
+                needs.retain(|need| {
+                    need["threadId"]
+                        .as_str()
+                        .is_some_and(|thread| scoped.contains(thread))
+                });
+            }
+            sidebar["needsHuman"] = needs;
+            Ok(sidebar)
+        }
+        "request_status" => {
+            let thread = params["threadId"]
+                .as_str()
+                .context("request_status takes threadId")?;
+            let request = params["requestId"]
+                .as_str()
+                .context("request_status takes requestId")?;
+            state.reader.lock().request_status(thread, request)
+        }
+        "waiting" => {
+            let thread = params["threadId"]
+                .as_str()
+                .context("waiting takes threadId")?;
+            state.reader.lock().waiting(thread)
+        }
+        "request_outcomes" => {
+            let thread = params["threadId"]
+                .as_str()
+                .context("request_outcomes takes threadId")?
+                .to_owned();
+            let ids: Vec<String> = serde_json::from_value(params["ids"].clone())
+                .context("request_outcomes takes ids, a list of message ids")?;
+            ensure!(
+                ids.len() <= REQUEST_OUTCOMES_IDS,
+                "request_outcomes takes at most {REQUEST_OUTCOMES_IDS} ids"
+            );
+            let owner = state.replicas.lock().get(&thread).cloned();
+            if let Some(host) = owner {
+                ensure!(
+                    *actor == Actor::User,
+                    "Only this computer's user may forward request_outcomes to another host"
+                );
+                return crate::peers::backend(
+                    core,
+                    &host,
+                    crate::link::REQUEST_OUTCOMES,
+                    "request_outcomes",
+                    json!({"threadId": thread, "ids": ids}),
+                )
+                .await;
+            }
+            Ok(Value::Object(
+                state.reader.lock().request_outcomes(&thread, &ids)?,
+            ))
+        }
+        "search_threads" => {
+            if let Some(host) = params["host"].as_str() {
+                ensure!(
+                    *actor == Actor::User,
+                    "Only this computer's user may search threads on another linked host"
+                );
+                return crate::peers::search(core, host, params.clone()).await;
+            }
+            let mut request: crate::search::Request = serde_json::from_value(params)?;
+            if *actor != Actor::User {
+                request.owned = true;
+            }
+            let worker = core.clone();
+            let mut result = tokio::task::spawn_blocking(move || {
+                crate::search::run(&worker.state.archive.lock(), &request)
+            })
+            .await
+            .context("Joining thread search")??;
+            result["hosts"] = if *actor == Actor::User {
+                json!(crate::peers::search_hosts(core))
+            } else {
+                json!([])
+            };
+            Ok(result)
+        }
+        "context" => thread_context(core, &params).await,
+        "thread_host" => {
+            let thread_id = params["threadId"]
+                .as_str()
+                .context("A thread is required")?;
+            let replica = state.replicas.lock().get(thread_id).cloned();
+            let host = match replica {
+                Some(host) => host,
+                None => state.reader.lock().thread(thread_id)?.host,
+            };
+            Ok(json!(host))
+        }
+        "history" => {
+            let thread_id = params["threadId"]
+                .as_str()
+                .context("A thread is required")?;
+            let reader = state.reader.lock();
+            reader.thread(thread_id)?;
+            Ok(json!({"count": reader.history(thread_id)?.active.len()}))
+        }
+        // Reached only if the gate let an undeclared name through (`replay_tests`).
+        #[cfg(test)]
+        method
+            if matches!(
+                method,
+                "review_undeclared_operation_one" | "review_undeclared_operation_two"
+            ) && params.is_null() =>
+        {
+            Ok(json!("dispatched"))
+        }
+        other => bail!("Unknown backend operation: {other}"),
+    }
+}
+
+/// The project documents and skills a thread's next session sees.
+async fn thread_context(core: &Core, params: &Value) -> Result<Value> {
+    let thread_id = params["threadId"]
+        .as_str()
+        .context("A thread is required")?;
+    let thread = core.state.store.lock().thread(thread_id)?;
+    crate::legacy::require_local(&thread, "Reading the thread's instructions and skills")?;
+    let optional = crate::tools::optional_skills(&core.state.config.lock());
+    let executor = river_pilot_harness::ops::LocalExecutor::new(
+        core.state.root.join("captures").join(thread_id),
+        river_pilot_harness::ops::LocalExecutor::home_skill_roots(),
+        Vec::new(),
+    );
+    let discovery =
+        river_pilot_harness::ops::Executor::discover(&executor, Path::new(&thread.cwd)).await?;
+    let skills = river_pilot_harness::skills::with_optional(discovery.skills, &optional)?;
+    let docs: Vec<Value> = river_pilot_harness::context::with_global(
+        Some(&crate::config::directory().join("AGENTS.md")),
+        discovery.docs,
+    )
+    .into_iter()
+    .map(|(path, content)| json!({"path": path, "bytes": content.len()}))
+    .collect();
+    Ok(json!({"docs": docs, "skills": skills, "invalidSkills": discovery.invalid_skills}))
+}
+
+/// Resolves `path` for peer-document confinement: expands relative paths
+/// against the process cwd, resolves symlinks at every existing component
+/// (including dangling symlinks, using cycle detection and memoization so
+/// symlink cycles fail closed and symlink DAGs stay linear), and collapses `..`
+/// lexically only after symlinks on existing ancestors have been resolved.
+pub(crate) fn resolve_for_confinement(path: &Path) -> Result<PathBuf> {
+    let mut visiting = HashSet::new();
+    let mut memo = HashMap::new();
+    resolve_for_confinement_inner(path, &mut visiting, &mut memo)
+}
+
+fn resolve_for_confinement_inner(
+    path: &Path,
+    visiting: &mut HashSet<PathBuf>,
+    memo: &mut HashMap<PathBuf, PathBuf>,
+) -> Result<PathBuf> {
+    let abs =
+        std::path::absolute(path).with_context(|| format!("resolving path {}", path.display()))?;
+    let mut resolved = PathBuf::new();
+    let mut existing = true;
+    for component in abs.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            std::path::Component::RootDir => resolved.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                resolved.pop();
+                if !existing {
+                    match std::fs::canonicalize(&resolved) {
+                        Ok(canon) => {
+                            resolved = river_pilot_installer::ipc::strip_windows_verbatim(canon);
+                            existing = true;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            return Err(error)
+                                .with_context(|| format!("resolving path {}", resolved.display()));
+                        }
+                    }
+                }
+            }
+            std::path::Component::Normal(part) => {
+                resolved.push(part);
+                if existing {
+                    match std::fs::canonicalize(&resolved) {
+                        Ok(canon) => {
+                            resolved = river_pilot_installer::ipc::strip_windows_verbatim(canon)
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            let is_link = match std::fs::symlink_metadata(&resolved) {
+                                Ok(meta) if meta.file_type().is_symlink() => Ok(true),
+                                #[cfg(windows)]
+                                Ok(meta) => {
+                                    use std::os::windows::fs::MetadataExt as _;
+                                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                                    Ok((meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                                        && std::fs::read_link(&resolved).is_ok())
+                                }
+                                #[cfg(not(windows))]
+                                Ok(_) => Ok(false),
+                                Err(meta_err)
+                                    if meta_err.kind() == std::io::ErrorKind::NotFound =>
+                                {
+                                    Ok(false)
+                                }
+                                Err(meta_err) => Err(meta_err),
+                            };
+                            match is_link {
+                                Ok(true) => {
+                                    if let Some(cached) = memo.get(&resolved) {
+                                        resolved = cached.clone();
+                                    } else {
+                                        let link_path = resolved.clone();
+                                        ensure!(
+                                            visiting.insert(link_path.clone()),
+                                            "Symbolic link cycle while resolving {}",
+                                            link_path.display()
+                                        );
+                                        let expanded = std::fs::read_link(&link_path)
+                                            .with_context(|| {
+                                                format!("reading symlink {}", link_path.display())
+                                            })
+                                            .and_then(|target| {
+                                                let next = if target.is_absolute() {
+                                                    target
+                                                } else {
+                                                    link_path
+                                                        .parent()
+                                                        .unwrap_or_else(|| Path::new("/"))
+                                                        .join(target)
+                                                };
+                                                resolve_for_confinement_inner(&next, visiting, memo)
+                                            });
+                                        visiting.remove(&link_path);
+                                        let expanded = expanded?;
+                                        memo.insert(link_path, expanded.clone());
+                                        resolved = expanded;
+                                    }
+                                    existing = std::fs::metadata(&resolved).is_ok();
+                                }
+                                Ok(false) => existing = false,
+                                Err(meta_err) => {
+                                    return Err(meta_err).with_context(|| {
+                                        format!("inspecting path {}", resolved.display())
+                                    });
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            return Err(error)
+                                .with_context(|| format!("resolving path {}", resolved.display()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Strips any Windows verbatim prefix (`\\?\UNC\` -> `\\`, `\\?\` -> ``) for
+/// logical path prefix comparison regardless of path length so >248-unit
+/// verbatim descendants still match short protected or workspace roots.
+fn normalize_confinement_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if let Some(raw) = path.to_str() {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return std::borrow::Cow::Owned(PathBuf::from(format!(r"\\{rest}")));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return std::borrow::Cow::Owned(PathBuf::from(rest));
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+fn confinement_component_eq(
+    a: std::path::Component<'_>,
+    b: std::path::Component<'_>,
+    case_insensitive: bool,
+) -> bool {
+    if !case_insensitive {
+        return a == b;
+    }
+    match (a, b) {
+        (std::path::Component::Normal(x), std::path::Component::Normal(y)) => {
+            match (x.to_str(), y.to_str()) {
+                (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+                _ => x == y,
+            }
+        }
+        (std::path::Component::Prefix(x), std::path::Component::Prefix(y)) => {
+            match (x.as_os_str().to_str(), y.as_os_str().to_str()) {
+                (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+                _ => x == y,
+            }
+        }
+        _ => a == b,
+    }
+}
+
+fn confinement_strip_prefix_mode(
+    path: &Path,
+    base: &Path,
+    case_insensitive: bool,
+) -> Option<PathBuf> {
+    let path = normalize_confinement_path(path);
+    let base = normalize_confinement_path(base);
+    let mut path_it = path.components();
+    for base_comp in base.components() {
+        match path_it.next() {
+            Some(path_comp) if confinement_component_eq(path_comp, base_comp, case_insensitive) => {
+            }
+            _ => return None,
+        }
+    }
+    Some(path_it.collect())
+}
+
+fn confinement_starts_with_mode(path: &Path, base: &Path, case_insensitive: bool) -> bool {
+    confinement_strip_prefix_mode(path, base, case_insensitive).is_some()
+}
+
+/// Whether `path` lies strictly beneath `base` by path components (`path`
+/// starts with `base` and has at least one additional component), normalizing
+/// Windows verbatim prefixes.
+fn confinement_strictly_under_mode(path: &Path, base: &Path, case_insensitive: bool) -> bool {
+    confinement_strip_prefix_mode(path, base, case_insensitive)
+        .is_some_and(|rel| rel.components().next().is_some())
+}
+
+/// Returns `<data_dir>/worktrees/<entry>` when `target` lies inside a managed
+/// git worktree directory under `data_dir` (never `data_dir` itself, never
+/// `data_dir/worktrees` itself, and never any sibling data subdirectory).
+fn managed_worktree_root(target: &Path, data_dir: &Path) -> Option<PathBuf> {
+    let rel = confinement_strip_prefix_mode(target, data_dir, cfg!(target_os = "windows"))?;
+    let mut components = rel.components();
+    match components.next()? {
+        std::path::Component::Normal(first)
+            if first == "worktrees"
+                || (cfg!(target_os = "windows")
+                    && first
+                        .to_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("worktrees"))) => {}
+        _ => return None,
+    }
+    let std::path::Component::Normal(entry) = components.next()? else {
+        return None;
+    };
+    Some(data_dir.join("worktrees").join(entry))
+}
+
+/// Checks whether `target` (after symlink and `..` resolution) is outside all
+/// directories protected by River Pilot and inside at least one bound workspace in
+/// `workspaces`. Returns `(resolved_target, authorizing_workspaces)`.
+///
+/// Denylist checks (`strict_denied`, `data_denied`) fold case on Windows to fail
+/// safe against case variations; workspace allowlist checks normalize verbatim
+/// `\\?\` prefixes without folding case so distinct case-sensitive NTFS
+/// directories are never conflated.
+pub(crate) fn check_peer_path_confinement(
+    target: &Path,
+    workspaces: &[PathBuf],
+    strict_denied: &[PathBuf],
+    data_denied: &[PathBuf],
+) -> Result<(PathBuf, Vec<PathBuf>)> {
+    let resolved = resolve_for_confinement(target)?;
+    check_resolved_peer_path_confinement(resolved, workspaces, strict_denied, data_denied)
+}
+
+fn check_resolved_peer_path_confinement(
+    resolved: PathBuf,
+    workspaces: &[PathBuf],
+    strict_denied: &[PathBuf],
+    data_denied: &[PathBuf],
+) -> Result<(PathBuf, Vec<PathBuf>)> {
+    let deny_ci = cfg!(target_os = "windows");
+    for denied in strict_denied {
+        if confinement_starts_with_mode(&resolved, denied, deny_ci) {
+            bail!(
+                "Peer document access denied: {} is inside a protected River Pilot directory",
+                resolved.display()
+            );
+        }
+    }
+    let mut required_worktree_roots = Vec::new();
+    for data_dir in data_denied {
+        if confinement_starts_with_mode(&resolved, data_dir, deny_ci) {
+            let Some(wt_root) = managed_worktree_root(&resolved, data_dir) else {
+                bail!(
+                    "Peer document access denied: {} is inside River Pilot's data directory",
+                    resolved.display()
+                );
+            };
+            required_worktree_roots.push(wt_root);
+        }
+    }
+    let authorizing: Vec<PathBuf> = workspaces
+        .iter()
+        .filter(|ws| {
+            confinement_starts_with_mode(&resolved, ws, false)
+                && !strict_denied
+                    .iter()
+                    .any(|denied| confinement_starts_with_mode(ws, denied, deny_ci))
+                && required_worktree_roots
+                    .iter()
+                    .all(|wt_root| confinement_starts_with_mode(ws, wt_root, false))
+        })
+        .cloned()
+        .collect();
+    if authorizing.is_empty() {
+        bail!(
+            "Peer document access denied: {} is outside this host's bound thread workspaces",
+            resolved.display()
+        );
+    }
+    Ok((resolved, authorizing))
+}
+
+/// An already-opened, identity-verified directory root outside bound thread
+/// workspaces from which read-only `Request::ReadImage` may serve regular
+/// image files. Holding the open OS directory handle preserves the verified
+/// directory identity across authorization and reading even if the pathname is
+/// later swapped for a symlink.
+pub(crate) struct VerifiedImageRoot {
+    /// Canonical logical directory path (`<canon_parent>/<name>`), computed
+    /// without resolving a symlink at `<name>`.
+    pub(crate) path: PathBuf,
+    /// Open handle to that verified directory.
+    pub(crate) dir: std::fs::File,
+}
+
+/// Result of peer/shared-client `Request::ReadImage` confinement.
+pub(crate) enum ConfinedImageTarget {
+    /// Authorized via a verified image root (`captures/`, `attachments/`, or
+    /// the daemon's verified private `TMPDIR` root); read anchored to
+    /// `root_dir`.
+    Anchored {
+        root_dir: std::fs::File,
+        relative: PathBuf,
+        resolved: PathBuf,
+    },
+    /// Authorized via a bound thread workspace; read via `read_image_resolved`.
+    Workspace(PathBuf),
+}
+
+#[cfg(unix)]
+pub(crate) fn open_verified_subdir(parent: &Path, name: &std::ffi::OsStr) -> Option<std::fs::File> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    let target = parent.join(name);
+    let mut components = target.components();
+    if !matches!(components.next(), Some(std::path::Component::RootDir)) {
+        return None;
+    }
+    let mut current = std::fs::File::from(
+        openat(
+            CWD,
+            "/",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?,
+    );
+    for component in components {
+        let std::path::Component::Normal(part) = component else {
+            return None;
+        };
+        let next = openat(
+            &current,
+            part,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        current = std::fs::File::from(next);
+    }
+    current
+        .metadata()
+        .ok()
+        .is_some_and(|meta| meta.is_dir())
+        .then_some(current)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_verified_subdir(parent: &Path, name: &std::ffi::OsStr) -> Option<std::fs::File> {
+    use std::os::windows::io::FromRawHandle as _;
+
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFileInformationByHandle, OPEN_EXISTING,
+        },
+    };
+    let path = parent.join(name);
+    let wide = river_pilot_installer::ipc::to_wide_null(path.as_os_str());
+    // SAFETY: opening existing directory without following reparse points,
+    // requesting `FILE_LIST_DIRECTORY` without `FILE_SHARE_DELETE` so Windows
+    // share-access accounting prevents renaming or swapping it while held.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    // SAFETY: `handle` is a valid, freshly opened OS handle owned exclusively here.
+    let file = unsafe { std::fs::File::from_raw_handle(handle.cast()) };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `handle` stays alive via `file` for the duration of this call.
+    if unsafe { GetFileInformationByHandle(handle, &raw mut info) } == 0 {
+        return None;
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+    {
+        return None;
+    }
+    let actual_final = files::final_path_by_handle(&file).ok()?;
+    if normalize_confinement_path(&actual_final) != normalize_confinement_path(&path) {
+        return None;
+    }
+    Some(file)
+}
+
+/// Opens and verifies the directories outside bound thread workspaces from
+/// which read-only `Request::ReadImage` may serve regular image files:
+/// - `<root>/captures` and `<root>/attachments` under this daemon's resolved
+///   data directory (opened component-by-component without following symlinks
+///   on Unix, or verified by `GetFinalPathNameByHandleW` against the expected
+///   canonical path on Windows), and
+/// - this daemon's verified private managed `TMPDIR` root (`river-pilot-*`),
+///   opened and privacy-checked on the same OS handle via
+///   [`river_pilot_harness::tmpdir::open_existing_root`] so pathname
+///   substitution cannot redirect root acquisition, authorization, or reading.
+pub(crate) fn river_pilot_verified_image_roots(
+    root: &Path,
+    tmpdir_parent: &Path,
+    tmpdir_record: &Path,
+) -> Vec<VerifiedImageRoot> {
+    let mut allowed = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Ok(canon_root) = resolve_for_confinement(root) {
+        for sub in ["captures", "attachments"] {
+            if let Some(dir) = open_verified_subdir(&canon_root, std::ffi::OsStr::new(sub)) {
+                let path = canon_root.join(sub);
+                if seen.insert(path.clone()) {
+                    allowed.push(VerifiedImageRoot { path, dir });
+                }
+            }
+        }
+    }
+    if let Some((canon_tmpdir, dir)) =
+        river_pilot_harness::tmpdir::open_existing_root(tmpdir_parent, tmpdir_record)
+    {
+        let path = river_pilot_installer::ipc::strip_windows_verbatim(canon_tmpdir);
+        if seen.insert(path.clone()) {
+            allowed.push(VerifiedImageRoot { path, dir });
+        }
+    }
+    allowed
+}
+
+/// Checks whether `target` (after symlink and `..` resolution) may be read via
+/// read-only `Request::ReadImage`. Permits either a path strictly beneath one
+/// of `allowed_image_roots` (provided no protected directory equal to or inside
+/// that allowed root covers `resolved`, preserving its verified directory
+/// handle for anchored reading), or any path allowed by
+/// [`check_peer_path_confinement`].
+pub(crate) fn check_peer_image_path_confinement(
+    target: &Path,
+    workspaces: &[PathBuf],
+    strict_denied: &[PathBuf],
+    data_denied: &[PathBuf],
+    allowed_image_roots: Vec<VerifiedImageRoot>,
+) -> Result<ConfinedImageTarget> {
+    let resolved = resolve_for_confinement(target)?;
+    let deny_ci = cfg!(target_os = "windows");
+    for root in allowed_image_roots {
+        if let Some(relative) = confinement_strip_prefix_mode(&resolved, &root.path, false)
+            && relative.components().next().is_some()
+            && !strict_denied.iter().any(|denied| {
+                confinement_starts_with_mode(&resolved, denied, deny_ci)
+                    && !confinement_strictly_under_mode(&root.path, denied, false)
+            })
+            && !data_denied.iter().any(|denied| {
+                confinement_starts_with_mode(&resolved, denied, deny_ci)
+                    && !confinement_strictly_under_mode(&root.path, denied, false)
+            })
+        {
+            return Ok(ConfinedImageTarget::Anchored {
+                root_dir: root.dir,
+                relative,
+                resolved,
+            });
+        }
+    }
+    let (resolved, _) =
+        check_resolved_peer_path_confinement(resolved, workspaces, strict_denied, data_denied)?;
+    Ok(ConfinedImageTarget::Workspace(resolved))
+}
+
+fn join_document_path(path: &str, cwd: &str) -> PathBuf {
+    let expanded = PathBuf::from(crate::machine::expand_home(path));
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        Path::new(cwd).join(expanded)
+    }
+}
+
+fn owned_raw_workspaces(core: &Core) -> Result<Vec<String>> {
+    let reader = core.state.reader.lock();
+    let mut raw = BTreeSet::new();
+    for thread in reader.threads()? {
+        if thread.host == core.state.host && !thread.deleted && !thread.cwd.trim().is_empty() {
+            raw.insert(thread.cwd);
+        }
+    }
+    let mut statement = reader.conn.prepare(
+        "SELECT DISTINCT json_extract(w.body, '$.cwd') \
+         FROM workspaces w \
+         JOIN threads t ON t.id = w.thread_id \
+         WHERE json_extract(t.body, '$.host') = ?1 \
+           AND coalesce(json_extract(t.body, '$.deleted'), 0) = 0",
+    )?;
+    let rows = statement.query_map([&core.state.host], |row| row.get::<_, Option<String>>(0))?;
+    for row in rows {
+        if let Some(cwd) = row?
+            && !cwd.trim().is_empty()
+        {
+            raw.insert(cwd);
+        }
+    }
+    Ok(raw.into_iter().collect())
+}
+
+fn river_pilot_protected_roots(root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut strict_raw = Vec::new();
+    let mut data_raw = Vec::new();
+    if let Some(config_dir) = crate::config::file().parent() {
+        strict_raw.push(config_dir.to_path_buf());
+    }
+    data_raw.push(root.to_path_buf());
+    if let Some(river_pilot_home) = std::env::var_os("RIVER_PILOT_HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(river_pilot_home);
+        strict_raw.push(base.join("config"));
+        strict_raw.push(base.join("state"));
+        data_raw.push(base.join("data"));
+    }
+    let flavor = crate::flavor::current();
+    let slugs = if flavor.installer.slug == crate::flavor::AppFlavor::OSS.installer.slug {
+        vec![(
+            flavor.installer.slug,
+            flavor.dev_slug,
+            flavor.installer.bundle_id,
+            flavor.dev_bundle_id,
+        )]
+    } else {
+        vec![
+            (
+                crate::flavor::AppFlavor::OSS.installer.slug,
+                crate::flavor::AppFlavor::OSS.dev_slug,
+                crate::flavor::AppFlavor::OSS.installer.bundle_id,
+                crate::flavor::AppFlavor::OSS.dev_bundle_id,
+            ),
+            (
+                flavor.installer.slug,
+                flavor.dev_slug,
+                flavor.installer.bundle_id,
+                flavor.dev_bundle_id,
+            ),
+        ]
+    };
+    if let Some(instance_home) =
+        std::env::var_os("RIVER_PILOT_INSTANCE_HOME").filter(|v| !v.is_empty())
+    {
+        let base = PathBuf::from(instance_home);
+        strict_raw.push(base.join("config"));
+        strict_raw.push(base.join("state"));
+        data_raw.push(base.join("data"));
+    }
+    if let Some(xdg_config) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(xdg_config);
+        for &(slug, dev_slug, _, _) in &slugs {
+            strict_raw.push(base.join(slug));
+            strict_raw.push(base.join(dev_slug));
+        }
+    }
+    if let Some(xdg_data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(xdg_data);
+        for &(slug, dev_slug, _, _) in &slugs {
+            data_raw.push(base.join(slug));
+            data_raw.push(base.join(dev_slug));
+            strict_raw.push(base.join(format!("{slug}-instances")));
+        }
+    }
+    if let Some(xdg_state) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(xdg_state);
+        for &(slug, dev_slug, _, _) in &slugs {
+            strict_raw.push(base.join(slug));
+            strict_raw.push(base.join(dev_slug));
+        }
+    }
+    for win_var in ["APPDATA", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(win_var).filter(|v| !v.is_empty()) {
+            let base = PathBuf::from(base);
+            for &(slug, dev_slug, bundle_id, dev_bundle_id) in &slugs {
+                if win_var == "APPDATA" {
+                    strict_raw.push(base.join(slug));
+                    strict_raw.push(base.join(dev_slug));
+                    strict_raw.push(base.join(bundle_id));
+                    strict_raw.push(base.join(dev_bundle_id));
+                } else {
+                    data_raw.push(base.join(slug));
+                    data_raw.push(base.join(dev_slug));
+                    strict_raw.push(base.join(bundle_id));
+                    strict_raw.push(base.join(dev_bundle_id));
+                    strict_raw.push(base.join(format!("{slug}-instances")));
+                }
+            }
+        }
+    }
+    // Protect BOTH `HOME` and `USERPROFILE` / `HOMEDRIVE`+`HOMEPATH` independently
+    // so environments where `HOME` differs from `USERPROFILE` (e.g. Git Bash on
+    // Windows) still protect both profile trees.
+    let mut homes: Vec<PathBuf> = Vec::new();
+    let mut push_home = |candidate: PathBuf| {
+        if !candidate.as_os_str().is_empty() && !homes.iter().any(|h| h == &candidate) {
+            homes.push(candidate);
+        }
+    };
+    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        push_home(PathBuf::from(h));
+    }
+    if let Some(h) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        push_home(PathBuf::from(h));
+    }
+    if let (Some(drive), Some(path)) = (
+        std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty()),
+        std::env::var_os("HOMEPATH").filter(|v| !v.is_empty()),
+    ) {
+        let mut combined = drive;
+        combined.push(path);
+        push_home(PathBuf::from(combined));
+    }
+    for base in &homes {
+        for &(slug, dev_slug, bundle_id, dev_bundle_id) in &slugs {
+            strict_raw.push(base.join(".config").join(slug));
+            strict_raw.push(base.join(".config").join(dev_slug));
+            strict_raw.push(base.join(".local/state").join(slug));
+            strict_raw.push(base.join(".local/state").join(dev_slug));
+            strict_raw.push(base.join("Library/Application Support").join(bundle_id));
+            strict_raw.push(base.join("Library/Application Support").join(dev_bundle_id));
+            data_raw.push(base.join(".local/share").join(slug));
+            data_raw.push(base.join(".local/share").join(dev_slug));
+            strict_raw.push(base.join(".local/share").join(format!("{slug}-instances")));
+            strict_raw.push(base.join("AppData/Roaming").join(slug));
+            strict_raw.push(base.join("AppData/Roaming").join(dev_slug));
+            strict_raw.push(base.join("AppData/Roaming").join(bundle_id));
+            strict_raw.push(base.join("AppData/Roaming").join(dev_bundle_id));
+            data_raw.push(base.join("AppData/Local").join(slug));
+            data_raw.push(base.join("AppData/Local").join(dev_slug));
+            strict_raw.push(base.join("AppData/Local").join(bundle_id));
+            strict_raw.push(base.join("AppData/Local").join(dev_bundle_id));
+            strict_raw.push(base.join("AppData/Local").join(format!("{slug}-instances")));
+        }
+    }
+    let resolve_unique = |paths: Vec<PathBuf>| -> Vec<PathBuf> {
+        let mut unique = BTreeSet::new();
+        for path in paths {
+            if let Ok(resolved) = resolve_for_confinement(&path) {
+                unique.insert(resolved);
+            }
+        }
+        unique.into_iter().collect()
+    };
+    (resolve_unique(strict_raw), resolve_unique(data_raw))
+}
+
+fn resolve_owned_workspaces(raw: Vec<String>) -> Vec<PathBuf> {
+    let mut unique = BTreeSet::new();
+    for cwd in raw {
+        let expanded = PathBuf::from(crate::machine::expand_home(&cwd));
+        if let Ok(resolved) = resolve_for_confinement(&expanded) {
+            unique.insert(resolved);
+        }
+    }
+    unique.into_iter().collect()
+}
+
+fn verify_live_peer_confinement(core: &Core, target: &Path) -> Result<()> {
+    let raw_workspaces = owned_raw_workspaces(core)?;
+    let workspaces = resolve_owned_workspaces(raw_workspaces);
+    let (strict_denied, data_denied) = river_pilot_protected_roots(&core.state.root);
+    check_peer_path_confinement(target, &workspaces, &strict_denied, &data_denied)?;
+    Ok(())
+}
+
+async fn confine_peer_target(
+    core: &Core,
+    actor: &Actor,
+    shared_client: bool,
+    target: PathBuf,
+) -> Result<Option<PathBuf>> {
+    match actor {
+        Actor::User if !shared_client => return Ok(None),
+        Actor::User | Actor::Peer(_) => {}
+        other => bail!(
+            "{} may not access workspace documents on this host",
+            other.describe()
+        ),
+    }
+    let raw_workspaces = owned_raw_workspaces(core)?;
+    let root = core.state.root.clone();
+    let resolved = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let workspaces = resolve_owned_workspaces(raw_workspaces);
+        let (strict_denied, data_denied) = river_pilot_protected_roots(&root);
+        let (resolved, _) =
+            check_peer_path_confinement(&target, &workspaces, &strict_denied, &data_denied)?;
+        Ok(resolved)
+    })
+    .await
+    .context("Joining peer document confinement check")??;
+    Ok(Some(resolved))
+}
+
+async fn confine_peer_workspace_dir(
+    core: &Core,
+    actor: &Actor,
+    shared_client: bool,
+    cwd: &str,
+) -> Result<Option<PathBuf>> {
+    confine_peer_target(core, actor, shared_client, PathBuf::from(cwd)).await
+}
+
+async fn confine_peer_document_path(
+    core: &Core,
+    actor: &Actor,
+    shared_client: bool,
+    path: &str,
+    cwd: &str,
+) -> Result<Option<PathBuf>> {
+    confine_peer_target(core, actor, shared_client, join_document_path(path, cwd)).await
+}
+
+async fn confine_peer_image_path(
+    core: &Core,
+    actor: &Actor,
+    shared_client: bool,
+    path: &str,
+    cwd: &str,
+) -> Result<Option<ConfinedImageTarget>> {
+    match actor {
+        Actor::User if !shared_client => return Ok(None),
+        Actor::User | Actor::Peer(_) => {}
+        other => bail!(
+            "{} may not access workspace documents on this host",
+            other.describe()
+        ),
+    }
+    let target = join_document_path(path, cwd);
+    let raw_workspaces = owned_raw_workspaces(core)?;
+    let root = core.state.root.clone();
+    let tmpdir_parent = crate::agent::tmpdir_parent(core);
+    let tmpdir_record = crate::agent::tmpdir_record(core);
+    let confined = tokio::task::spawn_blocking(move || -> Result<ConfinedImageTarget> {
+        let workspaces = resolve_owned_workspaces(raw_workspaces);
+        let (strict_denied, data_denied) = river_pilot_protected_roots(&root);
+        let allowed_image_roots =
+            river_pilot_verified_image_roots(&root, &tmpdir_parent, &tmpdir_record);
+        check_peer_image_path_confinement(
+            &target,
+            &workspaces,
+            &strict_denied,
+            &data_denied,
+            allowed_image_roots,
+        )
+    })
+    .await
+    .context("Joining peer image confinement check")??;
+    Ok(Some(confined))
+}
+
+async fn confine_peer_rename_paths(
+    core: &Core,
+    actor: &Actor,
+    shared_client: bool,
+    path: &str,
+    cwd: &str,
+    name: &str,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    match actor {
+        Actor::User if !shared_client => return Ok(None),
+        Actor::User | Actor::Peer(_) => {}
+        other => bail!(
+            "{} may not rename workspace documents on this host",
+            other.describe()
+        ),
+    }
+    if name.trim().is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
+        bail!("Document name must be a nonempty basename without directory separators: {name:?}");
+    }
+    let source = join_document_path(path, cwd);
+    let name = name.to_owned();
+    let raw_workspaces = owned_raw_workspaces(core)?;
+    let root = core.state.root.clone();
+    let pair = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf)> {
+        let workspaces = resolve_owned_workspaces(raw_workspaces);
+        let (strict_denied, data_denied) = river_pilot_protected_roots(&root);
+        let (src_resolved, src_workspaces) =
+            check_peer_path_confinement(&source, &workspaces, &strict_denied, &data_denied)?;
+        let destination = src_resolved.with_file_name(&name);
+        let (_dest_resolved, dest_workspaces) =
+            check_peer_path_confinement(&destination, &workspaces, &strict_denied, &data_denied)?;
+        let shared_workspace = src_workspaces
+            .iter()
+            .any(|ws| *ws != src_resolved && dest_workspaces.contains(ws));
+        ensure!(
+            shared_workspace,
+            "Peer document rename denied: source and destination must stay inside the same bound workspace"
+        );
+        Ok((src_resolved, destination))
+    })
+    .await
+    .context("Joining peer document rename confinement check")??;
+    Ok(Some(pair))
+}
+
+/// Answers one call line from a session on `out`.
+pub async fn answer_call(
+    core: &Core,
+    line: &str,
+    out: &tokio::sync::mpsc::Sender<std::sync::Arc<str>>,
+    actor: Actor,
+    watches: Option<&Watches>,
+) -> Result<()> {
+    let reply = match serde_json::from_str::<Call>(line) {
+        Ok(Call { id, request }) => {
+            let name = request.name();
+            match handle_in(core, actor, request, watches).await {
+                Ok(ok) => Frame::Reply {
+                    id,
+                    ok: Some(ok),
+                    error: None,
+                },
+                Err(error) => {
+                    debug!(id, request = name, error = %format!("{error:#}"), "session call failed");
+                    Frame::Reply {
+                        id,
+                        ok: None,
+                        // A session client parks no call that may have run.
+                        error: Some(crate::link::serve::as_told(
+                            crate::errors::refusal(&error),
+                            false,
+                        )),
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            let id = serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|value| value["id"].as_u64())
+                .unwrap_or(0);
+            Frame::Reply {
+                id,
+                ok: None,
+                error: Some(format!("malformed session call: {error}")),
+            }
+        }
+    };
+    out.send(serde_json::to_string(&reply)?.into())
+        .await
+        .context("the session writer is gone")
+}

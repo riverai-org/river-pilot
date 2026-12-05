@@ -1,0 +1,1269 @@
+import type { Destination } from '../destinations';
+import type { Batch } from '../rows';
+import type { TranscriptPage } from '../transcripts';
+import type { Config, Item, KeyAction, PhoneOfferState, Snapshot, Thread } from '../types';
+import type { WelcomeState } from '../Welcome';
+import { stateScene } from './fixtures/states';
+import {
+  goneStatus,
+  movingStatus,
+  phonesBackend,
+  phonesConnections,
+  waitingPhone,
+} from './fixtures/phones';
+import { CHIEF, crowdedScene, populatedScene, staffScene } from './fixtures/populated';
+import { chiefEvening } from './fixtures/chiefDecisions';
+import { chiefMorning } from './fixtures/chiefOfStaff';
+import { flightAnalytics, flightScene } from './fixtures/flight';
+import { historyReport } from './fixtures/history';
+import { imagesReply } from './fixtures/images';
+import composer from './fixtures/composer.json';
+import { emptyStatus, emptyWork, inboxNeeds } from './fixtures/inbox';
+import palette from './fixtures/palette.json';
+import { inboxItems } from './fixtures/inboxItems';
+import { modelHistory, modelInbox, modelPrs, modelStatus, modelTeam } from './fixtures/modelTeam';
+import { overviewPrs, overviewRows, overviewStatus } from './fixtures/overview';
+import exits from './fixtures/exit.json';
+import changes from './fixtures/changes.json';
+import recorded from './fixtures/tidewatch.json';
+import waiting from './fixtures/waiting.json';
+import userThemes from './fixtures/userThemes.json';
+
+/** What the daemon answers at startup, as the window reads it. */
+type StartupSnapshot = Omit<Snapshot, 'activity'> & {
+  config: Config;
+  configPath: string;
+  home: string;
+  welcome: WelcomeState;
+};
+
+/** Everything the window can ask the lab host for. */
+export interface Scene {
+  /** One line for the lab's index. */
+  about: string;
+  /** Answers by command name; `rows` and `snapshot` are the two the window starts from. */
+  commands: Record<string, unknown>;
+  /** Answers to `backend` calls, by method. */
+  backend: Record<string, unknown>;
+  transcripts: Record<string, TranscriptPage>;
+  /** A thread's own reads, by thread and then by `workflow` operation or `backend` method. */
+  threads: Record<string, Record<string, unknown>>;
+  /** The thread the window opens on. */
+  selected: string | null;
+  /** An event the lab sends the window once it listens, as the menu bar would. */
+  opens?: string;
+  /** The destination the main pane opens on, in place of that thread's conversation. */
+  destination?: Destination;
+  /** A shortcut action the lab runs once the window listens, to open a dialog. */
+  runs?: KeyAction;
+  /** The lab keeps the scene changing once the window is up, as a busy host would (`flightSim.ts`). */
+  simulates?: boolean;
+}
+
+// Recorded from a development build working in a small sample project, with
+// paths, logins and hosts replaced. The casts are the one place the lab trusts
+// the recording over the types; a field the window needs and the recording
+// lacks shows up as a broken scene.
+const rows = recorded.rows as unknown as Batch;
+const snapshot = recorded.snapshot as unknown as StartupSnapshot;
+const transcripts = recorded.transcripts as unknown as Record<string, TranscriptPage>;
+
+/** Sessions other tools left on the lab's machine, for first-run setup to offer. */
+const recentSessions = [
+  ['claude', 'Fix the flaky retry test in the scheduler', 'scheduler', '2026-11-24'],
+  ['codex', 'Add pagination to the orders endpoint', 'storefront', '2026-11-24'],
+  ['claude', 'Why does the build cache miss on CI?', 'backend', '2026-11-23'],
+  ['codex', 'Port the settings page to the new form components', 'dashboard', '2026-11-22'],
+  ['claude', 'Draft the migration plan for Postgres 17', 'infra', '2026-11-21'],
+  ['codex', 'Trim the bundle: lazy-load the chart library', 'dashboard', '2026-11-20'],
+  ['claude', 'Review the auth middleware for token reuse', 'storefront', '2026-11-18'],
+  ['codex', 'Write release notes for 4.2', 'mobile', '2026-11-17'],
+].map(([source, title, folder, day], index) => ({
+  source,
+  path: `/Users/sam/.${source}/sessions/lab-${index}.jsonl`,
+  cwd: `/Users/sam/Code/${folder}`,
+  title,
+  modified: `${day}T09:00:00Z`,
+}));
+
+const startup = {
+  initialize: 0,
+  frontend_ready: 0,
+  startup_migration: null,
+  launch_committed: true,
+  compose_load: { drafts: [], pending: [], answers: [] },
+  take_notification_target: null,
+  check_update: null,
+  user_themes: { folder: '/Users/sam/.config/river-pilot/themes', files: [] },
+  ...recorded.commands,
+};
+
+/** Example's data sharing, offered and off, in the words a service might use. */
+const exampleSharing = {
+  account: 'example',
+  name: 'Example',
+  signIn: 1,
+  offered: true,
+  enabled: false,
+  version: 2,
+  revision: 0,
+  title: 'Share your model traces with Example',
+  disclosure:
+    'Example’s free models in River Pilot are available while you share your model traces with Example.\n\nWhat is shared: the requests River Pilot sends to Example’s free models and the models’ responses, including your messages and the files and tool output in your conversations. Text that looks like a secret, such as a password or an API key, is removed before a trace is stored; other information, including personal information, is kept as sent.\n\nHow it is used: to improve Example’s models and River Pilot, including training and evaluating models. Data already used to train a model cannot be removed from it.\n\nDon’t use free models on code or data you aren’t allowed to share with Example.\n\nYou can stop sharing at any time in River Pilot’s settings. Sharing stops with your next request, and so does access to the free models.',
+  policyUrl: 'https://example.com/privacy',
+  asked: false,
+  promotion: {
+    title: 'Free Kimi 3.1 Pro',
+    label: 'Launch offer',
+    text: 'Up to $200/mo of Kimi 3.1 Pro at no cost while you share your model traces. Rolling 5-hour & 7-day usage limits and terms apply.',
+    models: ['kimi-3.1-pro'],
+  },
+};
+
+function scene(
+  about: string,
+  state: {
+    rows: Batch;
+    snapshot: StartupSnapshot;
+    selected: string | null;
+    opens?: string;
+    transcripts?: Record<string, TranscriptPage>;
+    destination?: Destination;
+    /** Threads whose recorded messages the scene leaves out. */
+    unwritten?: string[];
+    /** Reads that belong to no thread, over the recorded and empty ones. */
+    reads?: Record<string, unknown>;
+    commands?: Record<string, unknown>;
+    backend?: Record<string, unknown>;
+  },
+): Scene {
+  const shown = { ...transcripts, ...state.transcripts };
+  return {
+    about,
+    commands: { ...startup, ...state.commands, rows: state.rows, snapshot: state.snapshot },
+    backend: {
+      provider_limits: { accounts: [], limits: [] },
+      ...(state.backend ?? recorded.backend),
+    },
+    transcripts: Object.fromEntries(
+      Object.entries(shown).filter(([id]) => !state.unwritten?.includes(id)),
+    ),
+    threads: {
+      ...recorded.threads,
+      '': {
+        ...recorded.threads[''],
+        activity: emptyWork,
+        status_activity: emptyStatus,
+        import_candidates: recentSessions,
+        ...state.reads,
+      },
+    },
+    selected: state.selected,
+    opens: state.opens,
+    destination: state.destination,
+  };
+}
+
+const finishedFix = snapshot.threads.find((thread) => thread.title.startsWith('Fix '))?.id ?? null;
+const stationWork = snapshot.threads.find((thread) => thread.title.startsWith('Add '))?.id ?? null;
+
+/** The station thread with `items` as its transcript, for a scene where it waits on the user. */
+function stationWaits(items: Item[]) {
+  const id = stationWork ?? '';
+  return {
+    rows,
+    snapshot,
+    selected: stationWork,
+    transcripts: { ...transcripts, [id]: { ...transcripts[id], items } },
+  };
+}
+const station = transcripts[stationWork ?? '']?.items ?? [];
+const asked = station.findIndex((item) => item.kind === 'question');
+/** The thread as it stood when it asked: the recorded question, not yet answered. */
+const unanswered: Item[] = station.slice(0, asked + 1).map((item) =>
+  item.kind === 'question' && item.request
+    ? {
+        ...item,
+        state: 'pending',
+        request: {
+          ...item.request,
+          questions: item.request.questions?.map((question) => ({
+            ...question,
+            answer: undefined,
+          })),
+        },
+      }
+    : item,
+);
+const approvals = (waiting.approvals as unknown as Item[]).map((item) => ({
+  ...item,
+  threadId: stationWork ?? '',
+}));
+
+/** The recording with its threads changed in order, in the rows and the snapshot alike. */
+function withThreads(patches: Partial<Thread>[]) {
+  const patch = (thread: Thread) => ({
+    ...thread,
+    ...patches[snapshot.threads.findIndex((each) => each.id === thread.id)],
+  });
+  return {
+    rows: {
+      ...rows,
+      entries: rows.entries.map((entry) =>
+        entry.tbl === 'threads' && entry.row
+          ? { ...entry, row: { ...entry.row, body: patch(entry.row.body as Thread) } }
+          : entry,
+      ),
+    },
+    snapshot: { ...snapshot, threads: snapshot.threads.map(patch) },
+  };
+}
+/**
+ * A signed Main build, as `update_status` answers, with a newer build
+ * staged over it when `staged`.
+ */
+function signedBuild(staged: boolean) {
+  return {
+    currentBuildId: '261124-3f9c2a1e',
+    development: false,
+    installedChannel: 'main',
+    channel: 'main',
+    available: staged
+      ? { buildId: '261125-8d41b07c', channel: 'main', notes: null, stagedAt: 1_795_640_000 }
+      : null,
+    phase: staged ? 'ready' : 'idle',
+    received: 0,
+    total: null,
+    error: null,
+  };
+}
+/** The sample project mid-work: a thread running, one asking, and pull requests in every group. */
+const working = {
+  rows: overviewRows(rows),
+  snapshot: { ...snapshot, needsHuman: inboxNeeds(snapshot.threads) },
+  selected: finishedFix,
+  reads: { pr_index: overviewPrs(snapshot.threads), status_activity: overviewStatus },
+};
+/** The rule behind each recorded approval; the last is a tool no setting holds. */
+const reasons: Record<string, string> = {
+  'lab-approval-command': 'shell',
+  'lab-approval-edit': 'edits',
+};
+/** The station thread's row with `allowed` set, wherever the window reads the row. */
+function stationAllows(allowed: string[]) {
+  const grant = <T extends { id: string }>(thread: T): T =>
+    thread.id === stationWork ? { ...thread, allowed } : thread;
+  return {
+    rows: {
+      ...rows,
+      entries: rows.entries.map((entry) =>
+        entry.key === stationWork && entry.row
+          ? { ...entry, row: { ...entry.row, body: grant(entry.row.body as Thread) } }
+          : entry,
+      ),
+    } as Batch,
+    snapshot: { ...snapshot, threads: snapshot.threads.map(grant) },
+  };
+}
+/** The recorded daemon, saying it can allow a rule for the rest of a thread. */
+const grantingDaemon = {
+  ...recorded.backend,
+  attach: {
+    ...recorded.backend.attach,
+    daemon: {
+      ...recorded.backend.attach.daemon,
+      capabilities: [...recorded.backend.attach.daemon.capabilities, 'approve_for_thread'],
+    },
+  },
+};
+const none = { rows: { ...rows, entries: [] }, selected: null };
+const [first] = snapshot.threads;
+
+/** The recording with one thread in the middle of a turn, and Tab set to send after it. */
+function running(id: string, also: Partial<Thread> = {}) {
+  const turn = { status: 'running', activeTurn: true, ...also };
+  return {
+    rows: {
+      ...rows,
+      entries: rows.entries.map((entry) =>
+        entry.key === id && entry.row
+          ? { ...entry, row: { ...entry.row, body: { ...(entry.row.body as object), ...turn } } }
+          : entry,
+      ),
+    } as Batch,
+    snapshot: {
+      ...snapshot,
+      config: { ...snapshot.config, sendAfterTurn: { enabled: true } },
+      threads: snapshot.threads.map((thread) =>
+        thread.id === id ? { ...thread, ...turn } : thread,
+      ),
+    } as StartupSnapshot,
+    selected: id,
+  };
+}
+
+/** The station thread's recording up to its last step of work, before the reply that folded it. */
+const liveSteps = station.slice(
+  0,
+  station.findLastIndex((item) => item.kind === 'tool' || item.kind === 'reasoning') + 1,
+);
+const planned = composer.plan.threadId;
+const reads = recorded.threads as Record<string, Record<string, unknown>>;
+const composing = scene(
+  'A running turn with a plan: Stop, the send hint, the plan strip, and @ completing files.',
+  running(planned),
+);
+
+const opened = scene('Four threads in a sample project. A finished fix is open.', {
+  rows,
+  snapshot,
+  selected: finishedFix,
+});
+
+/** The recording with some of its threads in other states, by thread title. */
+function withTitled(patches: Record<string, Partial<Thread>>) {
+  const patched = (thread: Thread) => ({ ...thread, ...patches[thread.title] });
+  return {
+    rows: {
+      ...rows,
+      entries: rows.entries.map((entry) =>
+        entry.tbl === 'threads' && entry.row
+          ? { ...entry, row: { ...entry.row, body: patched(entry.row.body as Thread) } }
+          : entry,
+      ),
+    },
+    snapshot: { ...snapshot, threads: snapshot.threads.map(patched) },
+  };
+}
+
+/** `base` with the daemon's derived views replaced: outstanding requests and closable threads. */
+function withViews(base: Scene, views: unknown): Scene {
+  return { ...base, commands: { ...base.commands, views } };
+}
+
+const [welcome, fix, explain, stationThread] = snapshot.threads;
+const waitingOn = [fix, explain].map((target) => ({
+  id: `lab-request-${target.id}`,
+  callerId: welcome.id,
+  threadId: target.id,
+  state: 'active',
+  summary: '',
+}));
+const inbox = inboxItems(snapshot.threads, rows);
+
+/** `threads` with the Changes tab open on the finished fix, as a daemon that reads diffs shows it. */
+function changesScene(): Scene {
+  const base = scene('A finished fix with its Changes tab open: five files against main.', {
+    rows: {
+      ...rows,
+      entries: rows.entries.map((entry) =>
+        entry.key === finishedFix && entry.row
+          ? {
+              ...entry,
+              row: { ...entry.row, body: { ...(entry.row.body as object), document: 'changes' } },
+            }
+          : entry,
+      ),
+    },
+    snapshot: {
+      ...snapshot,
+      threads: snapshot.threads.map((thread) =>
+        thread.id === finishedFix ? { ...thread, document: 'changes' } : thread,
+      ),
+    },
+    selected: finishedFix,
+  });
+  const { attach } = recorded.backend;
+  return {
+    ...base,
+    backend: {
+      ...base.backend,
+      attach: {
+        ...attach,
+        daemon: { ...attach.daemon, capabilities: [...attach.daemon.capabilities, 'thread_diff'] },
+      },
+    },
+    threads: finishedFix
+      ? { ...base.threads, [finishedFix]: { ...base.threads[finishedFix], thread_diff: changes } }
+      : base.threads,
+  };
+}
+
+/** The sample project in a busy week, each sample thread answering reads as its source does. */
+function populated(): Scene {
+  const { threadReads, ...state } = populatedScene(
+    rows,
+    snapshot,
+    transcripts,
+    recorded.threads as Record<string, Record<string, unknown>>,
+    stationWork,
+  );
+  const chief = state.snapshot.threads.find((thread) => thread.id === CHIEF)!;
+  const { page, needs } = chiefMorning(chief, state.snapshot.threads);
+  const base = scene(
+    'A busy week with a Chief of Staff: threads at work, asking, delegating, sleeping and failed, with a backlog and retired ones.',
+    {
+      ...state,
+      snapshot: { ...state.snapshot, needsHuman: needs },
+      transcripts: { ...state.transcripts, [CHIEF]: page },
+    },
+  );
+  return { ...base, threads: { ...base.threads, ...threadReads } };
+}
+
+/** About eighty threads in four projects, run by a Chief of Staff. */
+function crowded(): Scene {
+  const { threadReads, ...state } = crowdedScene(
+    rows,
+    snapshot,
+    transcripts,
+    recorded.threads as Record<string, Record<string, unknown>>,
+  );
+  const base = scene(
+    'Lots of threads: four projects of work, all reporting to a Chief of Staff that runs them.',
+    state,
+  );
+  return { ...base, threads: { ...base.threads, ...threadReads } };
+}
+
+/** An ML lab with every warp at work, which the lab keeps moving. */
+function flight(): Scene {
+  const { threadReads, backend, ...state } = flightScene(rows, snapshot, transcripts, reads);
+  const base = scene(
+    'A lab in flight: thirteen warps and 130 threads, some forty at work, launching, asking, failing and finishing by themselves. `__riverPilotLab.flight` stops, starts and bursts it.',
+    { ...state, backend: { ...recorded.backend, ...backend } },
+  );
+  return {
+    ...base,
+    threads: {
+      ...base.threads,
+      ...threadReads,
+      // Analytics for whatever window the page asks for.
+      '': { ...base.threads[''], ...threadReads[''], analytics: flightAnalytics },
+    },
+    simulates: true,
+  };
+}
+
+/** The Chief of Staff as home: open from the first icon, with three decisions in its morning. */
+function chiefHome(): Scene {
+  const { threadReads, ...state } = crowdedScene(
+    rows,
+    snapshot,
+    transcripts,
+    recorded.threads as Record<string, Record<string, unknown>>,
+  );
+  const chief = state.snapshot.threads.find((thread) => thread.id === CHIEF)!;
+  const { page, needs } = chiefMorning(chief, state.snapshot.threads);
+  // The workers' own asks fill the rest of the Inbox: a question, an approval,
+  // a pull request, an action, and their decisions.
+  const workers = inboxItems(state.snapshot.threads, state.rows);
+  const base = scene(
+    'The Chief of Staff as home: the first icon opens it, its decisions in its conversation, and a full Inbox.',
+    {
+      ...state,
+      rows: workers.rows,
+      snapshot: { ...state.snapshot, needsHuman: [...needs, ...workers.needs] },
+      transcripts: { ...state.transcripts, [CHIEF]: page },
+    },
+  );
+  return { ...base, threads: { ...base.threads, ...threadReads } };
+}
+
+/** The Chief of Staff in its own warp, with a worker under it, among a team's warps. */
+function chiefInWarp(): Scene {
+  const { threadReads, ...state } = staffScene(
+    rows,
+    snapshot,
+    transcripts,
+    recorded.threads as Record<string, Record<string, unknown>>,
+  );
+  const chief = state.snapshot.threads.find((thread) => thread.id === CHIEF)!;
+  const { page, needs } = chiefMorning(chief, state.snapshot.threads);
+  // Open on another Staff thread, so the first icon's dot shows what is new until the Chief of Staff opens.
+  const beside = state.snapshot.threads.find(
+    (thread) => thread.warp === chief.warp && thread.id !== CHIEF && thread.placement === 'active',
+  );
+  const base = scene(
+    'A Chief of Staff in its Staff warp with a worker of its own: a standard row in its warp; the first icon has a dot for its new decisions until it opens.',
+    {
+      ...state,
+      selected: beside?.id ?? CHIEF,
+      snapshot: { ...state.snapshot, needsHuman: needs },
+      transcripts: { ...state.transcripts, [CHIEF]: page },
+    },
+  );
+  return { ...base, threads: { ...base.threads, ...threadReads } };
+}
+
+function chiefDecisions(delegate = true): Scene {
+  const { threadReads, ...state } = staffScene(
+    rows,
+    snapshot,
+    transcripts,
+    recorded.threads as Record<string, Record<string, unknown>>,
+  );
+  const worker = (thread: Thread) =>
+    thread.id === CHIEF && !delegate
+      ? { ...thread, delegate: false, title: 'Release worker' }
+      : thread;
+  const threads = state.snapshot.threads.map(worker);
+  const shown = {
+    ...state.rows,
+    entries: state.rows.entries.map((entry) =>
+      entry.tbl === 'threads' && entry.row
+        ? { ...entry, row: { ...entry.row, body: worker(entry.row.body as Thread) } }
+        : entry,
+    ) as typeof state.rows.entries,
+  };
+  const chief = threads.find((thread) => thread.id === CHIEF)!;
+  const { page, needs } = chiefEvening(chief, threads);
+  const base = scene(
+    delegate
+      ? "A Chief of Staff's evening: its open decisions sit over the message box."
+      : 'The same evening on a thread that does not act for the user: its decisions sit over the message box too.',
+    {
+      ...state,
+      rows: shown,
+      snapshot: { ...state.snapshot, threads, needsHuman: needs },
+      transcripts: { ...state.transcripts, [CHIEF]: page },
+    },
+  );
+  return { ...base, threads: { ...base.threads, ...threadReads } };
+}
+
+/**
+ * A team pretraining a code model, in the four places the setup wizard's
+ * pictures (`src/setup/`) are taken from: its warp, its week in History, its
+ * Inbox, and its pull requests.
+ */
+function setupScenes() {
+  const { threadReads, ...team } = modelTeam(rows, snapshot, transcripts, reads);
+  const threads = team.snapshot.threads;
+  const inboxed = modelInbox(threads, team.rows);
+  const counted = { status_activity: modelStatus };
+  const shown = (about: string, state: Parameters<typeof scene>[1]): Scene => {
+    const base = scene(about, state);
+    return { ...base, threads: { ...base.threads, ...threadReads } };
+  };
+  return {
+    'setup-warp': shown(
+      "For the setup wizard's pictures: a team pretraining a code model, its three warps mostly at work. No thread is open.",
+      { ...team, selected: null, reads: counted },
+    ),
+    'setup-history': shown("For the setup wizard's pictures: that team's week in History.", {
+      ...team,
+      destination: 'history',
+      reads: { ...counted, activity: modelHistory(threads) },
+    }),
+    'setup-inbox': shown(
+      "For the setup wizard's pictures: that team's Inbox, with a question, an approval, a pull request and an action.",
+      {
+        ...team,
+        rows: inboxed.rows,
+        snapshot: { ...team.snapshot, needsHuman: inboxed.needs },
+        destination: 'inbox',
+        reads: counted,
+      },
+    ),
+    'setup-prs': shown(
+      "For the setup wizard's pictures: that team's pull requests, the first ready to merge with its checks passed.",
+      { ...team, destination: 'prs', reads: { ...counted, pr_index: modelPrs(threads) } },
+    ),
+  };
+}
+
+/** Settings over the sample project, with Phones answering as `phones.ts` says and its code as `offer`. */
+function phonesScene(about: string, offer: PhoneOfferState, moving?: typeof movingStatus) {
+  const config = moving
+    ? {
+        ...snapshot.config,
+        connections: null,
+        phones: movingStatus.setting,
+        phonesMoving: movingStatus.setting?.address,
+      }
+    : { ...snapshot.config, connections: phonesConnections };
+  return scene(about, {
+    rows,
+    snapshot: { ...snapshot, config },
+    selected: finishedFix,
+    opens: 'river-pilot-open-settings',
+    backend: {
+      ...recorded.backend,
+      ...phonesBackend(offer, moving),
+    },
+  });
+}
+
+export const scenes = {
+  threads: opened,
+  turn: scene(
+    'A finished thread of edits and commands: the work summary, command cards, diffs and the concluding reply.',
+    { rows, snapshot, selected: stationWork },
+  ),
+  states: scene(
+    'One thread per sidebar state: the six shapes, and what each row says beside its title.',
+    stateScene(rows, snapshot),
+  ),
+  populated: populated(),
+  crowded: crowded(),
+  flight: flight(),
+  chief: chiefHome(),
+  'chief-warp': chiefInWarp(),
+  'chief-decisions': chiefDecisions(),
+  'thread-decisions': chiefDecisions(false),
+  ...setupScenes(),
+  settings: scene('Settings, open over the sample project. Appearance is its second page.', {
+    rows,
+    snapshot,
+    selected: finishedFix,
+    opens: 'river-pilot-open-settings',
+  }),
+  phones: phonesScene(
+    'Settings → Connections → Phones on a computer the update moved to Iroh: the once-only notice, public relays, and two phones, one direct and one relayed. Connections is the fifth page.',
+    { state: 'open', expiresAt: Date.now() + 10 * 60_000, remaining: 600 },
+  ),
+  'phones-allow': phonesScene(
+    'Phones, with a phone waiting for Allow once Pair a phone is clicked: its name, its model and its six digits. Connections is the fifth page.',
+    waitingPhone,
+  ),
+  'phones-moving': phonesScene(
+    'Phones while the move from wss:// waits for its name to resolve: only the switch, where older apps connect, and the paired phone. Connections is the fifth page.',
+    { state: 'closed' },
+    movingStatus,
+  ),
+  'phones-move-now': phonesScene(
+    'Phones while the move from wss:// waits for a name that is gone: where phones connect now, chosen on the click. Connections is the fifth page.',
+    { state: 'closed' },
+    goneStatus,
+  ),
+  'phones-leaked': phonesScene(
+    'Phones, with a code two phones presented, once Pair a phone is clicked: both refused, and the code may have been seen. Connections is the fifth page.',
+    { state: 'leaked' },
+  ),
+  question: scene(
+    "A thread waits on two questions, open in the composer's place.",
+    stationWaits(unanswered),
+  ),
+  approval: scene(
+    'A thread waits on three approvals: a command, then an edit, then another tool.',
+    stationWaits([...station, ...approvals]),
+  ),
+  destinations: scene('The Inbox, with two things waiting. The sidebar opens the other three.', {
+    rows,
+    snapshot: { ...snapshot, needsHuman: inboxNeeds(snapshot.threads) },
+    selected: finishedFix,
+    destination: 'inbox',
+  }),
+  update: scene(
+    "A build staged while two turns run: the status bar's Update client. Clicking it waits for the turns, with × to cancel.",
+    {
+      ...withThreads([{}, {}, { status: 'running' }, { status: 'running' }]),
+      selected: finishedFix,
+      // Under the drain the turns keep running, so the restart waits for them.
+      commands: {
+        update_status: signedBuild(true),
+        restart_drain: 2,
+        restart_turns: 2,
+        release_restart: null,
+      },
+    },
+  ),
+  'update-restart-failed': scene(
+    'A build staged whose restart cannot drain the daemon: clicking Update client says Restart failed, with Retry and ×.',
+    {
+      rows,
+      snapshot,
+      selected: finishedFix,
+      commands: {
+        update_status: signedBuild(true),
+        restart_drain: { __error: 'river-pilot-daemon cannot hold new turns for a restart' },
+        release_restart: null,
+      },
+    },
+  ),
+  'update-check-failed': scene(
+    'No build staged and the last background check failed: the status bar says Update failed, which opens the update dialog with Retry; × hides it.',
+    {
+      rows,
+      snapshot,
+      selected: finishedFix,
+      commands: {
+        update_status: {
+          ...signedBuild(false),
+          error:
+            'Reading the main channel failed: gh api repos/riverai-org/river-pilot/releases/tags/main: error connecting to api.github.com',
+          failed: 'check',
+        },
+        check_update: { __error: 'Checking for updates did not finish within 20 minutes' },
+      },
+    },
+  ),
+  'update-behind': scene(
+    'A main build with the release channel selected, whose build is older: Check for updates says so and offers to go back.',
+    {
+      rows,
+      snapshot,
+      selected: finishedFix,
+      commands: {
+        update_status: {
+          ...signedBuild(false),
+          channel: 'release',
+          behind: { buildId: '261120-5afec96b' },
+        },
+        go_back_update: {
+          ...signedBuild(false),
+          channel: 'release',
+          available: { buildId: '261120-5afec96b', channel: 'release', notes: null, back: true },
+          phase: 'ready',
+        },
+      },
+    },
+  ),
+  'update-failed': scene(
+    'A staged build whose restart fails: Restart, and the prompt says why and offers Retry.',
+    {
+      rows,
+      snapshot,
+      selected: finishedFix,
+      commands: {
+        update_status: signedBuild(true),
+        restart_drain: 0,
+        release_restart: null,
+        install_update: {
+          __error:
+            'river-pilot-installer did not take over the restart within 150s; details in ~/.local/state/river-pilot/installer-ai.river.pilot/installer.log',
+        },
+      },
+    },
+  ),
+  'thread-menu': scene(
+    'Threads to right-click: one persists, one sleeps, one is held in the backlog. The menu bar needs the app.',
+    {
+      ...withThreads([
+        { persistent: { tickSecs: 3600 } },
+        {},
+        { sleep: { until: '2026-11-18T09:00:00.000Z', reminder: '', pending: false } },
+        { placement: 'backlog', hold: 'Waiting for the release' },
+      ]),
+      selected: finishedFix,
+    },
+  ),
+  inbox: scene('The Inbox with one of each kind: answer the question or the approval in place.', {
+    rows: inbox.rows,
+    snapshot: { ...snapshot, needsHuman: inbox.needs },
+    selected: finishedFix,
+    destination: 'inbox',
+  }),
+  overview: scene('The Overview: totals, every thread in a table, hosts and live history.', {
+    ...working,
+    destination: 'overview',
+  }),
+  'pull-requests': scene('Pull requests grouped by what happens next, one of them selected.', {
+    ...working,
+    destination: 'prs',
+  }),
+  mirrored: scene('The panes in the opposite order, with two things waiting in the Inbox.', {
+    rows,
+    snapshot: {
+      ...snapshot,
+      config: { ...snapshot.config, layout: { ...snapshot.config.layout, mirror: true } },
+      needsHuman: inboxNeeds(snapshot.threads),
+    },
+    selected: finishedFix,
+  }),
+  exit: scene(
+    'A test run that exited non-zero, marked on its row and in the summary, and a search that found nothing, unmarked.',
+    {
+      rows,
+      snapshot,
+      selected: exits.threadId,
+      transcripts: { [exits.threadId]: exits as unknown as TranscriptPage },
+    },
+  ),
+  changes: changesScene(),
+  'linked-hosts': scene(
+    'Settings with two linked hosts: this computer signed one in to its Example sign-in, and could not sign the other in. Hosts is on the first page; scroll to it.',
+    {
+      rows,
+      snapshot,
+      selected: finishedFix,
+      opens: 'river-pilot-open-settings',
+      backend: {
+        ...recorded.backend,
+        ssh_hosts: { hosts: [] },
+        hosts: {
+          self: recorded.backend.hosts.self,
+          hosts: [
+            { id: 'vm-host', name: 'vm-1', state: 'connected', rttMs: 38, synced: true },
+            { id: 'desk-host', name: 'desk', state: 'connected', rttMs: 12, synced: true },
+          ],
+          config: {
+            defaultHost: '',
+            hosts: [
+              { name: 'vm-1', workspace: '/home/sam/code', command: [] },
+              { name: 'desk', workspace: '', command: [] },
+            ],
+          },
+        },
+        linked_sign_ins: {
+          hosts: {
+            'vm-host': {
+              example: {
+                label: 'Example',
+                given: { kind: 'signed_in', at: '2026-11-25T00:00:00Z' },
+              },
+            },
+            'desk-host': {
+              example: {
+                label: 'Example',
+                given: {
+                  kind: 'failed',
+                  detail: 'Example refused to sign in another computer: the account is blocked',
+                  at: '2026-11-25T00:00:00Z',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  ),
+  'signed-in-by-host': scene(
+    'Settings on a host another computer signed in to its Example sign-in, which says which. Providers is the fourth page.',
+    {
+      rows,
+      snapshot: {
+        ...snapshot,
+        config: {
+          ...snapshot.config,
+          providers: [
+            {
+              id: 'example',
+              name: 'Example',
+              api: 'responses',
+              baseUrl: 'https://models.example.com/v1',
+              auth: 'bearer',
+              credential: 'session:example',
+            },
+            ...snapshot.config.providers,
+          ],
+          signIns: {
+            example: { name: 'Example', issuer: 'https://auth.example.com', clientId: 'river-pilot' },
+          },
+        },
+      },
+      selected: finishedFix,
+      opens: 'river-pilot-open-settings',
+      commands: {
+        sign_in_status: {
+          signedIn: true,
+          ready: true,
+          requiresReauth: false,
+          email: null,
+          plan: null,
+          pending: false,
+          error: null,
+          codeSignIn: false,
+          awaitingCode: false,
+          signedInBy: 'MacBook Pro',
+        },
+      },
+    },
+  ),
+  themes: scene(
+    "Settings with the user's own themes: two that load, one of them faint, and two files that are not themes. Appearance is the second page; add &palette=user:dusk.json to wear one.",
+    {
+      rows,
+      snapshot,
+      selected: finishedFix,
+      opens: 'river-pilot-open-settings',
+      commands: { user_themes: userThemes },
+    },
+  ),
+  'approval-thread': scene(
+    'An approval says which setting asks and offers to allow it for the thread, which already edits files without asking.',
+    {
+      ...stationWaits([
+        ...station,
+        ...approvals.map((item) => ({
+          ...item,
+          request: { ...item.request!, reason: reasons[item.id] },
+        })),
+      ]),
+      ...stationAllows(['edits']),
+      backend: grantingDaemon,
+    },
+  ),
+  'first-run': scene(
+    'A new install, before a working folder is chosen, with Claude Code and Codex sessions to bring in.',
+    {
+      ...none,
+      snapshot: {
+        ...snapshot,
+        config: { ...snapshot.config, defaultWorkspace: '' },
+        threads: [],
+        welcome: { threadId: null, dismissed: false },
+      },
+    },
+  ),
+  connect: scene('Setup after the folder is chosen: the wizard goes on in the same frame.', {
+    ...none,
+    snapshot: { ...snapshot, threads: [], welcome: { threadId: null, dismissed: false } },
+  }),
+  'connect-choice': scene(
+    "Setup's Connect step with nothing set up: a first-run sign-in beside your own providers, and no provider that answers.",
+    {
+      ...none,
+      snapshot: {
+        ...snapshot,
+        config: { ...snapshot.config, providers: [], signIns: {} },
+        threads: [],
+        welcome: { threadId: null, dismissed: false },
+      },
+      backend: {
+        ...recorded.backend,
+        welcome_connectivity: {
+          __error: 'No provider is ready. default: No model provider is configured',
+        },
+        provider_presets: [
+          {
+            id: 'example',
+            name: 'Example',
+            description:
+              'The models Example serves, with your Example account. Signing in is optional.',
+            connect: 'sign-in',
+            signIn: 'example',
+            firstRun: true,
+            offer: {
+              badge: 'Launch offer',
+              title: 'Free tokens',
+              text: 'Sign in with an Example account and use its models at no cost. Limits apply.',
+              ground: ['#0a1433', '#183584', '#1f4196'],
+              mark: ['#ffffff', '#f0f4ff', '#e3ebff'],
+              headline: ['Free tokens'],
+              tagline: 'Use the latest open models',
+              models: [
+                { name: 'Model One', free: true },
+                { name: 'Model Two' },
+                { name: 'Model Three' },
+              ],
+            },
+            // A neutral mark of the lab's own, two rounded bars, for the offer's pattern.
+            icon: 'M3 6.5A2.5 2.5 0 0 1 5.5 4h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 6.5ZM3 17.5A2.5 2.5 0 0 1 5.5 15h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 17.5Z',
+            default: true,
+            order: 5,
+            oauth: { name: 'Example', issuer: 'https://auth.example.com', clientId: 'river-pilot' },
+            providers: [
+              {
+                id: 'example',
+                name: 'Example',
+                api: 'responses',
+                baseUrl: 'https://models.example.com/v1',
+                auth: 'bearer',
+                credential: 'session:example',
+              },
+            ],
+          },
+          ...recorded.backend.provider_presets,
+        ],
+      },
+    },
+  ),
+  'task-list': scene(
+    'A reply that tracks its work as a task list: done, under way, and still to do.',
+    {
+      ...stationWaits([
+        ...station,
+        {
+          id: 'lab-task-list',
+          threadId: stationWork ?? '',
+          kind: 'assistant',
+          state: 'complete',
+          at: station.at(-1)?.at,
+          text: [
+            'Where things stand:',
+            '',
+            '- [x] Find why the third station failed validation',
+            '- [x] Fix `formatDuration` and add a test',
+            '- [/] Rerun the suite',
+            '- [ ] Update the README',
+          ].join('\n'),
+        },
+      ]),
+    },
+  ),
+  images: scene(
+    'A reply with three images to enlarge: a wide sheet of fine print to zoom into, a small picture, and an animation.',
+    {
+      ...stationWaits([
+        ...station,
+        {
+          id: 'lab-images',
+          threadId: stationWork ?? '',
+          kind: 'assistant',
+          state: 'complete',
+          at: station.at(-1)?.at,
+          text: imagesReply,
+        },
+      ]),
+    },
+  ),
+  'live-run': scene(
+    'A turn still under way: each finished step on one line, the latest thought, and the chip for a tool it waits on.',
+    {
+      ...running(stationWork ?? '', {
+        runningTools: liveSteps
+          .filter((item) => item.kind === 'tool')
+          .slice(-1)
+          .map((item) => item.id),
+        waitingOnTools: true,
+      }),
+      transcripts: { [stationWork ?? '']: { ...transcripts[stationWork ?? ''], items: liveSteps } },
+    },
+  ),
+  composer: {
+    ...composing,
+    commands: { ...composing.commands, list_workspace_files: composer.files },
+    threads: {
+      ...composing.threads,
+      '': { ...reads[''], plan: composer.plan },
+      [planned]: {
+        ...reads[planned],
+        details: { ...(reads[planned].details as object), artifacts: [composer.plan] },
+      },
+    },
+  },
+  notices: withViews(
+    scene(
+      'One thread per notice: waiting on two threads (open), sleeping, disconnected, retired.',
+      {
+        ...withTitled({
+          [welcome.title]: { status: 'delegating' },
+          [fix.title]: {
+            sleep: {
+              until: '2030-01-15T09:00:00Z',
+              reminder: 'Check whether the rounding fix has merged.',
+              pending: false,
+            },
+          },
+          [explain.title]: { status: 'disconnected' },
+          [stationThread.title]: { placement: 'retired' },
+        }),
+        selected: welcome.id,
+      },
+    ),
+    { closable: [], outstandingRequests: waitingOn },
+  ),
+  empty: scene('No threads, after the welcome is dismissed.', {
+    ...none,
+    snapshot: { ...snapshot, threads: [] },
+  }),
+  history: {
+    ...scene('A week of results by day, with Up next and the summary preview.', {
+      rows,
+      snapshot,
+      selected: finishedFix,
+    }),
+    threads: {
+      ...recorded.threads,
+      '': { ...recorded.threads[''], activity: historyReport(snapshot.threads) },
+    },
+    destination: 'history',
+  },
+  'new-thread': scene('A thread nobody has written in yet. It offers three starters.', {
+    rows,
+    snapshot,
+    selected: first.id,
+    unwritten: [first.id],
+  }),
+  'model-sharing': scene(
+    'The model menu asking for the data sharing a model needs: open it (⌘/) and pick Example’s Kimi. Apply waits for the box.',
+    {
+      rows,
+      snapshot: {
+        ...snapshot,
+        config: {
+          ...snapshot.config,
+          providers: [
+            ...snapshot.config.providers,
+            {
+              id: 'example',
+              name: 'Example',
+              preset: 'example',
+              api: 'responses',
+              baseUrl: 'https://models.example.com/v1',
+              auth: 'bearer',
+              credential: 'session:example',
+            },
+          ],
+        },
+      },
+      selected: first.id,
+      unwritten: [first.id],
+      backend: {
+        ...recorded.backend,
+        models: {
+          ...recorded.backend.models,
+          models: [
+            {
+              api: 'responses',
+              endpoint: 'example',
+              id: 'example/kimi-3.1-pro',
+              model: 'kimi-3.1-pro',
+              provider: 'example',
+              providerName: 'Example',
+            },
+            ...recorded.backend.models.models,
+          ],
+        },
+        provider_sharing: { accounts: ['example'], offers: [exampleSharing] },
+        provider_sharing_set: {
+          offer: { ...exampleSharing, enabled: true, asked: true, revision: 1 },
+          changed: false,
+        },
+        provider_presets: [
+          {
+            id: 'example',
+            name: 'Example',
+            description: 'The models Example serves, with your Example account.',
+            connect: 'sign-in',
+            signIn: 'example',
+            offer: {
+              badge: 'Launch offer',
+              title: 'Free Kimi 3.1 Pro',
+              text: 'Sign up and use Kimi 3.1 Pro at no cost. Limits apply.',
+              ground: ['#0a1433', '#183584', '#1f4196'],
+              mark: ['#ffffff', '#f0f4ff', '#e3ebff'],
+            },
+            icon: 'M3 6.5A2.5 2.5 0 0 1 5.5 4h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 6.5ZM3 17.5A2.5 2.5 0 0 1 5.5 15h13a2.5 2.5 0 0 1 0 5h-13A2.5 2.5 0 0 1 3 17.5Z',
+            default: false,
+            order: 5,
+            providers: [],
+          },
+          ...recorded.backend.provider_presets,
+        ],
+      },
+    },
+  ),
+  'usage-limits': scene(
+    'A signed-in provider with rolling 5-hour and weekly usage limit meters in the status bar and Settings → Providers.',
+    {
+      rows,
+      snapshot: {
+        ...snapshot,
+        config: {
+          ...snapshot.config,
+          providers: [
+            {
+              id: 'example',
+              name: 'Example',
+              preset: 'example',
+              api: 'responses',
+              baseUrl: 'https://models.example.com/v1',
+              auth: 'bearer',
+              credential: 'session:example',
+            },
+            ...snapshot.config.providers,
+          ],
+          signIns: {
+            example: { name: 'Example', issuer: 'https://auth.example.com', clientId: 'river-pilot' },
+          },
+        },
+      },
+      selected: finishedFix,
+      commands: {
+        sign_in_status: {
+          signedIn: true,
+          ready: true,
+          requiresReauth: false,
+          email: 'sam@example.com',
+          plan: null,
+          pending: false,
+          error: null,
+          codeSignIn: false,
+          awaitingCode: false,
+        },
+      },
+      backend: {
+        ...recorded.backend,
+        model_route: {
+          provider: 'example',
+          providerName: 'Example',
+          groupName: 'Example',
+          model: 'kimi-3.1-pro',
+          baseUrl: 'https://models.example.com/v1',
+          api: 'Responses',
+          auth: 'session:example',
+          account: 'example',
+        },
+        provider_limits: {
+          accounts: ['example'],
+          limits: [
+            {
+              account: 'example',
+              name: 'Example',
+              signIn: 1,
+              windows: [
+                {
+                  id: 'five_hour',
+                  label: '5-hour',
+                  usedPercent: 28,
+                  remainingPercent: 72,
+                  resetsAt: new Date(Date.now() + (3 * 60 + 12) * 60_000).toISOString(),
+                  windowSeconds: 18_000,
+                },
+                {
+                  id: 'seven_day',
+                  label: 'Weekly',
+                  usedPercent: 16,
+                  remainingPercent: 84,
+                  resetsAt: new Date(Date.now() + (4 * 24 + 6) * 3_600_000).toISOString(),
+                  windowSeconds: 604_800,
+                },
+              ],
+              checkedAt: new Date().toISOString(),
+            },
+          ],
+        },
+      },
+    },
+  ),
+  'model-menu-empty': {
+    ...scene('The model menu when the only provider is a signed-in account that lists no models.', {
+      rows,
+      snapshot: {
+        ...snapshot,
+        config: {
+          ...snapshot.config,
+          providers: [
+            {
+              id: 'example',
+              name: 'Example',
+              preset: 'example',
+              api: 'responses',
+              baseUrl: 'https://models.example.com/v1',
+              auth: 'bearer',
+              credential: 'session:example',
+            },
+          ],
+        },
+      },
+      selected: first.id,
+      unwritten: [first.id],
+      backend: {
+        ...recorded.backend,
+        models: { models: [], errors: [], unavailable: [], providers: ['example'] },
+      },
+    }),
+    runs: 'model_palette',
+  },
+  palette: {
+    ...opened,
+    about: 'The command palette, open over a finished fix. Type to filter; Tab narrows.',
+    commands: { ...opened.commands, list_workspace_files: palette.files },
+    runs: 'command_palette',
+  },
+} satisfies Record<string, Scene>;
+
+export type SceneName = keyof typeof scenes;

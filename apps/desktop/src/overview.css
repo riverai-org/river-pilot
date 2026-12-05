@@ -1,0 +1,529 @@
+/* The Overview and Pull requests pages. */
+.destination-page:is([data-destination='overview'], [data-destination='prs']) {
+  container: destination / inline-size;
+}
+.overview-card,
+.overview-stat,
+.overview .status-history-pane {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+/* Overview: totals, then the thread table beside hosts and live history. */
+.status-board.overview {
+  gap: 12px;
+}
+.overview-cards {
+  display: grid;
+  flex: none;
+  /* The last total sits over the hosts column below, so the two rows share their edges. */
+  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(300px, 380px);
+  gap: 12px;
+}
+.overview-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 12px 14px;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+}
+button.overview-stat:hover {
+  background: var(--hover);
+}
+.overview-stat[data-waiting] {
+  border-color: var(--warning);
+}
+.overview-stat-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  overflow: hidden;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.overview-stat[data-waiting] .overview-stat-name {
+  color: var(--warning);
+}
+.overview-stat strong {
+  min-height: 30px;
+  font-size: 24px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 30px;
+}
+.overview-stat small {
+  min-height: 16px;
+  overflow: hidden;
+  color: var(--subtle);
+  font-size: 12px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.overview .status-split {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 380px);
+  gap: 12px;
+}
+.overview-threads {
+  container: threads / inline-size;
+  display: flex;
+  grid-row: 1 / span 2;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.overview-threads > header {
+  display: flex;
+  flex: none;
+  align-items: baseline;
+  gap: 10px;
+  padding: 10px 14px;
+}
+.overview-threads h2 {
+  margin: 0;
+  font-size: 13px;
+  line-height: 18px;
+}
+.overview-threads > header > span {
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.overview-table {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.overview-table table {
+  width: 100%;
+  /* The three columns that never hide take 232px; the rest is the title's floor. */
+  min-width: 400px;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12px;
+}
+.overview-table :is(th, td) {
+  height: 34px;
+  padding: 0 8px;
+  overflow: hidden;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The head sticks as a whole as well as cell by cell: WebKit places a lone sticky cell below the scroller's top. */
+.overview-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.overview-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: 28px;
+  background: var(--surface);
+  /* Covers any strip above the head, so no row shows over it. The scroller clips it at rest. */
+  box-shadow: 0 -34px 0 var(--surface);
+  font-weight: 600;
+}
+/*
+ * The layout is fixed, so the title, the one column with no width, takes
+ * what the others leave. Together they are 516px, which is more than a
+ * narrow card: Changes, then Model, then Host hide before the title is
+ * squeezed, in the container rules below.
+ */
+.overview-table [data-column='indicator'] {
+  width: 38px;
+  padding: 0 0 0 14px;
+}
+.overview-table [data-column='state'] {
+  width: 130px;
+}
+.overview-table [data-column='host'] {
+  width: 90px;
+}
+.overview-table [data-column='model'] {
+  width: 110px;
+}
+.overview-table [data-column='changes'] {
+  width: 84px;
+  font-variant-numeric: tabular-nums;
+}
+.overview-table [data-column='used'] {
+  width: 64px;
+  padding-right: 14px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+@container threads (max-width: 760px) {
+  .overview-table [data-column='changes'] {
+    display: none;
+  }
+}
+@container threads (max-width: 620px) {
+  .overview-table [data-column='model'] {
+    display: none;
+  }
+}
+@container threads (max-width: 480px) {
+  .overview-table [data-column='host'] {
+    display: none;
+  }
+}
+.overview-table td[data-column='title'] button {
+  display: block;
+  width: 100%;
+  text-align: left;
+}
+.overview-table :is(th, td[data-column='title']) button {
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.overview-table td[data-column='title'] button {
+  color: var(--text);
+  font-weight: 500;
+  vertical-align: middle;
+}
+.overview-table td[data-column='title'] .untitled {
+  color: var(--muted);
+  font-style: italic;
+}
+.overview-table th button:hover {
+  color: var(--text);
+}
+.overview-table th[aria-sort] button {
+  color: var(--text);
+}
+.overview-table th[aria-sort='ascending'] button::after {
+  content: ' ↑';
+}
+.overview-table th[aria-sort='descending'] button::after {
+  content: ' ↓';
+}
+.overview-table tbody tr {
+  cursor: pointer;
+}
+.overview-table tbody tr:hover {
+  background: var(--hover);
+}
+.overview-table tr[data-asking] td[data-column='state'] {
+  color: var(--warning);
+}
+.overview-table tr:is([data-status='failed'], [data-status='disconnected']) [data-column='state'] {
+  color: var(--error);
+}
+.overview-table .added {
+  color: var(--success);
+}
+.overview-table .removed {
+  color: var(--error);
+}
+.overview-more,
+.prs-more {
+  display: block;
+  margin: 10px auto;
+  font-size: 12px;
+}
+.overview-hosts {
+  grid-column: 2;
+  padding: 6px 8px 2px;
+}
+.overview-hosts .hosts-block {
+  margin: 0;
+}
+.overview-hosts .status-hosts tr:last-child td {
+  border-bottom: 0;
+}
+.overview .status-history-pane {
+  grid-column: 2;
+  padding: 10px 8px 0 12px;
+}
+@container destination (max-width: 860px) {
+  .status-board.overview {
+    overflow-y: auto;
+  }
+  .status-board.overview > * {
+    flex: none;
+  }
+  .overview-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .overview .status-split {
+    display: flex;
+    overflow: visible;
+  }
+  .overview-threads {
+    max-height: 440px;
+  }
+  .overview .status-history-pane {
+    flex: none;
+    height: 360px;
+  }
+}
+
+/* Pull requests: the list grouped by what happens next, and the selected one's details. */
+.prs-page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 20px 28px 0;
+  font-size: 12px;
+}
+.prs-head {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+.prs-head .destination-header {
+  flex: 1;
+  margin: 0;
+}
+.prs-head > button {
+  padding: 3px 10px;
+  font-size: 12px;
+}
+.prs-columns {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 440px);
+  min-height: 0;
+  border-top: 1px solid var(--border);
+}
+.prs-list {
+  min-height: 0;
+  padding: 4px 16px 20px 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.prs-list > p {
+  margin: 14px 0;
+}
+.prs-group h2 {
+  display: flex;
+  gap: 8px;
+  margin: 14px 0 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+}
+.prs-group h2 span {
+  color: var(--subtle);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.prs-row {
+  display: grid;
+  grid-template-columns: 16px auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 3px 8px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: default;
+}
+.prs-row:hover {
+  background: var(--hover);
+}
+.prs-row[aria-selected='true'] {
+  border-color: var(--accent);
+  background: var(--selected);
+}
+.prs-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.prs-number {
+  color: var(--subtle);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.prs-title {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.prs-checked,
+.prs-thread {
+  color: var(--subtle);
+  white-space: nowrap;
+}
+.prs-state {
+  grid-row: 2;
+  grid-column: 2 / 4;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.prs-thread {
+  grid-row: 2;
+  grid-column: 4;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.prs-row[data-group='ready'] .prs-state {
+  color: var(--success);
+}
+.prs-row[data-group='blocked'] .prs-state {
+  color: var(--error);
+}
+.prs-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  padding: 16px 0 20px 16px;
+  overflow: auto;
+  border-left: 1px solid var(--border);
+}
+.prs-detail > header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.prs-detail h2 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.prs-detail dl {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 6px 10px;
+  margin: 0;
+}
+.prs-detail dt {
+  color: var(--subtle);
+}
+.prs-detail dd {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.prs-detail dd .pr-merge-state {
+  margin: 0;
+  font-size: 12px;
+  white-space: normal;
+}
+.prs-detail dd .property {
+  padding: 0;
+  font-size: 12px;
+}
+.prs-link {
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.prs-link:hover {
+  background: transparent;
+  text-decoration: underline;
+}
+.prs-checks {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.prs-checks h3 {
+  display: flex;
+  justify-content: space-between;
+  margin: 0 0 6px;
+  font-size: 12px;
+  line-height: 16px;
+}
+.prs-checks h3 span,
+.prs-check-result {
+  color: var(--subtle);
+  font-weight: 400;
+}
+.prs-checks ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.prs-checks li {
+  display: grid;
+  grid-template-columns: 6px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  min-height: 26px;
+}
+.prs-checks li > :nth-child(2) {
+  justify-self: start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.prs-checks li[data-check='failed'] .prs-check-result {
+  color: var(--error);
+}
+.prs-checks p {
+  margin: 0;
+}
+.prs-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.prs-actions button,
+.prs-actions .property {
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+.prs-actions button:hover {
+  background: var(--hover);
+}
+@container destination (max-width: 760px) {
+  .prs-columns {
+    display: block;
+    overflow: auto;
+  }
+  .prs-list {
+    padding-right: 0;
+    overflow: visible;
+  }
+  .prs-detail {
+    padding-left: 0;
+    overflow: visible;
+    border-top: 1px solid var(--border);
+    border-left: 0;
+  }
+}

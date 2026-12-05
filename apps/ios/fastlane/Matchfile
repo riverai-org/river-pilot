@@ -1,0 +1,16 @@
+# frozen_string_literal: true
+
+require "base64"
+
+# The private repository match keeps the signing certificate and profile in,
+# and the Apple team; set both before the first release (docs/releasing.md).
+git_url(ENV.fetch("IOS_MATCH_GIT_URL"))
+storage_mode("git")
+type("appstore")
+app_identifier(["ai.river.pilot"])
+team_id(ENV.fetch("APPLE_TEAM_ID"))
+
+# A token that can read the match repository (write, to store a profile). The
+# workflows mint one per run from a GitHub App; locally, `gh auth token` works.
+ios_match_git_token = ENV["IOS_MATCH_GIT_TOKEN"].to_s.strip
+git_basic_authorization(Base64.strict_encode64("x-access-token:#{ios_match_git_token}")) unless ios_match_git_token.empty?

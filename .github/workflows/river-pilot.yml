@@ -1,0 +1,1364 @@
+name: River Pilot
+
+# Action pins are full-length commit SHAs.
+
+on:
+  pull_request:
+  # The merge queue's check of pull requests on top of main, under the same
+  # check names as a pull request's: built unsigned, never signed or
+  # published. The release jobs below run for a push or a dispatch alone.
+  merge_group:
+    types: [checks_requested]
+  push:
+    # A push to main builds, signs and publishes the main channel, unless it
+    # changed nothing a build reads (scripts/build-required.py).
+    branches: [main]
+    # A release-* tag builds, signs and publishes the release channel.
+    tags: ['release-*']
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Build the app only, also validate signing, or publish
+        type: choice
+        options: [Build only, Validate only, Publish]
+        default: Build only
+        required: true
+      channel:
+        description: Update channel (main publication cannot roll back the published build)
+        type: choice
+        options: [release, main]
+        default: release
+        required: true
+
+permissions:
+  contents: read
+
+# One publication of a channel at a time: a push to main publishes the main
+# channel, a release-* tag the release channel, a Publish dispatch the one it
+# names. Anything else has a group of its own event and ref: a merge queue's
+# group, by its gh-readonly-queue ref, never joins a publication.
+concurrency:
+  group: >-
+    ${{ ((github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/release-') || github.ref == 'refs/heads/main')) || (github.event_name == 'workflow_dispatch' && inputs.action == 'Publish'))
+        && format('river-pilot-publish-{0}', inputs.channel || (github.ref == 'refs/heads/main' && 'main') || 'release')
+        || format('river-pilot-{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Whether this run saves the caches: only a push to main. A pull request
+  # and a merge queue's group restore main's caches and save none: the
+  # repository has 10 GB of cache space, and caches saved under refs that
+  # are soon gone evicted main's. Every step that saves a cache does so
+  # only when this is 'true' (scripts/test_cache_saves.py).
+  CACHE_SAVE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  RIVER_PILOT_CHANNEL: ${{ inputs.channel || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main') || 'release' }}
+  # Temporary release rule: every push to main that publishes the main
+  # channel also publishes the release channel for the exact same commit.
+  # Flip to "false" to return to tag/dispatch-only release publication.
+  AUTO_RELEASE_MAIN: "true"
+
+jobs:
+  # The Linux checks run as seven parts at once, a matrix, the Rust tests the
+  # longest; `linux`, the check branch protection requires, passes only when
+  # all seven did. The first part to fail cancels the others (fail-fast), so
+  # the check fails within minutes of it rather than once the slowest part
+  # ends: in a merge queue, a group that will fail gives its place back
+  # early. Each step names the part it belongs to.
+  #
+  # A push to main runs none of them, nor the macOS check: main moves only
+  # through the merge queue, whose group ran every one of them on exactly
+  # the commit main moves to. Its caches are kept warm by the jobs below
+  # (cargo-cache-linux, cargo-cache-macos-check). A release-* tag and a
+  # dispatch still run them.
+  linux-part:
+    name: "Linux checks: ${{ matrix.name }}"
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: ${{ matrix.runner }}
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # The organization's 8-core larger runner (8 vCPU, 32 GB, a
+          # 290 GB disk with 230 GB free): cargo-nextest runs the tests a
+          # process each, eight at once.
+          - part: rust
+            name: Rust tests
+            runner: x64-8c-32gb
+          - part: clippy
+            name: Clippy
+            runner: ubuntu-latest
+          - part: no-signin
+            name: A build without vendor sign-ins
+            runner: ubuntu-latest
+          # The frontend tests in two shards of the test files (vitest
+          # --shard), the first with the type check and lint.
+          - part: frontend-1
+            name: Frontend typecheck, lint and tests (1/2)
+            runner: ubuntu-latest
+            shard: 1/2
+          - part: frontend-2
+            name: Frontend tests (2/2)
+            runner: ubuntu-latest
+            shard: 2/2
+          - part: notices
+            name: Third-party notices
+            runner: ubuntu-latest
+          - part: scripts
+            name: Script tests
+            runner: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the Tauri system packages
+        if: (matrix.part == 'rust' || matrix.part == 'clippy' || matrix.part == 'no-signin')
+        run: |
+          sudo apt-get update
+          # openssh-server, netcat-openbsd and rsync: the daemon's ssh tests
+          # run a private sshd of their own (`ssh_shared_master`). fish and
+          # tcsh: what River Pilot runs over ssh is run under every login shell
+          # installed (`river_pilot_harness::fixture::login_shells`), and these
+          # read quotes unlike sh does.
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev \
+            build-essential file ripgrep python3-yaml openssh-server netcat-openbsd rsync fish tcsh
+
+      - name: Install PyYAML
+        if: matrix.part == 'scripts'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
+
+      # rust-cache keys its cache on every installed Rust toolchain, and hosted
+      # images differ in which they carry, so a cache saved on one image missed
+      # on the next. Only the pinned toolchain stays: the key changes with it
+      # alone, and the runner gets back the disk the others took.
+      - name: Keep only the pinned Rust toolchain
+        if: (matrix.part == 'rust' || matrix.part == 'clippy' || matrix.part == 'no-signin')
+        run: |
+          rustc --version
+          pinned=$(rustup show active-toolchain | cut -d' ' -f1)
+          rustup toolchain list | cut -d' ' -f1 | grep -vxF "$pinned" | xargs -r -n1 rustup toolchain uninstall
+          rustup toolchain list
+          df -h /
+
+      # The registry, `~/.cargo/bin` (cargo-sort) and the dependencies' build
+      # output. rust-cache leaves out this workspace's own crates, which every
+      # run rebuilds, and their incremental state: archiving all of `target`
+      # filled a standard runner's disk, so no cache was ever saved. One
+      # cache for the Linux parts (shared-key), restored here and saved by
+      # a push to main alone, in cargo-cache-linux below, so the parts add no
+      # cache of their own.
+      - name: Restore the Cargo cache, saved on main
+        if: (matrix.part == 'rust' || matrix.part == 'clippy' || matrix.part == 'no-signin')
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-linux
+          shared-key: linux
+          save-if: false
+
+      - name: Rust formatting and manifests
+        if: matrix.part == 'rust'
+        run: |
+          rustup show active-toolchain
+          cargo fmt --all --check
+          command -v cargo-sort > /dev/null || cargo install cargo-sort --locked
+          cargo sort --workspace --check
+
+      # cargo-nextest runs each test in a process of its own, as many at once
+      # as the runner has cores, with no retries and no time limit. Pinned,
+      # and checked against the SHA-256 its release publishes.
+      - name: Install cargo-nextest
+        if: matrix.part == 'rust'
+        env:
+          NEXTEST_VERSION: 0.9.152
+          NEXTEST_SHA256: 521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71
+        run: |
+          archive="cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          scripts/fetch-pinned.sh "$RUNNER_TEMP/$archive" "$NEXTEST_SHA256" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/$archive"
+          mkdir -p "$RUNNER_TEMP/nextest"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/nextest" cargo-nextest
+          echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+
+      # Every test step runs as if its shell named a profile (RIVER_PILOT_HOME): a
+      # test that reaches state not its own writes there and fails the step.
+      # No test reaches the runner's service manager either: a stand-in first
+      # on PATH logs every call to one, and any fails the step. Only the
+      # isolation tests reach the user manager, asked to, in the next step.
+      # nextest runs no doc tests; `cargo test --doc` runs them after.
+      - name: Rust tests
+        if: matrix.part == 'rust'
+        env:
+          RIVER_PILOT_PROVIDER_SIGNIN: openai
+          RIVER_PILOT_HOME: ${{ runner.temp }}/inherited-profile
+          # Installed above: a test fails rather than skip them.
+          RIVER_PILOT_TEST_LOGIN_SHELLS: fish,tcsh
+        run: |
+          trace="$RUNNER_TEMP/service-manager-trace"
+          scripts/trace-service-managers.sh "$trace" "$trace.log"
+          PATH="$trace:$PATH" cargo nextest run --locked --workspace --all-features --no-fail-fast
+          PATH="$trace:$PATH" cargo test --locked --workspace --all-features --doc
+          scripts/check-inherited-profile.sh "$RIVER_PILOT_HOME"
+          scripts/check-service-manager-calls.sh "$trace.log"
+
+      # The isolation tests, the harness's own and its unit tests', run tool
+      # scopes in this throwaway runner's own user manager, which only
+      # RIVER_PILOT_TEST_REAL_USER_MANAGER=1 lets them: everywhere else they skip. They check that a tool past its scope's
+      # MemoryMax is OOM-killed; with swap on, it pages out until its timeout
+      # instead.
+      - name: Tool isolation in the runner's user manager
+        if: matrix.part == 'rust'
+        env:
+          RIVER_PILOT_PROVIDER_SIGNIN: openai
+          RIVER_PILOT_TEST_REAL_USER_MANAGER: "1"
+        run: |
+          sudo swapoff -a
+          cargo test --locked -p river-pilot-harness --all-features --test isolation
+          cargo test --locked -p river-pilot-harness --all-features --lib isolation::tests
+
+      # The mobile library exports the Android hook (JNI_OnLoad) only with
+      # its jvm-host feature (and on Android, which the cargo-ndk build in
+      # river-pilot-android.yml compiles: a Linux runner has no Android C compiler
+      # for aws-lc-sys). A default build, which the iPhone app links, exports
+      # no JNI symbol. Clippy lints the hook with --all-features.
+      - name: The mobile library's JNI hook
+        if: matrix.part == 'rust'
+        run: python3 scripts/test_mobile_ffi_jni.py
+
+      # What the tests leave on the disk, and the room left.
+      - name: Disk use
+        if: always() && matrix.part == 'rust'
+        run: |
+          du -sh target ~/.cargo/registry ~/.cargo/bin 2>/dev/null || true
+          df -h / "$RUNNER_TEMP"
+
+      # A build offers a vendor sign-in only when RIVER_PILOT_PROVIDER_SIGNIN names
+      # it (crates/core/build_settings.rs): the checks and tests cover it,
+      # and a plain build without it is linted and its own tests run in the
+      # no-signin part.
+      - name: Clippy
+        if: matrix.part == 'clippy'
+        env:
+          RIVER_PILOT_PROVIDER_SIGNIN: openai
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      # clippy.toml refuses a raw spawn (`Command::new`, std's or tokio's, and
+      # the harness's `environment::command`): a throwaway crate with each form
+      # an alias could take shows it does, with tokio from the cache the
+      # Clippy step above filled.
+      - name: The spawn ban
+        if: matrix.part == 'clippy'
+        run: python3 scripts/test_spawn_lint.py
+
+      - name: A build without vendor sign-ins
+        if: matrix.part == 'no-signin'
+        env:
+          RIVER_PILOT_PROVIDER_SIGNIN: ""
+          RIVER_PILOT_HOME: ${{ runner.temp }}/inherited-profile
+        run: |
+          cargo clippy --locked -p river-pilot-core -p river-pilot --all-targets --all-features -- -D warnings
+          cargo test --locked -p river-pilot-core --all-features --lib -- \
+            provider::tests:: providers::tests:: config_tests::defaults_call \
+            session_tests::a_build_without tools_tests:: oauth::tests::a_vendor_sign_in \
+            oauth::tests::a_build_without_a_vendor_sign_in
+          scripts/check-inherited-profile.sh "$RIVER_PILOT_HOME"
+
+      # The packages the frontend parts and the notices read.
+      - name: Install the desktop's packages
+        if: (startsWith(matrix.part, 'frontend-') || matrix.part == 'notices')
+        working-directory: apps/desktop
+        env:
+          RIVER_PILOT_HOME: ${{ runner.temp }}/inherited-profile
+        run: |
+          pnpm=(npx --yes "$(node -p 'require("./package.json").packageManager')")
+          "${pnpm[@]}" install --frozen-lockfile
+
+      # Type and lint errors fail in a minute or two, before the tests run.
+      - name: Frontend typecheck and lint
+        if: matrix.part == 'frontend-1'
+        working-directory: apps/desktop
+        env:
+          RIVER_PILOT_HOME: ${{ runner.temp }}/inherited-profile
+        run: |
+          pnpm=(npx --yes "$(node -p 'require("./package.json").packageManager')")
+          "${pnpm[@]}" run check
+
+      - name: Frontend tests
+        if: startsWith(matrix.part, 'frontend-')
+        working-directory: apps/desktop
+        env:
+          RIVER_PILOT_HOME: ${{ runner.temp }}/inherited-profile
+          SHARD: ${{ matrix.shard }}
+        run: |
+          pnpm=(npx --yes "$(node -p 'require("./package.json").packageManager')")
+          "${pnpm[@]}" test --shard="$SHARD"
+          ../../scripts/check-inherited-profile.sh "$RIVER_PILOT_HOME"
+
+      # What every release build bundles as THIRD-PARTY-NOTICES.txt: a
+      # dependency whose license the notices cannot cover fails here, before
+      # a release does. It reads the desktop's packages, installed above, and
+      # no network but cargo's registry, and cargo-about's archive on a cache
+      # miss.
+      - uses: ./.github/actions/cargo-about
+        if: matrix.part == 'notices'
+
+      - name: Third-party notices
+        if: matrix.part == 'notices'
+        run: python3 scripts/third-party-notices.py "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+
+      - name: Script tests
+        if: matrix.part == 'scripts'
+        run: |
+          python3 scripts/test_build_metadata.py
+          python3 scripts/test_distribution.py
+          python3 scripts/test_release_mode.py
+          python3 scripts/test_build_required.py
+          python3 scripts/test_third_party_notices.py
+          python3 scripts/test_fetch_pinned.py
+          python3 scripts/test_cache_saves.py
+          python3 scripts/test_linux_checks.py
+          ruby apps/ios/fastlane/test/testflight_groups_test.rb
+
+  # A required check that is skipped counts as passed, so it runs whatever
+  # the parts ended with, and fails unless the matrix succeeded: one need,
+  # the matrix, whose result is a success only when every part's was. A
+  # push to main runs neither (above).
+  linux:
+    name: Linux checks
+    needs: [linux-part]
+    if: ${{ always() && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    steps:
+      # Exactly the parts' matrix, a success: a job added to needs and not
+      # named here fails this check rather than going unchecked, and an
+      # empty needs cannot pass.
+      - name: Every part passed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e 'keys == ["linux-part"] and .["linux-part"].result == "success"' <<< "$RESULTS" > /dev/null
+
+  # The macOS build, checked from Linux on every pull request and merge
+  # queue group: no pull request runs on macOS (the macOS jobs below run
+  # only to release), so a change only macOS fails to compile or lint would
+  # reach main unseen. scripts/check-macos.sh says how; it compiles and
+  # lints, and runs no tests. A push to main skips it (above).
+  macos-check:
+    name: macOS check
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 45
+    env:
+      ZIG_VERSION: 0.16.0
+      ZIG_SHA256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+      CARGO_ZIGBUILD_VERSION: 0.23.4
+      CARGO_ZIGBUILD_SHA256: 9e3cf73485edbd45905c8aadbc0fdf869c7ddc3848f0c898229f2680db52e44b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # As in the Linux checks: only the pinned toolchain, so the cache key
+      # holds across runner images.
+      - name: Keep only the pinned Rust toolchain
+        run: |
+          rustc --version
+          pinned=$(rustup show active-toolchain | cut -d' ' -f1)
+          rustup toolchain list | cut -d' ' -f1 | grep -vxF "$pinned" | xargs -r -n1 rustup toolchain uninstall
+          rustup target add aarch64-apple-darwin
+
+      # ZIG keys the cache on Zig's version too: it compiled the cached C.
+      # Saved by a push to main alone, in cargo-cache-macos-check below,
+      # under the same key (shared-key).
+      - name: Restore the Cargo cache, saved on main
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-macos-check
+          shared-key: macos-check
+          env-vars: ZIG
+          save-if: false
+
+      - uses: ./.github/actions/zig-tools
+
+      - name: Clippy for aarch64-apple-darwin
+        run: scripts/check-macos.sh
+
+  # The caches the Linux checks and the macOS check restore, which only a
+  # push to main saves (CACHE_SAVE). Each looks its cache up without
+  # downloading it, and builds and saves only when it is missing: when
+  # Cargo.lock, a manifest or the toolchain changed, as rust-cache keys it.
+  # They build what the checks build, and test or lint nothing: the merge
+  # queue's group did.
+  cargo-cache-linux:
+    name: "Cargo cache: Linux checks"
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # As in the Linux checks, before the key is computed.
+      - name: Keep only the pinned Rust toolchain
+        run: |
+          rustc --version
+          pinned=$(rustup show active-toolchain | cut -d' ' -f1)
+          rustup toolchain list | cut -d' ' -f1 | grep -vxF "$pinned" | xargs -r -n1 rustup toolchain uninstall
+          rustup toolchain list
+
+      - name: Look up the Cargo cache
+        id: lookup
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-linux
+          shared-key: linux
+          lookup-only: true
+          save-if: false
+
+      # The runner image carries SDKs no build here uses, and the build
+      # needs the disk they take: on a standard runner `target` reaches
+      # 12 GB of the 15 GB free at the start.
+      - name: Free the disk the build needs
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc \
+            /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Install the Tauri system packages
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev \
+            build-essential file
+
+      - name: Restore the Cargo cache, and save it
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-linux
+          shared-key: linux
+          save-if: ${{ env.CACHE_SAVE == 'true' }}
+
+      # What the Rust tests part builds: cargo-sort, the workspace's tests,
+      # and the harness's isolation tests.
+      - name: Build what the Rust tests build
+        if: steps.lookup.outputs.cache-hit != 'true'
+        env:
+          RIVER_PILOT_PROVIDER_SIGNIN: openai
+        run: |
+          command -v cargo-sort > /dev/null || cargo install cargo-sort --locked
+          cargo test --locked --workspace --all-features --no-run
+          cargo test --locked -p river-pilot-harness --all-features --test isolation --no-run
+          cargo test --locked -p river-pilot-harness --all-features --lib --no-run
+          df -h /
+
+  cargo-cache-macos-check:
+    name: "Cargo cache: macOS check"
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 45
+    # The macOS check's pins: ZIG keys its cache.
+    env:
+      ZIG_VERSION: 0.16.0
+      ZIG_SHA256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+      CARGO_ZIGBUILD_VERSION: 0.23.4
+      CARGO_ZIGBUILD_SHA256: 9e3cf73485edbd45905c8aadbc0fdf869c7ddc3848f0c898229f2680db52e44b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Keep only the pinned Rust toolchain
+        run: |
+          rustc --version
+          pinned=$(rustup show active-toolchain | cut -d' ' -f1)
+          rustup toolchain list | cut -d' ' -f1 | grep -vxF "$pinned" | xargs -r -n1 rustup toolchain uninstall
+          rustup target add aarch64-apple-darwin
+
+      - name: Look up the Cargo cache
+        id: lookup
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-macos-check
+          shared-key: macos-check
+          env-vars: ZIG
+          lookup-only: true
+          save-if: false
+
+      - name: Restore the Cargo cache, and save it
+        if: steps.lookup.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-macos-check
+          shared-key: macos-check
+          env-vars: ZIG
+          save-if: ${{ env.CACHE_SAVE == 'true' }}
+
+      - uses: ./.github/actions/zig-tools
+        if: steps.lookup.outputs.cache-hit != 'true'
+
+      # What the macOS check builds; its lints passed in the merge queue.
+      - name: Build what the macOS check builds
+        if: steps.lookup.outputs.cache-hit != 'true'
+        run: scripts/check-macos.sh
+
+  # What this run may do with the signing secrets: publish, validate or
+  # unsigned (scripts/release-mode.sh), or skip. A dispatch is decided by
+  # its action alone, whatever ref it runs on; without one, a push of a
+  # release-* tag publishes the release channel and a push to main the main
+  # channel. Hosted macOS minutes are expensive, so the release jobs run
+  # only for those, and a push to main that changed nothing a build reads
+  # since the published main build skips them (scripts/build-required.py).
+  release-mode:
+    name: Release mode
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/release-') || github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
+      auto_release: ${{ steps.mode.outputs.auto_release }}
+      publishes_release: ${{ steps.mode.outputs.publishes_release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          # The history, without file contents, to compare a push to main
+          # with the published main build.
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: |
+            scripts/release-mode.sh
+            scripts/build-required.py
+          sparse-checkout-cone-mode: false
+
+      - name: Decide the release mode
+        id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ inputs.action }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mode=$(scripts/release-mode.sh river-pilot "$EVENT" "$GITHUB_REF" "$ACTION")
+          if [ "$mode" = publish ] && [ "$EVENT" = push ] && [ "$GITHUB_REF" = refs/heads/main ]; then
+            GITHUB_OUTPUT="$RUNNER_TEMP/build-required" scripts/build-required.py
+            if grep -qx 'build=false' "$RUNNER_TEMP/build-required"; then
+              mode=skip
+            fi
+          fi
+          auto_release=false
+          if [ "$mode" = publish ] && [ "$EVENT" = push ] && [ "$GITHUB_REF" = refs/heads/main ] && [ "${AUTO_RELEASE_MAIN:-false}" = true ]; then
+            auto_release=true
+          fi
+          publishes_release=false
+          if [ "$mode" = publish ] && { [ "$RIVER_PILOT_CHANNEL" = release ] || [ "$auto_release" = true ]; }; then
+            publishes_release=true
+          fi
+          echo "Release mode: $mode (auto_release=$auto_release, publishes_release=$publishes_release)"
+          {
+            echo "mode=$mode"
+            echo "auto_release=$auto_release"
+            echo "publishes_release=$publishes_release"
+          } >> "$GITHUB_OUTPUT"
+
+  # The Linux desktop's window and installer for each architecture, built
+  # natively against WebKitGTK; macos-release bundles them with the daemon
+  # builds, signs, and publishes them with the rest of the release. They run
+  # only when macos-release may sign: a release mode of publish or validate.
+  # Advisory: when one fails, the release goes out
+  # without that architecture's desktop, which keeps the build it has.
+  linux-desktop-release:
+    name: Linux desktop release build (${{ matrix.arch }})
+    needs: release-mode
+    if: needs.release-mode.outputs.mode == 'publish' || needs.release-mode.outputs.mode == 'validate'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 sets the oldest glibc (2.35) and WebKitGTK 4.1 the
+          # bundles run with.
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+          - arch: x86_64
+            runner: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install WebKitGTK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev \
+            build-essential file
+
+      - uses: dtolnay/rust-toolchain@59a558e8c538bf4a23bbffa19e5a278b703f2920 # 1.97.1
+
+      # As in the Linux checks job: rust-cache keys on every installed
+      # toolchain, so only the pinned one stays.
+      - name: Keep only the pinned Rust toolchain
+        run: |
+          pinned=$(rustup show active-toolchain | cut -d' ' -f1)
+          rustup toolchain list | cut -d' ' -f1 | grep -vxF "$pinned" | xargs -r -n1 rustup toolchain uninstall
+          rustup toolchain list
+
+      - name: Restore the Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-desktop-linux-release-${{ matrix.arch }}
+          save-if: ${{ env.CACHE_SAVE == 'true' }}
+
+      - uses: ./.github/actions/cargo-about
+
+      - name: Build the window and installer
+        env:
+          ARCH: ${{ matrix.arch }}
+          AUTO_RELEASE: ${{ needs.release-mode.outputs.auto_release }}
+          # As the macOS job's build: the vendor sign-ins this release offers.
+          RIVER_PILOT_PROVIDER_SIGNIN: ${{ vars.RIVER_PILOT_PROVIDER_SIGNIN }}
+          # The Mixpanel project usage analytics report to, once a user opts
+          # in (docs/releasing.md, "Build-time settings"); unset, none.
+          RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
+        run: |
+          version=$(python3 scripts/build-metadata.py --channel "$RIVER_PILOT_CHANNEL" | jq -er .version)
+          pnpm=(npx --yes "$(node -p 'require("./apps/desktop/package.json").packageManager')")
+          (cd apps/desktop && "${pnpm[@]}" install --frozen-lockfile)
+          # The binaries embed the third-party notices (crates/installer/build.rs);
+          # macos-release bundles the file beside them.
+          python3 scripts/third-party-notices.py "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+          export RIVER_PILOT_THIRD_PARTY_NOTICES="$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+          (cd apps/desktop && "${pnpm[@]}" run build \
+            && "${pnpm[@]}" exec tauri build --no-bundle \
+              --config "$(jq -cn --arg version "$version" '{version: $version, identifier: "ai.river.pilot"}')")
+          cargo build --release --locked -p river-pilot-installer
+          [ "$(uname -m)" = "$ARCH" ] || { echo "Built on $(uname -m), not $ARCH" >&2; exit 1; }
+          target/release/river-pilot --river-pilot-launch-check
+          for file in target/release/river-pilot target/release/river-pilot-installer; do
+            grep -aqF 'THIRD-PARTY SOFTWARE IN THIS BUILD' "$file" || { echo "$file embeds no third-party notices" >&2; exit 1; }
+          done
+          grep -aqF "$version" target/release/river-pilot || { echo "target/release/river-pilot does not embed $version" >&2; exit 1; }
+          if [ "$RIVER_PILOT_CHANNEL" = release ] && grep -aqF "${version}.main" target/release/river-pilot; then
+            echo "target/release/river-pilot embeds ${version}.main instead of $version" >&2
+            exit 1
+          fi
+          # What macos-release checks before it bundles and signs these: the
+          # commit and version it is publishing, nothing else.
+          jq -n --arg commit "$(git rev-parse HEAD)" --arg version "$version" \
+            '{commit: $commit, version: $version}' > target/release/build.json
+          tar -czf "$RUNNER_TEMP/river-pilot-desktop-linux-$ARCH.tar.gz" -C target/release river-pilot river-pilot-installer build.json
+          if [ "$AUTO_RELEASE" = true ]; then
+            release_version=$(python3 scripts/build-metadata.py --channel release | jq -er .version)
+            (cd apps/desktop && "${pnpm[@]}" exec tauri build --no-bundle \
+              --config "$(jq -cn --arg version "$release_version" '{version: $version, identifier: "ai.river.pilot"}')")
+            target/release/river-pilot --river-pilot-launch-check
+            grep -aqF 'THIRD-PARTY SOFTWARE IN THIS BUILD' target/release/river-pilot || { echo "target/release/river-pilot embeds no third-party notices" >&2; exit 1; }
+            grep -aqF "$release_version" target/release/river-pilot || { echo "target/release/river-pilot does not embed $release_version" >&2; exit 1; }
+            if grep -aqF "${release_version}.main" target/release/river-pilot; then
+              echo "target/release/river-pilot embeds ${release_version}.main instead of $release_version" >&2
+              exit 1
+            fi
+            jq -n --arg commit "$(git rev-parse HEAD)" --arg version "$release_version" \
+              '{commit: $commit, version: $version}' > target/release/build.json
+            tar -czf "$RUNNER_TEMP/river-pilot-desktop-linux-$ARCH-release.tar.gz" -C target/release river-pilot river-pilot-installer build.json
+          fi
+
+      - name: Share the build with the release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-pilot-desktop-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/river-pilot-desktop-linux-${{ matrix.arch }}*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # Advisory Windows x86_64 check: clippy, unit/integration tests, Tauri NSIS/MSI
+  # bundle build, and live Windows Named Pipe daemon + side-by-side smoke test.
+  # Restores the warm Windows Cargo cache saved on main (`save-if: false`).
+  windows-check:
+    name: Windows check (x86_64)
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Keep only the pinned Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { throw "rustc --version failed" }
+          $activeRaw = ((rustup show active-toolchain) | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($activeRaw)) { throw "rustup show active-toolchain failed" }
+          $pinned = $activeRaw.Split(' ')[0]
+          $toolchains = rustup toolchain list
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain list failed" }
+          $toolchains | ForEach-Object { $_.Split(' ')[0] } | Where-Object { $_ -and $_ -ne $pinned } | ForEach-Object {
+            rustup toolchain uninstall $_
+            if ($LASTEXITCODE -ne 0) { throw "rustup toolchain uninstall $_ failed" }
+          }
+
+      - name: Restore the Cargo cache, saved on main
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-windows-x86_64
+          shared-key: windows-x86_64
+          save-if: false
+
+      - name: Install desktop frontend dependencies and build
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pkgMgr = ((node -p '(require("./package.json").packageManager || "pnpm@10").replace(/\+.*/, "")') | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pkgMgr)) { throw "resolving packageManager failed" }
+          npx --yes $pkgMgr install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install failed" }
+          npx --yes $pkgMgr run build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm build failed" }
+
+      - name: Clippy (Windows x86_64, all targets)
+        shell: pwsh
+        env:
+          RIVER_PILOT_PROVIDER_SIGNIN: openai
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --locked --workspace --exclude river-pilot-mobile-ffi --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw "Windows clippy failed" }
+
+      - name: Install ripgrep for workspace search tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not (Get-Command rg -ErrorAction SilentlyContinue)) {
+            choco install ripgrep --no-progress --yes
+            if ($LASTEXITCODE -ne 0) { throw "choco install ripgrep failed" }
+          }
+          rg --version
+          if ($LASTEXITCODE -ne 0) { throw "rg --version failed" }
+
+      - name: Rust tests (Windows x86_64)
+        shell: pwsh
+        env:
+          RIVER_PILOT_PROVIDER_SIGNIN: openai
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --workspace --exclude river-pilot-mobile-ffi --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { throw "Windows Rust tests failed" }
+
+      - name: Build Windows installers and portable bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -File scripts/build-windows-app.ps1 -OutDir "$env:RUNNER_TEMP\river-pilot-windows-check" -SkipFrontendBuild
+          if ($LASTEXITCODE -ne 0) { throw "build-windows-app.ps1 failed" }
+
+      - name: Windows desktop and daemon smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -File scripts/windows-smoke-test.ps1 -ArtifactsDir "$env:RUNNER_TEMP\river-pilot-windows-check"
+          if ($LASTEXITCODE -ne 0) { throw "windows-smoke-test.ps1 failed" }
+
+  # The Windows x86_64 desktop installers (NSIS .exe, WiX .msi), portable .zip,
+  # and updater .tar.gz. Advisory: if it fails, macOS and Linux releases still
+  # publish without blocking. Runs with `contents: read` only (zero OIDC or
+  # signing credentials exposed to npm/Cargo build scripts); artifacts are
+  # minisign-signed, SHA256SUMS-verified, and SLSA-attested by `macos-release`.
+  # Optional Azure Artifact Signing belongs in a separate post-build signing job
+  # once Entra OIDC is provisioned.
+  windows-desktop-release:
+    name: Windows desktop release build (x86_64)
+    needs: release-mode
+    if: ${{ !cancelled() && needs.release-mode.result == 'success' && (needs.release-mode.outputs.mode == 'publish' || needs.release-mode.outputs.mode == 'validate') }}
+    continue-on-error: true
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      AUTO_RELEASE: ${{ needs.release-mode.outputs.auto_release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Verify release eligibility
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ref = $env:GITHUB_REF
+          if ($ref -ne "refs/heads/main" -and -not $ref.StartsWith("refs/tags/release-")) {
+            throw "Windows release build must run from main or a release-* tag (got $ref)"
+          }
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Refusing to build release revision not on origin/main"
+          }
+
+      - name: Keep only the pinned Rust toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --version
+          if ($LASTEXITCODE -ne 0) { throw "rustc --version failed" }
+          $activeRaw = ((rustup show active-toolchain) | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($activeRaw)) { throw "rustup show active-toolchain failed" }
+          $pinned = $activeRaw.Split(' ')[0]
+          $toolchains = rustup toolchain list
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain list failed" }
+          $toolchains | ForEach-Object { $_.Split(' ')[0] } | Where-Object { $_ -and $_ -ne $pinned } | ForEach-Object {
+            rustup toolchain uninstall $_
+            if ($LASTEXITCODE -ne 0) { throw "rustup toolchain uninstall $_ failed" }
+          }
+
+      - name: Restore the Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-windows-x86_64
+          shared-key: windows-x86_64
+          save-if: ${{ env.CACHE_SAVE == 'true' }}
+
+      - name: Build desktop frontend
+        working-directory: apps/desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pkgMgr = ((node -p '(require("./package.json").packageManager || "pnpm@10").replace(/\+.*/, "")') | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($pkgMgr)) { throw "resolving packageManager failed" }
+          npx --yes $pkgMgr install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "pnpm install failed" }
+          npx --yes $pkgMgr run build
+          if ($LASTEXITCODE -ne 0) { throw "pnpm build failed" }
+
+      - name: Build and smoke-test Windows x86_64 release artifacts
+        shell: pwsh
+        env:
+          RIVER_PILOT_PROVIDER_SIGNIN: ${{ vars.RIVER_PILOT_PROVIDER_SIGNIN }}
+          RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $stage = Join-Path $env:RUNNER_TEMP "river-pilot-desktop-windows"
+          $primary = Join-Path $stage "primary"
+          New-Item -ItemType Directory -Force -Path $primary | Out-Null
+          $metaRaw = ((python scripts/build-metadata.py --channel $env:RIVER_PILOT_CHANNEL) | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($metaRaw)) { throw "scripts/build-metadata.py failed" }
+          $meta = $metaRaw | ConvertFrom-Json
+          $env:RIVER_PILOT_BUILD_ID = $meta.build_id
+          $env:RIVER_PILOT_VERSION = $meta.version
+          $env:RIVER_PILOT_BUNDLE_VERSION = $meta.bundle_version
+          $env:RIVER_PILOT_COMMIT_SHA = $meta.commit_sha
+
+          pwsh -NoProfile -File scripts/build-windows-app.ps1 -Channel $env:RIVER_PILOT_CHANNEL -OutDir $primary -SkipFrontendBuild
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File scripts/windows-smoke-test.ps1 -ArtifactsDir $primary
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [System.IO.File]::WriteAllText((Join-Path $primary "build.json"), (@{ commit = $meta.commit_sha; version = $meta.version } | ConvertTo-Json), $utf8NoBom)
+
+          if ($env:AUTO_RELEASE -eq "true") {
+            $rel = Join-Path $stage "release"
+            New-Item -ItemType Directory -Force -Path $rel | Out-Null
+            $relMetaRaw = ((python scripts/build-metadata.py --channel release) | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($relMetaRaw)) { throw "scripts/build-metadata.py (release) failed" }
+            $relMeta = $relMetaRaw | ConvertFrom-Json
+            if ($relMeta.version.EndsWith(".main")) {
+              throw "release channel metadata unexpectedly ended with .main: $($relMeta.version)"
+            }
+            $env:RIVER_PILOT_BUILD_ID = $relMeta.build_id
+            $env:RIVER_PILOT_VERSION = $relMeta.version
+            $env:RIVER_PILOT_BUNDLE_VERSION = $relMeta.bundle_version
+            $env:RIVER_PILOT_COMMIT_SHA = $relMeta.commit_sha
+            pwsh -NoProfile -File scripts/build-windows-app.ps1 -Channel release -OutDir $rel -SkipFrontendBuild
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            pwsh -NoProfile -File scripts/windows-smoke-test.ps1 -ArtifactsDir $rel
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            # Verify the release archive carries the release-channel version (no .main suffix).
+            $checkDir = Join-Path $env:RUNNER_TEMP "rp-win-release-verify"
+            if (Test-Path -LiteralPath $checkDir) { Remove-Item -LiteralPath $checkDir -Recurse -Force }
+            Expand-Archive -LiteralPath (Join-Path $rel "River-Pilot-windows-x86_64.zip") -DestinationPath $checkDir -Force
+            $relBundleMeta = ([System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes((Join-Path $checkDir "River Pilot\bundle.json")))) | ConvertFrom-Json
+            if ($relBundleMeta.RiverPilotVersion -ne $relMeta.version -or $relBundleMeta.RiverPilotVersion.EndsWith(".main")) {
+              throw "release bundle.json version mismatch: expected $($relMeta.version), got $($relBundleMeta.RiverPilotVersion)"
+            }
+            Remove-Item -LiteralPath $checkDir -Recurse -Force -ErrorAction SilentlyContinue
+            [System.IO.File]::WriteAllText((Join-Path $rel "build.json"), (@{ commit = $relMeta.commit_sha; version = $relMeta.version } | ConvertTo-Json), $utf8NoBom)
+          }
+
+      - name: Share the Windows build with the release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-pilot-desktop-windows-x86_64
+          path: ${{ runner.temp }}/river-pilot-desktop-windows
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # The macOS build and its tests start as soon as the release mode is known,
+  # beside the Linux desktop builds: nothing they do reads those. The app
+  # and the Linux assets they build go to macos-release as an artifact.
+  macos:
+    name: macOS build and test
+    needs: release-mode
+    # Not at all when the release mode is skip.
+    if: ${{ !cancelled() && needs.release-mode.result == 'success' && needs.release-mode.outputs.mode != 'skip' }}
+    # No environment and no secrets: the signing secrets are read by
+    # macos-release alone. The variables below are the repository's.
+    runs-on: macos-26
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Resolve build identity
+        run: |
+          python3 scripts/build-metadata.py --channel "$RIVER_PILOT_CHANNEL" > "$RUNNER_TEMP/river-pilot-build.json"
+          jq -er '"RIVER_PILOT_BUILD_ID=" + .build_id, "RIVER_PILOT_VERSION=" + .version, "RIVER_PILOT_BUNDLE_VERSION=" + .bundle_version, "RIVER_PILOT_COMMIT_SHA=" + .commit_sha' "$RUNNER_TEMP/river-pilot-build.json" >> "$GITHUB_ENV"
+
+      - name: Install build tools
+        run: |
+          # build-linux-assets.sh runs cargo-zigbuild and Zig through uv; the
+          # harness tests need ripgrep and a current bash; the ssh tests run
+          # what River Pilot sends under fish, as under the macOS shells (tcsh,
+          # csh, zsh, ksh); the app builds with the pinned pnpm.
+          brew install uv ripgrep bash fish
+          npm install --global "$(node -p 'require("./apps/desktop/package.json").packageManager')"
+
+      # As in the Linux checks job: rust-cache keys on every installed
+      # toolchain, and hosted images differ in which they carry (this one
+      # carried 1.100.0 beside the pinned one), so a cache saved on one image
+      # would miss on the next. Only the pinned toolchain stays.
+      - name: Keep only the pinned Rust toolchain
+        run: |
+          rustc --version
+          pinned=$(rustup show active-toolchain | cut -d' ' -f1)
+          rustup toolchain list | cut -d' ' -f1 | while read -r toolchain; do
+            [ "$toolchain" = "$pinned" ] || rustup toolchain uninstall "$toolchain"
+          done
+          rustup toolchain list
+
+      # The registry and the dependencies' build output, as in the Linux
+      # checks: 1.5 GB, where all of `target` was 3.5 GB, and a warm build
+      # as fast (Rust tests and the build 23.1 minutes on a hit, against
+      # 21.4 and 23.4 with all of `target`). Saved by a push to main alone
+      # (CACHE_SAVE).
+      - name: Restore the Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-macos-release
+          save-if: ${{ env.CACHE_SAVE == 'true' }}
+
+      - name: Rust tests
+        # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung
+        # step ends instead of holding a runner for hours.
+        timeout-minutes: 45
+        env:
+          RIVER_PILOT_PROVIDER_SIGNIN: openai
+          RIVER_PILOT_HOME: ${{ runner.temp }}/inherited-profile
+          # fish from Homebrew, the rest macOS's own: a test fails rather
+          # than skip them.
+          RIVER_PILOT_TEST_LOGIN_SHELLS: fish,tcsh,csh,zsh,ksh
+        # Every test binary runs (`--no-fail-fast`): a failure in one never
+        # hides another's later in the order.
+        run: |
+          cargo test --locked --workspace --all-features --no-fail-fast
+          scripts/check-inherited-profile.sh "$RIVER_PILOT_HOME"
+
+      - uses: ./.github/actions/cargo-about
+
+      - name: Build the app and the Linux assets
+        env:
+          AUTO_RELEASE: ${{ needs.release-mode.outputs.auto_release }}
+          # The team river-pilot-installer verifies an installed bundle against.
+          RIVER_PILOT_APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          # The vendor sign-ins this release offers; unset, none
+          # (docs/releasing.md, "Build-time settings").
+          RIVER_PILOT_PROVIDER_SIGNIN: ${{ vars.RIVER_PILOT_PROVIDER_SIGNIN }}
+          # The Mixpanel project usage analytics report to, once a user opts
+          # in (docs/releasing.md, "Build-time settings"); unset, none. Only
+          # the release builds get it: the tests above build without it.
+          RIVER_PILOT_MIXPANEL_TOKEN: ${{ vars.RIVER_PILOT_MIXPANEL_TOKEN }}
+        run: |
+          scripts/build-macos-app.sh "$RUNNER_TEMP/river-pilot-build"
+          if [ "$AUTO_RELEASE" = true ]; then
+            release_version=$(python3 scripts/build-metadata.py --channel release | jq -er .version)
+            RIVER_PILOT_CHANNEL=release RIVER_PILOT_VERSION="$release_version" \
+              scripts/build-macos-app.sh --linux-assets "$RUNNER_TEMP/river-pilot-build/linux" "$RUNNER_TEMP/river-pilot-build/release"
+          fi
+          # A tar keeps the bundle's modes and links, which an artifact's
+          # zip would not.
+          tar -cf "$RUNNER_TEMP/river-pilot-macos-build.tar" -C "$RUNNER_TEMP" river-pilot-build
+
+      - name: Share the build with the release job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-pilot-macos-build
+          path: ${{ runner.temp }}/river-pilot-macos-build.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # Bundles the Linux desktops with the macOS job's build, signs, notarizes,
+  # and validates or publishes them. It waits for both: the Linux desktop
+  # builds as they end, passed, failed or skipped, and the macOS build,
+  # which must pass.
+  macos-release:
+    name: macOS release
+    needs: [release-mode, macos, linux-desktop-release, windows-desktop-release]
+    if: ${{ !cancelled() && needs.release-mode.result == 'success' && needs.release-mode.outputs.mode != 'skip' && needs.macos.result == 'success' }}
+    # Serialize every job that publishes the release channel (a push to main
+    # with AUTO_RELEASE_MAIN, a release-* tag, or a Publish dispatch on
+    # release) so concurrent main and release publications cannot race on
+    # river-pilot/latest. Distinct from the workflow-level group names above.
+    concurrency:
+      group: ${{ needs.release-mode.outputs.publishes_release == 'true' && 'river-pilot-publish-release-slot' || format('river-pilot-release-job-{0}', github.run_id) }}
+      cancel-in-progress: false
+    env:
+      RELEASE_MODE: ${{ needs.release-mode.outputs.mode }}
+      AUTO_RELEASE: ${{ needs.release-mode.outputs.auto_release }}
+    # The signing secrets may live in the `release` environment, which
+    # admits only main and release-* tags (docs/releasing.md); an unsigned
+    # build uses no environment and so reads none of them.
+    environment: ${{ needs.release-mode.outputs.mode != 'unsigned' && 'release' || '' }}
+    runs-on: macos-26
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # Signing reads the release secrets; the revision it signs must
+      # already be on main.
+      - name: Check signing eligibility
+        if: env.RELEASE_MODE != 'unsigned'
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main || { echo "Signed revision must be an ancestor of origin/main" >&2; exit 1; }
+
+      - name: Check the release secrets
+        if: env.RELEASE_MODE != 'unsigned'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_ID: ${{ secrets.APPLE_NOTARY_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+        run: |
+          missing=()
+          for name in APPLE_CERTIFICATE_P12_BASE64 APPLE_CERTIFICATE_PASSWORD APPLE_NOTARY_ID \
+            APPLE_NOTARY_PASSWORD TAURI_SIGNING_PRIVATE_KEY APPLE_TEAM_ID APPLE_SIGNING_IDENTITY; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::notice title=Signing skipped::Missing release secrets or variables: ${missing[*]}. Building the unsigned app only; docs/releasing.md lists what to set."
+            echo "RELEASE_MODE=unsigned" >> "$GITHUB_ENV"
+          fi
+
+      # The same identity the macOS job built under: a build ID is the
+      # commit's committer date and short SHA (docs/releasing.md).
+      - name: Resolve build identity
+        run: |
+          python3 scripts/build-metadata.py --channel "$RIVER_PILOT_CHANNEL" > "$RUNNER_TEMP/river-pilot-build.json"
+          jq -er '"RIVER_PILOT_BUILD_ID=" + .build_id, "RIVER_PILOT_VERSION=" + .version, "RIVER_PILOT_BUNDLE_VERSION=" + .bundle_version, "RIVER_PILOT_COMMIT_SHA=" + .commit_sha' "$RUNNER_TEMP/river-pilot-build.json" >> "$GITHUB_ENV"
+          if [ "$AUTO_RELEASE" = true ]; then
+            python3 scripts/build-metadata.py --channel release > "$RUNNER_TEMP/river-pilot-build-release.json"
+            jq -er '"AUTO_RELEASE_VERSION=" + .version' "$RUNNER_TEMP/river-pilot-build-release.json" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install release tools
+        if: env.RELEASE_MODE != 'unsigned'
+        run: |
+          # release.sh signs the updater assets with the pinned pnpm's
+          # tauri, and checks each signature with minisign; it and
+          # linux-bundle.sh run under the current bash the macOS build job
+          # installs too.
+          brew install minisign bash
+          npm install --global "$(node -p 'require("./apps/desktop/package.json").packageManager')"
+          (cd apps/desktop && pnpm install --frozen-lockfile)
+
+      - name: Fetch the macOS build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-pilot-macos-build
+          path: ${{ runner.temp }}
+
+      - name: Unpack the macOS build
+        run: |
+          tar -xf "$RUNNER_TEMP/river-pilot-macos-build.tar" -C "$RUNNER_TEMP"
+          rm "$RUNNER_TEMP/river-pilot-macos-build.tar"
+          echo "APP=$RUNNER_TEMP/river-pilot-build/River Pilot.app" >> "$GITHUB_ENV"
+          echo "LINUX_ASSETS=$RUNNER_TEMP/river-pilot-build/linux" >> "$GITHUB_ENV"
+          if [ "$AUTO_RELEASE" = true ]; then
+            release_linux="$RUNNER_TEMP/river-pilot-build/release-linux"
+            mkdir -p "$release_linux"
+            cp "$RUNNER_TEMP/river-pilot-build/linux/river-pilot-daemon-linux-aarch64.tar.gz" \
+               "$RUNNER_TEMP/river-pilot-build/linux/river-pilot-daemon-linux-x86_64.tar.gz" \
+               "$RUNNER_TEMP/river-pilot-build/linux/river-pilot-installer-linux-aarch64" \
+               "$RUNNER_TEMP/river-pilot-build/linux/river-pilot-installer-linux-x86_64" \
+               "$release_linux/"
+            echo "AUTO_RELEASE_APP=$RUNNER_TEMP/river-pilot-build/release/River Pilot.app" >> "$GITHUB_ENV"
+            echo "AUTO_RELEASE_LINUX_ASSETS=$release_linux" >> "$GITHUB_ENV"
+          fi
+
+      - name: Fetch the Linux desktop builds
+        if: env.RELEASE_MODE != 'unsigned'
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: river-pilot-desktop-linux-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/river-pilot-desktop-linux
+
+      - name: Bundle the Linux desktops
+        if: env.RELEASE_MODE != 'unsigned'
+        run: |
+          # An older revision (a rollback) has no Linux desktop bundles: its
+          # installer expects the macOS layout. It publishes without them.
+          # Any revision that has the script bundles them; one that lost its
+          # executable bit fails below rather than publishing without them.
+          if [ ! -e scripts/linux-bundle.sh ]; then
+            echo "::notice::This revision predates Linux desktop bundles; publishing without them"
+            exit 0
+          fi
+          bundle_desktops() {
+            local suffix=$1 version=$2 app=$3 dest=$4 arch build binaries
+            for arch in aarch64 x86_64; do
+              build="$RUNNER_TEMP/river-pilot-desktop-linux/river-pilot-desktop-linux-$arch$suffix.tar.gz"
+              [ -f "$build" ] || { echo "::warning::No Linux desktop $arch build ($version); this release leaves Linux desktops on $arch where they are"; continue; }
+              binaries="$RUNNER_TEMP/river-pilot-desktop-linux/$arch$suffix"
+              mkdir -p "$binaries"
+              tar -xzf "$build" -C "$binaries"
+              # Only a build of the commit this job verified and signs is bundled.
+              if ! jq -e --arg commit "$RIVER_PILOT_COMMIT_SHA" --arg version "$version" \
+                '.commit == $commit and .version == $version' "$binaries/build.json" > /dev/null; then
+                echo "::warning::The Linux desktop $arch build is of $(jq -c . "$binaries/build.json" 2>/dev/null || echo 'an unknown commit'), not $RIVER_PILOT_COMMIT_SHA ($version); leaving it out"
+                continue
+              fi
+              scripts/linux-bundle.sh --river-pilot "$binaries/river-pilot" --installer "$binaries/river-pilot-installer" \
+                --version "$version" --daemons "$app/Contents/Resources/daemon" \
+                --notices "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt" \
+                --icon apps/desktop/src-tauri/icons/128x128@2x.png --out "$dest/River-Pilot-linux-desktop-$arch.tar.gz"
+            done
+          }
+          bundle_desktops "" "$RIVER_PILOT_VERSION" "$APP" "$LINUX_ASSETS"
+          if [ "$AUTO_RELEASE" = true ]; then
+            bundle_desktops "-release" "$AUTO_RELEASE_VERSION" "$AUTO_RELEASE_APP" "$AUTO_RELEASE_LINUX_ASSETS"
+          fi
+
+      - name: Fetch the Windows desktop build
+        if: env.RELEASE_MODE != 'unsigned'
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-pilot-desktop-windows-x86_64
+          path: ${{ runner.temp }}/river-pilot-desktop-windows
+
+      - name: Verify the Windows desktop build
+        if: env.RELEASE_MODE != 'unsigned'
+        run: |
+          verify_windows() {
+            local src=$1 version=$2 env_var=$3
+            [ -f "$src/build.json" ] || { echo "::warning::No Windows x86_64 build ($version); publishing without Windows artifacts"; return 0; }
+            if ! jq -e --arg commit "$RIVER_PILOT_COMMIT_SHA" --arg version "$version" \
+              '.commit == $commit and .version == $version' "$src/build.json" > /dev/null; then
+              echo "::warning::The Windows x86_64 build does not match $RIVER_PILOT_COMMIT_SHA ($version); leaving it out"
+              return 0
+            fi
+            echo "$env_var=$src" >> "$GITHUB_ENV"
+          }
+          verify_windows "$RUNNER_TEMP/river-pilot-desktop-windows/primary" "$RIVER_PILOT_VERSION" "WINDOWS_ASSETS"
+          if [ "$AUTO_RELEASE" = true ]; then
+            verify_windows "$RUNNER_TEMP/river-pilot-desktop-windows/release" "$AUTO_RELEASE_VERSION" "AUTO_RELEASE_WINDOWS_ASSETS"
+          fi
+
+      - name: Sign, notarize and validate or publish
+        if: env.RELEASE_MODE != 'unsigned'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_ID: ${{ secrets.APPLE_NOTARY_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          GH_TOKEN: ${{ env.RELEASE_MODE == 'publish' && github.token || '' }}
+        run: scripts/release.sh "$RELEASE_MODE"
+
+      - name: Attest build provenance
+        if: env.RELEASE_MODE == 'publish' && env.RELEASE_CHECKSUMS != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ env.RELEASE_CHECKSUMS }}
+
+      - name: Sign, notarize and publish release channel
+        if: env.RELEASE_MODE == 'publish' && env.AUTO_RELEASE == 'true' && env.RELEASE_SKIPPED != 'true'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_NOTARY_ID: ${{ secrets.APPLE_NOTARY_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release_env="$RUNNER_TEMP/release-channel.env"
+          : > "$release_env"
+          publish_env() {
+            local dir checksums
+            dir=$(sed -n 's/^RELEASE_DIR=//p' "$release_env" | tail -n 1)
+            [ -n "$dir" ] && echo "AUTO_RELEASE_DIR=$dir" >> "$GITHUB_ENV" || true
+            checksums=$(sed -n 's/^RELEASE_CHECKSUMS=//p' "$release_env" | tail -n 1)
+            [ -n "$checksums" ] && echo "AUTO_RELEASE_CHECKSUMS=$checksums" >> "$GITHUB_ENV" || true
+          }
+          trap publish_env EXIT
+          GITHUB_ENV="$release_env" \
+            RIVER_PILOT_CHANNEL=release \
+            RIVER_PILOT_VERSION="$AUTO_RELEASE_VERSION" \
+            APP="$AUTO_RELEASE_APP" \
+            LINUX_ASSETS="$AUTO_RELEASE_LINUX_ASSETS" \
+            WINDOWS_ASSETS="${AUTO_RELEASE_WINDOWS_ASSETS:-}" \
+            scripts/release.sh publish
+
+      - name: Attest release-channel build provenance
+        if: env.RELEASE_MODE == 'publish' && env.AUTO_RELEASE == 'true' && env.RELEASE_SKIPPED != 'true' && env.AUTO_RELEASE_CHECKSUMS != ''
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ env.AUTO_RELEASE_CHECKSUMS }}
+
+      - name: Package the unsigned app for review
+        if: env.RELEASE_MODE == 'unsigned'
+        run: |
+          mkdir -p "$RUNNER_TEMP/river-pilot-release"
+          tar -czf "$RUNNER_TEMP/river-pilot-release/River-Pilot.app.tar.gz" -C "$(dirname "$APP")" "River Pilot.app"
+          cp "$LINUX_ASSETS/river-pilot-daemon-linux-aarch64.tar.gz" \
+             "$LINUX_ASSETS/river-pilot-daemon-linux-x86_64.tar.gz" \
+             "$LINUX_ASSETS/river-pilot-installer-linux-aarch64" \
+             "$LINUX_ASSETS/river-pilot-installer-linux-x86_64" \
+             "$RUNNER_TEMP/river-pilot-release/"
+          echo "RELEASE_DIR=$RUNNER_TEMP/river-pilot-release" >> "$GITHUB_ENV"
+
+      - name: Retain the app and manifest
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-pilot-${{ env.RIVER_PILOT_BUILD_ID }}-${{ env.RIVER_PILOT_CHANNEL }}-${{ env.RELEASE_MODE }}
+          path: |
+            ${{ env.RELEASE_DIR }}/River-Pilot.app.tar.gz
+            ${{ env.RELEASE_DIR }}/River-Pilot.app.tar.gz.sig
+            ${{ env.RELEASE_DIR }}/River-Pilot.dmg
+            ${{ env.RELEASE_DIR }}/River-Pilot-macOS.zip
+            ${{ env.RELEASE_DIR }}/river-pilot-daemon-linux-*.tar.gz
+            ${{ env.RELEASE_DIR }}/river-pilot-daemon-linux-*.tar.gz.sig
+            ${{ env.RELEASE_DIR }}/river-pilot-installer-linux-*
+            ${{ env.RELEASE_DIR }}/River-Pilot-linux-desktop-*.tar.gz
+            ${{ env.RELEASE_DIR }}/River-Pilot-linux-desktop-*.tar.gz.sig
+            ${{ env.RELEASE_DIR }}/River-Pilot-windows-*
+            ${{ env.RELEASE_DIR }}/latest.json
+            ${{ env.RELEASE_DIR }}/SHA256SUMS
+            ${{ env.RELEASE_DIR }}/SHA256SUMS.sig
+            ${{ env.RELEASE_DIR }}/notarization.json
+            ${{ env.RELEASE_DIR }}/notarization-dmg.json
+            ${{ env.RELEASE_DIR }}/notes.md
+            ${{ runner.temp }}/river-pilot-build.json
+          if-no-files-found: ignore
+          retention-days: 14
+          compression-level: 0
+
+      - name: Retain the release-channel app and manifest
+        if: always() && env.AUTO_RELEASE_DIR != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-pilot-${{ env.RIVER_PILOT_BUILD_ID }}-release-${{ env.RELEASE_MODE }}
+          path: |
+            ${{ env.AUTO_RELEASE_DIR }}/River-Pilot.app.tar.gz
+            ${{ env.AUTO_RELEASE_DIR }}/River-Pilot.app.tar.gz.sig
+            ${{ env.AUTO_RELEASE_DIR }}/River-Pilot.dmg
+            ${{ env.AUTO_RELEASE_DIR }}/River-Pilot-macOS.zip
+            ${{ env.AUTO_RELEASE_DIR }}/river-pilot-daemon-linux-*.tar.gz
+            ${{ env.AUTO_RELEASE_DIR }}/river-pilot-daemon-linux-*.tar.gz.sig
+            ${{ env.AUTO_RELEASE_DIR }}/river-pilot-installer-linux-*
+            ${{ env.AUTO_RELEASE_DIR }}/River-Pilot-linux-desktop-*.tar.gz
+            ${{ env.AUTO_RELEASE_DIR }}/River-Pilot-linux-desktop-*.tar.gz.sig
+            ${{ env.AUTO_RELEASE_DIR }}/River-Pilot-windows-*
+            ${{ env.AUTO_RELEASE_DIR }}/latest.json
+            ${{ env.AUTO_RELEASE_DIR }}/SHA256SUMS
+            ${{ env.AUTO_RELEASE_DIR }}/SHA256SUMS.sig
+            ${{ env.AUTO_RELEASE_DIR }}/notarization.json
+            ${{ env.AUTO_RELEASE_DIR }}/notarization-dmg.json
+            ${{ env.AUTO_RELEASE_DIR }}/notes.md
+            ${{ runner.temp }}/river-pilot-build-release.json
+          if-no-files-found: ignore
+          retention-days: 14
+          compression-level: 0
+
+      - name: Remove release credentials
+        if: always() && env.RELEASE_MODE != 'unsigned'
+        run: |
+          for keychain in "${SIGNING_KEYCHAIN:-}" "$RUNNER_TEMP"/river-pilot-release.*/signing.keychain-db; do
+            if [ -n "$keychain" ] && [ -f "$keychain" ]; then
+              security delete-keychain "$keychain" || true
+            fi
+          done

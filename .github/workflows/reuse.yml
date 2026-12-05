@@ -1,0 +1,40 @@
+name: REUSE
+
+# `reuse lint`: every file has a copyright holder and a license, from
+# REUSE.toml, and every license used has its text in LICENSES/
+# (https://reuse.software/spec-3.3/). Action pins are full-length commit SHAs;
+# the tool is pinned by version.
+
+on:
+  pull_request:
+  # The merge queue's check of pull requests on top of main, under the same
+  # check name.
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reuse-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  reuse:
+    name: REUSE lint
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: reuse lint
+        run: |
+          python3 -m venv "$RUNNER_TEMP/reuse"
+          "$RUNNER_TEMP/reuse/bin/pip" install --disable-pip-version-check --quiet reuse==6.3.0
+          "$RUNNER_TEMP/reuse/bin/reuse" lint

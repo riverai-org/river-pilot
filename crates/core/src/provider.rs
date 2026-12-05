@@ -1,0 +1,846 @@
+//! Providers, where models run and how River Pilot talks to them, and the presets
+//! that create them. A model is a provider and the model id that provider
+//! serves, written `<provider>/<model>`; nothing is inferred from a model's
+//! name. One deliberate exception: which models Tab suggestions offer
+//! (`crate::next_message::fast_model`) is decided by name, the fast model
+//! families the maintainer chose; a stale or unknown name is simply not
+//! offered.
+//!
+//! A preset is data: one file in `presets/` naming the providers it creates
+//! and how the user connects them (a key, a sign-in, nothing for a local
+//! server, or a URL of their own).
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::LazyLock,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use river_pilot_harness::{AuthScheme, Credential, Dialect, Endpoint};
+use serde::{Deserialize, Serialize};
+
+/// One place models run.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Provider {
+    /// The first part of its models' references: lowercase letters, digits
+    /// and `-`, unique among the providers.
+    pub id: String,
+    /// What Settings and the model picker call it.
+    #[serde(default)]
+    pub name: String,
+    /// The preset that created it, for Settings.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preset: String,
+    pub api: Api,
+    pub base_url: String,
+    #[serde(default)]
+    pub auth: AuthScheme,
+    #[serde(default = "no_credential")]
+    pub credential: Credential,
+    #[serde(default)]
+    pub dialect: Dialect,
+    /// Dialects for the models its listing names with another `owned_by`,
+    /// for a server that relays several vendors on one wire API.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub owner_dialects: BTreeMap<String, Dialect>,
+    #[serde(default, skip_serializing_if = "ModelSource::is_default")]
+    pub models: ModelSource,
+}
+
+fn no_credential() -> Credential {
+    Credential::None
+}
+
+/// The wire API a provider speaks.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Api {
+    /// `POST /responses`.
+    Responses,
+    /// `POST /messages`.
+    Messages,
+    /// `POST /interactions`.
+    Interactions,
+    /// `POST /chat/completions`.
+    Chat,
+}
+
+impl Api {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Responses => "Responses",
+            Self::Messages => "Messages",
+            Self::Interactions => "Interactions",
+            Self::Chat => "Chat Completions",
+        }
+    }
+}
+
+/// Which models a provider offers.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct ModelSource {
+    /// An OpenAI-shaped `GET` listing (`data[]` with `id` and `owned_by`)
+    /// to read instead of the wire API's own, with the provider's
+    /// credential.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Keep only the listed models with one of these owners.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub owned_by: Vec<String>,
+    /// Drop the listed models with one of these owners.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub except_owned_by: Vec<String>,
+    /// Keep only the models whose id starts with one of these.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefixes: Vec<String>,
+    /// Models the provider serves without listing them. With no `url`, the
+    /// provider is not asked for a listing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fixed: Vec<String>,
+}
+
+impl ModelSource {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether a listing entry is one of this provider's models.
+    pub fn keeps(&self, id: &str, owned_by: Option<&str>) -> bool {
+        let owner = owned_by.unwrap_or_default();
+        (self.owned_by.is_empty() || self.owned_by.iter().any(|kept| kept == owner))
+            && !self.except_owned_by.iter().any(|dropped| dropped == owner)
+            && (self.prefixes.is_empty()
+                || self
+                    .prefixes
+                    .iter()
+                    .any(|prefix| id.starts_with(prefix.as_str())))
+    }
+
+    /// Whether the provider is asked for a listing at all.
+    pub fn listed(&self) -> bool {
+        self.url.is_some() || self.fixed.is_empty()
+    }
+}
+
+impl Provider {
+    /// A provider with no preset and the default dialect.
+    pub fn new(id: &str, api: Api, base_url: impl Into<String>, credential: Credential) -> Self {
+        Self {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            preset: String::new(),
+            api,
+            base_url: base_url.into(),
+            auth: AuthScheme::default(),
+            credential,
+            dialect: Dialect::default(),
+            owner_dialects: BTreeMap::new(),
+            models: ModelSource::default(),
+        }
+    }
+
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            base_url: self.base_url.clone(),
+            auth: self.auth,
+            credential: self.credential.clone(),
+        }
+    }
+
+    /// What Settings and the model picker call it.
+    pub fn display_name(&self) -> &str {
+        if self.name.is_empty() {
+            &self.id
+        } else {
+            &self.name
+        }
+    }
+
+    /// The dialect for `model`, which the listing names with `owned_by`,
+    /// with an unset reasoning scope filled in: the provider's id, or the id
+    /// and the owner for an owner's own dialect. The preset that made the
+    /// provider adds what it keeps out of saved dialects
+    /// (`Preset::chat_cache_key`, `Preset::progress_keepalive_owners`), and
+    /// gives a model it names its own efforts (`Preset::model_efforts`) where
+    /// the provider takes any.
+    pub fn dialect_for(&self, model: &str, owned_by: Option<&str>) -> Dialect {
+        let (mut dialect, scope) = match owned_by.and_then(|owner| {
+            self.owner_dialects
+                .get(owner)
+                .map(|dialect| (dialect, owner))
+        }) {
+            Some((dialect, owner)) => (dialect.clone(), format!("{}:{owner}", self.id)),
+            None => (self.dialect.clone(), self.id.clone()),
+        };
+        if dialect.reasoning_scope.is_empty() {
+            dialect.reasoning_scope = scope;
+        }
+        let preset = preset(&self.preset);
+        if preset.is_some_and(|preset| preset.chat_cache_key) {
+            dialect.chat_cache_key = true;
+        }
+        if let Some(preset) = preset
+            && !preset.progress_keepalive_owners.is_empty()
+        {
+            let listed = |owner: &str| {
+                preset
+                    .progress_keepalive_owners
+                    .iter()
+                    .any(|kept| kept == owner)
+            };
+            let matched = match owned_by {
+                Some(owner) => listed(owner),
+                None => {
+                    !self.models.owned_by.is_empty()
+                        && self.models.owned_by.iter().all(|owner| listed(owner))
+                }
+            };
+            if matched {
+                dialect.progress_keepalives = true;
+            }
+        }
+        if let Some(efforts) = preset.and_then(|preset| preset.model_efforts.get(model))
+            && !dialect.efforts.is_empty()
+        {
+            dialect.efforts.clone_from(efforts);
+        }
+        dialect
+    }
+
+    /// The account a `session:` credential names.
+    pub fn account(&self) -> Option<&str> {
+        match &self.credential {
+            Credential::Session(account) => Some(account),
+            _ => None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            valid_id(&self.id),
+            "providers: {:?} is not a valid provider id; use lowercase letters, digits and `-`",
+            self.id
+        );
+        let url = reqwest::Url::parse(&self.base_url)
+            .with_context(|| format!("providers.{}.baseUrl is not a URL", self.id))?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https"),
+            "providers.{}.baseUrl must be an http or https URL",
+            self.id
+        );
+        for dialect in std::iter::once(&self.dialect).chain(self.owner_dialects.values()) {
+            ensure!(
+                !river_pilot_harness::item::ReasoningSource::reserved(&dialect.reasoning_scope),
+                "providers.{}: reasoningScope {:?} is reserved for its wire API",
+                self.id,
+                dialect.reasoning_scope
+            );
+        }
+        if let Some(listing) = &self.models.url {
+            let url = reqwest::Url::parse(listing)
+                .with_context(|| format!("providers.{}.models.url is not a URL", self.id))?;
+            ensure!(
+                matches!(url.scheme(), "http" | "https"),
+                "providers.{}.models.url must be an http or https URL",
+                self.id
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A provider id or sign-in account name: lowercase letters, digits and
+/// `-`, not starting with `-`.
+///
+/// Kept under the no-artificial-limits rule (confirmed by the maintainer,
+/// 2026-11-24): account names become file names and provider ids part of every
+/// model reference, so 64 characters keeps them short.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// Checks a provider list: each provider, and no id twice.
+pub fn validate(providers: &[Provider]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for provider in providers {
+        provider.validate()?;
+        ensure!(
+            seen.insert(provider.id.as_str()),
+            "providers: {:?} appears more than once",
+            provider.id
+        );
+    }
+    Ok(())
+}
+
+/// The provider each provider reads as, by id: the first of `providers`
+/// from the same preset on the same `session:` account, so the providers
+/// one sign-in adds (one per wire API) read as one in Settings and the
+/// model picker, under the first one's name. A provider of no preset, or
+/// on a key, reads as itself: a key preset adds one provider at a time.
+pub fn group_leads(providers: &[Provider]) -> HashMap<&str, &Provider> {
+    let mut leads: HashMap<(&str, &str), &Provider> = HashMap::new();
+    providers
+        .iter()
+        .map(|provider| {
+            let lead = match provider.account() {
+                Some(account) if !provider.preset.is_empty() => *leads
+                    .entry((provider.preset.as_str(), account))
+                    .or_insert(provider),
+                _ => provider,
+            };
+            (provider.id.as_str(), lead)
+        })
+        .collect()
+}
+
+/// A model reference split into its provider and the model id that
+/// provider serves; `None` when it names no configured provider.
+pub fn split<'a, 'b>(
+    providers: &'a [Provider],
+    reference: &'b str,
+) -> Option<(&'a Provider, &'b str)> {
+    let (id, model) = reference.split_once('/')?;
+    let provider = providers.iter().find(|provider| provider.id == id)?;
+    (!model.is_empty()).then_some((provider, model))
+}
+
+/// How a user connects a preset's providers.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Connect {
+    /// An API key: stored, or read from an environment variable or file.
+    Key,
+    /// A sign-in driver's account (`sign_in`).
+    SignIn,
+    /// A server on this machine that needs no key.
+    Local,
+    /// A server of the user's own: its base URL, and a key if it needs one.
+    Custom,
+}
+
+/// What a sign-in preset's service gives an account that signs up, as the
+/// first-run setup promotes it: a short label, a headline and a line.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Offer {
+    pub badge: String,
+    pub title: String,
+    pub text: String,
+    /// The colours of its picture's ground, a diagonal gradient's stops,
+    /// from the service's own brand, drawn as they are; unset, the theme's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ground: Vec<String>,
+    /// Its ground in light mode, where it differs; unset, `ground`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ground_light: Vec<String>,
+    /// Its mark's colours on its light-mode ground; unset, `mark`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mark_light: Vec<String>,
+    /// The colours its mark is drawn in there, a gradient's stops from top
+    /// to bottom, and its pattern in the corner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mark: Vec<String>,
+    /// What its service connects to, as setup's line says it ("Use … to
+    /// connect to …"); unset, models.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub serves: String,
+    /// The offer card's button, in place of "Sign in to" its name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cta: String,
+    /// The slide's own heading under its picture, where the picture already
+    /// shows the title; unset, the title.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tagline: String,
+    /// Its picture's display type, a line each: the first large, the rest
+    /// under it. Unset, the title.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub headline: Vec<String>,
+    /// The models an account gets there, by name, as the offer shows them;
+    /// `free` marks those the offer gives at no cost.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<OfferModel>,
+    /// Its service's logo, its mark with its name, for the picture's top:
+    /// one SVG path in the text's colour. Unset, the preset's icon and name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<Logo>,
+    /// Where its service says whether the offer shows now
+    /// (`crate::launch_offer`), so it can be switched off after a build
+    /// ships: setup promotes it only while that says it does. Unset, the
+    /// offer always shows.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// What setup's card says while its service says the offer is off, or
+    /// has not said yet: the same sign-in in the same colours, with these
+    /// words and no badge. Unset, setup shows the sign-in as a plain button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off: Option<OfferOff>,
+}
+
+/// An offer's card without the offer (`Offer::off`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OfferOff {
+    pub title: String,
+    pub text: String,
+}
+
+/// A model an offer names.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OfferModel {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free: bool,
+}
+
+/// A logo drawn as one SVG path: its `d`, and the `viewBox` it fills.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Logo {
+    pub view_box: String,
+    pub path: String,
+}
+
+/// A way to add providers, offered in Settings.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Preset {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub connect: Connect,
+    /// Where to get a key, for a key preset.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub key_url: String,
+    /// The sign-in account its providers use, for a sign-in preset.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sign_in: String,
+    /// The OAuth sign-in the preset adds as `[signIns.<signIn>]`; the
+    /// ChatGPT sign-in is built in and needs none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<crate::oauth::SignInConfig>,
+    /// Part of the configuration River Pilot starts with once it is set up: a key
+    /// preset's providers when the environment sets their keys, a sign-in
+    /// preset's when its account is signed in (`defaults_where`).
+    #[serde(default)]
+    pub default: bool,
+    /// The model to start with on its providers, an id one of them serves:
+    /// the default model when no configured provider serves the one set
+    /// (`crate::providers::Catalog::served_default`). Unset, the first chat
+    /// model its provider lists.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recommended_model: String,
+    /// Offered at first run, beside using your own providers: signing in to it
+    /// sets it up.
+    #[serde(default)]
+    pub first_run: bool,
+    /// Where Settings lists it, lowest first.
+    #[serde(default)]
+    pub order: u32,
+    /// Offered as an experiment, which Settings says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub experimental: bool,
+    /// What to know before using it, shown wherever it is set up, with a
+    /// link to `notice_url` when there is one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notice: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notice_url: String,
+    /// What its service gives an account that signs up, in its own words,
+    /// which the first-run setup promotes beside signing in to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<Offer>,
+    /// The logo Settings shows beside its name, its owner's mark: the `d` of
+    /// one SVG path on a 24×24 grid (`path_data`), drawn in the text's color.
+    /// Every preset has one but the custom one, which Settings draws as a
+    /// server; a provider no preset made shows its name's first letter.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    /// The data sharing its service may offer a signed-in account
+    /// (`crate::sharing`), for a sign-in preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharing: Option<Sharing>,
+    /// Current rolling usage limit percentages and reset times its service
+    /// reports for signed-in accounts (`crate::provider_limits`), for a
+    /// sign-in preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Limits>,
+    /// Its providers send `prompt_cache_key` on Chat Completions
+    /// (`Dialect::chat_cache_key`), for a service that keeps a conversation
+    /// on the replica holding its prompt cache by that field. Here rather
+    /// than in its providers' dialect, which Settings saves with each
+    /// provider: an older build refuses a dialect key it does not know, and
+    /// a provider saved before the preset set it gets it too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_cache_key: bool,
+    /// The reasoning efforts a model its providers serve takes, by model
+    /// id, lowest first, where they differ from its provider's
+    /// (`Dialect::efforts`): a model that thinks at a level the provider's
+    /// other models do not. They take the provider's place only where the
+    /// provider takes efforts at all, so one set to take none still sends
+    /// none. Here rather than in its providers' dialect, as
+    /// `chat_cache_key` is, so a provider saved before a model was named
+    /// gets it too, and a configuration this build saves still loads in an
+    /// older one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_efforts: BTreeMap<String, Vec<String>>,
+    /// Model `owned_by` values whose Responses streams send SSE comment
+    /// keepalives to signal forward progress (`Dialect::progress_keepalives`).
+    /// Kept on the preset rather than in saved dialects, as `chat_cache_key`
+    /// is, so saved configurations remain compatible with older builds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub progress_keepalive_owners: Vec<String>,
+    pub providers: Vec<Provider>,
+}
+
+/// Where a sign-in preset's service says what data it would like its
+/// signed-in accounts to share and keeps each account's answer
+/// (`crate::sharing`): `GET` reads the offer, worded by the service, and
+/// `PUT` turns it on or off, both with the account's session.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Sharing {
+    pub url: String,
+}
+
+/// Where a sign-in preset's service reports current usage limit percentages
+/// and reset times (`crate::provider_limits`): `GET` reads them with the
+/// account's session.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Limits {
+    pub url: String,
+}
+
+/// Checks that `icon` is the `d` of one SVG path on the 24×24 grid an icon
+/// is drawn on, and nothing else: it starts with a moveto, gives each command
+/// it names whole sets of finite numbers (an arc's flags `0` or `1`), at
+/// least one but for a closepath, separated by spaces and at most one comma
+/// between two numbers, and moves or draws to no point outside the grid.
+/// Empty is no icon.
+fn path_data(icon: &str) -> Result<()> {
+    /// How far a point may stray outside the grid: what rounding leaves.
+    const SLACK: f64 = 0.01;
+    let bytes = icon.as_bytes();
+    let mut at = 0;
+    let space = |at: &mut usize| {
+        while bytes
+            .get(*at)
+            .is_some_and(|byte| b" \t\r\n\x0c".contains(byte))
+        {
+            *at += 1;
+        }
+    };
+    let mut command = None::<u8>;
+    // A command named that has had no whole set of numbers yet.
+    let mut waiting = false;
+    // Whether a number came last: only a number may stand before a comma.
+    let mut after_number = false;
+    let (mut x, mut y, mut start_x, mut start_y) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let mut numbers = Vec::with_capacity(7);
+    let named = |command: Option<u8>| command.map_or('?', char::from);
+    loop {
+        space(&mut at);
+        let Some(&next) = bytes.get(at) else { break };
+        if next == b',' {
+            at += 1;
+            space(&mut at);
+            ensure!(
+                after_number
+                    && bytes
+                        .get(at)
+                        .is_some_and(|byte| !byte.is_ascii_alphabetic() && *byte != b','),
+                "a comma stands only between two numbers, at byte {at}"
+            );
+            after_number = false;
+            continue;
+        }
+        if next.is_ascii_alphabetic() {
+            ensure!(
+                numbers.is_empty() && !waiting,
+                "{} takes more numbers before {:?}",
+                named(command),
+                char::from(next)
+            );
+            ensure!(
+                b"MmLlHhVvCcSsQqTtAaZz".contains(&next),
+                "{:?} is no path command",
+                char::from(next)
+            );
+            ensure!(
+                command.is_some() || next.eq_ignore_ascii_case(&b'm'),
+                "a path starts with a moveto"
+            );
+            command = Some(next);
+            at += 1;
+            after_number = false;
+            waiting = !next.eq_ignore_ascii_case(&b'z');
+            if !waiting {
+                (x, y) = (start_x, start_y);
+            }
+            continue;
+        }
+        let Some(current) = command else {
+            bail!("a path starts with a moveto")
+        };
+        let arity = match current.to_ascii_lowercase() {
+            b'z' => bail!("z takes no numbers"),
+            b'h' | b'v' => 1,
+            b'm' | b'l' | b't' => 2,
+            b's' | b'q' => 4,
+            b'c' => 6,
+            _ => 7,
+        };
+        // An arc's flags are one digit each, which may run into what follows.
+        let flag = current.eq_ignore_ascii_case(&b'a') && matches!(numbers.len(), 3 | 4);
+        let begin = at;
+        if flag {
+            ensure!(
+                matches!(next, b'0' | b'1'),
+                "an arc's flags are 0 or 1, at byte {begin}"
+            );
+            at += 1;
+        } else {
+            if matches!(bytes.get(at), Some(b'+' | b'-')) {
+                at += 1;
+            }
+            let digits = |at: &mut usize| {
+                let from = *at;
+                while bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+                    *at += 1;
+                }
+                *at > from
+            };
+            let whole = digits(&mut at);
+            let fraction = bytes.get(at) == Some(&b'.') && {
+                at += 1;
+                digits(&mut at)
+            };
+            ensure!(whole || fraction, "a number is wanted at byte {begin}");
+            if matches!(bytes.get(at), Some(b'e' | b'E')) {
+                at += 1;
+                if matches!(bytes.get(at), Some(b'+' | b'-')) {
+                    at += 1;
+                }
+                ensure!(digits(&mut at), "an exponent is wanted at byte {at}");
+            }
+        }
+        let text = &icon[begin..at];
+        let number: f64 = text.parse().context("a number")?;
+        ensure!(number.is_finite(), "{text} is out of range");
+        numbers.push(number);
+        after_number = true;
+        if numbers.len() < arity {
+            continue;
+        }
+        waiting = false;
+        let relative = current.is_ascii_lowercase();
+        let (base_x, base_y) = if relative { (x, y) } else { (0.0, 0.0) };
+        (x, y) = match current.to_ascii_lowercase() {
+            b'h' => (base_x + numbers[0], y),
+            b'v' => (x, base_y + numbers[0]),
+            _ => (base_x + numbers[arity - 2], base_y + numbers[arity - 1]),
+        };
+        ensure!(
+            (-SLACK..=24.0 + SLACK).contains(&x) && (-SLACK..=24.0 + SLACK).contains(&y),
+            "the point ({x}, {y}) is outside the 24×24 grid"
+        );
+        if current.eq_ignore_ascii_case(&b'm') {
+            (start_x, start_y) = (x, y);
+            // The numbers after a moveto's first pair draw lines.
+            command = Some(if relative { b'l' } else { b'L' });
+        }
+        numbers.clear();
+    }
+    ensure!(
+        numbers.is_empty() && !waiting,
+        "{} takes more numbers",
+        named(command)
+    );
+    Ok(())
+}
+
+/// Every preset file in `presets/`, by file stem (`build.rs`).
+const FILES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/presets.rs"));
+
+pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
+    let mut preset: Preset =
+        toml::from_str(text).with_context(|| format!("presets/{file}.toml"))?;
+    ensure!(
+        preset.id == file,
+        "presets/{file}.toml: its id must be {file:?}"
+    );
+    ensure!(
+        !preset.providers.is_empty(),
+        "presets/{file}.toml creates no provider"
+    );
+    if preset.connect == Connect::SignIn && preset.sign_in.is_empty() {
+        bail!("presets/{file}.toml: a sign-in preset names its driver in signIn");
+    }
+    ensure!(
+        !preset.first_run || preset.connect == Connect::SignIn,
+        "presets/{file}.toml: only a sign-in preset is offered at first run"
+    );
+    match &preset.oauth {
+        Some(oauth) => oauth
+            .validate(&preset.sign_in)
+            .with_context(|| format!("presets/{file}.toml"))?,
+        None => ensure!(
+            preset.connect != Connect::SignIn || preset.sign_in == crate::oauth::CHATGPT,
+            "presets/{file}.toml: a sign-in preset other than ChatGPT describes its sign-in in [oauth]"
+        ),
+    }
+    path_data(&preset.icon).with_context(|| {
+        format!("presets/{file}.toml: icon is the d of one SVG path on a 24×24 grid")
+    })?;
+    if !preset.notice_url.is_empty() {
+        let url = reqwest::Url::parse(&preset.notice_url)
+            .with_context(|| format!("presets/{file}.toml: noticeUrl is not a URL"))?;
+        ensure!(
+            url.scheme() == "https",
+            "presets/{file}.toml: noticeUrl must be https"
+        );
+    }
+    if let Some(sharing) = &preset.sharing {
+        ensure!(
+            preset.connect == Connect::SignIn && preset.oauth.is_some(),
+            "presets/{file}.toml: only a preset that signs in through [oauth] offers data sharing"
+        );
+        let url = reqwest::Url::parse(&sharing.url)
+            .with_context(|| format!("presets/{file}.toml: sharing.url is not a URL"))?;
+        ensure!(
+            url.scheme() == "https",
+            "presets/{file}.toml: sharing.url must be https"
+        );
+    }
+    if let Some(offer) = preset.offer.as_ref().filter(|offer| !offer.url.is_empty()) {
+        let url = reqwest::Url::parse(&offer.url)
+            .with_context(|| format!("presets/{file}.toml: offer.url is not a URL"))?;
+        ensure!(
+            url.scheme() == "https",
+            "presets/{file}.toml: offer.url must be https"
+        );
+    }
+    if let Some(limits) = &preset.limits {
+        ensure!(
+            preset.connect == Connect::SignIn && preset.oauth.is_some(),
+            "presets/{file}.toml: only a preset that signs in through [oauth] reports usage limits"
+        );
+        let url = reqwest::Url::parse(&limits.url)
+            .with_context(|| format!("presets/{file}.toml: limits.url is not a URL"))?;
+        ensure!(
+            url.scheme() == "https",
+            "presets/{file}.toml: limits.url must be https"
+        );
+    }
+    for provider in &mut preset.providers {
+        provider.preset = preset.id.clone();
+    }
+    validate(&preset.providers).with_context(|| format!("presets/{file}.toml"))?;
+    Ok(preset)
+}
+
+/// Parses and merges base presets with extension-module presets (an extension
+/// preset with the same `id` overrides the base entry; new `id`s are added).
+pub fn parse_and_merge_presets(
+    base: &[(&str, &str)],
+    extras: &[(&str, &str)],
+) -> Result<Vec<Preset>> {
+    let mut by_id: BTreeMap<String, Preset> = BTreeMap::new();
+    for (file, text) in base.iter().chain(extras.iter()) {
+        let preset = parse(file, text)?;
+        by_id.insert(preset.id.clone(), preset);
+    }
+    let mut presets: Vec<Preset> = by_id.into_values().collect();
+    presets.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+    Ok(presets)
+}
+
+static PRESETS: LazyLock<Vec<Preset>> = LazyLock::new(|| {
+    let extras = crate::modules::registered_presets();
+    parse_and_merge_presets(FILES, &extras).expect("a preset compiled into River Pilot parses")
+});
+
+/// Every preset, in Settings' order.
+pub fn presets() -> &'static [Preset] {
+    &PRESETS
+}
+
+pub fn preset(id: &str) -> Option<&'static Preset> {
+    presets().iter().find(|preset| preset.id == id)
+}
+
+/// The providers River Pilot starts with before it knows any account: those of
+/// the default presets whose keys the environment sets (`defaults_where`).
+pub fn defaults() -> Vec<Provider> {
+    defaults_where(|provider| set_up(provider, env_set, |_| false))
+}
+
+/// The providers of the default presets, in Settings' order, whose every
+/// provider `set_up` says is set up: nothing that still needs a key or a
+/// sign-in. Everything else is added in Settings.
+pub fn defaults_where(set_up: impl Fn(&Provider) -> bool) -> Vec<Provider> {
+    presets()
+        .iter()
+        .filter(|preset| preset.default && preset.providers.iter().all(&set_up))
+        .flat_map(|preset| preset.providers.iter().cloned())
+        .collect()
+}
+
+/// Whether `provider` can be used without the user doing anything more: a
+/// key from an environment variable `env` says is set, an account
+/// `signed_in` says is signed in, or any other credential, which the user
+/// gave.
+pub fn set_up(
+    provider: &Provider,
+    env: impl Fn(&str) -> bool,
+    signed_in: impl Fn(&str) -> bool,
+) -> bool {
+    match &provider.credential {
+        Credential::Env(name) => env(name),
+        Credential::Session(account) => signed_in(account),
+        Credential::None | Credential::File(_) | Credential::Token(_) => true,
+    }
+}
+
+/// Whether the environment that launched River Pilot sets `name`, not empty.
+pub fn env_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+/// Where a configuration's providers came from, which decides how they are
+/// settled against what is set up here (`settle`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    /// Given whole, as a test or a caller builds them: kept as they are.
+    #[default]
+    Given,
+    /// The config file names none: the defaults, worked out afresh.
+    Defaults,
+    /// The config file's own list: kept as it is.
+    Saved,
+}
+
+/// Settles a configuration's providers against what is set up here, as
+/// `set_up` says. With none saved (`Source::Defaults`) they are the
+/// default presets' that are set up, so a ChatGPT account signed in by a
+/// build that started everyone with ChatGPT keeps it. A list the file
+/// saves, or a caller gives, is kept as it is: nothing tells a row earlier
+/// builds saved unasked from one the user added the same way.
+pub fn settle(providers: &mut Vec<Provider>, source: Source, set_up: impl Fn(&Provider) -> bool) {
+    if source == Source::Defaults {
+        *providers = defaults_where(set_up);
+    }
+}
+
+#[cfg(test)]
+#[path = "provider_tests.rs"]
+pub(crate) mod tests;

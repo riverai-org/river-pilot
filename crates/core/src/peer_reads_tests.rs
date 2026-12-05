@@ -1,0 +1,542 @@
+use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
+
+use anyhow::Result;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    action::Actor,
+    app::{Core, Events, Install, NoopPlatform, State},
+    config::Config,
+    model::Workspace,
+    peers::Peer,
+    session::{Request, handle, handle_in},
+    store::Store,
+};
+
+struct Silent;
+
+impl Events for Silent {
+    fn emit(&self, _: &str, _: Value) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn core(root: &Path) -> Result<Core> {
+    let state = State::new(
+        Install {
+            root: root.to_path_buf(),
+            resource_dir: root.to_path_buf(),
+            system_config_dir: root.to_path_buf(),
+            version: "test".into(),
+        },
+        Store::open(root)?,
+        Config::default(),
+        None,
+    )?;
+    Ok(Core::new(
+        Arc::new(state),
+        Arc::new(Silent),
+        Arc::new(NoopPlatform),
+    ))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Link {
+    Up,
+    Offline,
+    Hangs,
+    Unregistered,
+}
+
+/// The hub's end of a link to `owner`: each request runs on the owner's
+/// daemon as a linked peer's would.
+struct Session {
+    owner: Core,
+    hub: String,
+    link: Link,
+}
+
+impl crate::peers::Session for Session {
+    fn request(
+        &self,
+        request: Request,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+        Box::pin(async move {
+            if self.link == Link::Hangs {
+                std::future::pending::<()>().await;
+            }
+            handle_in(&self.owner, Actor::Peer(self.hub.clone()), request, None).await
+        })
+    }
+
+    fn connected(&self) -> bool {
+        self.link != Link::Offline
+    }
+
+    fn state(&self) -> Value {
+        json!({})
+    }
+}
+
+struct Hosts {
+    _roots: [tempfile::TempDir; 3],
+    hub: Core,
+    vm: Core,
+    thread: String,
+    plan: Value,
+    cwd: String,
+}
+
+/// A hub linked to `vm-ada`, which owns a thread with a plan and a
+/// document in its workspace; the hub holds the thread as a replica.
+fn hosts(link: Link) -> Result<Hosts> {
+    let hub_root = tempfile::tempdir()?;
+    let vm_root = tempfile::tempdir()?;
+    let workspace = tempfile::tempdir()?;
+    let hub = core(hub_root.path())?;
+    let vm = core(vm_root.path())?;
+    let cwd = workspace.path().to_string_lossy().into_owned();
+    fs_err::write(workspace.path().join("NOTES.md"), "# On the VM\n")?;
+    let thread = Uuid::new_v4().to_string();
+    let plan = {
+        let mut store = vm.state.store.lock();
+        store.create(
+            &thread,
+            "River Pilot sharing plan",
+            Workspace {
+                cwd: cwd.clone(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        store.create_plan(
+            &thread,
+            json!({"name":"Share threads","overview":"Two hosts","plan":"Forward reads"}),
+        )?
+    };
+    let replica = vm.state.store.lock().thread(&thread)?;
+    hub.state.store.lock().replica_put_thread(&replica)?;
+    if link != Link::Unregistered {
+        link_to(&hub, &vm, "vm-ada", link)?;
+    }
+    Ok(Hosts {
+        _roots: [hub_root, vm_root, workspace],
+        hub,
+        vm,
+        thread,
+        plan,
+        cwd,
+    })
+}
+
+fn link_to(hub: &Core, owner: &Core, name: &str, link: Link) -> Result<()> {
+    let host = owner.state.store.lock().host.clone();
+    let hub_host = hub.state.store.lock().host.clone();
+    hub.state.peers.register(Arc::new(Peer::new(
+        host,
+        name.into(),
+        Arc::new(Session {
+            owner: owner.clone(),
+            hub: hub_host,
+            link,
+        }),
+    )))
+}
+
+async fn workflow(core: &Core, thread: &str, operation: &str, input: Value) -> Result<Value> {
+    handle(
+        core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: thread.into(),
+            operation: operation.into(),
+            input: Some(input),
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hub_lists_peer_plan_summaries_only_when_asked_and_reads_the_body_by_id() -> Result<()>
+{
+    let hosts = hosts(Link::Up)?;
+    let id = hosts.plan["id"].as_str().unwrap();
+
+    let index = workflow(&hosts.hub, "", "plans", json!({"summaries": true})).await?;
+    assert!(index.get("threads").is_none() && index.get("warps").is_none());
+    let listed = &index["plans"][0];
+    assert_eq!(listed["id"], id);
+    assert_eq!(listed["title"], "Share threads");
+    assert!(listed.get("text").is_none(), "{listed}");
+    assert!(!index.to_string().contains("Forward reads"));
+
+    let older_window = workflow(&hosts.hub, "", "plans", json!({})).await?;
+    assert_eq!(older_window["plans"][0]["text"], "Forward reads");
+
+    let plan = workflow(&hosts.hub, "", "plan", json!({"id": id})).await?;
+    assert_eq!(plan["text"], "Forward reads");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hub_opens_and_edits_a_peer_threads_plan_and_document() -> Result<()> {
+    let hosts = hosts(Link::Up)?;
+    let id = hosts.plan["id"].as_str().unwrap();
+    assert!(
+        hosts.hub.state.reader.lock().plan(id)?.is_null(),
+        "the hub holds no copy of the plan"
+    );
+
+    let plan = workflow(&hosts.hub, "", "plan", json!({"id": id})).await?;
+    assert_eq!(plan["title"], "Share threads");
+    assert_eq!(plan["threadId"], hosts.thread.as_str());
+
+    let index = workflow(&hosts.hub, "", "plans", json!({})).await?;
+    assert_eq!(index["unreachable"], json!([]));
+    let listed: Vec<&str> = index["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|plan| plan["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, [id]);
+
+    let revision = plan["revision"].as_u64().unwrap();
+    workflow(
+        &hosts.hub,
+        &hosts.thread,
+        "update_plan",
+        json!({"id": id, "revision": revision, "name": "Share every thread"}),
+    )
+    .await?;
+    assert_eq!(
+        hosts.vm.state.reader.lock().plan(id)?["title"],
+        "Share every thread",
+        "the edit landed on the owner"
+    );
+    let plan = workflow(&hosts.hub, "", "plan", json!({"id": id})).await?;
+    assert_eq!(plan["title"], "Share every thread");
+    let revisions = workflow(&hosts.hub, &hosts.thread, "revisions", json!({"id": id})).await?;
+    assert!(
+        revisions.as_array().is_some_and(|all| all.len() >= 2),
+        "{revisions}"
+    );
+
+    let vm_host = hosts.vm.state.store.lock().host.clone();
+    let document = handle(
+        &hosts.hub,
+        Actor::User,
+        Request::ReadDocument {
+            path: "NOTES.md".into(),
+            cwd: hosts.cwd.clone(),
+            host: Some(vm_host),
+        },
+    )
+    .await?;
+    assert_eq!(document["content"], "# On the VM\n");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_owner_is_named_never_not_found() -> Result<()> {
+    for link in [Link::Offline, Link::Hangs] {
+        let hosts = hosts(link)?;
+        let id = hosts.plan["id"].as_str().unwrap();
+        let started = std::time::Instant::now();
+        let error = crate::peer_reads::plan(&hosts.hub, id, Duration::from_millis(100))
+            .await
+            .expect_err("an unreachable owner is an error");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let message = format!("{error:#}");
+        assert!(message.contains("vm-ada unreachable"), "{message}");
+        assert!(message.starts_with(crate::link::LINK_ERROR), "{message}");
+
+        let index = crate::peer_reads::plans(&hosts.hub, Duration::from_millis(100), false).await?;
+        assert_eq!(index["plans"], json!([]));
+        assert_eq!(index["unreachable"][0]["name"], "vm-ada", "{index:#}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    let hosts = hosts(Link::Offline)?;
+    let id = hosts.plan["id"].as_str().unwrap();
+    let error = workflow(
+        &hosts.hub,
+        &hosts.thread,
+        "update_plan",
+        json!({"id": id, "revision": hosts.plan["revision"], "name": "Lost"}),
+    )
+    .await
+    .expect_err("an edit for an offline owner fails");
+    assert!(
+        format!("{error:#}").contains("vm-ada is offline"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_copy_of_a_moved_threads_plan_defers_to_the_owner() -> Result<()> {
+    let hosts = hosts(Link::Up)?;
+    let id = hosts.plan["id"].as_str().unwrap();
+    let mut stale = hosts.plan.clone();
+    stale["title"] = json!("Left behind");
+    hosts.hub.state.store.lock().conn.execute(
+        "INSERT INTO artifacts(id,thread_id,body) VALUES(?1,?2,?3)",
+        rusqlite::params![id, hosts.thread, stale.to_string()],
+    )?;
+    let plan = workflow(&hosts.hub, "", "plan", json!({"id": id})).await?;
+    assert_eq!(plan["title"], "Share threads");
+    let index = workflow(&hosts.hub, "", "plans", json!({})).await?;
+    let titles: Vec<&str> = index["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|plan| plan["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, ["Share threads"]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_not_yet_linked_after_a_restart_is_named() -> Result<()> {
+    let hosts = hosts(Link::Unregistered)?;
+    let id = hosts.plan["id"].as_str().unwrap();
+    let vm_host = hosts.vm.state.store.lock().host.clone();
+    let error = workflow(&hosts.hub, "", "plan", json!({"id": id}))
+        .await
+        .expect_err("a known owner without a link is not a missing plan");
+    assert!(
+        format!("{error:#}").contains(&format!("{} unreachable", &vm_host[..8])),
+        "{error:#}"
+    );
+    let index = workflow(&hosts.hub, "", "plans", json!({})).await?;
+    assert_eq!(index["unreachable"][0]["name"], &vm_host[..8]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_former_owners_copy_never_stands_in_for_the_owner() -> Result<()> {
+    for link in [Link::Up, Link::Offline] {
+        let hosts = hosts(link)?;
+        let id = hosts.plan["id"].as_str().unwrap();
+        let former_root = tempfile::tempdir()?;
+        let former = core(former_root.path())?;
+        {
+            let mut store = former.state.store.lock();
+            store.replica_put_thread(&hosts.vm.state.store.lock().thread(&hosts.thread)?)?;
+            let mut stale = hosts.plan.clone();
+            stale["title"] = json!("Left behind");
+            store.conn.execute(
+                "INSERT INTO artifacts(id,thread_id,body) VALUES(?1,?2,?3)",
+                rusqlite::params![id, hosts.thread, stale.to_string()],
+            )?;
+        }
+        link_to(&hosts.hub, &former, "mac-mini", Link::Up)?;
+        let index = workflow(&hosts.hub, "", "plans", json!({})).await?;
+        assert!(
+            index["plans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|plan| plan["title"] != "Left behind"),
+            "{index:#}"
+        );
+        let answer = workflow(&hosts.hub, "", "plan", json!({"id": id})).await;
+        match link {
+            Link::Up => assert_eq!(answer?["title"], "Share threads"),
+            _ => {
+                let error = answer.expect_err("the owner is offline");
+                assert!(
+                    format!("{error:#}").contains("vm-ada unreachable"),
+                    "{error:#}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_activity_gives_a_thread_acting_for_the_user_every_active_plan() -> Result<()> {
+    let hosts = hosts(Link::Up)?;
+    let vm_plan = hosts.plan["id"].as_str().unwrap().to_owned();
+    let built = hosts.plan["revision"].as_u64().unwrap();
+    {
+        let mut store = hosts.vm.state.store.lock();
+        store.mark_plan_built(&vm_plan, built, "build-request")?;
+        let revised = store.update_plan(
+            &hosts.thread,
+            json!({"id": vm_plan, "revision": built, "plan": "Forward reads, then writes"}),
+        )?;
+        assert_eq!(
+            revised["builtRevision"], built,
+            "a revision keeps the revision Build started"
+        );
+    }
+    let workspace = || Workspace {
+        cwd: hosts.cwd.clone(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    };
+    let [chief, worker, owner] = ["Chief of Staff", "Worker", "Local owner"].map(|title| {
+        let id = Uuid::new_v4().to_string();
+        hosts
+            .hub
+            .state
+            .store
+            .lock()
+            .create(&id, title, workspace())
+            .map(|_| id)
+    });
+    let (chief, worker, owner) = (chief?, worker?, owner?);
+    let local_plan = {
+        let mut store = hosts.hub.state.store.lock();
+        store.set_delegate(&chief, true)?;
+        for id in [&chief, &worker] {
+            store.event(&json!({"kind":"status","threadId":id,"status":"running","turn":true}))?;
+        }
+        store.create_plan(
+            &owner,
+            json!({"name":"Local plan","overview":"On the hub","plan":"# Local"}),
+        )?
+    };
+    let window = json!({"from":"2000-01-01T00:00:00Z","to":"2100-01-01T00:00:00Z"});
+
+    let report =
+        crate::workflow::execute(&hosts.hub, &chief, "activity", window.clone(), true).await?;
+    let plans = report["plans"]["plans"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let by_id = |id: &str| plans.iter().find(|plan| plan["id"] == id).cloned();
+    let remote = by_id(&vm_plan).expect("the peer's plan is listed");
+    assert_eq!(remote["owner"], "River Pilot sharing plan", "{remote}");
+    assert_eq!(remote["revision"], built + 1);
+    assert_eq!(remote["builtRevision"], built);
+    let local = by_id(local_plan["id"].as_str().unwrap()).expect("the hub's plan is listed");
+    assert_eq!(local["owner"], "Local owner");
+    assert!(local["builtRevision"].is_null());
+
+    let report = crate::workflow::execute(&hosts.hub, &worker, "activity", window, true).await?;
+    assert!(
+        report.get("plans").is_none(),
+        "a thread that does not act for the user gets no plan index: {report}"
+    );
+    let listed = |report: &Value| {
+        report["threads"]
+            .as_array()
+            .expect("threads are listed")
+            .iter()
+            .find(|thread| thread["id"] == worker)
+            .expect("the caller is listed")
+            .clone()
+    };
+    let before = listed(&report);
+    assert!(before.get("instructions").is_none() && before.get("scratchpad").is_none());
+    let seq = before["lastSeq"].as_i64().expect("a transcript cursor");
+    // A message that lands in the transcript moves the cursor; nothing else
+    // about the thread (its title, its use) does.
+    hosts.hub.state.store.lock().event(&json!({
+        "threadId": worker, "kind": "item",
+        "item": {"id": "later", "threadId": worker, "kind": "user", "text": "please summarize"}
+    }))?;
+    let after = listed(
+        &crate::workflow::execute(
+            &hosts.hub,
+            &worker,
+            "activity",
+            json!({"from":"2000-01-01T00:00:00Z","to":"2100-01-01T00:00:00Z"}),
+            true,
+        )
+        .await?,
+    );
+    assert!(after["lastSeq"].as_i64().unwrap() > seq, "{after}");
+    assert_eq!(after["ownHost"], true);
+    assert_eq!(after["conversation"], false);
+
+    // A replica of the VM's thread that was never brought current has no
+    // cursor until it is; a completed one reports its newest item.
+    let replica = |report: &Value| {
+        report["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|thread| thread["id"] == hosts.thread.as_str())
+            .expect("the VM's thread is replicated on the hub")
+            .clone()
+    };
+    let window = json!({"from":"2000-01-01T00:00:00Z","to":"2100-01-01T00:00:00Z"});
+    hosts
+        .hub
+        .state
+        .store
+        .lock()
+        .replica_clear_complete(&hosts.thread)?;
+    let listed = replica(
+        &crate::workflow::execute(&hosts.hub, &worker, "activity", window.clone(), true).await?,
+    );
+    assert_eq!(listed["ownHost"], false);
+    assert!(listed["lastSeq"].is_null(), "{listed}");
+    hosts
+        .hub
+        .state
+        .store
+        .lock()
+        .replica_mark_complete(&hosts.thread)?;
+    let listed =
+        replica(&crate::workflow::execute(&hosts.hub, &worker, "activity", window, true).await?);
+    assert!(listed["lastSeq"].is_i64(), "{listed}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn build_plan_records_the_built_revision_and_request_only_when_it_starts() -> Result<()> {
+    let hosts = hosts(Link::Up)?;
+    let core = &hosts.vm;
+    let plan = hosts.plan["id"].as_str().unwrap();
+    let revision = hosts.plan["revision"].as_u64().unwrap();
+    let error = crate::workflow::execute(
+        core,
+        &hosts.thread,
+        "build_plan",
+        json!({"id": plan, "revision": revision + 1}),
+        false,
+    )
+    .await
+    .expect_err("a stale revision is refused");
+    assert!(format!("{error:#}").contains("changed since"), "{error:#}");
+    let unbuilt = core.state.store.lock().plan(plan)?;
+    assert!(unbuilt.get("builtRevision").is_none(), "{unbuilt}");
+
+    crate::workflow::execute(
+        core,
+        &hosts.thread,
+        "build_plan",
+        json!({"id": plan, "revision": revision}),
+        false,
+    )
+    .await?;
+    let built = core.state.store.lock().plan(plan)?;
+    assert_eq!(built["builtRevision"], revision);
+    assert_eq!(built["revision"], revision, "Build makes no new revision");
+    let request = built["buildRequest"]
+        .as_str()
+        .expect("Build names its request");
+    let mut store = core.state.store.lock();
+    store.event(&json!({"kind":"modelItem","threadId":hosts.thread,"item":{"type":"message","id":request,"role":"user","content":[{"type":"input_text","text":"Implement"}]}}))?;
+    assert_eq!(
+        store.thread(&hosts.thread)?.request_id.as_deref(),
+        Some(request),
+        "once delivered, the owner works on the request the plan names"
+    );
+    Ok(())
+}

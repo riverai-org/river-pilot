@@ -1,0 +1,4 @@
+/* The window with no thread open: the message box, where the conversation's would be. */
+.welcome > .new-thread-bar {
+  margin: 0 auto;
+}

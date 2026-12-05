@@ -1,0 +1,14 @@
+# Any OpenAI-compatible server: its base URL and, if it needs one, a key.
+id = "custom"
+name = "Custom"
+description = "Any OpenAI-compatible API: give its base URL and key."
+connect = "custom"
+order = 1000
+
+[[providers]]
+id = "custom"
+name = "Custom"
+api = "chat"
+baseUrl = "https://example.com/v1"
+auth = "bearer"
+credential = "none"

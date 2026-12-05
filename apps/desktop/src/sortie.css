@@ -1,0 +1,1308 @@
+/*
+ * Sortie's own rules. Its colours are a block in themes.css like any theme's;
+ * these are what make the window read as a console display: titles set as
+ * title cards, labels in condensed capitals inside outlined boxes, readouts
+ * in the window's mono, lines that glow at night, and bars that step along
+ * under the agents at work. Behind the conversation it draws the fleet
+ * (sortie/console.ts).
+ *
+ * The type is the pairing those displays are known for: an extra-bold Mincho
+ * serif, squeezed narrow by scaling as the title cards were, beside
+ * Helvetica Condensed Bold, in capitals for what labels a thing and in upper
+ * and lower case for the window's own words; what is read at length, a reply
+ * and a message, is a Mincho serif squeezed too. No uncondensed face is used.
+ * The serif is Fontworks' Matisse EB where a machine
+ * has it installed (a commercial face: it is named here, never shipped), and
+ * otherwise Times New Roman Bold, which the same cards used for some English
+ * lines; a Mac has the condensed Helvetica. Elsewhere each falls back to the
+ * window's own font. `sortie/face.ts` marks the root once Matisse has loaded.
+ *
+ * Nothing here moves a control or changes what a click does. What moves is
+ * drawn in steps, a few a second, and stops for whoever asked for less motion.
+ */
+@import './sortie/models.css';
+@import './sortie/pages.css';
+@font-face {
+  font-family: 'Sortie Matisse';
+  src:
+    local('MatissePro-EB'), local('FOT-Matisse Pro EB'), local('MatisseProN-EB'),
+    local('FOT-Matisse ProN EB'), local('EVA-Matisse-Classic'), local('EVA-Matisse-Standard');
+  font-weight: 100 900;
+}
+/*
+ * A Mincho face sets a curly quote, a dash and an ellipsis as wide as a
+ * character of its own script, which opens a gap in "you're" and floats the
+ * dots of "…" mid-line. Those marks are taken from Times instead, wherever
+ * either serif is used.
+ */
+@font-face {
+  font-family: 'Sortie Marks';
+  src: local('TimesNewRomanPS-BoldMT'), local('Times New Roman Bold'), local('Times-Bold');
+  font-weight: 100 900;
+  unicode-range: U+2010-2015, U+2018-201F, U+2026, U+2032-2033;
+}
+@font-face {
+  font-family: 'Sortie Label';
+  src:
+    local('HelveticaNeue-CondensedBold'), local('Helvetica Neue Condensed Bold'),
+    local('AvenirNextCondensed-DemiBold'), local('DINCondensed-Bold'), local('Arial Narrow Bold');
+  font-weight: 100 900;
+}
+:root[data-palette='sortie'] {
+  --sortie-display:
+    'Sortie Marks', 'Sortie Matisse', 'Times New Roman', 'Hiragino Mincho ProN', 'Songti SC', serif;
+  --sortie-label:
+    'Sortie Label', 'Helvetica Neue', Helvetica, Arial, -apple-system, BlinkMacSystemFont,
+    sans-serif;
+  /*
+   * The window's own words, a control's, a hint's, a menu's: the labels' condensed face in
+   * upper and lower case. Nothing in the window is set in an uncondensed sans.
+   */
+  --sortie-text: var(--sortie-label);
+  font-family: var(--sortie-text);
+  /*
+   * How far a title is squeezed: its width as a share of the type's own.
+   * Matisse is a wide face and the cards set it at about three fifths; Times
+   * is narrower to begin with.
+   */
+  --sortie-squeeze: 0.74;
+  /* A seam in the chrome: the lines' own green, a little brighter than a divider. */
+  --sortie-rule: color-mix(in srgb, var(--unread) 34%, var(--border));
+  /* What belongs to the Chief of Staff is edged in the accent. */
+  --sortie-command: color-mix(in srgb, var(--accent) 62%, transparent);
+  /*
+   * Red is the alarm: what waits on the user. The list's own colour for that,
+   * its marks and counts, is pointed at it, so a row, a count and the tab's
+   * badge all say it in red, and what is at work keeps yellow to itself.
+   */
+  --sortie-red: #d10f1f;
+  --sortie-asked: #5a2fc9;
+  --sortie-red-ink: #ffffff;
+  --needs-you: var(--sortie-red);
+  --needs-you-mark: var(--sortie-red);
+  /* By day nothing glows: these are the night's. */
+  --sortie-glow: 0 0 0 transparent;
+  --sortie-ink-glow: none;
+}
+:root[data-palette='sortie'][data-sortie-face='matisse'] {
+  --sortie-squeeze: 0.64;
+}
+:root[data-palette='sortie'][data-theme='dark'] {
+  --sortie-red: #ff3d2e;
+  --sortie-asked: #b9a0ff;
+  --sortie-red-ink: #000000;
+  --sortie-glow:
+    0 0 3px color-mix(in srgb, var(--accent) 40%, transparent),
+    0 0 12px color-mix(in srgb, var(--accent) 20%, transparent);
+  --sortie-ink-glow: 0 0 7px color-mix(in srgb, currentColor 38%, transparent);
+}
+
+/*
+ * A warp's colour comes from the console's own: oranges, a signal green, a
+ * yellow, a red, violets and pinks. The swatch is named too, so a tile and the
+ * window it sits in read the same values.
+ */
+:root[data-palette='sortie'],
+.theme-swatch[data-palette='sortie'] {
+  --warp-0: oklch(0.52 0.15 55);
+  --warp-1: oklch(0.5 0.12 165);
+  --warp-2: oklch(0.54 0.12 95);
+  --warp-3: oklch(0.48 0.17 300);
+  --warp-4: oklch(0.52 0.19 5);
+  --warp-5: oklch(0.54 0.13 75);
+  --warp-6: oklch(0.52 0.14 135);
+  --warp-7: oklch(0.5 0.19 27);
+  --warp-8: oklch(0.5 0.2 320);
+  --warp-9: oklch(0.5 0.1 200);
+  --warp-10: oklch(0.52 0.19 345);
+  --warp-11: oklch(0.54 0.16 45);
+  --warp-12: oklch(0.54 0.13 110);
+  --warp-13: oklch(0.46 0.2 285);
+}
+:root[data-palette='sortie'][data-theme='dark'],
+:root[data-theme='dark'] .theme-swatch[data-palette='sortie'] {
+  --warp-0: oklch(0.78 0.16 60);
+  --warp-1: oklch(0.82 0.14 165);
+  --warp-2: oklch(0.87 0.16 95);
+  --warp-3: oklch(0.72 0.17 300);
+  --warp-4: oklch(0.72 0.2 5);
+  --warp-5: oklch(0.8 0.15 75);
+  --warp-6: oklch(0.82 0.17 135);
+  --warp-7: oklch(0.68 0.21 27);
+  --warp-8: oklch(0.7 0.2 320);
+  --warp-9: oklch(0.78 0.12 200);
+  --warp-10: oklch(0.74 0.19 345);
+  --warp-11: oklch(0.78 0.17 45);
+  --warp-12: oklch(0.85 0.15 110);
+  --warp-13: oklch(0.68 0.2 285);
+}
+
+/*
+ * A console's panels are square and its labels sit in boxes with a small
+ * corner. Each component sets its own radius, so one rule that outranks them
+ * all squares the window, also what is added later, and a second gives the
+ * boxes their corner back.
+ */
+:root[data-palette='sortie'] *,
+:root[data-palette='sortie'] *::before,
+:root[data-palette='sortie'] *::after {
+  border-radius: 0 !important;
+}
+:root[data-palette='sortie']
+  :is(
+    button,
+    input,
+    select,
+    textarea,
+    .thread-row,
+    .warp,
+    .bubble,
+    .composer,
+    .modal,
+    .toast,
+    .chief-hint,
+    .decision-dock,
+    .approval-card,
+    .inbox-row,
+    .file-reference,
+    .theme-tile svg,
+    [class*='-menu'],
+    [class*='count'],
+    [class*='priority'],
+    [class*='tag'],
+    [class*='chip'],
+    [class*='tooltip'],
+    [class*='popover']
+  ) {
+  border-radius: 4px !important;
+}
+
+/* The chrome's seams are ruled a little brighter than its dividers. */
+:root[data-palette='sortie'] :is(.title-bar, .workspace-header, .thread-header) {
+  border-bottom-color: var(--sortie-rule);
+}
+:root[data-palette='sortie'] .status-bar {
+  border-top-color: var(--sortie-rule);
+}
+
+/*
+ * Title cards. A title is the serif at its heaviest, squeezed narrow and set
+ * tight. One line of it is scaled about its own start or middle; a heading
+ * in a reply may wrap, so it is laid out wider by the same share and scaled
+ * back to the column.
+ */
+:root[data-palette='sortie']
+  :is(
+    .title-thread h1,
+    .destination-header > h1,
+    .settings-side > h2,
+    .settings-head > h3,
+    .thread-starters > h2,
+    .first-run-start > h2,
+    .how-slide figcaption strong,
+    .chief-hint-text > strong,
+    .markdown :is(h1, h2, h3)
+  ) {
+  font-family: var(--sortie-display);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  transform: scaleX(var(--sortie-squeeze));
+  transform-origin: left center;
+}
+:root[data-palette='sortie'] .title-thread h1 {
+  transform-origin: center;
+  font-size: 17px;
+  line-height: 18px;
+}
+:root[data-palette='sortie']
+  :is(.destination-header > h1, .settings-side > h2, .settings-head > h3) {
+  font-size: 24px;
+  line-height: 1.1;
+}
+:root[data-palette='sortie'] :is(.thread-starters > h2, .first-run-start > h2) {
+  font-size: 44px;
+  line-height: 1.05;
+}
+:root[data-palette='sortie'] .how-slide figcaption strong {
+  display: block;
+  font-size: 30px;
+  line-height: 1.1;
+}
+:root[data-palette='sortie'] .chief-hint-text > strong {
+  font-size: 19px;
+  line-height: 1.1;
+}
+:root[data-palette='sortie']
+  :is(.markdown :is(h1, h2, h3), .how-slide figcaption strong, .chief-hint-text > strong) {
+  width: calc(100% / var(--sortie-squeeze));
+}
+:root[data-palette='sortie'] .markdown :is(h1, h2, h3) {
+  line-height: 1.12;
+}
+:root[data-palette='sortie'] .markdown h1 {
+  font-size: 2.2em;
+}
+:root[data-palette='sortie'] .markdown h2 {
+  font-size: 1.75em;
+}
+:root[data-palette='sortie'] .markdown h3 {
+  font-size: 1.4em;
+}
+
+/* Labels: Helvetica in condensed capitals, spaced, lit at night. */
+:root[data-palette='sortie']
+  :is(
+    .sidebar-focus button,
+    .section-toggle,
+    .warp-header,
+    .eyebrow,
+    .status-metric,
+    .backend-label,
+    .status-build,
+    .host-chip,
+    .settings-heading,
+    .inbox-group-heading h2,
+    .prs-group > h2,
+    .work-day > h2,
+    .work-warp-heading,
+    .add-provider-section,
+    .commands-heading,
+    .inbox-row-kind,
+    .inbox-detail-kind,
+    .need-kind,
+    .overview-card th,
+    .title-warp,
+    .dock-heading,
+    .decision-priority,
+    .approval-heading,
+    .markdown :is(h4, h5, h6, th)
+  ) {
+  font-family: var(--sortie-label);
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie']
+  :is(
+    .settings-heading,
+    .inbox-group-heading h2,
+    .prs-group > h2,
+    .work-day > h2,
+    .markdown :is(h4, h5, h6, th)
+  ) {
+  color: var(--muted);
+}
+:root[data-palette='sortie']
+  :is(
+    .warp-header,
+    .title-warp,
+    .settings-heading,
+    .inbox-group-heading h2,
+    .dock-heading,
+    .approval-heading
+  ) {
+  text-shadow: var(--sortie-ink-glow);
+}
+
+/*
+ * The thread list is the console's roster: each name in the label face, in
+ * capitals. Condensed, so more of a long name fits its row.
+ */
+:root[data-palette='sortie'] .thread-label strong {
+  font-family: var(--sortie-label);
+  font-size: 12.5px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+/* Readouts: times, counts and what a turn did, in mono. */
+:root[data-palette='sortie']
+  :is(
+    .status-bar,
+    .thread-meta,
+    .message-meta time,
+    .turn-totals,
+    .work-block > summary,
+    .conversation-timing,
+    .composer-foot,
+    .model-button,
+    .focus-count,
+    .warp-count,
+    .dock-count,
+    .section-toggle .count
+  ) {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+:root[data-palette='sortie'] .thread-meta {
+  text-transform: uppercase;
+}
+
+/*
+ * A reply. Its text is the window's, Helvetica; its lists are ticked off in
+ * the accent with a square, what it stresses is the heavier weight, and a file
+ * it names is spelt in mono as code is.
+ */
+:root[data-palette='sortie'] .markdown ul {
+  list-style-type: square;
+}
+:root[data-palette='sortie'] .markdown li::marker {
+  color: var(--accent);
+}
+:root[data-palette='sortie'] .markdown strong {
+  font-weight: 700;
+}
+:root[data-palette='sortie'] .file-reference {
+  font-family: var(--mono);
+}
+/*
+ * In the conversation a reply is set as the cards are: a Mincho serif, the
+ * family Matisse is of, at the weight that reads at length; what it stresses
+ * is lit in the accent, and what it quotes of code is the console's green.
+ * The request it answers is the same face, heavier.
+ */
+:root[data-palette='sortie'] {
+  --sortie-read: 'Sortie Marks', 'Hiragino Mincho ProN', 'Times New Roman', 'Songti SC', serif;
+}
+:root[data-palette='sortie'] .messages-content :is(.markdown, .bubble) {
+  font-family: var(--sortie-read);
+  font-weight: 600;
+  /* A little over the chat's own size, whatever Settings makes that: the squeeze takes it back. */
+  font-size: calc(var(--font-reading, 14px) * 16.5 / 14);
+  line-height: 1.55;
+  letter-spacing: 0.005em;
+  font-feature-settings: 'palt';
+}
+:root[data-palette='sortie'] .messages-content .markdown strong {
+  color: var(--accent);
+  font-weight: 600;
+}
+:root[data-palette='sortie'] .messages-content .markdown :not(pre) > code {
+  color: var(--unread);
+}
+/* What is written to the agent is set as what it writes back, and as the sent message will be. */
+:root[data-palette='sortie'] .composer textarea {
+  font-family: var(--sortie-read);
+  font-weight: 600;
+  /* A little over the chat's own size, whatever Settings makes that: the squeeze takes it back. */
+  font-size: calc(var(--font-reading, 14px) * 16.5 / 14);
+  line-height: 1.5;
+  letter-spacing: 0.005em;
+}
+/* A tab is a label: the name of what is open, in the labels' condensed face, the chat's and a document's alike. */
+:root[data-palette='sortie'] :is(.chat-tab, .editor-tab),
+:root[data-palette='sortie'] :is(.chat-tab, .editor-tab) :is(button, span) {
+  font-family: var(--sortie-label);
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+/* The search field asks in the same capitals; what is typed in it keeps its case. */
+:root[data-palette='sortie'] :is(.thread-search, .thread-search input)::placeholder {
+  font-family: var(--sortie-label);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+/*
+ * That serif is always set narrow, as the title cards set theirs. A block of it
+ * is laid out wider than its column by as much as it is then squeezed, so its
+ * lines break where they will end and it fills the column exactly. Only the
+ * blocks of words are squeezed: a diagram, a picture, a table's frame and a
+ * block of code keep their shape. The message box's marks for a mention or an
+ * attachment are drawn in a layer over its text (MentionTextarea.tsx), which is
+ * laid out and squeezed exactly as the text is, so each mark stays on its words.
+ */
+:root[data-palette='sortie'] {
+  --sortie-read-squeeze: 0.84;
+}
+:root[data-palette='sortie'] .messages-content .markdown > :is(p, ul, ol, blockquote, h4, h5, h6),
+:root[data-palette='sortie'] .messages-content .markdown :is(th, td) > *,
+:root[data-palette='sortie'] .composer textarea {
+  width: calc(100% / var(--sortie-read-squeeze));
+  max-width: none;
+  transform: scaleX(var(--sortie-read-squeeze));
+  transform-origin: left center;
+}
+/*
+ * The layer of marks over the message box's text is as wide as that text's own
+ * box by its edges, not by a width: its right edge is set out past the box by
+ * as much as the text is widened, so the room MentionTextarea takes off it for
+ * the text's scrollbar still narrows it, and its lines break where the text's
+ * do in a draft long enough to scroll.
+ */
+:root[data-palette='sortie'] .composer .mention-overlay {
+  right: calc(100% - 100% / var(--sortie-read-squeeze));
+  transform: scaleX(var(--sortie-read-squeeze));
+  transform-origin: left center;
+}
+/* What a turn did, beside a reply: a label, in the labels' condensed capitals. */
+:root[data-palette='sortie'] .messages-content .work-block > summary {
+  font-family: var(--sortie-label);
+  font-size: 12.5px;
+  letter-spacing: 0.1em;
+}
+/* What a turn did, beside a reply and under the message box: a readout, small and in capitals, as the list's times are. */
+:root[data-palette='sortie']
+  :is(.work-block > summary, .turn-totals, .conversation-timing, .message-meta time) {
+  font-size: 11.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+/* A button in that readout is part of it: a button takes no capitals from what it is in unless told to. */
+:root[data-palette='sortie'] :is(.work-block > summary, .conversation-timing) button {
+  font-size: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+}
+
+/* The tab that is chosen is a label box turned inside out: black on the accent. */
+:root[data-palette='sortie'] .sidebar-focus {
+  border: 1px solid var(--sortie-rule);
+  background: none;
+}
+:root[data-palette='sortie'] .sidebar-focus button[aria-checked='true'] {
+  background: var(--accent);
+  color: var(--accent-ink);
+  box-shadow: var(--sortie-glow);
+}
+
+/* The chosen thread is boxed in the accent, and lit. */
+:root[data-palette='sortie'] .thread-row.selected {
+  box-shadow:
+    inset 0 0 0 1px var(--accent),
+    var(--sortie-glow);
+}
+
+/* The tab that is open is boxed in the accent too, the chat's and a document's alike. */
+:root[data-palette='sortie'] :is(.chat-tab, .editor-tab).active {
+  border-radius: 4px !important;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+/* A warp is a box in its own colour, its name lit. */
+:root[data-palette='sortie'] .warp {
+  border-color: color-mix(in oklab, var(--warp) 55%, transparent);
+  background: color-mix(in oklab, var(--warp) 6%, transparent);
+}
+
+/* The button that starts a thread is a violet plate with the same lit edge, round both its halves. */
+:root[data-palette='sortie'] .new-thread-row {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--selection-bg) 70%, var(--selected));
+}
+/*
+ * A message on its way: the window's ring would be a square here, and a square
+ * turning reads as a fault. It is a small lit square that blinks instead, as a
+ * cursor does, and holds still where motion is not wanted.
+ */
+:root[data-palette='sortie'] .delivery-spinner {
+  width: 7px;
+  height: 7px;
+  border: 0;
+  background: var(--subtle);
+  animation: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-palette='sortie'] .delivery-spinner {
+    animation: sortie-sending 0.9s steps(2, jump-none) infinite;
+  }
+}
+@keyframes sortie-sending {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0.25;
+  }
+}
+/* A sent message is a violet plate with a lit edge. */
+:root[data-palette='sortie'] .message.user .bubble {
+  border: 1px solid color-mix(in srgb, var(--selection-bg) 70%, var(--selected));
+}
+
+:root[data-palette='sortie'] .markdown hr {
+  border-color: var(--sortie-rule);
+}
+:root[data-palette='sortie'] .markdown blockquote {
+  border-left-color: var(--accent);
+}
+
+/* A count on Overview is a gauge, in the label face; its size and colour are with the pages' type (sortie/pages.css). */
+:root[data-palette='sortie'] .overview-stat > strong {
+  font-family: var(--sortie-label);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-shadow: var(--sortie-ink-glow);
+}
+
+/*
+ * What waits for a yes or a no is taped off in the alarm's red: a hazard
+ * stripe along its top edge, the approval card's and the decisions'. Its
+ * counts, wherever they stand, are red blocks.
+ */
+:root[data-palette='sortie'] :is(.approval-card, .decision-dock) {
+  background-image: repeating-linear-gradient(-45deg, var(--needs-you) 0 6px, transparent 6px 12px);
+  background-repeat: repeat-x;
+  background-size: 17px 3px;
+}
+
+/*
+ * The composer is bracketed at its corners: eight short strokes drawn over
+ * its ground. It is its thread's warp's: where the open thread is in a warp
+ * (sortie/openWarp.ts), the brackets are that warp's colour and the box is
+ * edged and tinted with it, as the warp's own box in the thread list is. A
+ * thread in no warp has the accent's brackets on the theme's ground.
+ */
+:root[data-palette='sortie'] .composer {
+  --sortie-box: var(--sortie-open-warp, var(--accent));
+  --bracket: linear-gradient(var(--sortie-box), var(--sortie-box));
+  border-radius: 0 !important;
+  background-image:
+    var(--bracket), var(--bracket), var(--bracket), var(--bracket), var(--bracket), var(--bracket),
+    var(--bracket), var(--bracket);
+  background-repeat: no-repeat;
+  background-size:
+    12px 1px,
+    1px 12px,
+    12px 1px,
+    1px 12px,
+    12px 1px,
+    1px 12px,
+    12px 1px,
+    1px 12px;
+  background-position:
+    left top,
+    left top,
+    right top,
+    right top,
+    left bottom,
+    left bottom,
+    right bottom,
+    right bottom;
+}
+:root[data-palette='sortie'][data-sortie-open-warp] .composer {
+  border-color: color-mix(in oklab, var(--sortie-box) 55%, transparent);
+  background-color: color-mix(in oklab, var(--sortie-box) 8%, var(--surface));
+}
+:root[data-palette='sortie'] .composer .send {
+  box-shadow: var(--sortie-glow);
+}
+/* What stops a turn is red before the pointer reaches it. */
+:root[data-palette='sortie'] .composer-footer .stop {
+  border-color: color-mix(in srgb, var(--sortie-red) 60%, transparent);
+  color: var(--sortie-red);
+}
+
+/*
+ * The Chief of Staff is the console's command post, and reads as one. Its
+ * mark stands in a hexagon; its row is a title card in a lit box; its
+ * decisions are a board, taped off, each priority a label; and its hint is
+ * an alert.
+ */
+:root[data-palette='sortie'] .sidebar-actions .chief-icon > button {
+  color: var(--accent);
+}
+:root[data-palette='sortie'] .sidebar-actions .chief-icon > button::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 26px;
+  height: 26px;
+  margin: -13px 0 0 -13px;
+  background: var(--accent);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 26 26' fill='none' stroke='%23000' stroke-width='1.2'%3E%3Cpath d='M13 1.5 23 7.25v11.5L13 24.5 3 18.75V7.25z'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 26 26' fill='none' stroke='%23000' stroke-width='1.2'%3E%3Cpath d='M13 1.5 23 7.25v11.5L13 24.5 3 18.75V7.25z'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  pointer-events: none;
+}
+:root[data-palette='sortie'] .sidebar-actions .chief-icon.selected > button {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+:root[data-palette='sortie'] .thread-row:has(.thread-delegate) {
+  box-shadow:
+    inset 0 0 0 1px var(--sortie-command),
+    var(--sortie-glow);
+  background-color: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+:root[data-palette='sortie'] .thread-row:has(.thread-delegate) .thread-label strong {
+  display: inline-block;
+  font-family: var(--sortie-display);
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: 0;
+  line-height: 20px;
+  text-transform: none;
+  transform: scaleX(var(--sortie-squeeze));
+  transform-origin: left center;
+  color: var(--text);
+}
+:root[data-palette='sortie'] :is(.thread-delegate, .title-delegate) {
+  color: var(--accent);
+}
+:root[data-palette='sortie'] .decision-dock {
+  border-color: var(--sortie-command);
+  box-shadow: var(--sortie-glow);
+}
+:root[data-palette='sortie'] .dock-heading {
+  color: var(--accent);
+}
+:root[data-palette='sortie'] .dock-row {
+  border-top-color: var(--border);
+}
+/* The count stands in a hexagon of its own. */
+:root[data-palette='sortie'] .dock-count {
+  min-width: 22px;
+  padding: 1px 6px;
+  border-radius: 0 !important;
+  clip-path: polygon(22% 0, 78% 0, 100% 50%, 78% 100%, 22% 100%, 0 50%);
+}
+:root[data-palette='sortie']
+  :is(.dock-count, .focus-count, .destination-count, .thread-needs-human),
+:root[data-palette='sortie'] .sidebar-focus button[aria-checked] .focus-count {
+  background: var(--needs-you);
+  color: var(--sortie-red-ink);
+}
+:root[data-palette='sortie'] .decision-priority {
+  border: 1px solid var(--border);
+  background: none;
+  color: var(--muted);
+}
+:root[data-palette='sortie'] .decision-priority[data-priority='p0'] {
+  border-color: var(--needs-you);
+  background: var(--needs-you);
+  color: var(--sortie-red-ink);
+}
+:root[data-palette='sortie'] .decision-priority[data-priority='p1'] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+:root[data-palette='sortie'] .chief-hint {
+  --hint: color-mix(in oklch, var(--accent) 12%, var(--sidebar));
+  --hint-edge: var(--accent);
+  box-shadow: var(--sortie-glow);
+}
+:root[data-palette='sortie'] .chief-hint .chief-hint-actions .primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+:root[data-palette='sortie'] .chief-hint .chief-hint-actions .primary:hover:enabled {
+  background: var(--accent-hover);
+}
+
+/*
+ * What a row is doing is drawn, and nothing in the list moves: an agent at work has a segmented
+ * bar under its name; one that waits for the user has a box, and so has what failed. The bar
+ * is drawn along once as an agent goes to work (below, by `data-sortie-launch`).
+ */
+@keyframes sortie-run {
+  from {
+    background-size: 0 2px;
+  }
+  to {
+    background-size: 100% 2px;
+  }
+}
+:root[data-palette='sortie'] .thread-row:is([data-status='running'], [data-status='delegating']) {
+  background-image: repeating-linear-gradient(90deg, var(--warning) 0 7px, transparent 7px 9px);
+  background-repeat: no-repeat;
+  background-position: left bottom;
+  background-size: 100% 2px;
+}
+:root[data-palette='sortie'] .thread-row[data-status='delegating'] {
+  background-image: repeating-linear-gradient(90deg, var(--unread) 0 3px, transparent 3px 9px);
+}
+:root[data-palette='sortie'] .thread-row[data-status='waiting'] {
+  box-shadow: inset 0 0 0 1px var(--needs-you);
+}
+:root[data-palette='sortie'] .thread-row[data-status='waiting']::after,
+:root[data-palette='sortie']
+  .thread-row:is([data-status='failed'], [data-status='disconnected'])::after {
+  flex: none;
+  margin: 0 6px 0 4px;
+  padding: 0 5px;
+  border: 1px solid currentColor;
+  border-radius: 3px !important;
+  font-family: var(--sortie-label);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  line-height: 14px;
+  text-shadow: var(--sortie-ink-glow);
+}
+:root[data-palette='sortie'] .thread-row[data-status='waiting']::after {
+  content: 'HOLD';
+  color: var(--needs-you);
+}
+:root[data-palette='sortie']
+  .thread-row:is([data-status='failed'], [data-status='disconnected'])::after {
+  content: 'FAULT';
+  color: var(--error);
+}
+/*
+ * The display (sortie/console.ts): one canvas behind the conversation, which
+ * goes clear to show it. The canvas is the script's; where there is none,
+ * nothing here applies and the conversation keeps its ground.
+ */
+.sortie-console {
+  position: fixed;
+  z-index: -1;
+  pointer-events: none;
+}
+:root[data-palette='sortie'][data-sortie-console] main.conversation {
+  background: transparent;
+}
+/* The display shows either side of the message box: the dock's backing keeps to the column of text. */
+:root[data-palette='sortie'][data-sortie-console] .conversation-dock::before {
+  inset-inline: max(
+    0px,
+    calc((100% - min(var(--column-width), 100% - 2 * var(--column-inset))) / 2 - 8px)
+  );
+}
+
+/*
+ * The Chief of Staff's mark is the console's own: three arms inside two
+ * rings, in the accent, wherever the window draws the mark it stands for: in
+ * the hexagon over the thread list, on its row, by its name in the title bar,
+ * and in its hint. The display draws the same figure large, and moving.
+ */
+:root[data-palette='sortie'] {
+  --sortie-chief-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000'%3E%3Ccircle cx='12' cy='12' r='10.9'/%3E%3Ccircle cx='12' cy='12' r='8.2' stroke-width='.7' stroke-dasharray='2.4 1.5'/%3E%3Cg fill='%23000' stroke='none'%3E%3Cpath d='M12.7 11.3V3.1l3.2 1.85v8.2z'/%3E%3Cpath d='M12.7 11.3V3.1l3.2 1.85v8.2z' transform='rotate(120 12 12)'/%3E%3Cpath d='M12.7 11.3V3.1l3.2 1.85v8.2z' transform='rotate(240 12 12)'/%3E%3C/g%3E%3C/svg%3E");
+}
+:root[data-palette='sortie'] .sidebar-actions .chief-icon > button::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 16px;
+  height: 16px;
+  margin: -8px 0 0 -8px;
+  background: var(--accent);
+  -webkit-mask: var(--sortie-chief-mark) center / contain no-repeat;
+  mask: var(--sortie-chief-mark) center / contain no-repeat;
+  pointer-events: none;
+}
+:root[data-palette='sortie'] .sidebar-actions .chief-icon > button > svg {
+  visibility: hidden;
+}
+:root[data-palette='sortie'] :is(.thread-delegate, .title-delegate, .chief-hint-mark) {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  background: var(--accent);
+  -webkit-mask: var(--sortie-chief-mark) center / contain no-repeat;
+  mask: var(--sortie-chief-mark) center / contain no-repeat;
+}
+:root[data-palette='sortie'] :is(.thread-delegate, .title-delegate, .chief-hint-mark) > * {
+  display: none;
+}
+/* In its hint the mark has room to be seen. */
+:root[data-palette='sortie'] .chief-hint-mark {
+  width: 40px;
+  height: 40px;
+}
+
+/*
+ * Light bleed and flicker, at night. What is lit spills a little past its own
+ * edge, the roster's names included, as such a display does when it is
+ * filmed. And nothing on it holds quite steady: each lit label dims for an
+ * instant on a slow beat of its own. Only opacity moves, so none of it lays
+ * anything out.
+ */
+:root[data-palette='sortie'][data-theme='dark']
+  :is(
+    .thread-label strong,
+    .thread-meta,
+    .status-bar,
+    .title-thread h1,
+    .destination-header > h1,
+    .thread-starters > h2
+  ) {
+  text-shadow: 0 0 6px color-mix(in srgb, currentColor 24%, transparent);
+}
+:root[data-palette='sortie'][data-theme='dark'] .warp {
+  box-shadow:
+    0 0 9px color-mix(in oklab, var(--warp) 13%, transparent),
+    inset 0 0 12px color-mix(in oklab, var(--warp) 5%, transparent);
+}
+:root[data-palette='sortie'][data-theme='dark'] :is(.sidebar-actions, .title-side) svg {
+  filter: drop-shadow(0 0 3px color-mix(in srgb, currentColor 35%, transparent));
+}
+/*
+ * The speaker (sortie/SoundToggle.tsx) stands beside the status bar's pin and
+ * is drawn as the pin is. The bar's own things end short of the two of them,
+ * and with the bar put away the speaker goes with it, back when the bar is.
+ */
+.status-sound {
+  position: absolute;
+  right: calc(var(--status-pin-right) + 26px);
+  bottom: 0;
+  z-index: 7;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+.status-sound:hover {
+  background: transparent;
+  color: var(--text);
+}
+.status-sound[aria-pressed='false'] {
+  color: var(--subtle);
+}
+.status-sound svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+:root[data-palette='sortie'] .status-dock > .status-bar {
+  padding-right: calc(var(--status-pin-right) + 58px);
+}
+.status-dock[data-pinned='false'] > .status-sound {
+  visibility: hidden;
+}
+.status-dock[data-pinned='false']:not([data-resting]):is(
+    :hover,
+    :has(:focus-visible, [role='menu'], [role='menuitem'], [aria-expanded='true'])
+  )
+  > .status-sound {
+  visibility: visible;
+}
+
+/*
+ * The Overview's picture of the fleet (sortie/OverviewDisplay.tsx): a canvas
+ * the page's own width, under its totals. Its height is the stylesheet's, so
+ * the page lays out the same before the picture is drawn as after.
+ */
+.sortie-overview {
+  /* Wide, the globe and the feed stand side by side; narrow, the globe stands over the feed. */
+  container-type: inline-size;
+  margin: 4px 0 14px;
+}
+.sortie-overview canvas {
+  display: block;
+  width: 100%;
+  height: 380px;
+  border: 1px solid var(--sortie-rule);
+  border-radius: 4px;
+  background: var(--canvas);
+}
+@container (max-width: 819px) {
+  .sortie-overview canvas {
+    height: 700px;
+  }
+}
+
+/*
+ * Versions (sortie/version.ts), chosen from the tabs in the title bar: Full, which the root
+ * names `default`, and Calm. Both are windows for work, and in both nothing lit spills past
+ * its own edge.
+ */
+:root[data-palette='sortie']:is([data-sortie-version='default'], [data-sortie-version='calm']) {
+  --sortie-glow: 0 0 0 transparent;
+  --sortie-ink-glow: none;
+}
+:root[data-palette='sortie']:is([data-sortie-version='default'], [data-sortie-version='calm'])
+  :is(
+    .thread-label strong,
+    .thread-meta,
+    .status-bar,
+    .title-thread h1,
+    .destination-header > h1,
+    .thread-starters > h2
+  ) {
+  text-shadow: none;
+}
+:root[data-palette='sortie']:is([data-sortie-version='default'], [data-sortie-version='calm'])
+  .warp {
+  box-shadow: none;
+}
+:root[data-palette='sortie']:is([data-sortie-version='default'], [data-sortie-version='calm'])
+  :is(.sidebar-actions, .title-side)
+  svg {
+  filter: none;
+}
+:root[data-palette='sortie'][data-sortie-version='calm']
+  .thread-row:is([data-status='running'], [data-status='delegating']) {
+  background-image: none;
+}
+/*
+ * The default draws the line under an agent at work sparingly: under
+ * the thread that is open, and under one that has just gone to work, for the
+ * few seconds sortie/launches.ts marks it, where it runs out once. A list in
+ * which every working thread is underlined says nothing with the line.
+ */
+:root[data-palette='sortie'][data-sortie-version='default']
+  .thread-row:is([data-status='running'], [data-status='delegating']):not(
+    .selected,
+    [data-sortie-launch]
+  ) {
+  background-image: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-palette='sortie'][data-sortie-version='default']
+    .thread-row[data-sortie-launch]:is([data-status='running'], [data-status='delegating']) {
+    animation: sortie-run 1.3s steps(13, jump-none) 1;
+  }
+}
+
+/*
+ * The figure's floor runs on under the message box (sortie/console.ts marks the root), which
+ * lets a little of it through for as long as no text is under it: scrolled back, the box is
+ * solid again.
+ */
+:root[data-palette='sortie'][data-sortie-console][data-sortie-under] .conversation-dock::before {
+  background: none;
+}
+:root[data-palette='sortie'][data-sortie-console][data-sortie-under] .composer {
+  background-color: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--sortie-box) 8%, var(--surface)) 84%,
+    transparent
+  );
+}
+/* Typed in, it is nearly solid, so what is written is read over the figure. */
+:root[data-palette='sortie'][data-sortie-console][data-sortie-under] .composer:focus-within {
+  background-color: color-mix(
+    in oklab,
+    color-mix(in oklab, var(--sortie-box) 8%, var(--surface)) 94%,
+    transparent
+  );
+}
+
+/*
+ * The build's mark, for whoever finds it (sortie/egg.ts): over the whole
+ * window for a few seconds, on the black it was drawn to be seen on, by day
+ * too. It comes on as a tube does, in two short dips, and goes out slowly;
+ * for whoever asked for less motion it only fades. It takes no click.
+ */
+.sortie-egg {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  background: #000000f5;
+  pointer-events: none;
+  animation: sortie-egg 5.2s linear both;
+}
+.sortie-egg img {
+  width: min(620px, 72vw);
+  height: auto;
+  filter: drop-shadow(0 0 22px #ff8a0040);
+}
+@keyframes sortie-egg {
+  0% {
+    opacity: 0;
+  }
+  2% {
+    opacity: 1;
+  }
+  3.5% {
+    opacity: 0.3;
+  }
+  5% {
+    opacity: 1;
+  }
+  7% {
+    opacity: 0.7;
+  }
+  8.5%,
+  86% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sortie-egg {
+    animation-name: sortie-egg-still;
+  }
+}
+@keyframes sortie-egg-still {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  8%,
+  86% {
+    opacity: 1;
+  }
+}
+
+/*
+ * The version tabs (sortie/versions.ts): a strip over the title bar, at its
+ * right, under any dialog. It is scaffolding and goes with the versions.
+ */
+/*
+ * The strip stands over the title bar, in room the bar's right side keeps for
+ * it ahead of its own buttons (versions.ts says how wide and places it there),
+ * so it is never over one of them.
+ */
+:root[data-palette='sortie'] .title-bar > .title-side.end::before {
+  content: '';
+  flex: none;
+  width: var(--sortie-versions-wide, 0px);
+}
+/* Setup is not the place to choose between them: the strip, and its room, wait for the window. */
+:root:has(.first-run) .sortie-versions {
+  display: none;
+}
+:root[data-palette='sortie']:has(.first-run) .title-bar > .title-side.end::before {
+  content: none;
+}
+.sortie-versions {
+  position: fixed;
+  top: 6px;
+  right: 48px;
+  z-index: 8;
+  display: flex;
+  gap: 2px;
+  padding: 1px;
+  border: 1px solid var(--sortie-rule);
+  background: var(--sidebar);
+}
+.sortie-versions button {
+  height: 20px;
+  padding: 0 9px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-family: var(--sortie-label);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  line-height: 20px;
+  text-transform: uppercase;
+}
+.sortie-versions button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.sortie-versions button[aria-selected='true'] {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+/* The button to watch the display: an eye after the tabs, lit while the text is out of the way. */
+.sortie-versions .sortie-watch {
+  display: grid;
+  place-items: center;
+  padding: 0 6px;
+  border-left: 1px solid var(--sortie-rule);
+}
+.sortie-versions .sortie-watch[hidden] {
+  display: none;
+}
+.sortie-versions .sortie-watch svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+}
+.sortie-versions .sortie-watch[aria-pressed='true'] {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+/*
+ * The crossing between the chat and the display takes a moment: the display's words come up as
+ * they are shown, and the chat comes up again as it is turned back to (console.ts says when, and
+ * draws the figure's own crossing in step). Where nothing is to move, both are at once.
+ */
+@keyframes sortie-cross {
+  from {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sortie-asked,
+  .sortie-replied,
+  :root[data-palette='sortie'][data-sortie-back] main.conversation .transcript-scroll {
+    animation: sortie-cross 220ms ease-out;
+  }
+}
+/* Watched, the pane is the figure's to be turned by (console.ts). */
+:root[data-palette='sortie'][data-sortie-watch] main.conversation .thread-pane {
+  cursor: grab;
+}
+:root[data-palette='sortie'][data-sortie-watch][data-sortie-spin] main.conversation .thread-pane {
+  cursor: grabbing;
+}
+:root[data-palette='sortie'][data-sortie-watch] main.conversation .conversation-dock {
+  cursor: auto;
+}
+/* Watched, the thread's prompt heads the display: a copy of its words, in the display's letters and its violet. */
+.sortie-asked {
+  position: fixed;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  pointer-events: none;
+}
+.sortie-asked[hidden] {
+  display: none;
+}
+/* On the figure's root it stands on that point: its last line is the one nearest it. */
+.sortie-asked[data-rooted] {
+  justify-content: flex-end;
+}
+:root[data-palette='sortie'] .sortie-asked .message.user,
+:root[data-palette='sortie'] .sortie-asked .message.user .bubble {
+  display: block;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+:root[data-palette='sortie'] .sortie-asked .user-text,
+:root[data-palette='sortie'] .sortie-asked .user-text :is(p, li, strong, em, a, code) {
+  color: var(--sortie-asked);
+  font-family: var(--sortie-label);
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.5;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie'] .sortie-asked .user-text {
+  text-shadow: 0 0 8px color-mix(in srgb, var(--sortie-asked) 55%, transparent);
+}
+:root[data-palette='sortie'][data-theme='light'] .sortie-asked .user-text {
+  text-shadow: none;
+}
+/*
+ * And its latest reply stands on the message box: what the chat drew, in the display's letters
+ * and its green, with nothing behind it. Its end is what is newest, so that is what shows where the reply is
+ * longer than its room, and the rest is rolled into sight.
+ */
+.sortie-replied {
+  position: fixed;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  scrollbar-width: none;
+  pointer-events: none;
+}
+.sortie-replied::-webkit-scrollbar {
+  display: none;
+}
+/* Its head fades only where there is more of it above (console.ts rolls it, by the wheel). */
+.sortie-replied[data-above] {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 22%);
+  mask-image: linear-gradient(to bottom, transparent, #000 22%);
+}
+.sortie-replied[hidden] {
+  display: none;
+}
+/* A short reply stands on the message box; a long one is rolled. */
+:root[data-palette='sortie'] .sortie-replied .message {
+  flex: none;
+  margin: auto 0 0;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+:root[data-palette='sortie'] .sortie-replied .markdown,
+:root[data-palette='sortie']
+  .sortie-replied
+  .markdown
+  :is(p, li, h1, h2, h3, h4, td, th, blockquote, strong, em, a) {
+  color: var(--unread);
+  font-family: var(--sortie-label);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+:root[data-palette='sortie'] .sortie-replied .markdown {
+  font-size: 14px;
+  line-height: 1.5;
+  text-shadow: 0 0 8px color-mix(in srgb, var(--unread) 55%, transparent);
+}
+:root[data-palette='sortie'][data-theme='light'] .sortie-replied .markdown {
+  text-shadow: none;
+}
+/* Its links and buttons take a press, which console.ts passes to the chat's own; the rest of it does not, so a drag across it still turns the figure. */
+:root[data-palette='sortie'] .sortie-replied :is(a, button, [role='button'], [role='link']) {
+  pointer-events: auto;
+  cursor: pointer;
+}
+/* The chat's own squeeze is for its reading face; these letters are narrow already. */
+:root[data-palette='sortie'] .sortie-replied .markdown > * {
+  width: auto;
+  transform: none;
+}
+:root[data-palette='sortie'] .sortie-replied .markdown :is(code, pre) {
+  border-color: color-mix(in srgb, var(--unread) 45%, transparent);
+  background: none;
+  color: var(--unread);
+  text-transform: none;
+}
+/*
+ * The eye is there only where the display is up and has no room for its own picture to press
+ * (console.ts says so): not on the Overview or a page, where there is no display to turn to.
+ */
+:root:not([data-sortie-eye]) .sortie-versions .sortie-watch {
+  display: none;
+}
+/* That picture is drawn by the display; this is the button over it, clear but for its focus. */
+.sortie-peek {
+  position: fixed;
+  z-index: 1;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  cursor: pointer;
+}
+/* Pointed at, it is still the picture: the theme's ground for a button under the pointer is not laid over it. */
+:root[data-palette='sortie'] button.sortie-peek:is(:hover, :active, :focus) {
+  background: none;
+  box-shadow: none;
+}
+:root[data-palette='sortie'] button.sortie-peek:hover {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+.sortie-peek[hidden] {
+  display: none;
+}
+.sortie-peek:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/*
+ * Watching: the message box stays, and the text of the pane the display is of (the focused one
+ * of a split, as console.ts takes it) is out of the display's way. Where the display
+ * has its small box (console.ts says where, and how small), the foot of the text is set in it,
+ * the two having changed places; where it has none, the text is out of sight.
+ */
+:root[data-palette='sortie'][data-sortie-watch]
+  main.conversation
+  :is(.thread-pane[data-focused], .thread-pane:only-of-type)
+  .transcript-scroll {
+  visibility: hidden;
+  pointer-events: none;
+}
+:root[data-palette='sortie'][data-sortie-watch][data-sortie-chat]
+  main.conversation
+  :is(.thread-pane[data-focused], .thread-pane:only-of-type)
+  .transcript-scroll {
+  visibility: visible;
+  transform-origin: 0 0;
+  transform: translate(var(--sortie-chat-x), var(--sortie-chat-y)) scale(var(--sortie-chat-k));
+  clip-path: inset(var(--sortie-chat-clip));
+}

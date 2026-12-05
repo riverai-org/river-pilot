@@ -1,0 +1,562 @@
+//! The link's wire: newline-delimited JSON, one `Line` per line, on two
+//! connections of distinct types. `Line<ControlMsg>` travels only on the
+//! control connection and `Line<DataMsg>` only on the data connection, so a
+//! data message cannot be written where a call's reply waits.
+//!
+//! Every enum is externally tagged, so a `Box<RawValue>` payload is read
+//! straight from the line without an intermediate `Value`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use crate::{
+    log::{Batch, Seq},
+    session::{PlatformFrame, Request},
+};
+
+/// The wire version this build speaks.
+pub const PROTOCOL: u32 = 1;
+
+/// The oldest wire version a daemon from this build still serves. A
+/// published client and daemon update independently, so once there is a
+/// version before `PROTOCOL` this serves it: bump `PROTOCOL` only together
+/// with code that still speaks the version before it.
+pub const OLDEST_PROTOCOL: u32 = 1;
+const _: () = assert!(
+    OLDEST_PROTOCOL <= PROTOCOL && (PROTOCOL == 1 || OLDEST_PROTOCOL < PROTOCOL),
+    "a daemon must still serve PROTOCOL - 1"
+);
+
+/// The oldest client a daemon from this build serves. A daemon may replace
+/// a running one only once the published desktop speaks at least this level
+/// (`river-pilot-daemon swap-check`); the release manifest records it as
+/// `link_level`. Bump it whenever a daemon stops serving older clients.
+///
+/// 2: the client declares the `hosts` capability.
+pub const LINK_LEVEL: u32 = 2;
+
+/// One line on either connection.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Line<M> {
+    /// The first line each way: the client says which role the connection
+    /// plays, and the daemon echoes it with what it is.
+    Hello(Hello),
+    /// The daemon's answer to a hello it cannot serve, before it closes.
+    Refused {
+        reason: String,
+    },
+    Ping {
+        seq: u64,
+    },
+    Pong {
+        seq: u64,
+    },
+    Msg(M),
+}
+
+/// What travels on the control connection: small calls the user waits on,
+/// their replies, and the window's focus. Never an event.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlMsg {
+    Call {
+        id: CallId,
+        request: Request,
+        /// Sent again after the connection it first went out on dropped:
+        /// the daemon runs it only if it can answer it from its reply cache
+        /// or `Request::replay_safe` says a second run is harmless.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replay: bool,
+    },
+    Reply {
+        id: CallId,
+        outcome: Outcome,
+    },
+    /// The window's focus, and the thread it shows. The daemon marks a
+    /// thread read only while it is both its selection and the thread the
+    /// focused window shows.
+    Focus {
+        focused: bool,
+        #[serde(default)]
+        thread: Option<String>,
+    },
+}
+
+/// What travels on the data connection: the daemon's events, streaming
+/// items as appended text, platform frames, and calls whose replies are
+/// large. It may lag; nothing on control waits for it.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataMsg {
+    Event {
+        name: String,
+        payload: Box<RawValue>,
+    },
+    /// A streaming item's text past byte `from` of the copy the client
+    /// last received for `(thread, item)`.
+    Delta {
+        thread: String,
+        item: String,
+        from: u64,
+        append: String,
+        /// For a copy that ends the stream: the item's whole payload with an
+        /// empty `item.text`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        done: Option<Box<RawValue>>,
+        /// The item's `rev` for an intermediate append; older daemons omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<u64>,
+        /// The frame's `emitSeq` for an intermediate append; older daemons omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emit_seq: Option<u64>,
+    },
+    Platform(PlatformFrame),
+    /// The client missed frames and must take a fresh snapshot.
+    Resync,
+    /// App → daemon, in tail mode: stream the log's rows after `after`.
+    Tail {
+        after: Seq,
+        /// The store generation `after` counts in (`log::Batch::generation`).
+        #[serde(default)]
+        generation: String,
+    },
+    /// The log's next rows after the app's cursor.
+    Batch(Batch),
+    /// A running item's newest copy: `whole`, or `append` past byte `from`
+    /// of the text this connection last carried for it.
+    Live {
+        thread: String,
+        item: String,
+        from: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        append: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        whole: Option<Box<RawValue>>,
+        /// The item's `rev` for an `append`; a daemon from before revisions sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<u64>,
+    },
+    /// The app's cursor names another store generation, or is past this
+    /// log's head: it bootstraps again and sends a new `Tail`.
+    Rebase,
+    /// Client → daemon: this many more bytes of data lines were handled.
+    Credit {
+        bytes: u32,
+    },
+    Call {
+        id: CallId,
+        request: Request,
+    },
+    Reply {
+        id: CallId,
+        outcome: Outcome,
+    },
+}
+
+/// How the daemon settled a call.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Ok(Box<RawValue>),
+    Refused(String),
+}
+
+/// A daemon capability: a repeated `answer_question` with the same answers
+/// changes nothing, so a client may hand over an unconfirmed answer again.
+pub const ANSWER_RETRIES: &str = "answer_retries";
+
+/// A daemon capability: it runs `kill_thread_and_tools`.
+pub const KILL_THREAD_AND_TOOLS: &str = "kill_thread_and_tools";
+
+/// A daemon capability: it runs `kill_request`, a kill that runs once per
+/// id, so a client may send it again until it hears an answer.
+pub const KILL_REQUEST: &str = "kill_request";
+
+/// A daemon capability: it answers agent `read_thread` (`agentRead`), owned
+/// `state` (`local`), and owned `activity` (`local`) fan-out reads so a hub's
+/// local agents see live remote state without waiting on replication catch-up.
+pub const PEER_AGENT_READS: &str = "peer_agent_reads";
+
+/// A client or peer capability: its streaming `delta::Decoder` applies optional
+/// `rev` and `emitSeq` fields on `DataMsg::Delta`, allowing the daemon's
+/// `delta::Encoder` to delta-encode running chunks whose `item.rev` advances.
+/// Without this capability, the encoder keeps `item.rev` in the base comparison
+/// so older `LINK_LEVEL = 2` clients receive full frames whenever `rev` rises.
+pub const DELTA_REV: &str = "delta_rev";
+
+/// A client or peer capability: its streaming `delta::Decoder` records bases
+/// for running `"tool"` items in addition to `"assistant"` and `"reasoning"`,
+/// allowing the daemon's `delta::Encoder` to delta-encode streaming `"tool"`
+/// frames. Without this capability, `"tool"` frames travel whole so older
+/// `LINK_LEVEL = 2` clients never receive deltas for an unrecorded base.
+pub const DELTA_TOOL: &str = "delta_tool";
+
+/// A daemon capability: it answers `snapshot_since`, the thread rows a hub
+/// lacks after a cursor, so a link-up need not send every thread.
+pub const SNAPSHOT_SINCE: &str = "snapshot_since";
+
+/// A daemon capability: it answers `pull`, which carries the phone calls
+/// `directory`, `sync` and `turns` over the link, so a hub can hold a
+/// peer's rows in a cache of its own (`crate::peer_rows`).
+pub const PULL: &str = "pull";
+
+/// A daemon capability: it runs `delete_thread`, deleting a retired thread
+/// for good.
+pub const DELETE_THREAD: &str = "delete_thread";
+
+/// A daemon capability: `close_thread` with `ifUntitled` closes only a
+/// thread still under its placeholder title, checked as it closes, and
+/// answers `{"kept": true}` for any other. Its windows offer back the
+/// unsaved editor text of a thread another client deleted, so an owner
+/// closes this way only while every linked host says it runs it.
+pub const CLOSE_IF_UNTITLED: &str = "close_if_untitled";
+
+/// A daemon capability: `search_threads` with `owned` searches only the
+/// threads it owns, keeps at most `limit` hits a group, and gives each
+/// group the `rank` of its best hit.
+pub const SEARCH_OWNED: &str = "search_owned";
+
+/// A daemon capability: `approve` takes `for_thread`, which allows the
+/// request's rule for the rest of its thread, and it runs `revoke_grant`.
+/// A daemon from before would drop the field and allow once.
+pub const APPROVE_FOR_THREAD: &str = "approve_for_thread";
+
+/// A daemon capability: it runs `report_error`.
+pub const REPORT_ERROR: &str = "report_error";
+
+/// A daemon capability: `move_thread` and `move_warp` reorder its own
+/// sidebar, a replica included, instead of going to a thread's owner.
+pub const SIDEBAR_ORDER: &str = "sidebar_order";
+
+/// A daemon capability: it runs the `dismiss_question` workflow, so a
+/// window may offer to close a question batch without answering it.
+pub const DISMISS_QUESTION: &str = "dismiss_question";
+
+/// A daemon capability: it runs the `memory` action (`crate::memory`).
+pub const MEMORY: &str = "memory";
+
+/// A daemon capability: its `memory` action confirms a proposed directive
+/// (`promote`). A window offers Confirm only to a daemon that says so,
+/// since one from before would drop the unknown operation unanswered.
+pub const MEMORY_CONFIRM: &str = "memory_confirm";
+
+/// A daemon capability: it runs the `pr_preview` workflow, so a window may
+/// show a PR's status and preview on a chat link to it.
+pub const PR_PREVIEW: &str = "pr_preview";
+
+/// Can generate a tool-less preview on the thread's owning host.
+pub const SUGGEST_NEXT_MESSAGE: &str = "suggest_next_message";
+
+/// Can inspect next-message preview generation state and eligibility on the owning host.
+pub const NEXT_MESSAGE_DEBUG: &str = "next_message_debug";
+
+/// Can toggle automatic background next-message prefetch on the daemon.
+pub const NEXT_MESSAGE_PREFETCH: &str = "next_message_prefetch";
+
+/// A daemon capability: it runs the `thread_diff` workflow, so a window may
+/// show a thread's Changes tab.
+pub const THREAD_DIFF: &str = "thread_diff";
+
+/// A daemon capability: it runs the `github_repositories` workflow, so a
+/// window may resolve a chat's `name #N` to a repository GitHub lists for an
+/// owner the thread already knows.
+pub const GITHUB_REPOSITORIES: &str = "github_repositories";
+
+/// A daemon capability: it runs the `github_commits` workflow, so a window
+/// may link a SHA in a chat to the commit it names in the thread's repository.
+pub const GITHUB_COMMITS: &str = "github_commits";
+
+/// A daemon capability: its file requests take `~` and `~/…` as its own
+/// home, so a window may look such a path up there. A daemon without it
+/// reads `~` as a folder in the request's `cwd`, and a window does not ask
+/// it about such a path.
+pub const HOME_PATHS: &str = "home_paths";
+
+/// A daemon capability: it answers `path_hash`, the SHA-256 of a file read
+/// at the call, so a window can tell whether two hosts hold the same copy,
+/// and `cancel_path_hash`, which stops one the window no longer needs. It
+/// came after `HOME_PATHS`, so a daemon with it reads `~` as its home too.
+/// A window does not ask a daemon without it, and takes the copies to
+/// differ.
+pub const PATH_HASH: &str = "path_hash";
+
+/// A daemon capability: it answers `file_remote_url`, resolving the remote
+/// forge page (such as GitHub) for a path lazily on demand instead of running
+/// git during `classify_path`. Came after `HOME_PATHS`, so it expands `~` too.
+pub const FILE_REMOTE_URL: &str = "file_remote_url";
+
+/// A daemon capability: its `models` workflow takes `refresh: true` and
+/// lists every provider again instead of answering from its cache.
+pub const REFRESH_MODELS: &str = "refresh_models";
+
+/// A daemon capability: it answers `provider_offer`, whether a preset's
+/// launch offer shows now, as its service says. A window shows a launch
+/// offer only from a daemon with it: an older daemon's presets name no
+/// service to ask, so its offers would show whatever the service says.
+pub const PROVIDER_OFFER: &str = "provider_offer";
+
+/// A daemon capability: it answers `model_availability`, whether a
+/// provider serves a model and the model new threads take instead, so the
+/// composer may mark a thread's model no provider serves.
+pub const MODEL_AVAILABILITY: &str = "model_availability";
+
+/// A daemon capability: its `models`, `model_route` and `model_availability`
+/// take `host`, a linked host's id, and ask that host, so a window offers,
+/// routes and checks a thread's models on the host that runs the thread
+/// rather than its own.
+pub const HOST_MODELS: &str = "host_models";
+
+/// A daemon capability: it answers `check_provider`, the models a provider
+/// not yet saved lists with the key typed for it, so Settings checks a
+/// provider before adding it.
+pub const CHECK_PROVIDER: &str = "check_provider";
+
+/// A daemon capability: its `memory` action reads the journal (the Memory
+/// tab's timeline) and it runs the memory agent (`crate::memory_agent`).
+pub const MEMORY_AGENT: &str = "memory_agent";
+
+/// A daemon capability: it runs `complete_need`, the user marking a
+/// declared action done.
+pub const COMPLETE_NEED: &str = "complete_need";
+
+/// A daemon capability: its `memory` action reads use (`usage`: how
+/// memories reached model calls, and the memory agent's last dream).
+pub const MEMORY_USAGE: &str = "memory_usage";
+
+/// A daemon capability: it stores what the user lets the memory agent do
+/// on its own (`memoryAgent`), and its `memory` action takes such a
+/// change back (`revert`).
+pub const MEMORY_AUTONOMY: &str = "memory_autonomy";
+
+/// A daemon capability: its dreams analyze the conversations since the
+/// last, and learn new memories from them while `memory.inference` is on.
+pub const MEMORY_LEARNING: &str = "memory_learning";
+
+/// A daemon capability: a move's answer and rows name `Thread::hub_rev`, so
+/// a window holds a move until a row this new arrives.
+pub const HUB_REV: &str = "hub_rev";
+
+/// A daemon capability: it runs a command (`crate::receipts`) wrapping
+/// `set_title` on a thread it owns.
+pub const COMMAND_SET_TITLE: &str = "command_set_title";
+
+/// A daemon capability: it runs a command (`crate::receipts`) wrapping
+/// `set_placement` on a thread it owns.
+pub const COMMAND_SET_PLACEMENT: &str = "command_set_placement";
+
+/// A daemon capability: it answers `process_memory`, its own memory and its
+/// machine's now (`crate::process::Memory`).
+pub const PROCESS_MEMORY: &str = "process_memory";
+
+/// A daemon capability: it rereads a replica fork's transcript once the
+/// fork's history copy completes, so the owner sends it no `RESYNC` for that.
+pub const FORK_COMPLETION: &str = "fork_completion";
+
+/// A link capability: this endpoint emits and consumes `river-pilot-*` event
+/// names natively. Peers lacking this capability on a flavor that configures a
+/// `RemoteDaemonFallback` have their wire event names translated between
+/// `fallback.event_prefix` and `"river-pilot-"`.
+pub const RIVER_PILOT_EVENTS: &str = "river_pilot_events";
+
+/// A daemon capability: accepts Windows drive-rooted (`C:\…`), UNC (`\\server\share`),
+/// and verbatim (`\\?\…`) paths in workspace/thread calls without misclassifying
+/// them as obsolete `host:path` SSH remotes.
+pub const WINDOWS_PATHS: &str = "windows_paths";
+
+/// A daemon capability: it takes `import_thread` from a peer and runs
+/// `fork_to_host` on its own threads.
+pub const THREAD_HANDOFF: &str = "thread_handoff";
+
+/// A daemon capability: it runs `host_run` and `host_run_stop`, a command
+/// whose input and output stay in memory, for its own user and for the
+/// hosts linked to it directly (`river-pilot-daemon cli exec`, `host_exec`).
+pub const HOST_RUN: &str = "host_run";
+
+/// A capability a client names in its hello: it parks a call answered as
+/// one that may have run (`link::REPLAY_UNKNOWN`) until something changes,
+/// rather than sending it again at once. Only such a client is told that a
+/// call that failed inside the daemon may have run (`serve::may_have_run`);
+/// any other is told it failed, which it takes as a refusal. A window from
+/// before parking sends such a call again at once, as a new call, and a
+/// handler that fails every time would run again and again.
+pub const PARKS_MAY_HAVE_RUN: &str = "parks_may_have_run";
+
+/// A capability a daemon that dials a peer names in its hello: it answers
+/// calls that peer sends on the data connection (`serve::Calls`). Calls
+/// whose replies can be large then travel there, as this end's own do, so
+/// they never hold up the small ones on control.
+pub const DATA_CALLS: &str = "data_calls";
+
+/// A daemon capability: a linked host signs it in to a sign-in of its own
+/// by token exchange, and out again (`Request::LinkedSignIn`,
+/// `crate::linked_sign_in`). A daemon without it is never sent one: it
+/// would drop the call unanswered.
+pub const LINKED_SIGN_IN: &str = "linked_sign_in";
+
+/// A daemon capability: `Action::Send` accepts optional `page` metadata
+/// (`message::PageReply`) for replies sent from an interactive HTML preview,
+/// validates bounds, and frames the reply to the model as untrusted page
+/// output. A window falls back to quoting into the composer for older hosts.
+pub const PAGE_REPLY: &str = "page_reply";
+
+/// A daemon capability: it says where each message a window sent stands.
+/// A message the user takes off a thread's queue is named in the `queue`
+/// event's `canceled` (and its `requests` row's outcome is `canceled`),
+/// and `request_outcomes` answers, for a thread's message ids, whether
+/// each is still queued, accepted (its transcript item exists), canceled,
+/// or gone. A window keeps a message it delivered on screen until one of
+/// these says it is settled, instead of reading it from a queue row that
+/// went missing.
+pub const REQUEST_OUTCOMES: &str = "request_outcomes";
+
+/// A daemon capability: it tells each window's data connection whether its
+/// agents work as the connection opens, so the window's keep-awake state
+/// starts current rather than at the next change.
+pub const KEEP_AWAKE_STATE: &str = "keep_awake_state";
+
+/// A daemon capability: it runs `peer_answer`, a linked host's thread
+/// answering a question of a thread this daemon owns (`answer_question`).
+pub const PEER_ANSWER: &str = "peer_answer";
+
+/// A daemon capability: the user's answer to a question may carry pictures
+/// (`questions::Answer::attachments`), which reach the thread's agent with
+/// the answer. A daemon without it records the answer and drops them, so a
+/// window offers them only for a thread whose owner lists this.
+pub const ANSWER_ATTACHMENTS: &str = "answer_attachments";
+/// A dialing daemon capability: it recognizes `Hello.shared` and keeps
+/// shared-host links one-way (no upward frames, no inbound calls, no openers).
+pub const ONE_WAY_SHARED_HOST: &str = "one_way_shared_host";
+
+/// Capabilities that require a mutual `Actor::Peer` session and are withheld
+/// from one-way shared-daemon client links.
+pub const PEER_ONLY_CAPABILITIES: [&str; 4] =
+    [HOST_RUN, THREAD_HANDOFF, PEER_ANSWER, PEER_AGENT_READS];
+
+/// A client capability: this window was launched in isolated shared-client
+/// mode (`RIVER_PILOT_CLIENT_ONLY=1`), so a shared daemon may still route browser
+/// `open_url` sign-in callbacks to it while suppressing them for older or
+/// non-isolated desktop attachments.
+pub const SHARED_CLIENT: &str = "shared_client";
+
+/// Why a shared daemon (`shared-daemon.toml`) refuses a trusted host link
+/// to it: `name` is the shared daemon's. A link refused this way, by either
+/// end, is told apart from a version refusal on the Hosts page by the words
+/// "shared daemon" in it (`HostsSettings.tsx`), which nothing on the wire
+/// says otherwise yet; `the_shared_refusals_name_a_shared_daemon` holds them.
+pub fn shared_daemon_refusal(name: &str) -> String {
+    format!("{name} is a shared daemon and does not accept trusted host links")
+}
+
+/// Why a shared daemon, `shared`, refuses a personal daemon, `peer`, that
+/// dials it as a trusted host and cannot link one way
+/// (`ONE_WAY_SHARED_HOST`): an update there lets it.
+pub fn shared_daemon_update_refusal(shared: &str, peer: &str) -> String {
+    format!(
+        "{shared} is a shared daemon; update River Pilot on {peer} to connect as a one-way shared host"
+    )
+}
+
+/// What a shared daemon from before one-way links says as it refuses a
+/// daemon that dials it as a trusted host, after its own name: such a
+/// daemon takes the dialing one as its client, which it then links as
+/// (`link::client`, `is_legacy_remote_shared_refusal`).
+pub const LEGACY_SHARED_DAEMON_REFUSAL: &str = " is a shared daemon; open it from Settings → Hosts → Shared daemon instead of adding a trusted host link";
+
+/// Why a daemon refuses a link from a peer whose hello says it is shared:
+/// `name` is the peer's. Told apart as `shared_daemon_refusal` is.
+pub fn shared_peer_refusal(name: &str) -> String {
+    format!("{name} is a shared daemon and cannot be linked as a trusted host")
+}
+
+/// This process, named afresh each start. A daemon says it in its hello, so
+/// the far end knows a restart happened: a reply cache, or anything the
+/// daemon counted in memory, is gone.
+pub static INSTANCE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Hello {
+    pub role: Role,
+    pub client: ClientId,
+    pub protocol: u32,
+    /// The daemon's host id; empty from an app, set by a peer daemon.
+    #[serde(default)]
+    pub host: String,
+    /// What to call the sender in the interface: a daemon's computer name.
+    #[serde(default)]
+    pub name: String,
+    /// The daemon's build; empty from a client.
+    #[serde(default)]
+    pub version: String,
+    /// The daemon process, fresh each start: a reply cache from another
+    /// instance cannot answer a repeated call. Empty from a client.
+    #[serde(default)]
+    pub instance: String,
+    /// What this end understands beyond the oldest wire format.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// The `LINK_LEVEL` the sender speaks; 0 from a build before this field.
+    #[serde(default)]
+    pub link_level: u32,
+    /// Whether this daemon serves a shared team account (`shared-daemon.toml`);
+    /// false from a build before this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+    /// The sender's OS (`std::env::consts::OS`, e.g. `"macos"` or `"linux"`);
+    /// absent from older builds or clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<String>,
+    /// The sender's home directory (`$HOME`); absent from older builds or clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+}
+
+impl Hello {
+    /// The link level the sender speaks: a build before `link_level` that
+    /// declares `hosts` speaks level 2.
+    pub fn level(&self) -> u32 {
+        let hosts = self
+            .capabilities
+            .iter()
+            .any(|c| c == crate::session::HOSTS_CAPABILITY);
+        match self.link_level {
+            0 if hosts => 2,
+            0 => 1,
+            level => level,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Control,
+    Data,
+}
+
+/// Which connection a request travels on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    Control,
+    Data,
+}
+
+/// One client instance; with a `CallId`, names a call uniquely, so a call
+/// redelivered after a reconnect is answered once.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
+pub struct ClientId(pub String);
+
+impl ClientId {
+    pub fn fresh() -> Self {
+        Self(uuid::Uuid::new_v4().to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CallId(pub u64);
+
+/// `line` as one wire line, without its newline.
+pub fn encode<M: Serialize>(line: &Line<M>) -> String {
+    serde_json::to_string(line).expect("a link line serializes")
+}

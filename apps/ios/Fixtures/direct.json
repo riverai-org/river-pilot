@@ -1,0 +1,54 @@
+{
+  "challenge": {
+    "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "protocol": 1,
+    "type": "challenge"
+  },
+  "code": "XFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFw",
+  "hello": {
+    "pairing": {
+      "code": "XFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFw",
+      "name": "Ada's iPhone",
+      "platform": "ios"
+    },
+    "publicKey": "BGmAm-btpeA5JYZZd2NjsaNdVXWdcy9XsNRqILBCcVsj49LEhAekBHwHmkq_E0CoxOJBb3yk6wUudAW9xiKlHlI",
+    "signature": "MEUCIQCj_n2PTvKa7lf2yyyYvn92H6izX25hiXI3rWJlo-xOnwIgKCIF2125Uokk0dhWEKRbeNioRbsjnHMLH3beGDEwLVI",
+    "type": "hello"
+  },
+  "link": "river-pilot://pair?v=1&url=wss%3A%2F%2Fada-mac.tail1234.ts.net%3A8722%2Fclient&pin=oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8&code=XFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFxcXFw&host=7b2c9e40-5a3d-4c8e-b1f2-0d9e8c7b6a5f&name=Ada%27s%20MacBook%20Pro",
+  "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+  "pin": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+  "signedMessage": "72697665722d70696c6f742d6469726563742d763100000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1fa0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+  "welcome": {
+    "device": "9bda95bda1ef8f1b61f6d47223f4a119",
+    "host": {
+      "id": "7b2c9e40-5a3d-4c8e-b1f2-0d9e8c7b6a5f",
+      "name": "Ada's MacBook Pro",
+      "protocol": 1,
+      "version": "0.1.0"
+    },
+    "type": "welcome"
+  },
+  "welcomeWithIroh": {
+    "device": "9bda95bda1ef8f1b61f6d47223f4a119",
+    "host": {
+      "id": "7b2c9e40-5a3d-4c8e-b1f2-0d9e8c7b6a5f",
+      "name": "Ada's MacBook Pro",
+      "protocol": 1,
+      "version": "0.1.0"
+    },
+    "iroh": {
+      "addrs": [
+        "192.168.1.20:8722",
+        "[fd7a:115c:a1e0::1]:8722"
+      ],
+      "endpoint": "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6",
+      "lookup": "public",
+      "relays": [
+        "https://relay-a.example./",
+        "https://relay-b.example./"
+      ]
+    },
+    "type": "welcome"
+  }
+}

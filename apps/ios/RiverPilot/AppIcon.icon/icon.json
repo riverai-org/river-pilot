@@ -1,0 +1,41 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "extended-srgb:0.10196078,0.21568627,0.47058824,1.00000000",
+      "extended-srgb:0.03137255,0.05490196,0.18823529,1.00000000"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0,
+        "y": 0
+      },
+      "stop": {
+        "x": 1,
+        "y": 1
+      }
+    }
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "Mark.svg",
+          "name": "Mark",
+          "glass": true
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.25
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.18
+      },
+      "name": "Pilot mark"
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

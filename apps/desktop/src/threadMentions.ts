@@ -1,0 +1,259 @@
+/** Thread mentions: `@` completions in the composer and the `thread:<id>`
+ * links they insert. The backend attaches each mentioned thread's context to
+ * the prompt it hands the agent (`src-tauri/src/mentions.rs`). */
+
+import { attachmentLinks } from './attachmentReferences';
+import type { Thread } from './types';
+
+export interface MentionCandidate {
+  id: string;
+  title: string;
+  lastUsedAt?: string;
+  placement: 'active' | 'backlog' | 'retired';
+  /** The host id of the daemon that owns the thread; absent means this machine. */
+  host?: string;
+  /** The thread's workspace directory, for resolving file links in peer messages. */
+  cwd?: string;
+  /** Legacy remote host prefix on `cwd`, when present. */
+  remote?: string | null;
+  /** What the thread is working on, for the stage of a plan it owns. */
+  status?: Thread['status'];
+  requestId?: Thread['requestId'];
+  peerOnly?: Thread['peerOnly'];
+}
+
+/** The thread ID a Markdown link href refers to, when it is a thread link. */
+export function threadReference(href: string | undefined): string | undefined {
+  const match = href && /^thread:([\w-]+)$/.exec(href);
+  return match ? match[1] : undefined;
+}
+
+/** The one written form of a thread reference: the link the composer inserts
+ * for a chosen thread and the text "Copy thread reference" puts on the
+ * clipboard. Pasted anywhere in a message it renders as the same chip. */
+export function mentionToken(thread: Pick<MentionCandidate, 'id' | 'title'>): string {
+  const label = thread.title.replace(/[[\]]/g, ' ').trim() || thread.id;
+  return `[@${label}](thread:${thread.id})`;
+}
+
+/** The `@query` under the caret, as the span it occupies in `text`. */
+export function mentionQuery(
+  text: string,
+  caret: number,
+): { start: number; end: number; query: string } | undefined {
+  const match = /(^|\s)@([^\s@]*)$/.exec(text.slice(0, caret));
+  if (!match) return;
+  return { start: caret - match[2].length - 1, end: caret, query: match[2] };
+}
+
+/** Threads matching `query`, best first: title prefix, then word prefix, then
+ * any substring, each group newest first. The current thread is excluded. */
+export function matchThreads<T extends MentionCandidate>(
+  threads: readonly T[],
+  query: string,
+  current: string,
+  limit = 8,
+): T[] {
+  const needle = fold(query);
+  const ranked = threads.flatMap((thread) => {
+    if (thread.id === current) return [];
+    const title = fold(thread.title);
+    const rank = !needle
+      ? 0
+      : title.startsWith(needle)
+        ? 0
+        : title.split(/\s+/).some((word) => word.startsWith(needle))
+          ? 1
+          : title.includes(needle)
+            ? 2
+            : -1;
+    return rank < 0 ? [] : [{ thread, rank }];
+  });
+  ranked.sort(
+    (a, b) =>
+      a.rank - b.rank ||
+      placementOrder(a.thread) - placementOrder(b.thread) ||
+      (b.thread.lastUsedAt ?? '').localeCompare(a.thread.lastUsedAt ?? ''),
+  );
+  return ranked.slice(0, limit).map((entry) => entry.thread);
+}
+
+/** Case- and accent-insensitive comparison form. */
+function fold(text: string): string {
+  return text.normalize('NFD').replace(/\p{M}/gu, '').toLocaleLowerCase();
+}
+
+function placementOrder(thread: MentionCandidate): number {
+  return thread.placement === 'retired' ? 1 : 0;
+}
+
+/** A chip as it sits in the composer: `start..end` in the written text,
+ * `shownStart..shownEnd` in the text the composer shows. */
+export interface ShownMention {
+  /** The thread's ID, or the file an attachment reference links. */
+  id: string;
+  /** Set for a pasted or dropped file's reference (`attachmentReferences.ts`). */
+  attachment?: true;
+  label: string;
+  start: number;
+  end: number;
+  shownStart: number;
+  shownEnd: number;
+}
+
+/** What the composer shows for a written message: every thread link reads
+ * as its `@label` and every attachment reference as the file's name, which
+ * the composer draws as one chip. */
+export interface ComposerText {
+  shown: string;
+  mentions: ShownMention[];
+}
+
+const MENTION_LINK = /\[(@[^\]\n]*)\]\(thread:([\w-]+)\)/g;
+
+export function composerText(text: string): ComposerText {
+  const links = [
+    ...[...text.matchAll(MENTION_LINK)].map((match) => ({
+      id: match[2],
+      label: match[1],
+      attachment: false,
+      start: match.index,
+      end: match.index + match[0].length,
+    })),
+    ...attachmentLinks(text).map((link) => ({
+      ...link,
+      id: link.target,
+      attachment: true as const,
+    })),
+  ].sort((a, b) => a.start - b.start);
+  const mentions: ShownMention[] = [];
+  let shown = '';
+  let last = 0;
+  for (const { id, attachment, label, start, end } of links) {
+    if (start < last) continue;
+    shown += text.slice(last, start);
+    mentions.push({
+      id,
+      ...(attachment && { attachment }),
+      label,
+      start,
+      end,
+      shownStart: shown.length,
+      shownEnd: shown.length + label.length,
+    });
+    shown += label;
+    last = end;
+  }
+  return { shown: shown + text.slice(last), mentions };
+}
+
+/** The written offset of a shown offset. An offset inside a chip resolves to
+ * the chip's start or end, per `side`. */
+export function writtenOffset(view: ComposerText, shown: number, side: 'start' | 'end'): number {
+  let delta = 0;
+  for (const mention of view.mentions) {
+    if (shown <= mention.shownStart) break;
+    if (shown < mention.shownEnd) return side === 'start' ? mention.start : mention.end;
+    delta = mention.end - mention.shownEnd;
+  }
+  return shown + delta;
+}
+
+/** The shown offset of a written offset; inside a link it is the chip's end. */
+export function shownOffset(view: ComposerText, written: number): number {
+  let delta = 0;
+  for (const mention of view.mentions) {
+    if (written <= mention.start) break;
+    if (written < mention.end) return mention.shownEnd;
+    delta = mention.end - mention.shownEnd;
+  }
+  return written - delta;
+}
+
+/** An edit of the written text: `from..to` replaced by `inserted`. */
+export interface WrittenEdit {
+  text: string;
+  caret: number;
+  shown: string;
+  shownCaret: number;
+  from: number;
+  to: number;
+  inserted: string;
+}
+
+/** Applies an edit of the shown text to the written text. `selection` is the
+ * shown selection just before the edit, when known; it pins a replacement
+ * of selected text exactly. Otherwise `caret`, the shown caret after the
+ * edit, places an ambiguous change. Any edit that touches part of a chip
+ * removes the whole chip. */
+export function applyShownEdit(
+  text: string,
+  nextShown: string,
+  caret: number,
+  selection?: readonly [number, number],
+): WrittenEdit {
+  const view = composerText(text);
+  const shown = view.shown;
+  let prefix: number;
+  let removedEnd: number;
+  const [selected, selectedEnd] = selection ?? [0, 0];
+  if (
+    selected < selectedEnd &&
+    nextShown.length >= shown.length - (selectedEnd - selected) &&
+    nextShown.startsWith(shown.slice(0, selected)) &&
+    nextShown.endsWith(shown.slice(selectedEnd))
+  ) {
+    prefix = selected;
+    removedEnd = selectedEnd;
+  } else {
+    const limit = Math.min(shown.length, nextShown.length);
+    let suffix = 0;
+    while (suffix < limit && shown.at(-1 - suffix) === nextShown.at(-1 - suffix)) suffix++;
+    suffix = Math.min(suffix, Math.max(0, nextShown.length - caret));
+    prefix = 0;
+    while (prefix < limit - suffix && shown[prefix] === nextShown[prefix]) prefix++;
+    removedEnd = shown.length - suffix;
+  }
+  const inserted = nextShown.slice(prefix, nextShown.length - (shown.length - removedEnd));
+  const from = writtenOffset(view, prefix, prefix === removedEnd ? 'end' : 'start');
+  const to = writtenOffset(view, removedEnd, 'end');
+  const next = text.slice(0, from) + inserted + text.slice(to);
+  const nextView = composerText(next);
+  const written = from + inserted.length;
+  return {
+    text: next,
+    caret: written,
+    shown: nextView.shown,
+    shownCaret: shownOffset(nextView, written),
+    from,
+    to,
+    inserted,
+  };
+}
+
+/** Moves selection ends out of chips. An end that steps into a chip from one
+ * of its edges leaves through the other, so arrow keys and Shift+arrow cross
+ * a chip in one move both ways. Otherwise a caret goes to the nearer edge and
+ * a selection widens to cover the chip. */
+export function snapSelection(
+  view: ComposerText,
+  start: number,
+  end: number,
+  previous: readonly [number, number],
+): [number, number] {
+  const snap = (offset: number, before: number, widen?: 'start' | 'end') => {
+    const chip = view.mentions.find((m) => m.shownStart < offset && offset < m.shownEnd);
+    if (!chip) return offset;
+    if (before === chip.shownStart) return chip.shownEnd;
+    if (before === chip.shownEnd) return chip.shownStart;
+    if (widen) return widen === 'start' ? chip.shownStart : chip.shownEnd;
+    return offset - chip.shownStart <= chip.shownEnd - offset ? chip.shownStart : chip.shownEnd;
+  };
+  if (start === end) {
+    const caret = snap(start, previous[0] === previous[1] ? previous[0] : -1);
+    return [caret, caret];
+  }
+  const snappedStart = snap(start, previous[0], 'start');
+  const snappedEnd = snap(end, previous[1], 'end');
+  return [Math.min(snappedStart, snappedEnd), Math.max(snappedStart, snappedEnd)];
+}

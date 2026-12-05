@@ -1,0 +1,96 @@
+{
+  "asOf": 480,
+  "before": null,
+  "entries": [
+    {
+      "key": "[\"22222222-2222-4222-8222-222222222222\",217]",
+      "row": {
+        "body": {
+          "entries": [
+            {
+              "at": "2026-11-15T06:00:00.000Z",
+              "id": "prompt-0",
+              "kind": "user",
+              "message": {
+                "type": "text"
+              },
+              "seq": 217,
+              "state": "complete",
+              "text": "Prompt 0"
+            },
+            {
+              "endAt": "2026-11-15T06:00:00.000Z",
+              "events": 2,
+              "id": "call-0-0",
+              "kind": "work",
+              "lastTool": "bash",
+              "seq": 218,
+              "startAt": "2026-11-15T06:00:00.000Z",
+              "through": 219,
+              "unfinished": 0
+            },
+            {
+              "at": "2026-11-15T06:00:00.000Z",
+              "completedSeq": 220,
+              "id": "reply-0",
+              "kind": "assistant",
+              "reply": true,
+              "seq": 220,
+              "state": "complete",
+              "text": "Two findings, both fixed."
+            }
+          ]
+        },
+        "items": 4,
+        "seq": 217,
+        "shown": 2,
+        "thread_id": "22222222-2222-4222-8222-222222222222",
+        "through": 220
+      },
+      "seq": 480,
+      "tbl": "turns"
+    },
+    {
+      "key": "[\"11111111-1111-4111-8111-111111111111\",209]",
+      "row": {
+        "body": {
+          "entries": [
+            {
+              "endAt": "2026-11-15T06:00:00.000Z",
+              "events": 7,
+              "id": "call-2-63",
+              "kind": "work",
+              "lastTool": "bash",
+              "seq": 209,
+              "startAt": "2026-11-15T06:00:00.000Z",
+              "through": 215,
+              "unfinished": 0
+            },
+            {
+              "at": "2026-11-15T06:00:00.000Z",
+              "completedSeq": 216,
+              "id": "reply-2",
+              "kind": "assistant",
+              "reply": true,
+              "seq": 216,
+              "state": "complete",
+              "text": "A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply l",
+              "textBytes": 4200
+            }
+          ]
+        },
+        "items": 8,
+        "seq": 209,
+        "shown": 1,
+        "thread_id": "11111111-1111-4111-8111-111111111111",
+        "through": 216
+      },
+      "seq": 480,
+      "tbl": "turns"
+    }
+  ],
+  "generation": "5a3d4c8e-b1f2-4d9e-8c7b-6a5f7b2c9e40",
+  "rest": [
+    "33333333-3333-4333-8333-333333333333"
+  ]
+}

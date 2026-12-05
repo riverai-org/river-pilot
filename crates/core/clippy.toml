@@ -1,0 +1,57 @@
+# clippy reads only the nearest clippy.toml, so this one carries the root's
+# whole spawn and kill ban (see /clippy.toml for its rules and categories)
+# beside the reset rule below; `scripts/test_spawn_lint.py` holds the two in
+# step.
+#
+# Changing files and directories: the modules a deletion of local history, a
+# full reset or a rollback runs deny these (`clippy::disallowed_methods`),
+# and change the disk only through `reset_fs`, which never follows a link
+# and changes only what lies in a directory it resolved. The other modules
+# that change the disk take an exception for the lint, each in its own file
+# (`#![expect(clippy::disallowed_methods, reason = "...")]`, so one that no
+# longer changes the disk fails until its exception goes), and
+# `scripts/test_spawn_lint.py` pins that list, which may only shrink.
+#
+# Allowing that lint in a module lets a spawn or a kill through too, so the
+# spawn types are refused with a second lint, `clippy::disallowed_types`,
+# which no removal rule allows: a raw `Command` named anywhere in this crate
+# takes an exception with a category as a spawn does. A spawn or kill that
+# names no type (`environment::command`, `libc::kill`) is refused in an
+# allowing module by `scripts/test_spawn_lint.py`.
+disallowed-types = [
+    { path = "std::process::Command", reason = "start it with river_pilot_process::Grouped, in a process group of its own; a spawn that must stay raw takes #[expect(clippy::disallowed_types, reason = \"<category>: <why>\")], categories in /clippy.toml" },
+    { path = "tokio::process::Command", reason = "start it with river_pilot_process::Grouped, in a process group of its own; a spawn that must stay raw takes #[expect(clippy::disallowed_types, reason = \"<category>: <why>\")], categories in /clippy.toml" },
+]
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "start it with river_pilot_process::Grouped, in a process group of its own; a spawn that must stay raw takes #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = \"<category>: <why>\")], categories in /clippy.toml" },
+    { path = "tokio::process::Command::new", reason = "start it with river_pilot_process::Grouped, in a process group of its own; a spawn that must stay raw takes #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = \"<category>: <why>\")], categories in /clippy.toml" },
+    { path = "river_pilot_harness::environment::command", reason = "start it with environment::grouped, in a process group of its own; a spawn that must stay raw takes #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = \"<category>: <why>\")], categories in /clippy.toml" },
+    { path = "libc::killpg", reason = "signal a group through river_pilot_process's handles (GroupChild, Owned, GroupSignal), which reach it only while its leader is unreaped; a group this process cannot own takes #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = \"<category>: <why>\")], categories in /clippy.toml", allow-invalid = true },
+    { path = "nix::sys::signal::killpg", reason = "signal a group through river_pilot_process's handles (GroupChild, Owned, GroupSignal), which reach it only while its leader is unreaped; a group this process cannot own takes #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = \"<category>: <why>\")], categories in /clippy.toml", allow-invalid = true },
+    { path = "rustix::process::kill_process_group", reason = "signal a group through river_pilot_process's handles (GroupChild, Owned, GroupSignal), which reach it only while its leader is unreaped; a group this process cannot own takes #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = \"<category>: <why>\")], categories in /clippy.toml", allow-invalid = true },
+    { path = "rustix::process::test_kill_process_group", reason = "look at a group through river_pilot_process's handles, which hold its leader unreaped; a group this process cannot own takes #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = \"<category>: <why>\")], categories in /clippy.toml", allow-invalid = true },
+    { path = "libc::kill", reason = "signal a group through river_pilot_process's handles; a negative pid signals a group. A kill of one process by its own pid takes #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = \"<category>: <why>\")], categories in /clippy.toml", allow-invalid = true },
+    { path = "nix::sys::signal::kill", reason = "signal a group through river_pilot_process's handles; a negative pid signals a group. A kill of one process by its own pid takes #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = \"<category>: <why>\")], categories in /clippy.toml", allow-invalid = true },
+    { path = "rustix::process::kill_process", reason = "signal a group through river_pilot_process's handles; a negative pid, which only a debug build refuses, signals a group. A kill of one process by its own pid takes #[expect(clippy::disallowed_methods, clippy::disallowed_types, reason = \"<category>: <why>\")], categories in /clippy.toml", allow-invalid = true },
+    { path = "std::fs::remove_file", reason = "a reset changes the disk only through reset_fs" },
+    { path = "std::fs::remove_dir", reason = "a reset changes the disk only through reset_fs" },
+    { path = "std::fs::remove_dir_all", reason = "a reset changes the disk only through reset_fs" },
+    { path = "fs_err::remove_file", reason = "a reset changes the disk only through reset_fs" },
+    { path = "fs_err::remove_dir", reason = "a reset changes the disk only through reset_fs" },
+    { path = "fs_err::remove_dir_all", reason = "a reset changes the disk only through reset_fs" },
+    { path = "tokio::fs::remove_file", reason = "a reset changes the disk only through reset_fs" },
+    { path = "tokio::fs::remove_dir", reason = "a reset changes the disk only through reset_fs" },
+    { path = "tokio::fs::remove_dir_all", reason = "a reset changes the disk only through reset_fs" },
+    { path = "std::fs::rename", reason = "a reset changes the disk only through reset_fs" },
+    { path = "std::fs::create_dir", reason = "a reset changes the disk only through reset_fs" },
+    { path = "std::fs::create_dir_all", reason = "a reset changes the disk only through reset_fs" },
+    { path = "std::fs::copy", reason = "a reset changes the disk only through reset_fs" },
+    { path = "fs_err::rename", reason = "a reset changes the disk only through reset_fs" },
+    { path = "fs_err::create_dir", reason = "a reset changes the disk only through reset_fs" },
+    { path = "fs_err::create_dir_all", reason = "a reset changes the disk only through reset_fs" },
+    { path = "fs_err::copy", reason = "a reset changes the disk only through reset_fs" },
+    { path = "tokio::fs::rename", reason = "a reset changes the disk only through reset_fs" },
+    { path = "tokio::fs::create_dir", reason = "a reset changes the disk only through reset_fs" },
+    { path = "tokio::fs::create_dir_all", reason = "a reset changes the disk only through reset_fs" },
+    { path = "tokio::fs::copy", reason = "a reset changes the disk only through reset_fs" },
+]

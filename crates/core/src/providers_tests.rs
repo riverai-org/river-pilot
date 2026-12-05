@@ -1,0 +1,4861 @@
+use super::*;
+use crate::{
+    app::{Events, Install, NoopPlatform},
+    config::ModelInfo,
+    provider::ModelSource,
+};
+use fs_err::os::unix::fs::OpenOptionsExt;
+use river_pilot_harness::{AuthScheme, Credential};
+use std::io::Write;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    task::JoinHandle,
+};
+
+/// `resolve_in` with no configured providers, as the nickname rules were
+/// written before providers.
+fn resolve_preferring(
+    name: &str,
+    listed: &[String],
+    preferred: Option<&str>,
+) -> Result<Option<String>> {
+    resolve_in(name, listed, &[], preferred)
+}
+
+#[test]
+fn model_nicknames_keep_exact_ids_and_unique_fragments() {
+    let listed = ["claude-fable-5", "claude-fable-5-1", "gpt-6-astra"].map(str::to_owned);
+    for (name, expected) in [
+        ("claude-fable-5", "claude-fable-5"),
+        ("claude-fable-5-1", "claude-fable-5-1"),
+        ("astra", "gpt-6-astra"),
+        ("ASTRA", "gpt-6-astra"),
+        ("Fable", "claude-fable-5-1"),
+    ] {
+        assert_eq!(
+            resolve_model(name, &listed).unwrap().as_deref(),
+            Some(expected)
+        );
+    }
+    assert_eq!(resolve_model("missing", &listed).unwrap(), None);
+    assert_eq!(resolve_model("astra", &[]).unwrap(), None);
+}
+
+#[test]
+fn model_nicknames_select_the_latest_numeric_version_in_any_list_order() {
+    for (name, ids, expected) in [
+        (
+            "fable",
+            vec!["claude-fable-5", "claude-fable-5-1"],
+            "claude-fable-5-1",
+        ),
+        (
+            "model",
+            vec!["model-5-1-2", "model-5-1-10", "model-5-1"],
+            "model-5-1-10",
+        ),
+        (
+            "model",
+            vec!["model-5-10", "model-6", "model-5-99"],
+            "model-6",
+        ),
+        (
+            "model",
+            vec!["model-4.1", "model-4.10", "model-4.2"],
+            "model-4.10",
+        ),
+        ("model", vec!["model-4.1-2", "model-4-1.10"], "model-4-1.10"),
+        (
+            "model",
+            vec!["model-2025-10-01", "model-2025-9-30", "model-2024-12-31"],
+            "model-2025-10-01",
+        ),
+        ("model", vec!["model-1", "MODEL-2"], "MODEL-2"),
+        ("odel", vec!["model", "model-1"], "model-1"),
+        ("model", vec!["model-0002", "model-10"], "model-10"),
+        (
+            "model",
+            vec!["model-18446744073709551616", "model-9"],
+            "model-18446744073709551616",
+        ),
+        ("model", vec!["model-1.0", "model-1-0"], "model-1.0"),
+        (
+            "astra",
+            vec!["gpt-6-astra", "gpt-6.2-astra", "gpt-6.1-astra"],
+            "gpt-6.2-astra",
+        ),
+        (
+            "sol",
+            vec!["gpt-5.6-sol", "gpt-6.2-sol", "gpt-6-sol", "gpt-6.1-sol"],
+            "gpt-6.2-sol",
+        ),
+        // A trailing revision of a release still outranks the release.
+        (
+            "2.0-flash-lite",
+            vec!["gemini-2.0-flash-lite", "gemini-2.0-flash-lite-001"],
+            "gemini-2.0-flash-lite-001",
+        ),
+    ] {
+        let mut listed: Vec<String> = ids.into_iter().map(str::to_owned).collect();
+        for _ in 0..2 {
+            assert_eq!(
+                resolve_model(name, &listed).unwrap().as_deref(),
+                Some(expected),
+                "{listed:?}"
+            );
+            listed.reverse();
+        }
+    }
+}
+
+#[test]
+fn the_configured_reviewer_wins_among_versions_of_its_family() {
+    let listed = [
+        "gpt-6-astra",
+        "gpt-6.2-astra",
+        "gpt-5.5",
+        "claude-fable-5-1",
+    ]
+    .map(str::to_owned);
+    for (name, preferred, expected) in [
+        ("astra", Some("gpt-6-astra"), "gpt-6-astra"),
+        ("ASTRA", Some("gpt-6-astra"), "gpt-6-astra"),
+        ("astra", Some("gpt-6.2-astra"), "gpt-6.2-astra"),
+        ("astra", None, "gpt-6.2-astra"),
+        // A reviewer of another family leaves the latest.
+        ("astra", Some("claude-fable-5-1"), "gpt-6.2-astra"),
+        // An exact ID is never redirected.
+        ("gpt-6.2-astra", Some("gpt-6-astra"), "gpt-6.2-astra"),
+    ] {
+        assert_eq!(
+            resolve_preferring(name, &listed, preferred)
+                .unwrap()
+                .as_deref(),
+            Some(expected),
+            "{name} with {preferred:?}"
+        );
+    }
+    // Across families the reviewer settles nothing, and each suggested
+    // fragment selects the model it is offered for under the same rule.
+    let preferred = Some("gpt-6-astra");
+    let error = resolve_preferring("gpt", &listed, preferred)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("ambiguous"), "{error}");
+    for id in matching_models("gpt", &listed) {
+        let nickname = shortest_nickname(id, &listed, preferred);
+        assert!(error.contains(&format!("{nickname:?} for {id}")), "{error}");
+        assert_eq!(
+            resolve_preferring(nickname, &listed, preferred)
+                .unwrap()
+                .as_deref(),
+            Some(id),
+            "{nickname:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nicknames_follow_the_configured_reviewer_but_newest_does_not() {
+    let catalog = Catalog::default();
+    let models: Vec<Value> = [
+        "gpt-6-astra",
+        "gpt-6.2-astra",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+    ]
+    .map(|id| json!({"id": id}))
+    .to_vec();
+    let mut config = Config::default();
+    catalog.relist(&config, &models, &[]).await;
+    for (reviewer, astra, fable) in [
+        ("gpt-6-astra", "gpt-6-astra", "claude-fable-5-2"),
+        // Switching the reviewer in Settings moves the nickname with it.
+        ("gpt-6.2-astra", "gpt-6.2-astra", "claude-fable-5-2"),
+        // A reviewer given as a nickname counts as what it resolves to.
+        ("6-astra", "gpt-6-astra", "claude-fable-5-2"),
+        ("claude-fable-5-1", "gpt-6.2-astra", "claude-fable-5-1"),
+        // A reviewer that matches nothing leaves the latest.
+        ("wonder", "gpt-6.2-astra", "claude-fable-5-2"),
+    ] {
+        config.review.model = reviewer.to_owned();
+        assert_eq!(
+            catalog.resolve(&config, "astra").await.unwrap().as_deref(),
+            Some(astra),
+            "astra with reviewer {reviewer}"
+        );
+        assert_eq!(
+            catalog.resolve(&config, "fable").await.unwrap().as_deref(),
+            Some(fable),
+            "fable with reviewer {reviewer}"
+        );
+        // The memory agent's upgrade looks for the newest regardless.
+        assert_eq!(
+            catalog.newest(&config, "fable").await.unwrap().as_deref(),
+            Some("claude-fable-5-2")
+        );
+    }
+}
+
+#[test]
+fn model_version_grammar_requires_complete_decimal_components() {
+    for (id, family, version) in [
+        ("model", "model", vec![""]),
+        ("model-0", "model", vec![""]),
+        ("model-004.01-0002", "model", vec!["4", "1", "2"]),
+        ("model-2025-10-01", "model", vec!["2025", "10", "1"]),
+        ("model-5beta", "model-5beta", vec![""]),
+        ("model-5-beta", "model-5-beta", vec![""]),
+        ("model-5.", "model-5.", vec![""]),
+        ("model-5..1", "model-5..1", vec![""]),
+        ("model-5-", "model-5-", vec![""]),
+        ("model-5--1", "model-5-", vec!["1"]),
+        ("model-5beta-2", "model-5beta", vec!["2"]),
+        ("model-５", "model-５", vec![""]),
+        ("-5", "-5", vec![""]),
+    ] {
+        assert_eq!(model_version(id), (family, version), "{id}");
+    }
+}
+
+#[test]
+fn newer_versions_read_trailing_then_embedded_versions() {
+    for (current, newer, expected) in [
+        ("claude-fable-5-1", "claude-fable-5-2", true),
+        ("gemini-2.0-flash-lite", "gemini-2.0-flash-lite-001", true),
+        ("gpt-6-astra", "gpt-6.2-astra", true),
+        ("gpt-6.2-astra", "gpt-6-astra", false),
+        ("gpt-6-astra", "gpt-6.2-astra-mini", false),
+        ("gpt-6.2-astra", "GPT-6.2-astra", false),
+    ] {
+        assert_eq!(
+            newer_version_of(current, newer),
+            expected,
+            "{current} -> {newer}"
+        );
+    }
+}
+
+#[test]
+fn embedded_versions_need_one_numeric_middle_segment_and_no_trailing_version() {
+    for (id, expected) in [
+        ("gpt-6.2-astra", Some(("gpt-*-astra", vec!["6", "2"]))),
+        ("gpt-6-astra-mini", Some(("gpt-*-astra-mini", vec!["6"]))),
+        (
+            "gemini-2.0-flash-lite",
+            Some(("gemini-*-flash-lite", vec!["2", ""])),
+        ),
+        ("gemini-2.0-flash-lite-001", None),
+        ("gpt-6.2-astra-2026-11-17", None),
+        ("model-5-x-6-y", None),
+        ("model-5", None),
+        ("model-5-", None),
+        ("-5-x", None),
+        ("model", None),
+    ] {
+        let actual = embedded_version(id);
+        assert_eq!(
+            actual
+                .as_ref()
+                .map(|(family, version)| (family.as_ref(), version.clone())),
+            expected,
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn model_nicknames_reject_cross_family_and_nonversion_suffix_matches() {
+    for ids in [
+        ["gpt-6-astra", "gpt-5-mini"],
+        ["model-5", "model-5beta"],
+        ["model-5", "model-5-beta"],
+        ["model-5", "model-5..1"],
+    ] {
+        let listed = ids.map(str::to_owned);
+        let name = if ids[0].starts_with("gpt") {
+            "gpt"
+        } else {
+            "odel"
+        };
+        let error = resolve_model(name, &listed).unwrap_err().to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        for id in ids {
+            assert!(error.contains(id), "{error}");
+        }
+    }
+}
+
+#[test]
+fn ambiguous_model_nicknames_suggest_the_shortest_resolving_fragments() {
+    for (name, ids) in [
+        ("gpt", vec!["gpt-6-astra", "gpt-5-mini", "x6"]),
+        (
+            "model",
+            vec!["model-a-1", "model-a-2", "model-b-1", "a", "b"],
+        ),
+        ("méta", vec!["méta-x-1", "méta-y-1"]),
+    ] {
+        let listed: Vec<String> = ids.into_iter().map(str::to_owned).collect();
+        let error = resolve_model(name, &listed).unwrap_err().to_string();
+        for id in matching_models(name, &listed) {
+            let nickname = shortest_nickname(id, &listed, None);
+            assert_eq!(
+                resolve_model(nickname, &listed).unwrap().as_deref(),
+                Some(id)
+            );
+            assert!(error.contains(&format!("{nickname:?} for {id}")), "{error}");
+            let chars: Vec<char> = id.chars().collect();
+            for length in 1..nickname.chars().count() {
+                for fragment in chars.windows(length) {
+                    let fragment: String = fragment.iter().collect();
+                    assert_ne!(
+                        latest_model(&matching_models(&fragment, &listed)),
+                        Some(id),
+                        "{fragment:?} is shorter than {nickname:?} for {id}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn names_resolve_through_providers_in_their_configured_order() {
+    let listed: Vec<String> = [
+        "chatgpt/gpt-6-astra",
+        "chatgpt/gpt-6.2-astra",
+        "openai/gpt-6-astra",
+        "openai/gpt-6.2-astra",
+        "openai/gpt-5.5",
+        "openrouter/vendor/model-1",
+        "openrouter/gpt-5.5",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let order = ["chatgpt", "openai", "openrouter"];
+    for (name, expected) in [
+        // A reference is kept as given.
+        ("openai/gpt-6-astra", "openai/gpt-6-astra"),
+        // An exact id goes to the first provider that lists it.
+        ("gpt-6-astra", "chatgpt/gpt-6-astra"),
+        ("gpt-5.5", "openai/gpt-5.5"),
+        // A model id with a slash is an id, not a provider.
+        ("vendor/model-1", "openrouter/vendor/model-1"),
+        // A fragment resolves among the first provider with a match.
+        ("astra", "chatgpt/gpt-6.2-astra"),
+        ("model", "openrouter/vendor/model-1"),
+        // A fragment under a provider stays with that provider.
+        ("openai/astra", "openai/gpt-6.2-astra"),
+        ("openrouter/5.5", "openrouter/gpt-5.5"),
+    ] {
+        assert_eq!(
+            resolve_in(name, &listed, &order, None).unwrap().as_deref(),
+            Some(expected),
+            "{name}"
+        );
+    }
+    // The reviewer's version wins within the provider a nickname lands on.
+    assert_eq!(
+        resolve_in("astra", &listed, &order, Some("chatgpt/gpt-6-astra"))
+            .unwrap()
+            .as_deref(),
+        Some("chatgpt/gpt-6-astra")
+    );
+    assert_eq!(resolve_in("missing", &listed, &order, None).unwrap(), None);
+    assert_eq!(
+        resolve_in("openai/missing", &listed, &order, None).unwrap(),
+        None
+    );
+    // Across families within one provider, the suggestions name it.
+    let error = resolve_in("openai/gpt", &listed, &order, None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("ambiguous"), "{error}");
+    assert!(error.contains("\"openai/"), "{error}");
+}
+
+struct ModelServer {
+    base_url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    task: JoinHandle<()>,
+}
+
+impl ModelServer {
+    async fn start(status: &str, headers: &str, body: &str) -> Self {
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+            body.len()
+        );
+        Self::respond(move |_| response.clone()).await
+    }
+
+    async fn respond(response: impl Fn(&str) -> String + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let count = timeout(Duration::from_secs(2), socket.read(&mut buffer))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let header_end = request
+                    .windows(4)
+                    .position(|part| part == b"\r\n\r\n")
+                    .unwrap()
+                    + 4;
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                while request.len() < header_end + length {
+                    let count = timeout(Duration::from_secs(2), socket.read(&mut buffer))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_ne!(count, 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let response = response(&request);
+                recorded.lock().push(request);
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        Self {
+            base_url,
+            requests,
+            task,
+        }
+    }
+
+    /// Lists `models`, each `(id, owned_by)`, and answers every inference
+    /// request on any wire API with a short completed reply.
+    async fn serving(models: &[(&str, &str)]) -> Self {
+        Self::serving_or(models, Arc::default()).await
+    }
+
+    /// `serving`, but while `refusal` holds a whole HTTP response
+    /// (`answer`), every inference request gets it instead.
+    async fn serving_or(models: &[(&str, &str)], refusal: Arc<Mutex<Option<String>>>) -> Self {
+        let listing = json!({"data": models
+            .iter()
+            .map(|(id, owner)| json!({"id": id, "owned_by": owner}))
+            .collect::<Vec<_>>()})
+        .to_string();
+        Self::respond(move |request| {
+            if let Some(refused) = refusal.lock().clone()
+                && request.starts_with("POST ")
+            {
+                return refused;
+            }
+            let (content_type, body) = if request.starts_with("GET ") {
+                ("application/json", listing.clone())
+            } else {
+                ("text/event-stream", completed(request))
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: {content_type}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await
+    }
+
+    fn provider(&self, id: &str, api: Api) -> Provider {
+        Provider::new(
+            id,
+            api,
+            self.base_url.clone(),
+            Credential::Token(format!("{id}-key")),
+        )
+    }
+
+    /// The inference requests it received, as (head, body).
+    fn posts(&self) -> Vec<(String, Value)> {
+        self.requests
+            .lock()
+            .iter()
+            .filter(|request| request.starts_with("POST "))
+            .map(|request| {
+                let (head, body) = request.split_once("\r\n\r\n").unwrap();
+                (head.to_owned(), serde_json::from_str(body).unwrap())
+            })
+            .collect()
+    }
+
+    fn listings(&self) -> usize {
+        self.requests
+            .lock()
+            .iter()
+            .filter(|request| request.starts_with("GET "))
+            .count()
+    }
+}
+
+impl Drop for ModelServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A short completed reply in the wire API the request's path names.
+fn completed(request: &str) -> String {
+    let events: Vec<Value> = if request.starts_with("POST /v1/messages ") {
+        vec![
+            json!({"type":"message_start","message":{"id":"probe","usage":{}}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{}}),
+            json!({"type":"message_stop"}),
+        ]
+    } else if request.starts_with("POST /v1/interactions ") {
+        vec![
+            json!({"event_type":"interaction.created","interaction":{"id":"probe"}}),
+            json!({"event_type":"interaction.completed","interaction":{"id":"probe","status":"completed","usage":{}}}),
+        ]
+    } else if request.starts_with("POST /v1/chat/completions ") {
+        return "data: {\"id\":\"probe\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned();
+    } else {
+        vec![json!({"type":"response.completed","response":{"id":"probe","output":[],"usage":{}}})]
+    };
+    events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect()
+}
+
+struct Silent;
+
+impl Events for Silent {
+    fn emit(&self, _: &str, _: Value) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A whole HTTP response: `status` (such as `429 Too Many Requests`),
+/// extra header lines, and a JSON body.
+fn answer(status: &str, headers: &str, body: &Value) -> String {
+    let body = body.to_string();
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n{headers}\r\n{body}",
+        body.len()
+    )
+}
+
+fn core_with(config: Config, account_ready: Option<bool>) -> (tempfile::TempDir, Core) {
+    let root = tempfile::tempdir().unwrap();
+    let core = core_in(root.path(), config, account_ready);
+    (root, core)
+}
+
+/// A core with its data in `root`, holding a ChatGPT session file that is
+/// signed in (`Some(true)`), needs signing in again (`Some(false)`), or is
+/// not there.
+fn core_in(root: &std::path::Path, config: Config, account_ready: Option<bool>) -> Core {
+    if let Some(ready) = account_ready {
+        fs_err::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(root.join("chatgpt-session.json"))
+            .unwrap()
+            .write_all(json!({
+                "access_token":"test-access", "refresh_token":"test-refresh", "account_id":"test-account",
+                "expires_at":u64::MAX, "requires_reauth":!ready, "email":null, "plan":null
+            }).to_string().as_bytes())
+            .unwrap();
+    }
+    let install = Install {
+        root: root.into(),
+        resource_dir: root.into(),
+        system_config_dir: root.into(),
+        version: "test".into(),
+    };
+    // Its store holds the lock a later start waits for (`next_start`).
+    let store = crate::stop_all_tests::locked_store(root).unwrap();
+    let state = Arc::new(State::new(install, store, config, None).unwrap());
+    Core::new(state, Arc::new(Silent), Arc::new(NoopPlatform))
+}
+
+fn config_with(providers: Vec<Provider>) -> Config {
+    Config {
+        providers,
+        ..Config::default()
+    }
+}
+
+#[tokio::test]
+async fn a_reference_routes_to_its_provider_without_a_listing() {
+    let server = ModelServer::serving(&[]).await;
+    let mut chat = server.provider("local", Api::Chat);
+    chat.dialect.efforts = vec!["low".into()];
+    let config = config_with(vec![server.provider("first", Api::Responses), chat]);
+    let catalog = Catalog::default();
+    let route = catalog
+        .route(&config, "local/vendor/model-1")
+        .await
+        .unwrap();
+    assert_eq!(route.provider.id, "local");
+    assert_eq!(route.model, "vendor/model-1");
+    assert_eq!(route.reference(), "local/vendor/model-1");
+    assert_eq!(route.dialect.reasoning_scope, "local");
+    assert_eq!(route.dialect.efforts, ["low"]);
+    assert_eq!(server.listings(), 0);
+    let description = route.description(&config.providers);
+    assert_eq!(description["api"], "Chat Completions");
+    assert_eq!(description["auth"], "token");
+    assert!(!description.to_string().contains("local-key"));
+}
+
+#[tokio::test]
+async fn a_bare_id_routes_to_the_first_provider_listing_it() {
+    let first = ModelServer::serving(&[("shared", "a"), ("only-first", "a")]).await;
+    let second = ModelServer::serving(&[("shared", "b"), ("only-second", "b")]).await;
+    let config = config_with(vec![
+        first.provider("first", Api::Responses),
+        second.provider("second", Api::Chat),
+    ]);
+    let catalog = Catalog::default();
+    for (model, provider) in [
+        ("shared", "first"),
+        ("only-first", "first"),
+        ("only-second", "second"),
+    ] {
+        let route = catalog.route(&config, model).await.unwrap();
+        assert_eq!(route.provider.id, provider, "{model}");
+        assert_eq!(route.model, model);
+    }
+    // Each listing was asked once and cached.
+    assert_eq!(first.listings(), 1);
+    assert_eq!(second.listings(), 1);
+    let error = catalog
+        .route(&config, "nowhere")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("<provider>/nowhere"), "{error}");
+    // With one provider there is nothing to look up.
+    let only = config_with(vec![second.provider("second", Api::Chat)]);
+    let route = Catalog::default().route(&only, "unlisted").await.unwrap();
+    assert_eq!(route.provider.id, "second");
+    assert_eq!(second.listings(), 1);
+    let none = config_with(Vec::new());
+    assert!(Catalog::default().route(&none, "model").await.is_err());
+}
+
+/// A thread made on a host with a ChatGPT provider and run on one without
+/// it names a provider this host lacks: the error says so, names the host
+/// and the providers it has, and never offers `<provider>/chatgpt/…`.
+#[tokio::test]
+async fn a_reference_to_a_provider_this_host_lacks_says_so_and_names_the_host() {
+    let server = ModelServer::serving(&[("hosted-model", "x")]).await;
+    let config = config_with(vec![
+        server.provider("hosted", Api::Responses),
+        server.provider("hosted-messages", Api::Messages),
+    ]);
+    let catalog = Catalog::default();
+    let error = catalog
+        .route(&config, "chatgpt/gpt-6.2-astra")
+        .await
+        .unwrap_err()
+        .to_string();
+    let here = crate::remote_control::computer_name();
+    assert_eq!(
+        error,
+        format!(
+            "No provider \"chatgpt\" is configured on {here}, and none of the providers there (hosted, hosted-messages) lists \"chatgpt/gpt-6.2-astra\""
+        )
+    );
+    assert!(!error.contains("<provider>"), "{error}");
+    // A bare id says what it always did: name its provider.
+    let error = catalog
+        .route(&config, "gpt-6.2-astra")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        error,
+        "No provider lists the model \"gpt-6.2-astra\"; choose it as <provider>/gpt-6.2-astra"
+    );
+    // A model id with a slash that a provider here lists still routes bare.
+    let vendor = ModelServer::serving(&[("vendor/model-1", "x")]).await;
+    let config = config_with(vec![
+        server.provider("hosted", Api::Responses),
+        vendor.provider("relay", Api::Chat),
+    ]);
+    let route = catalog.route(&config, "vendor/model-1").await.unwrap();
+    assert_eq!(route.reference(), "relay/vendor/model-1");
+}
+
+#[tokio::test]
+async fn owner_dialects_follow_the_listing() {
+    let server = ModelServer::serving(&[("vendor-model", "vendor"), ("weights", "weights")]).await;
+    let mut relay = server.provider("relay", Api::Responses);
+    relay.dialect.hosted_search = true;
+    relay.owner_dialects.insert(
+        "weights".into(),
+        Dialect {
+            reasoning_text: true,
+            ..Dialect::default()
+        },
+    );
+    let config = config_with(vec![relay]);
+    let catalog = Catalog::default();
+    let route = catalog.route(&config, "relay/vendor-model").await.unwrap();
+    assert!(route.dialect.hosted_search && !route.dialect.reasoning_text);
+    assert_eq!(route.dialect.reasoning_scope, "relay");
+    let route = catalog.route(&config, "relay/weights").await.unwrap();
+    assert!(route.dialect.reasoning_text && !route.dialect.hosted_search);
+    assert_eq!(route.dialect.reasoning_scope, "relay:weights");
+    assert_eq!(server.listings(), 1);
+}
+
+#[tokio::test]
+async fn listings_are_shared_cached_filtered_and_kept_when_a_refresh_fails() {
+    let answered = Arc::new(Mutex::new(0));
+    let count = answered.clone();
+    let server = ModelServer::respond(move |_| {
+        let mut count = count.lock();
+        *count += 1;
+        let (status, body) = if *count == 1 {
+            (
+                "200 OK",
+                r#"{"data":[{"id":"a-1","owned_by":"a"},{"id":"b-1","owned_by":"b"},{"id":"gemini-x","owned_by":"g"}]}"#,
+            )
+        } else {
+            ("401 Unauthorized", r#"{"error":{"message":"key revoked"}}"#)
+        };
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}",
+            body.len()
+        )
+    })
+    .await;
+    let listing = format!("{}/models", server.base_url);
+    let mut owned = server.provider("relay", Api::Responses);
+    owned.models = ModelSource {
+        url: Some(listing.clone()),
+        except_owned_by: vec!["b".into(), "g".into()],
+        ..ModelSource::default()
+    };
+    // Another wire API at the same server with the same credential reads
+    // the same listing, though it serves requests under another path.
+    let mut other = owned.clone();
+    other.id = "relay-b".into();
+    other.api = Api::Messages;
+    other.base_url = format!("{}beta", server.base_url);
+    other.models = ModelSource {
+        url: Some(listing),
+        owned_by: vec!["b".into()],
+        fixed: vec!["b-pinned".into()],
+        ..ModelSource::default()
+    };
+    let catalog = Catalog::default();
+    let (first, second, third) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            catalog.models(&owned, false),
+            catalog.models(&owned, false),
+            catalog.models(&other, false)
+        )
+    })
+    .await
+    .unwrap();
+    let ids = |models: Vec<ModelEntry>| models.into_iter().map(|m| m.id).collect::<Vec<_>>();
+    assert_eq!(ids(first.unwrap()), ["a-1"]);
+    assert_eq!(ids(second.unwrap()), ["a-1"]);
+    assert_eq!(ids(third.unwrap()), ["b-1", "b-pinned"]);
+    assert_eq!(server.listings(), 1);
+    let request = server.requests.lock()[0].to_ascii_lowercase();
+    assert!(
+        request.starts_with("get /v1/models http/1.1\r\n"),
+        "{request}"
+    );
+    assert!(request.contains("authorization: bearer relay-key\r\n"));
+    // A fresh listing asks again and reports its failure; the cached one
+    // still serves routing.
+    assert!(catalog.models(&owned, true).await.is_err());
+    assert_eq!(ids(catalog.models(&owned, false).await.unwrap()), ["a-1"]);
+    // A provider with only fixed models is never asked.
+    let mut fixed = server.provider("fixed", Api::Responses);
+    fixed.models.fixed = vec!["pinned".into()];
+    assert_eq!(
+        ids(catalog.models(&fixed, false).await.unwrap()),
+        ["pinned"]
+    );
+    assert_eq!(server.listings(), 2);
+}
+
+#[tokio::test]
+async fn a_messages_listing_is_shared_only_by_providers_sending_the_same_betas() {
+    // The server lists another model for a request that carries the beta.
+    let server = ModelServer::respond(|request| {
+        let beta = request
+            .to_ascii_lowercase()
+            .contains("anthropic-beta: oauth-2025-04-20\r\n");
+        let body = format!(
+            r#"{{"data":[{{"id":"{}"}}]}}"#,
+            if beta { "beta-model" } else { "stable-model" }
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}",
+            body.len()
+        )
+    })
+    .await;
+    let plain = server.provider("plain", Api::Messages);
+    let mut beta = plain.clone();
+    beta.id = "beta".into();
+    beta.dialect.betas = vec!["oauth-2025-04-20".into()];
+    let mut twin = beta.clone();
+    twin.id = "twin".into();
+    let catalog = Catalog::default();
+    let ids = |models: Vec<ModelEntry>| models.into_iter().map(|m| m.id).collect::<Vec<_>>();
+    // Concurrent fresh listings: one request per distinct set of flags.
+    let (first, second, third) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            catalog.models(&plain, true),
+            catalog.models(&beta, true),
+            catalog.models(&twin, true)
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(ids(first.unwrap()), ["stable-model"]);
+    assert_eq!(ids(second.unwrap()), ["beta-model"]);
+    assert_eq!(ids(third.unwrap()), ["beta-model"]);
+    assert_eq!(server.listings(), 2);
+    // A provider whose flags change reads the listing for its new flags.
+    let mut changed = plain.clone();
+    changed.dialect.betas = vec!["oauth-2025-04-20".into()];
+    assert_eq!(
+        ids(catalog.models(&changed, false).await.unwrap()),
+        ["beta-model"]
+    );
+    assert_eq!(
+        ids(catalog.models(&plain, false).await.unwrap()),
+        ["stable-model"]
+    );
+    assert_eq!(server.listings(), 2, "both listings were cached");
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn a_signed_out_account_offers_no_models_and_routes_nowhere() {
+    let server = ModelServer::serving(&[("m", "x")]).await;
+    let mut seat = server.provider("seat", Api::Responses);
+    seat.credential = Credential::Session("chatgpt".into());
+    seat.models.fixed = vec!["m".into()];
+    for (ready, offered) in [(None, false), (Some(false), false), (Some(true), true)] {
+        let (_root, core) = core_with(config_with(vec![seat.clone()]), ready);
+        let models = core.state.catalog.models(&seat, false).await;
+        assert_eq!(models.is_ok(), offered, "{ready:?}");
+        if !offered {
+            let error = format!("{:#}", models.unwrap_err());
+            assert!(error.contains("Sign in to ChatGPT"), "{error}");
+        }
+        // The model list offers its models once signed in, and before that
+        // reports no failure for a provider the user has not connected.
+        let config = core.state.config.lock().clone();
+        let list = crate::app::models(&config, &core.state.catalog, false)
+            .await
+            .unwrap();
+        assert_eq!(list["errors"], json!([]), "{ready:?}");
+        assert_eq!(
+            list["models"].as_array().unwrap().len(),
+            usize::from(offered),
+            "{ready:?}"
+        );
+    }
+    let mut unknown = seat.clone();
+    unknown.credential = Credential::Session("nobody".into());
+    assert!(Catalog::default().models(&unknown, false).await.is_err());
+}
+
+#[cfg(not(river_pilot_chatgpt_sign_in))]
+#[tokio::test]
+async fn a_chatgpt_provider_says_this_build_has_no_chatgpt_sign_in() {
+    let server = ModelServer::serving(&[("m", "x")]).await;
+    let mut seat = server.provider("seat", Api::Responses);
+    seat.credential = Credential::Session(crate::oauth::CHATGPT.into());
+    seat.models.fixed = vec!["m".into()];
+    let (_root, core) = core_with(config_with(vec![seat.clone()]), None);
+    let error = format!(
+        "{:#}",
+        core.state.catalog.models(&seat, false).await.unwrap_err()
+    );
+    assert!(
+        error.contains("This build of River Pilot has no ChatGPT sign-in"),
+        "{error}"
+    );
+    // The model list says so too, as no failure, and offers none of its
+    // models.
+    let config = core.state.config.lock().clone();
+    let list = crate::app::models(&config, &core.state.catalog, false)
+        .await
+        .unwrap();
+    assert!(list["models"].as_array().unwrap().is_empty());
+    assert_eq!(list["errors"], json!([]));
+    assert_eq!(list["unavailable"][0]["provider"], "seat");
+    assert!(
+        list["unavailable"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no ChatGPT sign-in")
+    );
+}
+
+#[tokio::test]
+async fn requests_carry_the_provider_s_model_id_effort_search_and_tier_settings() {
+    let server = ModelServer::serving(&[]).await;
+    let mut providers = Vec::new();
+    for (id, api) in [
+        ("responses", Api::Responses),
+        ("messages", Api::Messages),
+        ("interactions", Api::Interactions),
+        ("chat", Api::Chat),
+    ] {
+        let mut provider = server.provider(id, api);
+        provider.dialect.efforts = vec!["low".into(), "high".into()];
+        provider.auth = match api {
+            Api::Messages => AuthScheme::ApiKey,
+            Api::Interactions => AuthScheme::GoogApiKey,
+            Api::Responses | Api::Chat => AuthScheme::Bearer,
+        };
+        providers.push(provider);
+    }
+    providers[0].dialect.hosted_search = true;
+    let mut config = config_with(providers);
+    config.models.insert(
+        "chat/tiered".into(),
+        ModelInfo {
+            context_windows: vec![200_000, 1_000_000],
+            windows: [(
+                "1000000".into(),
+                WindowOverride {
+                    model_id: Some("tiered-long".into()),
+                    header: Some("x-context-tier: long".into()),
+                },
+            )]
+            .into(),
+        },
+    );
+    let (_root, core) = core_with(config, None);
+    let request = |model: &str| Request {
+        model: model.to_owned(),
+        instructions: "Be brief.".into(),
+        input: vec![river_pilot_harness::Item::user_text("hi")],
+        tools: Vec::new(),
+        effort: Some("xhigh".into()),
+        thread: Some("thread".into()),
+        tools_read_only: false,
+        web_search: Some(river_pilot_harness::HostedSearch::default()),
+    };
+    let send = |client: RoutedClient, model: &'static str| async move {
+        let (sink, mut events) = mpsc::channel(64);
+        let request = request(model);
+        let (result, ()) = tokio::join!(client.stream(&request, sink), async {
+            while events.recv().await.is_some() {}
+        });
+        result.unwrap();
+    };
+    for model in ["responses/m", "messages/m", "interactions/m", "chat/m"] {
+        send(RoutedClient::new(core.clone()), model).await;
+    }
+    send(
+        RoutedClient::new(core.clone()).with_window(1_000_000),
+        "chat/tiered",
+    )
+    .await;
+    let posts = server.posts();
+    assert_eq!(posts.len(), 5);
+    let (head, body) = &posts[0];
+    assert!(head.starts_with("POST /v1/responses "), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("authorization: bearer responses-key")
+    );
+    assert_eq!(body["model"], "m");
+    assert_eq!(body["reasoning"]["effort"], "high");
+    assert!(body.to_string().contains("\"web_search\""), "{body}");
+    let (head, body) = &posts[1];
+    assert!(head.starts_with("POST /v1/messages "), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("x-api-key: messages-key")
+    );
+    assert_eq!(body["model"], "m");
+    assert_eq!(body["output_config"]["effort"], "high");
+    assert!(!body.to_string().contains("web_search"), "{body}");
+    let (head, body) = &posts[2];
+    assert!(head.starts_with("POST /v1/interactions "), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("x-goog-api-key: interactions-key")
+    );
+    assert_eq!(body["model"], "m");
+    let (head, body) = &posts[3];
+    assert!(head.starts_with("POST /v1/chat/completions "), "{head}");
+    assert_eq!(body["model"], "m");
+    assert_eq!(body["reasoning_effort"], "high");
+    let (head, body) = &posts[4];
+    assert_eq!(body["model"], "tiered-long");
+    assert!(head.contains("x-context-tier: long"), "{head}");
+}
+
+/// Each Gemini model, on each preset's provider that serves Gemini, is
+/// listed with the efforts it takes, and a request sends `thinking_level` as
+/// the model takes the thread's effort (`agent` sends the thread's saved
+/// effort as it is): `xhigh` to Neon and Hydrogen, and `high` to Carbon and
+/// Argon for a thread left at `xhigh` or `max`, as one at `xhigh` on Neon
+/// is when it moves to Carbon.
+#[tokio::test]
+async fn gemini_thinking_levels_follow_the_model() {
+    use crate::provider::tests::{GEMINI_EFFORTS, gemini_templates};
+    let models = GEMINI_EFFORTS.map(|(model, _)| (model, "gemini"));
+    let server = ModelServer::serving(&models).await;
+    let providers: Vec<Provider> = gemini_templates()
+        .into_iter()
+        .map(|template| Provider {
+            base_url: server.base_url.clone(),
+            credential: Credential::Token(format!("{}-key", template.id)),
+            models: ModelSource {
+                url: Some(format!("{}/models", server.base_url)),
+                ..template.models.clone()
+            },
+            ..template.clone()
+        })
+        .collect();
+    let config = config_with(providers.clone());
+    let (_root, core) = core_with(config.clone(), None);
+    let list = crate::app::models(&config, &core.state.catalog, true)
+        .await
+        .unwrap();
+    for provider in &providers {
+        for (model, efforts) in GEMINI_EFFORTS {
+            let id = format!("{}/{model}", provider.id);
+            let listed = list["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|listed| listed["id"] == id.as_str())
+                .unwrap_or_else(|| panic!("{id} listed: {list}"));
+            assert_eq!(listed["efforts"], json!(efforts), "{id}");
+        }
+    }
+    let cases = [
+        ("gemini-4-neon", "xhigh", "xhigh"),
+        ("gemini-4-hydrogen", "xhigh", "xhigh"),
+        ("gemini-4-neon", "low", "low"),
+        ("gemini-4-carbon", "xhigh", "high"),
+        ("gemini-4-carbon", "max", "high"),
+        ("gemini-4-carbon", "medium", "medium"),
+        ("gemini-4-argon", "xhigh", "high"),
+        ("gemini-4-argon", "max", "high"),
+    ];
+    for provider in &providers {
+        for (model, effort, level) in cases {
+            let request = Request {
+                model: format!("{}/{model}", provider.id),
+                instructions: "Be brief.".into(),
+                input: vec![river_pilot_harness::Item::user_text("hi")],
+                tools: Vec::new(),
+                effort: Some(effort.into()),
+                thread: Some("thread".into()),
+                tools_read_only: false,
+                web_search: None,
+            };
+            let (sink, mut events) = mpsc::channel(64);
+            let client = RoutedClient::new(core.clone());
+            let (result, ()) = tokio::join!(client.stream(&request, sink), async {
+                while events.recv().await.is_some() {}
+            });
+            result.unwrap();
+            let (head, body) = server.posts().pop().unwrap();
+            assert!(head.starts_with("POST /v1/interactions "), "{head}");
+            assert_eq!(body["model"], model);
+            assert_eq!(
+                body["generation_config"]["thinking_level"], level,
+                "{} {model} at {effort}",
+                provider.id
+            );
+        }
+    }
+    assert_eq!(server.posts().len(), providers.len() * cases.len());
+}
+
+/// A context tier that sends another model id (`modelId`) sends it the
+/// efforts that model takes, not those of the model the thread names: Neon
+/// at `xhigh` whose tier goes to Carbon sends `high`, and Carbon at `xhigh`
+/// whose tier goes to Neon sends `xhigh`.
+#[tokio::test]
+async fn a_context_tier_s_model_id_gets_the_efforts_that_model_takes() {
+    let template = crate::provider::tests::gemini_templates()[0];
+    let server = ModelServer::serving(&[]).await;
+    let provider = Provider {
+        base_url: server.base_url.clone(),
+        credential: Credential::Token("gemini-key".into()),
+        ..template.clone()
+    };
+    let id = provider.id.clone();
+    let mut config = config_with(vec![provider]);
+    for (model, tier) in [
+        ("gemini-4-neon", "gemini-4-carbon"),
+        ("gemini-4-carbon", "gemini-4-neon"),
+    ] {
+        config.models.insert(
+            format!("{id}/{model}"),
+            ModelInfo {
+                context_windows: vec![200_000, 1_000_000],
+                windows: [(
+                    "1000000".into(),
+                    WindowOverride {
+                        model_id: Some(tier.into()),
+                        header: None,
+                    },
+                )]
+                .into(),
+            },
+        );
+    }
+    let (_root, core) = core_with(config, None);
+    for (model, window, sent, level) in [
+        ("gemini-4-neon", 1_000_000, "gemini-4-carbon", "high"),
+        ("gemini-4-neon", 200_000, "gemini-4-neon", "xhigh"),
+        ("gemini-4-carbon", 1_000_000, "gemini-4-neon", "xhigh"),
+        ("gemini-4-carbon", 200_000, "gemini-4-carbon", "high"),
+    ] {
+        let request = Request {
+            model: format!("{id}/{model}"),
+            instructions: "Be brief.".into(),
+            input: vec![river_pilot_harness::Item::user_text("hi")],
+            tools: Vec::new(),
+            effort: Some("xhigh".into()),
+            thread: Some("thread".into()),
+            tools_read_only: false,
+            web_search: None,
+        };
+        let (sink, mut events) = mpsc::channel(64);
+        let client = RoutedClient::new(core.clone()).with_window(window);
+        let (result, ()) = tokio::join!(client.stream(&request, sink), async {
+            while events.recv().await.is_some() {}
+        });
+        result.unwrap();
+        let (_, body) = server.posts().pop().unwrap();
+        assert_eq!(body["model"], sent, "{model} at {window}");
+        assert_eq!(
+            body["generation_config"]["thinking_level"], level,
+            "{model} at {window}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_model_list_names_each_provider_s_models_and_failures() {
+    let server = ModelServer::serving(&[
+        ("chat-1", "vendor"),
+        ("chat-1-20250101", "vendor"),
+        ("solo-20250101", "vendor"),
+        ("text-embedding-3", "vendor"),
+    ])
+    .await;
+    let mut listed = server.provider("listed", Api::Chat);
+    listed.name = "Listed".into();
+    listed.dialect.efforts = vec!["low".into(), "high".into()];
+    let mut broken = server.provider("broken", Api::Chat);
+    broken.credential = Credential::Env("RIVER_PILOT_TEST_UNSET_PROVIDER_KEY".into());
+    let config = config_with(vec![listed, broken]);
+    let catalog = Catalog::default();
+    let list = crate::app::models(&config, &catalog, true).await.unwrap();
+    let ids: Vec<&str> = list["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["id"].as_str().unwrap())
+        .collect();
+    // A dated snapshot hides only behind the model it pins, and families
+    // that cannot chat stay out.
+    assert_eq!(ids, ["listed/chat-1", "listed/solo-20250101"]);
+    let first = &list["models"][0];
+    assert_eq!(first["provider"], "listed");
+    assert_eq!(first["providerName"], "Listed");
+    assert_eq!(first["model"], "chat-1");
+    assert_eq!(first["api"], "chat");
+    assert_eq!(first["owner"], "vendor");
+    assert_eq!(first["efforts"], json!(["low", "high"]));
+    let errors = list["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["endpoint"], "broken");
+    assert!(
+        errors[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("RIVER_PILOT_TEST_UNSET_PROVIDER_KEY")
+    );
+    // The fresh listing feeds nickname resolution.
+    assert_eq!(
+        catalog.resolve(&config, "chat").await.unwrap().as_deref(),
+        Some("listed/chat-1")
+    );
+}
+
+/// A sign-in account that is signed in or not, and never asked for a token.
+struct Seat(bool);
+
+impl SessionAuth for Seat {
+    fn credentials<'a>(
+        &'a self,
+        _rejected: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<river_pilot_harness::SessionCredentials>> {
+        Box::pin(async { anyhow::bail!("no token in this test") })
+    }
+}
+
+impl Account for Seat {
+    fn ready(&self) -> bool {
+        self.0
+    }
+
+    fn label(&self) -> String {
+        "Hosted".into()
+    }
+}
+
+#[tokio::test]
+async fn one_sign_in_s_providers_read_as_one_group_and_each_account_as_its_own() {
+    let second = "hosted-1a2b3c4d5e6f4a1b8c2d3e4f5a6b7c8d";
+    let third = "hosted-9f8e7d6c5b4a49382716a5b4c3d2e1f0";
+    let fixed = |id: &str, name: &str, preset: &str, api: Api, credential: Credential| {
+        let mut provider = Provider::new(id, api, "https://models.example/v1", credential);
+        provider.name = name.into();
+        provider.preset = preset.into();
+        provider.models.fixed = vec![format!("{id}-model")];
+        provider
+    };
+    let hosted = |id: &str, name: &str, api: Api, account: &str| {
+        fixed(id, name, "hosted", api, Credential::Session(account.into()))
+    };
+    let keyed = |id: &str, name: &str| {
+        fixed(
+            id,
+            name,
+            "keyed",
+            Api::Responses,
+            Credential::Env("RIVER_PILOT_TEST_SHARED_KEY".into()),
+        )
+    };
+    let config = config_with(vec![
+        hosted("hosted", "Hosted", Api::Responses, "hosted"),
+        // Another provider between them does not part one sign-in's providers.
+        keyed("keyed", "Keyed"),
+        hosted(
+            "hosted-messages",
+            "Hosted · Messages",
+            Api::Messages,
+            "hosted",
+        ),
+        hosted(
+            "hosted-interactions",
+            "Hosted · Interactions",
+            Api::Interactions,
+            "hosted",
+        ),
+        // A key preset added twice on one key: two providers, two groups.
+        keyed("keyed-2", "Keyed 2"),
+        // A second account of the sign-in preset, signed out, is its own group.
+        hosted("hosted-2", "Hosted 2", Api::Responses, second),
+        hosted(
+            "hosted-messages-2",
+            "Hosted · Messages 2",
+            Api::Messages,
+            second,
+        ),
+        // A third whose sign-in is missing: each provider fails, in its group.
+        hosted("hosted-3", "Hosted 3", Api::Responses, third),
+        hosted(
+            "hosted-messages-3",
+            "Hosted · Messages 3",
+            Api::Messages,
+            third,
+        ),
+        // A provider of no preset on the first account reads as itself.
+        fixed(
+            "own",
+            "Own",
+            "",
+            Api::Chat,
+            Credential::Session("hosted".into()),
+        ),
+    ]);
+    let accounts = Accounts::default();
+    accounts.register("hosted", Arc::new(Seat(true)));
+    accounts.register(second, Arc::new(Seat(false)));
+    let catalog = Catalog::new(accounts);
+    let list = crate::app::models(&config, &catalog, true).await.unwrap();
+    let groups = |entries: &Value, key: &str| -> Vec<(String, String, String)> {
+        entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let text = |field: &str| entry[field].as_str().unwrap_or_default().to_owned();
+                (text(key), text("group"), text("groupName"))
+            })
+            .collect()
+    };
+    let named = |rows: &[(&str, &str, &str)]| -> Vec<(String, String, String)> {
+        rows.iter()
+            .map(|(a, b, c)| ((*a).to_owned(), (*b).to_owned(), (*c).to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        groups(&list["models"], "id"),
+        named(&[
+            (
+                "hosted-interactions/hosted-interactions-model",
+                "hosted",
+                "Hosted"
+            ),
+            ("hosted-messages/hosted-messages-model", "hosted", "Hosted"),
+            ("hosted/hosted-model", "hosted", "Hosted"),
+            ("keyed-2/keyed-2-model", "keyed-2", "Keyed 2"),
+            ("keyed/keyed-model", "keyed", "Keyed"),
+            ("own/own-model", "own", "Own"),
+        ]),
+        "{list}"
+    );
+    // Each member keeps its own provider, name and wire API.
+    let messages = list["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|model| model["provider"] == "hosted-messages")
+        .unwrap();
+    assert_eq!(messages["providerName"], "Hosted · Messages");
+    assert_eq!(messages["api"], "messages");
+    // Its route, as a linked host's window shows it, names the group too.
+    let route = catalog.route(&config, "hosted-messages/m").await.unwrap();
+    assert_eq!(route.description(&config.providers)["groupName"], "Hosted");
+    assert_eq!(
+        groups(&list["unavailable"], "provider"),
+        named(&[
+            ("hosted-2", "hosted-2", "Hosted 2"),
+            ("hosted-messages-2", "hosted-2", "Hosted 2"),
+        ]),
+        "{list}"
+    );
+    assert_eq!(
+        groups(&list["errors"], "provider"),
+        named(&[
+            ("hosted-3", "hosted-3", "Hosted 3"),
+            ("hosted-messages-3", "hosted-3", "Hosted 3"),
+        ]),
+        "{list}"
+    );
+    // Reordered, the group follows its first provider, and takes its name.
+    let mut reordered = config.clone();
+    reordered.providers.swap(0, 2);
+    let list = crate::app::models(&reordered, &catalog, false)
+        .await
+        .unwrap();
+    let hosted_group: Vec<_> = groups(&list["models"], "id")
+        .into_iter()
+        .filter(|(id, _, _)| id.starts_with("hosted"))
+        .map(|(_, group, name)| (group, name))
+        .collect();
+    assert_eq!(
+        hosted_group,
+        vec![("hosted-messages".to_owned(), "Hosted · Messages".to_owned()); 3]
+    );
+}
+
+#[tokio::test]
+async fn a_model_list_cut_short_fails_that_provider_s_listing_alone() {
+    // One server's listing is cut partway, as a dropped connection leaves
+    // it: more promised than sent, then closed.
+    let cut = ModelServer::respond(|_| {
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"cut-1\",\"owned_by\":\"x\"},{\"id\":\"cu"
+            .to_owned()
+    })
+    .await;
+    let whole = ModelServer::serving(&[("whole-1", "vendor")]).await;
+    let mut dropped = cut.provider("dropped", Api::Chat);
+    dropped.name = "Dropped".into();
+    let config = config_with(vec![dropped, whole.provider("whole", Api::Responses)]);
+    let catalog = Catalog::default();
+    let list = crate::app::models(&config, &catalog, true).await.unwrap();
+    let ids: Vec<&str> = list["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["id"].as_str().unwrap())
+        .collect();
+    // Nothing of the cut list is offered, and the other provider's is whole.
+    assert_eq!(ids, ["whole/whole-1"]);
+    let errors = list["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{list}");
+    assert_eq!(errors[0]["endpoint"], "dropped");
+    assert_eq!(errors[0]["providerName"], "Dropped");
+    let error = errors[0]["error"].as_str().unwrap();
+    assert!(error.contains("reading model list"), "{error}");
+}
+
+#[tokio::test]
+async fn a_provider_is_checked_before_it_is_saved_with_the_key_typed_for_it() {
+    let server =
+        ModelServer::serving(&[("chat-1", "vendor"), ("text-embedding-3", "vendor")]).await;
+    let catalog = Catalog::default();
+    let none = config_with(Vec::new());
+    // A provider no configuration has: its listing, as the picker would
+    // offer it, and nothing saved.
+    let typed = json!({
+        "id": "typed", "name": "Typed", "preset": "custom", "api": "chat",
+        "baseUrl": server.base_url, "credential": "token:typed-secret",
+    });
+    let answer = crate::app::check_provider(&none, &catalog, typed.clone())
+        .await
+        .unwrap();
+    assert_eq!(answer, json!({"models": ["chat-1"]}));
+    assert!(server.requests.lock()[0].contains("Bearer typed-secret"));
+    // The listing that answered serves the provider once it is saved.
+    let saved: Provider = serde_json::from_value(typed).unwrap();
+    let listings = server.listings();
+    catalog.models(&saved, false).await.unwrap();
+    assert_eq!(server.listings(), listings);
+
+    // A stored key reads as `token` beside a `tokenId`: the saved one is used.
+    let mut stored = server.provider("stored", Api::Chat);
+    stored.credential = Credential::Token("stored-secret".into());
+    let config = config_with(vec![stored]);
+    let shown = json!({
+        "id": "stored", "api": "chat", "baseUrl": server.base_url,
+        "credential": "token", "tokenId": "0123",
+    });
+    let answer = crate::app::check_provider(&config, &catalog, shown.clone())
+        .await
+        .unwrap();
+    assert_eq!(answer["models"], json!(["chat-1"]), "{answer}");
+    assert!(
+        server
+            .requests
+            .lock()
+            .last()
+            .unwrap()
+            .contains("Bearer stored-secret")
+    );
+    let answer = crate::app::check_provider(&none, &catalog, shown)
+        .await
+        .unwrap();
+    assert!(
+        answer["error"]
+            .as_str()
+            .unwrap()
+            .contains("No key is stored")
+    );
+
+    // Why a provider cannot be listed, in words Settings sorts.
+    let refused = ModelServer::start(
+        "401 Unauthorized",
+        "Content-Type: application/json\r\n",
+        r#"{"error":{"message":"Incorrect API key provided"}}"#,
+    )
+    .await;
+    let check = |base_url: &str, credential: &str| json!({"id": "checked", "api": "chat", "baseUrl": base_url, "credential": credential});
+    let error = |answer: Value| answer["error"].as_str().unwrap().to_owned();
+    let refusal = error(
+        crate::app::check_provider(&none, &catalog, check(&refused.base_url, "token:bad"))
+            .await
+            .unwrap(),
+    );
+    assert!(refusal.contains("HTTP 401"), "{refusal}");
+    assert!(refusal.contains("Incorrect API key provided"), "{refusal}");
+    let unset = error(
+        crate::app::check_provider(
+            &none,
+            &catalog,
+            check(&server.base_url, "env:RIVER_PILOT_TEST_UNSET_CHECK_KEY"),
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(
+        unset.contains("RIVER_PILOT_TEST_UNSET_CHECK_KEY"),
+        "{unset}"
+    );
+    let address = error(
+        crate::app::check_provider(&none, &catalog, check("not a url", "none"))
+            .await
+            .unwrap(),
+    );
+    assert!(address.contains("baseUrl is not a URL"), "{address}");
+    // A provider that answers nothing: every connection to it is reset, and
+    // its port is held for the whole check, so no other test's server can
+    // take it and answer in its place.
+    let refusing = Refusing::start().await;
+    let unreachable = error(
+        crate::app::check_provider(&none, &catalog, check(&refusing.base_url, "none"))
+            .await
+            .unwrap(),
+    );
+    assert!(
+        unreachable.contains("request to models failed"),
+        "{unreachable}"
+    );
+}
+
+/// A server that answers no request: it keeps its port for as long as it
+/// lives and resets each connection as it arrives, before reading anything.
+/// A port merely freed would refuse a connection too, but another test's
+/// server could take it meanwhile and answer in its place. A port bound
+/// without listening is no stand-in: macOS drops a connection to it rather
+/// than refusing it, and the client waits out its connect timeout.
+struct Refusing {
+    base_url: String,
+    task: JoinHandle<()>,
+}
+
+impl Refusing {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                // A zero linger makes the close a reset, not an orderly end.
+                let _ = socket.set_zero_linger();
+                drop(socket);
+            }
+        });
+        Self { base_url, task }
+    }
+}
+
+impl Drop for Refusing {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_check_counts_a_providers_models_as_the_model_list_does() {
+    // A server that lists a model twice, a family that cannot chat, and a
+    // dated snapshot of a model it also lists: the check and the picker
+    // count the same models.
+    let server = ModelServer::serving(&[
+        ("chat-1", "vendor"),
+        ("chat-1", "vendor"),
+        ("chat-2", "vendor"),
+        ("text-embedding-3", "vendor"),
+        ("gpt-5.5", "vendor"),
+        ("gpt-5.5-2026-01-01", "vendor"),
+    ])
+    .await;
+    let typed = json!({
+        "id": "typed", "api": "chat", "baseUrl": server.base_url,
+        "credential": "token:typed-secret",
+    });
+    let checked =
+        crate::app::check_provider(&config_with(Vec::new()), &Catalog::default(), typed.clone())
+            .await
+            .unwrap();
+    let saved: Provider = serde_json::from_value(typed).unwrap();
+    let list = crate::app::models(&config_with(vec![saved]), &Catalog::default(), true)
+        .await
+        .unwrap();
+    let listed: Vec<&str> = list["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|model| model["provider"] == "typed")
+        .map(|model| model["model"].as_str().unwrap())
+        .collect();
+    let mut counted: Vec<&str> = checked["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    counted.sort_unstable();
+    assert_eq!(counted, listed);
+    assert_eq!(counted, ["chat-1", "chat-2", "gpt-5.5"]);
+}
+
+#[tokio::test]
+async fn only_an_actor_that_may_save_a_provider_may_check_one() {
+    let server = ModelServer::serving(&[("chat-1", "vendor")]).await;
+    let (_root, core) = core_with(config_with(Vec::new()), None);
+    let check = || crate::session::Request::Backend {
+        method: "check_provider".into(),
+        params: json!({"provider": {
+            "id": "typed", "api": "chat", "baseUrl": server.base_url,
+            "credential": "token:typed-secret",
+        }}),
+    };
+    for actor in [
+        crate::action::Actor::Agent("thread".into()),
+        crate::action::Actor::Peer("hub".into()),
+        crate::action::Actor::RemoteControl,
+        crate::action::Actor::OnBehalf {
+            agent: "chief".into(),
+            authority: crate::delegation::Authority::ActsForUser,
+        },
+    ] {
+        assert!(!crate::app::may_check_provider(&actor));
+        let refused = crate::session::handle(&core, actor.clone(), check())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("Only this computer's user may check a provider"),
+            "{actor:?}: {refused:#}"
+        );
+        // Refused before anything was sent anywhere.
+        assert_eq!(server.listings(), 0, "{actor:?}");
+    }
+    // The same rule as saving one.
+    assert!(crate::action::permitted(
+        &crate::action::Actor::User,
+        &crate::action::Action::SetConfig { patch: json!({}) }
+    ));
+    let answer = crate::session::handle(&core, crate::action::Actor::User, check())
+        .await
+        .unwrap();
+    assert_eq!(answer, json!({"models": ["chat-1"]}));
+}
+
+#[tokio::test]
+async fn a_key_a_server_echoes_never_leaves_the_host() {
+    // Made here, so no scan for keys reads it as one.
+    let secret = format!("sk-{}", "echo".repeat(6));
+    let refused = ModelServer::start(
+        "401 Unauthorized",
+        "Content-Type: application/json\r\n",
+        &format!(r#"{{"error":{{"message":"Incorrect API key provided: {secret}"}}}}"#),
+    )
+    .await;
+    let catalog = Catalog::default();
+    let typed = json!({
+        "id": "typed", "api": "chat", "baseUrl": refused.base_url,
+        "credential": format!("token:{secret}"),
+    });
+    let answer = crate::app::check_provider(&config_with(Vec::new()), &catalog, typed.clone())
+        .await
+        .unwrap();
+    let error = answer["error"].as_str().unwrap();
+    assert!(!error.contains(&secret), "{error}");
+    assert!(
+        error.contains("Incorrect API key provided: [key]"),
+        "{error}"
+    );
+    // Nor does the model list, for a provider saved with it.
+    let saved: Provider = serde_json::from_value(typed).unwrap();
+    let list = crate::app::models(&config_with(vec![saved]), &catalog, true)
+        .await
+        .unwrap();
+    let listed = list["errors"][0]["error"].as_str().unwrap();
+    assert!(!listed.contains(&secret), "{listed}");
+    assert!(listed.contains("[key]"), "{listed}");
+}
+
+#[tokio::test]
+async fn reviewer_effort_keeps_a_level_the_provider_takes() {
+    let server = ModelServer::serving(&[]).await;
+    let mut wide = server.provider("wide", Api::Responses);
+    wide.dialect.efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
+        .map(str::to_owned)
+        .to_vec();
+    let mut narrow = server.provider("narrow", Api::Chat);
+    narrow.dialect.efforts = vec!["low".into(), "medium".into()];
+    let none = server.provider("none", Api::Chat);
+    let config = config_with(vec![wide, narrow, none]);
+    let catalog = Catalog::default();
+    for (model, effort, expected) in [
+        ("wide/m", "max", "max"),
+        ("wide/m", "xhigh", "xhigh"),
+        ("wide/m", "", ""),
+        ("narrow/m", "xhigh", "medium"),
+        ("narrow/m", "low", "low"),
+        // A provider that takes no effort, or a model with no route,
+        // leaves it as given; requests drop what the provider does not take.
+        ("none/m", "high", "high"),
+        ("unrouted", "high", "high"),
+    ] {
+        assert_eq!(
+            catalog
+                .reviewer_effort(&config, model, effort.to_owned())
+                .await,
+            expected,
+            "{model} {effort}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_connection_check_probes_the_default_model_then_any_listed_one() {
+    let server = ModelServer::serving(&[("listed-model", "x")]).await;
+    let mut config = config_with(vec![server.provider("only", Api::Chat)]);
+    config.default_model = "only/default-model".into();
+    let (_root, core) = core_with(config, None);
+    let ready = check_connection(&core).await.unwrap();
+    assert_eq!(ready["provider"], "only");
+    assert!(
+        ["only/default-model", "only/listed-model"].contains(&ready["model"].as_str().unwrap()),
+        "{ready}"
+    );
+
+    let denied = ModelServer::start(
+        "401 Unauthorized",
+        "Content-Type: application/json\r\n",
+        r#"{"error":{"message":"denied"}}"#,
+    )
+    .await;
+    let mut config = config_with(vec![Provider::new(
+        "denied",
+        Api::Chat,
+        denied.base_url.clone(),
+        Credential::Token("k".into()),
+    )]);
+    config.default_model = "denied/default-model".into();
+    let (_root, core) = core_with(config, None);
+    let error = check_connection(&core).await.unwrap_err().to_string();
+    assert!(error.contains("No provider is ready"), "{error}");
+    assert!(
+        error.contains("default:") && error.contains("denied:"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn routes_follow_provider_changes_made_while_listing() {
+    let server = ModelServer::serving(&[("m", "x")]).await;
+    let first = config_with(vec![
+        server.provider("a", Api::Chat),
+        server.provider("b", Api::Chat),
+    ]);
+    let mut changed = first.clone();
+    changed.providers.reverse();
+    let calls = Mutex::new(0);
+    let catalog = Catalog::default();
+    // The settings change once mid-route: the route is taken again.
+    let route = catalog
+        .route_current("m", || {
+            let mut calls = calls.lock();
+            *calls += 1;
+            if *calls == 1 {
+                first.clone()
+            } else {
+                changed.clone()
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(route.provider.id, "b");
+    // Settings that never settle give up.
+    let flip = Mutex::new(false);
+    let error = catalog
+        .route_current("m", || {
+            let mut flip = flip.lock();
+            *flip = !*flip;
+            if *flip {
+                first.clone()
+            } else {
+                changed.clone()
+            }
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("changed repeatedly"));
+}
+
+#[tokio::test]
+async fn nicknames_follow_provider_changes_and_keep_only_unchanged_failures() {
+    let old = ModelServer::serving(&[("m-1", "x")]).await;
+    let new = ModelServer::serving(&[("n-1", "x")]).await;
+    let catalog = Catalog::default();
+    let first = config_with(vec![old.provider("old", Api::Chat)]);
+    assert_eq!(
+        catalog.resolve(&first, "m-1").await.unwrap().as_deref(),
+        Some("old/m-1")
+    );
+    // Replacing the provider makes the old references stale at once.
+    let second = config_with(vec![new.provider("new", Api::Chat)]);
+    assert_eq!(catalog.resolve(&second, "old/m-1").await.unwrap(), None);
+    assert_eq!(
+        catalog.resolve(&second, "n").await.unwrap().as_deref(),
+        Some("new/n-1")
+    );
+    // A provider whose refresh fails keeps its references only while it is
+    // unchanged.
+    let both = config_with(vec![
+        old.provider("old", Api::Chat),
+        new.provider("new", Api::Chat),
+    ]);
+    let listed = vec![json!({"id": "old/m-1"}), json!({"id": "new/n-1"})];
+    catalog.relist(&both, &listed, &[]).await;
+    catalog
+        .relist(&both, &[json!({"id": "new/n-1"})], &["old"])
+        .await;
+    assert_eq!(
+        catalog.resolve(&both, "m-1").await.unwrap().as_deref(),
+        Some("old/m-1")
+    );
+    let mut moved = both.clone();
+    moved.providers[0].base_url = "http://127.0.0.1:9/v1".into();
+    catalog
+        .relist(&moved, &[json!({"id": "new/n-1"})], &["old"])
+        .await;
+    assert_eq!(
+        catalog.listed.lock().await.as_ref().unwrap().ids,
+        ["new/n-1"]
+    );
+    // A listing that names nothing clears what resolution had.
+    catalog.relist(&moved, &[], &[]).await;
+    assert!(catalog.listed.lock().await.as_ref().unwrap().ids.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_fresh_listings_share_one_request() {
+    let server = ModelServer::serving(&[("m", "x")]).await;
+    let provider = server.provider("p", Api::Chat);
+    let catalog = Catalog::default();
+    let (first, second) = timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            catalog.models(&provider, true),
+            catalog.models(&provider, true)
+        )
+    })
+    .await
+    .unwrap();
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(server.listings(), 1);
+    catalog.models(&provider, true).await.unwrap();
+    assert_eq!(server.listings(), 2);
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn a_refused_account_or_a_needed_sign_in_asks_the_user() {
+    let refusing = ModelServer::start(
+        "403 Forbidden",
+        "Content-Type: application/json\r\n",
+        r#"{"error":{"code":"not_allowed","message":"Not on the access list","retryable":false}}"#,
+    )
+    .await;
+    let mut service = Provider::new(
+        "service",
+        Api::Responses,
+        refusing.base_url.clone(),
+        Credential::Token("k".into()),
+    );
+    service.name = "Service".into();
+    let mut seat = service.clone();
+    seat.id = "seat".into();
+    seat.name = "Seat".into();
+    seat.preset = "seat".into();
+    seat.credential = Credential::Session("chatgpt".into());
+    // Another of the providers one sign-in adds, which its card names as the
+    // group the user knows.
+    let mut seat_messages = seat.clone();
+    seat_messages.id = "seat-messages".into();
+    seat_messages.name = "Seat · Messages".into();
+    seat_messages.api = Api::Messages;
+    let (_root, core) = core_with(config_with(vec![service, seat, seat_messages]), None);
+    for model in ["service/m", "seat-messages/m"] {
+        let error = probe(&RoutedClient::new(core.clone()), model)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(if model == "service/m" {
+            "Not on the access list (not_allowed)"
+        } else {
+            "Sign in to ChatGPT"
+        }));
+    }
+    let notices = core.state.notices.lock().clone();
+    let titles: Vec<&str> = notices.iter().map(|notice| notice.title.as_str()).collect();
+    assert_eq!(titles, ["Service access needed", "Sign in to ChatGPT"]);
+    assert!(notices[1].open_providers);
+    assert_eq!(notices[1].account.as_deref(), Some("chatgpt"));
+    assert!(
+        notices[1]
+            .text
+            .starts_with("Seat needs you signed in to ChatGPT."),
+        "{}",
+        notices[1].text
+    );
+    // The card spells out the fix, never the raw error.
+    assert!(
+        notices
+            .iter()
+            .all(|notice| !notice.text.contains("not_allowed"))
+    );
+    // The refusal was not retried, and the seat was never asked.
+    assert_eq!(refusing.requests.lock().len(), 1);
+}
+
+#[test]
+fn a_usage_refusal_card_passes_on_what_the_provider_said() {
+    let said = "You're out of extra usage. Add more at claude.ai/settings/usage and keep going.";
+    let (title, text) = super::refusal(
+        "Claude",
+        river_pilot_harness::responses::USAGE_REFUSAL,
+        said,
+        false,
+        false,
+    );
+    assert_eq!(title, "Claude can't bill your account");
+    assert_eq!(
+        text,
+        format!("{said} Then send the thread a message to retry.")
+    );
+    // The account refusals keep their own cards.
+    assert_eq!(
+        super::refusal("Svc", "not_allowed", "ignored", false, false).0,
+        "Svc access needed"
+    );
+}
+
+/// One vendor's server in `Coexisting`: its provider, the model it lists,
+/// the header line its requests carry, and the answer it refuses inference
+/// with while set.
+struct Vendor {
+    id: String,
+    model: String,
+    /// Its credential as its requests send it, lowercased.
+    header: String,
+    /// The credential itself, which no other provider may see.
+    secret: String,
+    server: ModelServer,
+    refusal: Arc<Mutex<Option<String>>>,
+}
+
+/// Every kind of provider in one configuration, all usable at once: the
+/// hosted service the first-run preset signs in to (`first_run_tests`),
+/// OpenRouter, a custom server, OpenAI and Anthropic keys, a second OAuth
+/// sign-in of the user's own, and, where the build has it, ChatGPT.
+struct Coexisting {
+    _root: tempfile::TempDir,
+    core: Core,
+    hosted: crate::first_run_tests::Stand,
+    /// A second OAuth sign-in, apart from the hosted service's.
+    oauth: crate::first_run_tests::Stand,
+    vendors: Vec<Vendor>,
+}
+
+impl Coexisting {
+    /// `chatgpt_ready`: whether ChatGPT is signed in, where the build has it.
+    async fn new(chatgpt_ready: bool) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let hosted = crate::first_run_tests::stand().await;
+        crate::first_run_tests::signed_in_as(&hosted, root.path(), &hosted.preset.sign_in).await;
+        let mut providers = hosted.preset.providers.clone();
+        let mut sign_ins = BTreeMap::from([(
+            hosted.preset.sign_in.clone(),
+            hosted.preset.oauth.clone().unwrap(),
+        )]);
+        let mut vendors = Vec::new();
+        for (id, model, header) in [
+            ("openrouter", "vendor/routed-model", "authorization: bearer"),
+            ("custom", "custom-model", "authorization: bearer"),
+            ("openai", "gpt-keyed", "authorization: bearer"),
+            ("anthropic", "claude-keyed", "x-api-key:"),
+        ] {
+            let refusal: Arc<Mutex<Option<String>>> = Arc::default();
+            let server = ModelServer::serving_or(&[(model, "vendor")], refusal.clone()).await;
+            let mut provider = crate::provider::preset(id).unwrap().providers[0].clone();
+            provider.base_url = server.base_url.clone();
+            provider.credential = Credential::Token(format!("{id}-key"));
+            if id == "custom" {
+                provider.name = "My server".into();
+            }
+            providers.push(provider);
+            vendors.push(Vendor {
+                id: id.into(),
+                model: model.into(),
+                header: format!("{header} {id}-key"),
+                secret: format!("{id}-key"),
+                server,
+                refusal,
+            });
+        }
+        let oauth = {
+            let stand = crate::first_run_tests::stand().await;
+            // Its tokens read apart from the hosted service's (`access-1`).
+            stand.service.lock().issued = 500;
+            crate::first_run_tests::signed_in_as(&stand, root.path(), "oauth").await;
+            sign_ins.insert("oauth".into(), stand.preset.oauth.clone().unwrap());
+            let refusal: Arc<Mutex<Option<String>>> = Arc::default();
+            let server =
+                ModelServer::serving_or(&[("oauth-account-model", "vendor")], refusal.clone())
+                    .await;
+            let mut provider = Provider::new(
+                "oauth",
+                Api::Messages,
+                server.base_url.clone(),
+                Credential::Session("oauth".into()),
+            );
+            provider.name = "OAuth".into();
+            providers.push(provider);
+            vendors.push(Vendor {
+                id: "oauth".into(),
+                model: "oauth-account-model".into(),
+                header: "authorization: bearer access-501".into(),
+                secret: "access-501".into(),
+                server,
+                refusal,
+            });
+            stand
+        };
+        #[cfg(river_pilot_chatgpt_sign_in)]
+        {
+            let refusal: Arc<Mutex<Option<String>>> = Arc::default();
+            let server = ModelServer::serving_or(&[], refusal.clone()).await;
+            let mut provider = crate::provider::preset("chatgpt").unwrap().providers[0].clone();
+            provider.base_url = server.base_url.clone();
+            let model = provider.models.fixed[0].clone();
+            providers.push(provider);
+            vendors.push(Vendor {
+                id: "chatgpt".into(),
+                model,
+                header: "authorization: bearer test-access".into(),
+                secret: "test-access".into(),
+                server,
+                refusal,
+            });
+        }
+        let config = Config {
+            providers,
+            sign_ins,
+            ..Config::default()
+        };
+        let core = core_in(
+            root.path(),
+            config,
+            cfg!(river_pilot_chatgpt_sign_in).then_some(chatgpt_ready),
+        );
+        Self {
+            _root: root,
+            core,
+            hosted,
+            oauth,
+            vendors,
+        }
+    }
+
+    fn vendor(&self, id: &str) -> &Vendor {
+        self.vendors.iter().find(|vendor| vendor.id == id).unwrap()
+    }
+
+    /// The hosted service's Responses provider and a model it lists.
+    fn hosted_model(&self) -> String {
+        let provider = self
+            .hosted
+            .preset
+            .providers
+            .iter()
+            .find(|provider| provider.api == Api::Responses)
+            .unwrap();
+        format!("{}/gpt-fixture", provider.id)
+    }
+
+    /// The model list as the picker asks for it, listed afresh.
+    async fn list(&self) -> Value {
+        let config = self.core.state.config.lock().clone();
+        crate::app::models(&config, &self.core.state.catalog, true)
+            .await
+            .unwrap()
+    }
+}
+
+/// One turn on `model` through `client`, as a thread runs it.
+async fn turn(client: &RoutedClient, model: &str) -> anyhow::Result<()> {
+    let request = Request {
+        model: model.to_owned(),
+        instructions: String::new(),
+        input: vec![river_pilot_harness::Item::user_text("hi")],
+        tools: Vec::new(),
+        effort: None,
+        thread: Some("thread".into()),
+        tools_read_only: false,
+        web_search: None,
+    };
+    let (sink, mut events) = mpsc::channel(64);
+    let (result, ()) = tokio::join!(client.stream(&request, sink), async {
+        while events.recv().await.is_some() {}
+    });
+    result.map(|_| ())
+}
+
+fn listed<'a>(list: &'a Value, provider: &str) -> Vec<&'a str> {
+    list["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|model| model["provider"] == provider)
+        .map(|model| model["model"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn every_kind_of_provider_lists_its_models_side_by_side() {
+    let all = Coexisting::new(true).await;
+    let list = all.list().await;
+    assert_eq!(list["errors"], json!([]), "{list}");
+    assert_eq!(list["unavailable"], json!([]), "{list}");
+    let config = all.core.state.config.lock().clone();
+    // Each provider lists its own models, named as Settings names it.
+    for provider in &config.providers {
+        assert!(
+            list["models"].as_array().unwrap().iter().any(|model| {
+                model["provider"] == provider.id.as_str()
+                    && model["providerName"] == provider.display_name()
+            }),
+            "{} lists nothing: {list}",
+            provider.id
+        );
+    }
+    for vendor in &all.vendors {
+        assert!(
+            listed(&list, &vendor.id).contains(&vendor.model.as_str()),
+            "{}",
+            vendor.id
+        );
+    }
+    let expected = 8 + usize::from(cfg!(river_pilot_chatgpt_sign_in));
+    assert_eq!(config.providers.len(), expected);
+}
+
+#[tokio::test]
+async fn each_turn_goes_to_its_provider_with_its_credential_alone() {
+    let all = Coexisting::new(true).await;
+    // One thread switches between providers' models from turn to turn.
+    let client = RoutedClient::new(all.core.clone());
+    let mut turns: Vec<String> = all
+        .vendors
+        .iter()
+        .map(|vendor| format!("{}/{}", vendor.id, vendor.model))
+        .collect();
+    turns.insert(1, all.hosted_model());
+    turns.push(turns[0].clone());
+    for model in &turns {
+        turn(&client, model)
+            .await
+            .unwrap_or_else(|error| panic!("{model}: {error:#}"));
+    }
+    let secrets: Vec<&str> = all
+        .vendors
+        .iter()
+        .map(|vendor| vendor.secret.as_str())
+        .chain(["access-1"])
+        .collect();
+    for vendor in &all.vendors {
+        let posts = vendor.server.posts();
+        let expected = turns
+            .iter()
+            .filter(|model| **model == format!("{}/{}", vendor.id, vendor.model))
+            .count();
+        assert_eq!(posts.len(), expected, "{}", vendor.id);
+        for (head, body) in posts {
+            let head = head.to_ascii_lowercase();
+            assert!(head.contains(&vendor.header), "{}: {head}", vendor.id);
+            assert_eq!(body["model"], vendor.model.as_str());
+            for secret in secrets.iter().filter(|secret| **secret != vendor.secret) {
+                assert!(
+                    !head.contains(secret) && !body.to_string().contains(secret),
+                    "{} saw {secret}",
+                    vendor.id
+                );
+            }
+        }
+    }
+    // The hosted service saw its own session's token and nothing else.
+    let service = all.hosted.service.lock();
+    let bearers: Vec<&str> = service
+        .inference
+        .iter()
+        .map(|(bearer, _)| bearer.as_str())
+        .collect();
+    assert_eq!(bearers, ["Bearer access-1"]);
+    for request in &service.inference_requests {
+        for secret in secrets.iter().filter(|secret| **secret != "access-1") {
+            assert!(!request.contains(secret), "the hosted service saw {secret}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failing_or_signed_out_provider_leaves_the_others_working() {
+    let all = Coexisting::new(false).await;
+    let client = RoutedClient::new(all.core.clone());
+    let keyed = ["openrouter", "custom", "openai", "anthropic"];
+    let others_work = |list: &Value| {
+        for id in keyed {
+            assert_eq!(listed(list, id), [all.vendor(id).model.as_str()], "{id}");
+        }
+    };
+
+    // Signed out: ChatGPT lists nothing, the list says why, and fails nothing.
+    let list = all.list().await;
+    assert_eq!(list["errors"], json!([]), "{list}");
+    others_work(&list);
+    if cfg!(river_pilot_chatgpt_sign_in) {
+        assert!(listed(&list, "chatgpt").is_empty());
+        let unavailable = list["unavailable"].as_array().unwrap();
+        assert_eq!(unavailable.len(), 1, "{list}");
+        assert_eq!(unavailable[0]["provider"], "chatgpt");
+        assert_eq!(unavailable[0]["providerName"], "ChatGPT");
+        assert!(
+            unavailable[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Sign in to ChatGPT"),
+            "{list}"
+        );
+    } else {
+        assert_eq!(list["unavailable"], json!([]));
+    }
+
+    // Not live: the hosted service answers 503 `not_live`. Its providers say
+    // so in its own words; every other provider still lists and answers.
+    let not_live = json!({"error": {
+        "code": "not_live",
+        "message": "Inference is not live yet.",
+        "retryable": true,
+    }});
+    all.hosted.service.lock().listing_answer = Some((503, Vec::new(), not_live.clone()));
+    let list = all.list().await;
+    others_work(&list);
+    turn(&client, "openrouter/vendor/routed-model")
+        .await
+        .unwrap();
+    let errors = list["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), all.hosted.preset.providers.len(), "{list}");
+    let lead = &all.hosted.preset.providers[0];
+    for (error, provider) in errors.iter().zip(&all.hosted.preset.providers) {
+        assert_eq!(error["provider"], provider.id.as_str());
+        assert_eq!(error["providerName"], provider.display_name());
+        // One sign-in's providers fail as one group, which reads once.
+        assert_eq!(error["group"], lead.id.as_str());
+        assert_eq!(error["groupName"], lead.display_name());
+        let said = error["error"].as_str().unwrap();
+        assert!(
+            said.contains("Inference is not live yet. (not_live)"),
+            "{said}"
+        );
+        assert!(!said.contains("{\""), "the reason, not the body: {said}");
+    }
+    {
+        let mut service = all.hosted.service.lock();
+        service.listing_answer = None;
+        service.inference_answer = Some((503, Vec::new(), not_live));
+    }
+    let error = turn(&client, &all.hosted_model()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("not_live"), "{error:#}");
+    turn(&client, "openrouter/vendor/routed-model")
+        .await
+        .unwrap();
+    turn(&client, "openai/gpt-keyed").await.unwrap();
+    all.hosted.service.lock().inference_answer = None;
+    turn(&client, &all.hosted_model()).await.unwrap();
+
+    // Quota spent at OpenRouter: final at once, and the next provider answers.
+    let openrouter = all.vendor("openrouter");
+    *openrouter.refusal.lock() = Some(answer(
+        "429 Too Many Requests",
+        "",
+        &json!({"error": {"code": "quota_exhausted", "message": "Out of credit.", "retryable": true}}),
+    ));
+    let before = openrouter.server.posts().len();
+    let error = turn(&client, "openrouter/vendor/routed-model")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.downcast_ref::<RequestError>(),
+            Some(RequestError::Terminal(_))
+        ),
+        "{error:#}"
+    );
+    assert_eq!(openrouter.server.posts().len(), before + 1, "not retried");
+    turn(&client, "anthropic/claude-keyed").await.unwrap();
+    *openrouter.refusal.lock() = None;
+    turn(&client, "openrouter/vendor/routed-model")
+        .await
+        .unwrap();
+
+    // Expired: the second OAuth account's token is refused and its refresh too.
+    // Its turn fails asking for a sign-in, its models leave the list, which
+    // says to sign in again, and the others keep working.
+    all.oauth.service.lock().refresh_tokens.clear();
+    *all.vendor("oauth").refusal.lock() = Some(answer(
+        "401 Unauthorized",
+        "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n",
+        &json!({"error": {"type": "authentication_error", "message": "expired"}}),
+    ));
+    let error = turn(&client, "oauth/oauth-account-model")
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("again"), "{error:#}");
+    let list = all.list().await;
+    others_work(&list);
+    assert!(listed(&list, "oauth").is_empty(), "{list}");
+    let unavailable = list["unavailable"].as_array().unwrap();
+    assert!(
+        unavailable.iter().any(|entry| entry["provider"] == "oauth"
+            && entry["reason"].as_str().unwrap().contains("Sign in to")),
+        "{list}"
+    );
+    turn(&client, "custom/custom-model").await.unwrap();
+}
+
+#[tokio::test]
+async fn first_run_finishes_on_any_provider_while_the_hosted_one_is_not_live() {
+    let all = Coexisting::new(true).await;
+    all.hosted.service.lock().inference_answer = Some((
+        503,
+        Vec::new(),
+        json!({"error": {"code": "not_live", "message": "Inference is not live yet.", "retryable": true}}),
+    ));
+    // Welcome's connection check: another provider answers, so setup ends.
+    let answered = check_connection(&all.core).await.unwrap();
+    let provider = answered["provider"].as_str().unwrap();
+    assert!(
+        all.hosted
+            .preset
+            .providers
+            .iter()
+            .all(|hosted| hosted.id != provider),
+        "{answered}"
+    );
+    // With the hosted service alone, the check fails and says why.
+    let alone = Config {
+        providers: all.hosted.preset.providers.clone(),
+        ..all.core.state.config.lock().clone()
+    };
+    *all.core.state.config.lock() = alone;
+    let error = check_connection(&all.core).await.unwrap_err();
+    assert!(format!("{error:#}").contains("not_live"), "{error:#}");
+}
+
+#[tokio::test]
+async fn a_config_naming_no_providers_keeps_a_signed_in_chatgpt_account() {
+    // Signed in, signed in but asked to sign in again, never signed in.
+    for (session, kept) in [(Some(true), true), (Some(false), true), (None, false)] {
+        let config = Config {
+            provider_source: crate::provider::Source::Defaults,
+            ..Config::default()
+        };
+        let (_root, core) = core_with(config, session);
+        let providers = core.state.config.lock().providers.clone();
+        // Where the build has ChatGPT's preset.
+        let kept = kept && crate::provider::preset("chatgpt").is_some();
+        assert_eq!(
+            providers.iter().any(|provider| provider.id == "chatgpt"),
+            kept,
+            "{session:?}"
+        );
+        // Every other provider it starts with reads a key that is set.
+        for provider in providers.iter().filter(|provider| provider.id != "chatgpt") {
+            assert!(
+                crate::provider::set_up(provider, crate::provider::env_set, |_| false),
+                "{}",
+                provider.id
+            );
+        }
+    }
+    // A saved list is the file's, as it is.
+    let config = Config {
+        providers: vec![Provider::new(
+            "hosted",
+            Api::Chat,
+            "http://127.0.0.1:1/v1",
+            Credential::None,
+        )],
+        provider_source: crate::provider::Source::Saved,
+        ..Config::default()
+    };
+    let (_root, core) = core_with(config, Some(true));
+    let ids: Vec<String> = core
+        .state
+        .config
+        .lock()
+        .providers
+        .iter()
+        .map(|provider| provider.id.clone())
+        .collect();
+    assert_eq!(ids, ["hosted"]);
+}
+
+#[tokio::test]
+async fn new_threads_never_take_a_default_no_configured_provider_serves() {
+    let server = ModelServer::serving(&[
+        ("text-embedding-1", "x"),
+        ("hosted-a", "x"),
+        ("hosted-b", "x"),
+    ])
+    .await;
+    let mut config = config_with(vec![server.provider("hosted", Api::Responses)]);
+    assert_eq!(config.default_model, Config::default().default_model);
+    let catalog = Catalog::default();
+    // Before anything listed it, only what is known counts: the default.
+    assert_eq!(
+        catalog.served_default(&config, Asking::Known).await,
+        config.default_model
+    );
+    assert_eq!(server.listings(), 0);
+    // The built-in default, which this provider does not list: the first
+    // chat model it lists instead.
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        "hosted/hosted-a"
+    );
+    // Once listed, what is known says as much, without asking again.
+    assert_eq!(
+        catalog.served_default(&config, Asking::Known).await,
+        "hosted/hosted-a"
+    );
+    assert_eq!(server.listings(), 1);
+    // A default it serves stays, named either way.
+    for served in ["hosted-b", "hosted/hosted-b"] {
+        config.default_model = served.into();
+        assert_eq!(catalog.served_default(&config, Asking::List).await, served);
+    }
+    // One naming a provider that is gone, or a model its provider does not
+    // list, does not.
+    for unserved in ["gone/hosted-b", "hosted/unlisted"] {
+        config.default_model = unserved.into();
+        assert_eq!(
+            catalog.served_default(&config, Asking::List).await,
+            "hosted/hosted-a",
+            "{unserved}"
+        );
+    }
+    // With no provider listing anything there is nothing better to offer.
+    let empty = ModelServer::serving(&[]).await;
+    let mut quiet = config_with(vec![empty.provider("quiet", Api::Chat)]);
+    quiet.default_model = "unlisted".into();
+    assert_eq!(
+        catalog.served_default(&quiet, Asking::List).await,
+        "unlisted"
+    );
+}
+
+#[tokio::test]
+async fn the_composer_hears_whether_a_thread_s_model_is_served_and_what_to_offer() {
+    let server = ModelServer::serving(&[("hosted-a", "x"), ("hosted-b", "x")]).await;
+    let other = ModelServer::serving(&[("other-a", "x")]).await;
+    let mut config = config_with(vec![
+        server.provider("hosted", Api::Responses),
+        other.provider("other", Api::Responses),
+    ]);
+    config.default_model = "hosted-b".into();
+    let catalog = Catalog::default();
+    // Served, named either way.
+    for served in ["hosted-a", "hosted/hosted-a"] {
+        assert_eq!(
+            availability(&catalog, &config, served).await,
+            json!({"available": true}),
+            "{served}"
+        );
+    }
+    // An older build's model nothing here lists, or a provider that is
+    // gone, as another host's is: not served, with the default new threads
+    // take to offer, and why, naming this host.
+    let here = crate::remote_control::computer_name();
+    for (unserved, reason) in [
+        (
+            "claude-opus-5-5",
+            format!("No provider on {here} serves claude-opus-5-5."),
+        ),
+        (
+            "gone/hosted-a",
+            format!("No provider \"gone\" is configured on {here}."),
+        ),
+    ] {
+        assert_eq!(
+            availability(&catalog, &config, unserved).await,
+            json!({
+                "available": false,
+                "reason": reason,
+                "waiting": [],
+                "default": "hosted-b",
+            }),
+            "{unserved}"
+        );
+    }
+    // A model routing sends to a provider without its listing, the one it
+    // names or the only one, may be served unlisted: unknown, never a block.
+    assert_eq!(
+        availability(&catalog, &config, "hosted/unlisted").await,
+        json!({"available": null})
+    );
+    let only = config_with(vec![server.provider("hosted", Api::Responses)]);
+    assert_eq!(
+        availability(&catalog, &only, "claude-opus-5-5").await,
+        json!({"available": null})
+    );
+    // Nothing to offer when the default is not served either: one picks.
+    let embeddings = ModelServer::serving(&[("text-embedding-1", "x")]).await;
+    let mut embedders = config_with(vec![
+        embeddings.provider("embedder", Api::Responses),
+        embeddings.provider("embedder-2", Api::Responses),
+    ]);
+    embedders.default_model = "claude-opus-5-5".into();
+    assert_eq!(
+        availability(&catalog, &embedders, "claude-opus-5-5").await["default"],
+        Value::Null
+    );
+    // Unknown while a provider that might serve it could not be listed.
+    let denied = ModelServer::start(
+        "401 Unauthorized",
+        "Content-Type: application/json\r\n",
+        r#"{"error":{"message":"denied"}}"#,
+    )
+    .await;
+    config.providers.push(Provider::new(
+        "denied",
+        Api::Chat,
+        denied.base_url.clone(),
+        Credential::Token("k".into()),
+    ));
+    assert_eq!(
+        availability(&catalog, &config, "claude-opus-5-5").await,
+        json!({"available": null})
+    );
+    // Not served while the provider routing sends it to waits for its
+    // sign-in, named or the only one: the window asks for one.
+    let catalog = Catalog::default();
+    catalog.accounts.register("nobody", Arc::new(Seat(false)));
+    let mut waiting = server.provider("waiting", Api::Responses);
+    waiting.credential = Credential::Session("nobody".into());
+    config.providers = vec![waiting.clone(), other.provider("other", Api::Responses)];
+    config.default_model = "other-a".into();
+    assert_eq!(
+        availability(&catalog, &config, "waiting/hosted-a").await,
+        json!({
+            "available": false,
+            "reason": format!("No provider on {here} serves waiting/hosted-a. Waiting for a sign-in: waiting."),
+            "waiting": ["waiting"],
+            "default": "other-a",
+        })
+    );
+    let alone = config_with(vec![waiting]);
+    assert_eq!(
+        availability(&catalog, &alone, "anything").await,
+        json!({
+            "available": false,
+            "reason": format!("No provider on {here} serves anything. Waiting for a sign-in: waiting."),
+            "waiting": ["waiting"],
+            "default": null,
+        })
+    );
+    // And while its sign-in is not there at all.
+    let mut missing = server.provider("missing", Api::Responses);
+    missing.credential = Credential::Session("absent".into());
+    config.providers = vec![missing.clone(), other.provider("other", Api::Responses)];
+    let refused = format!(
+        "No provider on {here} serves missing/hosted-a. No sign-in named \"absent\" is available."
+    );
+    assert_eq!(
+        availability(&catalog, &config, "missing/hosted-a").await,
+        json!({
+            "available": false,
+            "reason": refused,
+            "waiting": [],
+            "default": "other-a",
+        })
+    );
+    let alone = config_with(vec![missing]);
+    assert_eq!(
+        availability(&catalog, &alone, "anything").await["available"],
+        json!(false)
+    );
+}
+
+#[tokio::test]
+async fn the_default_is_the_first_provider_s_recommended_model_or_one_it_lists() {
+    let recommended = &crate::provider::preset("openai").unwrap().recommended_model;
+    assert!(!recommended.is_empty());
+    let first = ModelServer::serving(&[("other", "x"), (recommended, "x")]).await;
+    let second = ModelServer::serving(&[("second-a", "x")]).await;
+    let mut keyed = first.provider("keyed", Api::Responses);
+    keyed.preset = "openai".into();
+    let mut config = config_with(vec![keyed, second.provider("second", Api::Chat)]);
+    config.default_model = "unserved".into();
+    let catalog = Catalog::default();
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        format!("keyed/{recommended}")
+    );
+    // Without its recommended model listed, the first model it lists.
+    let plain = ModelServer::serving(&[("other", "x")]).await;
+    config.providers[0].base_url = plain.base_url.clone();
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        "keyed/other"
+    );
+    // A provider waiting for its key or sign-in is passed over.
+    config.providers[0].credential =
+        Credential::Env("RIVER_PILOT_TEST_KEY_THAT_IS_NEVER_SET".into());
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        "second/second-a"
+    );
+    // A default naming it stays: its turns say what it waits for.
+    config.default_model = "keyed/other".into();
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        "keyed/other"
+    );
+    config.default_model = "unserved".into();
+    config.providers[0].credential = Credential::Session("nobody".into());
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        "second/second-a"
+    );
+    // One that could not be listed might serve the default: it stays.
+    let denied = ModelServer::start(
+        "401 Unauthorized",
+        "Content-Type: application/json\r\n",
+        r#"{"error":{"message":"denied"}}"#,
+    )
+    .await;
+    config.providers[0] = Provider::new(
+        "denied",
+        Api::Chat,
+        denied.base_url.clone(),
+        Credential::Token("k".into()),
+    );
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        "unserved"
+    );
+}
+
+#[tokio::test]
+async fn the_connection_check_probes_the_default_new_threads_take() {
+    let server = ModelServer::serving(&[("hosted-a", "x")]).await;
+    let config = config_with(vec![server.provider("hosted", Api::Responses)]);
+    let (_root, core) = core_with(config, None);
+    let ready = check_connection(&core).await.unwrap();
+    assert_eq!(ready["provider"], "hosted");
+    assert_eq!(ready["model"], "hosted/hosted-a");
+    // Only the model it picked: the provider's own check may probe it too,
+    // when it could not yet know the default's pick.
+    let probed: Vec<String> = server
+        .posts()
+        .iter()
+        .map(|(_, body)| body["model"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(!probed.is_empty());
+    assert!(probed.iter().all(|model| model == "hosted-a"), "{probed:?}");
+}
+
+#[tokio::test]
+async fn the_default_after_first_run_is_the_first_run_service_s_while_signed_in_to_it() {
+    let all = Coexisting::new(true).await;
+    let recommended = crate::provider::preset(&all.hosted.preset.id)
+        .map(|preset| preset.recommended_model.clone())
+        .unwrap();
+    assert!(!recommended.is_empty());
+    // The service lists its recommended model beside a deployment's handle.
+    {
+        let mut service = all.hosted.service.lock();
+        let data = service.listing["data"].as_array_mut().unwrap();
+        data.insert(
+            0,
+            json!({"id": "dep-6b6b20bd998f", "object": "model", "owned_by": "openai"}),
+        );
+        data.push(json!({"id": recommended, "object": "model", "owned_by": "open-weights"}));
+    }
+    let catalog = &all.core.state.catalog;
+    let mut config = all.core.state.config.lock().clone();
+    config.default_model = "unserved".into();
+    // Signed in to the service first run offers, its recommended model
+    // leads even with its providers listed last.
+    config
+        .providers
+        .rotate_left(all.hosted.preset.providers.len());
+    assert_eq!(config.providers[0].id, "openrouter");
+    let hosted = all.hosted_model();
+    let hosted = hosted.split('/').next().unwrap();
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        format!("{hosted}/{recommended}")
+    );
+    // Without its recommended model, another preset's, else what the
+    // connection check answered on, else the first model listed, never the
+    // handle.
+    all.hosted.service.lock().listing["data"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry["id"] != json!(recommended));
+    let fresh = crate::app::models(&config, catalog, true).await.unwrap();
+    assert!(fresh["models"].to_string().contains("dep-6b6b20bd998f"));
+    let other = if crate::provider::preset("chatgpt").is_some() {
+        "chatgpt/gpt-5.5".to_owned()
+    } else {
+        all.hosted_model()
+    };
+    assert_eq!(catalog.served_default(&config, Asking::List).await, other);
+    // Without the hosted service, the first configured provider's.
+    config.providers.retain(|provider| {
+        all.hosted
+            .preset
+            .providers
+            .iter()
+            .all(|hosted| hosted.id != provider.id)
+    });
+    let expected = if crate::provider::preset("chatgpt").is_some() {
+        "chatgpt/gpt-5.5"
+    } else {
+        "openrouter/vendor/routed-model"
+    };
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        expected
+    );
+}
+
+#[tokio::test]
+async fn an_older_build_s_claude_threads_run_on_the_first_run_service_once_it_lists_claude() {
+    let root = tempfile::tempdir().unwrap();
+    let hosted = crate::first_run_tests::stand().await;
+    crate::first_run_tests::signed_in_as(&hosted, root.path(), &hosted.preset.sign_in).await;
+    // New threads start on Claude Opus, as the older build's did, and the
+    // first-run service's own pick is the same.
+    let claude = Config::default().default_model;
+    assert_eq!(claude, "claude-opus-5-5");
+    assert_eq!(hosted.preset.recommended_model, claude);
+    assert!(
+        crate::provider::presets()
+            .iter()
+            .all(|preset| preset.recommended_model != "GLM-5.3"),
+        "no preset starts threads on GLM"
+    );
+    hosted.service.lock().listing = json!({"object": "list", "data": [
+        {"id": "aaa-first-listed", "object": "model", "owned_by": "open-weights"},
+        {"id": "gpt-5.5", "object": "model", "owned_by": "openai"},
+        {"id": "gemini-fixture", "object": "model", "owned_by": "gemini"},
+    ]});
+    let config = Config {
+        providers: hosted.preset.providers.clone(),
+        sign_ins: BTreeMap::from([(
+            hosted.preset.sign_in.clone(),
+            hosted.preset.oauth.clone().unwrap(),
+        )]),
+        ..Config::default()
+    };
+    let core = core_in(root.path(), config.clone(), None);
+    let catalog = &core.state.catalog;
+    let responses = hosted
+        .preset
+        .providers
+        .iter()
+        .find(|provider| provider.api == Api::Responses)
+        .unwrap()
+        .id
+        .clone();
+    // While the service lists no Claude, the model another preset picks
+    // that it lists, not whatever it lists first.
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        format!("{responses}/gpt-5.5")
+    );
+    // Once it lists Claude as Anthropic's, Claude, named as the older
+    // build named it.
+    hosted.service.lock().listing["data"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": claude, "object": "model", "owned_by": "anthropic"}));
+    crate::app::models(&config, catalog, true).await.unwrap();
+    // On the next listing, with nothing saved and nothing done: a thread
+    // created now, which never waits on a listing, takes Claude.
+    assert_eq!(catalog.served_default(&config, Asking::Known).await, claude);
+    assert_eq!(catalog.served_default(&config, Asking::List).await, claude);
+    assert_eq!(config.default_model, claude);
+    // A thread on the bare id goes to the service's Messages route, and
+    // one on a Gemini model to its Interactions route, each with the
+    // session's token.
+    let messages = catalog.route(&config, &claude).await.unwrap();
+    assert_eq!(messages.provider.api, Api::Messages);
+    assert_eq!(messages.model, claude);
+    let interactions = catalog.route(&config, "gemini-fixture").await.unwrap();
+    assert_eq!(interactions.provider.api, Api::Interactions);
+    let client = RoutedClient::new(core.clone());
+    turn(&client, &claude).await.unwrap();
+    turn(&client, "gemini-fixture").await.unwrap();
+    {
+        let service = hosted.service.lock();
+        let path = |provider: &Provider, call: &str| {
+            format!(
+                "POST {}/{call}",
+                reqwest::Url::parse(&provider.base_url).unwrap().path()
+            )
+        };
+        let posts: Vec<&String> = service
+            .hits
+            .iter()
+            .filter(|hit| hit.starts_with("POST ") && !hit.contains("/oauth/"))
+            .collect();
+        assert_eq!(
+            posts,
+            [
+                &path(&messages.provider, "messages"),
+                &path(&interactions.provider, "interactions"),
+            ]
+        );
+        let bearers: Vec<&str> = service
+            .inference
+            .iter()
+            .map(|(bearer, _)| bearer.as_str())
+            .collect();
+        assert_eq!(bearers, ["Bearer access-1", "Bearer access-1"]);
+        assert!(
+            service.inference_requests[0].contains(&format!("\"model\":\"{claude}\"")),
+            "{}",
+            service.inference_requests[0]
+        );
+    }
+
+    // While the service rolls the Messages route out, a server from before
+    // it answers 404 with no body: tried again, and once every try met one,
+    // said to be a route not served yet.
+    let policy = river_pilot_harness::RetryPolicy {
+        attempts: 3,
+        base_delay: Duration::from_millis(10),
+        ..river_pilot_harness::RetryPolicy::default()
+    };
+    let session = core
+        .state
+        .catalog
+        .accounts
+        .get(&hosted.preset.sign_in)
+        .unwrap();
+    let client = river_pilot_harness::MessagesClient::new(messages.provider.endpoint(), policy)
+        .unwrap()
+        .with_dialect(messages.dialect.clone())
+        .unwrap()
+        .with_session(Some(session));
+    let request = Request {
+        model: claude.clone(),
+        instructions: String::new(),
+        input: vec![river_pilot_harness::Item::user_text("hi")],
+        tools: Vec::new(),
+        effort: None,
+        thread: None,
+        tools_read_only: false,
+        web_search: None,
+    };
+    async fn run(client: &river_pilot_harness::MessagesClient, request: &Request) -> Result<()> {
+        let (sink, mut events) = mpsc::channel(64);
+        let (result, ()) = tokio::join!(client.stream(request, sink), async {
+            while events.recv().await.is_some() {}
+        });
+        result.map(|_| ())
+    }
+    hosted.service.lock().unserved = 1;
+    run(&client, &request)
+        .await
+        .expect("the next try reaches a server with the route");
+    hosted.service.lock().unserved = 3;
+    let error = format!("{:#}", run(&client, &request).await.unwrap_err());
+    assert!(error.contains("does not serve this route yet"), "{error}");
+    assert!(error.contains("3 attempts"), "{error}");
+}
+
+#[tokio::test]
+async fn only_a_curated_service_takes_another_preset_s_pick_over_the_checked_model() {
+    let server = ModelServer::serving(&[("working-model", "x"), ("gpt-5.5", "x")]).await;
+    // A gateway of one's own, set up from no preset, which lists another
+    // preset's pick but may not serve it: the model its check answered on
+    // stays the default.
+    let mut config = config_with(vec![server.provider("gateway", Api::Responses)]);
+    config.default_model = "unserved".into();
+    let catalog = Catalog::default();
+    *catalog.answered.lock() = Some("gateway/working-model".into());
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        "gateway/working-model"
+    );
+    // A service from a preset with a pick of its own, which lists others'
+    // models beside it, takes another preset's pick before whatever its
+    // check answered on.
+    let mut curated = server.provider("curated", Api::Responses);
+    curated.preset = "anthropic".into();
+    config.providers = vec![curated];
+    *catalog.answered.lock() = Some("curated/working-model".into());
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        "curated/gpt-5.5"
+    );
+}
+
+#[tokio::test]
+async fn the_default_falls_back_to_the_model_the_connection_check_answered_on() {
+    let server = ModelServer::serving(&[
+        ("dep-6b6b20bd998f", "x"),
+        ("first-listed", "x"),
+        ("answered", "x"),
+    ])
+    .await;
+    let mut config = config_with(vec![server.provider("plain", Api::Responses)]);
+    config.default_model = "unserved".into();
+    let (_root, core) = core_with(config.clone(), None);
+    let catalog = &core.state.catalog;
+    // Never a deployment's handle: the first model listed.
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        "plain/first-listed"
+    );
+    // A model the check answered on wins over the first listed.
+    *catalog.answered.lock() = Some("plain/answered".into());
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        "plain/answered"
+    );
+    // Not once its provider stops listing it.
+    *catalog.answered.lock() = Some("gone/answered".into());
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        "plain/first-listed"
+    );
+    // The check records what it answered on, never a handle.
+    let ready = check_connection(&core).await.unwrap();
+    assert_ne!(ready["model"], "plain/dep-6b6b20bd998f");
+    assert_eq!(
+        *catalog.answered.lock(),
+        ready["model"].as_str().map(str::to_owned)
+    );
+}
+
+#[tokio::test]
+async fn a_provider_that_never_lists_holds_up_neither_the_default_nor_the_check() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_url = format!("http://{}/v1", silent.local_addr().unwrap());
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            open.push(socket);
+        }
+    });
+    let server = ModelServer::serving(&[]).await;
+    let mut fixed = server.provider("fixed", Api::Responses);
+    fixed.models.fixed = vec!["gpt-5.5".into()];
+    // Added after the provider that serves the default, as a second
+    // provider is: a model id goes to the first provider listing it, so
+    // one ahead of it would be asked first.
+    let mut config = config_with(vec![
+        fixed,
+        Provider::new("silent", Api::Chat, silent_url, Credential::None),
+    ]);
+    config.default_model = "gpt-5.5".into();
+    let catalog = Catalog::default();
+    let served = timeout(
+        Duration::from_secs(5),
+        catalog.served_default(&config, Asking::List),
+    )
+    .await
+    .expect("a provider that lists the default answers for it");
+    assert_eq!(served, "gpt-5.5");
+    // Never asked, the silent one is unknown: the default stays, at once.
+    config.default_model = "elsewhere".into();
+    let known = timeout(
+        Duration::from_secs(1),
+        catalog.served_default(&config, Asking::Known),
+    )
+    .await
+    .unwrap();
+    assert_eq!(known, "elsewhere");
+    config.default_model = "gpt-5.5".into();
+    let (_root, core) = core_with(config, None);
+    let ready = timeout(Duration::from_secs(10), check_connection(&core))
+        .await
+        .expect("the check finishes before the silent provider's listing times out")
+        .unwrap();
+    assert_eq!(ready["model"], "fixed/gpt-5.5");
+    held.abort();
+}
+
+/// A provider that accepts connections and never answers, so anything that
+/// lists it waits until its listing times out, and the task holding them.
+async fn silent_provider(id: &str) -> anyhow::Result<(Provider, JoinHandle<()>)> {
+    let silent = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1", silent.local_addr()?);
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            open.push(socket);
+        }
+    });
+    let provider = Provider::new(
+        id,
+        Api::Responses,
+        url,
+        Credential::Token(format!("{id}-key")),
+    );
+    Ok((provider, held))
+}
+
+/// Creates a thread in `cwd` on `model` through the workflow, as ⌘N does.
+async fn create(core: &Core, cwd: &std::path::Path, model: &str) -> anyhow::Result<Value> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let input = json!({"title": "New thread", "cwd": cwd.to_string_lossy(), "model": model});
+    crate::workflow::execute(core, &id, "create", input, false).await
+}
+
+/// Whether creating a thread on `model` waits past a second: on the
+/// listing a silent provider never finishes.
+async fn create_waits(core: &Core, cwd: &std::path::Path, model: &str) -> bool {
+    timeout(Duration::from_secs(1), create(core, cwd, model))
+        .await
+        .is_err()
+}
+
+/// Keeps a listing that named `references` in `root`, as an earlier start
+/// whose providers answered would have: that start, for `next_start`.
+async fn listed_earlier(root: &std::path::Path, config: &Config, references: &[&str]) -> Core {
+    let core = core_in(root, config.clone(), None);
+    let models: Vec<Value> = references
+        .iter()
+        .map(|reference| json!({"id": reference}))
+        .collect();
+    core.state.catalog.relist(config, &models, &[]).await;
+    core
+}
+
+/// The next start over `root`, opened once `earlier` has let its store go
+/// (`stop_all_tests::reopen_with`).
+async fn next_start(
+    earlier: Core,
+    root: &std::path::Path,
+    config: &Config,
+) -> anyhow::Result<Core> {
+    crate::stop_all_tests::reopen_with(earlier, || Ok(core_in(root, config.clone(), None))).await
+}
+
+/// The first create after a start used to list every provider before the
+/// host confirmed the thread. Now a reference the last successful listing
+/// named stands as given while nothing is listed yet, and the listing kept
+/// for it is private and names no provider's address.
+#[tokio::test]
+async fn a_reference_the_last_listing_named_is_created_without_listing_after_a_start()
+-> anyhow::Result<()> {
+    let (silent, held) = silent_provider("silent").await?;
+    let config = config_with(vec![silent.clone()]);
+    let root = tempfile::tempdir()?;
+    let earlier = listed_earlier(root.path(), &config, &["silent/model-x", "silent/model-y"]).await;
+    let file = root.path().join(crate::saved_listing::FILE);
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&fs_err::metadata(&file)?.permissions()) & 0o777,
+        0o600
+    );
+    let text = fs_err::read_to_string(&file)?;
+    assert!(text.contains("\"silent/model-x\""));
+    assert!(
+        !text.contains(&silent.base_url) && !text.contains("127.0.0.1") && !text.contains("key"),
+        "the listing kept names no address and no credential: {text}"
+    );
+    let core = next_start(earlier, root.path(), &config).await?;
+    assert!(!core.state.catalog.listing_is_fresh(&config).await);
+    let created = timeout(
+        Duration::from_secs(1),
+        create(&core, root.path(), "silent/model-x"),
+    )
+    .await
+    .expect("a reference the last listing named waits on no listing")?;
+    assert_eq!(created["model"], "silent/model-x");
+    // A nickname still waits on the listing that resolves it.
+    assert!(create_waits(&core, root.path(), "model").await);
+    held.abort();
+    Ok(())
+}
+
+/// A model saved while no provider listed, a nickname kept as typed, is no
+/// proof: once a provider lists again, creating on it resolves it, however
+/// many threads use it and whatever the last listing named.
+#[tokio::test]
+async fn a_nickname_saved_while_nothing_listed_resolves_once_a_provider_lists() -> anyhow::Result<()>
+{
+    let server = ModelServer::serving(&[("gpt-9-astra", "vendor")]).await;
+    let config = config_with(vec![server.provider("local", Api::Chat)]);
+    let root = tempfile::tempdir()?;
+    let earlier = listed_earlier(root.path(), &config, &["local/gpt-9-astra"]).await;
+    let core = next_start(earlier, root.path(), &config).await?;
+    // A thread created on no model named, so nothing lists yet.
+    let saved = crate::workflow::execute(
+        &core,
+        &uuid::Uuid::new_v4().to_string(),
+        "create",
+        json!({"title": "Saved", "cwd": root.path().to_string_lossy()}),
+        false,
+    )
+    .await?;
+    core.state.store.lock().conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.model','astra') WHERE id=?1",
+        [saved["id"].as_str().unwrap()],
+    )?;
+    assert!(!core.state.catalog.listing_is_fresh(&config).await);
+    let created = create(&core, root.path(), "astra").await?;
+    assert_eq!(created["model"], "local/gpt-9-astra");
+    assert!(server.listings() >= 1);
+    Ok(())
+}
+
+/// A saved reference proves nothing once its provider's address or wire API
+/// changed, or the provider is gone: it resolves through a listing.
+#[tokio::test]
+async fn a_saved_reference_proves_nothing_once_its_provider_changes_or_goes() -> anyhow::Result<()>
+{
+    let (silent, held) = silent_provider("silent").await?;
+    let (moved, held_moved) = silent_provider("silent").await?;
+    let (other, held_other) = silent_provider("other").await?;
+    let root = tempfile::tempdir()?;
+    let earlier = listed_earlier(
+        root.path(),
+        &config_with(vec![silent.clone()]),
+        &["silent/model-x"],
+    )
+    .await;
+    let core = next_start(earlier, root.path(), &config_with(vec![moved])).await?;
+    assert!(create_waits(&core, root.path(), "silent/model-x").await);
+    let mut chat = silent.clone();
+    chat.api = Api::Chat;
+    let core = next_start(core, root.path(), &config_with(vec![chat])).await?;
+    assert!(create_waits(&core, root.path(), "silent/model-x").await);
+    let core = next_start(core, root.path(), &config_with(vec![other])).await?;
+    assert!(create_waits(&core, root.path(), "silent/model-x").await);
+    for task in [held, held_moved, held_other] {
+        task.abort();
+    }
+    Ok(())
+}
+
+/// The default model gets no exemption: it stands as given only when the
+/// last listing named it.
+#[tokio::test]
+async fn the_default_model_stands_as_given_only_when_the_last_listing_named_it()
+-> anyhow::Result<()> {
+    let (silent, held) = silent_provider("silent").await?;
+    let mut config = config_with(vec![silent]);
+    config.default_model = "silent/default-x".into();
+    let root = tempfile::tempdir()?;
+    let core = core_in(root.path(), config.clone(), None);
+    assert!(create_waits(&core, root.path(), "silent/default-x").await);
+    // A start whose providers listed it.
+    let core = next_start(core, root.path(), &config).await?;
+    core.state
+        .catalog
+        .relist(&config, &[json!({"id": "silent/default-x"})], &[])
+        .await;
+    let core = next_start(core, root.path(), &config).await?;
+    let created = timeout(
+        Duration::from_secs(1),
+        create(&core, root.path(), "silent/default-x"),
+    )
+    .await
+    .expect("a default the last listing named waits on no listing")?;
+    assert_eq!(created["model"], "silent/default-x");
+    held.abort();
+    Ok(())
+}
+
+/// A kept listing that is corrupt, of a newer format, or readable by others
+/// proves nothing: every create resolves as it would without one.
+#[tokio::test]
+async fn a_corrupt_newer_or_shared_saved_listing_proves_nothing() -> anyhow::Result<()> {
+    let (silent, held) = silent_provider("silent").await?;
+    let config = config_with(vec![silent]);
+    let root = tempfile::tempdir()?;
+    let mut core = listed_earlier(root.path(), &config, &["silent/model-x"]).await;
+    let file = root.path().join(crate::saved_listing::FILE);
+    let valid: Value = serde_json::from_str(&fs_err::read_to_string(&file)?)?;
+    let mut newer = valid.clone();
+    newer["version"] = json!(2);
+    for (contents, mode) in [
+        (b"{not json".to_vec(), 0o600),
+        (serde_json::to_vec(&newer)?, 0o600),
+        (serde_json::to_vec(&valid)?, 0o644),
+    ] {
+        fs_err::write(&file, contents)?;
+        fs_err::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+        core = next_start(core, root.path(), &config).await?;
+        assert!(create_waits(&core, root.path(), "silent/model-x").await);
+    }
+    held.abort();
+    Ok(())
+}
+
+/// A create that takes a saved reference starts one background listing;
+/// more such creates never stack another while it runs.
+#[tokio::test]
+async fn creates_on_saved_references_start_one_background_listing() -> anyhow::Result<()> {
+    let (silent, held) = silent_provider("silent").await?;
+    let config = config_with(vec![silent]);
+    let root = tempfile::tempdir()?;
+    let earlier = listed_earlier(root.path(), &config, &["silent/model-x"]).await;
+    let core = next_start(earlier, root.path(), &config).await?;
+    for _ in 0..3 {
+        timeout(
+            Duration::from_secs(1),
+            create(&core, root.path(), "silent/model-x"),
+        )
+        .await
+        .expect("a saved reference waits on no listing")?;
+    }
+    assert_eq!(core.state.catalog.flights.lock().len(), 1);
+    assert!(
+        !core.state.catalog.refresh_listing(&config),
+        "a background listing is running already"
+    );
+    held.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_provider_listing_the_default_is_checked_when_the_one_it_routes_to_refuses() {
+    let refusal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(Some(answer(
+        "401 Unauthorized",
+        "",
+        &json!({"error": {"message": "refused"}}),
+    ))));
+    let refusing = ModelServer::serving_or(&[("gpt-5.5", "x")], refusal).await;
+    let working = ModelServer::serving(&[("gpt-5.5", "x")]).await;
+    let mut config = config_with(vec![
+        refusing.provider("refusing", Api::Responses),
+        working.provider("working", Api::Responses),
+    ]);
+    config.default_model = "gpt-5.5".into();
+    let (_root, core) = core_with(config, None);
+    let ready = check_connection(&core).await.unwrap();
+    assert_eq!(ready["provider"], "working", "{ready}");
+    assert_eq!(ready["model"], "working/gpt-5.5");
+}
+
+#[tokio::test]
+async fn a_silent_provider_never_holds_up_one_that_answers_beside_an_unserved_default() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_url = format!("http://{}/v1", silent.local_addr().unwrap());
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            open.push(socket);
+        }
+    });
+    let good = ModelServer::serving(&[("gpt-5.5", "x")]).await;
+    let mut config = config_with(vec![
+        good.provider("good", Api::Responses),
+        Provider::new("silent", Api::Chat, silent_url, Credential::None),
+    ]);
+    config.default_model = "good/unserved".into();
+    let (_root, core) = core_with(config, None);
+    let ready = timeout(Duration::from_secs(10), check_connection(&core))
+        .await
+        .expect("the check finishes before the silent provider's listing times out")
+        .unwrap();
+    assert_eq!(ready["model"], "good/gpt-5.5");
+    assert!(!good.posts().is_empty());
+    held.abort();
+}
+
+#[tokio::test]
+async fn a_saved_deployment_handle_is_replaced_and_never_probed() {
+    let server = ModelServer::serving(&[("dep-6b6b20bd998f", "x"), ("safe-model", "x")]).await;
+    let mut config = config_with(vec![server.provider("hosted", Api::Responses)]);
+    let catalog = Catalog::default();
+    for handle in ["hosted/dep-6b6b20bd998f", "dep-6b6b20bd998f"] {
+        config.default_model = handle.into();
+        assert_eq!(
+            catalog.served_default(&config, Asking::List).await,
+            "hosted/safe-model",
+            "{handle}"
+        );
+    }
+    // With only the handle listed nothing replaces it, and the check
+    // probes no handle.
+    let only = ModelServer::serving(&[("dep-6b6b20bd998f", "x")]).await;
+    let mut config = config_with(vec![only.provider("hosted", Api::Responses)]);
+    config.default_model = "hosted/dep-6b6b20bd998f".into();
+    let (_root, core) = core_with(config, None);
+    let error = check_connection(&core).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("deployment handle"),
+        "{error:#}"
+    );
+    assert!(only.posts().is_empty());
+}
+
+#[test]
+fn a_refusal_card_says_the_service_s_words_and_offers_its_fix() {
+    use river_pilot_harness::responses::{SHARING_REQUIRED, TERMS_REQUIRED};
+    // A provider of the first-run preset, which offers data sharing, and one
+    // on a key, whose preset offers none.
+    let hosted = crate::first_run_tests::first_run().providers[0].clone();
+    let account = hosted.account().expect("a signed-in provider").to_owned();
+    let keyed = Provider::new(
+        "keyed",
+        Api::Responses,
+        "https://keyed.example/v1",
+        Credential::Token("k".into()),
+    );
+
+    // Access refused: the service's words and its page, else the card as
+    // it was.
+    let card = refusal_card(
+        "Svc",
+        &hosted,
+        "not_allowed",
+        " Not open to your account yet ",
+        Some("https://svc.example/waitlist"),
+    );
+    assert_eq!(card.title, "Svc access needed");
+    assert_eq!(
+        card.text,
+        "Not open to your account yet. When you have access, send the thread a message to retry."
+    );
+    assert_eq!(card.url.as_deref(), Some("https://svc.example/waitlist"));
+    assert_eq!(card.url_label, None);
+    assert_eq!((card.sharing, card.sign_in), (None, None));
+    let card = refusal_card("Svc", &hosted, "not_allowed", "", None);
+    assert_eq!(
+        card.text,
+        "Your Svc account may not use it yet. Ask its administrators for access, then send the thread a message to retry."
+    );
+    // Only an https page is linked.
+    for page in [
+        "http://svc.example/waitlist",
+        "javascript:alert(1)",
+        "waitlist",
+    ] {
+        assert_eq!(
+            refusal_card("Svc", &hosted, "not_allowed", "No.", Some(page)).url,
+            None
+        );
+    }
+
+    // Data not shared: the account's data sharing, where its preset offers
+    // it.
+    // Its own address, which a service may name, is no page to open.
+    let card = refusal_card(
+        "Svc",
+        &hosted,
+        SHARING_REQUIRED,
+        "Free use requires sharing!",
+        Some("https://svc.example/account/sharing"),
+    );
+    assert_eq!(card.url, None);
+    assert_eq!(card.title, "Svc data sharing needed");
+    assert_eq!(
+        card.text,
+        "Free use requires sharing! Review it here; once it is on, send the thread a message to retry."
+    );
+    assert_eq!(card.sharing.as_deref(), Some(account.as_str()));
+    let card = refusal_card(
+        "Keyed",
+        &keyed,
+        SHARING_REQUIRED,
+        "",
+        Some("https://keyed.example/sharing"),
+    );
+    assert_eq!(card.sharing, None);
+    assert_eq!(card.url.as_deref(), Some("https://keyed.example/sharing"));
+    assert_eq!(
+        card.text,
+        "Keyed requires data sharing for your account. Once it is on, send the thread a message to retry."
+    );
+
+    // Terms not accepted: signing in again, which shows them, and the
+    // terms themselves as a link.
+    let card = refusal_card(
+        "Svc",
+        &hosted,
+        TERMS_REQUIRED,
+        "Accept the new terms",
+        Some("https://svc.example/terms"),
+    );
+    assert_eq!(card.title, "Svc terms to accept");
+    assert_eq!(
+        card.text,
+        "Accept the new terms. Sign in to Svc again to accept them, then send the thread a message to retry."
+    );
+    assert_eq!(card.sign_in.as_deref(), Some(account.as_str()));
+    assert_eq!(card.url.as_deref(), Some("https://svc.example/terms"));
+    assert_eq!(card.url_label.as_deref(), Some("Read the terms"));
+    assert_eq!(card.sharing, None);
+    let shown = serde_json::to_value(&card).unwrap();
+    assert_eq!(shown["signIn"], account.as_str());
+    assert_eq!(shown["urlLabel"], "Read the terms");
+    // When the service's own words already instruct signing in again, do
+    // not repeat that clause.
+    let card = refusal_card(
+        "Svc",
+        &hosted,
+        TERMS_REQUIRED,
+        "Svc's terms have changed. Sign in to Svc again to accept them and keep using it.",
+        Some("https://svc.example/terms"),
+    );
+    assert_eq!(
+        card.text,
+        "Svc's terms have changed. Sign in to Svc again to accept them and keep using it. Then send the thread a message to retry."
+    );
+    assert_eq!(card.sign_in.as_deref(), Some(account.as_str()));
+
+    let shown = serde_json::to_value(&card).unwrap();
+    assert!(
+        shown.get("openProviders").is_none(),
+        "openProviders: {shown}"
+    );
+    let card = refusal_card("Keyed", &keyed, TERMS_REQUIRED, "", None);
+    assert_eq!(card.sign_in, None);
+    assert_eq!(card.url_label, None);
+    assert_eq!(
+        card.text,
+        "Keyed asks you to accept its terms. Accept them, then send the thread a message to retry."
+    );
+    let shown = serde_json::to_value(&card).unwrap();
+    for absent in ["url", "urlLabel", "sharing", "signIn"] {
+        assert!(shown.get(absent).is_none(), "{absent}: {shown}");
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_a_signed_in_account_can_fix_offers_the_fix() {
+    use river_pilot_harness::responses::{SHARING_REQUIRED, TERMS_REQUIRED};
+    let all = Coexisting::new(false).await;
+    let client = RoutedClient::new(all.core.clone());
+    let refuse = |code: &str, message: &str, url: Option<&str>| {
+        all.hosted.service.lock().inference_answer = Some((
+            403,
+            Vec::new(),
+            json!({"error": {"code": code, "message": message, "url": url, "retryable": false}}),
+        ));
+    };
+    refuse(SHARING_REQUIRED, "Sharing is required.", None);
+    let error = turn(&client, &all.hosted_model()).await.unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "Sharing is required. (sharing_required)"
+    );
+    refuse(
+        TERMS_REQUIRED,
+        "New terms apply.",
+        Some("https://terms.example/"),
+    );
+    turn(&client, &all.hosted_model()).await.unwrap_err();
+    let account = all.hosted.preset.sign_in.as_str();
+    let notices = all.core.state.notices.lock().clone();
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert_eq!(notices[0].sharing.as_deref(), Some(account));
+    assert!(notices[0].text.starts_with("Sharing is required. "));
+    assert_eq!(notices[1].sign_in.as_deref(), Some(account));
+    assert_eq!(notices[1].url.as_deref(), Some("https://terms.example/"));
+    assert!(notices[1].text.starts_with("New terms apply. "));
+    // Neither was retried.
+    assert_eq!(all.hosted.service.lock().inference.len(), 2);
+}
+
+#[tokio::test]
+async fn quota_and_capacity_exhaustion_raise_a_card_to_open_providers() {
+    let all = Coexisting::new(false).await;
+    let client = RoutedClient::new(all.core.clone());
+
+    all.hosted.service.lock().inference_answer = Some((
+        429,
+        Vec::new(),
+        json!({"error": {
+            "code": "quota_exhausted",
+            "type": "insufficient_quota",
+            "message": "You've used this month's allowance. It renews on January 1.",
+            "retryable": false,
+        }}),
+    ));
+    let error = turn(&client, &all.hosted_model()).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<RequestError>(),
+        Some(RequestError::Terminal(_))
+    ));
+
+    all.hosted.service.lock().inference_answer = Some((
+        503,
+        Vec::new(),
+        json!({"error": {
+            "code": "capacity_exhausted",
+            "message": "Capacity is used up for everyone this month. It renews on January 1; you can add your own provider in Settings meanwhile.",
+            "retryable": false,
+        }}),
+    ));
+    let error = turn(&client, &all.hosted_model()).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<RequestError>(),
+        Some(RequestError::Terminal(_))
+    ));
+
+    // A non-limit terminal error raises no Needs-you card.
+    all.hosted.service.lock().inference_answer = Some((
+        400,
+        Vec::new(),
+        json!({"error": {"code": "invalid_request", "message": "Bad input.", "retryable": false}}),
+    ));
+    turn(&client, &all.hosted_model()).await.unwrap_err();
+
+    let notices = all.core.state.notices.lock().clone();
+    assert_eq!(notices.len(), 2, "{notices:?}");
+    assert!(notices[0].title.ends_with(" limit reached"), "{notices:?}");
+    assert_eq!(
+        notices[0].text,
+        "You've used this month's allowance. It renews on January 1. You can add another provider in Settings → Providers meanwhile."
+    );
+    assert!(notices[0].open_providers);
+    assert_eq!(
+        serde_json::to_value(&notices[0]).unwrap()["openProviders"],
+        true
+    );
+
+    assert!(
+        notices[1].title.ends_with(" capacity reached"),
+        "{notices:?}"
+    );
+    assert_eq!(
+        notices[1].text,
+        "Capacity is used up for everyone this month. It renews on January 1; you can add your own provider in Settings meanwhile."
+    );
+    assert!(notices[1].open_providers);
+
+    // Capacity refusal whose message does not mention Settings still offers guidance.
+    let card = limit_card(
+        "Svc",
+        "Unavailable.\n\nresponses: HTTP 503 Service Unavailable: {\"error\":{\"code\":\"capacity_exhausted\",\"message\":\"Unavailable for now.\",\"retryable\":false}}",
+    )
+    .expect("capacity card");
+    assert_eq!(card.title, "Svc capacity reached");
+    assert_eq!(
+        card.text,
+        "Unavailable for now. You can add another provider in Settings → Providers meanwhile."
+    );
+    assert!(card.open_providers);
+
+    // Multi-paragraph `error.message` containing `{` still parses the trailing JSON.
+    let card = limit_card(
+        "Svc",
+        "Allowance spent.\n\nSee {plan} details.\n\nresponses: HTTP 429 Too Many Requests: {\"error\":{\"code\":\"quota_exhausted\",\"message\":\"Allowance spent.\\n\\nSee {plan} details.\",\"retryable\":false}}",
+    )
+    .expect("multi-paragraph quota card");
+    assert_eq!(card.title, "Svc limit reached");
+    assert!(
+        card.text
+            .starts_with("Allowance spent.\n\nSee {plan} details.")
+    );
+    assert!(card.open_providers);
+
+    // Direct vendor quota 429 without `retryable` / `\n\n` lead.
+    let card = limit_card(
+        "Vendor",
+        "responses: HTTP 429 Too Many Requests: {\"error\":{\"type\":\"insufficient_quota\",\"message\":\"You exceeded your current quota.\"}}",
+    )
+    .expect("vendor quota card");
+    assert_eq!(card.title, "Vendor limit reached");
+    assert_eq!(
+        card.text,
+        "You exceeded your current quota. You can add another provider in Settings → Providers meanwhile."
+    );
+
+    // Empty `error.message` falls back to default copy for both quota and capacity.
+    let quota_empty = limit_card(
+        "Svc",
+        "responses: HTTP 429 Too Many Requests: {\"error\":{\"code\":\"quota_exhausted\"}}",
+    )
+    .expect("empty quota card");
+    assert_eq!(
+        quota_empty.text,
+        "Your Svc allowance is spent. You can add another provider in Settings → Providers meanwhile."
+    );
+    let cap_empty = limit_card(
+        "Svc",
+        "responses: HTTP 503 Service Unavailable: {\"error\":{\"type\":\"capacity_exhausted\"}}",
+    )
+    .expect("empty capacity card");
+    assert_eq!(
+        cap_empty.text,
+        "Svc capacity is exhausted for now. You can add another provider in Settings → Providers meanwhile."
+    );
+}
+
+#[tokio::test]
+async fn an_account_whose_first_run_service_lists_one_model_starts_threads_on_it() {
+    const ONLY: &str = "moonshotai/Kimi-K3.1-Pro";
+    let root = tempfile::tempdir().unwrap();
+    let hosted = crate::first_run_tests::stand().await;
+    crate::first_run_tests::signed_in_as(&hosted, root.path(), &hosted.preset.sign_in).await;
+    let responses = crate::first_run_tests::responses_provider(&hosted.preset);
+    // Listed as the service lists the models it runs itself.
+    let owner = responses
+        .owner_dialects
+        .iter()
+        .find(|(_, dialect)| dialect.reasoning_text)
+        .map(|(owner, _)| owner.clone())
+        .expect("the service runs models of its own");
+    hosted.service.lock().listing = json!({"object": "list", "data": [
+        {"id": ONLY, "object": "model", "owned_by": owner},
+    ]});
+    // Neither the preset's own pick nor the default new threads start on is
+    // that one.
+    assert!(!hosted.preset.recommended_model.is_empty());
+    assert_ne!(hosted.preset.recommended_model, ONLY);
+    let config = Config {
+        providers: hosted.preset.providers.clone(),
+        sign_ins: BTreeMap::from([(
+            hosted.preset.sign_in.clone(),
+            hosted.preset.oauth.clone().unwrap(),
+        )]),
+        ..Config::default()
+    };
+    assert_ne!(config.default_model, ONLY);
+    let core = core_in(root.path(), config.clone(), None);
+    let catalog = &core.state.catalog;
+    let expected = format!("{}/{ONLY}", responses.id);
+    assert_eq!(
+        catalog.recommended(&config, Asking::List).await.as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        catalog.served_default(&config, Asking::List).await,
+        expected
+    );
+    // Once listed, without waiting on the service again.
+    assert_eq!(
+        catalog.served_default(&config, Asking::Known).await,
+        expected
+    );
+}
+
+/// The model ids a `models` answer lists.
+fn ids(list: &Value) -> Vec<&str> {
+    list["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|model| model["id"].as_str().unwrap())
+        .collect()
+}
+
+/// A window asks its own daemon about a linked host's models
+/// (`link::HOST_MODELS`): the list and whether a model is served are that
+/// host's, from its own providers, so a thread there is never offered the
+/// window's ChatGPT models, and one set to them reads as not served there.
+#[tokio::test]
+async fn a_linked_host_s_models_and_availability_are_its_own() -> anyhow::Result<()> {
+    use crate::{action::Actor, session::Request};
+    let mac = ModelServer::serving(&[("gpt-6.2-astra", "openai")]).await;
+    let vm = ModelServer::serving(&[("hosted-model", "x")]).await;
+    let pair = crate::peers_tests::linked(&[
+        crate::link::REFRESH_MODELS,
+        crate::link::MODEL_AVAILABILITY,
+    ])?;
+    pair.hub.state.config.lock().providers = vec![mac.provider("chatgpt", Api::Responses)];
+    {
+        let mut config = pair.owner.state.config.lock();
+        config.providers = vec![
+            vm.provider("hosted", Api::Responses),
+            vm.provider("hosted-messages", Api::Messages),
+        ];
+        config.default_model = "hosted/hosted-model".into();
+    }
+    let hub_host = pair.hub.state.host.clone();
+    let ask = |method: &str, params: Value| {
+        crate::session::handle(
+            &pair.hub,
+            Actor::User,
+            Request::Backend {
+                method: method.into(),
+                params,
+            },
+        )
+    };
+    // Its own models, named or not.
+    for params in [json!({}), json!({"host": hub_host}), json!({"host": ""})] {
+        let own = ask("models", params.clone()).await?;
+        assert_eq!(ids(&own), ["chatgpt/gpt-6.2-astra"], "{params}");
+        assert_eq!(own["providers"], json!(["chatgpt"]), "{params}");
+    }
+    // The linked host's, refreshed or not.
+    for params in [
+        json!({"host": pair.host}),
+        json!({"host": pair.host, "refresh": true}),
+    ] {
+        let theirs = ask("models", params.clone()).await?;
+        assert_eq!(
+            ids(&theirs),
+            ["hosted-messages/hosted-model", "hosted/hosted-model"],
+            "{params}"
+        );
+        assert_eq!(theirs["providers"], json!(["hosted", "hosted-messages"]));
+    }
+    // The window's ChatGPT model is served here, and not there.
+    assert_eq!(
+        ask(
+            "model_availability",
+            json!({"model": "chatgpt/gpt-6.2-astra"})
+        )
+        .await?,
+        json!({"available": true})
+    );
+    let here = crate::remote_control::computer_name();
+    assert_eq!(
+        ask(
+            "model_availability",
+            json!({"model": "chatgpt/gpt-6.2-astra", "host": pair.host}),
+        )
+        .await?,
+        json!({
+            "available": false,
+            "reason": format!("No provider \"chatgpt\" is configured on {here}."),
+            "waiting": [],
+            "default": "hosted/hosted-model",
+        })
+    );
+    // A host from before availability is not asked: the call says why.
+    pair.link
+        .capabilities
+        .lock()
+        .retain(|capability| *capability != crate::link::MODEL_AVAILABILITY);
+    let error = ask(
+        "model_availability",
+        json!({"model": "chatgpt/gpt-6.2-astra", "host": pair.host}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("from before model_availability"),
+        "{error:#}"
+    );
+    // A host this daemon is not linked to is a link error, never this
+    // daemon's own answer.
+    let error = ask("models", json!({"host": "elsewhere"}))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").starts_with(crate::link::LINK_ERROR),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+/// A linked host reports its own sign-ins and settings over its link; the
+/// daemon tells its windows that what that host serves may have changed
+/// (`peers::HOST_MODELS_CHANGED`), naming the host and nothing else, so a
+/// window asks that host again without waiting for its own cache to age.
+#[tokio::test]
+async fn a_linked_host_s_sign_ins_and_settings_tell_windows_to_ask_it_again() -> anyhow::Result<()>
+{
+    #[derive(Default)]
+    struct Recorded(std::sync::Mutex<Vec<(String, Value)>>);
+    impl Events for Recorded {
+        fn emit(&self, name: &str, payload: Value) -> Result<()> {
+            self.0.lock().unwrap().push((name.to_owned(), payload));
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let events = Arc::new(Recorded::default());
+    let core = crate::session_tests::core_with(root.path(), events.clone())?;
+    for (event, payload) in [
+        ("river-pilot-sign-in", json!({"account": "hosted"})),
+        ("river-pilot-chatgpt", Value::Null),
+        (
+            "river-pilot-config",
+            json!({"providers": [], "secret": "never sent on"}),
+        ),
+    ] {
+        crate::peers::receive(&core, "vm-host", event, &payload)?;
+    }
+    let told: Vec<Value> = events
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(name, _)| name == crate::peers::HOST_MODELS_CHANGED)
+        .map(|(_, payload)| payload.clone())
+        .collect();
+    assert_eq!(told, vec![json!({"host": "vm-host"}); 3]);
+    Ok(())
+}
+
+/// A linked host's model list is waited for past the host's own listing
+/// budget, by the link's margin, so a provider stalled there costs only its
+/// own models; every other call to a host keeps the default deadline.
+#[test]
+fn a_linked_host_s_model_list_is_waited_for_past_its_listing_budget() {
+    use crate::session::Request;
+    let call = |method: &str| Request::Backend {
+        method: method.into(),
+        params: json!({"refresh": true}),
+    };
+    assert_eq!(
+        call("models").peer_timeout(),
+        Some(LISTING_TIMEOUT + Duration::from_secs(15))
+    );
+    assert!(call("models").peer_timeout() > Some(LISTING_TIMEOUT));
+    for method in ["model_route", "model_availability", "process_memory"] {
+        assert_eq!(
+            call(method).peer_timeout(),
+            Some(Duration::from_secs(30)),
+            "{method}"
+        );
+    }
+}
+
+/// A provider whose listing names `models`, each owned by `vendor`, only once
+/// `gate` opens, counting the listings it is asked for.
+async fn gated_provider(
+    id: &str,
+    models: &[&str],
+    gate: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<(
+    Provider,
+    Arc<std::sync::atomic::AtomicUsize>,
+    JoinHandle<()>,
+)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1", listener.local_addr()?);
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listing = json!({"data": models
+        .iter()
+        .map(|id| json!({"id": id, "owned_by": "vendor"}))
+        .collect::<Vec<_>>()})
+    .to_string();
+    let counted = asked.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let counted = counted.clone();
+            let listing = listing.clone();
+            let mut gate = gate.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    match socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => request.extend_from_slice(&buffer[..count]),
+                    }
+                }
+                if !request.starts_with(b"GET ") {
+                    return;
+                }
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if gate.wait_for(|open| *open).await.is_err() {
+                    return;
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{listing}",
+                    listing.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let provider = Provider::new(
+        id,
+        Api::Responses,
+        url,
+        Credential::Token(format!("{id}-key")),
+    );
+    Ok((provider, asked, task))
+}
+
+/// Waits until `done` holds, polling: what is awaited is the state of tasks
+/// this test started.
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    timeout(Duration::from_secs(20), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// The listing at a start, a model list a window asks for, and the listing a
+/// create on a saved reference starts, asked together, make one listing,
+/// and each gets what it listed.
+#[tokio::test]
+async fn a_start_a_model_list_and_a_create_asked_together_share_one_listing() -> anyhow::Result<()>
+{
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let (gated, asked, held) = gated_provider("gated", &["model-x", "model-new"], gate).await?;
+    let config = config_with(vec![gated]);
+    let root = tempfile::tempdir()?;
+    let earlier = listed_earlier(root.path(), &config, &["gated/model-x"]).await;
+    let core = next_start(earlier, root.path(), &config).await?;
+    let start = {
+        let (config, state) = (config.clone(), core.state.clone());
+        tokio::spawn(async move { crate::app::models(&config, &state.catalog, false).await })
+    };
+    eventually("the start's listing asks the provider", || {
+        asked.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+    let window = {
+        let (config, state) = (config.clone(), core.state.clone());
+        tokio::spawn(async move { crate::app::models(&config, &state.catalog, false).await })
+    };
+    let created = timeout(
+        Duration::from_secs(1),
+        create(&core, root.path(), "gated/model-x"),
+    )
+    .await
+    .expect("a saved reference waits on no listing")?;
+    assert_eq!(created["model"], "gated/model-x");
+    eventually(
+        "the window's list and the create's listing join the start's",
+        || {
+            core.state
+                .catalog
+                .joined
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 2
+        },
+    )
+    .await;
+    open.send_replace(true);
+    let start = start.await??;
+    let window = window.await??;
+    assert_eq!(start, window);
+    assert!(start.to_string().contains("gated/model-new"));
+    eventually("the listing ends", || {
+        core.state.catalog.flights.lock().is_empty()
+    })
+    .await;
+    assert!(core.state.catalog.listing_is_fresh(&config).await);
+    assert!(core.state.catalog.listed_before(&config, "gated/model-new"));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    held.abort();
+    Ok(())
+}
+
+/// While a listing waits on one provider after another failed, a create on
+/// a saved reference joins it: the failed provider is not asked again.
+#[tokio::test]
+async fn a_create_during_a_listing_asks_no_failed_provider_again() -> anyhow::Result<()> {
+    let failing = ModelServer::start("401 Unauthorized", "", "{}").await;
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let (gated, asked, held) = gated_provider("gated", &["model-x"], gate).await?;
+    let config = config_with(vec![failing.provider("failing", Api::Responses), gated]);
+    let root = tempfile::tempdir()?;
+    let earlier = listed_earlier(root.path(), &config, &["gated/model-x"]).await;
+    let core = next_start(earlier, root.path(), &config).await?;
+    let start = {
+        let (config, state) = (config.clone(), core.state.clone());
+        tokio::spawn(async move { crate::app::models(&config, &state.catalog, false).await })
+    };
+    eventually("the start asks both providers", || {
+        asked.load(std::sync::atomic::Ordering::SeqCst) == 1 && failing.listings() >= 1
+    })
+    .await;
+    let failed = failing.listings();
+    timeout(
+        Duration::from_secs(1),
+        create(&core, root.path(), "gated/model-x"),
+    )
+    .await
+    .expect("a saved reference waits on no listing")?;
+    eventually("the create's listing joins the start's", || {
+        core.state
+            .catalog
+            .joined
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    open.send_replace(true);
+    start.await??;
+    eventually("the listing ends", || {
+        core.state.catalog.flights.lock().is_empty()
+    })
+    .await;
+    assert_eq!(
+        failing.listings(),
+        failed,
+        "the failed provider was asked again"
+    );
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    held.abort();
+    Ok(())
+}
+
+/// A provider whose listing, `delay` after each request, refuses it as
+/// unauthorized (which is never retried), counting the listings it is asked.
+async fn failing_after(
+    id: &str,
+    delay: Duration,
+) -> anyhow::Result<(
+    Provider,
+    Arc<std::sync::atomic::AtomicUsize>,
+    JoinHandle<()>,
+)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1", listener.local_addr()?);
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = asked.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    match socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(count) => request.extend_from_slice(&buffer[..count]),
+                    }
+                }
+                if !request.starts_with(b"GET ") {
+                    return;
+                }
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(delay).await;
+                let body = r#"{"error":{"message":"no"}}"#;
+                let response = format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    let provider = Provider::new(
+        id,
+        Api::Responses,
+        url,
+        Credential::Token(format!("{id}-key")),
+    );
+    Ok((provider, asked, task))
+}
+
+/// A fresh model list asked while a slow listing runs is not queued behind
+/// it, and listings asked in a loop beside it cannot starve it: it lists at
+/// once, sharing the slow provider's request rather than asking it again.
+#[tokio::test]
+async fn a_fresh_list_is_neither_queued_behind_a_slow_listing_nor_starved() -> anyhow::Result<()> {
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let (slow, asked, held) = gated_provider("slow", &["model-x"], gate).await?;
+    let quick = ModelServer::serving(&[("quick-1", "vendor")]).await;
+    let config = config_with(vec![slow, quick.provider("quick", Api::Responses)]);
+    let (_root, core) = core_with(config.clone(), None);
+    let slow_listing = {
+        let (config, state) = (config.clone(), core.state.clone());
+        tokio::spawn(async move { crate::app::models(&config, &state.catalog, false).await })
+    };
+    eventually("the slow listing asks the slow provider", || {
+        asked.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+    // Its first answer from the quick provider is in: a fresh list asked
+    // while that request was still out would rightly share it.
+    let quick_provider = config.providers[1].clone();
+    eventually("the slow listing's quick answer is in", || {
+        core.state.catalog.known_models(&quick_provider).is_some()
+    })
+    .await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let producer = {
+        let (config, state, stop) = (config.clone(), core.state.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = crate::app::models(&config, &state.catalog, false).await;
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let fresh = {
+        let (config, state) = (config.clone(), core.state.clone());
+        tokio::spawn(async move { crate::app::models(&config, &state.catalog, true).await })
+    };
+    // It lists at once: its own request to the quick provider goes out
+    // while the slow listing still waits.
+    eventually("the fresh list asks the quick provider itself", || {
+        quick.listings() == 2
+    })
+    .await;
+    open.send_replace(true);
+    let fresh = timeout(Duration::from_secs(20), fresh)
+        .await
+        .expect("the fresh list ends once the slow provider answers")??;
+    let listed = fresh.to_string();
+    assert!(listed.contains("slow/model-x") && listed.contains("quick/quick-1"));
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the slow provider is asked once"
+    );
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    producer.await?;
+    slow_listing.await??;
+    held.abort();
+    Ok(())
+}
+
+/// A linked host's fresh model list, asked while a listing waits on a
+/// provider that never answers, takes that request's failure as its own
+/// answer: it returns within its deadline with that provider failed and the
+/// others listed, and never asks the provider again. The request fails as
+/// late as one listing request can, at the listing client's 20 s limit.
+#[tokio::test]
+async fn a_linked_fresh_list_behind_a_failing_request_returns_within_its_deadline()
+-> anyhow::Result<()> {
+    let deadline = crate::session::Request::Backend {
+        method: "models".into(),
+        params: json!({"refresh": true}),
+    }
+    .peer_timeout()
+    .expect("a linked model list has a deadline");
+    let (failing, asked, held) = failing_after("slow", Duration::from_secs(300)).await?;
+    let quick = ModelServer::serving(&[("quick-1", "vendor")]).await;
+    let config = config_with(vec![failing, quick.provider("quick", Api::Responses)]);
+    let (_root, core) = core_with(config.clone(), None);
+    let start = {
+        let (config, state) = (config.clone(), core.state.clone());
+        tokio::spawn(async move { crate::app::models(&config, &state.catalog, false).await })
+    };
+    eventually("the start's listing asks the slow provider", || {
+        asked.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+    let asked_at = std::time::Instant::now();
+    let linked = crate::app::models(&config, &core.state.catalog, true).await?;
+    let took = asked_at.elapsed();
+    assert!(
+        took < deadline,
+        "took {took:?}, past the linked deadline {deadline:?}"
+    );
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the failing provider is asked once"
+    );
+    let text = linked.to_string();
+    assert!(text.contains("quick/quick-1"), "{text}");
+    assert!(
+        linked["errors"]
+            .as_array()
+            .is_some_and(|errors| errors.iter().any(|error| error["provider"] == "slow")),
+        "{text}"
+    );
+    start.await??;
+    held.abort();
+    Ok(())
+}
+
+/// A write of an older listing, such as one a caller that went away left
+/// running, never lands after a newer one: the kept file stays the newest.
+#[test]
+fn an_older_listing_write_never_lands_after_a_newer_one() -> anyhow::Result<()> {
+    use crate::saved_listing::{SavedListing, load, save_in_order};
+    let root = tempfile::tempdir()?;
+    let file = root.path().join(crate::saved_listing::FILE);
+    let provider = Provider::new(
+        "p",
+        Api::Responses,
+        "http://127.0.0.1:9/v1",
+        Credential::Token("p-key".into()),
+    );
+    let listing = |reference: &str| {
+        SavedListing::relisted(
+            None,
+            std::slice::from_ref(&provider),
+            &[reference.to_owned()],
+            &[],
+            crate::store::utc_now(),
+        )
+    };
+    let written = parking_lot::Mutex::new(0);
+    assert!(save_in_order(&file, &written, 2, &listing("p/newer"))?);
+    assert!(!save_in_order(&file, &written, 1, &listing("p/older"))?);
+    let kept = load(&file).expect("the newer listing is kept");
+    assert!(kept.lists(&provider, "p/newer") && !kept.lists(&provider, "p/older"));
+    assert!(save_in_order(&file, &written, 3, &listing("p/newest"))?);
+    assert!(load(&file).expect("kept").lists(&provider, "p/newest"));
+    Ok(())
+}
+
+/// A listing runs as the catalog's own task: when the caller that started
+/// it goes away, a caller that joined it still gets its answer, within that
+/// listing's budget, and the provider is not asked again.
+#[tokio::test]
+async fn a_joined_listing_whose_first_caller_goes_away_still_answers() -> anyhow::Result<()> {
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let (gated, asked, held) = gated_provider("gated", &["model-x"], gate).await?;
+    let config = config_with(vec![gated]);
+    let (_root, core) = core_with(config.clone(), None);
+    let first = {
+        let (config, state) = (config.clone(), core.state.clone());
+        tokio::spawn(async move { crate::app::models(&config, &state.catalog, false).await })
+    };
+    eventually("the listing asks the provider", || {
+        asked.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+    let joined = {
+        let (config, state) = (config.clone(), core.state.clone());
+        tokio::spawn(async move { crate::app::models(&config, &state.catalog, false).await })
+    };
+    eventually("the second caller joins the listing", || {
+        core.state
+            .catalog
+            .joined
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 1
+    })
+    .await;
+    first.abort();
+    open.send_replace(true);
+    let answer = timeout(Duration::from_secs(20), joined)
+        .await
+        .expect("the joined caller is answered")??;
+    assert!(answer.to_string().contains("gated/model-x"));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    held.abort();
+    Ok(())
+}
+
+/// A listing every caller left still finishes, and keeps what it listed.
+#[tokio::test]
+async fn a_listing_every_caller_left_still_finishes_and_keeps_its_listing() -> anyhow::Result<()> {
+    let (open, gate) = tokio::sync::watch::channel(false);
+    let (gated, asked, held) = gated_provider("gated", &["model-x"], gate).await?;
+    let config = config_with(vec![gated.clone()]);
+    let root = tempfile::tempdir()?;
+    let core = core_in(root.path(), config.clone(), None);
+    let caller = {
+        let (config, state) = (config.clone(), core.state.clone());
+        tokio::spawn(async move { crate::app::models(&config, &state.catalog, false).await })
+    };
+    eventually("the listing asks the provider", || {
+        asked.load(std::sync::atomic::Ordering::SeqCst) == 1
+    })
+    .await;
+    caller.abort();
+    open.send_replace(true);
+    let file = root.path().join(crate::saved_listing::FILE);
+    eventually("the listing is kept", || {
+        crate::saved_listing::load(&file).is_some_and(|kept| kept.lists(&gated, "gated/model-x"))
+    })
+    .await;
+    eventually("the listing ends", || {
+        core.state.catalog.flights.lock().is_empty()
+    })
+    .await;
+    held.abort();
+    Ok(())
+}
+
+/// No listing outlives its catalog: the catalog the host keeps aborts the
+/// listings in flight when it goes.
+#[tokio::test]
+async fn a_catalog_that_goes_away_takes_its_listings_with_it() -> anyhow::Result<()> {
+    let (silent, held) = silent_provider("silent").await?;
+    let config = config_with(vec![silent]);
+    let catalog = Catalog::default();
+    let (landed, started) = catalog.flight(&config, false);
+    assert!(started);
+    let shared = Arc::downgrade(&catalog.shared);
+    drop(landed);
+    drop(catalog);
+    // Well before the provider's request would time out by itself (20 s).
+    timeout(Duration::from_secs(5), async {
+        while shared.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the listing in flight goes with the catalog");
+    held.abort();
+    Ok(())
+}
+
+/// An onboarding connectivity probe (`check_connection`) reports a signed-out
+/// provider's failure to the setup flow without raising a Needs-you card.
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn check_connection_reports_signed_out_provider_without_raising_a_notice() {
+    let mut seat = crate::provider::preset("chatgpt").unwrap().providers[0].clone();
+    seat.base_url = "http://127.0.0.1:9/v1".into();
+    let (_root, core) = core_with(config_with(vec![seat]), None);
+
+    let error = check_connection(&core).await.unwrap_err().to_string();
+    assert!(error.contains("No provider is ready"), "{error}");
+    assert!(error.contains("Sign in to ChatGPT"), "{error}");
+    assert!(
+        core.state.notices.lock().is_empty(),
+        "onboarding connectivity check must not raise Needs-you notices: {:?}",
+        core.state.notices.lock()
+    );
+}
+
+/// Readiness states produce specific Needs-you cards (and none while sign-in is
+/// in progress), and signing in automatically withdraws any stale card.
+#[tokio::test]
+async fn sign_in_notices_reflect_readiness_and_withdraw_when_account_becomes_ready() {
+    struct MockAccount {
+        readiness: Mutex<Readiness>,
+        recovered: std::sync::atomic::AtomicBool,
+    }
+    impl SessionAuth for MockAccount {
+        fn credentials<'a>(
+            &'a self,
+            _rejected: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<river_pilot_harness::SessionCredentials>> + Send + 'a>,
+        > {
+            Box::pin(async {
+                Ok(river_pilot_harness::SessionCredentials {
+                    access_token: "tok".into(),
+                    headers: Vec::new(),
+                })
+            })
+        }
+    }
+    impl Account for MockAccount {
+        fn ready(&self) -> bool {
+            *self.readiness.lock() == Readiness::Ready
+        }
+        fn signed_in(&self) -> bool {
+            *self.readiness.lock() != Readiness::SignedOut
+        }
+        fn readiness(&self) -> Readiness {
+            *self.readiness.lock()
+        }
+        fn try_recover(&self, _explicit: bool) -> BoxFuture<'_, Result<bool>> {
+            Box::pin(async {
+                if self
+                    .recovered
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    *self.readiness.lock() = Readiness::Ready;
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+        }
+        fn label(&self) -> String {
+            "ChatGPT".into()
+        }
+    }
+
+    let ok_server = ModelServer::serving(&[("m", "openai")]).await;
+    let mut provider = Provider::new(
+        "chatgpt",
+        Api::Responses,
+        ok_server.base_url.clone(),
+        Credential::Session("mock".into()),
+    );
+    provider.name = "ChatGPT".into();
+    let (_root, core) = core_with(config_with(vec![provider]), None);
+    let mock = Arc::new(MockAccount {
+        readiness: Mutex::new(Readiness::Pending),
+        recovered: std::sync::atomic::AtomicBool::new(false),
+    });
+    core.state.catalog.accounts.register("mock", mock.clone());
+    let client = RoutedClient::new(core.clone());
+
+    // Pending sign-in: refuses the turn but raises NO Needs-you card.
+    let err = format!("{:#}", probe(&client, "chatgpt/m").await.unwrap_err());
+    assert!(err.contains("Finish signing in to ChatGPT"), "{err}");
+    assert!(core.state.notices.lock().is_empty());
+
+    // RequiresReauth: raises an expired-session card with Open Providers.
+    *mock.readiness.lock() = Readiness::RequiresReauth;
+    let err = format!("{:#}", probe(&client, "chatgpt/m").await.unwrap_err());
+    assert!(err.contains("session expired"), "{err}");
+    let notices = core.state.notices.lock().clone();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].title, "Sign in to ChatGPT again");
+    assert!(notices[0].text.contains("Your ChatGPT session expired."));
+    assert!(notices[0].open_providers);
+    assert_eq!(notices[0].account.as_deref(), Some("mock"));
+
+    // SigningOut (failed sign-out): replaces the card in place with sign-out retry guidance.
+    *mock.readiness.lock() = Readiness::SigningOut;
+    let err = format!("{:#}", probe(&client, "chatgpt/m").await.unwrap_err());
+    assert!(err.contains("sign-out did not finish"), "{err}");
+    let notices = core.state.notices.lock().clone();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].title, "Finish signing out of ChatGPT");
+    assert!(notices[0].open_providers);
+
+    // One-shot recovery succeeds on next use: clears the card and succeeds.
+    *mock.readiness.lock() = Readiness::RequiresReauth;
+    mock.recovered
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    probe(&client, "chatgpt/m").await.unwrap();
+    assert!(
+        core.state.notices.lock().is_empty(),
+        "stale sign-in notice must withdraw once account is ready"
+    );
+}
+
+/// Starting or finishing a ChatGPT or OAuth sign-in automatically withdraws
+/// any open sign-in Needs-you card for that account without waiting for another turn.
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tokio::test]
+async fn chatgpt_sign_in_notification_withdraws_open_sign_in_notice() {
+    let mut seat = crate::provider::preset("chatgpt").unwrap().providers[0].clone();
+    seat.base_url = "http://127.0.0.1:9/v1".into();
+    let (_root, core) = core_with(config_with(vec![seat]), None);
+    let client = RoutedClient::new(core.clone());
+
+    probe(&client, "chatgpt/gpt-5.5").await.unwrap_err();
+    assert_eq!(core.state.notices.lock().len(), 1);
+    assert_eq!(core.state.notices.lock()[0].title, "Sign in to ChatGPT");
+
+    // Starting a browser sign-in (`pending = true`) withdraws the card while in progress.
+    let _url = core.state.chatgpt.begin_relayed().await.unwrap();
+    assert!(
+        core.state.notices.lock().is_empty(),
+        "starting ChatGPT sign-in must clear the open sign-in notice"
+    );
+    core.state.chatgpt.cancel();
+
+    // After cancelling, another turn raises the card again; completing sign-in (`ready = true`)
+    // withdraws it immediately through `set_notify`.
+    probe(&client, "chatgpt/gpt-5.5").await.unwrap_err();
+    assert_eq!(core.state.notices.lock().len(), 1);
+    core.state.chatgpt.replace_test_account("acct-1", "tok-1");
+    assert!(
+        core.state.notices.lock().is_empty(),
+        "finishing ChatGPT sign-in must withdraw the open sign-in notice"
+    );
+
+    // Completing sign-out (`!signed_in`) withdraws a stale expired/signing-out notice too.
+    crate::errors::show(
+        &core,
+        crate::errors::Notice {
+            open_providers: true,
+            account: Some(crate::oauth::CHATGPT.to_owned()),
+            ..crate::errors::Notice::new("Finish signing out of ChatGPT", "Retry signing out.")
+        },
+    );
+    assert_eq!(core.state.notices.lock().len(), 1);
+    core.state.chatgpt.sign_out().await.unwrap();
+    assert!(
+        core.state.notices.lock().is_empty(),
+        "finishing ChatGPT sign-out must withdraw stale sign-in/sign-out notices"
+    );
+}
+
+/// Completing an OAuth sign-in withdraws its open sign-in Needs-you card
+/// immediately through `sign_ins.set_notify`.
+#[tokio::test]
+async fn oauth_sign_in_notification_withdraws_open_sign_in_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let hosted = crate::first_run_tests::stand().await;
+    let account = hosted.preset.sign_in.clone();
+    let mut providers = hosted.preset.providers.clone();
+    providers[0].owner_dialects.clear();
+    let config = Config {
+        providers,
+        sign_ins: BTreeMap::from([(account.clone(), hosted.preset.oauth.clone().unwrap())]),
+        ..Config::default()
+    };
+    let core = core_in(root.path(), config, None);
+    let client = RoutedClient::new(core.clone());
+    let model = format!("{}/m", hosted.preset.providers[0].id);
+
+    let err = format!("{:#}", probe(&client, &model).await.unwrap_err());
+    assert_eq!(
+        core.state.notices.lock().len(),
+        1,
+        "expected sign-in notice for {model}, probe error was: {err}"
+    );
+    assert_eq!(
+        core.state.notices.lock()[0].account.as_deref(),
+        Some(account.as_str())
+    );
+
+    crate::first_run_tests::sign_in_with(&hosted, &core.state.sign_ins.get(&account).unwrap())
+        .await;
+    assert!(
+        core.state.notices.lock().is_empty(),
+        "completing OAuth sign-in must withdraw its open sign-in notice"
+    );
+}
+
+/// `RoutedClient` invalidates its cached client when a provider's session
+/// account is registered after an earlier attempt saw `session: None`.
+#[tokio::test]
+async fn routed_client_rebuilds_cached_client_when_session_account_registers() {
+    struct ReadyAccount;
+    impl SessionAuth for ReadyAccount {
+        fn credentials<'a>(
+            &'a self,
+            _rejected: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<river_pilot_harness::SessionCredentials>> + Send + 'a>,
+        > {
+            Box::pin(async {
+                Ok(river_pilot_harness::SessionCredentials {
+                    access_token: "late-token".into(),
+                    headers: Vec::new(),
+                })
+            })
+        }
+    }
+    impl Account for ReadyAccount {
+        fn ready(&self) -> bool {
+            true
+        }
+        fn label(&self) -> String {
+            "Late".into()
+        }
+    }
+
+    let ok_server = ModelServer::serving(&[("m", "openai")]).await;
+    let provider = Provider::new(
+        "late",
+        Api::Responses,
+        ok_server.base_url.clone(),
+        Credential::Session("late-account".into()),
+    );
+    let (_root, core) = core_with(config_with(vec![provider]), None);
+    let client = RoutedClient::new(core.clone());
+
+    // First attempt populates CachedClient with session = None before require_ready fails.
+    let err = format!("{:#}", probe(&client, "late/m").await.unwrap_err());
+    assert!(err.contains("No sign-in named"), "{err}");
+
+    // Registering the account later must invalidate the cached client so streaming succeeds.
+    core.state
+        .catalog
+        .accounts
+        .register("late-account", Arc::new(ReadyAccount));
+    probe(&client, "late/m").await.unwrap();
+}
+
+/// A fresh model listing deduplicates recovery per unique account and bounds it
+/// to the listing budget, so a stalled token endpoint never delays or drops
+/// healthy providers' models.
+#[tokio::test]
+async fn fresh_model_listing_keeps_healthy_providers_when_recovery_stalls_and_deduplicates_per_account()
+ {
+    struct StalledReauthAccount {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl SessionAuth for StalledReauthAccount {
+        fn credentials<'a>(
+            &'a self,
+            _rejected: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<river_pilot_harness::SessionCredentials>> + Send + 'a>,
+        > {
+            Box::pin(async { anyhow::bail!("expired") })
+        }
+    }
+    impl Account for StalledReauthAccount {
+        fn ready(&self) -> bool {
+            false
+        }
+        fn signed_in(&self) -> bool {
+            true
+        }
+        fn readiness(&self) -> Readiness {
+            Readiness::RequiresReauth
+        }
+        fn try_recover(&self, _explicit: bool) -> BoxFuture<'_, Result<bool>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async {
+                futures_util::future::pending::<()>().await;
+                Ok(false)
+            })
+        }
+        fn label(&self) -> String {
+            "Stalled".into()
+        }
+    }
+
+    let healthy = ModelServer::serving(&[("fast-1", "vendor")]).await;
+    let mut p1 = Provider::new(
+        "stalled-responses",
+        Api::Responses,
+        "http://127.0.0.1:9/v1",
+        Credential::Session("stalled".into()),
+    );
+    p1.name = "Stalled".into();
+    let mut p2 = p1.clone();
+    p2.id = "stalled-messages".into();
+    p2.api = Api::Messages;
+
+    let config = config_with(vec![p1, p2, healthy.provider("healthy", Api::Responses)]);
+    let catalog = Catalog::default();
+    let stalled = Arc::new(StalledReauthAccount {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    catalog.accounts.register("stalled", stalled.clone());
+
+    let listed = timeout(
+        Duration::from_secs(2),
+        crate::app::list_models_within(&config, &catalog, true, Duration::from_millis(80)),
+    )
+    .await
+    .expect("fresh listing must finish within the listing budget")
+    .unwrap();
+
+    // Only one recovery attempt was started despite two providers sharing the account.
+    assert_eq!(stalled.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Healthy provider's models are still returned intact.
+    assert_eq!(ids(&listed), vec!["healthy/fast-1"]);
+    // Both providers on the stalled account remain reported as unavailable.
+    let unavailable = listed["unavailable"].as_array().unwrap();
+    assert_eq!(unavailable.len(), 2, "{listed}");
+}
+
+/// Ordinary desktop model availability (`availability()`) and non-fresh model
+/// listings (`list_models(..., fresh = false)`) trigger one-shot automatic
+/// recovery for a persisted `requires_reauth` session before blocking sending.
+#[tokio::test]
+async fn availability_recovers_persisted_requires_reauth_session_before_blocking_submission() {
+    struct RecoverableAccount {
+        readiness: Mutex<Readiness>,
+        succeed: bool,
+        attempts: std::sync::atomic::AtomicUsize,
+        pending_auto: std::sync::atomic::AtomicBool,
+    }
+    impl SessionAuth for RecoverableAccount {
+        fn credentials<'a>(
+            &'a self,
+            _rejected: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<river_pilot_harness::SessionCredentials>> + Send + 'a>,
+        > {
+            Box::pin(async {
+                Ok(river_pilot_harness::SessionCredentials {
+                    access_token: "healed-tok".into(),
+                    headers: Vec::new(),
+                })
+            })
+        }
+    }
+    impl Account for RecoverableAccount {
+        fn ready(&self) -> bool {
+            *self.readiness.lock() == Readiness::Ready
+        }
+        fn signed_in(&self) -> bool {
+            true
+        }
+        fn readiness(&self) -> Readiness {
+            *self.readiness.lock()
+        }
+        fn try_recover(&self, explicit: bool) -> BoxFuture<'_, Result<bool>> {
+            Box::pin(async move {
+                if !explicit
+                    && !self
+                        .pending_auto
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Ok(false);
+                }
+                self.attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.succeed {
+                    *self.readiness.lock() = Readiness::Ready;
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+        }
+        fn label(&self) -> String {
+            "ChatGPT".into()
+        }
+    }
+
+    let ok_server = ModelServer::serving(&[("gpt-5.5", "openai")]).await;
+    let mut provider = Provider::new(
+        "chatgpt",
+        Api::Responses,
+        ok_server.base_url.clone(),
+        Credential::Session("chatgpt".into()),
+    );
+    provider.name = "ChatGPT".into();
+    let config = config_with(vec![provider]);
+
+    // 1. Recoverable session: availability() heals before blocking desktop submission.
+    let catalog = Catalog::default();
+    let healed = Arc::new(RecoverableAccount {
+        readiness: Mutex::new(Readiness::RequiresReauth),
+        succeed: true,
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+        pending_auto: std::sync::atomic::AtomicBool::new(true),
+    });
+    catalog.accounts.register("chatgpt", healed.clone());
+    let answer = availability(&catalog, &config, "chatgpt/gpt-5.5").await;
+    assert_eq!(answer["available"], true, "{answer}");
+    assert_eq!(healed.attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(healed.ready());
+
+    // 2. Non-fresh list_models also recovers automatically on startup listing.
+    let catalog = Catalog::default();
+    let healed_list = Arc::new(RecoverableAccount {
+        readiness: Mutex::new(Readiness::RequiresReauth),
+        succeed: true,
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+        pending_auto: std::sync::atomic::AtomicBool::new(true),
+    });
+    catalog.accounts.register("chatgpt", healed_list.clone());
+    let listed = crate::app::list_models(&config, &catalog, false)
+        .await
+        .unwrap();
+    assert_eq!(ids(&listed), vec!["chatgpt/gpt-5.5"]);
+    assert_eq!(
+        healed_list
+            .attempts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // 3. Refused session: availability() tries once, reports unavailable, and does not retry.
+    let catalog = Catalog::default();
+    let refused = Arc::new(RecoverableAccount {
+        readiness: Mutex::new(Readiness::RequiresReauth),
+        succeed: false,
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+        pending_auto: std::sync::atomic::AtomicBool::new(true),
+    });
+    catalog.accounts.register("chatgpt", refused.clone());
+    let first = availability(&catalog, &config, "chatgpt/gpt-5.5").await;
+    assert_eq!(first["available"], false, "{first}");
+    let second = availability(&catalog, &config, "chatgpt/gpt-5.5").await;
+    assert_eq!(second["available"], false, "{second}");
+    assert_eq!(
+        refused.attempts.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+/// For a bare model id, `availability()` runs unrelated healthy provider
+/// listings concurrently with stalled account recovery and shares one deadline
+/// across recovery, listing, and fallback default lookups.
+#[tokio::test]
+async fn availability_runs_healthy_listing_concurrently_with_stalled_recovery_within_one_budget() {
+    struct StalledAccount;
+    impl SessionAuth for StalledAccount {
+        fn credentials<'a>(
+            &'a self,
+            _rejected: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<river_pilot_harness::SessionCredentials>> + Send + 'a>,
+        > {
+            Box::pin(async { anyhow::bail!("expired") })
+        }
+    }
+    impl Account for StalledAccount {
+        fn ready(&self) -> bool {
+            false
+        }
+        fn signed_in(&self) -> bool {
+            true
+        }
+        fn readiness(&self) -> Readiness {
+            Readiness::RequiresReauth
+        }
+        fn try_recover(&self, _explicit: bool) -> BoxFuture<'_, Result<bool>> {
+            Box::pin(async {
+                futures_util::future::pending::<()>().await;
+                Ok(false)
+            })
+        }
+        fn label(&self) -> String {
+            "ChatGPT".into()
+        }
+    }
+
+    // Delayed healthy provider whose `/v1/models` answers after 80 ms.
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let (healthy, _asked, task) =
+        gated_provider("healthy", &["bare-model", "fallback-model"], gate_rx)
+            .await
+            .unwrap();
+    let mut stalled_provider = Provider::new(
+        "chatgpt",
+        Api::Responses,
+        "http://127.0.0.1:9/v1",
+        Credential::Session("stalled".into()),
+    );
+    stalled_provider.name = "ChatGPT".into();
+    let mut config = config_with(vec![stalled_provider, healthy]);
+    config.default_model = "healthy/fallback-model".into();
+
+    // Release the healthy provider after 80 ms (well inside the 200 ms shared budget).
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = gate_tx.send(true);
+    });
+
+    // 1. Bare model served by the delayed healthy provider: completes as soon
+    // as healthy answers (~80 ms), never waiting for stalled recovery to time out.
+    let catalog = Catalog::default();
+    catalog
+        .accounts
+        .register("stalled", Arc::new(StalledAccount));
+    let started = Instant::now();
+    let answer =
+        availability_within(&catalog, &config, "bare-model", Duration::from_millis(300)).await;
+    assert_eq!(answer["available"], true, "{answer}");
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "must return as soon as healthy provider answers, elapsed: {:?}",
+        started.elapsed()
+    );
+
+    // 2. Unserved bare model: delayed healthy provider (80 ms) + stalled recovery
+    // + fallback default lookup all run within ONE 150 ms shared budget
+    // (never sequential 150 ms recovery + 80 ms listing), and healthy's concurrently
+    // cached models supply the fallback default.
+    let (gate_tx2, gate_rx2) = tokio::sync::watch::channel(false);
+    let (healthy2, _asked2, task2) =
+        gated_provider("healthy", &["bare-model", "fallback-model"], gate_rx2)
+            .await
+            .unwrap();
+    let mut stalled_provider2 = Provider::new(
+        "chatgpt",
+        Api::Responses,
+        "http://127.0.0.1:9/v1",
+        Credential::Session("stalled".into()),
+    );
+    stalled_provider2.name = "ChatGPT".into();
+    let mut config2 = config_with(vec![stalled_provider2, healthy2]);
+    config2.default_model = "healthy/fallback-model".into();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = gate_tx2.send(true);
+    });
+    let catalog2 = Catalog::default();
+    catalog2
+        .accounts
+        .register("stalled", Arc::new(StalledAccount));
+    let started = Instant::now();
+    let missing = availability_within(
+        &catalog2,
+        &config2,
+        "missing-model",
+        Duration::from_millis(150),
+    )
+    .await;
+    assert_eq!(missing["available"], false, "{missing}");
+    assert_eq!(missing["default"], "healthy/fallback-model", "{missing}");
+    assert!(
+        started.elapsed() < Duration::from_millis(220),
+        "must fit recovery + delayed listing + fallback inside one shared budget, elapsed: {:?}",
+        started.elapsed()
+    );
+    task.abort();
+    task2.abort();
+}

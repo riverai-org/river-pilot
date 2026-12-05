@@ -1,0 +1,41 @@
+name: The pinned cargo-about
+description: >-
+  Restores the cargo-about archive scripts/third-party-notices.py pins,
+  cached under a key of its version, build and SHA-256, and points the
+  script at it (RIVER_PILOT_CARGO_ABOUT_CACHE). On a miss it downloads the
+  archive, checked against its SHA-256, and saves it when the calling
+  workflow's CACHE_SAVE is 'true'; every other file the script reads is
+  kept in the repository (scripts/notices-upstream). Requires checkout and
+  python3.
+runs:
+  using: composite
+  steps:
+    - name: The cache key of the pinned cargo-about
+      id: pin
+      shell: bash
+      run: |
+        echo "key=$(python3 "$GITHUB_WORKSPACE/scripts/third-party-notices.py" --cargo-about-key)" >> "$GITHUB_OUTPUT"
+        echo "RIVER_PILOT_CARGO_ABOUT_CACHE=$HOME/.cache/river-pilot-cargo-about" >> "$GITHUB_ENV"
+
+    - name: Restore the pinned cargo-about
+      id: archive
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/river-pilot-cargo-about
+        key: ${{ steps.pin.outputs.key }}
+
+    # On a miss: downloaded and checked against its SHA-256 here, so it can
+    # be saved before the notices run.
+    - name: Fetch the pinned cargo-about
+      if: steps.archive.outputs.cache-hit != 'true'
+      shell: bash
+      run: python3 "$GITHUB_WORKSPACE/scripts/third-party-notices.py" --fetch-cargo-about
+
+    # Saved when the calling workflow's CACHE_SAVE says this run saves
+    # caches (scripts/test_cache_saves.py).
+    - name: Keep the pinned cargo-about for the next run
+      if: ${{ env.CACHE_SAVE == 'true' && steps.archive.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/river-pilot-cargo-about
+        key: ${{ steps.archive.outputs.cache-primary-key }}

@@ -1,0 +1,144 @@
+{
+  "act": {
+    "approve": [
+      "action.id"
+    ],
+    "assign_warp": [
+      "action.id"
+    ],
+    "cancel_tool": [
+      "action.id"
+    ],
+    "close_thread": [
+      "action.id"
+    ],
+    "complete_need": [
+      "action.id"
+    ],
+    "create_warp": [
+      "action.threads[]"
+    ],
+    "delete_queued": [
+      "action.id"
+    ],
+    "delete_thread": [
+      "action.id"
+    ],
+    "dismiss_alert": [
+      "action.id"
+    ],
+    "dismiss_error": [
+      "action.id"
+    ],
+    "dismiss_need": [
+      "action.id"
+    ],
+    "edit_queued": [
+      "action.id"
+    ],
+    "finish_delegation": [
+      "action.id"
+    ],
+    "fork_thread": [
+      "action.id"
+    ],
+    "fork_to_host": [
+      "action.id"
+    ],
+    "kill_request": [
+      "action.id"
+    ],
+    "kill_thread": [
+      "action.id"
+    ],
+    "kill_thread_and_tools": [
+      "action.id"
+    ],
+    "make_independent": [
+      "action.id"
+    ],
+    "memory": [
+      "action.op.sourceThread",
+      "action.op.thread"
+    ],
+    "move_thread": [
+      "action.id"
+    ],
+    "move_warp": [
+      "action.before"
+    ],
+    "open_document": [
+      "action.id"
+    ],
+    "report_error": [
+      "action.id"
+    ],
+    "restore_need": [
+      "action.id"
+    ],
+    "resume": [
+      "action.id"
+    ],
+    "revoke_grant": [
+      "action.id"
+    ],
+    "save_draft": [
+      "action.id"
+    ],
+    "select_thread": [
+      "action.id"
+    ],
+    "send": [
+      "action.id"
+    ],
+    "send_queued": [
+      "action.id"
+    ],
+    "set_delegate": [
+      "action.id"
+    ],
+    "set_hold": [
+      "action.id"
+    ],
+    "set_instructions": [
+      "action.id"
+    ],
+    "set_model": [
+      "action.id"
+    ],
+    "set_persistent": [
+      "action.id"
+    ],
+    "set_placement": [
+      "action.id"
+    ],
+    "set_reports_to": [
+      "action.id",
+      "action.thread"
+    ],
+    "set_scratchpad": [
+      "action.id"
+    ],
+    "set_title": [
+      "action.id"
+    ],
+    "set_unread": [
+      "action.id"
+    ],
+    "stop": [
+      "action.id"
+    ]
+  },
+  "compose_answer": [
+    "answer.threadId"
+  ],
+  "compose_send": [
+    "message.threadId"
+  ],
+  "pull": {
+    "turns": [
+      "args.threadId",
+      "args.threadIds[]"
+    ]
+  }
+}

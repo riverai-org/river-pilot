@@ -1,0 +1,46 @@
+# gitleaks: the default rules, less the values they flag that are not
+# secrets: test fixtures and public keys.
+#
+# Each allowlist names one rule and one file, and some also the value's shape
+# or its line: the same rule anywhere else, and any other rule in that file,
+# still fails. Allow a value here only when it is not a secret, and say why.
+# An allowlist by path holds for the file's whole history, and through edits
+# that move its lines. scripts/test_scan_secrets.py checks each one's reach.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "The redaction test's example JWT, which redaction must replace."
+targetRules = ["jwt"]
+paths = ['''^crates/core/src/redact\.rs$''']
+
+[[allowlists]]
+description = "The UI lab's recorded session keys its items by random UUIDs, which look like API keys."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^apps/desktop/src/lab/fixtures/tidewatch\.json$''']
+regexes = ['''^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$''']
+
+[[allowlists]]
+description = "The updater's minisign public key, which verifies updates; public by design."
+targetRules = ["generic-api-key"]
+paths = ['''^crates/installer/src/updater\.pub$''']
+
+# The whole line must be the assignment of one minisign public key (42
+# bytes, 56 base64 characters), so nothing else on it is allowed with it.
+[[allowlists]]
+description = "The same public key, as the install script's updater_key line."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^install\.sh$''']
+regexTarget = "line"
+regexes = ['''^\s*updater_key=[A-Za-z0-9+/]{56}\s*$''']
+
+[[allowlists]]
+description = "The same public key, as the Windows install script's updater_key line."
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^install\.ps1$''']
+regexTarget = "line"
+regexes = ['''^\s*\$updater_key\s*=\s*"[A-Za-z0-9+/]{56}"\s*$''']

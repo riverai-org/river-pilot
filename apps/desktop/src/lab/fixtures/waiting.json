@@ -1,0 +1,25 @@
+{
+  "approvals": [
+    {
+      "id": "lab-approval-command",
+      "kind": "approval",
+      "state": "pending",
+      "text": "bash\n{\n  \"command\": \"npm install --save-dev noaa-coops\",\n  \"description\": \"Install the NOAA client as a dev dependency\"\n}",
+      "request": { "id": "lab-approval-command", "question": false }
+    },
+    {
+      "id": "lab-approval-edit",
+      "kind": "approval",
+      "state": "pending",
+      "text": "edit_file\n{\n  \"path\": \"package.json\",\n  \"old_string\": \"  \\\"scripts\\\": { \\\"test\\\": \\\"node --test\\\" },\\n  \\\"license\\\": \\\"MIT\\\"\",\n  \"new_string\": \"  \\\"scripts\\\": { \\\"test\\\": \\\"node --test\\\" },\\n  \\\"devDependencies\\\": {\\n    \\\"noaa-coops\\\": \\\"^2.1.0\\\"\\n  },\\n  \\\"license\\\": \\\"MIT\\\"\"\n}",
+      "request": { "id": "lab-approval-edit", "question": false }
+    },
+    {
+      "id": "lab-approval-tool",
+      "kind": "approval",
+      "state": "pending",
+      "text": "deploy_preview\n{\n  \"target\": \"staging\",\n  \"paths\": [\"src/stations.js\"]\n}",
+      "request": { "id": "lab-approval-tool", "question": false }
+    }
+  ]
+}

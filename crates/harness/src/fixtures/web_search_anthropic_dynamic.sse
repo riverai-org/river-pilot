@@ -1,0 +1,297 @@
+event: message_start
+data: {"type":"message_start","message":{"model":"claude-sonnet-5-5","id":"msg_fixture","type":"message","role":"assistant","content":[],"container":null,"stop_reason":null,"stop_sequence":null,"stop_details":null,"usage":{"input_tokens":6129,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0},"output_tokens":16,"service_tier":"standard","inference_geo":"global","speed":"standard"},"diagnostics":null}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_01HVMS7hqDMn1cySJcJZR8P3","name":"code_execution","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"r ="}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" await web_search({\\\"query\\\":"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" \\\"latest stable Rust"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" release version\\\"})\\nfor x in"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":" r[:6"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"]:\\n    print(x['"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"url'], x.get('page"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"_age'))\\n    print("}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"x['content'][:500"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"].replace(\\\""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\\\\n\\\",\\\" \\\"))\\n    "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"print('--"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"')"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srvtoolu_013fKhikihgkL6izkCZbLDk4","name":"web_search","input":{"query":"latest stable Rust release version"},"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_01HVMS7hqDMn1cySJcJZR8P3"}}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: content_block_start
+data: {"type":"content_block_start","index":2,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_013fKhikihgkL6izkCZbLDk4","content":[{"type":"web_search_result","title":"Rust Versions","url":"https://releases.rs/","encrypted_content":"EqcSCioIFRgCIiRiZjkxODUy","page_age":"31 days ago"},{"type":"web_search_result","title":"Releases \u00b7 rust-lang/rust \u00b7 GitHub","url":"https://github.com/rust-lang/rust/releases","encrypted_content":"EowbCioIFRgCIiRiZjkxODUy","page_age":"330 days ago"}],"caller":{"type":"code_execution_20260120","tool_id":"srvtoolu_01HVMS7hqDMn1cySJcJZR8P3"}}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":2}
+
+event: content_block_start
+data: {"type":"content_block_start","index":3,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01HVMS7hqDMn1cySJcJZR8P3","content":{"type":"encrypted_code_execution_result","encrypted_stdout":"Eo4BCioIFRgCIiRiZjkxODUy","stderr":"Traceback (most recent call last):\n  File \"/usr/local/lib/python3.11/asyncio/runners.py\", line 190, in run\n    return runner.run(main)\n           ^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.11/asyncio/runners.py\", line 118, in run\n    return self._loop.run_until_complete(task)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/local/lib/python3.11/asyncio/base_events.py\", line 654, in run_until_complete\n    return future.result()\n           ^^^^^^^^^^^^^^^\n  File \"/tmp/srvtoolu_01HVMS7hqDMn1cySJcJZR8P3/cell.py\", line 10, in <module>\n    print(x['url'], x.get('page_age'))\n          ~^^^^^^^\nTypeError: string indices must be integers, not 'str'\n","return_code":1,"content":[]}}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":3}
+
+event: content_block_start
+data: {"type":"content_block_start","index":4,"content_block":{"type":"server_tool_use","id":"srvtoolu_0163CrVQqDKuJJGZGLy9d1Ht","name":"code_execution","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"print(type("}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"r), str"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"(r)[:1"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"500])"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":4,"delta":{"type":"input_json_delta","partial_json":"\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":4}
+
+event: content_block_start
+data: {"type":"content_block_start","index":5,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_0163CrVQqDKuJJGZGLy9d1Ht","content":{"type":"code_execution_result","stdout":"<class 'str'> [{\"type\": \"web_search_result\", \"title\": \"Rust Versions\", \"url\": \"https://releases.rs/\", \"content\": \"Rust Versions Stable: 1.99.1 Beta: 1.100.0 (12 November, 2026, 7 days left) Nightly: 1.101.0 (24 December, 2026, 49 days left) Ongoing Stabilization PRs Stabilize char::is_case_ignorable, char::is_cased, and the titlecase feature (1 day old) ...\\n\\nRust Versions # Stable: 1.99.1 Beta: 1.100.0 (12 November, 2026, 7 days left) Nightly: 1.101.0 (24 December, 2026, 49 days left) Ongoing Stabilization PRs # Stabilize char::is_case_ignorable, char::is_cased, and the titlecase feature (1 day old) A-Unicode - Area: Unicode S-waiting-on-review - Status: Awaiting review from the assignee but also interested parties.\\n\\n### Rust Versions\\n\\n## Rust Versions #\\n\\n- Stable: 1.99.1\\n- Beta: 1.100.0 (12 November, 2026, 7 days left)\\n- Nightly: 1.101.0 (24 December, 2026, 49 days left)\\n\\n- 1.101.0\\n- 1.100.0\\n- 1.99.1\\n- 1.99.0\\n- 1.98.1\\n- 1.98.0\\n- 1.97.1\\n- 1.97.0\\n- 1.96.1\\n- 1.96.0\\n- 1.95.0\\n- 1.94.1\\n- 1.94.0\\n- 1.93.1\\n\\n- 1.93.0\\n- 1.92.0\\n- 1.91.1\\n- 1.91.0\\n- 1.90.0\\n- 1.89.0\\n- 1.88.0\\n- 1.87.0\\n- 1.86.0\\n- 1.85.1\\n- 1.85.0\\n- 1.84.1\\n- 1.84.0\\n- 1.83.0\\n\\n- 1.82.0\\n- 1.81.0\\n- 1.80.1\\n- 1.80.0\\n- 1.79.0\\n- 1.78.0\\n- 1.77.2\\n- 1.77.1\\n- 1.77.0\\n- 1.76.0\\n- 1.75.0\\n- 1.74.1\\n- 1.74.0\\n- 1.73.0\\n\\n- 1.72.1\\n- 1.72.0\\n- 1.71.1\\n- 1.71.0\\n- 1.70.0\\n- 1.69.0\\n- 1.68.2\\n- 1.68.1\\n- 1.68.0\\n- 1.67.1\\n- 1.67.0\\n- 1.66.1\\n- 1.66.0\\n- 1.65.0\\n\\n- 1.64.0\\n- 1.63.0\\n- 1.62.1\\n- 1.62.0\\n- 1.61\n","stderr":"","return_code":0,"content":[],"abort_reason":null}}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":5}
+
+event: content_block_start
+data: {"type":"content_block_start","index":6,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":6,"delta":{"type":"thinking_delta","thinking":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":6,"delta":{"type":"signature_delta","signature":"CAQS7AgKEAgTGAI4AUIIdGhp"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":6}
+
+event: content_block_start
+data: {"type":"content_block_start","index":7,"content_block":{"type":"server_tool_use","id":"srvtoolu_01PCaRKekrxDNVCrPixS2C8F","name":"code_execution","input":{}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":"{\"code\": \"import"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":" json\\nd"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":"=json.loads(r)"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":"\\nfor x in d[:6"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":"]:\\n    print(x['"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":"url'], x."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":"get('page_age'),"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":" x['content'][:200]."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":"replace(\\\"\\\\n\\\",\\\" \\\""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":"))"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":7,"delta":{"type":"input_json_delta","partial_json":"\"}"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":7}
+
+event: content_block_start
+data: {"type":"content_block_start","index":8,"content_block":{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_01PCaRKekrxDNVCrPixS2C8F","content":{"type":"code_execution_result","stdout":"https://releases.rs/ 31 days ago Rust Versions Stable: 1.99.1 Beta: 1.100.0 (12 November, 2026, 7 days left) Nightly: 1.101.0 (24 December, 2026, 49 days left) Ongoing Stabilization PRs Stabilize char::is_case_ignorable, char::is_cas\nhttps://github.com/rust-lang/rust/releases 330 days ago Fixed a bug where #[repr(simd)] was accidentally allowed on macro invocations on stable Rust. Abort const-eval when there are generics in the type of the value being produced. Attributes not applying \nhttps://version.rs/ None Rust Release Tracker. version.rs. Track Rust compiler releases, changelogs, and upcoming milestones. \u2026 Fixed a bug where #[repr(simd)] was accidentally allowed on macro invocations on stable Rust.  ##\nhttps://blog.rust-lang.org/2026/10/01/Rust-1.99.0/ 36 days ago The Rust team is happy to announce a new version of Rust, 1.99.0. Rust is a programming language empowering everyone to build reliable and efficient software. If you have a previous version of Rust in\nhttps://en.wikipedia.org/wiki/Rust_(programming_language) 1 days ago Dobb's Journal in January 2014, while Rust was \"widely viewed as a remarkably elegant language\", adoption slowed because it radically changed from version to version. On May 15, 2015, Rust 1.0 became \nhttps://blog.rust-lang.org/2026/08/20/Rust-1.98.0/ 78 days ago The Rust team is happy to announce a new version of Rust, 1.98.0. Rust is a programming language empowering everyone to build reliable and efficient software. If you have a previous version of Rust in\n","stderr":"","return_code":0,"content":[],"abort_reason":null}}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":8}
+
+event: content_block_start
+data: {"type":"content_block_start","index":9,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":9,"delta":{"type":"text_delta","text":"According"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":9,"delta":{"type":"text_delta","text":" to the"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":9,"delta":{"type":"text_delta","text":" releases.rs tracker"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":9,"delta":{"type":"text_delta","text":", "}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":9}
+
+event: content_block_start
+data: {"type":"content_block_start","index":10,"content_block":{"citations":[],"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":10,"delta":{"type":"text_delta","text":"the latest stable R"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":10,"delta":{"type":"text_delta","text":"ust version is 1.99."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":10,"delta":{"type":"text_delta","text":"1"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":10}
+
+event: content_block_start
+data: {"type":"content_block_start","index":11,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" This"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" is a point release"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" on top"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" of 1.99.0,"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" which the official"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" Rust blog announced on"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" 1"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" October 2026 (https"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"://blog.rust-l"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"ang.org/2026/10"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"/01/Rust-1"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":".99.0/). The same"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" tracker l"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"ists 1.100.0 "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"as the current"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" beta,"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" due"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" on"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" 12 November 2026."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" Source: https://releases."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"rs/. Check https"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"://bl"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"og.rust-lang."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"org/ if"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" you need"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" to confirm that"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":" nothing new"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"er has sh"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":11,"delta":{"type":"text_delta","text":"ipped."}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":11}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"container":{"id":"container_0199x695dkHtXUjyKXfEVgcU","expires_at":"2026-11-06T01:27:29.631829Z"}},"usage":{"input_tokens":28976,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":637,"output_tokens_details":{"thinking_tokens":154},"server_tool_use":{"web_search_requests":1,"web_fetch_requests":0}}}
+
+event: message_stop
+data: {"type":"message_stop"}
+

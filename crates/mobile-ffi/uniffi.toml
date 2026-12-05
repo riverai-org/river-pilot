@@ -1,0 +1,4 @@
+# The Kotlin binding compiles in a plain JVM module, without android.jar,
+# in UniFFI's default package (uniffi.river_pilot_mobile_ffi).
+[bindings.kotlin]
+android = false

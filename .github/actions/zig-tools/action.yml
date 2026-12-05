@@ -1,0 +1,47 @@
+name: The pinned Zig and cargo-zigbuild
+description: >-
+  Puts Zig and cargo-zigbuild on PATH, each pinned to a version by the
+  calling job's ZIG_VERSION and CARGO_ZIGBUILD_VERSION and checked against
+  the SHA-256 its release publishes (ZIG_SHA256, CARGO_ZIGBUILD_SHA256;
+  ziglang.org's index.json, cargo-zigbuild's .sha256 asset). The archives
+  are cached under a key of every pin, and checked again on a hit: they are
+  downloaded only on a miss, so a network failure cannot fail a run the
+  cache serves (scripts/fetch-pinned.sh). On a miss they are saved when the
+  calling workflow's CACHE_SAVE is 'true'. Requires checkout.
+runs:
+  using: composite
+  steps:
+    - name: Restore Zig and cargo-zigbuild
+      id: zig-tools
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/river-pilot-zig-tools
+        key: zig-tools-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}-${{ env.CARGO_ZIGBUILD_VERSION }}-${{ env.CARGO_ZIGBUILD_SHA256 }}
+
+    - name: Install Zig and cargo-zigbuild
+      shell: bash
+      run: |
+        fetch="$GITHUB_WORKSPACE/scripts/fetch-pinned.sh"
+        cache="$HOME/.cache/river-pilot-zig-tools"
+        mkdir -p "$RUNNER_TEMP/bin"
+        zig="zig-x86_64-linux-$ZIG_VERSION"
+        "$fetch" "$cache/$zig.tar.xz" "$ZIG_SHA256" \
+          "https://ziglang.org/download/$ZIG_VERSION/$zig.tar.xz"
+        tar -xJf "$cache/$zig.tar.xz" -C "$RUNNER_TEMP"
+        ln -s "$RUNNER_TEMP/$zig/zig" "$RUNNER_TEMP/bin/zig"
+        zigbuild=cargo-zigbuild-x86_64-unknown-linux-musl
+        "$fetch" "$cache/$zigbuild.tar.xz" "$CARGO_ZIGBUILD_SHA256" \
+          "https://github.com/rust-cross/cargo-zigbuild/releases/download/v$CARGO_ZIGBUILD_VERSION/$zigbuild.tar.xz"
+        tar -xJf "$cache/$zigbuild.tar.xz" -C "$RUNNER_TEMP"
+        mv "$RUNNER_TEMP/$zigbuild/cargo-zigbuild" "$RUNNER_TEMP/bin/"
+        echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+    # Saved as soon as they are in place, so a run whose clippy fails still
+    # fills the cache; when the calling workflow's CACHE_SAVE says this run
+    # saves caches (scripts/test_cache_saves.py).
+    - name: Keep Zig and cargo-zigbuild for the next run
+      if: ${{ env.CACHE_SAVE == 'true' && steps.zig-tools.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/river-pilot-zig-tools
+        key: ${{ steps.zig-tools.outputs.cache-primary-key }}

@@ -1,0 +1,466 @@
+.simulator {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  height: 100%;
+  min-height: 0;
+}
+/* The Simulator keeps the padding it had, not the reading column's margins
+   and gutter: the device's screen has the pane's room. */
+.simulator.document-body {
+  padding: 12px 16px;
+  scrollbar-gutter: auto;
+}
+.simulator-controls,
+.simulator-device-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  position: relative;
+}
+.simulator-device-controls {
+  justify-content: center;
+  flex-shrink: 0;
+}
+.simulator-controls select {
+  flex: 1 1 160px;
+  min-width: 120px;
+}
+.simulator-controls button,
+.simulator-device-controls button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 28px;
+  height: 26px;
+}
+.simulator-controls button[aria-pressed='true'],
+.simulator-device-controls button[aria-pressed='true'] {
+  background: color-mix(in oklch, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+/* Foldable posture button and its click-toggled popover above the bottom device bar. */
+.simulator-fold-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.simulator-fold-popover,
+.simulator-menu {
+  position: absolute;
+  z-index: 20;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 8px 28px var(--overlay);
+  font-size: 12px;
+}
+.simulator-fold-popover {
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 216px;
+}
+.simulator-pose-group {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.simulator-pose-group button {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  font-size: 12px;
+}
+.simulator-hinge-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+.simulator-hinge-label {
+  color: var(--muted);
+}
+.simulator-hinge-row input[type='range'] {
+  flex: 1 1 auto;
+  min-width: 110px;
+  margin: 0;
+}
+.simulator-hinge-value {
+  min-width: 34px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.simulator-menu-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.simulator-menu {
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 200px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.simulator-menu label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.simulator-menu select {
+  flex: 0 0 auto;
+  min-width: 96px;
+}
+.simulator-menu-toggle + .simulator-menu-toggle,
+.simulator-menu-row {
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+.simulator-menu-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.simulator-menu-owner {
+  color: var(--muted);
+  font-size: 12px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.simulator-menu-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.simulator-menu-actions button {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.simulator-consent-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.simulator-consent-bar button {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.simulator-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  position: relative;
+}
+.simulator-screen-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  color: var(--muted);
+}
+.simulator-loading {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+.simulator-spinner {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in oklch, currentColor 22%, transparent);
+  border-top-color: currentColor;
+  animation: simulator-spin 0.8s linear infinite;
+}
+@keyframes simulator-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .simulator-spinner {
+    animation-duration: 2s;
+  }
+}
+.simulator-note {
+  margin: 0;
+  max-width: 32ch;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+.simulator-screen-frame {
+  position: relative;
+  display: flex;
+  max-width: 100%;
+  max-height: 100%;
+  /* Shrinks to leave room for the note under it. */
+  min-height: 0;
+  /* A device without chrome data keeps a phone-like corner; most get theirs inline. */
+  border-radius: 12% / 5.5%;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px color-mix(in oklch, currentColor 14%, transparent);
+}
+.simulator-screen-frame:not([data-ready]) {
+  /* Holds a phone-shaped place until the first frame. */
+  aspect-ratio: 9 / 19.5;
+  height: 100%;
+}
+.simulator-screen {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  min-height: 0;
+  border-radius: inherit;
+  background: var(--surface, #000);
+  touch-action: none;
+  cursor: default;
+  outline: none;
+}
+.simulator-screen:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+/* Subtle center-hinge shadow on a partially folded device so angles like 63° remain visible
+   even after the OS finishes its transition onto the flat 2D inner display framebuffer. */
+.simulator-fold-crease {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, calc(0.05 * var(--fold-bend, 0))) 0%,
+    transparent 38%,
+    rgba(0, 0, 0, calc(0.18 * var(--fold-bend, 0))) 48.5%,
+    rgba(255, 255, 255, calc(0.16 * var(--fold-bend, 0))) 50%,
+    rgba(0, 0, 0, calc(0.22 * var(--fold-bend, 0))) 51.5%,
+    transparent 62%,
+    rgba(0, 0, 0, calc(0.09 * var(--fold-bend, 0))) 100%
+  );
+}
+.simulator-empty {
+  margin: auto;
+  color: var(--muted);
+  text-align: center;
+}
+div.simulator-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+div.simulator-empty p {
+  margin: 0;
+  max-width: 40ch;
+}
+/* An agent of this window's daemon is acting on the shown device. */
+.simulator-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--accent);
+  font-size: 12px;
+}
+.simulator-agent::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.simulator-thread-devices {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.simulator-thread-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  font-size: 12px;
+  border-radius: 999px;
+}
+.simulator-thread-pill[aria-pressed='true'] {
+  background: color-mix(in oklch, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+.simulator-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.simulator-owner-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.simulator-owner-bar button,
+.simulator-agent button {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+.simulator-thread-link {
+  background: transparent;
+  border: 0;
+  padding: 0 2px;
+  color: var(--accent);
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+.simulator-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.simulator-column {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in oklch, var(--surface) 45%, transparent);
+}
+.simulator-column-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.simulator-column-controls select {
+  flex: 1 1 120px;
+  min-width: 96px;
+}
+.simulator-column-controls button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 26px;
+}
+.simulator-roster {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.simulator-roster-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.simulator-roster-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 12px;
+}
+.simulator-roster-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 160px;
+}
+.simulator-roster-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+  color: var(--text);
+}
+.simulator-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.simulator-badge-active {
+  border-color: color-mix(in oklch, var(--accent) 45%, var(--border));
+  color: var(--accent);
+}
+.simulator-roster-threads {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+}
+.simulator-roster-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.simulator-roster-actions button {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 12px;
+}

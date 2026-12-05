@@ -1,0 +1,52 @@
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests start the programs they test directly"
+    )
+)]
+mod agent;
+mod bundle;
+mod cli;
+mod daemon;
+pub mod daemon_agent;
+mod daemon_release;
+mod decide;
+#[cfg(test)]
+mod fixture;
+pub mod flavor;
+mod install;
+#[cfg(all(test, target_os = "macos"))]
+mod install_tests;
+pub mod ipc;
+#[cfg(unix)]
+mod launcher;
+#[cfg(unix)]
+mod linux_app;
+pub mod notices;
+mod order;
+mod process;
+mod release;
+#[cfg(test)]
+mod stage_tests;
+mod stale;
+mod state;
+mod systemd;
+
+pub use bundle::{build as bundle_build, bundle_of, info_string};
+pub use cli::{main, main_with};
+pub use decide::{Decision, Facts, decide};
+pub use flavor::{DaemonMirror, InstallerFlavor, MirrorRelease, RemoteDaemonFallback};
+pub use install::{Event, cancel_go_back, retire_replaced_here};
+#[cfg(unix)]
+pub use launcher::{foreign as foreign_launcher, path as launcher_path};
+pub use release::{AccessError, REPOSITORY, published_manifest, repository, verify};
+pub use state::{
+    Behind, Build, BuildId, Channel, GoBack, Health, Paths, Pending, Staged, State, Target,
+    Transaction, hidden_sibling_staging, is_in_bundle_or_staging, legacy_staging, mark_healthy,
+    mark_healthy_if_current, read as read_state, record_launch, set_channel, staging_slots_for_app,
+    touch_launch,
+};
+pub use systemd::{
+    DaemonUnit, daemon_unit as systemd_daemon_unit, start_daemon as start_systemd_daemon,
+};

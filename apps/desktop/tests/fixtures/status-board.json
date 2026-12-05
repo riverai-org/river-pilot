@@ -1,0 +1,1683 @@
+{
+  "before": null,
+  "events": [
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000e",
+        "kind": "thread",
+        "label": "Worker 4",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000e",
+        "title": "Worker 4 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:01:38.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:01:38.000Z",
+        "id": 99,
+        "source": 1
+      },
+      "id": "item:99",
+      "itemId": "question-4",
+      "journalId": null,
+      "kind": "question",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000e",
+          "kind": "thread",
+          "label": "Worker 4",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000e",
+          "title": "Worker 4 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "asked",
+          "title": "asked"
+        },
+        {
+          "id": "question-4",
+          "itemId": "question-4",
+          "kind": "text",
+          "label": "Choose the release target",
+          "target": "question",
+          "threadId": "00000000-0000-0000-0000-00000000000e",
+          "title": "Choose the release target"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000e",
+      "sourceText": "Choose the release target"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-000000000070",
+        "kind": "thread",
+        "label": "Review 4.0",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-000000000070",
+        "title": "Review 4.0: check the full implementation and regression coverage",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:01:37.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:01:37.000Z",
+        "id": 98,
+        "source": 0
+      },
+      "id": "journal:98",
+      "itemId": null,
+      "journalId": 98,
+      "kind": "milestone",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-000000000070",
+          "kind": "thread",
+          "label": "Review 4.0",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-000000000070",
+          "title": "Review 4.0: check the full implementation and regression coverage",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "recorded",
+          "title": "recorded"
+        },
+        {
+          "id": "verdict-4",
+          "kind": "text",
+          "label": "Reviewed the change",
+          "target": "milestone",
+          "threadId": "00000000-0000-0000-0000-00000000000e",
+          "title": "Reviewed the change"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000e",
+      "sourceText": "Fixture milestone"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000e",
+        "kind": "thread",
+        "label": "Worker 4",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000e",
+        "title": "Worker 4 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:01:36.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:01:36.000Z",
+        "id": 97,
+        "source": 0
+      },
+      "id": "journal:97",
+      "itemId": null,
+      "journalId": 97,
+      "kind": "pr_merge",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000e",
+          "kind": "thread",
+          "label": "Worker 4",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000e",
+          "title": "Worker 4 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "merged",
+          "title": "merged"
+        },
+        {
+          "id": "https://github.com/org/repo/pull/5",
+          "kind": "pr",
+          "label": "#5",
+          "state": "MERGED",
+          "title": "Ship the completed change",
+          "url": "https://github.com/org/repo/pull/5"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000e",
+      "sourceText": "Fixture merged"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000e",
+        "kind": "thread",
+        "label": "Worker 4",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000e",
+        "title": "Worker 4 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:01:35.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:01:35.000Z",
+        "id": 96,
+        "source": 0
+      },
+      "id": "journal:96",
+      "itemId": null,
+      "journalId": 96,
+      "kind": "pr_open",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000e",
+          "kind": "thread",
+          "label": "Worker 4",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000e",
+          "title": "Worker 4 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "opened",
+          "title": "opened"
+        },
+        {
+          "id": "https://github.com/org/repo/pull/5",
+          "kind": "pr",
+          "label": "#5",
+          "state": "OPEN",
+          "title": "Ship the completed change",
+          "url": "https://github.com/org/repo/pull/5"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000e",
+      "sourceText": "Fixture pr"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "kind": "thread",
+        "label": "Chief of Staff",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-000000000001",
+        "title": "Chief of Staff — coordinate projects and resolve blockers",
+        "warp": {
+          "color": 2,
+          "id": "planning",
+          "name": "Planning"
+        }
+      },
+      "at": "2026-10-21T12:01:34.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:01:34.000Z",
+        "id": 95,
+        "source": 0
+      },
+      "id": "journal:95",
+      "itemId": null,
+      "journalId": 95,
+      "kind": "spawn",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "kind": "thread",
+          "label": "Chief of Staff",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-000000000001",
+          "title": "Chief of Staff — coordinate projects and resolve blockers",
+          "warp": {
+            "color": 2,
+            "id": "planning",
+            "name": "Planning"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "spawned",
+          "title": "spawned"
+        },
+        {
+          "id": "00000000-0000-0000-0000-00000000000e",
+          "itemId": "request-4",
+          "kind": "thread",
+          "label": "Worker 4",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000e",
+          "title": "Worker 4 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "in",
+          "title": "in"
+        },
+        {
+          "id": "ci",
+          "kind": "warp",
+          "label": "CI",
+          "title": "CI",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000e",
+      "sourceText": "Fixture spawn"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000d",
+        "kind": "thread",
+        "label": "Worker 3",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000d",
+        "title": "Worker 3 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:01:18.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:01:18.000Z",
+        "id": 79,
+        "source": 1
+      },
+      "id": "item:79",
+      "itemId": "question-3",
+      "journalId": null,
+      "kind": "question",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000d",
+          "kind": "thread",
+          "label": "Worker 3",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000d",
+          "title": "Worker 3 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "asked",
+          "title": "asked"
+        },
+        {
+          "id": "question-3",
+          "itemId": "question-3",
+          "kind": "text",
+          "label": "Choose the release target",
+          "target": "question",
+          "threadId": "00000000-0000-0000-0000-00000000000d",
+          "title": "Choose the release target"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000d",
+      "sourceText": "Choose the release target"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000006d",
+        "kind": "thread",
+        "label": "Review 3.0",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000006d",
+        "title": "Review 3.0: check the full implementation and regression coverage",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:01:17.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:01:17.000Z",
+        "id": 78,
+        "source": 0
+      },
+      "id": "journal:78",
+      "itemId": null,
+      "journalId": 78,
+      "kind": "milestone",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000006d",
+          "kind": "thread",
+          "label": "Review 3.0",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000006d",
+          "title": "Review 3.0: check the full implementation and regression coverage",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "recorded",
+          "title": "recorded"
+        },
+        {
+          "id": "verdict-3",
+          "kind": "text",
+          "label": "Reviewed the change",
+          "target": "milestone",
+          "threadId": "00000000-0000-0000-0000-00000000000d",
+          "title": "Reviewed the change"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000d",
+      "sourceText": "Fixture milestone"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000d",
+        "kind": "thread",
+        "label": "Worker 3",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000d",
+        "title": "Worker 3 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:01:16.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:01:16.000Z",
+        "id": 77,
+        "source": 0
+      },
+      "id": "journal:77",
+      "itemId": null,
+      "journalId": 77,
+      "kind": "pr_merge",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000d",
+          "kind": "thread",
+          "label": "Worker 3",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000d",
+          "title": "Worker 3 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "merged",
+          "title": "merged"
+        },
+        {
+          "id": "https://github.com/org/repo/pull/4",
+          "kind": "pr",
+          "label": "#4",
+          "state": "MERGED",
+          "title": "Ship the completed change",
+          "url": "https://github.com/org/repo/pull/4"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000d",
+      "sourceText": "Fixture merged"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000d",
+        "kind": "thread",
+        "label": "Worker 3",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000d",
+        "title": "Worker 3 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:01:15.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:01:15.000Z",
+        "id": 76,
+        "source": 0
+      },
+      "id": "journal:76",
+      "itemId": null,
+      "journalId": 76,
+      "kind": "pr_open",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000d",
+          "kind": "thread",
+          "label": "Worker 3",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000d",
+          "title": "Worker 3 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "opened",
+          "title": "opened"
+        },
+        {
+          "id": "https://github.com/org/repo/pull/4",
+          "kind": "pr",
+          "label": "#4",
+          "state": "OPEN",
+          "title": "Ship the completed change",
+          "url": "https://github.com/org/repo/pull/4"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000d",
+      "sourceText": "Fixture pr"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "kind": "thread",
+        "label": "Chief of Staff",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-000000000001",
+        "title": "Chief of Staff — coordinate projects and resolve blockers",
+        "warp": {
+          "color": 2,
+          "id": "planning",
+          "name": "Planning"
+        }
+      },
+      "at": "2026-10-21T12:01:14.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:01:14.000Z",
+        "id": 75,
+        "source": 0
+      },
+      "id": "journal:75",
+      "itemId": null,
+      "journalId": 75,
+      "kind": "spawn",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "kind": "thread",
+          "label": "Chief of Staff",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-000000000001",
+          "title": "Chief of Staff — coordinate projects and resolve blockers",
+          "warp": {
+            "color": 2,
+            "id": "planning",
+            "name": "Planning"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "spawned",
+          "title": "spawned"
+        },
+        {
+          "id": "00000000-0000-0000-0000-00000000000d",
+          "itemId": "request-3",
+          "kind": "thread",
+          "label": "Worker 3",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000d",
+          "title": "Worker 3 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "in",
+          "title": "in"
+        },
+        {
+          "id": "ci",
+          "kind": "warp",
+          "label": "CI",
+          "title": "CI",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000d",
+      "sourceText": "Fixture spawn"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000c",
+        "kind": "thread",
+        "label": "Worker 2",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000c",
+        "title": "Worker 2 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:00:58.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:58.000Z",
+        "id": 59,
+        "source": 1
+      },
+      "id": "item:59",
+      "itemId": "question-2",
+      "journalId": null,
+      "kind": "question",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000c",
+          "kind": "thread",
+          "label": "Worker 2",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000c",
+          "title": "Worker 2 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "asked",
+          "title": "asked"
+        },
+        {
+          "id": "question-2",
+          "itemId": "question-2",
+          "kind": "text",
+          "label": "Choose the release target",
+          "target": "question",
+          "threadId": "00000000-0000-0000-0000-00000000000c",
+          "title": "Choose the release target"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000c",
+      "sourceText": "Choose the release target"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000006a",
+        "kind": "thread",
+        "label": "Review 2.0",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000006a",
+        "title": "Review 2.0: check the full implementation and regression coverage",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:00:57.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:57.000Z",
+        "id": 58,
+        "source": 0
+      },
+      "id": "journal:58",
+      "itemId": null,
+      "journalId": 58,
+      "kind": "milestone",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000006a",
+          "kind": "thread",
+          "label": "Review 2.0",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000006a",
+          "title": "Review 2.0: check the full implementation and regression coverage",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "recorded",
+          "title": "recorded"
+        },
+        {
+          "id": "verdict-2",
+          "kind": "text",
+          "label": "Reviewed the change",
+          "target": "milestone",
+          "threadId": "00000000-0000-0000-0000-00000000000c",
+          "title": "Reviewed the change"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000c",
+      "sourceText": "Fixture milestone"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000c",
+        "kind": "thread",
+        "label": "Worker 2",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000c",
+        "title": "Worker 2 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:00:56.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:56.000Z",
+        "id": 57,
+        "source": 0
+      },
+      "id": "journal:57",
+      "itemId": null,
+      "journalId": 57,
+      "kind": "pr_merge",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000c",
+          "kind": "thread",
+          "label": "Worker 2",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000c",
+          "title": "Worker 2 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "merged",
+          "title": "merged"
+        },
+        {
+          "id": "https://github.com/org/repo/pull/3",
+          "kind": "pr",
+          "label": "#3",
+          "state": "MERGED",
+          "title": "Ship the completed change",
+          "url": "https://github.com/org/repo/pull/3"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000c",
+      "sourceText": "Fixture merged"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000c",
+        "kind": "thread",
+        "label": "Worker 2",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000c",
+        "title": "Worker 2 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:00:55.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:55.000Z",
+        "id": 56,
+        "source": 0
+      },
+      "id": "journal:56",
+      "itemId": null,
+      "journalId": 56,
+      "kind": "pr_open",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000c",
+          "kind": "thread",
+          "label": "Worker 2",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000c",
+          "title": "Worker 2 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "opened",
+          "title": "opened"
+        },
+        {
+          "id": "https://github.com/org/repo/pull/3",
+          "kind": "pr",
+          "label": "#3",
+          "state": "OPEN",
+          "title": "Ship the completed change",
+          "url": "https://github.com/org/repo/pull/3"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000c",
+      "sourceText": "Fixture pr"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "kind": "thread",
+        "label": "Chief of Staff",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-000000000001",
+        "title": "Chief of Staff — coordinate projects and resolve blockers",
+        "warp": {
+          "color": 2,
+          "id": "planning",
+          "name": "Planning"
+        }
+      },
+      "at": "2026-10-21T12:00:54.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:54.000Z",
+        "id": 55,
+        "source": 0
+      },
+      "id": "journal:55",
+      "itemId": null,
+      "journalId": 55,
+      "kind": "spawn",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "kind": "thread",
+          "label": "Chief of Staff",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-000000000001",
+          "title": "Chief of Staff — coordinate projects and resolve blockers",
+          "warp": {
+            "color": 2,
+            "id": "planning",
+            "name": "Planning"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "spawned",
+          "title": "spawned"
+        },
+        {
+          "id": "00000000-0000-0000-0000-00000000000c",
+          "itemId": "request-2",
+          "kind": "thread",
+          "label": "Worker 2",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000c",
+          "title": "Worker 2 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "in",
+          "title": "in"
+        },
+        {
+          "id": "ci",
+          "kind": "warp",
+          "label": "CI",
+          "title": "CI",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000c",
+      "sourceText": "Fixture spawn"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000b",
+        "kind": "thread",
+        "label": "Worker 1",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000b",
+        "title": "Worker 1 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:00:38.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:38.000Z",
+        "id": 39,
+        "source": 1
+      },
+      "id": "item:39",
+      "itemId": "question-1",
+      "journalId": null,
+      "kind": "question",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000b",
+          "kind": "thread",
+          "label": "Worker 1",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000b",
+          "title": "Worker 1 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "asked",
+          "title": "asked"
+        },
+        {
+          "id": "question-1",
+          "itemId": "question-1",
+          "kind": "text",
+          "label": "Choose the release target",
+          "target": "question",
+          "threadId": "00000000-0000-0000-0000-00000000000b",
+          "title": "Choose the release target"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000b",
+      "sourceText": "Choose the release target"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-000000000067",
+        "kind": "thread",
+        "label": "Review 1.0",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-000000000067",
+        "title": "Review 1.0: check the full implementation and regression coverage",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:00:37.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:37.000Z",
+        "id": 38,
+        "source": 0
+      },
+      "id": "journal:38",
+      "itemId": null,
+      "journalId": 38,
+      "kind": "milestone",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-000000000067",
+          "kind": "thread",
+          "label": "Review 1.0",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-000000000067",
+          "title": "Review 1.0: check the full implementation and regression coverage",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "recorded",
+          "title": "recorded"
+        },
+        {
+          "id": "verdict-1",
+          "kind": "text",
+          "label": "Reviewed the change",
+          "target": "milestone",
+          "threadId": "00000000-0000-0000-0000-00000000000b",
+          "title": "Reviewed the change"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000b",
+      "sourceText": "Fixture milestone"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000b",
+        "kind": "thread",
+        "label": "Worker 1",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000b",
+        "title": "Worker 1 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:00:36.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:36.000Z",
+        "id": 37,
+        "source": 0
+      },
+      "id": "journal:37",
+      "itemId": null,
+      "journalId": 37,
+      "kind": "pr_merge",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000b",
+          "kind": "thread",
+          "label": "Worker 1",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000b",
+          "title": "Worker 1 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "merged",
+          "title": "merged"
+        },
+        {
+          "id": "https://github.com/org/repo/pull/2",
+          "kind": "pr",
+          "label": "#2",
+          "state": "MERGED",
+          "title": "Ship the completed change",
+          "url": "https://github.com/org/repo/pull/2"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000b",
+      "sourceText": "Fixture merged"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000b",
+        "kind": "thread",
+        "label": "Worker 1",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000b",
+        "title": "Worker 1 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:00:35.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:35.000Z",
+        "id": 36,
+        "source": 0
+      },
+      "id": "journal:36",
+      "itemId": null,
+      "journalId": 36,
+      "kind": "pr_open",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000b",
+          "kind": "thread",
+          "label": "Worker 1",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000b",
+          "title": "Worker 1 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "opened",
+          "title": "opened"
+        },
+        {
+          "id": "https://github.com/org/repo/pull/2",
+          "kind": "pr",
+          "label": "#2",
+          "state": "OPEN",
+          "title": "Ship the completed change",
+          "url": "https://github.com/org/repo/pull/2"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000b",
+      "sourceText": "Fixture pr"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "kind": "thread",
+        "label": "Chief of Staff",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-000000000001",
+        "title": "Chief of Staff — coordinate projects and resolve blockers",
+        "warp": {
+          "color": 2,
+          "id": "planning",
+          "name": "Planning"
+        }
+      },
+      "at": "2026-10-21T12:00:34.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:34.000Z",
+        "id": 35,
+        "source": 0
+      },
+      "id": "journal:35",
+      "itemId": null,
+      "journalId": 35,
+      "kind": "spawn",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "kind": "thread",
+          "label": "Chief of Staff",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-000000000001",
+          "title": "Chief of Staff — coordinate projects and resolve blockers",
+          "warp": {
+            "color": 2,
+            "id": "planning",
+            "name": "Planning"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "spawned",
+          "title": "spawned"
+        },
+        {
+          "id": "00000000-0000-0000-0000-00000000000b",
+          "itemId": "request-1",
+          "kind": "thread",
+          "label": "Worker 1",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000b",
+          "title": "Worker 1 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "in",
+          "title": "in"
+        },
+        {
+          "id": "ci",
+          "kind": "warp",
+          "label": "CI",
+          "title": "CI",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000b",
+      "sourceText": "Fixture spawn"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000a",
+        "kind": "thread",
+        "label": "Worker 0",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000a",
+        "title": "Worker 0 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:00:18.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:18.000Z",
+        "id": 19,
+        "source": 1
+      },
+      "id": "item:19",
+      "itemId": "question-0",
+      "journalId": null,
+      "kind": "question",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000a",
+          "kind": "thread",
+          "label": "Worker 0",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000a",
+          "title": "Worker 0 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "asked",
+          "title": "asked"
+        },
+        {
+          "id": "question-0",
+          "itemId": "question-0",
+          "kind": "text",
+          "label": "Choose the release target",
+          "target": "question",
+          "threadId": "00000000-0000-0000-0000-00000000000a",
+          "title": "Choose the release target"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000a",
+      "sourceText": "Choose the release target"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-000000000064",
+        "kind": "thread",
+        "label": "Review 0.0",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-000000000064",
+        "title": "Review 0.0: check the full implementation and regression coverage",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:00:17.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:17.000Z",
+        "id": 18,
+        "source": 0
+      },
+      "id": "journal:18",
+      "itemId": null,
+      "journalId": 18,
+      "kind": "milestone",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-000000000064",
+          "kind": "thread",
+          "label": "Review 0.0",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-000000000064",
+          "title": "Review 0.0: check the full implementation and regression coverage",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "recorded",
+          "title": "recorded"
+        },
+        {
+          "id": "verdict-0",
+          "kind": "text",
+          "label": "Reviewed the change",
+          "target": "milestone",
+          "threadId": "00000000-0000-0000-0000-00000000000a",
+          "title": "Reviewed the change"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000a",
+      "sourceText": "Fixture milestone"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000a",
+        "kind": "thread",
+        "label": "Worker 0",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000a",
+        "title": "Worker 0 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:00:16.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:16.000Z",
+        "id": 17,
+        "source": 0
+      },
+      "id": "journal:17",
+      "itemId": null,
+      "journalId": 17,
+      "kind": "pr_merge",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000a",
+          "kind": "thread",
+          "label": "Worker 0",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000a",
+          "title": "Worker 0 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "merged",
+          "title": "merged"
+        },
+        {
+          "id": "https://github.com/org/repo/pull/1",
+          "kind": "pr",
+          "label": "#1",
+          "state": "MERGED",
+          "title": "Ship the completed change",
+          "url": "https://github.com/org/repo/pull/1"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000a",
+      "sourceText": "Fixture merged"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-00000000000a",
+        "kind": "thread",
+        "label": "Worker 0",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-00000000000a",
+        "title": "Worker 0 — implement and validate the complete feature",
+        "warp": {
+          "color": 0,
+          "id": "ci",
+          "name": "CI"
+        }
+      },
+      "at": "2026-10-21T12:00:15.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:15.000Z",
+        "id": 16,
+        "source": 0
+      },
+      "id": "journal:16",
+      "itemId": null,
+      "journalId": 16,
+      "kind": "pr_open",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-00000000000a",
+          "kind": "thread",
+          "label": "Worker 0",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000a",
+          "title": "Worker 0 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "opened",
+          "title": "opened"
+        },
+        {
+          "id": "https://github.com/org/repo/pull/1",
+          "kind": "pr",
+          "label": "#1",
+          "state": "OPEN",
+          "title": "Ship the completed change",
+          "url": "https://github.com/org/repo/pull/1"
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000a",
+      "sourceText": "Fixture pr"
+    },
+    {
+      "actorKind": "thread",
+      "actorThread": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "kind": "thread",
+        "label": "Chief of Staff",
+        "status": "idle",
+        "threadId": "00000000-0000-0000-0000-000000000001",
+        "title": "Chief of Staff — coordinate projects and resolve blockers",
+        "warp": {
+          "color": 2,
+          "id": "planning",
+          "name": "Planning"
+        }
+      },
+      "at": "2026-10-21T12:00:14.000Z",
+      "cursor": {
+        "at": "2026-10-21T12:00:14.000Z",
+        "id": 15,
+        "source": 0
+      },
+      "id": "journal:15",
+      "itemId": null,
+      "journalId": 15,
+      "kind": "spawn",
+      "parts": [
+        {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "kind": "thread",
+          "label": "Chief of Staff",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-000000000001",
+          "title": "Chief of Staff — coordinate projects and resolve blockers",
+          "warp": {
+            "color": 2,
+            "id": "planning",
+            "name": "Planning"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "spawned",
+          "title": "spawned"
+        },
+        {
+          "id": "00000000-0000-0000-0000-00000000000a",
+          "itemId": "request-0",
+          "kind": "thread",
+          "label": "Worker 0",
+          "status": "idle",
+          "threadId": "00000000-0000-0000-0000-00000000000a",
+          "title": "Worker 0 — implement and validate the complete feature",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        },
+        {
+          "kind": "text",
+          "label": "in",
+          "title": "in"
+        },
+        {
+          "id": "ci",
+          "kind": "warp",
+          "label": "CI",
+          "title": "CI",
+          "warp": {
+            "color": 0,
+            "id": "ci",
+            "name": "CI"
+          }
+        }
+      ],
+      "recordThreadId": "00000000-0000-0000-0000-00000000000a",
+      "sourceText": "Fixture spawn"
+    }
+  ],
+  "stats": {
+    "details": {
+      "prs": [
+        {
+          "id": "PR_42",
+          "threadId": "credentials",
+          "url": "https://github.com/river-pilot/repo/pull/42",
+          "number": 42,
+          "title": "sample-auth: short-lived fixture credentials for every sample workspace and example target",
+          "label": "#42",
+          "owner": {
+            "id": "credentials",
+            "label": "credentials",
+            "title": "Developer credentials"
+          },
+          "state": "OPEN",
+          "isDraft": false,
+          "headRefName": "credentials",
+          "headRefOid": "abc",
+          "baseRefName": "main",
+          "reviewDecision": "REVIEW_REQUIRED",
+          "checks": "failed",
+          "checkDetails": [
+            {
+              "name": "Build and test / platform 1 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/1"
+            },
+            {
+              "name": "Build and test / platform 2 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/2"
+            },
+            {
+              "name": "Build and test / platform 3 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/3"
+            },
+            {
+              "name": "Build and test / platform 4 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/4"
+            },
+            {
+              "name": "Build and test / platform 5 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/5"
+            },
+            {
+              "name": "Build and test / platform 6 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/6"
+            },
+            {
+              "name": "Build and test / platform 7 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/7"
+            },
+            {
+              "name": "Build and test / platform 8 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/8"
+            },
+            {
+              "name": "Build and test / platform 9 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/9"
+            },
+            {
+              "name": "Build and test / platform 10 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/10"
+            },
+            {
+              "name": "Build and test / platform 11 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/11"
+            },
+            {
+              "name": "Build and test / platform 12 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/12"
+            },
+            {
+              "name": "Build and test / platform 13 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/13"
+            },
+            {
+              "name": "Build and test / platform 14 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/14"
+            },
+            {
+              "name": "Build and test / platform 15 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/15"
+            },
+            {
+              "name": "Build and test / platform 16 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/16"
+            },
+            {
+              "name": "Build and test / platform 17 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/17"
+            },
+            {
+              "name": "Build and test / platform 18 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/18"
+            },
+            {
+              "name": "Build and test / platform 19 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/19"
+            },
+            {
+              "name": "Build and test / platform 20 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/20"
+            },
+            {
+              "name": "Build and test / platform 21 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/21"
+            },
+            {
+              "name": "Build and test / platform 22 / workspace checks",
+              "state": "failed",
+              "link": "https://github.com/river-pilot/repo/actions/runs/22"
+            }
+          ],
+          "unresolvedReviews": 2,
+          "mergeable": "UNKNOWN",
+          "mergeStateStatus": "UNKNOWN",
+          "readyToMerge": false,
+          "green": false,
+          "lastCheckedAt": "2026-10-21T12:00:00.000Z",
+          "error": null,
+          "mergedAt": null
+        }
+      ],
+      "running": [],
+      "waiting": []
+    },
+    "prs": {
+      "awaitingApproval": 0,
+      "green": 0,
+      "open": 1
+    },
+    "prsMergedToday": 0,
+    "questionsPending": 0,
+    "threads": {
+      "failed": 0,
+      "idle": 6,
+      "running": 0,
+      "waiting": 0
+    },
+    "warpsActive": 2,
+    "workersSpawnedToday": 0
+  }
+}

@@ -1,0 +1,24 @@
+# Groq's OpenAI-compatible Chat Completions API.
+id = "groq"
+name = "Groq"
+description = "Fast inference of open models on Groq, with your Groq key."
+connect = "key"
+keyUrl = "https://console.groq.com/keys"
+order = 70
+# Its logo in Settings: the bolt groq.com shows as Groq's icon
+# (https://groq.com/favicon.svg, without its square), scaled onto the
+# 24-unit grid. Groq's trademark, shown only to say which provider this is
+# (LICENSES/LicenseRef-Provider-Mark.txt).
+# SPDX-SnippetBegin
+# SPDX-SnippetCopyrightText: Groq LLC
+# SPDX-License-Identifier: LicenseRef-Provider-Mark
+icon = "M13.909 0l-9.474 13.75 7.346 0.665-1.691 9.585 9.475-13.75-7.347-0.664 1.691-9.586Z"
+# SPDX-SnippetEnd
+
+[[providers]]
+id = "groq"
+name = "Groq"
+api = "chat"
+baseUrl = "https://api.groq.com/openai/v1"
+auth = "bearer"
+credential = "env:GROQ_API_KEY"

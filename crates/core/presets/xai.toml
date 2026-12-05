@@ -1,0 +1,23 @@
+# xAI's OpenAI-compatible Chat Completions API.
+id = "xai"
+name = "xAI"
+description = "Grok through xAI's API, with your API key."
+connect = "key"
+keyUrl = "https://console.x.ai"
+order = 90
+# Its logo in Settings: xAI's mark, as Lobe Icons draws it
+# (https://github.com/lobehub/lobe-icons: icons/xai.svg in
+# @lobehub/icons-static-svg 1.106.0). xAI's trademark.
+# SPDX-SnippetBegin
+# SPDX-SnippetCopyrightText: Copyright (c) 2023 LobeHub
+# SPDX-License-Identifier: MIT
+icon = "M6.469 8.776L16.512 23h-4.464L2.005 8.776H6.47zm-.004 7.9l2.233 3.164L6.467 23H2l4.465-6.324zM22 2.582V23h-3.659V7.764L22 2.582zM22 1l-9.952 14.095-2.233-3.163L17.533 1H22z"
+# SPDX-SnippetEnd
+
+[[providers]]
+id = "xai"
+name = "xAI"
+api = "chat"
+baseUrl = "https://api.x.ai/v1"
+auth = "bearer"
+credential = "env:XAI_API_KEY"

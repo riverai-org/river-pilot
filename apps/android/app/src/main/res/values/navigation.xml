@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tab_threads">Threads</string>
+    <string name="tab_pull_requests">Pull requests</string>
+    <string name="tab_search">Search</string>
+    <string name="dock_new_message">New message</string>
+    <plurals name="chief_waiting_threads">
+        <item quantity="one">%1$d thread needs you</item>
+        <item quantity="other">%1$d threads need you</item>
+    </plurals>
+    <plurals name="threads_waiting">
+        <item quantity="one">%1$d waiting</item>
+        <item quantity="other">%1$d waiting</item>
+    </plurals>
+    <plurals name="search_results">
+        <item quantity="one">%1$d result</item>
+        <item quantity="other">%1$d results</item>
+    </plurals>
+    <string name="search_detail">Thread titles, pull requests and results.</string>
+    <string name="search_clear">Clear search</string>
+    <string name="search_no_matches">No matches</string>
+    <string name="search_results_title">Results</string>
+    <string name="search_no_results">No results yet</string>
+    <string name="search_no_results_detail">What your threads finish is recorded here.</string>
+    <string name="search_history_detail">Recent results. Open a thread for its full history.</string>
+    <string name="search_untitled">Untitled</string>
+    <string name="search_backlog">In the backlog</string>
+    <string name="search_recent_prs">Showing the most recent pull requests from each computer.</string>
+    <string name="search_date_unavailable">Date unavailable</string>
+    <string name="search_today">Today</string>
+    <string name="search_yesterday">Yesterday</string>
+    <string name="dashboard_update_mac">Update River Pilot on %1$s to see its pull requests and results.</string>
+    <string name="dashboard_refresh_failed">Couldn’t refresh pull requests and results from %1$s.</string>
+    <string name="dashboard_loading">Loading pull requests and results from %1$s…</string>
+    <string name="sidebar_options">Sidebar options</string>
+    <string name="sidebar_saved">Saved sidebar</string>
+    <string name="sidebar_active">Active</string>
+    <string name="sidebar_backlog">Backlog</string>
+    <string name="nav_settings">Settings</string>
+    <string name="connection_settings">Connection settings</string>
+    <string name="connection_connected">Connected</string>
+    <string name="connection_connecting">Connecting</string>
+    <string name="connection_offline">Offline</string>
+    <string name="connection_host_offline">%1$s · Offline</string>
+    <string name="sidebar_stop_threads">Stop all threads…</string>
+    <string name="sidebar_resume_threads">Resume stopped threads</string>
+    <string name="sidebar_stop_confirm">Stop all threads?</string>
+    <string name="sidebar_stop">Stop all</string>
+    <string name="sidebar_mac">The computer</string>
+    <string name="sidebar_unconfirmed">%1$s did not confirm it: %2$s</string>
+</resources>

@@ -1,0 +1,163 @@
+/* A narrower window: the workspace pane, then the thread list, becomes a sheet
+   over the conversation. `layoutMode.ts` holds the thresholds. */
+
+/* A sheet has the stored width, never under a usable one and never the whole
+   conversation: the strip left beside it holds its close button. */
+.app[data-sheet='workspace'] {
+  --sheet-width: clamp(320px, var(--right-width), calc(100% - 44px));
+}
+.app[data-sheet='threads'] {
+  --sheet-width: clamp(260px, var(--left-width), calc(100% - 44px));
+}
+/* Takes the click that closes the sheet. It covers the conversation and shows nothing. */
+.sheet-scrim {
+  grid-row: 2;
+  grid-column: 3;
+  z-index: 2;
+}
+.app:not([data-layout='wide']) > .document-pane,
+.app[data-layout='narrow'] > .sidebar {
+  grid-column: 3;
+  z-index: 3;
+  width: var(--sheet-width);
+  box-shadow: 0 8px 28px var(--overlay);
+}
+.app:not([data-layout='wide']) > .document-pane,
+.app[data-mirror='true'][data-layout='narrow'] > .sidebar {
+  justify-self: end;
+  border-left: 1px solid var(--border);
+  border-radius: 12px 0 0 12px;
+}
+.app[data-mirror='true']:not([data-layout='wide']) > .document-pane,
+.app[data-mirror='false'][data-layout='narrow'] > .sidebar {
+  justify-self: start;
+  border-left: 0;
+  border-right: 1px solid var(--border);
+  border-radius: 0 12px 12px 0;
+}
+.sheet-close {
+  grid-row: 2;
+  grid-column: 3;
+  z-index: 3;
+  justify-self: end;
+  align-self: start;
+  margin: 8px calc(var(--sheet-width) + 8px) 0 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--muted);
+}
+.sheet-close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.app[data-mirror='true'][data-sheet='workspace'] > .sheet-close,
+.app[data-mirror='false'][data-sheet='threads'] > .sheet-close {
+  justify-self: start;
+  margin: 8px 0 0 calc(var(--sheet-width) + 8px);
+}
+/* A sheet is not dragged wider or narrower. */
+.app:not([data-layout='wide']) > .splitter[aria-label='Resize document pane'],
+.app[data-layout='narrow'] > .splitter[aria-label='Resize sidebar'] {
+  display: none;
+}
+/* One column leaves the title the room between the two toggles. */
+.app[data-layout='narrow'][data-full-screen='none'] > .title-bar {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px;
+}
+.app[data-layout='narrow'] > .title-bar h1 {
+  max-width: 100%;
+  text-align: center;
+}
+/* The sheet wipes in from its edge. A transform would move the dialogs a pane
+   opens inside itself, so the wipe is a clip. */
+@media (prefers-reduced-motion: no-preference) {
+  .app:not([data-layout='wide']) > .document-pane,
+  .app[data-mirror='true'][data-layout='narrow'] > .sidebar {
+    animation: sheet-from-right 160ms ease-out;
+  }
+  .app[data-mirror='true']:not([data-layout='wide']) > .document-pane,
+  .app[data-mirror='false'][data-layout='narrow'] > .sidebar {
+    animation: sheet-from-left 160ms ease-out;
+  }
+}
+@keyframes sheet-from-right {
+  from {
+    clip-path: inset(0 0 0 100%);
+    opacity: 0;
+  }
+  to {
+    clip-path: inset(0);
+  }
+}
+@keyframes sheet-from-left {
+  from {
+    clip-path: inset(0 100% 0 0);
+    opacity: 0;
+  }
+  to {
+    clip-path: inset(0);
+  }
+}
+
+/*
+ * The workspace pane in the chat's place. Its tab strip heads the conversation, the chat the
+ * first tab of it. With a tab in front the pane covers the chat; with the chat in front only
+ * the strip shows, and the conversation starts under it.
+ */
+.app[data-pane='takeover'] > aside.document-pane {
+  display: flex;
+  grid-column: 3;
+  /* Over the chat, and under the thread list's sheet, its scrim and its close button. */
+  z-index: 1;
+  width: auto;
+  justify-self: stretch;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.app[data-pane='takeover'][data-right='hidden'] > aside.document-pane {
+  align-self: start;
+}
+.app[data-pane='takeover'][data-right='hidden'] > aside.document-pane > :not(.workspace-header) {
+  display: none;
+}
+.app[data-pane='takeover'] > .conversation {
+  padding-top: var(--tab-strip-height);
+}
+/*
+ * A view in the chat's place has the window's width, not a sidebar's: its content keeps to a
+ * page's width in the middle, as the conversation keeps to a column's. Files and web pages
+ * are not views and keep the width they have.
+ */
+.app[data-pane='takeover']
+  .workspace-panel
+  > :is(.document-body, .status-board):not(.html-file-preview)
+  > * {
+  width: 100%;
+  max-width: var(--page-width);
+  margin-right: auto;
+  margin-left: auto;
+}
+/* The chat is one layer, so nothing of it (its composer) rises over the pane in its place. */
+.app[data-pane='takeover'] > .conversation {
+  isolation: isolate;
+}
+.app[data-pane='takeover'] > .splitter[aria-label='Resize document pane'] {
+  display: none;
+}
+
+/*
+ * A pane being hidden stays drawn while it slides out (`layoutMotion.ts`), whatever has
+ * already put it away.
+ */
+.app > :is(.sidebar, .document-pane)[data-sliding] {
+  display: flex !important;
+}

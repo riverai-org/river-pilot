@@ -1,0 +1,155 @@
+/*
+ * The conversation's dock: the timing line, the panels above the message box,
+ * and the box itself, laid over the transcript's foot so the chat runs under
+ * them. The transcript ends in a spacer as tall as the dock, so its last
+ * message still settles clear of it.
+ */
+.conversation-dock {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  /* Never taller than the pane: past it, the panels shrink, the report card first. */
+  max-height: var(--pane-height, 100%);
+  /* Its gaps pass the pointer and the wheel through to the transcript. */
+  pointer-events: none;
+}
+.conversation-dock > * {
+  pointer-events: auto;
+}
+/* As tall as the dock, keeping the last message clear above it. */
+.messages-spacer {
+  flex: none;
+}
+
+/*
+ * The transcript tapers into the dock: a short ramp into the pane's own colour
+ * at the dock's top, then nothing, so no text reads through the box or below
+ * it. It is a painted backing, not a mask or a blur: WebKitGTK draws those in
+ * software, a frame or less a second over a long transcript. The scroller's
+ * lane stays clear, so its thumb never vanishes at the foot of a conversation.
+ */
+.conversation-dock::before {
+  content: '';
+  position: absolute;
+  z-index: -1;
+  inset: 0 16px 0 0;
+  background: linear-gradient(to bottom, transparent, var(--canvas) 20px);
+  pointer-events: none;
+}
+
+.conversation-dock
+  :is(
+    .composer,
+    .plan-strip,
+    .question-panel,
+    .report-card,
+    .approval-panel,
+    .thread-grants,
+    .after-turn
+  ) {
+  border-color: color-mix(in srgb, var(--text) 12%, transparent);
+  background: color-mix(in srgb, var(--surface) 78%, transparent);
+}
+
+/* The message box is the dock's anchor: a rounder capsule than the panels. */
+.conversation-dock .composer {
+  position: relative;
+  z-index: 1;
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--surface) 92%, var(--canvas));
+}
+.conversation-dock .thread-grants {
+  border-color: color-mix(in srgb, var(--text) 8%, transparent);
+  background: color-mix(in srgb, var(--surface) 60%, var(--canvas));
+}
+
+/*
+ * The row under the box, one line in one size: the send keys at the left, and
+ * the running tools, the last step and the elapsed time at the right. The
+ * timing ends at the box's right edge and the running tools lead it, so they
+ * come and go without moving anything else. Where the row is short, the keys
+ * give up their room first, cut at their end, then the last step.
+ */
+.composer-foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+  width: calc(100% - 2 * var(--column-inset));
+  max-width: var(--column-width);
+  height: 18px;
+  margin: 0 auto 8px;
+  color: var(--subtle);
+  font-size: 11px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+/* Kept while empty between turns, so a turn starting or ending moves nothing.
+   Inset by a margin, not padding, so a line squeezed to nothing shows nothing. */
+.composer-hint {
+  flex: 1;
+  min-width: 0;
+  margin: 0 0 0 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-hint span + span {
+  margin-left: 14px;
+}
+.composer-hint kbd {
+  margin: 0 2px 0 0;
+  padding: 1px 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: inherit;
+}
+.conversation-timing,
+.activity-timing {
+  display: flex;
+  min-width: 0;
+}
+.activity-timing {
+  align-items: center;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+.activity-timing > * {
+  flex-shrink: 0;
+}
+.activity-timing > .last-step {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.running-work {
+  display: flex;
+  margin-right: 6px;
+}
+
+/*
+ * The dock is as tall as what it holds, so a share of its height means nothing.
+ * A question, approval or report panel's cap is a share of the pane instead, and
+ * its card scrolls inside it, so a long command, diff or report can be read to
+ * its end.
+ */
+.conversation-dock .question-panel {
+  max-height: calc(var(--pane-height, 100vh) * 0.5);
+}
+.conversation-dock .question-panel[data-replaces-composer] {
+  max-height: calc(var(--pane-height, 100vh) * 0.7);
+}
+.conversation-dock :is(.question-panel-progress, .approval-panel) {
+  max-height: calc(var(--pane-height, 100vh) * 0.5);
+}
+/* The report gives way first, down to its heading and close button. */
+.conversation-dock .report-card {
+  flex-shrink: 100;
+  min-height: 34px;
+  max-height: calc(var(--pane-height, 100vh) * 0.3);
+}

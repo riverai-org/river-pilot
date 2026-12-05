@@ -1,0 +1,2229 @@
+//! The daemon's Iroh endpoint for phones (`river_pilot_net`): one per daemon, and
+//! only while `connections.toml` allows phones, so with phones off River Pilot
+//! contacts no relay or lookup service. It serves `river-pilot/phone/1`
+//! (`crate::phone_iroh`), and a welcomed phone is served what one on the
+//! `wss://` path is (`crate::phone_server`): its calls, answered by
+//! `crate::remote_control::answer` as `Actor::RemoteControl`, and the
+//! feed. `unpair` removes the phone at its own request, only while its row
+//! is still the pairing its connection was welcomed under.
+//!
+//! The endpoint starts again when its settings change, telling connected
+//! phones the new relays first, and closes when phones are turned off. A
+//! saved port that is taken is reported (`EndpointState::Failed`), never
+//! swapped for another; the endpoint starts again once the settings change.
+
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicU16, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use parking_lot::Mutex;
+use river_pilot_net::{
+    Close, CloseCode, Dialer, Endpoint, EndpointAddr, EndpointId, Options, PathKind, RelayUrl,
+    SecretKey,
+    iroh::{self, Watcher as _},
+    settings::{Connections, Lookup},
+};
+use river_pilot_relay_protocol::{ClientFrame, HostInfo, RelayToClient, direct::IrohOffer};
+use serde::Serialize;
+use tokio::{
+    sync::{Notify, mpsc, watch},
+    time::timeout,
+};
+use tracing::{debug, info, warn};
+
+use crate::{
+    app::Core,
+    phone_feed::Feed,
+    phone_iroh::{PhoneProtocol, PhoneSession, Reach, Sessions},
+    ssh_iroh::SshProtocol,
+};
+
+/// The endpoint as Settings shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum EndpointState {
+    /// Phones are off: no endpoint runs, and no relay or lookup service is
+    /// contacted.
+    #[default]
+    Off,
+    /// Starting, or starting again after its settings changed.
+    Starting,
+    /// Serving phones as `id`, on UDP `port`.
+    #[serde(rename_all = "camelCase")]
+    Ready {
+        /// Its endpoint id: public, it is in every pairing link.
+        id: String,
+        port: u16,
+        /// The relay it is connected to, once it is.
+        home_relay: Option<String>,
+        /// Its direct addresses, `ip:port`.
+        addrs: Vec<String>,
+        /// Sockets its settings asked for that it could not bind, such as
+        /// every IPv6 interface when another program holds the port there:
+        /// a port problem to fix, never a reason to pick another port.
+        missing: Vec<String>,
+        /// Each home relay's connection; none while it uses no relay or
+        /// has not picked one yet.
+        relays: Vec<RelayState>,
+        /// iroh's latest check of the network, once one has run.
+        network: Option<Network>,
+    },
+    /// It could not start, as `error` says. It tries again when its
+    /// settings change.
+    #[serde(rename_all = "camelCase")]
+    Failed {
+        port: u16,
+        error: String,
+        /// Whether another program holds the port.
+        port_in_use: bool,
+    },
+}
+
+/// A home relay's connection, as Settings shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayState {
+    pub url: String,
+    pub state: RelayConnection,
+    /// Why it is unreachable: its latest failure, as iroh words it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RelayConnection {
+    /// Not connected yet, and no attempt has failed.
+    Connecting,
+    Connected,
+    /// Its latest attempt failed; iroh keeps trying.
+    Unreachable,
+}
+
+/// iroh's latest check of the network.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Network {
+    /// Whether UDP reached the internet over IPv4.
+    pub udp_v4: bool,
+    /// Whether UDP reached the internet over IPv6.
+    pub udp_v6: bool,
+    /// This computer's public IPv4 address and port, as iroh observed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_v4: Option<String>,
+    /// This computer's public IPv6 address and port, as iroh observed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_v6: Option<String>,
+}
+
+fn relay_states(statuses: &[iroh::endpoint::RelayStatus]) -> Vec<RelayState> {
+    statuses
+        .iter()
+        .map(|status| {
+            let error = status.last_error().map(|error| format!("{error}"));
+            RelayState {
+                url: status.url().to_string(),
+                state: if status.is_connected() {
+                    RelayConnection::Connected
+                } else if error.is_some() {
+                    RelayConnection::Unreachable
+                } else {
+                    RelayConnection::Connecting
+                },
+                error: error.filter(|_| !status.is_connected()),
+            }
+        })
+        .collect()
+}
+
+fn network_of(report: Option<&iroh::unstable_net_report::NetReport>) -> Option<Network> {
+    report.map(|report| Network {
+        udp_v4: report.udp_v4,
+        udp_v6: report.udp_v6,
+        public_v4: report.global_v4.map(|address| address.to_string()),
+        public_v6: report.global_v6.map(|address| address.to_string()),
+    })
+}
+
+/// What [`halt`] records in the watch: an increasing generation plus the
+/// active close reason while halted.
+#[derive(Clone, Debug, Default)]
+struct HaltState {
+    generation: u64,
+    close: Option<Close>,
+}
+
+/// Identifies one [`halt`] call so [`resume`] can only clear its own halt and
+/// never unmask a later one (such as daemon shutdown arriving during a key
+/// reset).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HaltToken(u64);
+
+/// What protocols and settings the daemon's unified Iroh endpoint needs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EndpointNeeds {
+    /// Network settings (`connections.toml` when present, else defaults).
+    pub(crate) settings: Connections,
+    /// Serve `river-pilot/phone/1` (`PhoneProtocol`), publish `offer`/`reach`, and
+    /// persist a newly picked port into `connections.toml`.
+    pub(crate) phones: bool,
+    /// Serve `river-pilot/ssh/1` (`SshProtocol`) for inbound allowed computers.
+    pub(crate) ssh_inbound: bool,
+    /// Keep the endpoint up for outbound `river-pilot/ssh/1` dialing (configured
+    /// `[[dial]]` routes or an active probe/reach lease).
+    pub(crate) ssh_outbound: bool,
+}
+
+impl EndpointNeeds {
+    /// Whether this endpoint serves any host-link traffic.
+    fn uses_ssh(&self) -> bool {
+        self.ssh_inbound || self.ssh_outbound
+    }
+}
+
+/// Live path status of a warm outbound `river-pilot/ssh/1` QUIC connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshPeerPath {
+    /// `"direct"` or `"relayed"`.
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+}
+
+/// Unified Iroh endpoint status for host-link RPCs and CLI (`host_iroh_status`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostEndpointStatus {
+    /// `"off"`, `"starting"`, `"ready"`, or `"failed"`.
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub home_relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<RelayState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl Default for HostEndpointStatus {
+    fn default() -> Self {
+        Self::from_endpoint_state(&EndpointState::Off)
+    }
+}
+
+impl HostEndpointStatus {
+    fn from_endpoint_state(state: &EndpointState) -> Self {
+        match state {
+            EndpointState::Off => Self {
+                state: "off".to_owned(),
+                id: None,
+                port: None,
+                home_relay: None,
+                addrs: Vec::new(),
+                relays: Vec::new(),
+                error: None,
+            },
+            EndpointState::Starting => Self {
+                state: "starting".to_owned(),
+                id: None,
+                port: None,
+                home_relay: None,
+                addrs: Vec::new(),
+                relays: Vec::new(),
+                error: None,
+            },
+            EndpointState::Ready {
+                id,
+                port,
+                home_relay,
+                addrs,
+                relays,
+                ..
+            } => Self {
+                state: "ready".to_owned(),
+                id: Some(id.clone()),
+                port: Some(*port),
+                home_relay: home_relay.clone(),
+                addrs: addrs.clone(),
+                relays: relays.clone(),
+                error: None,
+            },
+            EndpointState::Failed { port, error, .. } => Self {
+                state: "failed".to_owned(),
+                id: None,
+                port: Some(*port),
+                home_relay: None,
+                addrs: Vec::new(),
+                relays: Vec::new(),
+                error: Some(error.clone()),
+            },
+        }
+    }
+}
+
+/// Level-triggered shutdown signal for an outbound `river-pilot/ssh/1` stream.
+/// Fires immediately when the daemon's Iroh endpoint begins shutting down,
+/// even if shutdown already started before [`Self::wait`] is polled.
+#[derive(Clone, Debug)]
+pub struct ShutdownSignal(watch::Receiver<bool>);
+
+impl ShutdownSignal {
+    /// Returns `true` if endpoint shutdown has already begun.
+    pub fn is_triggered(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves once endpoint shutdown begins (immediately if already
+    /// triggered or if the endpoint was dropped).
+    pub async fn wait(&mut self) {
+        if *self.0.borrow() {
+            return;
+        }
+        while self.0.changed().await.is_ok() {
+            if *self.0.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+struct CloseOnDrop(river_pilot_net::iroh::endpoint::Connection);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        Close::restarting().apply(&self.0);
+    }
+}
+
+/// One opened outbound `river-pilot/ssh/1` bidirectional stream, together with its
+/// current network path and a level-triggered shutdown signal.
+///
+/// Field declaration order guarantees `send`, `recv`, and any unpooled
+/// connection drop BEFORE `_guard` decrements `in_flight` and lets
+/// `endpoint.shut()` release its UDP sockets.
+pub struct OpenedSshStream {
+    pub send: river_pilot_net::iroh::endpoint::SendStream,
+    pub recv: river_pilot_net::iroh::endpoint::RecvStream,
+    pub path: Option<PathKind>,
+    pub shutdown: ShutdownSignal,
+    _unpooled_conn: Option<CloseOnDrop>,
+    _guard: InFlightGuard,
+}
+
+struct PooledConn {
+    connection: river_pilot_net::iroh::endpoint::Connection,
+    path: watch::Receiver<Option<PathKind>>,
+    watcher: tokio::task::AbortHandle,
+}
+
+impl Drop for PooledConn {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
+/// Active endpoint dialer and warm outbound `river-pilot/ssh/1` connection pool.
+/// Torn down in [`begin_shutdown`] BEFORE `endpoint.shut(close).await` so
+/// restarts and shutdowns never leak sockets.
+struct ActiveEndpoint {
+    core: Core,
+    dialer: Mutex<Option<Dialer>>,
+    pool: Mutex<HashMap<EndpointId, PooledConn>>,
+    dialing: Mutex<HashMap<EndpointId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Level-triggered shutdown channel (`false` -> `true`).
+    shutdown: watch::Sender<bool>,
+    in_flight: AtomicUsize,
+    in_flight_zero: Notify,
+}
+
+impl ActiveEndpoint {
+    fn new(core: Core, dialer: Dialer) -> Arc<Self> {
+        Arc::new(Self {
+            core,
+            dialer: Mutex::new(Some(dialer)),
+            pool: Mutex::default(),
+            dialing: Mutex::default(),
+            shutdown: watch::Sender::new(false),
+            in_flight: AtomicUsize::new(0),
+            in_flight_zero: Notify::new(),
+        })
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        *self.shutdown.borrow()
+    }
+
+    fn shutdown_signal(&self) -> ShutdownSignal {
+        ShutdownSignal(self.shutdown.subscribe())
+    }
+
+    fn peer_lock(&self, target: EndpointId) -> Arc<tokio::sync::Mutex<()>> {
+        self.dialing
+            .lock()
+            .entry(target)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Prunes idle per-peer dial locks that are neither pooled nor currently
+    /// held by another caller (lock order: `pool` -> `dialing`).
+    fn prune_idle_dialing(&self) {
+        let pool = self.pool.lock();
+        self.dialing
+            .lock()
+            .retain(|id, lock| pool.contains_key(id) || Arc::strong_count(lock) > 1);
+    }
+
+    fn begin_shutdown(&self) {
+        self.shutdown.send_replace(true);
+        *self.dialer.lock() = None;
+        let drained: Vec<PooledConn> = self.pool.lock().drain().map(|(_, conn)| conn).collect();
+        for entry in drained {
+            Close::restarting().apply(&entry.connection);
+            drop(entry);
+        }
+        self.dialing.lock().clear();
+    }
+
+    async fn wait_in_flight(&self, max_wait: Duration) {
+        let waiting = async {
+            loop {
+                let notified = self.in_flight_zero.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.in_flight.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        let _ = timeout(max_wait, waiting).await;
+    }
+
+    fn evict(&self, target: EndpointId) {
+        if let Some(entry) = self.pool.lock().remove(&target) {
+            Close::restarting().apply(&entry.connection);
+            drop(entry);
+        }
+        self.prune_idle_dialing();
+    }
+
+    fn peer_path(&self, target: EndpointId) -> Option<SshPeerPath> {
+        let pool = self.pool.lock();
+        let entry = pool.get(&target)?;
+        if entry.connection.close_reason().is_some() {
+            return None;
+        }
+        let kind = entry.path.borrow().clone()?;
+        Some(match kind {
+            PathKind::Direct(addr) => SshPeerPath {
+                path: "direct".to_owned(),
+                relay: None,
+                addr: Some(addr.to_string()),
+            },
+            PathKind::Relay(url) => SshPeerPath {
+                path: "relayed".to_owned(),
+                relay: Some(url.to_string()),
+                addr: None,
+            },
+        })
+    }
+}
+
+struct InFlightGuard(Arc<ActiveEndpoint>);
+
+impl InFlightGuard {
+    fn enter(active: &Arc<ActiveEndpoint>) -> Self {
+        active.in_flight.fetch_add(1, Ordering::AcqRel);
+        Self(active.clone())
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.0.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.in_flight_zero.notify_waiters();
+        }
+    }
+}
+
+/// RAII lease keeping the unified endpoint running for outbound probing/reach
+/// (without opening any inbound protocol or mutating `iroh-hosts.toml`).
+pub(crate) struct ProbeLease {
+    core: Core,
+}
+
+impl Drop for ProbeLease {
+    fn drop(&mut self) {
+        CONTROL.probe_leases.fetch_sub(1, Ordering::AcqRel);
+        crate::phones::configure(&self.core);
+    }
+}
+
+/// Temporarily ensures the unified endpoint is running for outbound
+/// `river-pilot/ssh/1` probing without registering inbound protocols or writing
+/// `iroh-hosts.toml`.
+pub(crate) fn acquire_probe_lease(core: &Core) -> ProbeLease {
+    CONTROL.probe_leases.fetch_add(1, Ordering::AcqRel);
+    crate::phones::configure(core);
+    ProbeLease { core: core.clone() }
+}
+
+/// Whether any temporary probe/reach lease is active.
+pub(crate) fn has_probe_lease() -> bool {
+    CONTROL.probe_leases.load(Ordering::Acquire) > 0
+}
+
+/// The endpoint settings the daemon wants, under a monotonic revision so
+/// `phones::status`, `phones::pair`, and `river-pilot-daemon phones enable`'s
+/// `settle` never mistake an old endpoint's `Ready`/`Failed` state for a
+/// newer settings change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Wanted {
+    revision: u64,
+    needs: Option<EndpointNeeds>,
+}
+
+/// The published endpoint state paired with the [`Wanted::revision`] that
+/// produced it.
+#[derive(Clone, Debug, Default)]
+struct EndpointSnapshot {
+    revision: u64,
+    /// Whether this snapshot's endpoint was serving `river-pilot/phone/1`.
+    phones_serving: bool,
+    state: EndpointState,
+}
+
+/// What the endpoint's supervisor follows, and what it publishes.
+pub(crate) struct Control {
+    /// The settings and protocols to serve with, and their revision.
+    wanted: watch::Sender<Wanted>,
+    /// Set to close the endpoint with this and keep it down, for a reset
+    /// of its key or the daemon stopping; cleared only by the matching token.
+    halt: watch::Sender<HaltState>,
+    /// Active `supervise` iterations between entering `start()` and dropping
+    /// their `Endpoint`: the endpoint is down when this count is `0`.
+    down: watch::Sender<usize>,
+    /// The UDP port currently bound by the active endpoint (0 when none), so
+    /// saving a freshly picked port from `port = 0` does not bump the wanted
+    /// revision or restart the endpoint.
+    active_port: AtomicU16,
+    state: Mutex<EndpointSnapshot>,
+    /// Unified host-link endpoint status, updated on every state transition.
+    host_state: watch::Sender<HostEndpointStatus>,
+    /// Active dialer and warm outbound `river-pilot/ssh/1` pool while serving.
+    active: Mutex<Option<Arc<ActiveEndpoint>>>,
+    /// Active outbound probe/reach leases (`acquire_probe_lease`).
+    probe_leases: AtomicUsize,
+    /// What every welcome tells a phone, and what changes of it are pushed.
+    reach: watch::Sender<Reach>,
+    /// The offer the `wss://` welcome carries while the endpoint serves.
+    offer: watch::Sender<Option<IrohOffer>>,
+}
+
+static CONTROL: LazyLock<Control> = LazyLock::new(|| Control {
+    wanted: watch::Sender::new(Wanted::default()),
+    halt: watch::Sender::new(HaltState::default()),
+    down: watch::Sender::new(0),
+    active_port: AtomicU16::new(0),
+    state: Mutex::new(EndpointSnapshot::default()),
+    host_state: watch::Sender::new(HostEndpointStatus::default()),
+    active: Mutex::new(None),
+    probe_leases: AtomicUsize::new(0),
+    reach: watch::Sender::new(Reach::default()),
+    offer: watch::Sender::new(None),
+});
+
+/// Updates what the unified Iroh endpoint should serve: phones, inbound SSH,
+/// outbound SSH, or `None` to stop it completely.
+///
+/// Holds `CONTROL.state` across updating `CONTROL.wanted`, clearing stale
+/// `offer`/`reach`, and transitioning stale `Ready`/`Failed` to `Starting`
+/// (following the single lock order `CONTROL.state` -> `CONTROL.wanted` ->
+/// `CONTROL.reach`/`CONTROL.offer`), so a concurrent `want()` or `supervise`
+/// transition can never wedge `Starting` or overwrite a newer revision's
+/// `reach`/`state`. `Off` is never published here — only after
+/// `endpoint.shut()` finishes closing sockets.
+pub(crate) fn want(core: &Core, needs: Option<EndpointNeeds>) {
+    let turning_on = needs.is_some();
+    let want_phones = needs.as_ref().is_some_and(|n| n.phones);
+    let (phones_changed, hosts_changed) = {
+        let mut slot = CONTROL.state.lock();
+        let was_phones = slot.phones_serving;
+        let mut was_want_phones = false;
+        let mut needs_transition = false;
+        let mut ssh_affected = needs.as_ref().is_some_and(EndpointNeeds::uses_ssh);
+        CONTROL.wanted.send_if_modified(|current| {
+            was_want_phones = current.needs.as_ref().is_some_and(|n| n.phones);
+            if current.needs == needs {
+                return false;
+            }
+            ssh_affected |= current.needs.as_ref().is_some_and(EndpointNeeds::uses_ssh);
+            let same_runtime_endpoint = match (&current.needs, &needs) {
+                (Some(old), Some(new))
+                    if old.phones == new.phones && old.ssh_inbound == new.ssh_inbound =>
+                {
+                    if old.settings == new.settings {
+                        // Only `ssh_outbound` toggled while endpoint already runs:
+                        // no socket or ALPN change required!
+                        true
+                    } else if old.settings.port == 0 && new.settings.port != 0 {
+                        let active = CONTROL.active_port.load(Ordering::Acquire);
+                        active == new.settings.port
+                            && (Connections {
+                                port: new.settings.port,
+                                ..old.settings.clone()
+                            }) == new.settings
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            current.needs = needs.clone();
+            if !same_runtime_endpoint {
+                current.revision = current.revision.wrapping_add(1);
+                needs_transition = true;
+            }
+            true
+        });
+        if needs_transition {
+            CONTROL.offer.send_replace(None);
+            clear_reach();
+            if slot.state == EndpointState::Off && !turning_on {
+                (false, false)
+            } else if slot.state == EndpointState::Starting {
+                // If phones just turned on while the endpoint was already
+                // Starting for host links alone, still notify Settings -> Phones.
+                let phones_newly_wanted = want_phones && !was_want_phones;
+                #[cfg(all(test, target_os = "linux"))]
+                if phones_newly_wanted {
+                    STATES.send_replace(EndpointState::Starting);
+                }
+                (phones_newly_wanted, ssh_affected)
+            } else {
+                #[cfg(all(test, target_os = "linux"))]
+                if want_phones || was_phones {
+                    STATES.send_replace(EndpointState::Starting);
+                }
+                slot.state = EndpointState::Starting;
+                CONTROL
+                    .host_state
+                    .send_replace(HostEndpointStatus::from_endpoint_state(&slot.state));
+                (want_phones || was_phones, ssh_affected)
+            }
+        } else {
+            (false, false)
+        }
+    };
+    if phones_changed {
+        crate::phones::changed(core);
+    }
+    if hosts_changed {
+        crate::peers::emit_hosts(core);
+    }
+}
+
+/// Each state the endpoint takes, for the network-namespace tests (Linux's)
+/// to wait on rather than poll.
+#[cfg(all(test, target_os = "linux"))]
+static STATES: LazyLock<watch::Sender<EndpointState>> =
+    LazyLock::new(|| watch::Sender::new(EndpointState::Off));
+
+/// The endpoint's states from now, the current one first.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn states() -> watch::Receiver<EndpointState> {
+    STATES.subscribe()
+}
+
+/// Whether each endpoint started was built to ask the router for a port
+/// mapping, for the network-namespace tests (Linux's): the cause behind a
+/// router that hears nothing.
+#[cfg(all(test, target_os = "linux"))]
+static PORT_MAPPING: LazyLock<watch::Sender<Option<bool>>> =
+    LazyLock::new(|| watch::Sender::new(None));
+
+/// Whether the last endpoint started maps the router's port, from now: none
+/// before one starts.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn port_mapping() -> watch::Receiver<Option<bool>> {
+    PORT_MAPPING.subscribe()
+}
+
+/// Atomically reads `(effective_state, wanted_revision, endpoint_revision)`
+/// for `phones::status` under a single `CONTROL.state` lock so it never
+/// observes a torn snapshot across a concurrent `want()` or `supervise`
+/// transition. Always reports `Off` when `phones == false`, even while the
+/// unified endpoint runs for host links alone.
+pub(crate) fn snapshot() -> (EndpointState, u64, u64) {
+    let slot = CONTROL.state.lock();
+    let wanted = CONTROL.wanted.borrow();
+    let want_phones = wanted.needs.as_ref().is_some_and(|n| n.phones);
+    if !want_phones {
+        if slot.phones_serving {
+            return (EndpointState::Starting, wanted.revision, slot.revision);
+        }
+        return (EndpointState::Off, wanted.revision, wanted.revision);
+    }
+    let state = if slot.revision != wanted.revision
+        || (!slot.phones_serving && slot.state != EndpointState::Off)
+    {
+        EndpointState::Starting
+    } else {
+        slot.state.clone()
+    };
+    (state, wanted.revision, slot.revision)
+}
+
+/// Unified endpoint status for host-link RPCs (`host_iroh_status`, `hosts`),
+/// reflecting the actual running endpoint regardless of whether phones are on.
+pub fn host_endpoint_status() -> HostEndpointStatus {
+    let slot = CONTROL.state.lock();
+    let wanted = CONTROL.wanted.borrow();
+    let effective = if slot.revision != wanted.revision {
+        if slot.state == EndpointState::Off && wanted.needs.is_none() {
+            EndpointState::Off
+        } else {
+            EndpointState::Starting
+        }
+    } else {
+        slot.state.clone()
+    };
+    HostEndpointStatus::from_endpoint_state(&effective)
+}
+
+/// Whether the unified Iroh endpoint is currently `Ready` with an active
+/// outbound dialer.
+pub fn is_ready() -> bool {
+    CONTROL.active.lock().is_some() && host_endpoint_status().state == "ready"
+}
+
+/// Waits up to `wait` for the unified Iroh endpoint to become `Ready` (or
+/// fail), returning the resulting [`HostEndpointStatus`].
+pub async fn wait_for_ready(wait: Duration) -> Result<HostEndpointStatus> {
+    let mut rx = CONTROL.host_state.subscribe();
+    let waiting = async {
+        loop {
+            let status = host_endpoint_status();
+            match status.state.as_str() {
+                "ready" => return Ok(status),
+                "failed" => {
+                    bail!(
+                        "Iroh endpoint failed to start: {}",
+                        status.error.as_deref().unwrap_or("unknown error")
+                    );
+                }
+                "off" if CONTROL.wanted.borrow().needs.is_none() => {
+                    return Ok(status);
+                }
+                _ => {}
+            }
+            if rx.changed().await.is_err() {
+                return Ok(host_endpoint_status());
+            }
+        }
+    };
+    timeout(wait, waiting).await.map_err(|_| {
+        anyhow!(
+            "timed out after {}s waiting for Iroh endpoint",
+            wait.as_secs()
+        )
+    })?
+}
+
+/// Waits up to `wait` for the unified Iroh endpoint to become `Ready`, and
+/// when relays are enabled waits within the same `wait` budget for a home
+/// relay to connect (falling back gracefully to the `Ready` status plus any
+/// configured custom relay URLs if relays cannot be reached in time).
+pub async fn wait_for_ready_with_relay(wait: Duration) -> Result<HostEndpointStatus> {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut status = wait_for_ready(wait).await?;
+    if status.state != "ready" {
+        return Ok(status);
+    }
+    let configured_relays = CONTROL
+        .wanted
+        .borrow()
+        .needs
+        .as_ref()
+        .map(|n| n.settings.relays.clone())
+        .unwrap_or(river_pilot_net::settings::Relays::None);
+    #[cfg(test)]
+    let direct_only = DIRECT_ONLY.load(Ordering::SeqCst);
+    #[cfg(not(test))]
+    let direct_only = false;
+    if direct_only || matches!(configured_relays, river_pilot_net::settings::Relays::None) {
+        return Ok(status);
+    }
+    let has_relay = |s: &HostEndpointStatus| {
+        s.home_relay.is_some()
+            || s.relays
+                .iter()
+                .any(|r| r.state == RelayConnection::Connected)
+    };
+    if !has_relay(&status) {
+        let mut rx = CONTROL.host_state.subscribe();
+        let waiting = async {
+            loop {
+                let now = host_endpoint_status();
+                if now.state != "ready" || has_relay(&now) {
+                    return now;
+                }
+                if rx.changed().await.is_err() {
+                    return host_endpoint_status();
+                }
+            }
+        };
+        if let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now())
+            && let Ok(updated) = timeout(remaining, waiting).await
+        {
+            status = updated;
+        }
+    }
+    // If relays are configured as custom URLs and none connected in time, still
+    // surface the configured URLs so NAT'd `host_iroh_reach` gets usable hints.
+    if status.relays.is_empty()
+        && let river_pilot_net::settings::Relays::Custom(urls) = configured_relays
+    {
+        status.relays = urls
+            .into_iter()
+            .map(|url| RelayState {
+                url: url.to_string(),
+                state: RelayConnection::Connecting,
+                error: None,
+            })
+            .collect();
+    }
+    Ok(status)
+}
+
+/// Live network path (`direct` or `relayed`) of the warm outbound
+/// `river-pilot/ssh/1` QUIC connection to `target`, if currently open.
+pub fn ssh_peer_path(target: EndpointId) -> Option<SshPeerPath> {
+    CONTROL
+        .active
+        .lock()
+        .as_ref()
+        .and_then(|active| active.peer_path(target))
+}
+
+/// Evicts any cached warm outbound `river-pilot/ssh/1` QUIC connection for `target`.
+pub fn evict_ssh_peer(target: EndpointId) {
+    if let Some(active) = CONTROL.active.lock().clone() {
+        active.evict(target);
+    }
+}
+
+/// Evicts every cached warm outbound `river-pilot/ssh/1` QUIC connection whose peer
+/// is not in `keep`.
+pub(crate) fn evict_ssh_peers_not_in(keep: &std::collections::HashSet<EndpointId>) {
+    if let Some(active) = CONTROL.active.lock().clone() {
+        let stale: Vec<EndpointId> = active
+            .pool
+            .lock()
+            .keys()
+            .filter(|id| !keep.contains(*id))
+            .copied()
+            .collect();
+        for id in stale {
+            active.evict(id);
+        }
+    }
+}
+
+async fn active_endpoint_for_ssh() -> Result<Arc<ActiveEndpoint>> {
+    let current = CONTROL.active.lock().clone();
+    match current {
+        Some(active) if !active.is_shutting_down() => Ok(active),
+        _ => {
+            let status = wait_for_ready(river_pilot_net::endpoint::STEP_DEADLINE).await?;
+            if status.state != "ready" {
+                bail!("Iroh endpoint is not running (state: {})", status.state);
+            }
+            CONTROL
+                .active
+                .lock()
+                .clone()
+                .filter(|active| !active.is_shutting_down())
+                .context("Iroh endpoint is not running")
+        }
+    }
+}
+
+/// Opens a bidirectional `river-pilot/ssh/1` stream to `target` over the daemon's
+/// unified Iroh endpoint, reusing a warm pooled QUIC connection when alive and
+/// redialing once if a cached connection died.
+pub async fn open_ssh_stream(
+    target: EndpointId,
+    hint_relays: &[RelayUrl],
+    hint_addrs: &[SocketAddr],
+) -> Result<OpenedSshStream> {
+    let active = active_endpoint_for_ssh().await?;
+    // Enter in_flight BEFORE cloning any Connection or Dialer, and re-check
+    // shutdown after entering so `begin_shutdown` + `wait_in_flight` can never
+    // race past a caller holding a QUIC handle.
+    let in_flight = InFlightGuard::enter(&active);
+    let mut shutdown = active.shutdown_signal();
+    if shutdown.is_triggered() {
+        bail!("Iroh endpoint is shutting down");
+    }
+
+    let peer_lock = active.peer_lock(target);
+    let _peer_guard = tokio::select! {
+        biased;
+        () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
+        guard = peer_lock.lock() => guard,
+    };
+    if shutdown.is_triggered() {
+        bail!("Iroh endpoint is shutting down");
+    }
+
+    // 1. Reuse cached warm QUIC connection if still alive.
+    let cached = {
+        let pool = active.pool.lock();
+        pool.get(&target)
+            .filter(|entry| entry.connection.close_reason().is_none())
+            .map(|entry| (entry.connection.clone(), entry.path.clone()))
+    };
+    if let Some((conn, path_rx)) = cached {
+        let opened = tokio::select! {
+            biased;
+            () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
+            res = timeout(river_pilot_net::endpoint::STEP_DEADLINE, conn.open_bi()) => res,
+        };
+        match opened {
+            Ok(Ok((send, recv))) => {
+                drop(conn);
+                return Ok(OpenedSshStream {
+                    send,
+                    recv,
+                    path: path_rx.borrow().clone(),
+                    shutdown,
+                    _unpooled_conn: None,
+                    _guard: in_flight,
+                });
+            }
+            Ok(Err(_)) | Err(_) => {
+                drop(conn);
+                // Connection died or stalled between cache lookup and open_bi:
+                // evict once and redial fresh.
+                active.evict(target);
+            }
+        }
+    }
+
+    // 2. Dial a fresh `river-pilot/ssh/1` QUIC connection and cache it.
+    let dialer = active
+        .dialer
+        .lock()
+        .clone()
+        .context("Iroh endpoint is shutting down")?;
+
+    let mut addr = EndpointAddr::new(target);
+    for relay in hint_relays {
+        addr = addr.with_relay_url(relay.clone());
+    }
+    for ip in hint_addrs {
+        addr = addr.with_ip_addr(*ip);
+    }
+
+    let conn = tokio::select! {
+        biased;
+        () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
+        connected = timeout(
+            river_pilot_net::endpoint::STEP_DEADLINE,
+            dialer.connect(addr, crate::ssh_iroh::ALPN),
+        ) => {
+            connected
+                .map_err(|_| anyhow!(
+                    "timed out after {}s dialing {} over river-pilot/ssh/1",
+                    river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
+                    target.fmt_short()
+                ))??
+        }
+    };
+    drop(dialer);
+
+    if shutdown.is_triggered() {
+        Close::restarting().apply(&conn);
+        bail!("Iroh endpoint is shutting down");
+    }
+
+    // Subscribe to path events BEFORE reading the initial path so no path
+    // transition is missed.
+    let events = conn.path_events();
+    let (path_tx, path_rx) = watch::channel(river_pilot_net::paths::current(&conn));
+    let weak = conn.weak_handle();
+    let mut notify_rx = path_rx.clone();
+    let emit_core = active.core.clone();
+    let watcher = tokio::spawn(async move {
+        let follow = river_pilot_net::paths::follow(events, weak, path_tx);
+        let emit = async move {
+            while notify_rx.changed().await.is_ok() {
+                crate::peers::emit_hosts(&emit_core);
+            }
+        };
+        tokio::select! {
+            _ = follow => {}
+            _ = emit => {}
+        }
+    })
+    .abort_handle();
+
+    {
+        let mut pool = active.pool.lock();
+        if active.is_shutting_down() {
+            watcher.abort();
+            Close::restarting().apply(&conn);
+            bail!("Iroh endpoint is shutting down");
+        }
+        pool.insert(
+            target,
+            PooledConn {
+                connection: conn.clone(),
+                path: path_rx.clone(),
+                watcher,
+            },
+        );
+    }
+
+    let (send, recv) = tokio::select! {
+        biased;
+        () = shutdown.wait() => {
+            drop(conn);
+            bail!("Iroh endpoint is shutting down");
+        }
+        opened = timeout(river_pilot_net::endpoint::STEP_DEADLINE, conn.open_bi()) => {
+            opened
+                .map_err(|_| anyhow!(
+                    "timed out after {}s opening river-pilot/ssh/1 stream to {}",
+                    river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
+                    target.fmt_short()
+                ))?
+                .with_context(|| format!("opening river-pilot/ssh/1 stream to {}", target.fmt_short()))?
+        }
+    };
+    drop(conn);
+    Ok(OpenedSshStream {
+        send,
+        recv,
+        path: path_rx.borrow().clone(),
+        shutdown,
+        _unpooled_conn: None,
+        _guard: in_flight,
+    })
+}
+
+/// Opens a one-shot unpooled `river-pilot/ssh/1` stream for `host_iroh_probe` and
+/// `host_iroh_reach` verification without inserting into `ActiveEndpoint::pool`
+/// or `dialing`. Closes the QUIC connection when the returned stream drops.
+pub async fn open_ssh_stream_unpooled(
+    target: EndpointId,
+    hint_relays: &[RelayUrl],
+    hint_addrs: &[SocketAddr],
+) -> Result<OpenedSshStream> {
+    let active = active_endpoint_for_ssh().await?;
+    let in_flight = InFlightGuard::enter(&active);
+    let mut shutdown = active.shutdown_signal();
+    if shutdown.is_triggered() {
+        bail!("Iroh endpoint is shutting down");
+    }
+    let dialer = active
+        .dialer
+        .lock()
+        .clone()
+        .context("Iroh endpoint is shutting down")?;
+
+    let mut addr = EndpointAddr::new(target);
+    for relay in hint_relays {
+        addr = addr.with_relay_url(relay.clone());
+    }
+    for ip in hint_addrs {
+        addr = addr.with_ip_addr(*ip);
+    }
+
+    let conn = tokio::select! {
+        biased;
+        () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
+        connected = timeout(
+            river_pilot_net::endpoint::STEP_DEADLINE,
+            dialer.connect(addr, crate::ssh_iroh::ALPN),
+        ) => {
+            connected
+                .map_err(|_| anyhow!(
+                    "timed out after {}s dialing {} over river-pilot/ssh/1",
+                    river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
+                    target.fmt_short()
+                ))??
+        }
+    };
+    drop(dialer);
+
+    let conn = CloseOnDrop(conn);
+    if shutdown.is_triggered() {
+        bail!("Iroh endpoint is shutting down");
+    }
+    let path = river_pilot_net::paths::current(&conn.0);
+    let (send, recv) = tokio::select! {
+        biased;
+        () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
+        opened = timeout(river_pilot_net::endpoint::STEP_DEADLINE, conn.0.open_bi()) => {
+            opened
+                .map_err(|_| anyhow!(
+                    "timed out after {}s opening river-pilot/ssh/1 stream to {}",
+                    river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
+                    target.fmt_short()
+                ))?
+                .with_context(|| format!("opening river-pilot/ssh/1 stream to {}", target.fmt_short()))?
+        }
+    };
+    Ok(OpenedSshStream {
+        send,
+        recv,
+        path,
+        shutdown,
+        _unpooled_conn: Some(conn),
+        _guard: in_flight,
+    })
+}
+
+/// The endpoint's state, for tests. Never exposes a superseded revision's
+/// stale `Ready` or `Failed` state while a newer `want()` is pending.
+#[cfg(test)]
+pub(crate) fn state() -> EndpointState {
+    snapshot().0
+}
+
+/// Returns `(endpoint_id, reach)` only while the endpoint is `Ready` for the
+/// current wanted settings revision AND serving phones (never while a restart
+/// or shutdown is pending or while only host links use the endpoint).
+pub(crate) fn ready_for_pairing() -> Option<(String, Reach)> {
+    let slot = CONTROL.state.lock();
+    let wanted = CONTROL.wanted.borrow();
+    if slot.revision != wanted.revision
+        || !slot.phones_serving
+        || !wanted.needs.as_ref().is_some_and(|n| n.phones)
+    {
+        return None;
+    }
+    let EndpointState::Ready { id, .. } = &slot.state else {
+        return None;
+    };
+    Some((id.clone(), CONTROL.reach.borrow().clone()))
+}
+
+/// Clears the endpoint's relays, lookup, and direct addresses from `reach`
+/// (preserving `wss` and `fallback`, which belong to the `wss://` path and
+/// rollback state).
+fn clear_reach() {
+    CONTROL.reach.send_if_modified(|reach| {
+        let changed = !reach.relays.is_empty() || reach.lookup != "none" || !reach.addrs.is_empty();
+        reach.relays.clear();
+        reach.lookup = "none".into();
+        reach.addrs.clear();
+        changed
+    });
+}
+
+/// The offer for the `wss://` welcome, while the endpoint serves.
+pub(crate) fn offer() -> Option<IrohOffer> {
+    CONTROL.offer.borrow().clone()
+}
+
+/// What a welcome tells phones now.
+pub(crate) fn reach() -> Reach {
+    CONTROL.reach.borrow().clone()
+}
+
+/// Tells phones on Iroh, as each is welcomed, where a build of this
+/// computer from before Iroh would serve `wss://` after a rollback.
+pub(crate) fn set_fallback(fallback: Option<river_pilot_relay_protocol::phone::WssDetails>) {
+    CONTROL.reach.send_if_modified(|reach| {
+        let changed = reach.fallback != fallback;
+        reach.fallback = fallback;
+        changed
+    });
+}
+
+/// Tells phones on Iroh where the `wss://` path is, while it is served.
+pub(crate) fn set_wss(wss: Option<river_pilot_relay_protocol::phone::WssDetails>) {
+    CONTROL.reach.send_if_modified(|reach| {
+        let changed = reach.wss != wss;
+        reach.wss = wss;
+        changed
+    });
+}
+
+/// Closes the endpoint with `close`, if one runs or is starting, and keeps it
+/// down until [`resume`] is called with the returned [`HaltToken`]. Waits
+/// until it is down, at most `wait` when one is given.
+pub(crate) async fn halt(close: Close, wait: Option<Duration>) -> HaltToken {
+    let mut generation = 0;
+    CONTROL.halt.send_modify(|state| {
+        state.generation = state.generation.wrapping_add(1);
+        state.close = Some(close);
+        generation = state.generation;
+    });
+    let mut down = CONTROL.down.subscribe();
+    let settled = down.wait_for(|active| *active == 0);
+    match wait {
+        Some(wait) => drop(timeout(wait, settled).await),
+        None => drop(settled.await),
+    }
+    HaltToken(generation)
+}
+
+/// Records whether `river_pilot_net::log_filter::duplicate_key()` was still set at
+/// the instant `resume()` ran; for tests verifying reset clears the flag
+/// before resuming the endpoint.
+#[cfg(test)]
+pub(crate) static DUPLICATE_KEY_AT_RESUME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Lets the endpoint start again after [`halt`], only if no newer [`halt`]
+/// has superseded `token`.
+pub(crate) fn resume(token: HaltToken) {
+    #[cfg(test)]
+    DUPLICATE_KEY_AT_RESUME.store(
+        river_pilot_net::log_filter::duplicate_key(),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    CONTROL.halt.send_if_modified(|state| {
+        if state.generation == token.0 && state.close.is_some() {
+            state.close = None;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+/// Runs the unified Iroh endpoint for the life of the process: none while
+/// phones are off and no host link needs it, one otherwise.
+pub(crate) async fn supervise(core: Core) {
+    let mut wanted = CONTROL.wanted.subscribe();
+    let mut halt = CONTROL.halt.subscribe();
+    loop {
+        let wanted_now = wanted.borrow_and_update().clone();
+        let halt_state = halt.borrow_and_update().clone();
+        let Some(needs) = wanted_now
+            .needs
+            .clone()
+            .filter(|_| halt_state.close.is_none())
+        else {
+            set_state_at(&core, wanted_now.revision, false, EndpointState::Off);
+            tokio::select! {
+                changed = wanted.changed() => if changed.is_err() { return },
+                changed = halt.changed() => if changed.is_err() { return },
+            }
+            continue;
+        };
+        let rev = wanted_now.revision;
+        let started_generation = halt_state.generation;
+        // Increment active count BEFORE start() so a halt() arriving mid-start()
+        // waits until the in-flight bind finishes and shuts down. Dropping this
+        // guard clears `offer`, tears down `active`, and decrements the count
+        // atomically inside `CONTROL.down`, even if `supervise` is aborted
+        // mid-start or mid-serve.
+        struct MarkDownOnDrop;
+        impl Drop for MarkDownOnDrop {
+            fn drop(&mut self) {
+                if let Some(active) = CONTROL.active.lock().take() {
+                    active.begin_shutdown();
+                }
+                CONTROL.offer.send_replace(None);
+                CONTROL.active_port.store(0, Ordering::Release);
+                CONTROL
+                    .down
+                    .send_modify(|active| *active = active.saturating_sub(1));
+            }
+        }
+        CONTROL.down.send_modify(|active| *active += 1);
+        let mark_down = MarkDownOnDrop;
+        // Re-check halt after clearing `down` so a halt racing the transition
+        // never loads or binds a stale key.
+        let after_down = halt.borrow_and_update().clone();
+        if after_down.generation != started_generation || after_down.close.is_some() {
+            continue;
+        }
+        mark_starting(&core, needs.phones);
+        let endpoint = match start(&core, &needs, rev).await {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                CONTROL.active_port.store(0, Ordering::Release);
+                let current_halt = halt.borrow_and_update().clone();
+                if current_halt.generation != started_generation || current_halt.close.is_some() {
+                    continue;
+                }
+                if wanted.borrow_and_update().revision != rev {
+                    continue;
+                }
+                let port_in_use = in_use(&error);
+                let error = format!("{error:#}");
+                warn!(
+                    port = needs.settings.port,
+                    %error,
+                    "Iroh endpoint failed to start"
+                );
+                set_state_at(
+                    &core,
+                    rev,
+                    needs.phones,
+                    EndpointState::Failed {
+                        port: needs.settings.port,
+                        error,
+                        port_in_use,
+                    },
+                );
+                drop(mark_down);
+                // No timer: it starts again once something changes.
+                tokio::select! {
+                    changed = wanted.changed() => if changed.is_err() { return },
+                    changed = halt.changed() => if changed.is_err() { return },
+                }
+                continue;
+            }
+        };
+        // If halted or reconfigured while `start()` ran, shut down the
+        // just-bound endpoint immediately without entering `serve()` or
+        // exposing `Ready`.
+        let current_halt = halt.borrow_and_update().clone();
+        let wanted_after_start = wanted.borrow_and_update().clone();
+        if current_halt.generation != started_generation
+            || current_halt.close.is_some()
+            || wanted_after_start.revision != rev
+        {
+            let close = current_halt.close.unwrap_or_else(Close::restarting);
+            if let Some(active) = begin_shutdown(&core) {
+                active.wait_in_flight(crate::phone_server::DRAIN).await;
+            }
+            endpoint.shut(close).await;
+            continue;
+        }
+        let effective = wanted_after_start.needs.unwrap_or(needs);
+        let close = serve(
+            &core,
+            &endpoint,
+            effective,
+            rev,
+            &mut wanted,
+            &mut halt,
+            started_generation,
+        )
+        .await;
+        // Immediately drop out of `Ready`, clear stale offer/reach, and drain
+        // the outbound dialer + warm SSH pool BEFORE awaiting
+        // `endpoint.shut(close).await`, so no caller observes a dying endpoint
+        // and no pooled connection keeps the UDP port bound past `shut`.
+        let drained = begin_shutdown(&core);
+        if let Some(active) = drained {
+            active.wait_in_flight(crate::phone_server::DRAIN).await;
+        }
+        #[cfg(test)]
+        {
+            let core_key = Arc::as_ptr(&core.state) as usize;
+            let gate = SHUT_GATE.lock().remove(&core_key);
+            if let Some((reached, go)) = gate {
+                reached.notify_one();
+                go.notified().await;
+            }
+        }
+        // Returns once its sockets are closed, so the next start can bind
+        // the same port at once.
+        endpoint.shut(close).await;
+        drop(mark_down);
+    }
+}
+
+/// Resets process-global endpoint control state and test hooks between
+/// in-process tests, unblocking any parked test gate first.
+#[cfg(test)]
+pub(crate) fn reset_for_test() {
+    for gate in [&CALL_GATE, &PUSH_GATE, &START_GATE] {
+        if let Some((_, resume)) = gate.lock().take() {
+            resume.notify_waiters();
+        }
+    }
+    for (_, (_, go)) in SHUT_GATE.lock().drain() {
+        go.notify_waiters();
+    }
+    CALLS_STARTED.store(0, Ordering::SeqCst);
+    CALLS_SKIPPED.store(0, Ordering::SeqCst);
+    CALLS_FAILED.store(0, Ordering::SeqCst);
+    ANSWERS_DROPPED.store(0, Ordering::SeqCst);
+    DIRECT_ONLY.store(false, Ordering::SeqCst);
+    DUPLICATE_KEY_AT_RESUME.store(false, Ordering::SeqCst);
+    *TEST_RELAY_ROOT.lock() = None;
+    CONTROL.probe_leases.store(0, Ordering::SeqCst);
+    if let Some(active) = CONTROL.active.lock().take() {
+        active.begin_shutdown();
+    }
+
+    {
+        let mut slot = CONTROL.state.lock();
+        CONTROL.wanted.send_replace(Wanted::default());
+        CONTROL.active_port.store(0, Ordering::Release);
+        *slot = EndpointSnapshot::default();
+        CONTROL
+            .host_state
+            .send_replace(HostEndpointStatus::default());
+        CONTROL.reach.send_replace(Reach::default());
+        CONTROL.offer.send_replace(None);
+    }
+    CONTROL.halt.send_modify(|state| {
+        state.generation = state.generation.wrapping_add(1);
+        state.close = None;
+    });
+    #[cfg(target_os = "linux")]
+    {
+        STATES.send_replace(EndpointState::Off);
+        PORT_MAPPING.send_replace(None);
+    }
+}
+
+/// Takes the endpoint's direct addresses into what phones are told: true
+/// when they changed, so connected phones hear the new ones.
+pub(crate) fn note_addrs(reach: &mut Reach, direct: &[String]) -> bool {
+    if reach.addrs == direct {
+        return false;
+    }
+    reach.addrs = direct.to_vec();
+    true
+}
+
+/// Holds each call from a phone before it starts, for a test of what may
+/// still start once its phone is gone.
+#[cfg(test)]
+pub(crate) static CALL_GATE: parking_lot::Mutex<
+    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+> = parking_lot::Mutex::new(None);
+/// Holds the push of new settings to connected phones before it starts,
+/// for a test of a halt (a reset, say) that comes while phones are told.
+#[cfg(test)]
+pub(crate) static PUSH_GATE: parking_lot::Mutex<
+    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+> = parking_lot::Mutex::new(None);
+#[cfg(test)]
+type Gate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+/// Holds `supervise` right before `endpoint.shut(close).await` (keyed by
+/// `Arc::as_ptr(&core.state) as usize` so concurrent tests never collide), for
+/// testing that state and pairing hints leave `Ready` before `shut()` runs.
+#[cfg(test)]
+pub(crate) static SHUT_GATE: LazyLock<parking_lot::Mutex<std::collections::HashMap<usize, Gate>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+/// Holds `start()` right after loading the key from disk, before binding
+/// the endpoint, for a test of `phone_reset` arriving mid-start.
+#[cfg(test)]
+pub(crate) static START_GATE: parking_lot::Mutex<
+    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+> = parking_lot::Mutex::new(None);
+/// Calls from phones that started, and that did not as their phone was gone.
+#[cfg(test)]
+pub(crate) static CALLS_STARTED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static CALLS_SKIPPED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// Calls from phones whose answer was an error.
+#[cfg(test)]
+pub(crate) static CALLS_FAILED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// Answers dropped because their phone's session had ended.
+#[cfg(test)]
+pub(crate) static ANSWERS_DROPPED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Builds every endpoint with no relay and no lookup, whatever the settings
+/// say, so a test of settings that name n0's never reaches them.
+#[cfg(test)]
+pub(crate) static DIRECT_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A test relay's certificate (DER), trusted beside the public roots, for
+/// the network-namespace tests' own relay.
+#[cfg(test)]
+pub(crate) static TEST_RELAY_ROOT: parking_lot::Mutex<Option<Vec<u8>>> =
+    parking_lot::Mutex::new(None);
+
+/// Binds the unified endpoint for `needs` at `revision`, with this daemon's
+/// key, registering `river-pilot/phone/1` ONLY when `needs.phones` and
+/// `river-pilot/ssh/1` ONLY when `needs.ssh_inbound`.
+async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endpoint> {
+    let settings = &needs.settings;
+    #[cfg(test)]
+    let direct;
+    #[cfg(test)]
+    let effective = if DIRECT_ONLY.load(Ordering::SeqCst) {
+        direct = Connections {
+            relays: river_pilot_net::settings::Relays::None,
+            lookup: Some(Lookup::None),
+            ..settings.clone()
+        };
+        &direct
+    } else {
+        settings
+    };
+    #[cfg(not(test))]
+    let effective = settings;
+    let root = core.state.root.clone();
+    let this_host = core.state.store.lock().host.clone();
+    let key =
+        tokio::task::spawn_blocking(move || crate::iroh_key::load_or_create(&root, &this_host))
+            .await
+            .context("joining the connection key")??;
+    let secret_key = SecretKey::from_bytes(key.bytes());
+    drop(key);
+    #[cfg(test)]
+    {
+        let gate = START_GATE.lock().take();
+        if let Some((reached, go)) = gate {
+            reached.notify_one();
+            go.notified().await;
+        }
+    }
+    let mut options = Options::new(effective.clone(), secret_key);
+    if needs.phones {
+        let host = crate::phones::host_info(core);
+        {
+            let _slot = CONTROL.state.lock();
+            if CONTROL.wanted.borrow().revision == revision {
+                CONTROL.reach.send_modify(|reach| {
+                    reach.relays = relays_of(effective);
+                    reach.lookup = lookup_of(effective);
+                    reach.addrs.clear();
+                });
+            }
+        }
+        let protocol = PhoneProtocol::new(
+            core.clone(),
+            crate::phones::offers(),
+            crate::phones::transports(),
+            crate::phones::lines(),
+            host.clone(),
+            CONTROL.reach.subscribe(),
+            Arc::new(Served {
+                core: core.clone(),
+                feed: core.state.phone_feed.clone(),
+                host,
+            }),
+        );
+        options = options.protocol(protocol);
+    }
+    if needs.ssh_inbound {
+        let ssh_protocol = SshProtocol::new(crate::ssh_iroh::allowed(), crate::ssh_iroh::lines());
+        options = options.protocol(ssh_protocol);
+    }
+    #[cfg(test)]
+    let options = match TEST_RELAY_ROOT.lock().clone() {
+        Some(root) => options.trust_test_root(root),
+        None => options,
+    };
+    let endpoint = Endpoint::bind(options).await?;
+    {
+        let _slot = CONTROL.state.lock();
+        if CONTROL.wanted.borrow().revision == revision {
+            CONTROL
+                .active_port
+                .store(endpoint.port(), Ordering::Release);
+        }
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    PORT_MAPPING.send_replace(Some(endpoint.maps_router_port()));
+    // Only persist a freshly picked port into `connections.toml` when phones
+    // are on, so host-link-only usage leaves fresh installs without
+    // `connections.toml` untouched.
+    if needs.phones
+        && let Some(port) = settings.port_to_save(endpoint.port())
+        && CONTROL.wanted.borrow().revision == revision
+    {
+        // The first start's pick, kept from now on: only while the saved
+        // settings still match this `start()`'s `port = 0` settings, so an
+        // obsolete start never writes its port into a newer `port = 0`
+        // reconfigure.
+        if let Err(error) = crate::config::patch_where(
+            core,
+            serde_json::json!({"connections": {"port": port}}),
+            |config| config.connections.as_ref() == Some(settings),
+        )
+        .await
+        {
+            warn!(port, error = %format!("{error:#}"), "saving the phones' port");
+        }
+    }
+    Ok(endpoint)
+}
+
+/// Handles a `wanted` change observed while serving `needs` at `revision`:
+/// returns `None` when `now` is still the same revision (e.g. saving the
+/// picked port or toggling `ssh_outbound` while already serving), or
+/// `Some(close)` after pushing `DaemonControl::Settings` to connected phones
+/// when `relays`/`lookup` changed.
+async fn handle_wanted_change(
+    now: Wanted,
+    revision: u64,
+    needs: &mut EndpointNeeds,
+    direct_addrs: impl FnOnce() -> Vec<String>,
+    halt: &mut watch::Receiver<HaltState>,
+    started_generation: u64,
+) -> Option<Close> {
+    let Some(now_needs) = now.needs else {
+        return Some(if needs.phones {
+            Close::new(
+                CloseCode::PHONES_OFF,
+                "Phones were turned off on this River Pilot",
+            )
+        } else {
+            Close::restarting()
+        });
+    };
+    // Same revision (e.g. picked port saved, or ssh_outbound toggled while
+    // already serving): keep the running endpoint as is.
+    if now.revision == revision {
+        *needs = now_needs;
+        return None;
+    }
+    // Phones turning off while host links keep the endpoint running: tell
+    // connected phones PHONES_OFF (4004) explicitly, then restart the
+    // endpoint without `PhoneProtocol` so `river-pilot/ssh/1` peers see RESTARTING.
+    if needs.phones && !now_needs.phones {
+        crate::phones::lines().hang_up_all(&Close::new(
+            CloseCode::PHONES_OFF,
+            "Phones were turned off on this River Pilot",
+        ));
+        return Some(Close::restarting());
+    }
+    // Phones hear new relays or lookup before the switch, then come back to
+    // the new endpoint at once.
+    if needs.phones && now_needs.phones {
+        let (relays, lookup) = (
+            relays_of(&now_needs.settings),
+            lookup_of(&now_needs.settings),
+        );
+        if relays != relays_of(&needs.settings) || lookup != lookup_of(&needs.settings) {
+            let told = river_pilot_relay_protocol::phone::DaemonControl::Settings {
+                relays,
+                lookup,
+                addrs: direct_addrs(),
+            };
+            let push = async {
+                #[cfg(test)]
+                {
+                    let gate = PUSH_GATE.lock().clone();
+                    if let Some((reached, resume)) = gate {
+                        reached.notify_one();
+                        resume.notified().await;
+                    }
+                }
+                crate::phones::lines()
+                    .tell_all_then_close(&told, &Close::restarting())
+                    .await;
+            };
+            tokio::pin!(push);
+            // A halt while phones are told (a reset, an unpair of every phone)
+            // ends the wait and closes with its own reason: the phones still
+            // connected hear that, not a restart's.
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = halt.changed() => {
+                        let state = halt.borrow_and_update().clone();
+                        match changed {
+                            Ok(()) if state.close.is_some() || state.generation != started_generation => {
+                                return Some(state.close.unwrap_or_else(Close::restarting));
+                            }
+                            Ok(()) => {}
+                            Err(_) => return Some(Close::restarting()),
+                        }
+                    }
+                    () = &mut push => break,
+                }
+            }
+        }
+    }
+    // A halt that came as the push ended.
+    let state = halt.borrow_and_update().clone();
+    if state.close.is_some() || state.generation != started_generation {
+        return Some(state.close.unwrap_or_else(Close::restarting));
+    }
+    Some(Close::restarting())
+}
+
+/// Serves until the settings/protocols change, nothing needs the endpoint, or
+/// a halt arrives: returns what the endpoint closes with.
+async fn serve(
+    core: &Core,
+    endpoint: &Endpoint,
+    mut needs: EndpointNeeds,
+    revision: u64,
+    wanted: &mut watch::Receiver<Wanted>,
+    halt: &mut watch::Receiver<HaltState>,
+    started_generation: u64,
+) -> Close {
+    let id = endpoint.id().to_string();
+    let port = endpoint.port();
+    let missing: Vec<String> = endpoint
+        .missing_sockets()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    *CONTROL.active.lock() = Some(ActiveEndpoint::new(core.clone(), endpoint.dialer()));
+    let mut addrs = endpoint.addr_changes();
+    let mut relay_status = endpoint.relay_status();
+    let mut reports = endpoint.net_report();
+    let (mut relays_followed, mut reports_followed) = (true, true);
+    // Said once, as the endpoint first becomes ready: from then on a phone
+    // can pair (`phones::pair` takes `Ready`) or a host link can dial.
+    let mut announced = false;
+    loop {
+        let pending = {
+            let current = wanted.borrow();
+            (current.revision != revision).then(|| current.clone())
+        };
+        if let Some(now) = pending {
+            let _ = wanted.borrow_and_update();
+            if let Some(close) = handle_wanted_change(
+                now,
+                revision,
+                &mut needs,
+                || addrs.get().ip_addrs().map(ToString::to_string).collect(),
+                halt,
+                started_generation,
+            )
+            .await
+            {
+                return close;
+            }
+        }
+        let addr = addrs.get();
+        let relays = relay_states(&relay_status.get());
+        let network = network_of(reports.get().as_ref());
+        let direct: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
+        let home_relay = addr.relay_urls().next().map(ToString::to_string);
+        let published = publish_ready(
+            core,
+            revision,
+            needs.phones,
+            needs.uses_ssh(),
+            &id,
+            direct,
+            EndpointState::Ready {
+                id: id.clone(),
+                port,
+                home_relay,
+                addrs: addr.ip_addrs().map(ToString::to_string).collect(),
+                missing: missing.clone(),
+                relays,
+                network,
+            },
+        );
+        if !announced && published {
+            if needs.phones {
+                info!(id = %endpoint.id().fmt_short(), port, "phones may connect over Iroh");
+            } else {
+                info!(
+                    id = %endpoint.id().fmt_short(),
+                    port,
+                    ssh_inbound = needs.ssh_inbound,
+                    ssh_outbound = needs.ssh_outbound,
+                    "host links Iroh endpoint ready"
+                );
+            }
+            if needs.uses_ssh() {
+                crate::peers::heal_iroh_fallbacks(core);
+            }
+            announced = true;
+        }
+        // Every arm is a change iroh reports: no timer reads them.
+        tokio::select! {
+            updated = addrs.updated() => {
+                if updated.is_err() {
+                    return Close::restarting();
+                }
+            }
+            // These end only once the endpoint is dropped; till then each
+            // change is read.
+            updated = relay_status.updated(), if relays_followed => {
+                relays_followed = updated.is_ok();
+            }
+            updated = reports.updated(), if reports_followed => {
+                reports_followed = updated.is_ok();
+            }
+            changed = halt.changed() => {
+                let state = halt.borrow_and_update().clone();
+                match changed {
+                    Ok(()) if state.close.is_some() || state.generation != started_generation => {
+                        return state.close.unwrap_or_else(Close::restarting);
+                    }
+                    Ok(()) => {}
+                    Err(_) => return Close::restarting(),
+                }
+            }
+            changed = wanted.changed() => {
+                if changed.is_err() {
+                    return Close::restarting();
+                }
+                let now = wanted.borrow_and_update().clone();
+                if let Some(close) = handle_wanted_change(
+                    now,
+                    revision,
+                    &mut needs,
+                    || addrs.get().ip_addrs().map(ToString::to_string).collect(),
+                    halt,
+                    started_generation,
+                )
+                .await
+                {
+                    return close;
+                }
+            }
+        }
+    }
+}
+
+/// The relay URLs `settings` use, as phones are told them.
+fn relays_of(settings: &Connections) -> Vec<String> {
+    settings
+        .relays
+        .urls()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+/// The lookup `settings` use, as phones are told it.
+fn lookup_of(settings: &Connections) -> String {
+    match settings.lookup() {
+        Lookup::Public => "public".into(),
+        Lookup::None => "none".into(),
+        Lookup::Custom(url) => url.to_string(),
+    }
+}
+
+fn publish_offer(id: &str) {
+    let reach = CONTROL.reach.borrow().clone();
+    let offer = IrohOffer {
+        endpoint: id.to_owned(),
+        relays: reach.relays,
+        lookup: reach.lookup,
+        addrs: reach.addrs,
+    };
+    CONTROL.offer.send_if_modified(|current| {
+        let changed = current.as_ref() != Some(&offer);
+        *current = Some(offer);
+        changed
+    });
+}
+
+/// Atomically tears down the active outbound dialer/pool, clears
+/// `offer`/`reach`, resets `active_port`, and moves `CONTROL.state` out of
+/// `Ready`/`Failed` to `Starting` before `endpoint.shut(close).await` (under
+/// `CONTROL.state` lock).
+fn begin_shutdown(core: &Core) -> Option<Arc<ActiveEndpoint>> {
+    let active = CONTROL.active.lock().take();
+    if let Some(active) = &active {
+        active.begin_shutdown();
+    }
+    let (phones_changed, hosts_changed) = {
+        let mut current = CONTROL.state.lock();
+        let was_phones = current.phones_serving;
+        CONTROL.offer.send_replace(None);
+        clear_reach();
+        CONTROL.active_port.store(0, Ordering::Release);
+        let changed = if current.state == EndpointState::Starting {
+            false
+        } else {
+            #[cfg(all(test, target_os = "linux"))]
+            if was_phones {
+                STATES.send_replace(EndpointState::Starting);
+            }
+            current.state = EndpointState::Starting;
+            CONTROL
+                .host_state
+                .send_replace(HostEndpointStatus::from_endpoint_state(&current.state));
+            true
+        };
+        (changed && was_phones, changed)
+    };
+    if phones_changed {
+        crate::phones::changed(core);
+    }
+    if hosts_changed {
+        crate::peers::emit_hosts(core);
+    }
+    active
+}
+
+/// Atomically publishes `reach` direct addresses, the `wss://` `offer` (only
+/// when `phones_serving`), and `EndpointState::Ready` under `CONTROL.state`
+/// only if `revision` is still the current `CONTROL.wanted` revision. Returns
+/// `true` when published.
+fn publish_ready(
+    core: &Core,
+    revision: u64,
+    phones_serving: bool,
+    uses_ssh: bool,
+    id: &str,
+    direct: Vec<String>,
+    state: EndpointState,
+) -> bool {
+    let (published, phones_changed, hosts_changed) = {
+        let mut current = CONTROL.state.lock();
+        if CONTROL.wanted.borrow().revision != revision {
+            return false;
+        }
+        let was_phones = current.phones_serving;
+        if phones_serving {
+            CONTROL
+                .reach
+                .send_if_modified(|reach| note_addrs(reach, &direct));
+            publish_offer(id);
+        } else {
+            CONTROL.offer.send_replace(None);
+            clear_reach();
+        }
+        let changed = if current.revision == revision
+            && current.phones_serving == phones_serving
+            && current.state == state
+        {
+            false
+        } else {
+            #[cfg(all(test, target_os = "linux"))]
+            if phones_serving {
+                STATES.send_replace(state.clone());
+            } else if was_phones {
+                STATES.send_replace(EndpointState::Off);
+            }
+            current.revision = revision;
+            current.phones_serving = phones_serving;
+            current.state = state;
+            CONTROL
+                .host_state
+                .send_replace(HostEndpointStatus::from_endpoint_state(&current.state));
+            true
+        };
+        (
+            true,
+            changed && (phones_serving || was_phones),
+            changed && uses_ssh,
+        )
+    };
+    if phones_changed {
+        crate::phones::changed(core);
+    }
+    if hosts_changed {
+        crate::peers::emit_hosts(core);
+    }
+    published
+}
+
+/// Transitions `CONTROL.state` to `Starting` without advancing the applied
+/// revision, used while starting an endpoint.
+fn mark_starting(core: &Core, phones_starting: bool) {
+    let phones_changed = {
+        let mut current = CONTROL.state.lock();
+        let was_phones = current.phones_serving;
+        if current.state == EndpointState::Starting {
+            false
+        } else {
+            #[cfg(all(test, target_os = "linux"))]
+            if phones_starting || was_phones {
+                STATES.send_replace(EndpointState::Starting);
+            }
+            current.state = EndpointState::Starting;
+            CONTROL
+                .host_state
+                .send_replace(HostEndpointStatus::from_endpoint_state(&current.state));
+            phones_starting || was_phones
+        }
+    };
+    if phones_changed {
+        crate::phones::changed(core);
+    }
+}
+
+/// Records `state` as the outcome of `revision`, ignoring stale updates from
+/// an earlier revision superseded by a newer [`want`].
+fn set_state_at(core: &Core, revision: u64, phones_serving: bool, state: EndpointState) {
+    let (phones_changed, hosts_changed) = {
+        let mut current = CONTROL.state.lock();
+        let wanted = CONTROL.wanted.borrow();
+        if wanted.revision != revision {
+            return;
+        }
+        let want_phones = wanted.needs.as_ref().is_some_and(|n| n.phones);
+        let was_phones = current.phones_serving;
+        let changed = if current.revision == revision
+            && current.phones_serving == phones_serving
+            && current.state == state
+        {
+            false
+        } else {
+            #[cfg(all(test, target_os = "linux"))]
+            if phones_serving || was_phones || want_phones || state == EndpointState::Off {
+                STATES.send_replace(if phones_serving {
+                    state.clone()
+                } else {
+                    EndpointState::Off
+                });
+            }
+            current.revision = revision;
+            current.phones_serving = phones_serving;
+            current.state = state;
+            CONTROL
+                .host_state
+                .send_replace(HostEndpointStatus::from_endpoint_state(&current.state));
+            true
+        };
+        (
+            changed && (phones_serving || was_phones || want_phones),
+            changed,
+        )
+    };
+    if phones_changed {
+        crate::phones::changed(core);
+    }
+    if hosts_changed {
+        crate::peers::emit_hosts(core);
+    }
+}
+
+/// Whether `error` says the port is taken.
+fn in_use(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
+            || cause.to_string().to_ascii_lowercase().contains("in use")
+    })
+}
+
+/// Serves welcomed phones: the calls and feed the `wss://` path serves.
+struct Served {
+    core: Core,
+    feed: Arc<Feed>,
+    host: HostInfo,
+}
+
+impl Sessions for Served {
+    fn serve(
+        &self,
+        session: PhoneSession,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        Box::pin(serve_session(
+            self.core.clone(),
+            self.feed.clone(),
+            self.host.clone(),
+            session,
+        ))
+    }
+}
+
+/// Serves one welcomed phone until its connection ends, it falls behind,
+/// or it stops taking frames. Its frames are read by one task, so a frame
+/// is never cut short; what goes to the phone is queued, as on `wss://`.
+async fn serve_session(core: Core, feed: Arc<Feed>, host: HostInfo, mut session: PhoneSession) {
+    let device = session.phone.id.clone();
+    let connection = session.connection.clone();
+    let quic = connection.connection().clone();
+    let sender = session.sender();
+    let (tx, mut rx) = mpsc::channel::<String>(crate::phone_server::QUEUE);
+    let subscription = {
+        let (core, feed, tx, host) = (core.clone(), feed.clone(), tx.clone(), host.id.clone());
+        tokio::task::spawn_blocking(move || feed.subscribe(&core.state.store.lock(), tx, host))
+            .await
+            .map_err(|error| anyhow!(error))
+            .and_then(|subscribed| subscribed)
+    };
+    let subscription = match subscription {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            warn!(error = %format!("{error:#}"), "joining a phone to the feed");
+            connection.close(&Close::new(CloseCode::RETRY, "retry"));
+            return;
+        }
+    };
+    subscription.watch(true);
+    crate::phones::changed(&core);
+    let hosts = RelayToClient::Hosts {
+        hosts: vec![host.clone()],
+    };
+    let sent = match serde_json::to_string(&hosts) {
+        Ok(text) => sender.send(&text).await,
+        Err(error) => Err(error.into()),
+    };
+    if sent.is_err() {
+        drop(subscription);
+        return;
+    }
+    let unpairer = session.unpairer();
+    let reader = {
+        let (core, tx, device, own, quic) = (
+            core.clone(),
+            tx.clone(),
+            device.clone(),
+            host.id.clone(),
+            quic.clone(),
+        );
+        async move {
+            loop {
+                match session.next().await {
+                    Ok(Some(frame)) => call(&core, &frame, &device, &own, &quic, &tx, &unpairer),
+                    Ok(None) => return None,
+                    Err(error) => {
+                        debug!(error = %format!("{error:#}"), "a phone's frame could not be read");
+                        return Some(Close::new(
+                            CloseCode::new(0),
+                            "a frame from the phone could not be read",
+                        ));
+                    }
+                }
+            }
+        }
+    };
+    tokio::pin!(reader);
+    drop(tx);
+    let ended = loop {
+        tokio::select! {
+            biased;
+            _ = quic.closed() => break None,
+            () = subscription.overflowed() => {
+                break Some(Close::new(CloseCode::RESYNC, "River Pilot fell behind; reconnect to resync"));
+            }
+            outcome = &mut reader => break outcome,
+            outbound = rx.recv() => {
+                let Some(text) = outbound else { break None };
+                match timeout(crate::phone_server::SEND_TIMEOUT, sender.send(&text)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => break None,
+                    Err(_) => {
+                        break Some(Close::new(CloseCode::RESYNC, "the phone stopped taking frames"));
+                    }
+                }
+            }
+        }
+    };
+    drop(subscription);
+    if let Some(close) = ended {
+        connection.close(&close);
+    }
+}
+
+/// Answers one call frame, on the core's runtime. A connection already
+/// closed, a revoked phone's among them, starts no more calls, queued ones
+/// included; a call that has started runs to its end. The connection is not
+/// held during the answer, which goes back through the session loop, so a
+/// call that outlives its session does not keep the endpoint's socket.
+fn call(
+    core: &Core,
+    frame: &[u8],
+    device: &str,
+    own: &str,
+    quic: &river_pilot_net::iroh::endpoint::Connection,
+    tx: &mpsc::Sender<String>,
+    unpairer: &crate::phone_iroh::Unpairer,
+) {
+    let ClientFrame::Call {
+        host,
+        id,
+        call,
+        args,
+    } = match serde_json::from_slice(frame) {
+        Ok(frame) => frame,
+        Err(error) => {
+            debug!(%error, "dropping an unreadable frame from a phone");
+            return;
+        }
+    };
+    if quic.close_reason().is_some() {
+        return;
+    }
+    let (core, tx, own, device, connection, unpairer) = (
+        core.clone(),
+        tx.clone(),
+        own.to_owned(),
+        device.to_owned(),
+        quic.weak_handle(),
+        unpairer.clone(),
+    );
+    core.runtime().clone().spawn(async move {
+        #[cfg(test)]
+        {
+            let gate = CALL_GATE.lock().clone();
+            if let Some((reached, resume)) = gate {
+                reached.notify_one();
+                resume.notified().await;
+            }
+        }
+        // Weak: a call that outlives its session must not keep the socket,
+        // and its answer goes back through the session loop, never this
+        // connection. Upgraded for this check alone, and let go before
+        // anything is awaited.
+        let closed = connection
+            .upgrade()
+            .is_none_or(|quic| quic.close_reason().is_some());
+        if closed {
+            #[cfg(test)]
+            CALLS_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        #[cfg(test)]
+        CALLS_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let answered = if host != own {
+            Err(anyhow!(
+                "This River Pilot is {own}; it does not serve host {host}"
+            ))
+        } else if call == "unpair" {
+            match unpairer.unpair().await {
+                Ok(unpaired) => {
+                    if unpaired {
+                        crate::phones::unpaired(&core, &device);
+                    }
+                    Ok(serde_json::Value::Object(Default::default()))
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            crate::remote_control::answer(&core, &call, args).await
+        };
+        let frame = match answered {
+            Ok(result) => RelayToClient::Result { host, id, result },
+            Err(error) => {
+                #[cfg(test)]
+                CALLS_FAILED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                debug!(%call, error = %format!("{error:#}"), "phone call failed");
+                RelayToClient::Error {
+                    host,
+                    id,
+                    error: crate::link::serve::as_told(crate::errors::refusal(&error), false),
+                }
+            }
+        };
+        match serde_json::to_string(&frame) {
+            Ok(text) => {
+                if tx.send(text).await.is_err() {
+                    #[cfg(test)]
+                    ANSWERS_DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    debug!(%call, "phone left before its answer was sent");
+                }
+            }
+            Err(error) => warn!(%call, %error, "encoding an answer for a phone"),
+        }
+    });
+}

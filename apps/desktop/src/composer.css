@@ -1,0 +1,182 @@
+/* The composer: a message box that grows with its text, the plan strip above
+   it, and file rows in the @ list. The line under it is in dock.css. */
+.composer textarea {
+  border: 0;
+  background: transparent;
+  width: 100%;
+  /* One line; `growWithText` sets the height from the text, up to the cap. */
+  min-height: calc(1.6em + 28px);
+  max-height: min(40vh, 320px);
+  overflow-y: auto;
+  resize: none;
+  padding: 14px;
+  font-size: var(--font-reading);
+  line-height: 1.6;
+  outline: none;
+}
+
+/* Share the editor's first line and let the preview size the box as it wraps. */
+.composer-input:has(.draft-suggestion) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.composer-input > .mention-input,
+.draft-suggestion {
+  grid-area: 1 / 1;
+}
+.draft-suggestion {
+  position: relative;
+  display: flex;
+  align-self: start;
+  align-items: baseline;
+  gap: 0.5em;
+  margin: 14px;
+  color: var(--muted);
+  font-size: var(--font-reading);
+  line-height: 1.6;
+  pointer-events: none;
+}
+.draft-suggestion[data-with-images] {
+  grid-row: 2;
+  /* The textarea already provided the padding below the chip. */
+  margin-top: -14px;
+}
+.draft-suggestion[data-on-empty-line] {
+  /* A draft ending in a newline already has space for the preview's first line. */
+  margin-top: calc(-14px - 1.6em);
+}
+.draft-suggestion > label {
+  min-width: 0;
+  pointer-events: auto;
+  cursor: text;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.draft-suggestion > button {
+  flex: none;
+  pointer-events: auto;
+  color: inherit;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 5px;
+  background: var(--surface);
+  font-size: 0.8em;
+  line-height: 1.4;
+}
+.draft-suggestion > button:is(:hover, :focus-visible) {
+  color: var(--text);
+}
+
+.plan-strip {
+  flex-shrink: 0;
+  width: calc(100% - 2 * var(--column-inset));
+  max-width: var(--column-width);
+  font-size: 12px;
+  color: var(--muted);
+  margin: 0 auto 6px;
+  padding: 6px 0;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+}
+.plan-strip-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 2px 12px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  text-align: left;
+}
+.plan-strip-heading:hover {
+  color: var(--text);
+}
+.plan-strip-heading strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.plan-strip-heading svg {
+  margin-left: auto;
+}
+.plan-tasks {
+  display: grid;
+  gap: 2px;
+  max-height: 168px;
+  margin: 0;
+  padding: 0 12px;
+  overflow-y: auto;
+  list-style: none;
+}
+.plan-tasks li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  color: var(--text);
+}
+.plan-tasks li > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plan-tasks li[data-state='completed'] {
+  color: var(--muted);
+}
+.plan-task-mark {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid var(--subtle);
+  border-radius: 50%;
+}
+li[data-state='in_progress'] > .plan-task-mark {
+  border: 1.5px solid var(--border);
+  border-top-color: var(--text);
+}
+li[data-state='completed'] > .plan-task-mark {
+  border: 0;
+  /* White on a dark ground, ink on a light one: the text's own colour. */
+  background: var(--text);
+  color: var(--canvas);
+}
+.plan-strip-step,
+.plan-strip-next {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plan-strip-step {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.plan-strip-next {
+  flex: 1 2 0;
+  min-width: 0;
+  text-align: right;
+  color: var(--subtle);
+}
+.plan-strip svg {
+  flex-shrink: 0;
+  color: var(--subtle);
+}
+
+.slash-completer .completer-heading {
+  padding: 5px 8px 2px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--subtle);
+  cursor: default;
+}
+.slash-completer li[data-kind='file'] strong {
+  font-family: var(--mono);
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}

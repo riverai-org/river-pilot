@@ -1,0 +1,7 @@
+<resources>
+    <string name="transcript_turn_error">This turn stopped with an error.</string>
+    <string name="transcript_error_actions">Error actions</string>
+    <string name="transcript_copy_error">Copy the error</string>
+    <string name="transcript_copying_error">Copying the full error…</string>
+    <string name="transcript_copy_error_failed">Couldn’t copy the full error. Try again.</string>
+</resources>

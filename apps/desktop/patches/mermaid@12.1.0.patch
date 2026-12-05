@@ -1,0 +1,12 @@
+diff --git a/dist/mermaid.core.mjs b/dist/mermaid.core.mjs
+index ce889a277d16748b608aa0f86b40db54b829dbe2..2fc82600560fe867f318eee75242ba3af510ddfe 100644
+--- a/dist/mermaid.core.mjs
++++ b/dist/mermaid.core.mjs
+@@ -1359,6 +1359,7 @@ var renderDiagram = /* @__PURE__ */ __name(async function(id38, text, svgContain
+   const diagramClassDefs = diag.renderer.getClasses?.(text, diag);
+   const rules = createUserStyles(config, diagramType, diagramClassDefs, idSelector);
+   const style1 = document.createElement("style");
++  style1.nonce = document.querySelector("style[nonce]")?.nonce ?? "";
+   style1.innerHTML = rules;
+   svg.insertBefore(style1, firstChild);
+   try {

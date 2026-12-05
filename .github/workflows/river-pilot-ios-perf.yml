@@ -1,0 +1,84 @@
+name: River Pilot iOS perf
+
+# Advisory: the hang scenario against a synthetic host of a heavy user's
+# shape, under xctrace. It runs by hand to measure a branch:
+#   gh workflow run river-pilot-ios-perf.yml --ref <branch>
+# It is never required: one run takes 15-25 minutes of a macOS runner.
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Seed of the synthetic host's store
+        default: "1"
+      runtime:
+        description: iOS simulator runtime, such as 26.5; empty for the newest the runner has
+        default: ""
+      events_per_minute:
+        description: Live events a minute while the scenario listens (p50 146, p90 429, p99 1112)
+        default: "429"
+
+permissions:
+  contents: read
+
+env:
+  # Whether this run saves the caches: a run on main, which a dispatch makes;
+  # other refs restore what it saved (scripts/test_cache_saves.py).
+  CACHE_SAVE: ${{ github.ref == 'refs/heads/main' }}
+
+concurrency:
+  group: river-pilot-ios-perf-${{ github.ref }}
+  cancel-in-progress: true
+
+# Action pins are full-length commit SHAs.
+jobs:
+  perf:
+    name: River Pilot iOS perf (advisory)
+    runs-on: macos-26
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/ios
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@59a558e8c538bf4a23bbffa19e5a278b703f2920 # 1.97.1
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Test the stall report
+        run: python3 scripts/perf-hangs-test.py
+
+      - name: Test the perf simulator choice
+        run: python3 scripts/perf-simulator-test.py
+
+      - uses: ./.github/actions/river-pilot-ios-sync-binding
+
+      - name: Hang scenario under xctrace
+        env:
+          RIVER_PILOT_IOS_DERIVED_DATA: ${{ runner.temp }}/river-pilot-ios-perf
+          RIVER_PILOT_IOS_PERF_OUT: ${{ runner.temp }}/river-pilot-ios-perf-out
+          RIVER_PILOT_IOS_PERF_SEED: ${{ inputs.seed }}
+          RIVER_PILOT_IOS_PERF_RUNTIME: ${{ inputs.runtime }}
+          RIVER_PILOT_IOS_PERF_EVENTS_PER_MINUTE: ${{ inputs.events_per_minute }}
+        run: scripts/ios-test.sh perf
+
+      - name: Show the stalls
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/river-pilot-ios-perf-out/hangs.md" ]]; then
+            cat "$RUNNER_TEMP/river-pilot-ios-perf-out/hangs.md" >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/river-pilot-ios-perf-out/hangs.md"
+          fi
+
+      - name: Upload the trace, the stalls and the table
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: river-pilot-ios-perf
+          path: ${{ runner.temp }}/river-pilot-ios-perf-out
+          if-no-files-found: warn
+          retention-days: 14

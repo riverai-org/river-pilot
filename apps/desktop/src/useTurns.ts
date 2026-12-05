@@ -1,0 +1,47 @@
+import { useContext, useEffect, useMemo, useSyncExternalStore } from 'react';
+import { DaemonCapabilities } from './hooks';
+import { hostInvoke } from './provisional';
+import { type Entry, rowsStore, useRows } from './rows';
+import type { TurnEntry } from './transcriptView';
+
+/** The daemon capability that answers `pull`, a turns read for any thread. */
+const PULL = 'pull';
+/** The newest rows a window reads to paint a thread: about a screen. */
+const TURN_ROWS = 20;
+
+/**
+ * `threadId`'s newest turns while `wanted`: held in the row store, read with
+ * `pull` again after every bootstrap, kept current by the tail, and dropped
+ * when no longer wanted. Undefined when not wanted or when the daemon does
+ * not answer `pull`. A read the daemon refuses, such as for a thread so new
+ * it has no turn rows yet, paints nothing: the item load, which reports its
+ * own failures, shows the thread as it would without turns.
+ */
+export function useTurns(threadId: string, wanted: boolean): TurnEntry[] | undefined {
+  const capabilities = useContext(DaemonCapabilities);
+  const reading = wanted && capabilities.includes(PULL);
+  const resets = useSyncExternalStore(rowsStore.subscribe, rowsStore.resets);
+  useEffect(() => {
+    if (!reading) return;
+    let held = true;
+    rowsStore.holdTurns(threadId);
+    hostInvoke<{ entries: Entry[] }>('pull', {
+      call: 'turns',
+      args: { threadId, limitRows: TURN_ROWS },
+    }).then(
+      (page) => {
+        if (held) rowsStore.apply({ entries: page.entries, through: 0 });
+      },
+      () => {},
+    );
+    return () => {
+      held = false;
+      rowsStore.releaseTurns(threadId);
+    };
+  }, [threadId, reading, resets]);
+  const rows = useRows((rows) => (reading ? rows.turns.get(threadId) : undefined));
+  return useMemo(
+    () => rows && [...rows].sort(([a], [b]) => a - b).flatMap(([, entries]) => entries),
+    [rows],
+  );
+}

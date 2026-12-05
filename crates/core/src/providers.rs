@@ -1,0 +1,2230 @@
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use parking_lot::{Mutex, RwLock};
+use river_pilot_harness::{
+    ChatClient, HttpClient, InteractionsClient, MessagesClient, ResponsesClient, RetryPolicy,
+    SessionAuth,
+    dialect::Dialect,
+    responses::{
+        Completion, EventSink, ModelEntry, Request, RequestError, SHARING_REQUIRED, TERMS_REQUIRED,
+    },
+    tools::BoxFuture,
+};
+use serde_json::{Value, json};
+use tokio::{sync::mpsc, time::timeout};
+use tracing::warn;
+
+use crate::{
+    app::{Core, State},
+    config::{Config, WindowOverride},
+    provider::{Api, Provider},
+};
+
+/// Why an account is or is not ready to authorize requests right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readiness {
+    /// Signed in and able to hand out tokens now.
+    Ready,
+    /// Not signed in.
+    SignedOut,
+    /// A browser or code sign-in is already in progress.
+    Pending,
+    /// Previously signed in, but the session expired or was refused.
+    RequiresReauth,
+    /// A previous sign-out could not finish removing saved credentials.
+    SigningOut,
+}
+
+/// A sign-in driver whose account a `session:` credential names.
+pub trait Account: SessionAuth {
+    /// Signed in and able to hand out tokens now.
+    fn ready(&self) -> bool;
+    /// Signed in, whether or not it must sign in again before its next
+    /// request: an account the user set up.
+    fn signed_in(&self) -> bool {
+        self.ready()
+    }
+    /// Why the account is or is not ready right now.
+    fn readiness(&self) -> Readiness {
+        if self.ready() {
+            Readiness::Ready
+        } else {
+            Readiness::SignedOut
+        }
+    }
+    /// Attempts one recovery refresh when a persisted session was marked as
+    /// requiring reauthentication (`explicit` when the user pressed Try again).
+    fn try_recover(&self, _explicit: bool) -> BoxFuture<'_, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+    /// What the account is called where the user signs in.
+    fn label(&self) -> String;
+    /// Whether `pinned` can pin this account: whether Tab suggestions
+    /// (`crate::next_message`) may use it. An account that cannot is never
+    /// offered for them.
+    fn pins(&self) -> bool {
+        false
+    }
+    /// A credential pinned to this account as it is now, and the identity
+    /// it was pinned to: the credential fails, never handing out another
+    /// account's, once the user signs out or into another account, and the
+    /// identity, compared again before a result is used, tells that apart.
+    /// Both are held in memory only, for one request. `None` for an account
+    /// that cannot pin, or is not signed in now.
+    fn pinned(self: Arc<Self>) -> Option<(Arc<dyn SessionAuth>, String)> {
+        None
+    }
+    /// The identity `pinned` would pin now; `None` when it cannot.
+    fn identity(&self) -> Option<String> {
+        None
+    }
+}
+
+/// The sign-in drivers' accounts, by the name `session:` credentials give,
+/// and the accounts this build leaves out, with why.
+#[derive(Clone, Default)]
+pub struct Accounts {
+    accounts: Arc<RwLock<BTreeMap<String, Arc<dyn Account>>>>,
+    /// Accounts of a vendor sign-in this build has none of
+    /// (`RIVER_PILOT_PROVIDER_SIGNIN`), with what to tell the user.
+    left_out: Arc<RwLock<BTreeMap<String, String>>>,
+}
+
+impl Accounts {
+    pub fn register(&self, name: &str, account: Arc<dyn Account>) {
+        self.left_out.write().remove(name);
+        self.accounts.write().insert(name.to_owned(), account);
+    }
+
+    pub fn unregister(&self, name: &str) {
+        self.accounts.write().remove(name);
+    }
+
+    /// Marks `name` as an account of a sign-in this build leaves out: no
+    /// provider uses it, and each says `reason`.
+    pub fn leave_out(&self, name: &str, reason: String) {
+        self.accounts.write().remove(name);
+        self.left_out.write().insert(name.to_owned(), reason);
+    }
+
+    /// Forgets that `name` was left out, once nothing configures it.
+    pub fn forget_left_out(&self, name: &str) {
+        self.left_out.write().remove(name);
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Account>> {
+        self.accounts.read().get(name).cloned()
+    }
+
+    /// Whether the account `name` is signed in (`Account::signed_in`).
+    pub fn signed_in(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|account| account.signed_in())
+    }
+
+    /// Settles `config`'s providers against these accounts and the
+    /// environment (`crate::provider::settle`), as the core takes it.
+    pub fn settle(&self, config: &mut Config) {
+        crate::provider::settle(&mut config.providers, config.provider_source, |provider| {
+            crate::provider::set_up(provider, crate::provider::env_set, |account| {
+                self.signed_in(account)
+            })
+        });
+    }
+
+    /// The account `provider`'s credential names, as its requests use it.
+    fn session(&self, provider: &Provider) -> Option<Arc<dyn SessionAuth>> {
+        let account = self.get(provider.account()?)?;
+        Some(account)
+    }
+
+    /// Whether `provider` names an account that exists but is not signed
+    /// in, or one this build leaves out: a provider the user has not
+    /// connected, or cannot here, not a failure. `require_ready` says why.
+    pub fn signed_out(&self, provider: &Provider) -> bool {
+        provider.account().is_some_and(|name| {
+            self.left_out.read().contains_key(name)
+                || self.get(name).is_some_and(|account| !account.ready())
+        })
+    }
+
+    /// Attempts one recovery refresh for `provider`'s account if it was
+    /// loaded from disk marked as requiring reauthentication.
+    pub async fn try_recover(&self, provider: &Provider, explicit: bool) {
+        let Some(name) = provider.account() else {
+            return;
+        };
+        if let Some(account) = self.get(name) {
+            let _ = account.try_recover(explicit).await;
+        }
+    }
+
+    /// Refuses a provider whose account is missing or not signed in.
+    pub fn require_ready(&self, provider: &Provider) -> Result<()> {
+        let Some(name) = provider.account() else {
+            return Ok(());
+        };
+        if let Some(reason) = self.left_out.read().get(name) {
+            bail!("{reason}");
+        }
+        let account = self
+            .get(name)
+            .with_context(|| format!("No sign-in named {name:?} is available"))?;
+        let label = account.label();
+        match account.readiness() {
+            Readiness::Ready => Ok(()),
+            Readiness::SignedOut => bail!("Sign in to {label} in Settings to use this provider"),
+            Readiness::Pending => {
+                bail!("Finish signing in to {label} in your browser to use this provider")
+            }
+            Readiness::RequiresReauth => {
+                bail!(
+                    "Your {label} session expired. Sign in to {label} again in Settings to use this provider"
+                )
+            }
+            Readiness::SigningOut => {
+                bail!(
+                    "{label} sign-out did not finish. Finish signing out in Settings to use this provider"
+                )
+            }
+        }
+    }
+}
+
+/// Model listings and the model ids they hold, cached for routing and for
+/// nickname resolution: a handle on the state it shares. The handle the host
+/// keeps owns the listings in flight (`flight`) and aborts them when it goes;
+/// the handle each flight's task holds does not, so no flight outlives the
+/// catalog.
+pub struct Catalog {
+    shared: Arc<CatalogState>,
+    owner: bool,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            shared: Arc::default(),
+            owner: true,
+        }
+    }
+}
+
+impl std::ops::Deref for Catalog {
+    type Target = CatalogState;
+
+    fn deref(&self) -> &CatalogState {
+        &self.shared
+    }
+}
+
+impl Drop for Catalog {
+    fn drop(&mut self) {
+        if self.owner {
+            for flight in self.shared.flights.lock().drain(..) {
+                flight.abort.abort();
+            }
+        }
+    }
+}
+
+/// What every handle on one `Catalog` shares.
+#[derive(Default)]
+pub struct CatalogState {
+    pub accounts: Accounts,
+    listings: Mutex<HashMap<Listing, Arc<tokio::sync::Mutex<Slot>>>>,
+    /// Every listed model reference across providers, for nickname
+    /// resolution, and the providers it was listed for.
+    listed: tokio::sync::Mutex<Option<Listed>>,
+    /// The model the last connection check that passed answered on, as a
+    /// reference (`check_connection`).
+    answered: Mutex<Option<String>>,
+    /// The last successful listing as kept across starts, and the file it
+    /// is kept in; without one, none is kept (`keeping_listing`).
+    /// Each kept listing has a generation, counting up as what it names
+    /// changes; `written` is the newest generation on disk, which only the
+    /// blocking writer takes, through its write (`saved_listing::save_in_order`).
+    saved: Mutex<Option<(u64, crate::saved_listing::SavedListing)>>,
+    saved_file: Option<PathBuf>,
+    written: Arc<Mutex<u64>>,
+    /// The listings in flight (`Catalog::flight`), and the id the next one
+    /// takes.
+    flights: Mutex<Vec<Flight>>,
+    flight_ids: AtomicU64,
+    /// How many callers joined a listing in flight, for tests.
+    #[cfg(test)]
+    joined: std::sync::atomic::AtomicUsize,
+}
+
+/// A listing's result once it ends, for every caller that awaits it.
+pub(crate) type Landed = tokio::sync::watch::Receiver<Option<Arc<Result<Value, String>>>>;
+
+/// One listing of every provider, in flight as a task the catalog owns:
+/// what it lists, its result once it ends, and its task.
+struct Flight {
+    id: u64,
+    providers: Vec<(Provider, bool)>,
+    fresh: bool,
+    done: Landed,
+    abort: tokio::task::AbortHandle,
+}
+
+/// Takes a flight off the catalog when its task ends, however it ends.
+struct Landing<'a> {
+    flights: &'a Mutex<Vec<Flight>>,
+    id: u64,
+}
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        self.flights.lock().retain(|flight| flight.id != self.id);
+    }
+}
+
+struct Listed {
+    loaded: Instant,
+    /// The providers as listed, and which of them were signed out: a
+    /// change to either makes the references stale.
+    providers: Vec<(Provider, bool)>,
+    ids: Vec<String>,
+}
+
+/// What one listing request reads: the same listing serves every provider
+/// that asks the same server with the same credential.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Listing {
+    /// Where the listing is read and with what credential; for a
+    /// `models.url`, which names where, only the credential and its scheme.
+    endpoint: river_pilot_harness::Endpoint,
+    /// The wire API whose own listing is read; none for a `models.url`,
+    /// which every wire API reads the same way.
+    api: Option<Api>,
+    url: Option<String>,
+    /// The `anthropic-beta` flags a Messages listing carries
+    /// (`Dialect::betas`), which may change what the server lists.
+    betas: Vec<String>,
+}
+
+struct CachedModels {
+    loaded: Instant,
+    models: Vec<ModelEntry>,
+}
+
+/// One listing's state, behind the lock that lets one request for it run
+/// at a time: its last listing, and how its last request failed.
+#[derive(Default)]
+struct Slot {
+    cached: Option<CachedModels>,
+    failed: Option<Failed>,
+}
+
+/// When a listing request failed and why, and whether it ran out of the
+/// listing budget, which answers with the failure even where a stale
+/// listing would serve.
+struct Failed {
+    at: Instant,
+    error: String,
+    timed_out: bool,
+}
+
+const LISTING_TTL: Duration = Duration::from_secs(900);
+
+/// How long one provider's listing may take before it fails
+/// (`Catalog::listing`). Providers list side by side, so a model list
+/// answers within about this long, a stalled provider's error among the
+/// others' models. A linked host's list is waited for this long and a margin
+/// (`session::Request::peer_timeout`).
+pub(crate) const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl Catalog {
+    pub fn new(accounts: Accounts) -> Self {
+        Self {
+            shared: Arc::new(CatalogState {
+                accounts,
+                ..CatalogState::default()
+            }),
+            owner: true,
+        }
+    }
+
+    /// A handle on the same catalog that owns nothing: what a flight's task
+    /// holds.
+    fn handle(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            owner: false,
+        }
+    }
+
+    /// This catalog, keeping its last successful listing in `file` across
+    /// starts (`crate::saved_listing`). A file that cannot be trusted
+    /// proves nothing, as if there were none.
+    #[must_use]
+    pub fn keeping_listing(mut self, file: PathBuf) -> Self {
+        let saved = crate::saved_listing::load(&file);
+        let state = Arc::get_mut(&mut self.shared)
+            .expect("a catalog takes its kept listing before it is shared");
+        *state.written.lock() = u64::from(saved.is_some());
+        *state.saved.get_mut() = saved.map(|saved| (1, saved));
+        state.saved_file = Some(file);
+        self
+    }
+
+    /// The listing of every provider in `config` (`crate::app::list_models`)
+    /// that answers this ask, and whether it started now: the one in flight
+    /// that serves it (the same providers, fresh when this asks for fresh),
+    /// which it joins, else a new one. Each runs as a task the catalog owns
+    /// and ends within one listing budget from its own start: a caller that
+    /// goes away drops its own wait and nothing else, so the listing still
+    /// answers the others and is kept. A caller none serves never waits on
+    /// another's listing; each provider's request is still shared (`listing`).
+    /// It spawns: call it with no store lock held.
+    pub(crate) fn flight(&self, config: &Config, fresh: bool) -> (Landed, bool) {
+        let providers = self.listed_for(config);
+        let mut flights = self.flights.lock();
+        if let Some(flight) = flights
+            .iter()
+            .find(|flight| flight.providers == providers && (flight.fresh || !fresh))
+        {
+            #[cfg(test)]
+            self.joined.fetch_add(1, Ordering::AcqRel);
+            return (flight.done.clone(), false);
+        }
+        let (sender, done) = tokio::sync::watch::channel(None);
+        let id = self.flight_ids.fetch_add(1, Ordering::AcqRel);
+        let catalog = self.handle();
+        let config = config.clone();
+        let task = tokio::spawn(async move {
+            let landing = Landing {
+                flights: &catalog.flights,
+                id,
+            };
+            let result = crate::app::list_models(&config, &catalog, fresh).await;
+            drop(landing);
+            sender.send_replace(Some(Arc::new(result.map_err(|error| format!("{error:#}")))));
+        });
+        flights.push(Flight {
+            id,
+            providers,
+            fresh,
+            done: done.clone(),
+            abort: task.abort_handle(),
+        });
+        (done, true)
+    }
+
+    /// Lists `config`'s providers in the background, without waiting, so a
+    /// create that took a saved reference as given (`listed_before`) still
+    /// leaves the catalog, and the listing it keeps, current. It joins a
+    /// listing in flight that serves it rather than starting another, so
+    /// repeated ⌘N never stacks listings: whether it started one.
+    pub fn refresh_listing(&self, config: &Config) -> bool {
+        self.flight(config, false).1
+    }
+
+    /// Whether the last successful listing, kept across starts, named
+    /// `reference` exactly, for a provider configured as it was then and
+    /// usable now: proof that it is an exact reference, without listing.
+    /// A nickname or a bare model id is never one. Never lists or waits.
+    pub fn listed_before(&self, config: &Config, reference: &str) -> bool {
+        let Some((provider, _)) = crate::provider::split(&config.providers, reference) else {
+            return false;
+        };
+        !self.usable(std::slice::from_ref(provider)).is_empty()
+            && self
+                .saved
+                .lock()
+                .as_ref()
+                .is_some_and(|(_, saved)| saved.lists(provider, reference))
+    }
+
+    /// The models `provider` offers: its listing, kept by its filters, and
+    /// its fixed models. A listing is cached for fifteen minutes and asked
+    /// once at a time; `fresh` asks again. A provider whose account is not
+    /// signed in offers none.
+    pub async fn models(&self, provider: &Provider, fresh: bool) -> Result<Vec<ModelEntry>> {
+        self.models_before(
+            provider,
+            fresh,
+            tokio::time::Instant::now() + LISTING_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Like `models`, sharing a caller-supplied `deadline` so recovery and
+    /// listing fit in one budget while preserving `Catalog::listing`'s
+    /// single-flight failure recording (`slot.failed`).
+    pub(crate) async fn models_before(
+        &self,
+        provider: &Provider,
+        fresh: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<ModelEntry>> {
+        self.accounts.require_ready(provider)?;
+        let listing = if provider.models.listed() {
+            self.listing_before(provider, fresh, deadline).await?
+        } else {
+            Vec::new()
+        };
+        Ok(offered(provider, listing))
+    }
+
+    /// `models` as far as it is known without asking anyone: the last
+    /// listing, however old, or the fixed models of a provider that lists
+    /// none. `None` while it has never been listed or is being listed.
+    fn known_models(&self, provider: &Provider) -> Option<Vec<ModelEntry>> {
+        self.accounts.require_ready(provider).ok()?;
+        if !provider.models.listed() {
+            return Some(offered(provider, Vec::new()));
+        }
+        let slot = self.listings.lock().get(&listing_key(provider)).cloned()?;
+        let slot = slot.try_lock().ok()?;
+        Some(offered(provider, slot.cached.as_ref()?.models.clone()))
+    }
+
+    async fn listing_before(
+        &self,
+        provider: &Provider,
+        fresh: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<ModelEntry>> {
+        let key = listing_key(provider);
+        let slot = self.listings.lock().entry(key).or_default().clone();
+        let asked = Instant::now();
+        // Kept under the no-artificial-limits rule (confirmed by the
+        // maintainer, 2026-11-24): a hung listing fails and is asked again
+        // later, so nothing is lost.
+        // Waiting for the request in flight and making one's own share one
+        // budget, so a call ends within it however long it waited.
+        let timed_out =
+            || anyhow::anyhow!("Timed out listing {}'s models", provider.display_name());
+        let mut slot = tokio::time::timeout_at(deadline, slot.lock())
+            .await
+            .map_err(|_| timed_out())?;
+        // A listing made since this call asked serves it, fresh or not:
+        // providers sharing a listing share one refresh.
+        if let Some(entry) = slot.cached.as_ref()
+            && (entry.loaded >= asked || (!fresh && entry.loaded.elapsed() < LISTING_TTL))
+        {
+            return Ok(entry.models.clone());
+        }
+        // So does a request that failed since this call asked, out of time
+        // included: a call that waited on it takes its failure as its own
+        // answer and never asks the provider again.
+        let (error, timed_out) = match slot.failed.as_ref() {
+            Some(failed) if failed.at >= asked => {
+                (anyhow::anyhow!("{}", failed.error), failed.timed_out)
+            }
+            _ => {
+                let (error, timed_out) =
+                    match tokio::time::timeout_at(deadline, self.fetch(provider)).await {
+                        Ok(Ok(models)) => {
+                            slot.cached = Some(CachedModels {
+                                loaded: Instant::now(),
+                                models: models.clone(),
+                            });
+                            slot.failed = None;
+                            return Ok(models);
+                        }
+                        Ok(Err(error)) => (error, false),
+                        Err(_) => (timed_out(), true),
+                    };
+                slot.failed = Some(Failed {
+                    at: Instant::now(),
+                    error: format!("{error:#}"),
+                    timed_out,
+                });
+                (error, timed_out)
+            }
+        };
+        match slot.cached.as_ref().filter(|_| !fresh && !timed_out) {
+            Some(stale) => {
+                warn!(provider = %provider.id, error = %format!("{error:#}"), "listing models failed; using the last listing");
+                Ok(stale.models.clone())
+            }
+            None => Err(error),
+        }
+    }
+
+    async fn fetch(&self, provider: &Provider) -> Result<Vec<ModelEntry>> {
+        let retry = RetryPolicy::default();
+        let endpoint = provider.endpoint();
+        let session = self.accounts.session(provider);
+        if let Some(url) = &provider.models.url {
+            return river_pilot_harness::auth::list_models_at(endpoint, session, url).await;
+        }
+        match provider.api {
+            Api::Responses => {
+                HttpClient::new(endpoint, retry)?
+                    .with_session(session)
+                    .models()
+                    .await
+            }
+            Api::Messages => {
+                MessagesClient::new(endpoint, retry)?
+                    .with_dialect(provider.dialect.clone())?
+                    .with_session(session)
+                    .models()
+                    .await
+            }
+            Api::Interactions => {
+                InteractionsClient::new(endpoint, retry)?
+                    .with_session(session)
+                    .models()
+                    .await
+            }
+            Api::Chat => {
+                ChatClient::new(endpoint, retry)?
+                    .with_session(session)
+                    .models()
+                    .await
+            }
+        }
+    }
+
+    /// Whether a listing for `config`'s providers is cached and fresh: what
+    /// `resolve` answers from without listing. Never lists or waits on one.
+    pub async fn listing_is_fresh(&self, config: &Config) -> bool {
+        let current = self.listed_for(config);
+        self.listed.lock().await.as_ref().is_some_and(|listed| {
+            listed.providers == current && listed.loaded.elapsed() < LISTING_TTL
+        })
+    }
+
+    /// Resolves an exact listed reference, a model id, or a case-insensitive
+    /// fragment, through the providers in their configured order
+    /// (`resolve_in`). Multiple versions of one model family select the
+    /// configured reviewer model when it is one of them, so a nickname such
+    /// as `astra` stays on the reviewer's version until the user changes it,
+    /// else the latest numeric version. Returns `None` for no match and an
+    /// error for matches across families. When no provider can be listed,
+    /// `name` stands as given.
+    pub async fn resolve(&self, config: &Config, name: &str) -> Result<Option<String>> {
+        self.resolve_preferring(config, name, true).await
+    }
+
+    /// `resolve`, always selecting a family's latest version.
+    pub async fn newest(&self, config: &Config, name: &str) -> Result<Option<String>> {
+        self.resolve_preferring(config, name, false).await
+    }
+
+    async fn resolve_preferring(
+        &self,
+        config: &Config,
+        name: &str,
+        prefer_reviewer: bool,
+    ) -> Result<Option<String>> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("Model name must not be empty");
+        }
+        let current = self.listed_for(config);
+        if self.listed.lock().await.as_ref().is_some_and(|listed| {
+            listed.providers == current
+                && listed.loaded.elapsed() < LISTING_TTL
+                && listed.ids.iter().any(|id| id == name)
+        }) {
+            return Ok(Some(name.to_owned()));
+        }
+        let ids = self.listed(config).await?;
+        if ids.is_empty() {
+            warn!(%name, "no provider listed models; using the name as given");
+            return Ok(Some(name.to_owned()));
+        }
+        let order = order(config);
+        let reviewer = prefer_reviewer
+            .then(|| reviewer_in(&config.review.model, &ids, &order).ok())
+            .flatten();
+        resolve_in(name, &ids, &order, reviewer.as_deref())
+    }
+
+    /// The providers a listing for `config` covers, each with whether its
+    /// account is signed out.
+    fn listed_for(&self, config: &Config) -> Vec<(Provider, bool)> {
+        config
+            .providers
+            .iter()
+            .map(|provider| (provider.clone(), self.accounts.signed_out(provider)))
+            .collect()
+    }
+
+    /// Takes a listing's references for nickname resolution. A provider
+    /// whose listing failed (`failed`, by id) keeps the references it had,
+    /// so a nickname that resolved before still does, unless the provider
+    /// itself changed since.
+    pub async fn relist(&self, config: &Config, models: &[Value], failed: &[&str]) {
+        let providers = self.listed_for(config);
+        let mut ids: Vec<String> = models
+            .iter()
+            .filter_map(|model| model["id"].as_str().map(str::to_owned))
+            .collect();
+        let mut listed = self.listed.lock().await;
+        if let Some(previous) = listed.as_ref() {
+            let unchanged_failure = |id: &str| {
+                providers.iter().any(|entry| {
+                    failed.contains(&entry.0.id.as_str())
+                        && previous.providers.contains(entry)
+                        && id
+                            .strip_prefix(entry.0.id.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+            };
+            ids.extend(
+                previous
+                    .ids
+                    .iter()
+                    .filter(|id| unchanged_failure(id))
+                    .cloned(),
+            );
+        }
+        ids.sort();
+        ids.dedup();
+        let named = ids.clone();
+        *listed = Some(Listed {
+            loaded: Instant::now(),
+            providers,
+            ids,
+        });
+        drop(listed);
+        self.save_listing(config, &named, failed).await;
+    }
+
+    /// Keeps what a listing named across starts, when this catalog keeps a
+    /// listing and it names something new. Written off the async runtime,
+    /// with no lock of this catalog's or the store's held.
+    async fn save_listing(&self, config: &Config, named: &[String], failed: &[&str]) {
+        let Some(file) = self.saved_file.clone() else {
+            return;
+        };
+        let (generation, newest) = {
+            let mut saved = self.saved.lock();
+            let next = crate::saved_listing::SavedListing::relisted(
+                saved.as_ref().map(|(_, saved)| saved),
+                &config.providers,
+                named,
+                failed,
+                crate::store::utc_now(),
+            );
+            let unchanged = saved
+                .as_ref()
+                .filter(|(_, current)| current.names_the_same(&next))
+                .map(|(generation, current)| (*generation, current.clone()));
+            unchanged.unwrap_or_else(|| {
+                let generation = saved.as_ref().map_or(1, |(generation, _)| generation + 1);
+                *saved = Some((generation, next.clone()));
+                (generation, next)
+            })
+        };
+        if self
+            .written
+            .try_lock()
+            .is_some_and(|written| *written >= generation)
+        {
+            return;
+        }
+        // The blocking task owns the write and its order: a caller that goes
+        // away leaves it running, and an older generation never lands last.
+        let written = self.written.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            crate::saved_listing::save_in_order(&file, &written, generation, &newest)
+        });
+        match task.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                warn!(error = %format!("{error:#}"), "saving the model listing");
+            }
+            Err(error) => warn!(%error, "saving the model listing"),
+        }
+    }
+
+    /// The model new threads take by default: `defaultModel` while a
+    /// configured provider serves it, or while a provider that might could
+    /// not be asked, else the one `recommended` picks. A default nothing
+    /// serves, such as the built-in one with only a hosted sign-in set up,
+    /// would fail every turn. `asking` lists providers not listed yet; else
+    /// only what is known already counts, and it never waits.
+    pub async fn served_default(&self, config: &Config, asking: Asking) -> String {
+        self.served_default_before(
+            config,
+            asking,
+            tokio::time::Instant::now() + LISTING_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn served_default_before(
+        &self,
+        config: &Config,
+        asking: Asking,
+        deadline: tokio::time::Instant,
+    ) -> String {
+        let default = &config.default_model;
+        // A deployment handle is never the default to keep, however it
+        // came to be saved (`crate::app::is_deployment_handle`).
+        let served = if handle_reference(config, default) {
+            Some(false)
+        } else {
+            self.serves_before(config, default, asking, deadline).await
+        };
+        if served == Some(false)
+            && let Some(recommended) = self.recommended_before(config, asking, deadline).await
+        {
+            return recommended;
+        }
+        default.clone()
+    }
+
+    /// The models `provider` offers, listed when `asking` says to, else
+    /// as far as they are known.
+    async fn offers_before(
+        &self,
+        provider: &Provider,
+        asking: Asking,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<ModelEntry>> {
+        match asking {
+            Asking::List => self.models_before(provider, false, deadline).await,
+            Asking::Known => self.known_models(provider).context("not listed yet"),
+        }
+    }
+
+    /// The providers that can offer models now: set up, and not waiting for
+    /// a sign-in.
+    fn usable<'a>(&self, providers: &'a [Provider]) -> Vec<&'a Provider> {
+        providers
+            .iter()
+            .filter(|provider| {
+                crate::provider::set_up(provider, crate::provider::env_set, |account| {
+                    self.accounts.signed_in(account)
+                }) && !self.accounts.signed_out(provider)
+            })
+            .collect()
+    }
+
+    /// Whether a usable provider lists `model`: the one it names, or any
+    /// for a model id alone, answering as soon as one does. `None` when
+    /// none does and one could not be listed, which might, or when the
+    /// provider it names waits for its key or sign-in, whose turns then
+    /// say so.
+    async fn serves_before(
+        &self,
+        config: &Config,
+        model: &str,
+        asking: Asking,
+        deadline: tokio::time::Instant,
+    ) -> Option<bool> {
+        let candidates: Vec<(&Provider, &str)> =
+            match crate::provider::split(&config.providers, model) {
+                Some((provider, id)) => {
+                    if self.usable(std::slice::from_ref(provider)).is_empty() {
+                        return None;
+                    }
+                    vec![(provider, id)]
+                }
+                None => self
+                    .usable(&config.providers)
+                    .into_iter()
+                    .map(|provider| (provider, model))
+                    .collect(),
+            };
+        let mut listings: FuturesUnordered<_> = candidates
+            .iter()
+            .map(|(provider, id)| async move {
+                self.offers_before(provider, asking, deadline)
+                    .await
+                    .map(|models| models.iter().any(|entry| entry.id == *id))
+            })
+            .collect();
+        let mut unknown = false;
+        while let Some(listed) = listings.next().await {
+            match listed {
+                Ok(true) => return Some(true),
+                Ok(false) => {}
+                Err(_) => unknown = true,
+            }
+        }
+        (!unknown).then_some(false)
+    }
+
+    /// The model to start with on `config`'s providers, as a reference.
+    /// First a preset's recommended model (`Preset::recommended_model`) its
+    /// provider lists: a signed-in first-run preset's, else the first
+    /// usable provider's, in the configured order. Then a model another
+    /// preset recommends, in Settings' order, that one of them from a
+    /// preset with a pick of its own lists, as a service that serves other
+    /// vendors' models may list theirs and not its own pick. Then the model
+    /// the last connection check answered on,
+    /// while a usable provider still lists it. Then the first chat model
+    /// the first of them lists. Never a deployment handle
+    /// (`crate::app::is_chat_model`). `None` when no provider lists one,
+    /// or, not `asking`, when one ahead of the first that does was never
+    /// listed.
+    pub async fn recommended(&self, config: &Config, asking: Asking) -> Option<String> {
+        self.recommended_before(
+            config,
+            asking,
+            tokio::time::Instant::now() + LISTING_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn recommended_before(
+        &self,
+        config: &Config,
+        asking: Asking,
+        deadline: tokio::time::Instant,
+    ) -> Option<String> {
+        let usable = self.usable(&config.providers);
+        let first_run: Vec<&Provider> = usable
+            .iter()
+            .copied()
+            .filter(|provider| {
+                provider.account().is_some()
+                    && crate::provider::preset(&provider.preset)
+                        .is_some_and(|preset| preset.first_run)
+            })
+            .collect();
+        let groups: Vec<Vec<&Provider>> = std::iter::once(first_run)
+            .chain(usable.iter().map(|provider| vec![*provider]))
+            .collect();
+        // Every listing at once: a provider listed in two groups is asked
+        // once (`listing`).
+        let listed = futures_util::future::join_all(groups.iter().map(|group| {
+            futures_util::future::join_all(group.iter().map(|provider| async move {
+                let models = self
+                    .offers_before(provider, asking, deadline)
+                    .await
+                    .map(|models| {
+                        models
+                            .into_iter()
+                            .map(|entry| entry.id)
+                            .filter(|id| crate::app::is_chat_model(id))
+                            .collect::<Vec<_>>()
+                    });
+                (*provider, models)
+            }))
+        }))
+        .await;
+        let mut listings: Vec<Vec<(&Provider, Vec<String>)>> = Vec::new();
+        for group in listed {
+            // Not asking, nothing past a provider never listed counts.
+            if asking == Asking::Known && group.iter().any(|(_, models)| models.is_err()) {
+                break;
+            }
+            listings.push(
+                group
+                    .into_iter()
+                    .map(|(provider, models)| (provider, models.unwrap_or_default()))
+                    .collect(),
+            );
+        }
+        let all = || listings.iter().flatten();
+        let recommended = all().find_map(|(provider, models)| {
+            let preset = crate::provider::preset(&provider.preset)?;
+            models
+                .contains(&preset.recommended_model)
+                .then(|| format!("{}/{}", provider.id, preset.recommended_model))
+        });
+        // Only a provider whose preset names a pick of its own looks to the
+        // others': a gateway of one's own keeps the model its check
+        // answered on, which it is known to serve.
+        let curated = |provider: &Provider| {
+            crate::provider::preset(&provider.preset)
+                .is_some_and(|preset| !preset.recommended_model.is_empty())
+        };
+        let elsewhere = || {
+            crate::provider::presets()
+                .iter()
+                .map(|preset| &preset.recommended_model)
+                .filter(|model| !model.is_empty())
+                .find_map(|model| {
+                    all().filter(|(provider, _)| curated(provider)).find_map(
+                        |(provider, models)| {
+                            models
+                                .contains(model)
+                                .then(|| format!("{}/{model}", provider.id))
+                        },
+                    )
+                })
+        };
+        let answered = || {
+            let answered = self.answered.lock().clone()?;
+            all()
+                .any(|(provider, models)| {
+                    answered
+                        .strip_prefix(provider.id.as_str())
+                        .and_then(|rest| rest.strip_prefix('/'))
+                        .is_some_and(|id| models.iter().any(|model| model == id))
+                })
+                .then_some(answered)
+        };
+        let listed = || {
+            listings.iter().find_map(|group| {
+                group.iter().find_map(|(provider, models)| {
+                    models.first().map(|id| format!("{}/{id}", provider.id))
+                })
+            })
+        };
+        recommended
+            .or_else(elsewhere)
+            .or_else(answered)
+            .or_else(listed)
+    }
+
+    /// The model a `role: "reviewer"` spawn with no `model` gets: `[review] model`.
+    pub async fn reviewer(&self, config: &Config) -> Result<String> {
+        reviewer_in(
+            &config.review.model,
+            &self.listed(config).await?,
+            &order(config),
+        )
+    }
+
+    /// A reviewer's effort, configured or inherited from the thread that
+    /// spawns it: kept when the model's provider takes it, else `high` or
+    /// the highest it takes. An unset effort stays unset, and so does any
+    /// effort for a model that cannot be routed or takes none.
+    pub async fn reviewer_effort(&self, config: &Config, model: &str, effort: String) -> String {
+        if effort.is_empty() {
+            return effort;
+        }
+        match self.route(config, model).await {
+            Ok(route) => route.dialect.effort(Some(&effort)).unwrap_or(effort),
+            Err(_) => effort,
+        }
+    }
+
+    /// Every listed model reference across `config`'s providers, cached
+    /// for fifteen minutes and while the providers stay as they were.
+    /// Empty when no provider can be listed.
+    async fn listed(&self, config: &Config) -> Result<Vec<String>> {
+        let current = self.listed_for(config);
+        let cached = |listed: &Option<Listed>| {
+            listed
+                .as_ref()
+                .filter(|listed| listed.providers == current)
+                .map(|listed| (listed.loaded.elapsed() < LISTING_TTL, listed.ids.clone()))
+        };
+        if let Some((true, ids)) = cached(&*self.listed.lock().await) {
+            return Ok(ids);
+        }
+        // Listing relists (`crate::app::models`), outside the lock.
+        let catalog = crate::app::models(config, self, false).await?;
+        let ids = cached(&*self.listed.lock().await)
+            .map(|(_, ids)| ids)
+            .unwrap_or_default();
+        if ids.is_empty() {
+            warn!(errors = %catalog["errors"], "no provider listed models");
+        }
+        Ok(ids)
+    }
+
+    /// Where a model reference's requests go. `<provider>/<model>` names
+    /// its provider. A model id alone goes to the first provider, in the
+    /// configured order, that lists it, or to the only provider there is.
+    pub async fn route(&self, config: &Config, reference: &str) -> Result<Route> {
+        let (provider, model) = match crate::provider::split(&config.providers, reference) {
+            Some(found) => found,
+            None => self.provider_for(config, reference).await?,
+        };
+        let owned_by = if provider.owner_dialects.is_empty() {
+            None
+        } else {
+            self.models(provider, false)
+                .await
+                .context("Loading model ownership for request routing")?
+                .into_iter()
+                .find(|entry| entry.id == model)
+                .and_then(|entry| entry.owned_by)
+        };
+        Ok(Route {
+            dialect: provider.dialect_for(model, owned_by.as_deref()),
+            provider: provider.clone(),
+            model: model.to_owned(),
+            owned_by,
+        })
+    }
+
+    async fn provider_for<'a, 'b>(
+        &self,
+        config: &'a Config,
+        model: &'b str,
+    ) -> Result<(&'a Provider, &'b str)> {
+        match config.providers.as_slice() {
+            [] => bail!("No model provider is configured; add one in Settings"),
+            [only] => return Ok((only, model)),
+            _ => {}
+        }
+        let mut errors = Vec::new();
+        for provider in &config.providers {
+            match self.models(provider, false).await {
+                Ok(models) if models.iter().any(|entry| entry.id == model) => {
+                    return Ok((provider, model));
+                }
+                Ok(_) => {}
+                Err(error) => errors.push(format!("{}: {error:#}", provider.id)),
+            }
+        }
+        let errors = if errors.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", errors.join("; "))
+        };
+        // A reference to another host's provider is no bare id: say that
+        // this host has no such provider, rather than to name one twice.
+        if let Some(id) = missing_provider(config, model) {
+            let ids: Vec<&str> = config
+                .providers
+                .iter()
+                .map(|provider| provider.id.as_str())
+                .collect();
+            bail!(
+                "No provider {id:?} is configured on {}, and none of the providers there ({}) lists {model:?}{errors}",
+                crate::remote_control::computer_name(),
+                ids.join(", ")
+            )
+        }
+        bail!("No provider lists the model {model:?}; choose it as <provider>/{model}{errors}")
+    }
+
+    async fn route_current(&self, model: &str, snapshot: impl Fn() -> Config) -> Result<Route> {
+        for _ in 0..3 {
+            let config = snapshot();
+            let route = self.route(&config, model).await;
+            if config.providers == snapshot().providers {
+                return route;
+            }
+        }
+        bail!("Provider settings changed repeatedly while selecting a route; try again")
+    }
+}
+
+/// Whether choosing a model may list providers not listed yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asking {
+    /// List them, waiting as long as a listing takes.
+    List,
+    /// Only what is known already: never waits on a provider.
+    Known,
+}
+
+/// The provider `reference`'s first segment names, when it reads as
+/// `<provider>/<model>` and no provider configured here has that id: a
+/// reference made on another host, whose providers this one lacks. A model
+/// id with a slash in it reads the same, and routes as a bare id still.
+fn missing_provider<'a>(config: &Config, reference: &'a str) -> Option<&'a str> {
+    let (id, model) = reference.split_once('/')?;
+    (!id.is_empty()
+        && !model.is_empty()
+        && !config.providers.iter().any(|provider| provider.id == id))
+    .then_some(id)
+}
+
+/// Whether `reference`, bare or `<provider>/<model>`, names a deployment
+/// handle rather than a model (`crate::app::is_deployment_handle`).
+fn handle_reference(config: &Config, reference: &str) -> bool {
+    let model =
+        crate::provider::split(&config.providers, reference).map_or(reference, |(_, id)| id);
+    crate::app::is_deployment_handle(model)
+}
+
+/// What one listing request for `provider` reads (`Listing`).
+fn listing_key(provider: &Provider) -> Listing {
+    let mut endpoint = provider.endpoint();
+    if provider.models.url.is_some() {
+        // Providers at different paths read one `models.url` alike.
+        endpoint.base_url.clear();
+    }
+    let own = provider.models.url.is_none();
+    Listing {
+        endpoint,
+        api: own.then_some(provider.api),
+        url: provider.models.url.clone(),
+        betas: if own && provider.api == Api::Messages {
+            provider.dialect.betas.clone()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+/// The models `provider` offers from `listing`: those its filters keep,
+/// and its fixed models.
+fn offered(provider: &Provider, listing: Vec<ModelEntry>) -> Vec<ModelEntry> {
+    let mut models: Vec<ModelEntry> = listing
+        .into_iter()
+        .filter(|entry| provider.models.keeps(&entry.id, entry.owned_by.as_deref()))
+        .collect();
+    for id in &provider.models.fixed {
+        if !models.iter().any(|entry| entry.id == *id) {
+            models.push(ModelEntry {
+                id: id.clone(),
+                owned_by: None,
+            });
+        }
+    }
+    models
+}
+
+/// The configured providers' ids, in lookup order.
+fn order(config: &Config) -> Vec<&str> {
+    config
+        .providers
+        .iter()
+        .map(|provider| provider.id.as_str())
+        .collect()
+}
+
+pub fn log_model_windows(config: &Config, model: &str) {
+    let info = config.model_info(model);
+    tracing::debug!(model, default = info.context_windows[0], tiers = ?info.context_windows, "resolved model context windows");
+}
+
+pub fn reviewer_model(name: &str, listed: &[String]) -> Result<String> {
+    reviewer_in(name, listed, &[])
+}
+
+/// The model `[review] model` names among `listed`, looking through the
+/// providers in `order` (`resolve_in`).
+fn reviewer_in(name: &str, listed: &[String], order: &[&str]) -> Result<String> {
+    if listed.is_empty() {
+        return Ok(name.to_owned());
+    }
+    resolve_in(name, listed, order, None)?
+        .with_context(|| format!("[review] model: no listed model matches {name:?}"))
+}
+
+pub fn resolve_model(name: &str, listed: &[String]) -> Result<Option<String>> {
+    resolve_in(name, listed, &[], None)
+}
+
+/// Resolves `name` among listed model references. A reference that names a
+/// provider in `order` (`<provider>/<model>`) is looked up among that
+/// provider's models. Any other name is looked up through the providers in
+/// `order`: an exact model id at the first provider that lists it, else a
+/// fragment among the models of the first provider with any match. Ids
+/// under no configured provider form one group, looked up last. Among
+/// versions of one family `preferred` wins over the latest when it is one
+/// of them.
+fn resolve_in(
+    name: &str,
+    listed: &[String],
+    order: &[&str],
+    preferred: Option<&str>,
+) -> Result<Option<String>> {
+    if listed.iter().any(|id| id == name) {
+        return Ok(Some(name.to_owned()));
+    }
+    fn provider_of<'a>(id: &'a str, order: &[&str]) -> Option<&'a str> {
+        id.split_once('/')
+            .map(|(provider, _)| provider)
+            .filter(|provider| order.contains(provider))
+    }
+    let group = |provider: &str| -> Vec<String> {
+        listed
+            .iter()
+            .filter_map(|id| match provider_of(id, order) {
+                Some(owner) if owner == provider => Some(id[owner.len() + 1..].to_owned()),
+                None if provider.is_empty() => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let preferred_in = |provider: &str| {
+        let preferred = preferred?;
+        if provider.is_empty() {
+            Some(preferred)
+        } else {
+            preferred.strip_prefix(provider)?.strip_prefix('/')
+        }
+    };
+    let prefix = |provider: &str| {
+        if provider.is_empty() {
+            String::new()
+        } else {
+            format!("{provider}/")
+        }
+    };
+    if let Some((provider, model)) = name.split_once('/')
+        && order.contains(&provider)
+    {
+        return resolve_among(
+            model,
+            &group(provider),
+            preferred_in(provider),
+            &prefix(provider),
+        );
+    }
+    let groups: Vec<&str> = order.iter().copied().chain([""]).collect();
+    for provider in &groups {
+        if group(provider).iter().any(|id| id == name) {
+            return Ok(Some(format!("{}{name}", prefix(provider))));
+        }
+    }
+    for provider in &groups {
+        let found = resolve_among(
+            name,
+            &group(provider),
+            preferred_in(provider),
+            &prefix(provider),
+        )?;
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    Ok(None)
+}
+
+/// Resolves `name` among one provider's model ids, `listed`, answering with
+/// `prefix` before the id: an exact id, else the one family a fragment
+/// matches. Matches across families are an error that suggests the
+/// shortest fragment for each.
+fn resolve_among(
+    name: &str,
+    listed: &[String],
+    preferred: Option<&str>,
+    prefix: &str,
+) -> Result<Option<String>> {
+    let candidates = matching_models(name, listed);
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    if let Some(id) = select_model(&candidates, preferred) {
+        return Ok(Some(format!("{prefix}{id}")));
+    }
+    let suggestions = candidates
+        .iter()
+        .map(|id| {
+            format!(
+                "{:?} for {prefix}{id}",
+                format!("{prefix}{}", shortest_nickname(id, listed, preferred))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    bail!(
+        "Model name {name:?} is ambiguous: {}. Use {suggestions}",
+        candidates
+            .iter()
+            .map(|id| format!("{prefix}{id}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn matching_models<'a>(name: &str, listed: &'a [String]) -> Vec<&'a str> {
+    if let Some(id) = listed.iter().find(|id| *id == name) {
+        return vec![id];
+    }
+    let needle = name.to_lowercase();
+    listed
+        .iter()
+        .filter(|id| id.to_lowercase().contains(&needle))
+        .map(String::as_str)
+        .collect()
+}
+
+/// A family name and the version parts after it, as `model_version` and
+/// `embedded_version` read them from a model id.
+type Version<'a> = (Cow<'a, str>, Vec<&'a str>);
+
+/// The latest of `candidates` when they are versions of one family: by
+/// trailing version first, else by embedded version.
+fn latest_model<'a>(candidates: &[&'a str]) -> Option<&'a str> {
+    latest_by(candidates, |id| {
+        let (family, version) = model_version(id);
+        Some((Cow::Borrowed(family), version))
+    })
+    .or_else(|| latest_by(candidates, embedded_version))
+}
+
+fn latest_by<'a>(
+    candidates: &[&'a str],
+    parse: impl Fn(&'a str) -> Option<Version<'a>>,
+) -> Option<&'a str> {
+    let mut latest = *candidates.first()?;
+    let (family, mut version) = parse(latest)?;
+    for &id in &candidates[1..] {
+        let (other_family, other_version) = parse(id)?;
+        if family.to_lowercase() != other_family.to_lowercase() {
+            return None;
+        }
+        let order = compare_versions(&other_version, &version).then_with(|| id.cmp(latest));
+        if order.is_gt() {
+            latest = id;
+            version = other_version;
+        }
+    }
+    Some(latest)
+}
+
+fn compare_versions(left: &[&str], right: &[&str]) -> std::cmp::Ordering {
+    left.iter()
+        .map(|part| (part.len(), *part))
+        .cmp(right.iter().map(|part| (part.len(), *part)))
+}
+
+/// Whether `newer` is a strictly newer version of `current`'s model
+/// family: the same family name, compared without case, and a greater
+/// version by the ordering `resolve` uses to pick a family's latest.
+pub fn newer_version_of(current: &str, newer: &str) -> bool {
+    fn is_newer((family, version): Version<'_>, (other, other_version): Version<'_>) -> bool {
+        family.to_lowercase() == other.to_lowercase()
+            && compare_versions(&other_version, &version).is_gt()
+    }
+    let (family, version) = model_version(current);
+    let (other, other_version) = model_version(newer);
+    is_newer(
+        (Cow::Borrowed(family), version),
+        (Cow::Borrowed(other), other_version),
+    ) || embedded_version(current)
+        .zip(embedded_version(newer))
+        .is_some_and(|(current, newer)| is_newer(current, newer))
+}
+
+fn is_version(segment: &str) -> bool {
+    segment
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn version_parts(segment: &str) -> impl DoubleEndedIterator<Item = &str> {
+    segment.split('.').map(|part| part.trim_start_matches('0'))
+}
+
+fn model_version(id: &str) -> (&str, Vec<&str>) {
+    let mut family = id;
+    let mut version = Vec::new();
+    while let Some((prefix, suffix)) = family.rsplit_once('-') {
+        if prefix.is_empty() || !is_version(suffix) {
+            break;
+        }
+        version.extend(version_parts(suffix).rev());
+        family = prefix;
+    }
+    if version.is_empty() {
+        version.push("");
+    }
+    version.reverse();
+    (family, version)
+}
+
+/// The version an id with no trailing one carries as its only numeric
+/// segment between its first and last, as OpenAI names a line's releases:
+/// `gpt-6.2-astra` is family `gpt-*-astra`, version 6.2.
+fn embedded_version(id: &str) -> Option<Version<'_>> {
+    let mut segments: Vec<&str> = id.split('-').collect();
+    if segments.iter().any(|segment| segment.is_empty()) {
+        return None;
+    }
+    let numbered: Vec<usize> = (1..segments.len() - 1)
+        .filter(|&index| is_version(segments[index]))
+        .collect();
+    let [index] = numbered[..] else {
+        return None;
+    };
+    if is_version(segments[segments.len() - 1]) {
+        return None;
+    }
+    let version = version_parts(segments[index]).collect();
+    segments[index] = "*";
+    Some((Cow::Owned(segments.join("-")), version))
+}
+
+/// The model `candidates` select when they are versions of one family:
+/// `preferred` when it is one of them, else the latest.
+fn select_model<'a>(candidates: &[&'a str], preferred: Option<&str>) -> Option<&'a str> {
+    let latest = latest_model(candidates)?;
+    Some(
+        preferred
+            .and_then(|preferred| candidates.iter().copied().find(|id| *id == preferred))
+            .unwrap_or(latest),
+    )
+}
+
+fn shortest_nickname<'a>(id: &'a str, listed: &[String], preferred: Option<&str>) -> &'a str {
+    let boundaries: Vec<usize> = id
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(id.len()))
+        .collect();
+    for length in 1..boundaries.len() {
+        for range in boundaries.windows(length + 1) {
+            let nickname = &id[range[0]..range[length]];
+            if nickname.trim() == nickname
+                && select_model(&matching_models(nickname, listed), preferred) == Some(id)
+            {
+                return nickname;
+            }
+        }
+    }
+    id
+}
+
+pub async fn check_connection(core: &Core) -> Result<Value> {
+    check_providers(core, &RoutedClient::new(core.clone()).quiet()).await
+}
+
+/// Whether any provider answers inference: the default model new threads
+/// take (`Catalog::served_default`), and one listed model of each provider,
+/// at once. The first to answer wins.
+async fn check_providers(core: &Core, client: &dyn ResponsesClient) -> Result<Value> {
+    let config = core.state.config.lock().clone();
+    let catalog = &core.state.catalog;
+    let mut checks = FuturesUnordered::new();
+    let config = &config;
+    checks.push(Box::pin(async move {
+        // Kept under the no-artificial-limits rule (confirmed by the
+        // maintainer, 2026-11-24): a hung check fails, and the check can be run
+        // again.
+        let result = timeout(Duration::from_secs(12), async {
+            let default = catalog.served_default(config, Asking::List).await;
+            if handle_reference(config, &default) {
+                bail!("The default model {default:?} is a deployment handle, not a model");
+            }
+            let route = catalog.route(config, &default).await?;
+            probe(client, &route.reference()).await?;
+            Ok((route.provider.id.clone(), route.reference()))
+        })
+        .await
+        .context("Connection check timed out after 12 seconds")
+        .and_then(|result| result);
+        ("default".to_owned(), result)
+    }) as BoxFuture<'_, (String, Result<(String, String)>)>);
+    for provider in &config.providers {
+        checks.push(Box::pin(async move {
+            // Kept under the no-artificial-limits rule (confirmed by the
+            // maintainer, 2026-11-24): a hung check fails, and the check can be
+            // run again.
+            let result = timeout(Duration::from_secs(12), async {
+                // Another model than the default this provider's name
+                // gives, which the default's own check probes; waiting on
+                // nothing but this provider's listing, even when that
+                // probes one model twice.
+                let models = catalog.models(provider, false).await?;
+                let skipped = crate::provider::split(&config.providers, &config.default_model)
+                    .filter(|(named, _)| named.id == provider.id)
+                    .map(|(_, id)| id);
+                let model = models
+                    .into_iter()
+                    .filter(|entry| crate::app::is_chat_model(&entry.id))
+                    .find(|entry| Some(entry.id.as_str()) != skipped)
+                    .map(|entry| format!("{}/{}", provider.id, entry.id))
+                    .context("No usable model was listed")?;
+                probe(client, &model).await?;
+                Ok((provider.id.clone(), model))
+            })
+            .await
+            .context("Connection check timed out after 12 seconds")
+            .and_then(|result| result);
+            (provider.id.clone(), result)
+        }));
+    }
+    let mut errors = Vec::new();
+    while let Some((check, result)) = checks.next().await {
+        match result {
+            Ok((provider, model)) => {
+                *catalog.answered.lock() = Some(model.clone());
+                return Ok(json!({"provider": provider, "model": model}));
+            }
+            Err(error) => errors.push(format!("{check}: {error:#}")),
+        }
+    }
+    bail!("No provider is ready. {}", errors.join("; "))
+}
+
+async fn probe(client: &dyn ResponsesClient, model: &str) -> Result<String> {
+    let request = Request {
+        model: model.to_owned(),
+        instructions: "This is a connection check. Reply briefly.".to_owned(),
+        input: vec![river_pilot_harness::Item::user_text("Hello")],
+        tools: Vec::new(),
+        effort: None,
+        thread: None,
+        tools_read_only: false,
+        web_search: None,
+    };
+    let (sink, mut events) = mpsc::channel(16);
+    let (result, ()) = tokio::join!(client.stream(&request, sink), async {
+        while events.recv().await.is_some() {}
+    });
+    result.with_context(|| format!("Checking inference with {model}"))?;
+    Ok(model.to_owned())
+}
+
+/// Whether a provider here serves `model`, as the composer marks a thread's
+/// model and the window asks whether it has a model to use at all:
+/// `available` is true when a usable provider lists it, false when every
+/// one that could was listed and none does, or when the provider routing
+/// sends it to without a listing waits for its sign-in, and null while one
+/// that might could not be listed, or routing would send it to a provider
+/// unlisted (one it names, or the only one), which may serve it all the
+/// same. When false, `reason` says so, `waiting` names the sign-ins
+/// providers wait for, and `default` is the model new threads take
+/// (`Catalog::served_default`) while a provider serves that one, to offer
+/// in its place; it never changes the thread.
+/// Total budget for `availability`: keeps recovery, listing, and fallback
+/// default lookups strictly within `model_availability`'s 30 s linked-host
+/// peer timeout (`session::Request::peer_timeout`).
+const AVAILABILITY_BUDGET: Duration = Duration::from_secs(25);
+
+pub async fn availability(catalog: &Catalog, config: &Config, model: &str) -> Value {
+    availability_within(catalog, config, model, AVAILABILITY_BUDGET).await
+}
+
+pub(crate) async fn availability_within(
+    catalog: &Catalog,
+    config: &Config,
+    model: &str,
+    budget: Duration,
+) -> Value {
+    use futures_util::FutureExt;
+
+    let deadline = tokio::time::Instant::now() + budget;
+    // Routing sends a model to the provider it names, or to the only one
+    // there is, without asking its listing (`Catalog::route`): that
+    // provider may serve a model it does not list, and only it can say,
+    // once it is signed in.
+    let routed = crate::provider::split(&config.providers, model)
+        .map(|(provider, _)| provider)
+        .or(match config.providers.as_slice() {
+            [only] => Some(only),
+            _ => None,
+        });
+    let refused = if let Some(provider) = routed {
+        // Attempt one-shot automatic recovery for a persisted `requires_reauth`
+        // session within the shared availability deadline before checking readiness.
+        let _ =
+            tokio::time::timeout_at(deadline, catalog.accounts.try_recover(provider, false)).await;
+        let refused = catalog.accounts.require_ready(provider).err();
+        if refused.is_none() {
+            let served = catalog
+                .serves_before(config, model, Asking::List, deadline)
+                .await;
+            return json!({"available": served.filter(|served| *served)});
+        }
+        refused
+    } else {
+        // Bare model id across multiple providers: run unrelated healthy
+        // provider listings concurrently with deduplicated one-shot account
+        // recovery, all bounded by one shared deadline. Answering as soon as
+        // any provider lists `model` avoids waiting on a stalled recovery.
+        let recoveries: HashMap<
+            String,
+            futures_util::future::Shared<futures_util::future::BoxFuture<'_, ()>>,
+        > = config
+            .providers
+            .iter()
+            .filter_map(|provider| provider.account())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|name| {
+                let account = catalog.accounts.get(name)?;
+                (account.readiness() == Readiness::RequiresReauth).then(|| {
+                    let fut = async move {
+                        let _ = tokio::time::timeout_at(deadline, account.try_recover(false)).await;
+                    }
+                    .boxed()
+                    .shared();
+                    (name.to_owned(), fut)
+                })
+            })
+            .collect();
+        let candidates: Vec<&Provider> = config
+            .providers
+            .iter()
+            .filter(|provider| {
+                let set_up = crate::provider::set_up(provider, crate::provider::env_set, |acct| {
+                    catalog.accounts.signed_in(acct)
+                });
+                if !set_up {
+                    return false;
+                }
+                !catalog.accounts.signed_out(provider)
+                    || provider
+                        .account()
+                        .is_some_and(|acct| recoveries.contains_key(acct))
+            })
+            .collect();
+        let mut listings: FuturesUnordered<_> = candidates
+            .into_iter()
+            .map(|provider| {
+                let recovery = provider
+                    .account()
+                    .and_then(|acct| recoveries.get(acct))
+                    .cloned();
+                async move {
+                    if let Some(recovery) = recovery {
+                        recovery.await;
+                        if catalog.accounts.signed_out(provider) {
+                            // Recovery did not make this account usable; treat it as
+                            // signed out rather than an unknown listing failure.
+                            return Ok(false);
+                        }
+                    }
+                    catalog
+                        .models_before(provider, false, deadline)
+                        .await
+                        .map(|models| models.iter().any(|entry| entry.id == model))
+                }
+            })
+            .collect();
+        let mut unknown = false;
+        let mut served = None;
+        while let Some(listed) = listings.next().await {
+            match listed {
+                Ok(true) => {
+                    served = Some(true);
+                    break;
+                }
+                Ok(false) => {}
+                Err(_) => unknown = true,
+            }
+        }
+        let served = served.or((!unknown).then_some(false));
+        if served != Some(false) {
+            return json!({"available": served.filter(|served| *served)});
+        }
+        None
+    };
+    // Named as the model list names them: one sign-in's providers as one.
+    let leads = crate::provider::group_leads(&config.providers);
+    let waiting: Vec<&str> = config
+        .providers
+        .iter()
+        .filter(|provider| catalog.accounts.signed_out(provider))
+        .map(|provider| {
+            leads
+                .get(provider.id.as_str())
+                .map_or(provider.display_name(), |lead| lead.display_name())
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut reason = match missing_provider(config, model) {
+        Some(id) => format!(
+            "No provider {id:?} is configured on {}.",
+            crate::remote_control::computer_name()
+        ),
+        None => format!(
+            "No provider on {} serves {model}.",
+            crate::remote_control::computer_name()
+        ),
+    };
+    if !waiting.is_empty() {
+        reason.push_str(&format!(" Waiting for a sign-in: {}.", waiting.join(", ")));
+    } else if let Some(error) = &refused {
+        reason.push_str(&format!(" {error:#}."));
+    }
+    let default = catalog
+        .served_default_before(config, Asking::List, deadline)
+        .await;
+    let default = (default != model
+        && catalog
+            .serves_before(config, &default, Asking::List, deadline)
+            .await
+            == Some(true))
+    .then_some(default);
+    json!({
+        "available": false,
+        "reason": reason,
+        "waiting": waiting,
+        "default": default,
+    })
+}
+
+pub async fn route(state: &State, model: &str) -> Result<Route> {
+    state
+        .catalog
+        .route_current(model, || state.config.lock().clone())
+        .await
+}
+
+/// Where one model reference's requests go: its provider, the model id
+/// that provider serves, and the dialect for that model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Route {
+    pub provider: Provider,
+    pub model: String,
+    pub dialect: Dialect,
+    /// The owner the provider's listing names for the model, looked up only
+    /// for a provider with owner dialects.
+    pub owned_by: Option<String>,
+}
+
+impl Route {
+    /// `<provider>/<model>`.
+    pub fn reference(&self) -> String {
+        format!("{}/{}", self.provider.id, self.model)
+    }
+
+    /// With `groupName`, the name its provider's group reads as among
+    /// `providers` (`provider::group_leads`), as the model list names it.
+    pub fn description(&self, providers: &[Provider]) -> Value {
+        let leads = crate::provider::group_leads(providers);
+        json!({
+            "provider": self.provider.id,
+            "providerName": self.provider.display_name(),
+            "groupName": leads.get(self.provider.id.as_str()).map(|lead| lead.display_name()),
+            "model": self.model,
+            "baseUrl": self.provider.base_url,
+            "api": self.provider.api.label(),
+            "auth": self.provider.credential.label(),
+            "account": self.provider.account(),
+        })
+    }
+}
+
+pub struct RoutedClient {
+    core: Core,
+    window: u64,
+    notify: bool,
+    cached: Mutex<Option<CachedClient>>,
+}
+
+struct CachedClient {
+    route: Route,
+    retry: RetryPolicy,
+    settings: WindowOverride,
+    session: Option<Arc<dyn SessionAuth>>,
+    client: Arc<dyn ResponsesClient>,
+}
+
+fn same_session(left: &Option<Arc<dyn SessionAuth>>, right: &Option<Arc<dyn SessionAuth>>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl RoutedClient {
+    pub fn new(core: Core) -> Self {
+        Self {
+            core,
+            window: 0,
+            notify: true,
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub fn with_window(mut self, window: u64) -> Self {
+        self.window = window;
+        self
+    }
+
+    /// Suppresses Needs-you notices while still returning every error to the
+    /// caller: used by onboarding connectivity probes (`check_connection`) so
+    /// a background check while setup is open never leaves a stale card behind.
+    pub fn quiet(mut self) -> Self {
+        self.notify = false;
+        self
+    }
+
+    async fn client(
+        &self,
+        model: &str,
+    ) -> Result<(Arc<dyn ResponsesClient>, Route, WindowOverride)> {
+        let state = &self.core.state;
+        let mut route = route(state, model).await?;
+        let config = state.config.lock().clone();
+        let settings = config
+            .model_info(model)
+            .windows
+            .remove(&config.window(model, self.window).to_string())
+            .unwrap_or_default();
+        // A context tier that sends another model id (`modelId`) sends it
+        // that model's dialect, so it gets only the efforts that model takes.
+        if let Some(id) = settings.model_id.as_deref() {
+            route.dialect = route.provider.dialect_for(id, route.owned_by.as_deref());
+        }
+        let retry = RetryPolicy {
+            unreachable_window: config.harness.connect_retry_window(),
+            ..RetryPolicy::default()
+        };
+        let session = state.catalog.accounts.session(&route.provider);
+        let mut cached = self.cached.lock();
+        if let Some(entry) = cached.as_ref()
+            && entry.route == route
+            && entry.retry == retry
+            && entry.settings == settings
+            && same_session(&entry.session, &session)
+        {
+            return Ok((entry.client.clone(), route, settings));
+        }
+        let client = wire_client(
+            &route.provider,
+            route.dialect.clone(),
+            retry.clone(),
+            settings.header.as_deref(),
+            session.clone(),
+        )?;
+        *cached = Some(CachedClient {
+            route: route.clone(),
+            retry,
+            settings: settings.clone(),
+            session,
+            client: client.clone(),
+        });
+        Ok((client, route, settings))
+    }
+
+    /// What Settings and the model picker call `provider`: its group's name
+    /// (`provider::group_leads`), so a card about one of the providers one
+    /// sign-in adds names them as the user knows them.
+    fn group_name(&self, provider: &Provider) -> String {
+        let config = self.core.state.config.lock();
+        let leads = crate::provider::group_leads(&config.providers);
+        leads
+            .get(provider.id.as_str())
+            .map_or(provider.display_name(), |lead| lead.display_name())
+            .to_owned()
+    }
+}
+
+impl ResponsesClient for RoutedClient {
+    /// Sends `request` to its model's provider: the model id that provider
+    /// serves (or the context tier's `modelId`), an effort the provider
+    /// takes, and hosted web search only where the provider hosts it.
+    fn stream<'a>(
+        &'a self,
+        request: &'a Request,
+        sink: EventSink,
+    ) -> BoxFuture<'a, Result<Completion>> {
+        Box::pin(async move {
+            let (client, route, settings) = self.client(&request.model).await?;
+            let accounts = &self.core.state.catalog.accounts;
+            accounts.try_recover(&route.provider, false).await;
+            if let Err(error) = accounts.require_ready(&route.provider) {
+                if self.notify
+                    && let Some(name) = route.provider.account()
+                    && let Some(account) = accounts.get(name)
+                    && let Some(notice) = sign_in_notice(
+                        name,
+                        &account.label(),
+                        &self.group_name(&route.provider),
+                        account.readiness(),
+                    )
+                {
+                    crate::errors::show(&self.core, notice);
+                }
+                return Err(error);
+            }
+            if let Some(name) = route.provider.account() {
+                crate::errors::withdraw_account(&self.core, name);
+            }
+            let request = routed_request(
+                request,
+                settings.model_id.unwrap_or(route.model.clone()),
+                &route.dialect,
+            );
+            let result = client.stream(&request, sink).await;
+            if self.notify
+                && let Err(error) = &result
+            {
+                if let Some(RequestError::Refused { code, message, url }) = error.downcast_ref() {
+                    crate::errors::show(
+                        &self.core,
+                        refusal_card(
+                            &self.group_name(&route.provider),
+                            &route.provider,
+                            code,
+                            message,
+                            url.as_deref(),
+                        ),
+                    );
+                } else if let Some(RequestError::Terminal(detail)) = error.downcast_ref()
+                    && let Some(card) = limit_card(&self.group_name(&route.provider), detail)
+                {
+                    crate::errors::show(&self.core, card);
+                }
+            }
+            result
+        })
+    }
+}
+
+/// The Needs-you card for an account that is not ready to authorize requests:
+/// names the account, says why, and offers Open Providers. While a sign-in is
+/// already in progress (`Readiness::Pending`), no card is shown.
+fn sign_in_notice(
+    account: &str,
+    label: &str,
+    group: &str,
+    readiness: Readiness,
+) -> Option<crate::errors::Notice> {
+    let (title, text) = match readiness {
+        Readiness::Ready | Readiness::Pending => return None,
+        Readiness::SignedOut => (
+            format!("Sign in to {label}"),
+            format!(
+                "{group} needs you signed in to {label}. Sign in under Settings → Providers, then send the thread a message to retry."
+            ),
+        ),
+        Readiness::RequiresReauth => {
+            let lead = if group == label {
+                format!("Your {label} session expired.")
+            } else {
+                format!("Your {label} session expired for {group}.")
+            };
+            (
+                format!("Sign in to {label} again"),
+                format!(
+                    "{lead} Sign in again under Settings → Providers, then send the thread a message to retry."
+                ),
+            )
+        }
+        Readiness::SigningOut => (
+            format!("Finish signing out of {label}"),
+            format!(
+                "Your previous {label} sign-out did not finish. Retry signing out under Settings → Providers, then sign in again."
+            ),
+        ),
+    };
+    Some(crate::errors::Notice {
+        open_providers: true,
+        account: Some(account.to_owned()),
+        ..crate::errors::Notice::new(&title, &text)
+    })
+}
+
+/// The client for `provider`'s wire API, reading `dialect`, with the
+/// signed-in account a `session:` credential names.
+pub(crate) fn wire_client(
+    provider: &Provider,
+    dialect: Dialect,
+    retry: RetryPolicy,
+    header: Option<&str>,
+    session: Option<Arc<dyn SessionAuth>>,
+) -> Result<Arc<dyn ResponsesClient>> {
+    let endpoint = provider.endpoint();
+    Ok(match provider.api {
+        Api::Responses => Arc::new(
+            HttpClient::new(endpoint, retry)?
+                .with_header(header)?
+                .with_dialect(dialect)
+                .with_session(session),
+        ),
+        Api::Messages => Arc::new(
+            MessagesClient::new(endpoint, retry)?
+                .with_header(header)?
+                .with_dialect(dialect)?
+                .with_session(session),
+        ),
+        Api::Interactions => Arc::new(
+            InteractionsClient::new(endpoint, retry)?
+                .with_header(header)?
+                .with_dialect(dialect)
+                .with_session(session),
+        ),
+        Api::Chat => Arc::new(
+            ChatClient::new(endpoint, retry)?
+                .with_header(header)?
+                .with_dialect(dialect)
+                .with_session(session),
+        ),
+    })
+}
+
+/// `request` as its provider gets it: the model id that provider serves,
+/// an effort the provider takes, and hosted web search only where the
+/// provider hosts it.
+pub(crate) fn routed_request(request: &Request, model: String, dialect: &Dialect) -> Request {
+    let mut request = request.clone();
+    request.model = model;
+    request.effort = dialect.effort(request.effort.as_deref());
+    if !dialect.hosted_search {
+        request.web_search = None;
+    }
+    request
+}
+
+/// The Needs-you card for `provider`'s refusal of the account
+/// (`river_pilot_harness::responses::REFUSALS`, `USAGE_REFUSAL`), which `name`
+/// names as the user knows it (`refusal`). The refusal's `url` is a link on
+/// the card, https only. A refusal for data not shared offers the data
+/// sharing of the account whose preset offers it (`crate::sharing`); one
+/// for terms not accepted offers to sign the account in again, as its
+/// service shows the terms when one signs in, and its `url` is the terms.
+fn refusal_card(
+    name: &str,
+    provider: &Provider,
+    code: &str,
+    message: &str,
+    url: Option<&str>,
+) -> crate::errors::Notice {
+    let sharing = (code == SHARING_REQUIRED)
+        .then(|| crate::sharing::offered_by(provider))
+        .flatten();
+    // The OAuth sign-ins' accounts (`crate::oauth`); ChatGPT's own sign-in
+    // has its own controls.
+    let sign_in = (code == TERMS_REQUIRED)
+        .then(|| provider.account())
+        .flatten()
+        .filter(|account| *account != crate::oauth::CHATGPT);
+    let (title, text) = refusal(name, code, message, sharing.is_some(), sign_in.is_some());
+    // A card that opens the provider's data sharing in place needs no page
+    // for it.
+    let url = url
+        .filter(|url| crate::sharing::https(url))
+        .filter(|_| sharing.is_none());
+    crate::errors::Notice {
+        url: url.map(str::to_owned),
+        url_label: (code == TERMS_REQUIRED && url.is_some()).then(|| "Read the terms".to_owned()),
+        sharing: sharing.map(str::to_owned),
+        sign_in: sign_in.map(str::to_owned),
+        ..crate::errors::Notice::new(&title, &text)
+    }
+}
+
+/// The title and text of the card for `provider`'s refusal `code`, with the
+/// service's own words, `message`, where it gave them, on a card that offers
+/// the provider's data sharing (`sharing`) or signing in to it again
+/// (`sign_in`).
+fn refusal(
+    provider: &str,
+    code: &str,
+    message: &str,
+    sharing: bool,
+    sign_in: bool,
+) -> (String, String) {
+    let said = sentence(message);
+    match code {
+        river_pilot_harness::responses::USAGE_REFUSAL => (
+            format!("{provider} can't bill your account"),
+            format!("{message} Then send the thread a message to retry."),
+        ),
+        "not_allowed" if !said.is_empty() => (
+            format!("{provider} access needed"),
+            format!("{said} When you have access, send the thread a message to retry."),
+        ),
+        "not_allowed" => (
+            format!("{provider} access needed"),
+            format!(
+                "Your {provider} account may not use it yet. Ask its administrators for access, then send the thread a message to retry."
+            ),
+        ),
+        "staff_check_failed" => (
+            format!("{provider} could not confirm your access"),
+            format!(
+                "Sign out of {provider} and sign in again under Settings → Providers, then send the thread a message to retry."
+            ),
+        ),
+        SHARING_REQUIRED => (
+            format!("{provider} data sharing needed"),
+            format!(
+                "{} {}",
+                said_or(
+                    said,
+                    format!("{provider} requires data sharing for your account.")
+                ),
+                if sharing {
+                    "Review it here; once it is on, send the thread a message to retry."
+                } else {
+                    "Once it is on, send the thread a message to retry."
+                }
+            ),
+        ),
+        TERMS_REQUIRED => {
+            let tells_sign_in = said.to_ascii_lowercase().contains("sign in");
+            let follow_up = if sign_in && !tells_sign_in {
+                format!(
+                    "Sign in to {provider} again to accept them, then send the thread a message to retry."
+                )
+            } else if tells_sign_in {
+                "Then send the thread a message to retry.".to_owned()
+            } else {
+                "Accept them, then send the thread a message to retry.".to_owned()
+            };
+            (
+                format!("{provider} terms to accept"),
+                format!(
+                    "{} {follow_up}",
+                    said_or(said, format!("{provider} asks you to accept its terms.")),
+                ),
+            )
+        }
+        _ => (
+            format!("Your {provider} account is blocked"),
+            format!(
+                "{provider} refuses requests from your account. Ask its administrators to unblock it."
+            ),
+        ),
+    }
+}
+
+/// A Needs-you card for a provider whose allowance or shared capacity is
+/// spent (`quota_code` or `CAPACITY_EXHAUSTED`), offering to open Settings →
+/// Providers so the user can add or switch providers. None for other errors.
+fn limit_card(provider: &str, detail: &str) -> Option<crate::errors::Notice> {
+    // `service_error` leads with the unescaped `error.message` followed by
+    // `\n\n{path}: HTTP {status}: {json}`; split from the right so a
+    // multi-paragraph `error.message` containing `{` never shadows the JSON.
+    let raw = detail.rsplit_once("\n\n").map_or(detail, |(_, raw)| raw);
+    let brace = raw.find('{')?;
+    let body: Value = serde_json::from_str(&raw[brace..]).ok()?;
+    let error = body.get("error")?;
+    let code = error["code"].as_str().unwrap_or_default();
+    let kind = error["type"].as_str().unwrap_or_default();
+    let is_quota = river_pilot_harness::responses::quota_code(code)
+        || river_pilot_harness::responses::quota_code(kind);
+    let is_capacity = code == river_pilot_harness::responses::CAPACITY_EXHAUSTED
+        || kind == river_pilot_harness::responses::CAPACITY_EXHAUSTED;
+    if !is_quota && !is_capacity {
+        return None;
+    }
+    let said = sentence(error["message"].as_str().unwrap_or_default());
+    let lower = said.to_ascii_lowercase();
+    let mentions_providers = lower.contains("provider") || lower.contains("settings");
+    let (title, fallback) = if is_quota {
+        (
+            format!("{provider} limit reached"),
+            format!("Your {provider} allowance is spent."),
+        )
+    } else {
+        (
+            format!("{provider} capacity reached"),
+            format!("{provider} capacity is exhausted for now."),
+        )
+    };
+    let lead = said_or(said, fallback);
+    let text = if mentions_providers {
+        lead
+    } else {
+        format!("{lead} You can add another provider in Settings → Providers meanwhile.")
+    };
+    Some(crate::errors::Notice {
+        open_providers: true,
+        ..crate::errors::Notice::new(&title, &text)
+    })
+}
+
+/// `said`, unless it is empty.
+fn said_or(said: String, otherwise: String) -> String {
+    if said.is_empty() { otherwise } else { said }
+}
+
+/// A service's words as a sentence on a card: trimmed, and ending in a
+/// stop. Empty when it said nothing.
+fn sentence(message: &str) -> String {
+    let said = message.trim();
+    if said.is_empty() || said.ends_with(['.', '!', '?']) {
+        said.to_owned()
+    } else {
+        format!("{said}.")
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "providers_tests.rs"]
+mod tests;

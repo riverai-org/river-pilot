@@ -1,0 +1,888 @@
+import { Fragment, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useWaitOwner } from './afterConfirmed';
+import { DaemonCapabilities } from './hooks';
+import { EffortSlider } from './EffortSlider';
+import { imeKey } from './keys';
+import { focusedComposer } from './splitView';
+import { useModelAvailability } from './model-availability';
+import { listsNoModels, offersNoModels, useModelCatalog } from './model-catalog';
+import { groupLead } from './providerGroups';
+import { cancelled } from './provisional';
+import { favoriteModels, toggleFavoriteModel } from './model-favorites';
+import {
+  groupName,
+  modelEffort,
+  modelEfforts,
+  modelParts,
+  onePerGroup,
+  rankModels,
+  type ModelRow,
+} from './models';
+import { usePresets } from './ProviderSettings';
+import {
+  consentFor,
+  ModelOfferPill,
+  ModelSharingAsk,
+  NOT_SAVED,
+  type SharingConsent,
+} from './ProviderSharing';
+import { report } from './report';
+import {
+  seeOffers,
+  setSharing,
+  useOffersSeen,
+  useSharingOffers,
+  useSharingToAsk,
+} from './sharingOffers';
+import type { Config, ModelList, ModelOption, SharingOffer } from './types';
+
+/**
+ * The providers a host has, by id, in its order: as its model list says
+ * them, or, from a host from before it did, every provider the list names.
+ */
+export function hostProviders(list: ModelList): string[] {
+  if (list.providers) return list.providers;
+  return [
+    ...new Set(
+      [
+        ...list.models.map((model) => model.provider ?? ''),
+        ...list.errors.map((error) => error.endpoint),
+        ...(list.unavailable ?? []).map((entry) => entry.provider),
+      ].filter(Boolean),
+    ),
+  ];
+}
+
+/**
+ * Why the linked host `hostName` cannot run `model`, a reference to a
+ * provider this computer has (`config`) and that host, by its model `list`,
+ * lacks, as a favorite chosen on this computer is: such a model is never
+ * one to send there. Undefined whenever the host might route it after all,
+ * as `Catalog::route` in crates/core/src/providers.rs does: while the list
+ * is not loaded or a provider there could not be listed; when a provider
+ * there lists the reference, or serves any id that starts as it does (a
+ * model id with a slash in it runs on the first provider whose full listing
+ * has it, and the picker's list leaves some of those out, as a dated
+ * snapshot beside its alias); on a host with one provider, which takes
+ * every model; and for any reference that names no provider this computer
+ * has. The host's own answer (`model_availability`) decides the rest.
+ */
+export function unservedOn(
+  config: Config,
+  list: ModelList | undefined,
+  hostName: string,
+  model: string,
+): string | undefined {
+  if (!list || list.errors.length > 0) return undefined;
+  const slash = model.indexOf('/');
+  if (slash <= 0 || slash === model.length - 1) return undefined;
+  const id = model.slice(0, slash);
+  const namespace = `${id}/`;
+  if (list.models.some((entry) => entry.id === model || (entry.model ?? '').startsWith(namespace)))
+    return undefined;
+  const providers = hostProviders(list);
+  if (providers.length === 1 || providers.includes(id)) return undefined;
+  const lead = groupLead(config.providers, id);
+  if (!lead) return undefined;
+  return `${lead.name || lead.id} isn’t set up on ${hostName}`;
+}
+
+export function modelWindow(config: Config, model: string): number {
+  return windowChoices(config, model)[0];
+}
+
+export function windowLabel(tokens: number): string {
+  return tokens >= 1_000_000 ? `${tokens / 1_000_000}M` : `${Math.round(tokens / 1000)}K`;
+}
+
+/**
+ * The context windows `model` offers, as `Config::model_info` in
+ * crates/core/src/config.rs reads them: an exact key, else the longest
+ * matching `prefix*`, for the whole `<provider>/<model>` reference first and
+ * then for the model id alone.
+ */
+export function windowChoices(config: Config, model: string): number[] {
+  const lookup = (name: string) => {
+    const exact = config.models[name];
+    if (exact) return exact.contextWindows;
+    let best: { length: number; windows: number[] } | undefined;
+    for (const [key, info] of Object.entries(config.models)) {
+      if (!key.endsWith('*')) continue;
+      const prefix = key.slice(0, -1);
+      if (name.startsWith(prefix) && prefix.length > (best?.length ?? -1)) {
+        best = { length: prefix.length, windows: info.contextWindows };
+      }
+    }
+    return best?.windows;
+  };
+  const slash = model.indexOf('/');
+  const provider = slash > 0 ? model.slice(0, slash) : '';
+  const bare = (config.providers ?? []).some((entry) => entry.id === provider)
+    ? model.slice(slash + 1)
+    : undefined;
+  return lookup(model) ?? (bare ? lookup(bare) : undefined) ?? [200_000, 1_000_000];
+}
+
+/**
+ * The sign-in account the provider of model `id` (listed by `provider`, or
+ * named by its reference's prefix) uses, if it uses one.
+ */
+export function signInOf(config: Config, id: string, provider?: string): string | undefined {
+  const slash = id.indexOf('/');
+  const named = provider ?? (slash > 0 ? id.slice(0, slash) : undefined);
+  const credential = config.providers.find((entry) => entry.id === named)?.credential;
+  return credential?.startsWith('session:') ? credential.slice('session:'.length) : undefined;
+}
+
+/** `ModelSharingAsk` with the preset its provider came from, read only while it shows. */
+function SharingAsk({
+  config,
+  provider,
+  ...props
+}: Omit<Parameters<typeof ModelSharingAsk>[0], 'preset'> & { config: Config; provider?: string }) {
+  const presets = usePresets(report);
+  const preset = config.providers.find((entry) => entry.id === provider)?.preset;
+  return <ModelSharingAsk {...props} preset={presets?.find((entry) => entry.id === preset)} />;
+}
+
+/**
+ * The offer a sign-in of this computer promotes, as a chip at the top of the
+ * composer: it opens the model menu on the offer's model. It shows until the
+ * model menu first opens, however it opens, and again for a new offer; never
+ * for a thread on a linked host, whose sign-ins are its own, nor once the
+ * thread uses the model.
+ */
+export function OfferChip({
+  config,
+  current,
+  linked,
+  open,
+}: {
+  config: Config;
+  current: string;
+  linked: boolean;
+  open(model: string): void;
+}) {
+  const offers = useSharingOffers();
+  const seen = useOffersSeen();
+  if (linked) return null;
+  for (const provider of config.providers) {
+    const account = provider.credential?.startsWith('session:')
+      ? provider.credential.slice('session:'.length)
+      : undefined;
+    const offer = offers?.find((entry) => entry.account === account && entry.offered);
+    const promotion = offer?.promotion;
+    const served = promotion?.models[0];
+    if (!offer || !promotion || !served || seen.includes(promotion.title)) continue;
+    const model = `${provider.id}/${served}`;
+    if (model === current) return null;
+    return (
+      <span className="composer-offer">
+        <OfferPill
+          preset={provider.preset}
+          offer={offer}
+          use={() => {
+            open(model);
+          }}
+        />
+      </span>
+    );
+  }
+  return null;
+}
+
+/** `ModelOfferPill` with its provider's preset, read only while it shows. */
+function OfferPill({
+  preset,
+  ...props
+}: Omit<Parameters<typeof ModelOfferPill>[0], 'preset' | 'picked'> & { preset?: string }) {
+  const presets = usePresets(report);
+  return (
+    <ModelOfferPill
+      {...props}
+      picked={false}
+      preset={presets?.find((entry) => entry.id === preset)}
+    />
+  );
+}
+
+type Row = ModelRow;
+
+/**
+ * How a model choice goes, for `Palette`'s `choose`. A thread being created
+ * takes its model once its host has it: `choose` calls `waiting` before it
+ * waits, which leaves the palette closable, ending the wait (`signal`, the
+ * palette's own); and `sent` once it hands the choice to the host, which
+ * the palette then waits for.
+ */
+export interface ModelChoice {
+  signal: AbortSignal;
+  waiting(): void;
+  sent(): void;
+}
+
+export function Palette({
+  config,
+  host,
+  hostName,
+  current,
+  currentEffort,
+  currentWindow,
+  recent,
+  select,
+  choose,
+  close,
+  openProviders,
+}: {
+  config: Config;
+  /**
+   * The linked host that runs the thread, by id: its models are offered,
+   * not this computer's. None for a thread on this computer.
+   */
+  host?: string;
+  /** What to call that host. */
+  hostName?: string;
+  current: string;
+  currentEffort: string;
+  currentWindow: number | null;
+  recent: string[];
+  /** The model highlighted as it opens, if not the current one. */
+  select?: string;
+  choose(
+    model: string,
+    effort: string,
+    contextWindow: number | null,
+    choice: ModelChoice,
+  ): Promise<void> | void;
+  close(): void;
+  /** Opens Settings on its providers, where the user adds one of their own. */
+  openProviders?(): void;
+}) {
+  const [favorites, setFavorites] = useState(favoriteModels);
+  const [query, setQuery] = useState('');
+  const [selected, setSelected] = useState(select ?? current);
+  const [effort, setEffort] = useState(currentEffort || config.defaultEffort);
+  const [chosenWindow, setChosenWindow] = useState(currentWindow || null);
+  const [windowModel, setWindowModel] = useState(current);
+  /**
+   * `waiting` for the thread's host, when the palette can still be closed;
+   * `saving` once the choice is on its way, when it cannot.
+   */
+  const [phase, setPhase] = useState<'idle' | 'waiting' | 'saving'>('idle');
+  const saving = phase === 'saving';
+  const busy = phase !== 'idle';
+  const sending = useRef(false);
+  const applying = useRef(false);
+  const activeRow = useRef<HTMLLIElement>(null);
+  const [error, setError] = useState('');
+  /** The data sharing check the user gave in the menu, and whether its words changed. */
+  const [consent, setConsent] = useState<SharingConsent | null>(null);
+  const [sharingChanged, setSharingChanged] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const prompt = focusedComposer();
+    const value = prompt?.value;
+    const selection =
+      prompt && ([prompt.selectionStart, prompt.selectionEnd, prompt.selectionDirection] as const);
+    input.current?.focus();
+    return () => {
+      const current = focusedComposer();
+      current?.focus({ preventScroll: true });
+      if (current && current === prompt && current.value === value && selection)
+        current.setSelectionRange(...selection);
+    };
+  }, []);
+  /** Owns the wait of a choice for a thread being created: closing the palette ends it. */
+  const waits = useWaitOwner();
+  const { list, refreshing, loading, error: loadError, refetch } = useModelCatalog(config, host);
+  // No model to choose, as far as the list can say: offer the user's own provider.
+  const offerOwn =
+    !host && !!openProviders && offersNoModels(list) && !refreshing && !loading?.length && !query;
+  // The host's own word on the thread's model: a provider may run one it does not list.
+  const canAsk = useContext(DaemonCapabilities).includes('model_availability');
+  const ownAvailability = useModelAvailability(config, current, canAsk && offerOwn, host);
+  // Nothing can run any model, not even the thread's own: list nothing but that offer. A
+  // provider waiting for its sign-in, or one that may run a model it does not list, keeps
+  // the thread's model and its settings.
+  const noModels = offerOwn && listsNoModels(list) && ownAvailability?.available === false;
+  const canRefetch = useContext(DaemonCapabilities).includes('refresh_models');
+  // A linked host's groups list in its own providers' order.
+  const order = useMemo(
+    () =>
+      host ? (list ? hostProviders(list) : []) : config.providers.map((provider) => provider.id),
+    [host, list, config.providers],
+  );
+  const offers = useSharingOffers();
+  // When a local sign-in's offer names promoted models that the catalog fetch
+  // refused (e.g. `sharing_required`) or omitted, include them from the offer
+  // itself so the promotion and its consent control stay reachable, without
+  // duplicating models already present in the catalog.
+  const catalogModels = useMemo((): ModelOption[] => {
+    const listed = list?.models ?? [];
+    if (host || !offers?.length) return listed;
+    const missing: ModelOption[] = [];
+    const added = new Set<string>();
+    for (const offer of offers) {
+      const promotion = offer.offered ? offer.promotion : undefined;
+      if (!promotion?.models.length) continue;
+      const lead = config.providers.find(
+        (entry) => entry.credential === `session:${offer.account}`,
+      );
+      if (!lead) continue;
+      const name = lead.name || offer.name || lead.id;
+      for (const served of promotion.models) {
+        if (!served.trim()) continue;
+        const alreadyListed = listed.some(
+          (entry) =>
+            signInOf(config, entry.id, entry.provider) === offer.account &&
+            (entry.model ?? entry.id.slice(entry.id.indexOf('/') + 1)) === served,
+        );
+        const id = `${lead.id}/${served}`;
+        if (alreadyListed || added.has(id)) continue;
+        added.add(id);
+        missing.push({
+          id,
+          model: served,
+          provider: lead.id,
+          providerName: name,
+          group: lead.id,
+          groupName: name,
+          api: lead.api,
+        });
+      }
+    }
+    return missing.length ? [...listed, ...missing] : listed;
+  }, [list, host, offers, config]);
+  const effectiveList = useMemo((): ModelList | undefined => {
+    if (list) return catalogModels === list.models ? list : { ...list, models: catalogModels };
+    return catalogModels.length ? { models: catalogModels, errors: [] } : undefined;
+  }, [list, catalogModels]);
+  /**
+   * The promotion a row's model is under, which the menu marks: the account
+   * its provider signs in with is offered sharing, and the offer names the
+   * model. The menu marks it free, under the offer's own label: it is used
+   * only with the sharing on, which choosing it asks for.
+   */
+  const promotionOf = (row: Row) => {
+    if (host) return undefined;
+    const account = signInOf(config, row.model.id, row.model.provider);
+    const id = row.model.model ?? row.model.id.slice(row.model.id.indexOf('/') + 1);
+    return offers?.find(
+      (entry) =>
+        entry.account === account && entry.offered && !!entry.promotion?.models.includes(id),
+    )?.promotion;
+  };
+  const promoted = (row: Row) => !!promotionOf(row);
+  // The models an offer is for lead the menu, under their own heading,
+  // until the user searches: each once, out of the groups below.
+  const ranked = useMemo((): Row[] => {
+    const all = rankModels(catalogModels, query, recent, favorites, order);
+    if (query) return all;
+    const seen = new Set<string>();
+    const free = all
+      .filter((row) => promoted(row) && !seen.has(row.model.id) && seen.add(row.model.id))
+      .map((row) => ({ ...row, group: promotionOf(row)!.label, section: 'promotion' }));
+    return [...free, ...all.filter((row) => !seen.has(row.model.id))];
+    // `promotionOf` reads the offers and the configuration, listed here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalogModels, query, recent, favorites, order, offers, config, host]);
+  const typed = query.trim();
+  // Apply typed names before starring them: the host may resolve a nickname
+  // to a different model ID, which is the identity favorite cycling needs.
+  const custom = typed && !ranked.some((row) => row.model.id === typed) ? typed : '';
+  const rows: Row[] = custom
+    ? [...ranked, { model: { id: custom }, group: '', section: '' }]
+    : [...ranked];
+  // Dismiss an offer's composer chip only once a promoted row for it has
+  // actually been shown in this menu.
+  const shownOfferTitles = useMemo(() => {
+    if (host) return [];
+    const titles = new Set<string>();
+    for (const row of ranked) {
+      const promotion = promotionOf(row);
+      if (promotion) titles.add(promotion.title);
+    }
+    return [...titles];
+    // `promotionOf` reads the offers and the configuration, listed here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ranked, host, config, offers]);
+  useEffect(() => {
+    if (shownOfferTitles.length > 0) seeOffers(shownOfferTitles);
+  }, [shownOfferTitles]);
+  // Keep custom current and pending models available even after unfavoriting. With no
+  // model listed and the thread's own one that no provider serves, that one alone goes: a
+  // favorite or a pending choice a provider may run unlisted stays.
+  for (const id of [current, selected]) {
+    if (noModels && id === current) continue;
+    if (id && (!query || id === selected) && !rows.some((row) => row.model.id === id))
+      rows.splice(favorites.length, 0, {
+        model: { id },
+        group: query ? '' : 'recent',
+        section: query ? '' : 'recent',
+      });
+  }
+  /** Why the thread's host cannot run a row's model, when it is sure it cannot. */
+  const unserved = (id: string) =>
+    host ? unservedOn(config, list, hostName ?? host, id) : undefined;
+  const cursor = Math.max(
+    0,
+    rows.findIndex((row) => row.model.id === selected),
+  );
+  const highlighted = rows[cursor]?.model.id;
+  const blocked = highlighted ? unserved(highlighted) : undefined;
+  // A model whose provider signs in with an account that is offered data
+  // sharing it has not turned on is asked for it here, before it is chosen:
+  // the provider serves it only while the account shares. Only this
+  // computer's sign-ins are known; a linked host's are its own.
+  const highlightedProvider = rows[cursor]?.model.provider;
+  const askedOf =
+    !host && highlighted ? signInOf(config, highlighted, highlightedProvider) : undefined;
+  const offered = useSharingToAsk(askedOf);
+  // Only the models the sharing is for ask: the id the provider serves, as
+  // the row lists it, or the reference's part after its provider.
+  const served = rows[cursor]?.model.model ?? highlighted?.slice(highlighted.indexOf('/') + 1);
+  const sharing =
+    offered?.promotion && served && offered.promotion.models.includes(served) ? offered : undefined;
+  // The model is free while the account shares, and offered no other way:
+  // it is chosen only once the box is checked.
+  const sharingChecked = !!sharing && consentFor(consent, sharing);
+  const needsSharing = !!sharing && !sharingChecked;
+  /** The next row from the cursor, `step` at a time, whose model the host can run. */
+  const step = (by: 1 | -1) => {
+    for (let index = cursor + by; index >= 0 && index < rows.length; index += by)
+      if (!unserved(rows[index].model.id)) return rows[index].model.id;
+    return rows[cursor]?.model.id ?? '';
+  };
+  const efforts = modelEfforts(highlighted ?? current, host);
+  const selectedEffort = modelEffort(highlighted ?? current, effort, host);
+  const windows = windowChoices(config, highlighted ?? current);
+  /** The window the model runs with when none is chosen. */
+  const defaultWindow = modelWindow(config, highlighted ?? current);
+  const selectedWindow =
+    chosenWindow !== null && windows.includes(chosenWindow) ? chosenWindow : null;
+  if (windowModel !== (highlighted ?? current)) {
+    setWindowModel(highlighted ?? current);
+    setChosenWindow(selectedWindow);
+  }
+  useEffect(() => {
+    activeRow.current?.scrollIntoView({ block: 'nearest' });
+  }, [highlighted]);
+  const dismiss = () => {
+    if (!sending.current) close();
+  };
+  const apply = async () => {
+    if (!highlighted || blocked || needsSharing || applying.current) return;
+    // The palette's own: closing it ends a wait for the thread's host, and
+    // nothing of this choice touches a palette opened after.
+    const signal = waits();
+    applying.current = true;
+    sending.current = true;
+    setPhase('saving');
+    setError('');
+    try {
+      if (sharing && sharingChecked && (await turnOnSharing(sharing))) {
+        setPhase('idle');
+        return;
+      }
+      await choose(highlighted, selectedEffort, selectedWindow, {
+        signal,
+        waiting: () => {
+          if (signal.aborted) return;
+          sending.current = false;
+          setPhase('waiting');
+        },
+        sent: () => {
+          if (signal.aborted) return;
+          sending.current = true;
+          setPhase('saving');
+        },
+      });
+      if (!signal.aborted) close();
+    } catch (error) {
+      // Closed while it waited for the thread's host: nothing to say.
+      if (signal.aborted || cancelled(error)) return;
+      if (error instanceof SharingNotSaved) {
+        void report(error.cause);
+        setError(NOT_SAVED);
+        return;
+      }
+      setError(`Could not apply model selection: ${String(error)}`);
+    } finally {
+      applying.current = false;
+      sending.current = false;
+      if (!signal.aborted) setPhase('idle');
+    }
+  };
+  /**
+   * Turns `offer`'s data sharing on, as checked: whether its words changed
+   * meanwhile, in which case the check is cleared to give again.
+   */
+  const turnOnSharing = async (offer: SharingOffer) => {
+    let changed: boolean;
+    try {
+      changed = await setSharing(offer, true);
+    } catch (error) {
+      throw new SharingNotSaved(error);
+    }
+    setSharingChanged(changed);
+    if (changed) setConsent(null);
+    return changed;
+  };
+  return (
+    <div className="palette-backdrop" data-tauri-drag-region="deep" onClick={dismiss}>
+      <div
+        className="palette model-palette"
+        data-tauri-drag-region="false"
+        role="dialog"
+        aria-label="Choose model"
+        aria-busy={busy}
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            dismiss();
+          }
+        }}
+      >
+        <div className="palette-search">
+          <input
+            ref={input}
+            aria-label="Model search"
+            placeholder="Search models…"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls="model-options"
+            aria-activedescendant={highlighted ? `model-option-${cursor}` : undefined}
+            disabled={busy}
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setSelected('');
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setSelected(step(1));
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setSelected(step(-1));
+              } else if (e.key === 'Enter' && !imeKey(e.nativeEvent)) {
+                e.preventDefault();
+                void apply();
+              }
+            }}
+          />
+        </div>
+        {/* The models scroll on the left; the chosen model's settings and the offer stay on the right. */}
+        <div className="palette-body">
+          <div className="palette-list">
+            <ul id="model-options" role="listbox" aria-label="Models">
+              {rows.map((row, index) => {
+                const { model, group, section, bare, source } = row;
+                const reason = unserved(model.id);
+                return (
+                  <Fragment key={model.id}>
+                    {group && section !== rows[index - 1]?.section && (
+                      <li className="palette-group" role="presentation">
+                        {group}
+                      </li>
+                    )}
+                    <li
+                      role="option"
+                      aria-selected={index === cursor}
+                      aria-disabled={reason ? true : undefined}
+                      title={reason}
+                      className={`${index === cursor ? 'active' : ''} ${model.id === current ? 'current' : ''} ${reason ? 'unserved' : ''}`}
+                      id={`model-option-${index}`}
+                      ref={index === cursor ? activeRow : undefined}
+                      onClick={() => {
+                        if (busy) return;
+                        // A model the thread's host cannot run is shown, never chosen.
+                        if (!reason) setSelected(model.id);
+                        input.current?.focus({ preventScroll: true });
+                      }}
+                    >
+                      {/* Under its group's heading, or beside its group's name, a model shows
+                    the id its provider serves. */}
+                      <strong>{model.model && bare ? model.model : model.id}</strong>
+                      {/* The thread's own model joins the note beside it with a dot; with no
+                    note, a dot alone would read as one left out. */}
+                      {model.id === current &&
+                        !promoted(row) &&
+                        (reason || model.id === custom || source || query) && (
+                          <span className="model-dot" aria-hidden="true">
+                            ·
+                          </span>
+                        )}
+                      {promoted(row) && <span className="model-free">Free</span>}
+                      {reason ? (
+                        <small className="model-unserved">{reason}</small>
+                      ) : (
+                        <>
+                          {model.id === custom && <small>use as typed</small>}
+                          {model.id !== custom && (source || query) && (
+                            <small>
+                              {source ?? model.providerName ?? model.provider ?? model.api}
+                            </small>
+                          )}
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        className="model-favorite"
+                        aria-label={`Favorite ${model.id}`}
+                        aria-pressed={favorites.includes(model.id)}
+                        title={
+                          model.id === custom
+                            ? 'Apply this model before adding it to favorites'
+                            : favorites.includes(model.id)
+                              ? 'Remove from favorites'
+                              : 'Add to favorites'
+                        }
+                        disabled={busy || model.id === custom}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          try {
+                            const next = toggleFavoriteModel(model.id);
+                            setSelected(highlighted ?? current);
+                            setFavorites(next);
+                            setError('');
+                          } catch (error) {
+                            setError(`Could not save favorites: ${String(error)}`);
+                          }
+                        }}
+                      >
+                        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+                          <path d="m12 3 2.8 5.7 6.3.9-4.55 4.45 1.07 6.28L12 17.36l-5.62 2.97 1.07-6.28L2.9 9.6l6.3-.9Z" />
+                        </svg>
+                      </button>
+                    </li>
+                  </Fragment>
+                );
+              })}
+              {/* No provider of this computer lists a model: say so, and offer the user's own
+                  provider in place of a list that has nothing to choose. */}
+              {offerOwn ? (
+                <li className="palette-connect" role="presentation">
+                  <strong>No models available</strong>
+                  <p>Connect a provider you already use, with its API key or sign-in.</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      close();
+                      openProviders?.();
+                    }}
+                  >
+                    Connect your own provider
+                  </button>
+                </li>
+              ) : (
+                list &&
+                rows.length === 0 && (
+                  <li className="empty">{refreshing ? 'Loading models…' : 'No model matches.'}</li>
+                )
+              )}
+            </ul>
+          </div>
+          <div className="palette-side">
+            {/* With no model to choose, nothing to say of one; with none highlighted, only that. */}
+            {!(noModels && !highlighted) && (
+              <div className="palette-footer">
+                <ModelHeading list={effectiveList} id={highlighted} />
+                {highlighted && (
+                  <>
+                    <section className="palette-setting">
+                      <div className="palette-setting-head">
+                        <span>Reasoning effort</span>
+                        {efforts.length > 0 && (
+                          <span className="palette-setting-value">{selectedEffort}</span>
+                        )}
+                      </div>
+                      {efforts.length === 0 ? (
+                        <small>Set by the provider</small>
+                      ) : (
+                        <EffortSlider
+                          levels={efforts}
+                          value={selectedEffort}
+                          disabled={busy}
+                          choose={(level) => {
+                            setEffort(level);
+                          }}
+                        />
+                      )}
+                    </section>
+                    <section className="palette-setting">
+                      <div className="palette-setting-head">
+                        <span>Context window</span>
+                        <span className="palette-setting-value">
+                          {windowLabel(selectedWindow ?? defaultWindow)}
+                        </span>
+                      </div>
+                      {/* One pill per window; the model's own is its default, chosen as no choice. */}
+                      <div
+                        className="segmented pills"
+                        role="radiogroup"
+                        aria-label="Context window"
+                      >
+                        {(windows.includes(defaultWindow)
+                          ? windows
+                          : [defaultWindow, ...windows]
+                        ).map((tokens) => {
+                          const isDefault = tokens === defaultWindow;
+                          const checked = isDefault
+                            ? selectedWindow === null || selectedWindow === tokens
+                            : selectedWindow === tokens;
+                          return (
+                            <button
+                              key={tokens}
+                              type="button"
+                              role="radio"
+                              aria-checked={checked}
+                              className={checked ? 'active' : ''}
+                              disabled={busy}
+                              onClick={() => {
+                                if (isDefault) {
+                                  setChosenWindow(null);
+                                } else {
+                                  setChosenWindow(tokens);
+                                }
+                              }}
+                            >
+                              {isDefault ? `Default · ${windowLabel(tokens)}` : windowLabel(tokens)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
+                  </>
+                )}
+              </div>
+            )}
+            {sharing && (
+              <SharingAsk
+                config={config}
+                provider={highlightedProvider ?? highlighted?.split('/')[0]}
+                offer={sharing}
+                checked={consentFor(consent, sharing)}
+                check={(checked) => {
+                  setSharingChanged(false);
+                  setConsent(
+                    checked
+                      ? {
+                          account: sharing.account,
+                          version: sharing.version,
+                          signIn: sharing.signIn,
+                        }
+                      : null,
+                  );
+                }}
+                changed={sharingChanged || (!!consent && !consentFor(consent, sharing))}
+                disabled={busy}
+              />
+            )}
+          </div>
+        </div>
+        <div className="palette-actions">
+          <small className="palette-hint" role="status">
+            {refreshing
+              ? list
+                ? 'Refreshing models…'
+                : 'Loading models…'
+              : (blocked ??
+                (needsSharing
+                  ? 'Share your model traces to use this model for free'
+                  : '↑↓ select · Enter apply · Esc cancel'))}
+          </small>
+          <button
+            type="button"
+            className="palette-refresh"
+            aria-label="Refresh models"
+            title={
+              canRefetch
+                ? 'Refresh models'
+                : 'Refresh models: this River Pilot daemon is too old to list models again; update it'
+            }
+            aria-busy={refreshing}
+            disabled={busy || refreshing || !canRefetch}
+            onClick={() => {
+              void refetch();
+            }}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path
+                d="M13 8a5 5 0 1 1-1.46-3.54M13 2.5v3h-3"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+          <button type="button" disabled={saving} onClick={dismiss}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={busy || !highlighted || !!blocked || needsSharing}
+            title={
+              blocked ??
+              (needsSharing ? 'Check the box to share your model traces first' : undefined)
+            }
+            onClick={() => {
+              void apply();
+            }}
+          >
+            {saving ? 'Applying…' : busy ? 'Waiting for the new thread…' : 'Apply'}
+          </button>
+        </div>
+        {(error || loadError || !!list?.errors.length || !!list?.unavailable?.length) && (
+          <ul className="palette-errors">
+            {error && <li role="alert">{error}</li>}
+            {loadError && <li role="alert">{loadError}</li>}
+            {/* Each group that could not list says why, once; the others' models stay. */}
+            {onePerGroup(list?.errors ?? [], (entry) => entry.endpoint).map((entry) => (
+              <li key={entry.endpoint} role="alert">
+                {groupName(entry, entry.endpoint)}: {entry.error}
+              </li>
+            ))}
+            {/* A group whose sign-in has just completed says its models are on their way. */}
+            {onePerGroup(list?.unavailable ?? [], (entry) => entry.provider).map((entry) => (
+              <li key={entry.provider} className="muted" role="status">
+                {groupName(entry, entry.provider)}:{' '}
+                {loading?.includes(entry.provider) ? 'Loading models…' : entry.reason}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Turning data sharing on failed: the choice was not saved, and the model not chosen. */
+class SharingNotSaved extends Error {
+  constructor(cause: unknown) {
+    super(NOT_SAVED, { cause });
+  }
+}
+
+/**
+ * The chosen model at the head of the menu's side: who serves it, small,
+ * over its name, with who made it beside the provider where its id says.
+ */
+function ModelHeading({ list, id }: { list: ModelList | undefined; id: string | undefined }) {
+  if (!id) return <strong className="palette-selection">Select a model</strong>;
+  const { name, maker, provider } = modelParts(list, id);
+  return (
+    <div className="palette-selection" title={id}>
+      {(provider || maker) && (
+        <span className="palette-selection-from">
+          {[provider, maker].filter(Boolean).join(' · ')}
+        </span>
+      )}
+      <strong className="palette-selection-name">{name}</strong>
+    </div>
+  );
+}

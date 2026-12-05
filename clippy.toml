@@ -1,0 +1,51 @@
+# Every program River Pilot starts for itself is built with `river_pilot_process::Grouped`
+# (or the harness's `environment::grouped`), in a process group of its own,
+# so ending River Pilot or a turn ends what it started (#255, #273). Clippy resolves
+# paths, so an alias, a re-export or a function pointer cannot get round this.
+#
+# Git and gh are always `Grouped`: no exception names them. Any other spawn
+# that must stay raw is a named, reviewed exception,
+# `#[expect(clippy::disallowed_methods, reason = "<category>: <why>")]` on the
+# narrowest statement, whose category says why it stays raw:
+#   terminal           it needs the terminal's process group (stty)
+#   detached           it outlives what started it (the daemon, an update)
+#   exec               it replaces this process
+#   tool machinery     the agents' tool commands, whose own groups and scopes
+#                      own them
+#   run to completion  a program run to completion within its existing limit
+#                      that starts nothing, or only what its own group ends
+#                      with it
+#   held               a long-lived program that its owner holds and ends,
+#                      whose move to a group of its own is a tracked issue
+#                      the reason names (#N)
+# (`helper` is only the grouping helpers' own constructors and signals:
+# to a group, to its leader, or a probe of a member.) `expect`, not `allow`: an
+# exception whose spawn has gone fails the lint too. Test code is
+# exempt, crate by crate (`#![cfg_attr(test, allow(...))]` and each
+# integration test's root). `scripts/test_spawn_lint.py` checks all of it.
+#
+# A process group is signalled only by `river_pilot_process`, which ends each
+# group it starts while it holds the group's leader unreaped, so no signal
+# reaches a group that took the id since: callers hold its handles
+# (`GroupChild`, `Owned`, `GroupSignal`), never a raw id. A group this
+# process cannot own, one another process started, takes an exception as a
+# spawn does. `kill` with a negative pid signals a group too, which no path
+# can tell from a kill of one process, so `libc::kill`, nix's `kill` and
+# rustix's `kill_process` are refused as well (rustix's `Pid` is positive
+# by contract, checked only in a debug build: a release build passes a
+# negative one to kill(2)). A kill of one process by its own pid takes an
+# exception that says whose process it is. rustix's `test_kill_process`
+# sends nothing, and stays open. (`allow-invalid`: a crate that links none of those libraries
+# has none of their functions to refuse.)
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "start it with river_pilot_process::Grouped, in a process group of its own; a spawn that must stay raw takes #[expect(clippy::disallowed_methods, reason = \"<category>: <why>\")], categories above" },
+    { path = "tokio::process::Command::new", reason = "start it with river_pilot_process::Grouped, in a process group of its own; a spawn that must stay raw takes #[expect(clippy::disallowed_methods, reason = \"<category>: <why>\")], categories above" },
+    { path = "river_pilot_harness::environment::command", reason = "start it with environment::grouped, in a process group of its own; a spawn that must stay raw takes #[expect(clippy::disallowed_methods, reason = \"<category>: <why>\")], categories above" },
+    { path = "libc::killpg", reason = "signal a group through river_pilot_process's handles (GroupChild, Owned, GroupSignal), which reach it only while its leader is unreaped; a group this process cannot own takes #[expect(clippy::disallowed_methods, reason = \"<category>: <why>\")], categories above", allow-invalid = true },
+    { path = "nix::sys::signal::killpg", reason = "signal a group through river_pilot_process's handles (GroupChild, Owned, GroupSignal), which reach it only while its leader is unreaped; a group this process cannot own takes #[expect(clippy::disallowed_methods, reason = \"<category>: <why>\")], categories above", allow-invalid = true },
+    { path = "rustix::process::kill_process_group", reason = "signal a group through river_pilot_process's handles (GroupChild, Owned, GroupSignal), which reach it only while its leader is unreaped; a group this process cannot own takes #[expect(clippy::disallowed_methods, reason = \"<category>: <why>\")], categories above", allow-invalid = true },
+    { path = "rustix::process::test_kill_process_group", reason = "look at a group through river_pilot_process's handles, which hold its leader unreaped; a group this process cannot own takes #[expect(clippy::disallowed_methods, reason = \"<category>: <why>\")], categories above", allow-invalid = true },
+    { path = "libc::kill", reason = "signal a group through river_pilot_process's handles; a negative pid signals a group. A kill of one process by its own pid takes #[expect(clippy::disallowed_methods, reason = \"<category>: <why>\")], categories above", allow-invalid = true },
+    { path = "nix::sys::signal::kill", reason = "signal a group through river_pilot_process's handles; a negative pid signals a group. A kill of one process by its own pid takes #[expect(clippy::disallowed_methods, reason = \"<category>: <why>\")], categories above", allow-invalid = true },
+    { path = "rustix::process::kill_process", reason = "signal a group through river_pilot_process's handles; a negative pid, which only a debug build refuses, signals a group. A kill of one process by its own pid takes #[expect(clippy::disallowed_methods, reason = \"<category>: <why>\")], categories above", allow-invalid = true },
+]

@@ -1,0 +1,95 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "extended-srgb:0.06666667,0.04313725,0.02352941,1.00000000",
+      "extended-srgb:0.00784314,0.00784314,0.00392157,1.00000000"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0,
+        "y": 0
+      },
+      "stop": {
+        "x": 1,
+        "y": 1
+      }
+    }
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "Mark.svg",
+          "name": "Mark",
+          "glass": true
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.25
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.18
+      },
+      "name": "Pilot mark"
+    },
+    {
+      "layers": [
+        {
+          "image-name": "Border.svg",
+          "name": "Border",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      },
+      "name": "Border"
+    },
+    {
+      "layers": [
+        {
+          "image-name": "Rings.svg",
+          "name": "Rings",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      },
+      "name": "Rings"
+    },
+    {
+      "layers": [
+        {
+          "image-name": "Grid.svg",
+          "name": "Grid",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      },
+      "name": "Hex grid"
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

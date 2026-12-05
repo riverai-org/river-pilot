@@ -1,0 +1,1139 @@
+/* First run: the setup screen, its step trail, and an empty thread's starters. */
+
+/* Setup has the window to itself. The workspace pane has nothing to show, and
+   with no thread the list under the sidebar's search and New Thread is three
+   empty sections. Both stay in the document; a thread, when one exists, stays
+   in reach. */
+.app:has(> .conversation > .first-run) > .document-pane,
+.app:has(> .conversation > .first-run) > .splitter[aria-label='Resize document pane'],
+.conversation:has(> .first-run) > .workspace-toolbar {
+  display: none;
+}
+.app:has(> .conversation > .first-run) > .conversation {
+  grid-column: 3 / 6;
+}
+.app[data-mirror='true']:has(> .conversation > .first-run) > .conversation {
+  grid-column: 1 / 4;
+}
+/* With the pane's tabs in the chat's place the conversation leaves room for their strip; setup
+   puts its own steps there. */
+.app[data-pane='takeover']:has(> .conversation > .first-run) > .conversation {
+  padding-top: 0;
+}
+.app:has(> .conversation > .first-run[data-alone]) > .sidebar > :not(.sidebar-top) {
+  visibility: hidden;
+}
+
+.first-run {
+  container: setup / inline-size;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* The step on one side, under its trail, and how River Pilot works on the other, each scrolling on
+   its own. A window too narrow for both puts one under the other and scrolls them as one. */
+.first-run-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+.first-run-main {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-width: 0;
+}
+.first-run-start {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+  /* The step keeps to a column of its own, in the middle of its side. */
+  padding: 40px max(48px, calc((100% - 560px) / 2));
+}
+/* In the middle of the room there is, and from the top once there is not enough: a margin
+   takes up room to spare and never pushes the step out of reach. */
+.first-run-start > :first-child {
+  margin-top: auto;
+}
+.first-run-start > :last-child {
+  margin-bottom: auto;
+}
+@container setup (min-width: 820px) {
+  .first-run-body {
+    flex-direction: row;
+    overflow: hidden;
+  }
+  .first-run-main {
+    flex: 1 1 400px;
+    min-height: 0;
+  }
+  .first-run-start {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+  }
+}
+.first-run-start > * {
+  max-width: 520px;
+}
+.first-run h2 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
+  font-size: 24px;
+  font-weight: 600;
+}
+.first-run h2 img {
+  width: 48px;
+  height: 48px;
+}
+.first-run-what {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.first-run .working-folder {
+  width: 100%;
+  max-width: 440px;
+}
+.first-run .working-folder p {
+  font-size: 12px;
+}
+.first-run .setup-theme {
+  width: 100%;
+  max-width: 440px;
+  margin-top: 8px;
+}
+
+/* Recent sessions from other tools, under the folder: two lines each, the tool's own mark, and
+   a round tick that is on until the user leaves a session out. */
+.setup-import {
+  display: grid;
+  gap: 10px;
+  width: 100%;
+  max-width: 440px;
+}
+/* Between the first thread and the sessions to bring over instead: a rule with "or" in it. */
+.setup-or {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 6px;
+  color: var(--subtle);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.setup-or::before,
+.setup-or::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+.setup-import-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+.setup-import h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.setup-import p {
+  margin: 0;
+  font-size: 12px;
+}
+.setup-import ul {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.setup-import label {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  gap: 2px 10px;
+  align-items: center;
+  padding: 8px 10px;
+  margin: 0;
+  border-radius: 8px;
+  font-size: 13px;
+  /* The whole row is the tick. */
+  cursor: pointer;
+  user-select: none;
+}
+.setup-import label:hover {
+  background: color-mix(in oklch, var(--hover) 50%, transparent);
+}
+/* Brought over: nothing left to choose. */
+.setup-import li[data-state='imported'] label {
+  cursor: default;
+  background: none;
+}
+.setup-import li:not([data-on]) .setup-import-title {
+  color: var(--muted);
+}
+.setup-import .tool-mark {
+  grid-row: 1 / span 2;
+}
+.setup-import-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.setup-import-where {
+  grid-column: 2;
+  color: var(--subtle, var(--muted));
+  font-size: 12px;
+}
+.setup-import li[data-state='failed'] .setup-import-where {
+  color: var(--warning);
+}
+.setup-import input {
+  grid-row: 1 / span 2;
+  grid-column: 3;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border: 1.5px solid var(--border);
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+}
+.setup-import input:checked {
+  border-color: var(--text);
+  background: var(--text);
+}
+.setup-import input:checked::after {
+  content: '';
+  width: 7px;
+  height: 4px;
+  border: solid var(--canvas);
+  border-width: 0 0 1.6px 1.6px;
+  transform: translate(0, -1px) rotate(-45deg);
+}
+.setup-import .row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.setup-import button.link {
+  padding: 2px 4px;
+  border: none;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+.setup-import button.link:hover:enabled {
+  color: var(--text);
+}
+
+/* A tool's maker's mark on a small dark tile, in one colour: Claude's, or OpenAI's for Codex. */
+.tool-mark {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  overflow: hidden;
+  border-radius: 5px;
+  background: #2b2b2b;
+}
+.tool-mark svg {
+  width: 12px;
+  height: 12px;
+  fill: #f2f2f2;
+}
+
+/* Beside the step: how River Pilot works, one thing at a time. A picture of the real window in a
+   frame, shown no larger than the window draws it, so it reads as the app does on any display;
+   its words under it; and under them a dot for each and the way back and on. */
+.first-run-how {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  min-width: 0;
+  padding: 32px 40px;
+  border-top: 1px solid var(--border);
+  background: var(--sidebar);
+}
+@container setup (min-width: 820px) {
+  .first-run-how {
+    flex: 0 1 min(600px, 45%);
+    min-width: 380px;
+    min-height: 0;
+    overflow-y: auto;
+    border-top: 0;
+    border-left: 1px solid var(--border);
+  }
+}
+/* Hiding it is at its top corner, out of the way of the dots and the way back and on; hidden,
+   the way to have it back is at the same corner of the wizard. */
+.first-run-how,
+.first-run-body {
+  position: relative;
+}
+.how-hide {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+}
+.how-unhide {
+  position: absolute;
+  top: 10px;
+  right: 14px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+.how-unhide:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.how-carousel {
+  display: grid;
+  gap: 20px;
+  width: 100%;
+  /* A little under the pictures' own 520 points, so they sit quietly beside the step. */
+  max-width: 440px;
+  margin: auto;
+}
+/* Every slide in the one cell: the tallest sets the height, so nothing moves as they change. */
+.how-slides {
+  display: grid;
+}
+.how-slide {
+  grid-area: 1 / 1;
+  display: grid;
+  align-content: start;
+  gap: 22px;
+  margin: 0;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 220ms ease,
+    visibility 0s 220ms;
+}
+.how-slide[data-on] {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 220ms ease;
+}
+.how-shows {
+  /* No taller than leaves the words and the way on in the window. */
+  width: min(100%, calc((100vh - 290px) * 520 / 340));
+  aspect-ratio: 520 / 340;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--canvas);
+  pointer-events: none;
+  user-select: none;
+}
+/* A picture of the thread list has the list's ground behind it, and one of a sheet the
+   sheet's. */
+.how-shows[data-ground='sidebar'] {
+  background: var(--sidebar);
+}
+.how-shows[data-ground='sheet'] {
+  background: var(--surface);
+}
+/* Every picture runs off the bottom of its frame and fades out there: the picture fades, never
+   the frame itself. */
+.how-taken {
+  display: block;
+  width: 100%;
+  height: 100%;
+  mask-image: linear-gradient(to bottom, #000 72%, transparent);
+  /* Four pictures one under another in a sheet: the frame shows the one this slide is. */
+  background: url('./setup/river-pilot-light.webp') 0 0 / 100% 400% no-repeat;
+}
+.how-taken[data-shot='1'] {
+  background-position-y: calc(100% / 3);
+}
+.how-taken[data-shot='2'] {
+  background-position-y: calc(200% / 3);
+}
+.how-taken[data-shot='3'] {
+  background-position-y: 100%;
+}
+/* The sheet is the worn theme's, in its dark or its light. River Pilot is the window with no
+   theme named, and a theme of the user's own is River Pilot in other colours, so it has that one's. */
+:root[data-theme='dark'] .how-taken {
+  background-image: url('./setup/river-pilot-dark.webp');
+}
+:root[data-palette='mac'] .how-taken {
+  background-image: url('./setup/mac-light.webp');
+}
+:root[data-palette='mac'][data-theme='dark'] .how-taken {
+  background-image: url('./setup/mac-dark.webp');
+}
+:root[data-palette='sakura'] .how-taken {
+  background-image: url('./setup/sakura-light.webp');
+}
+:root[data-palette='sakura'][data-theme='dark'] .how-taken {
+  background-image: url('./setup/sakura-dark.webp');
+}
+:root[data-palette='clearwater'] .how-taken {
+  background-image: url('./setup/clearwater-light.webp');
+}
+:root[data-palette='clearwater'][data-theme='dark'] .how-taken {
+  background-image: url('./setup/clearwater-dark.webp');
+}
+:root[data-palette='sortie'] .how-taken {
+  background-image: url('./setup/sortie-light.webp');
+}
+:root[data-palette='sortie'][data-theme='dark'] .how-taken {
+  background-image: url('./setup/sortie-dark.webp');
+}
+/* A picture that is the thing itself: "Add provider"'s own list, with nothing to choose. It
+   sits in from its frame and fades out at the bottom as the photographs do; the list's own
+   margins make up the rest of the 20 points. */
+.how-live {
+  height: 100%;
+  padding: 10px 10px 0;
+  overflow: hidden;
+  text-align: left;
+  mask-image: linear-gradient(to bottom, #000 72%, transparent);
+}
+.how-live .add-provider-list {
+  padding: 0;
+  overflow: hidden;
+}
+.how-slide figcaption {
+  display: grid;
+  gap: 6px;
+}
+.how-slide strong {
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.012em;
+  text-wrap: balance;
+}
+.how-slide figcaption span {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+.how-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.how-dots {
+  display: flex;
+  flex: 1;
+  gap: 6px;
+}
+.how-dots button {
+  position: relative;
+  width: 6px;
+  height: 6px;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 3px;
+  background: color-mix(in oklch, var(--muted) 40%, transparent);
+  transition: width 220ms ease;
+}
+.how-dots button:hover {
+  background: var(--muted);
+}
+/* The current dot is longer, and fills over the time its slide stays. */
+.how-dots button[aria-current] {
+  width: 20px;
+  background: color-mix(in oklch, var(--muted) 40%, transparent);
+}
+.how-dots i {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--text);
+  transform-origin: left;
+  animation: how-stay var(--how-stay) linear both;
+}
+.how-carousel {
+  --how-stay: 7s;
+}
+.how-carousel:hover .how-dots i {
+  animation-play-state: paused;
+}
+@keyframes how-stay {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .how-dots i {
+    animation: none;
+  }
+}
+.how-step {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+}
+.how-step:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.how-step svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* One size for every button of the wizard. The way on (Continue, Start first thread) is the
+   one white button; choosing a folder is the window's own grey. */
+.first-run-start .row > button:not(.link),
+.first-run-start button.primary {
+  padding: 9px 16px;
+  font-size: 14px;
+}
+.first-run-start button.primary:enabled {
+  border-color: transparent;
+  background: white;
+  color: #16181d;
+  font-weight: 600;
+}
+.first-run-start button.primary:hover:enabled {
+  background: color-mix(in srgb, white 88%, transparent);
+}
+:root:not([data-theme='dark']) .first-run-start button.primary:enabled {
+  background: var(--text);
+  color: var(--canvas);
+}
+:root:not([data-theme='dark']) .first-run-start button.primary:hover:enabled {
+  background: color-mix(in srgb, var(--text) 88%, var(--canvas));
+}
+/* Busy (Checking…, Starting…) it keeps its own colour, dimmed: never the app's accent. */
+.first-run-start button.primary:disabled {
+  border-color: transparent;
+  background: white;
+  color: #16181d;
+  font-weight: 600;
+  opacity: 0.6;
+}
+:root:not([data-theme='dark']) .first-run-start button.primary:disabled {
+  background: var(--text);
+  color: var(--canvas);
+}
+
+/* The wizard's steps, at the head of the step's own side and from its left, where the
+   workspace's tabs are once setup is over. The way back is the window's own Back, over them. */
+.setup-nav {
+  display: flex;
+  align-items: center;
+  flex: none;
+  height: var(--tab-strip-height);
+  padding: 0 20px;
+  border-bottom: 1px solid var(--border);
+}
+.setup-trail {
+  display: flex;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--subtle);
+}
+.setup-trail li + li::before {
+  content: '›';
+  margin-right: 6px;
+  font-weight: 400;
+  color: var(--subtle);
+}
+.setup-trail [aria-current] {
+  font-weight: 600;
+  color: var(--text);
+}
+/* The folder chosen, shown before there is a way on. */
+.first-run .chosen-folder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+/* The folder, once chosen, opens into its place over a moment, and the way on comes up beside
+   the button, so the step, which is centred, eases to where it now sits and does not jump. The
+   gap the form keeps over the folder's line opens with it. */
+@media (prefers-reduced-motion: no-preference) {
+  .first-run .chosen-folder {
+    overflow: hidden;
+    animation: first-run-folder-in 220ms cubic-bezier(0.2, 0.7, 0.2, 1) backwards;
+  }
+  .first-run .working-folder .row > .primary {
+    animation: first-run-way-in 220ms ease-out backwards;
+  }
+}
+@keyframes first-run-folder-in {
+  from {
+    max-height: 0;
+    margin-bottom: -12px;
+    opacity: 0;
+  }
+  to {
+    max-height: 3lh;
+    margin-bottom: 0;
+    opacity: 1;
+  }
+}
+@keyframes first-run-way-in {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+}
+.first-run .chosen-folder svg {
+  flex: none;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.2;
+  stroke-linejoin: round;
+}
+/* The steps after the folder keep the wizard's frame; what they report wraps. */
+.welcome-setup {
+  overflow-wrap: anywhere;
+}
+/* Putting the choice off, beside the two ways to make it: a quiet word, not a third button. */
+.welcome-setup .row > button.link {
+  padding: 9px 6px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 13px;
+}
+.welcome-setup .row > button.link:hover:enabled {
+  color: var(--text);
+}
+/* What a step has to say for itself, such as why a sign-in did not finish. */
+/* A sign-in's launch offer: the one place setup has colour, the theme's own blue. */
+.setup-offer {
+  --promo: var(--unread);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 20px 22px 22px;
+  border: 1px solid color-mix(in srgb, var(--promo) 45%, var(--border));
+  border-radius: 14px;
+  background:
+    radial-gradient(
+      120% 140% at 0% 0%,
+      color-mix(in srgb, var(--promo) 22%, transparent),
+      transparent 60%
+    ),
+    var(--surface);
+}
+.setup-offer-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 34px;
+}
+.setup-offer-badge {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--promo) 18%, transparent);
+  color: var(--promo);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.setup-offer-title {
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+.setup-offer-text {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.45;
+}
+.setup-offer-models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.setup-offer-models li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--offer-glyph, var(--text)) 12%, transparent);
+  color: var(--offer-glyph, var(--text));
+  font-size: 12px;
+  font-weight: 550;
+}
+.setup-offer-models li span {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--offer-glyph, var(--text));
+  color: var(--offer-g1, var(--surface));
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.setup-offer-action {
+  margin-top: 12px;
+}
+.how-shows[data-ground='promo'] {
+  --promo: var(--unread);
+  border-color: color-mix(in srgb, var(--promo) 40%, var(--border));
+  background:
+    radial-gradient(
+      90% 90% at 50% 38%,
+      color-mix(in srgb, var(--promo) 30%, transparent),
+      transparent 70%
+    ),
+    var(--surface);
+}
+/* The offer's picture, a launch card: the service's mark and name at the top with the offer's
+   label opposite, its display type at the bottom left, over its own ground where it gives one
+   (a brand's colours stay the same in either theme), with its mark's pattern filling the
+   bottom-right corner and fading out on a straight diagonal toward the top left. */
+.how-promo {
+  --offer-ink: linear-gradient(var(--text), var(--text));
+  --offer-mark: var(--muted);
+  position: relative;
+  display: flex;
+  height: 100%;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 22px 26px 26px;
+  color: var(--text);
+  text-align: left;
+}
+/* A brand's card is drawn in its own colours, in either theme: its ground as it gives it, and
+   in light mode its light ground where it gives one. A light ground that is pale takes its
+   ground's darkest stop for marks and type; a dark one keeps its light marks. */
+.how-promo[data-branded],
+.setup-offer[data-branded] {
+  --offer-glyph: var(--offer-m1);
+  --offer-mark: var(--offer-m1);
+  --offer-ink: linear-gradient(180deg, var(--offer-m0), var(--offer-m1), var(--offer-m2));
+  --offer-text: color-mix(in oklab, var(--offer-m0) 88%, transparent);
+  --offer-gradient: linear-gradient(135deg, var(--offer-g0), var(--offer-g1), var(--offer-g2));
+}
+:root:not([data-theme='dark']) :is(.how-promo, .setup-offer)[data-branded] {
+  --offer-glyph: var(--offer-g1);
+  --offer-mark: var(--offer-g1);
+  --offer-ink: linear-gradient(180deg, var(--offer-g2), var(--offer-g1));
+  --offer-text: color-mix(in oklab, var(--offer-g1) 80%, transparent);
+  /* Its own light ground where it gives one, else its ground. */
+  --offer-l0: var(--offer-g0);
+  --offer-l1: var(--offer-g1);
+  --offer-l2: var(--offer-g2);
+  --offer-gradient: linear-gradient(135deg, var(--offer-l0), var(--offer-l1), var(--offer-l2));
+}
+/* A light-mode ground that is itself dark keeps the dark mode's marks and type, at full
+   strength: the brand's own card, not a wash of it. */
+:root:not([data-theme='dark']) :is(.how-promo, .setup-offer)[data-dark-light] {
+  /* Its own light-mode marks where it gives them, else its dark mode's. */
+  --offer-n0: var(--offer-m0);
+  --offer-n1: var(--offer-m1);
+  --offer-n2: var(--offer-m2);
+  --offer-glyph: var(--offer-n0);
+  --offer-mark: var(--offer-n1);
+  --offer-ink: linear-gradient(180deg, var(--offer-n0), var(--offer-n1), var(--offer-n2));
+  --offer-text: color-mix(in oklab, var(--offer-n0) 86%, transparent);
+  color: var(--offer-text);
+}
+:root:not([data-theme='dark']) .setup-offer[data-dark-light] .setup-offer-title {
+  color: #fff;
+}
+:root:not([data-theme='dark']) .setup-offer[data-dark-light] .setup-offer-text {
+  color: var(--offer-text);
+}
+:root:not([data-theme='dark']) .setup-offer[data-dark-light] button.primary:disabled,
+:root:not([data-theme='dark']) .setup-offer[data-dark-light] button.primary:enabled {
+  background: #fff;
+  color: var(--offer-g1);
+}
+:root:not([data-theme='dark']) .setup-offer[data-dark-light] button.primary:hover:enabled {
+  background: color-mix(in srgb, white 88%, transparent);
+}
+.how-promo[data-branded] {
+  background: var(--offer-gradient);
+  color: var(--offer-text);
+}
+.how-shows[data-ground='promo']:has(.how-promo[data-branded]) {
+  border-color: var(--border);
+  background: var(--surface);
+}
+.how-promo-tiles {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  fill: var(--offer-mark);
+  opacity: 0.14;
+  mask-image: linear-gradient(135deg, transparent 42%, #000 95%);
+}
+.how-promo-top {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.how-promo-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.how-promo-brand svg {
+  width: 22px;
+  height: auto;
+  fill: var(--offer-mark);
+}
+.how-promo-logo {
+  width: 80px;
+  height: auto;
+  fill: var(--offer-mark);
+}
+.how-promo-type {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.how-promo-headline {
+  background: var(--offer-ink);
+  background-clip: text;
+  color: transparent;
+  font-size: 40px;
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.035em;
+}
+.how-promo-subline {
+  color: color-mix(in srgb, currentColor 72%, transparent);
+  font-size: 22px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+}
+:is(.how-promo, .setup-offer)[data-branded] .setup-offer-badge {
+  background: color-mix(in oklab, var(--offer-glyph) 14%, transparent);
+  color: var(--offer-glyph);
+}
+/* The card on the Connect step: the slide's ground and pattern, under its words. */
+.setup-offer[data-branded] {
+  border-color: var(--border);
+  background: var(--offer-gradient);
+}
+.setup-offer {
+  position: relative;
+  overflow: hidden;
+}
+.setup-offer > :not(.how-promo-tiles) {
+  position: relative;
+}
+.setup-offer .how-promo-tiles {
+  mask-image: linear-gradient(135deg, transparent 50%, #000 100%);
+}
+.setup-offer-head {
+  justify-content: space-between;
+  align-self: stretch;
+}
+.setup-said {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.thread-starters {
+  display: grid;
+  gap: 14px;
+  padding: 24px 0 16px;
+}
+.thread-starters h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+}
+.thread-starters p {
+  margin: 0;
+  color: var(--muted);
+}
+.thread-starters code {
+  font-family: var(--mono);
+  color: var(--text);
+}
+.thread-starters ul {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.thread-starters button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 12px;
+  align-items: center;
+  width: 100%;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  text-align: left;
+}
+.thread-starters button:hover:not(:disabled) {
+  background: var(--hover);
+}
+.thread-starters button span {
+  grid-column: 1;
+  font-size: 12px;
+  color: var(--muted);
+}
+.thread-starters kbd {
+  grid-column: 2;
+  grid-row: 1 / 3;
+  margin: 0;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+/* Import sessions, outside setup: the same list in a dialog of its own. */
+.import-dialog {
+  width: min(480px, calc(100vw - 48px));
+  max-height: calc(100vh - 96px);
+  overflow-y: auto;
+}
+.import-dialog-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 4px;
+}
+.import-dialog-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+.import-dialog-head button.link {
+  border: none;
+  background: none;
+  color: var(--muted);
+}
+.import-dialog .setup-import {
+  max-width: none;
+  padding-top: 8px;
+  border-top: none;
+}
+.new-thread-form button.import-sessions-open {
+  justify-self: start;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+.new-thread-form button.import-sessions-open:hover:enabled {
+  color: var(--text);
+}
+
+/* Looking for sessions: the two tools' marks joined by a dotted line in motion, over rows that
+   shimmer where the list will be. */
+.import-searching {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  padding: 8px 0 4px;
+  font-size: 12px;
+}
+.import-searching-marks {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 0 2px;
+}
+.import-searching-marks .tool-mark {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+}
+.import-searching-marks .tool-mark svg {
+  width: 19px;
+  height: 19px;
+}
+/* River Pilot's mark between the tools': the window's own, a little larger. */
+.import-searching-river-pilot {
+  width: 36px;
+  height: 36px;
+}
+/* The dots drift steadily from each tool into River Pilot. */
+.import-searching-link[data-inward] {
+  animation-direction: reverse;
+}
+.import-searching-link {
+  width: 40px;
+  height: 3px;
+  background-image: radial-gradient(circle, var(--muted) 1.2px, transparent 1.6px);
+  background-size: 8px 3px;
+  animation: import-search-link 0.9s linear infinite;
+}
+@keyframes import-search-link {
+  to {
+    background-position: 8px 0;
+  }
+}
+.import-skeleton {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.import-skeleton li {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  gap: 6px 10px;
+  padding: 10px;
+}
+.import-skeleton li::before {
+  content: '';
+  grid-row: 1 / span 2;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  background: var(--hover);
+}
+.import-skeleton span {
+  height: 8px;
+  border-radius: 4px;
+  background: linear-gradient(90deg, var(--hover) 0%, var(--selected) 50%, var(--hover) 100%);
+  background-size: 200% 100%;
+  animation: import-skeleton-shimmer 1.6s linear infinite;
+}
+.import-skeleton span + span {
+  width: 40%;
+}
+.import-skeleton li:nth-child(2) span:first-child {
+  width: 75%;
+}
+.import-skeleton li:nth-child(3) span:first-child {
+  width: 60%;
+}
+@keyframes import-skeleton-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
+/* Importing: a row's tick turns while it comes over, then pops back done; the button fills
+   from the left as the run goes. */
+.setup-import li[data-state='importing'] input {
+  border-color: var(--border);
+  border-top-color: var(--text);
+  background: none;
+  animation: import-row-turn 0.8s linear infinite;
+}
+.setup-import li[data-state='importing'] input::after {
+  display: none;
+}
+.setup-import li[data-state='imported'] input {
+  animation: import-row-done 0.32s cubic-bezier(0.3, 1.6, 0.5, 1);
+}
+@keyframes import-row-turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes import-row-done {
+  from {
+    transform: scale(0.4);
+  }
+}
+.setup-import button.primary[data-running] {
+  background-image: linear-gradient(
+    90deg,
+    color-mix(in srgb, white 22%, transparent) calc(var(--progress, 0) * 100%),
+    transparent calc(var(--progress, 0) * 100%)
+  );
+  opacity: 1;
+  transition: background-image 0.3s;
+}
+@media (prefers-reduced-motion: reduce) {
+  .import-searching-link,
+  .import-skeleton span,
+  .setup-import li[data-state='importing'] input,
+  .setup-import li[data-state='imported'] input {
+    animation: none;
+  }
+}
+
+/* "Use your own providers" leads with a few providers' logos, overlapping. */
+.welcome-setup .row > button.setup-own {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.setup-facepile {
+  display: inline-flex;
+}
+.setup-facepile .provider-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--surface);
+}
+.setup-facepile .provider-icon + .provider-icon {
+  margin-left: -6px;
+}
+.setup-facepile .provider-icon svg {
+  width: 13px;
+  height: 13px;
+}

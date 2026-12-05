@@ -1,0 +1,2290 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { App } from '../src/App';
+import { RecordPane } from '../src/RecordPane';
+import { backendFor } from '../src/StatusBar';
+import { NAVIGATION_KEY } from '../src/navigation';
+import { SETTLE_MS, rowsStore } from '../src/rows';
+import { act as appAction, backend, workflow } from '../src/api';
+import { createTranscriptCache, type TranscriptPage } from '../src/transcripts';
+import { cachedComposerDraft, type ComposerDraft, seedComposerDraft } from '../src/composerDrafts';
+import {
+  defaultConfig,
+  type Config,
+  type Item,
+  type NeedsHuman,
+  type RuntimeEvent,
+  type Thread,
+} from '../src/types';
+
+const native = vi.hoisted(() => ({
+  invoke: vi.fn<(command: string, args?: Record<string, unknown>) => Promise<unknown>>(),
+  listeners: new Map<string, (event: { payload: unknown }) => void>(),
+  chatgpt: { status: { signedIn: false, ready: false }, phase: null, error: '', act: vi.fn() },
+}));
+import { clearDebugErrors, debugErrors } from '../src/report';
+import { showToast } from '../src/Toast';
+vi.mock('@tauri-apps/api/core', () => ({ invoke: native.invoke }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (name: string, callback: (event: { payload: unknown }) => void) => {
+    const earlier = native.listeners.get(name);
+    native.listeners.set(
+      name,
+      earlier
+        ? (event) => {
+            earlier(event);
+            callback(event);
+          }
+        : callback,
+    );
+    return () => native.listeners.delete(name);
+  }),
+  emit: vi.fn(async () => {}),
+}));
+vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => ({}) }));
+vi.mock('@tauri-apps/api/webview', () => ({
+  getCurrentWebview: () => ({ setZoom: vi.fn(async () => {}) }),
+}));
+vi.mock('../src/windowWatch', () => ({ watchWindowFit: () => () => {} }));
+vi.mock('../src/fullScreenPreference', () => ({ applyFullScreenPreference: async () => {} }));
+vi.mock('../src/transcripts', async (original) => {
+  const module = await original<typeof import('../src/transcripts')>();
+  return { ...module, createTranscriptCache: vi.fn(module.createTranscriptCache) };
+});
+vi.mock('../src/api', () => ({
+  act: vi.fn(async () => ({})),
+  saveThread: vi.fn(async () => ({})),
+  // First-run setup asks for recent sessions to import; there are none.
+  workflow: vi.fn(async (_id: string, kind: string) =>
+    kind === 'import_candidates' ? [] : { prs: [] },
+  ),
+  backend: vi.fn(async () => ({ docs: [], skills: [], invalidSkills: [] })),
+}));
+vi.mock('../src/ThreadHeader', () => ({
+  ThreadHeader: () => null,
+  useDetails: () => ({ details: undefined, error: '' }),
+  prefetchDetails: async () => {},
+}));
+vi.mock('../src/RecordPane', () => ({ RecordPane: vi.fn(() => null) }));
+vi.mock('../src/StatusBar', async (original) => {
+  const module = await original<typeof import('../src/StatusBar')>();
+  return { ...module, StatusBar: vi.fn(() => null) };
+});
+// The Settings window covers the app; what it holds is immaterial here.
+const settingsConfigs = vi.hoisted(() => [] as Config[]);
+vi.mock('../src/Settings', () => ({
+  Settings: ({ config, close }: { config: Config; close(): void }) => {
+    settingsConfigs.push(config);
+    return (
+      <div className="settings" role="dialog">
+        <button onClick={close}>Done</button>
+      </div>
+    );
+  },
+}));
+vi.mock('../src/Toast', () => ({ Toast: () => null, showToast: vi.fn() }));
+vi.mock('../src/AppliedThemeMode', () => ({ AppliedThemeMode: () => null }));
+vi.mock('../src/ChatgptControls', () => ({
+  useChatgpt: () => native.chatgpt,
+  useSignIn: () => native.chatgpt,
+  useChatgptOffered: () => false,
+  // The setup wizard's picture of the providers asks which sign-ins this desktop has.
+  useDesktopVendorSignIns: () => [],
+}));
+vi.mock('../src/UpdateControls', () => ({
+  useUpdates: () => ({ status: null, open: false }),
+  UpdateDialog: () => null,
+}));
+
+let container: HTMLDivElement;
+let root: Root;
+let mounted: boolean;
+/** Threads the host made after startup; every later rows read holds them. */
+const hosted: Thread[] = [];
+const host = (made: Thread) => (hosted.push(made), made);
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((done, failed) => {
+    resolve = done;
+    reject = failed;
+  });
+  return { promise, resolve, reject };
+}
+
+function thread(id: string, placement: Thread['placement'] = 'active'): Thread {
+  return {
+    id,
+    title: id,
+    cwd: '/tmp/project',
+    model: '',
+    effort: '',
+    window: 0,
+    contextWindow: null,
+    instructions: '',
+    placement,
+    hold: '',
+    position: 0,
+    draft: '',
+    document: '',
+    scroll: 0,
+    status: 'idle',
+    unread: false,
+    untitled: false,
+    queuePaused: false,
+    warp: null,
+  };
+}
+
+function message(id: string, seq: number, text: string): Item {
+  return { id, seq, text, threadId: 'selected', kind: 'assistant', state: 'complete' };
+}
+
+/** The tables whose rows make a thread used, as the daemon names them (`Store::CLOSABLE_TABLES`). */
+const CLOSABLE_TABLES = [
+  'items',
+  'events',
+  'journal',
+  'human_decisions',
+  'watches',
+  'requests',
+  'peer_inbox',
+  'queued_messages',
+  'artifacts',
+  'milestones',
+  'prs',
+  'team_conversations',
+  'threads',
+];
+
+function startup(providerReady = false) {
+  const snapshot = deferred<Record<string, unknown>>();
+  const rows = deferred<unknown>();
+  const page = deferred<TranscriptPage>();
+  let reread: TranscriptPage | undefined;
+  native.invoke.mockImplementation((command, args) => {
+    if (command === 'snapshot') return snapshot.promise;
+    if (command === 'rows')
+      return rows.promise.then((payload) => {
+        const read = payload as { entries: unknown[]; through: number };
+        const made = hosted.map((t) => rowEntry('threads', t.id, t.id, { id: t.id, body: t }));
+        return { ...read, entries: [...read.entries, ...made] };
+      });
+    if (command === 'views') return Promise.resolve({ outstandingRequests: [], closable: [] });
+    if (command === 'tail_from') return Promise.resolve();
+    if (command === 'transcript_page') {
+      if (args?.threadId === 'selected') return reread ? Promise.resolve(reread) : page.promise;
+      return Promise.resolve({ threadId: args?.threadId, items: [], before: null });
+    }
+    if (command === 'frontend_loaded') return Promise.resolve();
+    if (command === 'backend' && args?.method === 'hosts')
+      return Promise.resolve({
+        self: { id: 'self', name: 'ada-mbp' },
+        hosts: [],
+        config: { defaultHost: '', hosts: [] },
+      });
+    if (command === 'attach_sync_progress' || command === 'attach_badge') return Promise.resolve();
+    if (command === 'set_menu_keys') return Promise.resolve();
+    if (command === 'set_thread_menu') return Promise.resolve();
+    // The app keeps no off of usage analytics that waits for its daemon.
+    if (command === 'usage_state')
+      return Promise.resolve({ epoch: 1, reporting: false, pending: false, host: '' });
+    if (command === 'backend' && args?.method === 'welcome_connectivity')
+      return providerReady
+        ? Promise.resolve({ provider: 'openai', model: 'fixture' })
+        : Promise.reject(new Error('OpenAI gateway unreachable'));
+    if (command === 'backend' && args?.method === 'dismiss_welcome') return Promise.resolve();
+    throw new Error(`Unexpected IPC command: ${command}`);
+  });
+  const complete = (
+    welcome = { threadId: null as string | null, dismissed: true },
+    defaultWorkspace = '/tmp/project',
+    threads = [thread('selected'), thread('other'), thread('retired', 'retired')],
+    warps: { id: string; name: string; color: number }[] = [],
+    /** `null`: a daemon from before the list, which sends none. */
+    closableTables: string[] | null = CLOSABLE_TABLES,
+  ) => {
+    rows.resolve({
+      entries: [
+        ...threads.map((t) => rowEntry('threads', t.id, t.id, { id: t.id, body: t })),
+        ...warps.map((warp) => rowEntry('warps', warp.id, '', { id: warp.id, body: warp })),
+      ],
+      through: 1,
+    });
+    snapshot.resolve({
+      warps: [],
+      welcome,
+      config: { ...defaultConfig, defaultWorkspace },
+      configPath: '/tmp/config.toml',
+      home: '/tmp',
+      project: null,
+      launchThreads: null,
+      error: null,
+      closableTables: closableTables ?? undefined,
+    });
+  };
+  /** What a page read after the bootstrap's cursor holds. */
+  const serve = (latest: TranscriptPage) => {
+    reread = latest;
+  };
+  return { snapshot, rows, page, complete, serve };
+}
+
+function cache() {
+  return vi.mocked(createTranscriptCache).mock.results[0].value as ReturnType<
+    typeof createTranscriptCache
+  >;
+}
+
+function requestedThreads() {
+  return native.invoke.mock.calls
+    .filter(([command]) => command === 'transcript_page')
+    .map(([, args]) => args?.threadId);
+}
+
+let seq = 1;
+function rowEntry(tbl: string, key: string, thread: string, row: Record<string, unknown>) {
+  return { tbl, key, thread, seq, row };
+}
+
+/** What the daemon's change log delivers for a runtime change. */
+function emit(event: RuntimeEvent) {
+  const listener = native.listeners.get('river-pilot-rows');
+  expect(listener).toBeDefined();
+  seq += 1;
+  const entry = event.item
+    ? rowEntry('items', JSON.stringify([event.threadId, event.item.id]), event.threadId, {
+        thread_id: event.threadId,
+        id: event.item.id,
+        seq: event.item.seq ?? seq,
+        body: event.item,
+      })
+    : event.thread
+      ? rowEntry('threads', event.threadId, event.threadId, {
+          id: event.threadId,
+          body: event.thread,
+        })
+      : rowEntry('events', String(seq), event.threadId, { body: event });
+  listener!({ payload: { entries: [entry], through: seq } });
+}
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  sessionStorage.clear();
+  const storage = new Map([['river-pilot-selected', 'selected']]);
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  });
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal('matchMedia', () => ({
+    matches: true,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+  mounted = true;
+});
+
+afterEach(async () => {
+  if (mounted) await act(async () => root.unmount());
+  container.remove();
+  native.listeners.clear();
+  hosted.length = 0;
+  native.chatgpt.status = { signedIn: false, ready: false };
+  vi.mocked(backend).mockImplementation(async () => ({ docs: [], skills: [], invalidSkills: [] }));
+  vi.clearAllMocks();
+  vi.unstubAllGlobals();
+});
+
+it('never mounts welcome in a selected thread with unfinished setup', async () => {
+  const pending = startup();
+  await act(async () => {
+    root.render(<App />);
+  });
+  await act(async () => {
+    pending.page.resolve({
+      threadId: 'selected',
+      items: [message('reply', 1, 'Working reply')],
+      before: null,
+    });
+    pending.complete({ threadId: 'selected', dismissed: false });
+  });
+  expect(container.querySelector('.messages')?.textContent).toContain('Working reply');
+  expect(container.querySelector('.welcome-setup')).toBeNull();
+  expect(native.invoke.mock.calls.some(([, args]) => args?.method === 'welcome_connectivity')).toBe(
+    false,
+  );
+});
+
+it('offers starters in a thread with no messages until its first one arrives', async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  expect(container.querySelector('.thread-starters')).toBeNull();
+  await act(async () => {
+    pending.page.resolve({ threadId: 'selected', items: [], before: null });
+    pending.complete();
+  });
+  expect(container.querySelectorAll('.thread-starters button')).toHaveLength(3);
+  await act(async () =>
+    emit({ kind: 'item', threadId: 'selected', item: message('reply', 2, 'Working reply') }),
+  );
+  expect(container.querySelector('.thread-starters')).toBeNull();
+});
+
+it('shows first-run welcome as a full pane without selecting its old thread', async () => {
+  localStorage.removeItem('river-pilot-selected');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () =>
+    pending.complete({ threadId: 'selected', dismissed: false }, '/tmp/project', [
+      thread('selected'),
+    ]),
+  );
+  expect(container.querySelector('main > .welcome-setup')).not.toBeNull();
+  expect(container.querySelector('.messages')).toBeNull();
+  expect(container.querySelector('textarea[aria-label="Message"]')).toBeNull();
+  expect(container.textContent).toContain('Use your own providers');
+  // The wizard fills the window: no thread list, and no way to show one.
+  expect(container.querySelector('.app')!.getAttribute('data-left')).toBe('hidden');
+  expect(container.querySelector('.pane-toggle[aria-label$="left pane"]')).toBeNull();
+});
+
+it('shows the thread list during unfinished setup once real threads exist', async () => {
+  localStorage.removeItem('river-pilot-selected');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  // With only the hidden legacy welcome thread, the sidebar stays hidden.
+  await act(async () =>
+    pending.complete({ threadId: 'selected', dismissed: false }, '/tmp/project', [
+      thread('selected'),
+    ]),
+  );
+  expect(container.querySelector('.app')!.getAttribute('data-left')).toBe('hidden');
+  expect(container.querySelector('.pane-toggle[aria-label$="left pane"]')).toBeNull();
+
+  // Once a real thread arrives (e.g. created on disk or synced from a peer), the sidebar appears.
+  const arrived = thread('setup-real-thread');
+  await act(async () => emit({ kind: 'thread', threadId: arrived.id, thread: arrived }));
+  expect(container.querySelector('.app')!.getAttribute('data-left')).toBe('shown');
+  expect(container.querySelector('[data-thread="setup-real-thread"]')).not.toBeNull();
+  expect(container.querySelector('.pane-toggle[aria-label$="left pane"]')).not.toBeNull();
+
+  // Deleting the last real thread hides the sidebar again while setup is still open.
+  await act(async () =>
+    emit({ kind: 'thread', threadId: arrived.id, thread: { ...arrived, deleted: true } }),
+  );
+  expect(container.querySelector('.app')!.getAttribute('data-left')).toBe('hidden');
+});
+
+it('goes back through setup’s steps from the window’s own Back', async () => {
+  localStorage.removeItem('river-pilot-selected');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete({ threadId: 'selected', dismissed: false }));
+  const step = () => container.querySelector('.setup-trail [aria-current="step"]')!.textContent;
+  const titleButton = (label: string) =>
+    container.querySelector<HTMLButtonElement>(`.title-bar button[aria-label="${label}"]`)!;
+  expect(step()).toBe('Connect');
+  // The steps have no button of their own, and there is nothing to go forward to.
+  expect(container.querySelector('.setup-nav button')).toBeNull();
+  expect(titleButton('Back').disabled).toBe(false);
+  expect(titleButton('Forward').disabled).toBe(true);
+  await act(async () => titleButton('Back').click());
+  expect(step()).toBe('Appearance');
+  await act(async () => titleButton('Back').click());
+  expect(step()).toBe('Folder');
+  // The first step has no way back.
+  expect(titleButton('Back').disabled).toBe(true);
+});
+
+it('asks only for the folder on setup’s first step', async () => {
+  localStorage.removeItem('river-pilot-selected');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete({ threadId: null, dismissed: false }, ''));
+  const setup = container.querySelector('[aria-label="Workspace setup"]')!;
+  expect(setup.querySelector('[aria-current="step"]')!.textContent).toBe('Folder');
+  // No folder yet: nothing to show, and no way on.
+  expect(setup.querySelector('.chosen-folder')).toBeNull();
+  expect([...setup.querySelectorAll('button')].map((each) => each.textContent)).not.toContain(
+    'Continue',
+  );
+  expect(setup.querySelector('.working-folder button')!.textContent).toBe('Open a project folder…');
+  // No path to type, and the look has a step of its own.
+  expect(setup.querySelector('input')).toBeNull();
+  expect(setup.querySelectorAll('[role="radio"]')).toHaveLength(0);
+});
+
+it.each([false, true])(
+  'checks the runtime provider path before the first-thread setup step (providerReady=%s)',
+  async (providerReady) => {
+    localStorage.removeItem('river-pilot-selected');
+    const pending = startup(providerReady);
+    await act(async () => root.render(<App />));
+    await act(async () => pending.complete({ threadId: 'selected', dismissed: false }));
+    expect(container.querySelector('.welcome-setup')).not.toBeNull();
+    expect(container.textContent).toContain(
+      providerReady ? 'You’re ready.' : 'Use your own providers',
+    );
+    expect(
+      native.invoke.mock.calls.some(([, args]) => args?.method === 'welcome_connectivity'),
+    ).toBe(true);
+    expect(native.invoke.mock.calls.some(([, args]) => args?.method === 'dismiss_welcome')).toBe(
+      false,
+    );
+  },
+);
+
+it.each(['before', 'after'] as const)(
+  'clears unfinished setup on a successful provider response %s the snapshot arrives',
+  async (timing) => {
+    localStorage.removeItem('river-pilot-selected');
+    const pending = startup();
+    await act(async () => root.render(<App />));
+    if (timing === 'after') {
+      await act(async () => pending.complete({ threadId: 'selected', dismissed: false }));
+      await act(async () => emit({ kind: 'usage', threadId: 'selected', estimated: true }));
+      expect(container.querySelector('.welcome-setup')).not.toBeNull();
+    }
+    await act(async () => emit({ kind: 'usage', threadId: 'selected', estimated: false }));
+    if (timing === 'before')
+      await act(async () => pending.complete({ threadId: 'selected', dismissed: false }));
+    expect(container.querySelector('.welcome-setup')).toBeNull();
+  },
+);
+
+it.each([
+  ['selected', 'selected'],
+  [null, 'other'],
+] as const)(
+  'creates a new thread in a known project without the dialog when no default workspace is set (selected=%s)',
+  async (selected, source) => {
+    if (selected) localStorage.setItem('river-pilot-selected', selected);
+    else localStorage.removeItem('river-pilot-selected');
+    vi.mocked(workflow).mockImplementation(async (id: string, kind: string) =>
+      kind === 'create'
+        ? host({ ...thread(id), title: 'New thread' })
+        : kind === 'import_candidates'
+          ? []
+          : { prs: [] },
+    );
+    const pending = startup();
+    await act(async () => root.render(<App />));
+    await act(async () => pending.complete(undefined, ''));
+    await act(async () =>
+      emit({
+        kind: 'thread',
+        threadId: 'other',
+        thread: { ...thread('other'), lastUsedAt: '2026-11-02T00:00:00Z' },
+      }),
+    );
+    const fileAction = native.listeners.get('river-pilot-file-action');
+    expect(fileAction).toBeDefined();
+    await act(async () => fileAction!({ payload: 'new-thread' }));
+    expect(document.querySelector('[aria-label="Cancel new thread"]')).toBeNull();
+    expect(workflow).toHaveBeenCalledWith(
+      expect.any(String),
+      'create',
+      expect.objectContaining({
+        projectOf: source,
+        fromThread: undefined,
+        cwd: undefined,
+        warp: undefined,
+      }),
+    );
+  },
+);
+
+function refusingInferredProject() {
+  vi.mocked(workflow).mockImplementation(async (_id: string, kind: string) => {
+    if (kind === 'create') throw new Error('opening workspace /tmp/project');
+    if (kind === 'projects' || kind === 'worktrees' || kind === 'import_candidates') return [];
+    return { prs: [] };
+  });
+}
+
+it('keeps a new thread opened at once in its composer, without the dialog, when the host refuses the inferred project', async () => {
+  refusingInferredProject();
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete(undefined, ''));
+  await act(async () =>
+    native.listeners.get('river-pilot-file-action')!({ payload: 'new-thread' }),
+  );
+  expect(workflow).toHaveBeenCalledWith(
+    expect.any(String),
+    'create',
+    expect.objectContaining({ projectOf: 'selected' }),
+  );
+  // No dialog covers the composer the user is in; it says why instead.
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).toBeNull();
+  expect(container.querySelector('.composer-error')?.textContent).toContain(
+    'opening workspace /tmp/project',
+  );
+});
+
+it('opens the new thread dialog when the host refuses the project a started thread inferred', async () => {
+  refusingInferredProject();
+  localStorage.removeItem('river-pilot-selected');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete(undefined, ''));
+  await act(async () =>
+    emit({
+      kind: 'thread',
+      threadId: 'other',
+      thread: { ...thread('other'), lastUsedAt: '2026-11-02T00:00:00Z' },
+    }),
+  );
+  // The new-thread box opens its thread only once the host has it.
+  const box = container.querySelector<HTMLTextAreaElement>(
+    'form[aria-label="New thread"] textarea',
+  )!;
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+  await act(async () => {
+    setter.call(box, 'Run the rig');
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => {
+    box.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    );
+  });
+  expect(workflow).toHaveBeenCalledWith(
+    expect.any(String),
+    'create',
+    expect.objectContaining({ projectOf: 'other' }),
+  );
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).not.toBeNull();
+  expect(box.value).toBe('Run the rig');
+});
+
+function pressNewThread(shift = false) {
+  const press = new KeyboardEvent('keydown', {
+    key: shift ? 'N' : 'n',
+    code: 'KeyN',
+    metaKey: true,
+    shiftKey: shift,
+    bubbles: true,
+    cancelable: true,
+  });
+  window.dispatchEvent(press);
+  return press;
+}
+
+function createsOf() {
+  return vi.mocked(workflow).mock.calls.filter(([, kind]) => kind === 'create');
+}
+
+function creatingQuietly() {
+  vi.mocked(workflow).mockImplementation(async (id: string, kind: string) => {
+    if (kind === 'projects' || kind === 'worktrees' || kind === 'import_candidates') return [];
+    if (kind === 'create') return host({ ...thread(id), title: 'New thread' });
+    if (kind === 'project_root') throw new Error('not a project');
+    return { prs: [] };
+  });
+}
+
+it('holds a quick new thread asked for before startup loaded, then makes it in the default workspace', async () => {
+  creatingQuietly();
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  const press = pressNewThread();
+  await act(async () => {});
+  expect(press.defaultPrevented).toBe(true);
+  // Without the snapshot the window knows no default workspace yet: it must
+  // not decide, so neither a thread nor the folder dialog appears.
+  expect(createsOf()).toHaveLength(0);
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).toBeNull();
+  // It says so at once; the status bar it points at is stubbed out here.
+  expect(vi.mocked(showToast).mock.calls.map(([text]) => text)).toContain(
+    'Opening a new thread once River Pilot has loaded',
+  );
+  await act(async () =>
+    native.listeners.get('river-pilot-file-action')!({ payload: 'new-thread' }),
+  );
+  expect(createsOf()).toHaveLength(0);
+  await act(async () => pending.complete());
+  expect(createsOf()).toHaveLength(1);
+  expect(createsOf()[0][2]).toEqual(expect.objectContaining({ cwd: '/tmp/project' }));
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).toBeNull();
+});
+
+it('opens the folder dialog for a held quick new thread when startup brings no workspace', async () => {
+  creatingQuietly();
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  pressNewThread();
+  await act(async () => {});
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).toBeNull();
+  // No default workspace and no thread to take a project from.
+  await act(async () => pending.complete(undefined, '', [thread('retired', 'retired')]));
+  expect(createsOf()).toHaveLength(0);
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).not.toBeNull();
+});
+
+function pressChief() {
+  const press = new KeyboardEvent('keydown', {
+    key: 'c',
+    code: 'KeyC',
+    metaKey: true,
+    shiftKey: true,
+    bubbles: true,
+    cancelable: true,
+  });
+  window.dispatchEvent(press);
+  return press;
+}
+
+it('holds the Chief of Staff asked for before startup loaded, then opens the one startup brings', async () => {
+  creatingQuietly();
+  host({ ...thread('chief'), title: 'Chief of Staff', delegate: true });
+  localStorage.setItem('river-pilot-selected', 'other');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  const press = pressChief();
+  await act(async () => {});
+  expect(press.defaultPrevented).toBe(true);
+  // Which thread is the Chief of Staff, if any, is not known yet: it must not
+  // start a new one, and neither a thread nor the folder dialog appears.
+  expect(createsOf()).toHaveLength(0);
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).toBeNull();
+  expect(vi.mocked(showToast).mock.calls.map(([text]) => text)).toContain(
+    'Opening the Chief of Staff once River Pilot has loaded',
+  );
+  await act(async () =>
+    pending.complete(undefined, undefined, [
+      thread('other'),
+      { ...thread('chief'), title: 'Chief of Staff', delegate: true },
+    ]),
+  );
+  expect(createsOf()).toHaveLength(0);
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).toBeNull();
+  expect(
+    container.querySelector('.sidebar-actions .chief-icon > button')!.getAttribute('aria-current'),
+  ).toBe('page');
+});
+
+it('sets up a Chief of Staff asked for before startup loaded once startup brings none', async () => {
+  creatingQuietly();
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  pressChief();
+  await act(async () => {});
+  expect(createsOf()).toHaveLength(0);
+  await act(async () => pending.complete());
+  expect(createsOf()).toHaveLength(1);
+  expect(createsOf()[0][2]).toEqual(expect.objectContaining({ cwd: '/tmp/project' }));
+});
+
+it('keeps the Chief of Staff asked for before a failed startup until the threads are read', async () => {
+  creatingQuietly();
+  localStorage.setItem('river-pilot-selected', 'other');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  pressChief();
+  await act(async () => {});
+  // The config can arrive on its own before the read fails: a default workspace is no reason to
+  // start a Chief of Staff the window cannot yet tell is missing.
+  await act(async () =>
+    native.listeners.get('river-pilot-config')!({
+      payload: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
+    }),
+  );
+  await act(async () => pending.snapshot.reject(new Error('fixture bootstrap read failed')));
+  expect(createsOf()).toHaveLength(0);
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).toBeNull();
+  // The link comes back, and a bootstrap reads the threads: the Chief of Staff they hold opens.
+  const failed = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) =>
+    command === 'snapshot'
+      ? Promise.resolve({
+          warps: [],
+          welcome: { threadId: null, dismissed: true },
+          config: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
+          configPath: '/tmp/config.toml',
+          home: '/tmp',
+          project: null,
+          launchThreads: null,
+          error: null,
+        })
+      : failed(command, args),
+  );
+  await act(async () => {
+    pending.complete(undefined, undefined, [
+      thread('other'),
+      { ...thread('chief'), title: 'Chief of Staff', delegate: true },
+    ]);
+    native.listeners.get('river-pilot-resync')!({ payload: null });
+  });
+  expect(createsOf()).toHaveLength(0);
+  expect(
+    container.querySelector('.sidebar-actions .chief-icon > button')!.getAttribute('aria-current'),
+  ).toBe('page');
+});
+
+it("holds the hint's Set up after a failed startup until the threads are read", async () => {
+  creatingQuietly();
+  localStorage.setItem('river-pilot-selected', 'other');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  // The config arrives on its own, then the read fails: the window shows its icon and the hint,
+  // though it cannot yet tell whether a Chief of Staff exists.
+  await act(async () =>
+    native.listeners.get('river-pilot-config')!({
+      payload: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
+    }),
+  );
+  await act(async () => pending.snapshot.reject(new Error('fixture bootstrap read failed')));
+  const setUp = [...document.querySelectorAll<HTMLButtonElement>('.chief-hint button')].find(
+    (button) => button.textContent === 'Set up',
+  )!;
+  await act(async () => setUp.click());
+  expect(createsOf()).toHaveLength(0);
+  // A bootstrap that reads the threads finds one: it opens, and none is started.
+  const failed = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) =>
+    command === 'snapshot'
+      ? Promise.resolve({
+          warps: [],
+          welcome: { threadId: null, dismissed: true },
+          config: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
+          configPath: '/tmp/config.toml',
+          home: '/tmp',
+          project: null,
+          launchThreads: null,
+          error: null,
+        })
+      : failed(command, args),
+  );
+  await act(async () => {
+    pending.complete(undefined, undefined, [
+      thread('other'),
+      { ...thread('chief'), title: 'Chief of Staff', delegate: true },
+    ]);
+    native.listeners.get('river-pilot-resync')!({ payload: null });
+  });
+  expect(createsOf()).toHaveLength(0);
+  expect(
+    container.querySelector('.sidebar-actions .chief-icon > button')!.getAttribute('aria-current'),
+  ).toBe('page');
+});
+
+it('leaves a decision new while Settings covers the thread that asks it', async () => {
+  const chief = { ...thread('chief'), title: 'Chief of Staff', delegate: true };
+  host(chief);
+  localStorage.setItem('river-pilot-selected', 'chief');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete(undefined, undefined, [thread('other'), chief]));
+  await act(async () => window.dispatchEvent(new Event('focus')));
+  const seen = () => JSON.parse(localStorage.getItem('river-pilot-seen-needs') ?? '[]') as string[];
+  const decision = {
+    id: 'release',
+    kind: 'decision',
+    declaredKind: 'decision',
+    dismissed: false,
+    version: 'v1',
+    title: 'Release channel',
+    url: 'thread:chief',
+    threadId: 'chief',
+    threadTitle: 'Chief of Staff',
+    since: '2026-11-24T08:00:00Z',
+    priority: 'p2',
+  } as NeedsHuman;
+  await act(async () => native.listeners.get('river-pilot-open-settings')!({ payload: null }));
+  expect(document.querySelector('.settings')).not.toBeNull();
+  await act(async () => native.listeners.get('river-pilot-needs-human')!({ payload: [decision] }));
+  // Settings covers the thread: the decision arrived where the user cannot see it.
+  expect(seen()).toEqual([]);
+  expect(container.querySelector('.sidebar-actions .chief-icon .chief-new')).not.toBeNull();
+  await act(async () => document.querySelector<HTMLButtonElement>('.settings button')!.click());
+  expect(document.querySelector('.settings')).toBeNull();
+  // Back in the thread, it shows, and is seen.
+  expect(seen()).toEqual(['release@v1']);
+});
+
+it('acts on other shortcuts during startup rather than holding them', async () => {
+  creatingQuietly();
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  pressNewThread(true);
+  await act(async () => {});
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).not.toBeNull();
+  await act(async () => pending.complete());
+  expect(createsOf()).toHaveLength(0);
+});
+
+function withPeer(
+  closable: () => string[],
+  save: (threadId: string) => Promise<boolean> = async () => true,
+) {
+  const base = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) =>
+    command === 'views'
+      ? Promise.resolve({ outstandingRequests: [], closable: closable() })
+      : command === 'compose_save_draft'
+        ? save((args?.draft as { threadId: string }).threadId)
+        : base(command, args),
+  );
+  vi.mocked(backend).mockImplementation(async (method: string) =>
+    method === 'hosts'
+      ? {
+          self: { id: 'self', name: 'ada-mbp' },
+          hosts: [{ id: 'vm', name: 'vm-ada', state: 'connected', rttMs: 70, synced: true }],
+          config: {
+            defaultHost: '',
+            hosts: [{ name: 'vm-ada', workspace: '/home/ada', command: [] }],
+          },
+        }
+      : { docs: [], skills: [], invalidSkills: [] },
+  );
+}
+
+async function pickHost(name: string) {
+  const chip = container.querySelector<HTMLButtonElement>('button[aria-label="Host"]')!;
+  await act(async () => chip.click());
+  const item = container.querySelector<HTMLButtonElement>(
+    `[role="menuitemradio"][data-host="${name}"]`,
+  )!;
+  await act(async () => item.click());
+}
+
+it('moves an unused new thread to the host picked in its composer, without the New Thread dialog', async () => {
+  const created: string[] = [];
+  vi.mocked(workflow).mockImplementation(async (id: string, kind: string) => {
+    if (kind === 'projects' || kind === 'worktrees' || kind === 'import_candidates') return [];
+    if (kind !== 'create') return { prs: [] };
+    created.push(id);
+    return host({ ...thread(id), title: 'New thread' });
+  });
+  const pending = startup();
+  withPeer(() => created);
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  await act(async () =>
+    native.listeners.get('river-pilot-file-action')!({ payload: 'new-thread' }),
+  );
+  expect(created).toHaveLength(1);
+  await pickHost('vm-ada');
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).toBeNull();
+  expect(container.querySelector('[role="menu"][aria-label="Run on"]')).toBeNull();
+  const creates = vi.mocked(workflow).mock.calls.filter(([, kind]) => kind === 'create');
+  expect(creates.at(-1)).toEqual([
+    created[1],
+    'create',
+    expect.objectContaining({ host: 'vm-ada' }),
+  ]);
+  expect(appAction).toHaveBeenCalledWith({ action: 'close_thread', id: created[0] });
+});
+
+async function newThreadOnPeerPick(
+  draft?: ComposerDraft,
+  save?: (threadId: string, created: string[]) => Promise<boolean>,
+) {
+  const created: string[] = [];
+  vi.mocked(workflow).mockImplementation(async (id: string, kind: string) => {
+    if (kind === 'projects' || kind === 'worktrees' || kind === 'import_candidates') return [];
+    if (kind !== 'create') return { prs: [] };
+    created.push(id);
+    return host({ ...thread(id), title: 'New thread', contextWindow: null, window: 400_000 });
+  });
+  const pending = startup();
+  withPeer(() => created, save ? (threadId) => save(threadId, created) : undefined);
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  await act(async () =>
+    native.listeners.get('river-pilot-file-action')!({ payload: 'new-thread' }),
+  );
+  if (draft) await act(async () => seedComposerDraft(created[0], draft));
+  await pickHost('vm-ada');
+  return created;
+}
+
+it('carries a typed draft to the picked host, saved there before the first thread closes', async () => {
+  const created = await newThreadOnPeerPick({ text: 'Run the rig', attachments: [] });
+  expect(created).toHaveLength(2);
+  expect(workflow).toHaveBeenCalledWith(
+    created[1],
+    'create',
+    expect.objectContaining({ host: 'vm-ada', contextWindow: 400_000 }),
+  );
+  expect(cachedComposerDraft(created[1])?.text).toBe('Run the rig');
+  const saved = native.invoke.mock.calls.findIndex(
+    ([command, args]) =>
+      command === 'compose_save_draft' &&
+      (args?.draft as { threadId: string }).threadId === created[1],
+  );
+  expect(saved).toBeGreaterThanOrEqual(0);
+  const closed = vi
+    .mocked(appAction)
+    .mock.calls.findIndex(
+      ([action]) =>
+        action.action === 'close_thread' && (action as { id: string }).id === created[0],
+    );
+  expect(closed).toBeGreaterThanOrEqual(0);
+  expect(native.invoke.mock.invocationCallOrder[saved]).toBeLessThan(
+    vi.mocked(appAction).mock.invocationCallOrder[closed],
+  );
+});
+
+it('keeps the first thread and its draft when the draft cannot be saved on the new one', async () => {
+  const created = await newThreadOnPeerPick(
+    { text: 'Run the rig', attachments: [] },
+    async (threadId, created) => {
+      if (threadId === created[1]) throw new Error('disk full');
+      return true;
+    },
+  );
+  expect(created).toHaveLength(2);
+  expect(cachedComposerDraft(created[0])?.text).toBe('Run the rig');
+  expect(appAction).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'close_thread' }));
+});
+
+it('opens New Thread instead of moving a draft that holds attachments', async () => {
+  const created = await newThreadOnPeerPick({
+    text: '',
+    attachments: [{ path: '/tmp/shot.png', name: 'shot.png', mediaType: 'image/png' }],
+  });
+  expect(created).toHaveLength(1);
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).not.toBeNull();
+  expect(appAction).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'close_thread' }));
+});
+
+it('opens New Thread on the picked host for a thread that is already in use', async () => {
+  vi.mocked(workflow).mockImplementation(async (_id: string, kind: string) =>
+    kind === 'projects' || kind === 'worktrees' || kind === 'import_candidates' ? [] : { prs: [] },
+  );
+  const pending = startup();
+  withPeer(() => []);
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  await pickHost('vm-ada');
+  expect(document.querySelector('[aria-label="Cancel new thread"]')).not.toBeNull();
+  expect(workflow).not.toHaveBeenCalledWith(expect.any(String), 'create', expect.anything());
+  expect(appAction).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'close_thread' }));
+});
+
+it('marks startup ready only after persisted settings load', async () => {
+  const pending = startup();
+  const marks = () => performance.getEntriesByName('river-pilot-startup-committed').length;
+  const baseline = marks();
+  await act(async () => root.render(<App />));
+  expect(marks()).toBe(baseline);
+  expect(native.invoke.mock.calls.some(([command]) => command === 'snapshot')).toBe(true);
+
+  await act(async () => pending.complete());
+  expect(marks()).toBe(baseline + 1);
+  expect(native.invoke.mock.calls.some(([command]) => command === 'frontend_loaded')).toBe(true);
+});
+
+it('restores workspace history only after its thread metadata is available', async () => {
+  sessionStorage.setItem(
+    NAVIGATION_KEY,
+    JSON.stringify({
+      back: [],
+      current: {
+        location: {
+          thread: 'selected',
+          document: {
+            id: 'plan:restored',
+            kind: 'plan',
+            threadId: 'selected',
+            artifactId: 'restored',
+          },
+        },
+      },
+      forward: [],
+    }),
+  );
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  expect(RecordPane).not.toHaveBeenCalled();
+  await act(async () => pending.complete());
+  expect(RecordPane).toHaveBeenCalled();
+  expect(vi.mocked(RecordPane).mock.calls.every(([props]) => props.thread?.id === 'selected')).toBe(
+    true,
+  );
+});
+
+it.each(['before', 'after'] as const)(
+  'starts only the selected transcript before snapshot and merges startup events when its page arrives %s metadata',
+  async (pageTiming) => {
+    const pending = startup();
+    await act(async () => root.render(<App />));
+    const commands = native.invoke.mock.calls.map(([command]) => command);
+    expect(commands.indexOf('transcript_page')).toBeGreaterThanOrEqual(0);
+    expect(commands.indexOf('transcript_page')).toBeLessThan(commands.indexOf('snapshot'));
+    expect(requestedThreads()).toEqual(['selected']);
+    expect(container.querySelector('.message.assistant')).toBeNull();
+
+    const streamed = message('streamed', 2, 'Completed while metadata was loading');
+    await act(async () => {
+      emit({ kind: 'item', threadId: 'selected', item: streamed });
+      emit({ kind: 'item', threadId: 'other', item: { ...streamed, threadId: 'other' } });
+      emit({ kind: 'item', threadId: 'retired', item: { ...streamed, threadId: 'retired' } });
+    });
+    // Rows wait for the first page, which places them against its own range.
+    expect(cache().get('selected').items).toEqual([]);
+    expect(cache().get('other').items).toEqual([]);
+    expect(cache().get('retired').items).toEqual([]);
+
+    const completePage = () =>
+      pending.page.resolve({
+        threadId: 'selected',
+        items: [
+          message('old', 1, 'Persisted history'),
+          { ...streamed, text: 'Stale partial response', state: 'running' },
+        ],
+        before: null,
+      });
+    if (pageTiming === 'before') {
+      await act(async () => completePage());
+      expect(cache().get('selected').loaded).toBe(true);
+      expect(container.querySelector('.message.assistant')).toBeNull();
+    }
+    pending.serve({
+      threadId: 'selected',
+      items: [message('old', 1, 'Persisted history'), streamed],
+      before: null,
+    });
+    await act(async () => pending.complete());
+    if (pageTiming === 'after') await act(async () => completePage());
+
+    expect(
+      cache()
+        .get('selected')
+        .items.map((item) => item.id),
+    ).toEqual(['old', 'streamed']);
+    expect(container.textContent).toContain('Persisted history');
+    expect(container.textContent).toContain(streamed.text);
+    expect(container.textContent).not.toContain('Stale partial response');
+    // The page read before the bootstrap's cursor is read again. Once the
+    // snapshot is in, the other active thread is warmed in the background
+    // so a visit renders at once; the retired one is not.
+    await vi.waitFor(() => expect(requestedThreads()).toEqual(['selected', 'selected', 'other']));
+
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[data-thread="other"] .thread-select')!.click(),
+    );
+    expect(requestedThreads()).toEqual(['selected', 'selected', 'other']);
+    // The selected thread stays warm after leaving it.
+    expect(cache().get('selected')).toMatchObject({ loaded: true, loading: false });
+    expect(container.textContent).not.toContain(streamed.text);
+    await act(async () =>
+      container
+        .querySelector<HTMLButtonElement>('[data-thread="selected"] .thread-select')!
+        .click(),
+    );
+    expect(requestedThreads()).toEqual(['selected', 'selected', 'other']);
+    expect(container.textContent).toContain('Persisted history');
+
+    // A reconnect rereads only the currently subscribed thread immediately;
+    // idle warm threads refresh lazily in the background when revisited.
+    const resumed = { ...streamed, text: 'Grew while the link was down' };
+    pending.serve({
+      threadId: 'selected',
+      items: [message('old', 1, 'Persisted history'), resumed],
+      before: null,
+    });
+    await act(async () => native.listeners.get('river-pilot-resync')!({ payload: null }));
+    await vi.waitFor(() => expect(container.textContent).toContain(resumed.text));
+    expect(requestedThreads().slice(3)).toEqual(['selected']);
+
+    // Revisiting the idle warm thread triggers its background refresh without losing its cached state.
+    await act(async () =>
+      container.querySelector<HTMLButtonElement>('[data-thread="other"] .thread-select')!.click(),
+    );
+    await vi.waitFor(() => expect(requestedThreads().slice(3)).toEqual(['selected', 'other']));
+  },
+);
+
+it('bounds startup prefetch to at most 3 local MRU active threads with 0 remote or background details prefetches', async () => {
+  const localActive = Array.from({ length: 25 }, (_, i) => ({
+    ...thread(`local-${i}`),
+    host: i % 2 === 0 ? undefined : 'self',
+    lastUsedAt: `2026-12-01T00:${String(i).padStart(2, '0')}:00Z`,
+  }));
+  const remoteActive = Array.from({ length: 25 }, (_, i) => ({
+    ...thread(`remote-${i}`),
+    host: 'peer-host',
+    lastUsedAt: `2026-12-02T00:${String(i).padStart(2, '0')}:00Z`,
+  }));
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => {
+    pending.page.resolve({
+      threadId: 'selected',
+      items: [message('m1', 1, 'Selected content')],
+      before: null,
+    });
+    pending.serve({
+      threadId: 'selected',
+      items: [message('m1', 1, 'Selected content')],
+      before: null,
+    });
+    pending.complete(undefined, '/tmp/project', [
+      thread('selected'),
+      ...localActive,
+      ...remoteActive,
+    ]);
+  });
+  await vi.waitFor(() =>
+    expect(requestedThreads()).toEqual([
+      'selected',
+      'selected',
+      'local-24',
+      'local-23',
+      'local-22',
+    ]),
+  );
+  // No remote threads were prefetched and no details RPCs were fired for background threads.
+  expect(requestedThreads().some((id) => String(id).startsWith('remote-'))).toBe(false);
+  expect(vi.mocked(workflow).mock.calls.filter(([, kind]) => kind === 'details')).toEqual([]);
+});
+
+it.each([
+  ['clientOnly', { state: 'connected', host: 'remote-box', clientOnly: true, rttMs: 5 }],
+  ['high RTT sample', { state: 'connected', host: 'remote-box', rttMs: 12, samples: [8, 35] }],
+] as const)('skips background startup prefetch when attach is %s', async (_label, attachState) => {
+  vi.mocked(backend).mockImplementation(async (method: string) =>
+    method === 'attach' ? attachState : { docs: [], skills: [], invalidSkills: [] },
+  );
+  const localActive = Array.from({ length: 5 }, (_, i) => ({
+    ...thread(`local-${i}`),
+    lastUsedAt: `2026-12-01T00:${String(i).padStart(2, '0')}:00Z`,
+  }));
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => {
+    pending.page.resolve({
+      threadId: 'selected',
+      items: [message('m1', 1, 'Selected content')],
+      before: null,
+    });
+    pending.serve({
+      threadId: 'selected',
+      items: [message('m1', 1, 'Selected content')],
+      before: null,
+    });
+    pending.complete(undefined, '/tmp/project', [thread('selected'), ...localActive]);
+  });
+  await act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
+  expect(requestedThreads()).toEqual(['selected', 'selected']);
+});
+
+it('reconciles completed daemon-owned tools across a full reload before revisiting an idle thread', async () => {
+  const runningTool: Item = {
+    id: 'local-tool',
+    seq: 1,
+    threadId: 'other',
+    kind: 'tool',
+    state: 'running',
+    text: 'running...',
+    tool: { name: 'bash', arguments: { command: 'sleep 10' } },
+  };
+  const postReload = Array.from({ length: 100 }, (_, i) => ({
+    id: `m-${i + 2}`,
+    seq: i + 2,
+    threadId: 'other',
+    kind: 'assistant' as const,
+    state: 'complete' as const,
+    text: `Message ${i + 2}`,
+  }));
+  let reloaded = false;
+  const pending = startup();
+  const baseInvoke = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) => {
+    if (command === 'reconnect_now') return Promise.resolve();
+    if (command === 'transcript_page' && args?.threadId === 'other') {
+      return Promise.resolve(
+        reloaded
+          ? { threadId: 'other', items: postReload, before: 2 }
+          : { threadId: 'other', items: [runningTool], before: null },
+      );
+    }
+    if (command === 'rows' && reloaded) {
+      return Promise.resolve({
+        entries: [
+          rowEntry('threads', 'selected', 'selected', { id: 'selected', body: thread('selected') }),
+          rowEntry('threads', 'other', 'other', { id: 'other', body: thread('other') }),
+        ],
+        through: 10,
+      });
+    }
+    return baseInvoke(command, args);
+  });
+
+  await act(async () => root.render(<App />));
+  await act(async () => {
+    pending.page.resolve({
+      threadId: 'selected',
+      items: [message('m1', 1, 'Selected content')],
+      before: null,
+    });
+    pending.serve({
+      threadId: 'selected',
+      items: [message('m1', 1, 'Selected content')],
+      before: null,
+    });
+    pending.complete(undefined, '/tmp/project', [thread('selected'), thread('other')]);
+  });
+  await vi.waitFor(() =>
+    expect(
+      cache()
+        .get('other')
+        .items.find((entry) => entry.id === 'local-tool')?.state,
+    ).toBe('running'),
+  );
+
+  // Full reload (⇧⌘R) returns fresh bootstrap rows without the completed tool.
+  reloaded = true;
+  await act(async () => native.listeners.get('river-pilot-refresh')!({ payload: 'refresh-all' }));
+  await vi.waitFor(() =>
+    expect(
+      cache()
+        .get('other')
+        .items.find((entry) => entry.id === 'local-tool'),
+    ).toBeUndefined(),
+  );
+
+  // Over a full page of new messages arrives while `other` is idle, then the user revisits it.
+  await act(async () => {
+    for (const next of postReload) emit({ kind: 'item', threadId: 'other', item: next });
+  });
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-thread="other"] .thread-select')!.click(),
+  );
+  await vi.waitFor(() => expect(cache().get('other').before).toBe(2));
+  expect(
+    cache()
+      .get('other')
+      .items.find((entry) => entry.id === 'local-tool'),
+  ).toBeUndefined();
+});
+
+it.each(['snapshot failure', 'unmount'] as const)(
+  'releases the selected startup transcript subscription on %s',
+  async (ending) => {
+    const pending = startup();
+    await act(async () => root.render(<App />));
+    await act(async () =>
+      pending.page.resolve({
+        threadId: 'selected',
+        items: [message('old', 1, 'Persisted history')],
+        before: null,
+      }),
+    );
+    expect(cache().get('selected').loaded).toBe(true);
+    if (ending === 'snapshot failure') {
+      clearDebugErrors();
+      await act(async () => pending.snapshot.reject(new Error('Snapshot unavailable')));
+      expect(debugErrors().at(-1)).toContain('Snapshot unavailable');
+    } else {
+      await act(async () => root.unmount());
+      mounted = false;
+      expect(native.listeners.size).toBe(0);
+      await act(async () => pending.complete());
+    }
+    // The startup subscription is released; the page stays warm for the
+    // next visit and nothing is fetched again.
+    expect(cache().get('selected')).toMatchObject({ loaded: true, loading: false });
+    expect(requestedThreads()[0]).toEqual('selected');
+  },
+);
+
+it.each([false, true])(
+  'puts the unread toggle first for a thread with unread=%s',
+  async (unread) => {
+    const pending = startup();
+    await act(async () => root.render(<App />));
+    await act(async () => pending.complete());
+    await act(async () =>
+      emit({ kind: 'thread', threadId: 'other', thread: { ...thread('other'), unread } }),
+    );
+    await act(async () => {
+      container
+        .querySelector('[data-thread="other"]')!
+        .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 20, clientY: 20 }));
+    });
+    const first = container.querySelector<HTMLButtonElement>('.context-menu [role="menuitem"]')!;
+    expect(first.textContent).toBe(unread ? 'Mark as read' : 'Mark as unread');
+    await act(async () => first.click());
+    expect(appAction).toHaveBeenCalledWith(
+      { action: 'set_unread', id: 'other', unread: !unread },
+      undefined,
+    );
+  },
+);
+
+it('retargets the right-clicked thread and follows its live busy state', async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  const target = { ...thread('other'), warp: 'warp' };
+  await act(async () => {
+    emit({ kind: 'thread', threadId: target.id, thread: target });
+  });
+  const openMenu = async () => {
+    await act(async () => {
+      container
+        .querySelector('[data-thread="other"]')!
+        .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 20, clientY: 20 }));
+    });
+    return [...container.querySelectorAll<HTMLButtonElement>('.context-menu [role="menuitem"]')];
+  };
+  const entries = await openMenu();
+  const labels = entries.map((entry) => entry.textContent);
+  for (const removed of [
+    'Remove from warp',
+    'Copy record path',
+    'Reveal worktree in Finder',
+    'New worktree',
+  ]) {
+    expect(labels).not.toContain(removed);
+  }
+  await act(async () =>
+    entries.find((entry) => entry.textContent === 'Change workspace…')!.click(),
+  );
+  expect(container.querySelector('.context-menu')).toBeNull();
+  const dialog = document.querySelector('[role="dialog"][aria-label="Change workspace"]')!;
+  const workspace = dialog.querySelector<HTMLInputElement>('[aria-label="Workspace"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(
+      workspace,
+      '/workspace/project',
+    );
+    workspace.dispatchEvent(new Event('input', { bubbles: true }));
+    emit({ kind: 'thread', threadId: target.id, thread: { ...target, status: 'running' } });
+  });
+  expect(dialog.querySelector<HTMLButtonElement>('[type="submit"]')!.disabled).toBe(true);
+  await act(async () => emit({ kind: 'thread', threadId: target.id, thread: target }));
+  await act(async () =>
+    dialog.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })),
+  );
+  expect(workflow).toHaveBeenCalledWith('other', 'bind', { cwd: '/workspace/project' });
+  expect(document.querySelector('[aria-label="Change workspace"]')).toBeNull();
+  expect(container.querySelector('.thread-row.selected')?.getAttribute('data-thread')).toBe(
+    'selected',
+  );
+  await act(async () =>
+    emit({ kind: 'thread', threadId: target.id, thread: { ...target, status: 'running' } }),
+  );
+  expect(
+    (await openMenu()).find((entry) => entry.textContent === 'Change workspace…')!.disabled,
+  ).toBe(true);
+});
+
+it('reads one snapshot at a time when peers sync, and keeps a peer event that arrives meanwhile', async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  const reads: ((snapshot: Record<string, unknown>) => void)[] = [];
+  const base = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) =>
+    command === 'snapshot' ? new Promise((resolve) => reads.push(resolve)) : base(command, args),
+  );
+  const peer = { ...thread('peer-thread'), host: 'other-host', title: 'Before the sync' };
+  const snapshot = (threads: Thread[]) => ({
+    welcome: { threadId: null, dismissed: true },
+    config: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
+    threads,
+    items: [],
+    queued: [],
+    alerts: {},
+  });
+  await act(async () => {
+    native.listeners.get('river-pilot-peer-synced')!({ payload: { host: 'other-host' } });
+    native.listeners.get('river-pilot-peer-synced')!({ payload: { host: 'other-host' } });
+  });
+  expect(reads).toHaveLength(1);
+  await act(async () =>
+    native.listeners.get('river-pilot-event')!({
+      payload: {
+        kind: 'thread',
+        threadId: peer.id,
+        thread: { ...peer, title: 'Renamed meanwhile' },
+      },
+    }),
+  );
+  await act(async () => reads.shift()!(snapshot([peer])));
+  expect(container.textContent).toContain('Renamed meanwhile');
+  expect(reads).toHaveLength(1);
+  await act(async () => reads.shift()!(snapshot([{ ...peer, title: 'Renamed meanwhile' }])));
+  expect(reads).toHaveLength(0);
+  expect(container.textContent).toContain('Renamed meanwhile');
+});
+
+it("tells views, the outbox among them, of a peer's events that arrived before the rows", async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  const heard: unknown[] = [];
+  const stop = rowsStore.onChanges((changes) =>
+    heard.push(...changes.events.map(({ body }) => body)),
+  );
+  const acknowledged = {
+    kind: 'item',
+    threadId: 'peer-thread',
+    item: { id: 'sent', threadId: 'peer-thread', kind: 'user', state: 'complete', text: 'sent' },
+  };
+  try {
+    await act(async () => native.listeners.get('river-pilot-event')!({ payload: acknowledged }));
+    expect(heard).toEqual([]);
+    await act(async () => pending.complete());
+    expect(heard).toContainEqual(acknowledged);
+  } finally {
+    stop();
+  }
+});
+
+it('keeps a needs update that arrives while a peer sync reads the snapshot', async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  const reads: ((snapshot: Record<string, unknown>) => void)[] = [];
+  const base = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) =>
+    command === 'snapshot' ? new Promise((resolve) => reads.push(resolve)) : base(command, args),
+  );
+  const peer = { ...thread('peer-thread'), host: 'other-host', delegate: true };
+  const need: NeedsHuman = {
+    id: 'need-1',
+    dismissed: false,
+    version: '1',
+    kind: 'decision',
+    title: 'Pick one',
+    url: '',
+    threadId: peer.id,
+    threadTitle: peer.title,
+    since: '2026-11-04T00:00:00Z',
+  };
+  await act(async () =>
+    native.listeners.get('river-pilot-peer-synced')!({ payload: { host: 'other-host' } }),
+  );
+  await act(async () => native.listeners.get('river-pilot-needs-human')!({ payload: [need] }));
+  await act(async () =>
+    reads.shift()!({
+      welcome: { threadId: null, dismissed: true },
+      config: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
+      threads: [peer],
+      items: [],
+      queued: [],
+      alerts: {},
+      needsHuman: [],
+    }),
+  );
+  expect(container.querySelector('[aria-label="1 need you · Open Needs you"]')).not.toBeNull();
+});
+
+it('docks a decision a peer sync lists in the open thread before Needs you lists it, without leaving the thread', async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => {
+    pending.page.resolve({ threadId: 'selected', items: [], before: null });
+    pending.complete();
+  });
+  const chief = { ...thread('chief'), host: 'other-host', title: 'Chief', delegate: true };
+  const said = (seq: number, text: string): Item => ({
+    ...message(`said-${seq}`, seq, text),
+    threadId: chief.id,
+  });
+  const asked: Item = {
+    id: 'asked',
+    seq: 450,
+    threadId: chief.id,
+    kind: 'question',
+    state: 'pending',
+    text: 'Ship it?',
+    request: {
+      id: 'asked',
+      question: true,
+      blocking: false,
+      questions: [{ id: 'asked', question: 'Ship it?', options: ['Yes', 'No'] }],
+    },
+  };
+  let open: Item[] = [];
+  let latest: TranscriptPage = { threadId: chief.id, items: [said(500, 'Before')], before: 400 };
+  const base = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) => {
+    if (command === 'snapshot')
+      return Promise.resolve({
+        welcome: { threadId: null, dismissed: true },
+        config: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
+        threads: [chief],
+        items: open,
+        queued: [],
+        alerts: {},
+        needsHuman: [],
+      });
+    if (command === 'transcript_page' && args?.threadId === chief.id)
+      return Promise.resolve(latest);
+    return base(command, args);
+  });
+  const synced = () =>
+    act(async () =>
+      native.listeners.get('river-pilot-peer-synced')!({ payload: { host: 'other-host' } }),
+    );
+  await synced();
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-thread="chief"] .thread-select')!.click(),
+  );
+  expect(container.querySelector('.messages')?.textContent).toContain('Before');
+  expect(container.querySelector('.decision-dock')).toBeNull();
+  // Asked while this window was away: older than the page the window reads again.
+  open = [asked];
+  latest = { threadId: chief.id, items: [said(700, 'After')], before: 650 };
+  await synced();
+  expect(container.querySelector('.messages')?.textContent).toContain('After');
+  expect(container.querySelector('.decision-dock .dock-count')?.textContent).toBe('1');
+});
+
+it('reloads views when an unused thread gains content, and not for a streaming turn on a used one', async () => {
+  const pending = startup();
+  let views = 0;
+  const base = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) => {
+    if (command !== 'views') return base(command, args);
+    views += 1;
+    return Promise.resolve({ outstandingRequests: [], closable: ['unused'] });
+  });
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, SETTLE_MS * 2)));
+  await settle();
+  const before = views;
+  await act(async () => {
+    for (let index = 0; index < 200; index += 1) {
+      emit({
+        kind: 'item',
+        threadId: 'selected',
+        item: message(`streamed-${index}`, 1000 + index, `token ${index}`),
+      });
+    }
+  });
+  await settle();
+  expect(views).toBe(before);
+  await act(async () => {
+    seq += 1;
+    native.listeners.get('river-pilot-rows')!({
+      payload: {
+        entries: [
+          rowEntry('prs', JSON.stringify(['unused', 'url']), 'unused', { thread_id: 'unused' }),
+        ],
+        through: seq,
+      },
+    });
+  });
+  await settle();
+  expect(views).toBe(before + 1);
+});
+
+it('reloads views when a used thread loses content, which may leave it unused', async () => {
+  const pending = startup();
+  let views = 0;
+  const base = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) => {
+    if (command !== 'views') return base(command, args);
+    views += 1;
+    return Promise.resolve({ outstandingRequests: [], closable: ['unused'] });
+  });
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, SETTLE_MS * 2)));
+  await settle();
+  const remove = (thread: string) => {
+    seq += 1;
+    native.listeners.get('river-pilot-rows')!({
+      payload: {
+        entries: [{ tbl: 'prs', key: JSON.stringify([thread, 'url']), thread, seq, row: null }],
+        through: seq,
+      },
+    });
+  };
+  const before = views;
+  // A used thread may have lost the last row that made it used.
+  await act(async () => remove('selected'));
+  await settle();
+  expect(views).toBe(before + 1);
+});
+
+async function reloadsFor(named: string[] | null) {
+  const pending = startup();
+  let views = 0;
+  const base = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) => {
+    if (command !== 'views') return base(command, args);
+    views += 1;
+    return Promise.resolve({ outstandingRequests: [], closable: ['unused'] });
+  });
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete(undefined, undefined, undefined, undefined, named));
+  const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, SETTLE_MS * 2)));
+  await settle();
+  const reloads = async (tbl: string) => {
+    const before = views;
+    seq += 1;
+    await act(async () =>
+      native.listeners.get('river-pilot-rows')!({
+        payload: {
+          entries: [
+            rowEntry(tbl, JSON.stringify(['unused', tbl]), 'unused', { thread_id: 'unused' }),
+          ],
+          through: seq,
+        },
+      }),
+    );
+    await settle();
+    return views > before;
+  };
+  return reloads;
+}
+
+it('follows exactly the tables its daemon names as making a thread used', async () => {
+  const reloads = await reloadsFor(['watches']);
+  expect(await reloads('prs')).toBe(false);
+  expect(await reloads('watches')).toBe(true);
+});
+
+it('follows no such table for a daemon that names none', async () => {
+  // A daemon from before the list: its window follows none, and the daemon
+  // refuses to close a thread that became used.
+  const reloads = await reloadsFor(null);
+  expect(await reloads('watches')).toBe(false);
+  expect(await reloads('prs')).toBe(false);
+});
+
+it('takes the tables that make a thread used from each snapshot, so a daemon upgraded across a reconnect is followed', async () => {
+  const pending = startup();
+  let views = 0;
+  let upgraded = false;
+  const base = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation(async (command, args) => {
+    if (command === 'views') {
+      views += 1;
+      return { outstandingRequests: [], closable: ['unused'] };
+    }
+    if (command === 'snapshot' && upgraded)
+      return { ...((await base(command, args)) as object), closableTables: ['watches'] };
+    return base(command, args);
+  });
+  await act(async () => root.render(<App />));
+  // Started against a daemon from before the list, which names none.
+  await act(async () => pending.complete(undefined, undefined, undefined, undefined, null));
+  const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, SETTLE_MS * 2)));
+  await settle();
+  const reloads = async () => {
+    const before = views;
+    seq += 1;
+    await act(async () =>
+      native.listeners.get('river-pilot-rows')!({
+        payload: {
+          entries: [
+            rowEntry('watches', JSON.stringify(['unused', 'w']), 'unused', {
+              subscriber: 'unused',
+            }),
+          ],
+          through: seq,
+        },
+      }),
+    );
+    await settle();
+    return views > before;
+  };
+  expect(await reloads()).toBe(false);
+  // The daemon is upgraded while the link is down: the snapshot the window
+  // reads as it resyncs names the tables, and the window follows them.
+  upgraded = true;
+  await act(async () => native.listeners.get('river-pilot-resync')!({ payload: null }));
+  await settle();
+  expect(await reloads()).toBe(true);
+});
+
+it('reloads views for content that lands while a read of them is in flight', async () => {
+  const pending = startup();
+  // Each read of views waits until the test answers it.
+  const reads: ((closable: string[]) => void)[] = [];
+  const base = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) =>
+    command === 'views'
+      ? new Promise((resolve) =>
+          reads.push((closable) => resolve({ outstandingRequests: [], closable })),
+        )
+      : base(command, args),
+  );
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, SETTLE_MS * 2)));
+  await settle();
+  while (reads.length) await act(async () => reads.shift()!([]));
+  const touch = (tbl: string, thread: string) => {
+    seq += 1;
+    native.listeners.get('river-pilot-rows')!({
+      payload: {
+        entries: [rowEntry(tbl, JSON.stringify([thread, tbl]), thread, { thread_id: thread })],
+        through: seq,
+      },
+    });
+  };
+  // A change to a row views follow starts a read, which the daemon decides
+  // while the new thread is still unused.
+  await act(async () => touch('requests', 'other'));
+  await settle();
+  expect(reads).toHaveLength(1);
+  // Before it is answered, the thread gains content (a watch it subscribes
+  // to), which that read did not see.
+  await act(async () => touch('watches', 'fresh'));
+  await act(async () => reads.shift()!(['fresh']));
+  await settle();
+  // So views are read again, and the thread is not left closable.
+  expect(reads).toHaveLength(1);
+  await act(async () => reads.shift()!([]));
+  await settle();
+  expect(reads).toHaveLength(0);
+});
+
+it('weighs content that lands just after a read of views against what it read', async () => {
+  const pending = startup();
+  const reads: ((closable: string[]) => void)[] = [];
+  const base = native.invoke.getMockImplementation()!;
+  native.invoke.mockImplementation((command, args) =>
+    command === 'views'
+      ? new Promise((resolve) =>
+          reads.push((closable) => resolve({ outstandingRequests: [], closable })),
+        )
+      : base(command, args),
+  );
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, SETTLE_MS * 2)));
+  await settle();
+  while (reads.length) await act(async () => reads.shift()!([]));
+  const touch = (tbl: string, thread: string) => {
+    seq += 1;
+    native.listeners.get('river-pilot-rows')!({
+      payload: {
+        entries: [rowEntry(tbl, JSON.stringify([thread, tbl]), thread, { thread_id: thread })],
+        through: seq,
+      },
+    });
+  };
+  await act(async () => touch('requests', 'other'));
+  await settle();
+  expect(reads).toHaveLength(1);
+  // The read is answered and taken in, and content lands before the window
+  // renders what it read: it is weighed against the read's answer.
+  await act(async () => {
+    reads.shift()!(['fresh']);
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve();
+    touch('watches', 'fresh');
+  });
+  await settle();
+  expect(reads).toHaveLength(1);
+  await act(async () => reads.shift()!([]));
+});
+
+it('offers a Chief of Staff from the first icon when none acts for the user', async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  const mark = container.querySelector<HTMLButtonElement>('.sidebar-actions .chief-icon > button');
+  expect(mark?.getAttribute('aria-label')).toBe('Set up a Chief of Staff');
+  // Once, a hint under it says so; turned down, it stays away and the icon stays.
+  const hint = () => document.querySelector('.chief-hint');
+  expect(hint()?.textContent).toContain('Set up a Chief of Staff');
+  const notNow = [...hint()!.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Not now',
+  )!;
+  await act(async () => notNow.click());
+  expect(hint()).toBeNull();
+  expect(localStorage.getItem('river-pilot-chief-hint')).toBe('seen');
+  expect(container.querySelector('.sidebar-actions .chief-icon > button')).not.toBeNull();
+});
+
+it('lists a Chief of Staff as a standard row, which the first icon opens', async () => {
+  host({ ...thread('chief'), title: 'Chief of Staff', delegate: true, warp: 'staff' });
+  host({ ...thread('worker'), title: 'Worker', parent: 'chief', warp: 'staff' });
+  host({
+    ...thread('review'),
+    title: 'Review',
+    role: { kind: 'reviewer', author: 'chief' },
+    warp: 'staff',
+  } as Thread);
+  host({ ...thread('other'), title: 'Other' });
+  localStorage.setItem('river-pilot-selected', 'other');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () =>
+    pending.complete(undefined, undefined, undefined, [{ id: 'staff', name: 'Staff', color: 5 }]),
+  );
+  // One row, in its warp, with the threads it runs; the icon is no row.
+  const warp = container.querySelector('nav .warp[data-warp="staff"]')!;
+  for (const id of ['chief', 'worker', 'review'])
+    expect(warp.querySelector(`.thread-row[data-thread="${id}"]`)).not.toBeNull();
+  expect(container.querySelectorAll('.thread-row[data-thread="chief"]')).toHaveLength(1);
+
+  const mark = container.querySelector<HTMLButtonElement>('.sidebar-actions .chief-icon > button')!;
+  expect(mark.getAttribute('aria-label')).toBe('Chief of Staff');
+  // Once, a hint says where it is; opening it is seeing it.
+  expect(document.querySelector('.chief-hint')?.textContent).toContain(
+    'Your Chief of Staff is here',
+  );
+  // No count: what waits shows on its row and the Needs you tab.
+  expect(mark.textContent).toBe('');
+  expect(mark.querySelector('.chief-new')).toBeNull();
+
+  // A dot for what is new since the user last looked, whatever its priority.
+  const decision = (id: string) =>
+    ({
+      id: id.split('@')[0],
+      kind: 'decision',
+      declaredKind: 'decision',
+      dismissed: false,
+      version: id.split('@')[1] ?? 'v1',
+      title: id,
+      url: 'thread:chief',
+      threadId: 'chief',
+      threadTitle: 'Chief of Staff',
+      since: '2026-11-24T08:00:00Z',
+      priority: 'p3',
+    }) as NeedsHuman;
+  const send = (...ids: string[]) =>
+    act(async () =>
+      native.listeners.get('river-pilot-needs-human')!({ payload: ids.map(decision) }),
+    );
+  const dot = () => mark.querySelector('.chief-new');
+  // A window the user is in.
+  await act(async () => window.dispatchEvent(new Event('focus')));
+  // Its shortcut opens it too.
+  await act(async () =>
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'c',
+        code: 'KeyC',
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    ),
+  );
+  expect(mark.getAttribute('aria-current')).toBe('page');
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-thread="other"] .thread-select')!.click(),
+  );
+  expect(mark.getAttribute('aria-current')).toBeNull();
+  await send('a');
+  expect(dot()).not.toBeNull();
+  // Opening the Chief of Staff, where its decisions are, is looking at them.
+  await act(async () => mark.click());
+  expect(mark.getAttribute('aria-current')).toBe('page');
+  expect(document.querySelector('.chief-hint')).toBeNull();
+  expect(
+    warp.querySelector('.thread-row[data-thread="chief"]')!.classList.contains('selected'),
+  ).toBe(true);
+  expect(dot()).toBeNull();
+  // One that arrives while it is open is seen too.
+  await send('a', 'b');
+  expect(dot()).toBeNull();
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-thread="other"] .thread-select')!.click(),
+  );
+  await send('a', 'b', 'c');
+  expect(dot()).not.toBeNull();
+  // Needs you lists threads, not their decisions: it leaves them new.
+  const needsTab = [...container.querySelectorAll<HTMLButtonElement>('.sidebar-focus button')].find(
+    (each) => each.textContent?.startsWith('Needs you'),
+  )!;
+  await act(async () => needsTab.click());
+  expect(dot()).not.toBeNull();
+  // Back in the Chief of Staff, they are seen, and what was seen is kept.
+  await act(async () => mark.click());
+  expect(dot()).toBeNull();
+  expect(JSON.parse(localStorage.getItem('river-pilot-seen-needs')!)).toEqual([
+    'a@v1',
+    'b@v1',
+    'c@v1',
+  ]);
+  // What arrives while the window is in the background stays new until it is back, and a
+  // decision reissued or changed is new again.
+  await act(async () => window.dispatchEvent(new Event('blur')));
+  await send('a', 'b', 'c@v2', 'e');
+  expect(dot()).not.toBeNull();
+  await act(async () => window.dispatchEvent(new Event('focus')));
+  expect(dot()).toBeNull();
+});
+
+it('opens the Chief of Staff with its row in view, past a warp filter and a folded warp', async () => {
+  host({ ...thread('chief'), title: 'Chief of Staff', delegate: true, warp: 'staff' });
+  host({ ...thread('worker'), title: 'Worker', parent: 'chief', warp: 'staff' });
+  host({ ...thread('elsewhere'), title: 'Elsewhere', warp: 'other' });
+  localStorage.setItem('river-pilot-warp-collapsed:staff', 'true');
+  sessionStorage.setItem(
+    NAVIGATION_KEY,
+    JSON.stringify({
+      back: [],
+      current: { location: { thread: 'elsewhere', warpFilter: 'other' } },
+      forward: [],
+    }),
+  );
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () =>
+    pending.complete(undefined, undefined, undefined, [
+      { id: 'staff', name: 'Staff', color: 5 },
+      { id: 'other', name: 'Other', color: 2 },
+    ]),
+  );
+  const row = () => container.querySelector('nav .thread-row[data-thread="chief"]');
+  expect(row()).toBeNull();
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.sidebar-actions .chief-icon > button')!.click(),
+  );
+  // Its row is there to rename, as the open thread's.
+  expect(row()?.classList.contains('selected')).toBe(true);
+  expect(container.querySelector('.sidebar-warp-filter')).toBeNull();
+  expect(
+    container.querySelector('nav .warp[data-warp="staff"]')!.getAttribute('data-collapsed'),
+  ).toBe('false');
+});
+
+const waitingOn = (threadId: string, kind: NeedsHuman['kind'] = 'question') =>
+  ({
+    id: `${kind}:${threadId}`,
+    kind,
+    dismissed: false,
+    version: 'v1',
+    title: 'Which?',
+    url: `thread:${threadId}`,
+    threadId,
+    threadTitle: threadId,
+    since: '2026-11-24T08:00:00Z',
+  }) as NeedsHuman;
+
+it('marks a need seen in its own thread, and everything once the Chief of Staff opens', async () => {
+  host({ ...thread('chief'), title: 'Chief of Staff', delegate: true, warp: 'staff' });
+  host({ ...thread('worker'), title: 'Worker', warp: 'staff' });
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () =>
+    pending.complete(undefined, undefined, undefined, [{ id: 'staff', name: 'Staff', color: 5 }]),
+  );
+  await act(async () => window.dispatchEvent(new Event('focus')));
+  await act(async () =>
+    native.listeners.get('river-pilot-needs-human')!({
+      payload: [waitingOn('chief'), waitingOn('worker'), waitingOn('chief', 'pr_approval')],
+    }),
+  );
+  const mark = container.querySelector<HTMLButtonElement>('.sidebar-actions .chief-icon > button')!;
+  const dot = () => mark.querySelector('.chief-new');
+  // A worker's thread shows its own question, not the rest.
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-thread="worker"] .thread-select')!.click(),
+  );
+  expect(dot()).not.toBeNull();
+  expect(JSON.parse(localStorage.getItem('river-pilot-seen-needs')!)).toEqual([
+    'question:worker@v1',
+  ]);
+  // The Chief of Staff, whose icon holds the dot, catches the user up on all of it.
+  await act(async () => mark.click());
+  expect(dot()).toBeNull();
+  expect(JSON.parse(localStorage.getItem('river-pilot-seen-needs')!).sort()).toEqual([
+    'pr_approval:chief@v1',
+    'question:chief@v1',
+    'question:worker@v1',
+  ]);
+});
+
+it('marks every need seen on the Inbox page, where each shows', async () => {
+  host({ ...thread('chief'), title: 'Chief of Staff', delegate: true });
+  sessionStorage.setItem(
+    NAVIGATION_KEY,
+    JSON.stringify({
+      back: [],
+      current: { location: { thread: 'chief', destination: 'inbox' } },
+      forward: [],
+    }),
+  );
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  await act(async () => window.dispatchEvent(new Event('focus')));
+  await act(async () =>
+    native.listeners.get('river-pilot-needs-human')!({
+      payload: [waitingOn('chief'), waitingOn('chief', 'pr_approval')],
+    }),
+  );
+  expect(container.querySelector('.sidebar-actions .chief-icon .chief-new')).toBeNull();
+  expect(JSON.parse(localStorage.getItem('river-pilot-seen-needs')!)).toEqual([
+    'question:chief@v1',
+    'pr_approval:chief@v1',
+  ]);
+});
+
+it('leaves what the Inbox filter hides unseen', async () => {
+  host({ ...thread('chief'), title: 'Chief of Staff', delegate: true });
+  sessionStorage.setItem(
+    NAVIGATION_KEY,
+    JSON.stringify({
+      back: [],
+      current: { location: { thread: 'chief', destination: 'inbox' } },
+      forward: [],
+    }),
+  );
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  await act(async () => window.dispatchEvent(new Event('focus')));
+  const send = (needs: NeedsHuman[]) =>
+    act(async () => native.listeners.get('river-pilot-needs-human')!({ payload: needs }));
+  await send([waitingOn('chief'), waitingOn('chief', 'pr_approval')]);
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.inbox-filter [data-kind="question"]')!.click(),
+  );
+  // A pull request that arrives while the Inbox shows only questions is not drawn: it stays new.
+  await send([
+    waitingOn('chief'),
+    waitingOn('chief', 'pr_approval'),
+    { ...waitingOn('chief', 'pr_approval'), id: 'pr_approval:later' },
+  ]);
+  expect(container.querySelector('.sidebar-actions .chief-icon .chief-new')).not.toBeNull();
+  expect(JSON.parse(localStorage.getItem('river-pilot-seen-needs')!)).not.toContain(
+    'pr_approval:later@v1',
+  );
+  await act(async () =>
+    container
+      .querySelector<HTMLButtonElement>('.inbox-filter button[aria-pressed="false"]')!
+      .click(),
+  );
+  expect(JSON.parse(localStorage.getItem('river-pilot-seen-needs')!)).toContain(
+    'pr_approval:later@v1',
+  );
+});
+
+/** Renames the open thread from the menu bar, through the dialog, and returns the title sent. */
+async function renameFromMenuBar(title: string) {
+  // jsdom has no modal dialogs.
+  HTMLDialogElement.prototype.showModal ??= vi.fn();
+  HTMLDialogElement.prototype.close ??= vi.fn();
+  await act(async () => native.listeners.get('river-pilot-thread-action')!({ payload: 'rename' }));
+  const field = document.querySelector<HTMLInputElement>('.rename-dialog input');
+  expect(field?.value).toBe('Chief of Staff');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, title);
+    field!.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () =>
+    document.querySelector<HTMLFormElement>('.rename-dialog form')!.requestSubmit(),
+  );
+  expect(document.querySelector('.rename-dialog')).toBeNull();
+}
+
+const titled = (title: string) =>
+  vi
+    .mocked(appAction)
+    .mock.calls.some(
+      ([action]) =>
+        (action as { action?: string; title?: string }).action === 'set_title' &&
+        (action as { title?: string }).title === title,
+    ) || native.invoke.mock.calls.some(([, args]) => JSON.stringify(args ?? {}).includes(title));
+
+it('renames a thread whose row a closed Backlog hides in a dialog, from the menu bar', async () => {
+  host({ ...thread('chief'), title: 'Chief of Staff', delegate: true, placement: 'backlog' });
+  localStorage.setItem('river-pilot-selected', 'chief');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  expect(container.querySelector('.thread-row[data-thread="chief"]')).toBeNull();
+  await renameFromMenuBar('Staff lead');
+  expect(titled('Staff lead')).toBe(true);
+});
+
+it('renames a thread in a split in a dialog, from the menu bar', async () => {
+  host({ ...thread('chief'), title: 'Chief of Staff', delegate: true });
+  host({ ...thread('lead'), title: 'Lead' });
+  localStorage.setItem('river-pilot-selected', 'chief');
+  localStorage.setItem(
+    'river-pilot-split',
+    JSON.stringify({ left: 'lead', right: 'chief', ratio: 0.5, focus: 'right' }),
+  );
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  // The split's row holds pills, and the Chief's own row is a placeholder: neither has a field.
+  expect(container.querySelector('[data-pill-thread="chief"]')).not.toBeNull();
+  await renameFromMenuBar('Staff lead');
+  expect(titled('Staff lead')).toBe(true);
+  expect(container.querySelector('input.rename')).toBeNull();
+});
+
+it('renames from the menu bar in a dialog even while the row is on screen', async () => {
+  host({ ...thread('chief'), title: 'Chief of Staff', delegate: true });
+  localStorage.setItem('river-pilot-selected', 'chief');
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  // A collapsed warp or a hidden sidebar can keep a row mounted out of sight: the menu bar never
+  // relies on it.
+  expect(container.querySelector('nav .thread-row[data-thread="chief"]')).not.toBeNull();
+  await renameFromMenuBar('Staff lead');
+  expect(titled('Staff lead')).toBe(true);
+  expect(container.querySelector('input.rename')).toBeNull();
+});
+
+it('renames in the row from its own menu', async () => {
+  host({ ...thread('chief'), title: 'Chief of Staff', delegate: true });
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  const row = container.querySelector('nav .thread-row[data-thread="chief"]')!;
+  await act(async () =>
+    row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })),
+  );
+  const rename = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+    (item) => item.textContent?.startsWith('Rename'),
+  )!;
+  await act(async () => rename.click());
+  expect(row.querySelector<HTMLInputElement>('input.rename')?.value).toBe('Chief of Staff');
+  expect(document.querySelector('.rename-dialog')).toBeNull();
+});
+
+it('starts one Chief of Staff however often its shortcut is pressed while one starts', async () => {
+  const created: string[] = [];
+  let answer: () => void = () => {};
+  vi.mocked(workflow).mockImplementation(async (id: string, kind: string) => {
+    if (kind === 'projects' || kind === 'worktrees' || kind === 'import_candidates') return [];
+    if (kind !== 'create') return { prs: [] };
+    created.push(id);
+    // The host is slow to answer.
+    await new Promise<void>((resolve) => (answer = resolve));
+    return host({ ...thread(id), title: 'New thread' });
+  });
+  vi.mocked(appAction).mockImplementation(async () => ({}));
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  const press = () =>
+    act(async () =>
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'c',
+          code: 'KeyC',
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+        }),
+      ),
+    );
+  await press();
+  await vi.waitFor(() => expect(created).toHaveLength(1));
+  await press();
+  await press();
+  await act(async () => answer());
+  await act(async () => {});
+  expect(created).toHaveLength(1);
+});
+
+it('starts a Chief of Staff only once the host has it acting for the user, and keeps the setup if not', async () => {
+  const created: string[] = [];
+  vi.mocked(workflow).mockImplementation(async (id: string, kind: string) => {
+    if (kind === 'projects' || kind === 'worktrees' || kind === 'import_candidates') return [];
+    if (kind !== 'create') return { prs: [] };
+    created.push(id);
+    return host({ ...thread(id), title: 'New thread' });
+  });
+  // The host refuses the delegation.
+  vi.mocked(appAction).mockImplementation(async (action) => {
+    if (action.action === 'set_delegate') throw new Error('refused');
+    return {};
+  });
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () => pending.complete());
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('.sidebar-actions .chief-icon > button')!.click(),
+  );
+  await vi.waitFor(() => expect(created).toHaveLength(1));
+  await vi.waitFor(() =>
+    expect(appAction).toHaveBeenCalledWith({
+      action: 'set_delegate',
+      id: created[0],
+      delegate: true,
+    }),
+  );
+  // Nothing was sent: the setup message waits as the new thread's draft.
+  await vi.waitFor(() => expect(cachedComposerDraft(created[0])?.text).toBe('/chief-of-staff'));
+  expect(
+    native.invoke.mock.calls.some(
+      ([command, args]) =>
+        command === 'compose_submit' ||
+        (command === 'act' && (args?.action as { action?: string })?.action === 'send'),
+    ),
+  ).toBe(false);
+});
+
+it('defaults missing providers from an older daemon without fabricating optional capabilities', async () => {
+  const olderConfig: Record<string, unknown> = {
+    ...defaultConfig,
+    defaultWorkspace: '/tmp/project',
+  };
+  delete olderConfig.providers;
+  delete olderConfig.chat;
+  delete olderConfig.chatTables;
+  delete olderConfig.titleBar;
+  delete olderConfig.signIns;
+
+  const pending = startup();
+  const providerThread = { ...thread('selected'), model: 'openai/gpt-5' };
+  await act(async () => root.render(<App />));
+  await act(async () => {
+    pending.rows.resolve({
+      entries: [
+        rowEntry('threads', providerThread.id, providerThread.id, {
+          id: providerThread.id,
+          body: providerThread,
+        }),
+      ],
+      through: 1,
+    });
+    pending.snapshot.resolve({
+      warps: [],
+      welcome: { dismissed: true, startedWithThreads: true },
+      config: olderConfig,
+      configPath: '/tmp/config.toml',
+      home: '/tmp',
+      project: null,
+      launchThreads: null,
+      error: null,
+    });
+  });
+
+  // App renders cleanly without tripping RenderFailure when providers is absent.
+  expect(container.querySelector('.render-failure')).toBeNull();
+
+  // Open Settings and verify App preserved absent optional capability fields while filling providers.
+  settingsConfigs.length = 0;
+  await act(async () => {
+    native.listeners.get('river-pilot-open-settings')!({ payload: null });
+  });
+  expect(settingsConfigs.length).toBeGreaterThan(0);
+  const ingested = settingsConfigs.at(-1)!;
+  expect(ingested.providers).toEqual(defaultConfig.providers);
+  expect('chat' in ingested).toBe(false);
+  expect('chatTables' in ingested).toBe(false);
+  expect('titleBar' in ingested).toBe(false);
+  expect('signIns' in ingested).toBe(false);
+  expect(backendFor(ingested, 'openai/gpt-5').host).toBe(
+    new URL(defaultConfig.providers[0].baseUrl).host,
+  );
+});

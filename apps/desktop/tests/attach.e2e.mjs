@@ -1,0 +1,235 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { browser, $, $$ } from '@wdio/globals';
+import { describe, it } from 'mocha';
+
+async function invoke(command, args = {}) {
+  const response = await browser.executeAsync(
+    (command, args, done) => {
+      window.__TAURI_INTERNALS__.invoke(command, args).then(
+        (result) => done({ result }),
+        (error) => done({ error: String(error) }),
+      );
+    },
+    command,
+    args,
+  );
+  assert.equal(response.error, undefined, `invoke ${command}`);
+  return response.result;
+}
+
+const attachState = () => invoke('backend', { method: 'attach', params: {} });
+const message = () => $('[aria-label="Message"]');
+const chip = () => $('.host-chip');
+const control = process.env.RIVER_PILOT_TEST_LINK_CONTROL;
+
+async function waitForAttach(state, timeout = 30_000) {
+  await browser.waitUntil(async () => (await attachState()).state === state, {
+    timeout,
+    timeoutMsg: `the session never became ${state}: ${JSON.stringify(await attachState())}`,
+  });
+}
+
+async function send(text) {
+  await message().setValue(text);
+  const button = await $('button[aria-label="Send"]');
+  await button.waitForEnabled();
+  const count = (await $$('.message.user')).length;
+  await button.click();
+  await browser.waitUntil(
+    async () => (await message().getValue()) === '' && (await $$('.message.user')).length > count,
+    { timeoutMsg: 'Sent message did not appear in the transcript' },
+  );
+}
+
+/** Nothing in the conversation pane may appear, vanish, or move during a link fault. */
+async function startMutationWatch() {
+  /* global MutationObserver */
+  await browser.execute(() => {
+    const main = document.querySelector('main.conversation');
+    const sidebar = document.querySelector('.thread-list, .sidebar') ?? document.body;
+    window.__riverPilotMutations = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        // Streaming text updates inside an assistant message are expected.
+        if (record.target.closest?.('.message.assistant, .message.reasoning')) continue;
+        if (record.type === 'characterData') continue;
+        const added = [...record.addedNodes].filter((node) => node.nodeType === 1);
+        const removed = [...record.removedNodes].filter((node) => node.nodeType === 1);
+        if (!added.length && !removed.length && record.type !== 'attributes') continue;
+        window.__riverPilotMutations.push({
+          type: record.type,
+          target: record.target.className ?? record.target.nodeName,
+          added: added.map((node) => node.className || node.nodeName),
+          removed: removed.map((node) => node.className || node.nodeName),
+        });
+      }
+    });
+    observer.observe(main, { childList: true, subtree: true, attributes: true });
+    observer.observe(sidebar, { childList: true, subtree: true });
+    window.__riverPilotMutationObserver = observer;
+    window.__riverPilotScrollTop = sidebar.scrollTop;
+  });
+}
+
+async function stopMutationWatch() {
+  return browser.execute(() => {
+    window.__riverPilotMutationObserver?.disconnect();
+    return window.__riverPilotMutations ?? [];
+  });
+}
+
+describe('attached to a local river-pilot-daemon', () => {
+  const id = randomUUID();
+
+  it('drives the daemon through the ordinary interface and names the host in the status bar', async () => {
+    await waitForAttach('connected');
+    await chip().waitForExist();
+    const { name } = (await invoke('backend', { method: 'hosts', params: {} })).self;
+    await browser.waitUntil(async () => (await chip().getText()) === name, {
+      timeout: 15_000,
+      timeoutMsg: `the chip never named this machine: ${await chip().getText()}`,
+    });
+    await invoke('workflow', {
+      threadId: id,
+      operation: 'create',
+      input: { title: 'Attached thread', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE, model: 'gpt-5.5' },
+    });
+    await $(`[data-thread="${id}"]`).waitForDisplayed();
+    await $(`[data-thread="${id}"] .thread-select`).click();
+    await send('hello from the attached client');
+    await browser.waitUntil(async () => (await $$('.message.assistant')).length > 0, {
+      timeout: 30_000,
+      timeoutMsg: 'the daemon never answered through the session',
+    });
+    assert.equal(await $('.attach-banner').isExisting(), false, 'no top banner while connected');
+  });
+
+  it('recovers from a half-open link by itself, with nothing but the chip changing', async () => {
+    assert.ok(control, 'the scenario runner provides the link control directory');
+    const before = await browser.execute(() => ({
+      items: [...document.querySelectorAll('.message')].length,
+      first: document.querySelector('.message')?.getAttribute('data-item') ?? null,
+    }));
+    await browser.execute(() => {
+      const node = document.querySelector('.message');
+      if (node) node.__identity = Symbol('kept');
+    });
+    await startMutationWatch();
+    const started = Date.now();
+    // Every byte vanishes, neither side sees a close: the shape of a laptop
+    // waking up with its NAT mapping gone.
+    await writeFile(join(control, 'blackhole'), '');
+    await waitForAttach('reconnecting', 30_000);
+    const noticed = Date.now() - started;
+    assert.ok(noticed < 20_000, `the dead link took ${noticed} ms to notice`);
+    // A call during the outage must fail fast with a link error, not hang.
+    const call = Date.now();
+    const failure = await browser
+      .execute(async (threadId) => {
+        try {
+          await window.__TAURI_INTERNALS__.invoke('workflow', {
+            threadId,
+            operation: 'details',
+            input: { view: 'full' },
+          });
+          return null;
+        } catch (error) {
+          return String(error);
+        }
+      }, randomUUID())
+      .catch((error) => String(error));
+    assert.ok(Date.now() - call < 12_000, 'a call during the outage must respect its bound');
+    assert.match(
+      failure ?? '',
+      /\[link\] /,
+      'a call during the outage fails with a link error rather than hangs',
+    );
+    assert.equal(await $('.attach-banner').isExisting(), false, 'no banner during the outage');
+    assert.equal(
+      await $('[aria-label="Reported error"]').isExisting(),
+      false,
+      'no error banner during the outage',
+    );
+    assert.equal(
+      await $('main.conversation [role="status"]:not(.header-offline)').isExisting(),
+      false,
+      'no loading placeholder during the outage',
+    );
+    await browser.waitUntil(async () => /reconnecting/.test(await chip().getText()), {
+      timeout: 10_000,
+      timeoutMsg: `the chip did not say reconnecting: ${await chip().getText()}`,
+    });
+    await rm(join(control, 'blackhole'));
+    await waitForAttach('connected', 30_000);
+    await browser.waitUntil(async () => !/reconnecting|syncing/.test(await chip().getText()), {
+      timeout: 15_000,
+      timeoutMsg: `the chip stayed busy after reconnect: ${await chip().getText()}`,
+    });
+    await stopMutationWatch();
+    const after = await browser.execute(() => ({
+      items: [...document.querySelectorAll('.message')].length,
+      kept: document.querySelector('.message')?.__identity !== undefined,
+    }));
+    assert.equal(after.items, before.items, 'the transcript kept its messages');
+    await send('still here after the black hole?');
+  });
+
+  it('reconnects at once on ⌘R and keeps the page in place', async () => {
+    await writeFile(join(control, 'blackhole'), '');
+    // Do not wait for the pings to notice: the user asks for a refresh.
+    await browser.pause(1_000);
+    await rm(join(control, 'blackhole'));
+    await startMutationWatch();
+    const started = Date.now();
+    await invoke('reconnect_now');
+    await waitForAttach('connected', 15_000);
+    assert.ok(Date.now() - started < 10_000, 'a requested reconnect is immediate');
+    await browser.waitUntil(async () => !/reconnecting|syncing/.test(await chip().getText()), {
+      timeout: 15_000,
+    });
+    await stopMutationWatch();
+    assert.ok((await $$('.message.user')).length >= 2, 'the transcript is still rendered');
+  });
+
+  it('shows only the chip while the daemon is away and resumes when it returns', async () => {
+    const pid = Number(process.env.RIVER_PILOT_TEST_DAEMON_PID);
+    assert.ok(pid > 0, 'the scenario runner starts the daemon');
+    process.kill(pid, 'SIGTERM');
+    await startMutationWatch();
+    await waitForAttach('reconnecting');
+    await browser.waitUntil(async () => /reconnecting/.test(await chip().getText()), {
+      timeout: 10_000,
+    });
+    assert.equal(await $('.attach-banner').isExisting(), false);
+    assert.equal(await $('.session-restore').isExisting(), false, 'a reconnect is not a restart');
+
+    const daemon = spawn(process.env.RIVER_PILOT_TEST_BINARY, ['daemon', 'run'], {
+      env: process.env,
+      stdio: 'inherit',
+      detached: true,
+    });
+    daemon.unref();
+    try {
+      await waitForAttach('connected');
+      await browser.waitUntil(async () => !/reconnecting|syncing/.test(await chip().getText()), {
+        timeout: 30_000,
+        timeoutMsg: `the chip stayed busy after the daemon returned: ${await chip().getText()}`,
+      });
+      await stopMutationWatch();
+      assert.equal(await $('.session-restore').isExisting(), false);
+      await $(`[data-thread="${id}"]`).waitForDisplayed({
+        timeoutMsg: 'the thread list did not survive the reconnect',
+      });
+      await browser.waitUntil(async () => (await $$('.message.user')).length > 0, {
+        timeoutMsg: 'the transcript did not survive the reconnect',
+      });
+      await send('still here?');
+    } finally {
+      daemon.kill('SIGTERM');
+    }
+  });
+});

@@ -1,0 +1,618 @@
+{
+  "after": {
+    "prs": [
+      {
+        "checks": "passing",
+        "id": "https://github.com/o/r/pull/1",
+        "lastCheckedAt": "2026-11-16T06:01:30.000Z",
+        "number": 1,
+        "state": "OPEN",
+        "threadId": "thread-a",
+        "title": "PR 1",
+        "url": "https://github.com/o/r/pull/1"
+      },
+      {
+        "checks": "failing",
+        "id": "https://github.com/o/r/pull/10",
+        "lastCheckedAt": "2026-11-16T06:01:10.000Z",
+        "number": 10,
+        "state": "OPEN",
+        "threadId": "thread-b",
+        "title": "PR 10",
+        "url": "https://github.com/o/r/pull/10"
+      },
+      {
+        "checks": "passing",
+        "id": "https://github.com/o/r/pull/2",
+        "lastCheckedAt": "2026-11-16T06:01:10.000Z",
+        "number": 2,
+        "state": "OPEN",
+        "threadId": "thread-b",
+        "title": "PR 2",
+        "url": "https://github.com/o/r/pull/2"
+      },
+      {
+        "checks": "pending",
+        "id": "https://github.com/o/r/pull/6",
+        "lastCheckedAt": "2026-11-16T06:01:05.000Z",
+        "number": 6,
+        "state": "OPEN",
+        "threadId": "thread-b",
+        "title": "PR 6",
+        "url": "https://github.com/o/r/pull/6"
+      }
+    ],
+    "threads": [
+      {
+        "id": "thread-a",
+        "title": "A"
+      },
+      {
+        "id": "thread-b",
+        "title": "B renamed"
+      },
+      {
+        "id": "thread-e",
+        "title": "New"
+      }
+    ]
+  },
+  "afterSplit": {
+    "prs": [
+      {
+        "checks": "pending",
+        "id": "https://github.com/o/r/pull/7",
+        "lastCheckedAt": "2026-11-16T06:02:00.000Z",
+        "number": 7,
+        "state": "OPEN",
+        "threadId": "thread-f",
+        "title": "PR 7",
+        "url": "https://github.com/o/r/pull/7"
+      },
+      {
+        "checks": "passing",
+        "id": "https://github.com/o/r/pull/1",
+        "lastCheckedAt": "2026-11-16T06:01:30.000Z",
+        "number": 1,
+        "state": "OPEN",
+        "threadId": "thread-a",
+        "title": "PR 1",
+        "url": "https://github.com/o/r/pull/1"
+      },
+      {
+        "checks": "failing",
+        "id": "https://github.com/o/r/pull/10",
+        "lastCheckedAt": "2026-11-16T06:01:10.000Z",
+        "number": 10,
+        "state": "OPEN",
+        "threadId": "thread-b",
+        "title": "PR 10",
+        "url": "https://github.com/o/r/pull/10"
+      },
+      {
+        "checks": "passing",
+        "id": "https://github.com/o/r/pull/2",
+        "lastCheckedAt": "2026-11-16T06:01:10.000Z",
+        "number": 2,
+        "state": "OPEN",
+        "threadId": "thread-b",
+        "title": "PR 2",
+        "url": "https://github.com/o/r/pull/2"
+      },
+      {
+        "checks": "pending",
+        "id": "https://github.com/o/r/pull/6",
+        "lastCheckedAt": "2026-11-16T06:01:05.000Z",
+        "number": 6,
+        "state": "OPEN",
+        "threadId": "thread-b",
+        "title": "PR 6",
+        "url": "https://github.com/o/r/pull/6"
+      }
+    ],
+    "threads": [
+      {
+        "id": "thread-a",
+        "title": "A"
+      },
+      {
+        "id": "thread-b",
+        "title": "B renamed"
+      },
+      {
+        "id": "thread-e",
+        "title": "New"
+      },
+      {
+        "id": "thread-f",
+        "title": "F renamed"
+      }
+    ]
+  },
+  "batch": {
+    "entries": [
+      {
+        "key": "https://github.com/o/r/pull/1",
+        "row": {
+          "body": {
+            "checks": "passing",
+            "id": "https://github.com/o/r/pull/1",
+            "lastCheckedAt": "2026-11-16T06:01:30.000Z",
+            "number": 1,
+            "state": "OPEN",
+            "threadId": "thread-a",
+            "title": "PR 1",
+            "url": "https://github.com/o/r/pull/1"
+          },
+          "id": "https://github.com/o/r/pull/1",
+          "thread_id": "thread-a"
+        },
+        "seq": 13,
+        "tbl": "prs",
+        "thread": "thread-a"
+      },
+      {
+        "key": "https://github.com/o/r/pull/10",
+        "row": {
+          "body": {
+            "checks": "failing",
+            "id": "https://github.com/o/r/pull/10",
+            "lastCheckedAt": "2026-11-16T06:01:10.000Z",
+            "number": 10,
+            "state": "OPEN",
+            "threadId": "thread-b",
+            "title": "PR 10",
+            "url": "https://github.com/o/r/pull/10"
+          },
+          "id": "https://github.com/o/r/pull/10",
+          "thread_id": "thread-b"
+        },
+        "seq": 14,
+        "tbl": "prs",
+        "thread": "thread-b"
+      },
+      {
+        "key": "https://github.com/o/r/pull/2",
+        "row": {
+          "body": {
+            "checks": "passing",
+            "id": "https://github.com/o/r/pull/2",
+            "lastCheckedAt": "2026-11-16T06:01:10.000Z",
+            "number": 2,
+            "state": "OPEN",
+            "threadId": "thread-b",
+            "title": "PR 2",
+            "url": "https://github.com/o/r/pull/2"
+          },
+          "id": "https://github.com/o/r/pull/2",
+          "thread_id": "thread-b"
+        },
+        "seq": 15,
+        "tbl": "prs",
+        "thread": "thread-b"
+      },
+      {
+        "key": "https://github.com/o/r/pull/6",
+        "row": {
+          "body": {
+            "checks": "pending",
+            "id": "https://github.com/o/r/pull/6",
+            "lastCheckedAt": "2026-11-16T06:01:05.000Z",
+            "number": 6,
+            "state": "OPEN",
+            "threadId": "thread-b",
+            "title": "PR 6",
+            "url": "https://github.com/o/r/pull/6"
+          },
+          "id": "https://github.com/o/r/pull/6",
+          "thread_id": "thread-b"
+        },
+        "seq": 17,
+        "tbl": "prs",
+        "thread": "thread-b"
+      },
+      {
+        "key": "https://github.com/o/r/pull/3",
+        "row": null,
+        "seq": 18,
+        "tbl": "prs",
+        "thread": "thread-a"
+      },
+      {
+        "key": "https://github.com/o/r/pull/5",
+        "row": {
+          "body": {
+            "checks": "passing",
+            "id": "https://github.com/o/r/pull/5",
+            "lastCheckedAt": "2026-11-16T06:01:40.000Z",
+            "number": 5,
+            "state": "OPEN",
+            "threadId": "thread-d",
+            "title": "PR 5",
+            "url": "https://github.com/o/r/pull/5"
+          },
+          "id": "https://github.com/o/r/pull/5",
+          "thread_id": "thread-d"
+        },
+        "seq": 19,
+        "tbl": "prs",
+        "thread": "thread-d"
+      },
+      {
+        "key": "thread-c",
+        "row": null,
+        "seq": 20,
+        "tbl": "threads",
+        "thread": "thread-c"
+      },
+      {
+        "key": "thread-b",
+        "row": {
+          "body": {
+            "cwd": "/work",
+            "document": "",
+            "draft": "",
+            "hold": "",
+            "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+            "id": "thread-b",
+            "instructions": "",
+            "model": "model",
+            "placement": "active",
+            "position": 0,
+            "scroll": 0.0,
+            "status": "idle",
+            "title": "B renamed"
+          },
+          "id": "thread-b"
+        },
+        "seq": 21,
+        "tbl": "threads",
+        "thread": "thread-b"
+      },
+      {
+        "key": "thread-e",
+        "row": {
+          "body": {
+            "cwd": "/work",
+            "document": "",
+            "draft": "",
+            "hold": "",
+            "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+            "id": "thread-e",
+            "instructions": "",
+            "model": "model",
+            "placement": "active",
+            "position": 0,
+            "scroll": 0.0,
+            "status": "idle",
+            "title": "New"
+          },
+          "id": "thread-e"
+        },
+        "seq": 22,
+        "tbl": "threads",
+        "thread": "thread-e"
+      }
+    ],
+    "generation": "store",
+    "through": 22
+  },
+  "before": {
+    "prs": [
+      {
+        "checks": "pending",
+        "id": "https://github.com/o/r/pull/3",
+        "lastCheckedAt": "2026-11-16T06:00:09.000Z",
+        "number": 3,
+        "state": "OPEN",
+        "threadId": "thread-a",
+        "title": "PR 3",
+        "url": "https://github.com/o/r/pull/3"
+      },
+      {
+        "checks": "passing",
+        "id": "https://github.com/o/r/pull/4",
+        "lastCheckedAt": "2026-11-16T06:00:07.000Z",
+        "number": 4,
+        "state": "OPEN",
+        "threadId": "thread-c",
+        "title": "PR 4",
+        "url": "https://github.com/o/r/pull/4"
+      },
+      {
+        "checks": "passing",
+        "id": "https://github.com/o/r/pull/1",
+        "lastCheckedAt": "2026-11-16T06:00:05.000Z",
+        "number": 1,
+        "state": "OPEN",
+        "threadId": "thread-a",
+        "title": "PR 1",
+        "url": "https://github.com/o/r/pull/1"
+      },
+      {
+        "checks": "failing",
+        "id": "https://github.com/o/r/pull/10",
+        "lastCheckedAt": "2026-11-16T06:00:05.000Z",
+        "number": 10,
+        "state": "OPEN",
+        "threadId": "thread-b",
+        "title": "PR 10",
+        "url": "https://github.com/o/r/pull/10"
+      },
+      {
+        "checks": "passing",
+        "id": "https://github.com/o/r/pull/2",
+        "lastCheckedAt": "2026-11-16T06:00:05.000Z",
+        "number": 2,
+        "state": "OPEN",
+        "threadId": "thread-b",
+        "title": "PR 2",
+        "url": "https://github.com/o/r/pull/2"
+      }
+    ],
+    "threads": [
+      {
+        "id": "thread-a",
+        "title": "A"
+      },
+      {
+        "id": "thread-b",
+        "title": "B"
+      },
+      {
+        "id": "thread-c",
+        "title": "Deleted in the batch"
+      }
+    ]
+  },
+  "bootstrap": {
+    "entries": [
+      {
+        "key": "thread-a",
+        "row": {
+          "body": {
+            "cwd": "/work",
+            "document": "",
+            "draft": "",
+            "hold": "",
+            "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+            "id": "thread-a",
+            "instructions": "",
+            "model": "model",
+            "placement": "active",
+            "position": 0,
+            "scroll": 0.0,
+            "status": "idle",
+            "title": "A"
+          },
+          "id": "thread-a"
+        },
+        "seq": 1,
+        "tbl": "threads",
+        "thread": "thread-a"
+      },
+      {
+        "key": "thread-b",
+        "row": {
+          "body": {
+            "cwd": "/work",
+            "document": "",
+            "draft": "",
+            "hold": "",
+            "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+            "id": "thread-b",
+            "instructions": "",
+            "model": "model",
+            "placement": "active",
+            "position": 0,
+            "scroll": 0.0,
+            "status": "idle",
+            "title": "B"
+          },
+          "id": "thread-b"
+        },
+        "seq": 2,
+        "tbl": "threads",
+        "thread": "thread-b"
+      },
+      {
+        "key": "thread-c",
+        "row": {
+          "body": {
+            "cwd": "/work",
+            "document": "",
+            "draft": "",
+            "hold": "",
+            "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+            "id": "thread-c",
+            "instructions": "",
+            "model": "model",
+            "placement": "active",
+            "position": 0,
+            "scroll": 0.0,
+            "status": "idle",
+            "title": "Deleted in the batch"
+          },
+          "id": "thread-c"
+        },
+        "seq": 3,
+        "tbl": "threads",
+        "thread": "thread-c"
+      },
+      {
+        "key": "https://github.com/o/r/pull/1",
+        "row": {
+          "body": {
+            "checks": "passing",
+            "id": "https://github.com/o/r/pull/1",
+            "lastCheckedAt": "2026-11-16T06:00:05.000Z",
+            "number": 1,
+            "state": "OPEN",
+            "threadId": "thread-a",
+            "title": "PR 1",
+            "url": "https://github.com/o/r/pull/1"
+          },
+          "id": "https://github.com/o/r/pull/1",
+          "thread_id": "thread-a"
+        },
+        "seq": 5,
+        "tbl": "prs",
+        "thread": "thread-a"
+      },
+      {
+        "key": "https://github.com/o/r/pull/2",
+        "row": {
+          "body": {
+            "checks": "passing",
+            "id": "https://github.com/o/r/pull/2",
+            "lastCheckedAt": "2026-11-16T06:00:05.000Z",
+            "number": 2,
+            "state": "OPEN",
+            "threadId": "thread-b",
+            "title": "PR 2",
+            "url": "https://github.com/o/r/pull/2"
+          },
+          "id": "https://github.com/o/r/pull/2",
+          "thread_id": "thread-b"
+        },
+        "seq": 6,
+        "tbl": "prs",
+        "thread": "thread-b"
+      },
+      {
+        "key": "https://github.com/o/r/pull/3",
+        "row": {
+          "body": {
+            "checks": "pending",
+            "id": "https://github.com/o/r/pull/3",
+            "lastCheckedAt": "2026-11-16T06:00:09.000Z",
+            "number": 3,
+            "state": "OPEN",
+            "threadId": "thread-a",
+            "title": "PR 3",
+            "url": "https://github.com/o/r/pull/3"
+          },
+          "id": "https://github.com/o/r/pull/3",
+          "thread_id": "thread-a"
+        },
+        "seq": 7,
+        "tbl": "prs",
+        "thread": "thread-a"
+      },
+      {
+        "key": "https://github.com/o/r/pull/4",
+        "row": {
+          "body": {
+            "checks": "passing",
+            "id": "https://github.com/o/r/pull/4",
+            "lastCheckedAt": "2026-11-16T06:00:07.000Z",
+            "number": 4,
+            "state": "OPEN",
+            "threadId": "thread-c",
+            "title": "PR 4",
+            "url": "https://github.com/o/r/pull/4"
+          },
+          "id": "https://github.com/o/r/pull/4",
+          "thread_id": "thread-c"
+        },
+        "seq": 8,
+        "tbl": "prs",
+        "thread": "thread-c"
+      },
+      {
+        "key": "https://github.com/o/r/pull/5",
+        "row": null,
+        "seq": 9,
+        "tbl": "prs",
+        "thread": "thread-d"
+      },
+      {
+        "key": "https://github.com/o/r/pull/10",
+        "row": {
+          "body": {
+            "checks": "failing",
+            "id": "https://github.com/o/r/pull/10",
+            "lastCheckedAt": "2026-11-16T06:00:05.000Z",
+            "number": 10,
+            "state": "OPEN",
+            "threadId": "thread-b",
+            "title": "PR 10",
+            "url": "https://github.com/o/r/pull/10"
+          },
+          "id": "https://github.com/o/r/pull/10",
+          "thread_id": "thread-b"
+        },
+        "seq": 10,
+        "tbl": "prs",
+        "thread": "thread-b"
+      },
+      {
+        "key": "thread-d",
+        "row": null,
+        "seq": 11,
+        "tbl": "threads",
+        "thread": "thread-d"
+      }
+    ],
+    "generation": "store",
+    "through": 11
+  },
+  "split": [
+    {
+      "entries": [
+        {
+          "key": "https://github.com/o/r/pull/7",
+          "row": {
+            "body": {
+              "checks": "pending",
+              "id": "https://github.com/o/r/pull/7",
+              "lastCheckedAt": "2026-11-16T06:02:00.000Z",
+              "number": 7,
+              "state": "OPEN",
+              "threadId": "thread-f",
+              "title": "PR 7",
+              "url": "https://github.com/o/r/pull/7"
+            },
+            "id": "https://github.com/o/r/pull/7",
+            "thread_id": "thread-f"
+          },
+          "seq": 24,
+          "tbl": "prs",
+          "thread": "thread-f"
+        }
+      ],
+      "generation": "store",
+      "through": 24
+    },
+    {
+      "entries": [
+        {
+          "key": "thread-f",
+          "row": {
+            "body": {
+              "cwd": "/work",
+              "document": "",
+              "draft": "",
+              "hold": "",
+              "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+              "id": "thread-f",
+              "instructions": "",
+              "model": "model",
+              "placement": "active",
+              "position": 0,
+              "scroll": 0.0,
+              "status": "idle",
+              "title": "F renamed"
+            },
+            "id": "thread-f"
+          },
+          "seq": 25,
+          "tbl": "threads",
+          "thread": "thread-f"
+        }
+      ],
+      "generation": "store",
+      "through": 25
+    }
+  ]
+}

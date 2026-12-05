@@ -1,0 +1,124 @@
+name: River Pilot iOS profiles
+
+# Registers the App ID with its capabilities and stores its App Store profile
+# in the match repository (apps/ios/fastlane, `sync_profile`). Run by hand
+# from main; apps/ios/README.md says when.
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Recreate the existing profile so current Apple capabilities are embedded
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: river-pilot-ios-testflight
+  cancel-in-progress: false
+
+# Action pins are full-length commit SHAs.
+jobs:
+  sync-profile:
+    name: Synchronize the App Store profile
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # The signing secrets live in the `mobile-release` environment
+    # (docs/releasing.md).
+    environment: mobile-release
+    runs-on: macos-26
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/ios
+    env:
+      BUNDLE_GEMFILE: ${{ github.workspace }}/apps/ios/Gemfile
+      FASTLANE_SKIP_UPDATE_CHECK: '1'
+    steps:
+      - name: Check the signing secrets
+        id: secrets
+        working-directory: .
+        env:
+          IOS_APP_STORE_CONNECT_KEY_ID: ${{ secrets.IOS_APP_STORE_CONNECT_KEY_ID }}
+          IOS_APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.IOS_APP_STORE_CONNECT_ISSUER_ID }}
+          IOS_APP_STORE_CONNECT_API_KEY: ${{ secrets.IOS_APP_STORE_CONNECT_API_KEY }}
+          FASTLANE_MATCH_PASSWORD: ${{ secrets.FASTLANE_MATCH_PASSWORD }}
+          IOS_MATCH_APP_CLIENT_ID: ${{ vars.IOS_MATCH_APP_CLIENT_ID }}
+          IOS_MATCH_APP_PRIVATE_KEY: ${{ secrets.IOS_MATCH_APP_PRIVATE_KEY }}
+          IOS_MATCH_GIT_URL: ${{ secrets.IOS_MATCH_GIT_URL }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          missing=()
+          for name in IOS_APP_STORE_CONNECT_KEY_ID IOS_APP_STORE_CONNECT_ISSUER_ID IOS_APP_STORE_CONNECT_API_KEY \
+            FASTLANE_MATCH_PASSWORD IOS_MATCH_APP_CLIENT_ID IOS_MATCH_APP_PRIVATE_KEY IOS_MATCH_GIT_URL APPLE_TEAM_ID; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::notice title=Profile sync skipped::Missing secrets or variables: ${missing[*]}. docs/releasing.md lists what to set."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The GitHub App's token is minted for the match repository alone.
+          # An empty repository would ask for every one the App is installed on.
+          owner='' repository=''
+          if [[ "$IOS_MATCH_GIT_URL" =~ ^https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$ ]]; then
+            owner="${BASH_REMATCH[1]}"
+            repository="${BASH_REMATCH[2]%.git}"
+          fi
+          if [[ -z "$owner" || -z "$repository" || "$repository" == . || "$repository" == .. ]]; then
+            echo "::error title=IOS_MATCH_GIT_URL::IOS_MATCH_GIT_URL must be https://github.com/<owner>/<repository>, a repository the GitHub App is installed on."
+            exit 1
+          fi
+          echo "::add-mask::$IOS_MATCH_GIT_URL"
+          echo "::add-mask::$repository"
+          {
+            echo "match_owner=$owner"
+            echo "match_repository=$repository"
+            echo "ready=true"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Set up Ruby
+        if: steps.secrets.outputs.ready == 'true'
+        uses: ruby/setup-ruby@824c0e29fdfc7d689c191c27acc969d2d04b7dd8
+        with:
+          ruby-version: '3.1'
+          bundler-cache: true
+          working-directory: apps/ios
+
+      # A token for the match repository alone; the action revokes it after
+      # the job, and it expires within the hour regardless (docs/releasing.md,
+      # "The match repository's GitHub App").
+      - name: Create a token that can write the match repository
+        id: match_token
+        if: steps.secrets.outputs.ready == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.IOS_MATCH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.IOS_MATCH_APP_PRIVATE_KEY }}
+          owner: ${{ steps.secrets.outputs.match_owner }}
+          repositories: ${{ steps.secrets.outputs.match_repository }}
+          permission-contents: write
+
+      - name: Synchronize the profile
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          FORCE: ${{ inputs.force }}
+          FASTLANE_MATCH_PASSWORD: ${{ secrets.FASTLANE_MATCH_PASSWORD }}
+          MATCH_PASSWORD: ${{ secrets.FASTLANE_MATCH_PASSWORD }}
+          IOS_APP_STORE_CONNECT_KEY_ID: ${{ secrets.IOS_APP_STORE_CONNECT_KEY_ID }}
+          IOS_APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.IOS_APP_STORE_CONNECT_ISSUER_ID }}
+          IOS_APP_STORE_CONNECT_API_KEY: ${{ secrets.IOS_APP_STORE_CONNECT_API_KEY }}
+          IOS_MATCH_GIT_TOKEN: ${{ steps.match_token.outputs.token }}
+          IOS_MATCH_GIT_URL: ${{ secrets.IOS_MATCH_GIT_URL }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: bundle exec fastlane ios sync_profile "force:$FORCE"

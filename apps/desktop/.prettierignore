@@ -1,0 +1,12 @@
+vendor
+node_modules
+dist
+src-tauri/resources
+src-tauri/gen
+src-tauri/icons
+.acme
+test-results
+package-lock.json
+target
+justfile
+src/threadRefs.json

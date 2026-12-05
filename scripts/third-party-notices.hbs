@@ -1,0 +1,46 @@
+{{!--
+  The Rust half of THIRD-PARTY-NOTICES.txt, rendered by cargo about for
+  scripts/third-party-notices.py. The lines before the `@@ notices` marker
+  are for that script alone, which drops them: one `@@ crate` line per
+  crate, naming its manifest, where it looks for NOTICE files, and one
+  `@@ standard` line per crate whose license text is the license's standard
+  one rather than a file of the crate's, which it checks. Everything after
+  the marker ships. Triple braces: the output is plain text, not HTML.
+--}}
+{{#each crates}}
+@@ crate {{{package.name}}} {{{package.version}}} {{{package.manifest_path}}}
+{{/each}}
+{{#each licenses}}
+{{#unless source_path}}
+{{#each used_by}}
+@@ standard {{{../id}}} {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+{{/unless}}
+{{/each}}
+@@ notices
+PART 1. RUST CRATES
+
+Licenses, and how many crates use each:
+{{#each overview}}
+  {{{name}}}: {{count}}
+{{/each}}
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+{{#if (eq id "MPL-2.0")}}
+
+These crates are distributed here in executable form under the Mozilla
+Public License 2.0. The source code of each is at:
+{{#each used_by}}
+  https://crates.io/crates/{{{crate.name}}}/{{{crate.version}}}
+{{/each}}
+{{/if}}
+
+{{{text}}}
+{{/each}}

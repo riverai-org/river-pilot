@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="inbox_title">Needs you</string>
+    <string name="inbox_back">Back</string>
+    <string name="inbox_empty">All caught up</string>
+    <string name="inbox_empty_detail">Questions, approvals and anything else that waits on you appear here.</string>
+    <string name="inbox_no_hosts">Waiting for a computer to connect.</string>
+    <string name="inbox_relay_offline">Waiting for River Pilot to reconnect.</string>
+    <string name="inbox_host_offline">Waiting for %1$s to reconnect.</string>
+    <string name="inbox_host_error">Couldn’t refresh requests from %1$s.</string>
+    <string name="inbox_host_loading">Loading requests from %1$s…</string>
+    <string name="inbox_retry">Retry</string>
+    <plurals name="inbox_unconfirmed">
+        <item quantity="one">Waiting for updates from %1$d computer</item>
+        <item quantity="other">Waiting for updates from %1$d computers</item>
+    </plurals>
+    <string name="approval_allow">Allow</string>
+    <string name="approval_deny">Deny</string>
+    <string name="approval_heading">Needs your approval</string>
+    <string name="approval_on_computer">On %1$s</string>
+    <string name="approval_cut_loading">Loading the whole request. You can allow it once it shows in full; you can deny it now.</string>
+    <string name="approval_cut_failed">Couldn’t load the whole request, so it can’t be allowed here yet. You can still deny it.</string>
+    <string name="approval_cut_too_long">This request is long (%1$d KB) and only its start shows. Load it to allow it; you can deny it now.</string>
+    <string name="approval_cut_retry">Try again</string>
+    <string name="approval_cut_load">Load the whole request</string>
+    <string name="request_sending">Sending…</string>
+    <string name="action_unsent">Action was not sent.</string>
+    <string name="action_waiting">Waiting for the host to confirm this action. It will not be sent again automatically.</string>
+    <string name="action_unconfirmed">The refreshed host has not confirmed this action. You can try again.</string>
+    <string name="question_waiting">Waiting on you</string>
+    <string name="question_position">Question %1$d of %2$d</string>
+    <string name="question_progress">%1$d of %2$d</string>
+    <string name="question_answered">Answered</string>
+    <string name="question_write_answer">Write an answer</string>
+    <string name="question_input">Your answer</string>
+    <string name="question_select_multiple">Select all that apply</string>
+    <string name="question_next">Next</string>
+    <string name="question_skip">Skip</string>
+    <string name="question_answer">Answer</string>
+    <string name="question_dismiss">Don\'t answer</string>
+    <string name="question_read_full">Read the whole question</string>
+    <string name="question_unanswered">Not answered</string>
+    <string name="question_answered_for_you">Answered by another thread on your behalf</string>
+    <string name="question_send_failed">Answer not sent. Try again.</string>
+    <string name="needs_waiting">Waiting for %1$s to confirm its Needs you list.</string>
+    <string name="needs_hide_dismissed">Hide dismissed</string>
+    <plurals name="needs_dismissed">
+        <item quantity="one">Dismissed (%1$d)</item>
+        <item quantity="other">Dismissed (%1$d)</item>
+    </plurals>
+    <plurals name="needs_truncated">
+        <item quantity="one">%1$s has %2$d item; the first %3$d are shown.</item>
+        <item quantity="other">%1$s has %2$d items; the first %3$d are shown.</item>
+    </plurals>
+    <string name="needs_due">due %1$s</string>
+    <string name="needs_recommended">Recommended: %1$s</string>
+    <string name="needs_open_thread">Open thread</string>
+    <string name="needs_kind_pr">PR</string>
+    <string name="needs_kind_action">Action</string>
+    <string name="needs_kind_question">Question</string>
+    <string name="needs_kind_approval">Approval</string>
+    <string name="needs_kind_decision">Decision</string>
+    <string name="needs_restore">Restore</string>
+    <string name="needs_restoring">Restoring…</string>
+    <string name="needs_memory">A memory proposal: confirm or retire it in River Pilot on the computer.</string>
+    <string name="needs_legacy">Answer it in its thread.</string>
+    <string name="needs_browser_failed">No browser could open this link.</string>
+    <string name="needs_open_link">Open link</string>
+    <string name="needs_marking_done">Marking done…</string>
+    <string name="needs_dismiss">Dismiss</string>
+    <string name="needs_dismissing">Dismissing…</string>
+</resources>

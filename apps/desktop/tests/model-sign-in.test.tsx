@@ -1,0 +1,490 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { backend } from '../src/api';
+import { DaemonCapabilities } from '../src/hooks';
+import { Palette } from '../src/Palette';
+import { useLoadedModels } from '../src/model-catalog';
+import { report } from '../src/report';
+import { defaultConfig, type Config, type ModelList, type ProviderConfig } from '../src/types';
+
+const native = vi.hoisted(() => ({
+  /** Whether each account's sign-in is ready, as `sign_in_status` and `chatgpt_status` say. */
+  ready: new Map<string, boolean>(),
+  /** Why the status call fails, while set. */
+  statusFails: '',
+  handlers: new Map<string, (event: { payload: unknown }) => void>(),
+  calls: [] as string[],
+}));
+
+vi.mock('../src/api', () => ({ backend: vi.fn() }));
+vi.mock('../src/report', () => ({ report: vi.fn(async () => {}) }));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(async (command: string, args?: { account?: string }) => {
+    const account = command === 'chatgpt_status' ? 'chatgpt' : args?.account;
+    native.calls.push(`${command} ${account}`);
+    if (command !== 'sign_in_status' && command !== 'chatgpt_status')
+      throw new Error(`unexpected command ${command}`);
+    if (native.statusFails) throw new Error(native.statusFails);
+    return {
+      signedIn: native.ready.get(account ?? '') ?? false,
+      ready: native.ready.get(account ?? '') ?? false,
+    };
+  }),
+}));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (event: string, handler: (event: { payload: unknown }) => void) => {
+    native.handlers.set(event, handler);
+    return () => native.handlers.delete(event);
+  }),
+}));
+
+let sequence = 0;
+let container: HTMLDivElement;
+let root: ReturnType<typeof createRoot>;
+let config: Config;
+
+/** A sign-in's providers, one per wire API, read as one group. */
+function signInProviders(account: string, name: string): ProviderConfig[] {
+  return ['', '-messages'].map((suffix) => ({
+    id: `${account}${suffix}`,
+    name,
+    api: suffix ? 'messages' : 'responses',
+    baseUrl: `https://${account}-${sequence}.test/v1`,
+    auth: 'bearer',
+    credential: `session:${account}`,
+  }));
+}
+
+function waiting(account: string, name: string): ModelList['unavailable'] {
+  return ['', '-messages'].map((suffix) => ({
+    provider: `${account}${suffix}`,
+    providerName: name,
+    group: account,
+    groupName: name,
+    reason: `Sign in to ${name} in Settings to use this provider`,
+  }));
+}
+
+const signedOut: ModelList = { models: [], errors: [], unavailable: waiting('hosted', 'Hosted') };
+const signedIn: ModelList = {
+  models: [
+    {
+      id: 'hosted/model-a',
+      model: 'model-a',
+      provider: 'hosted',
+      endpoint: 'hosted',
+      group: 'hosted',
+      groupName: 'Hosted',
+      api: 'responses',
+    },
+    {
+      id: 'hosted-messages/model-b',
+      model: 'model-b',
+      provider: 'hosted-messages',
+      endpoint: 'hosted-messages',
+      group: 'hosted',
+      groupName: 'Hosted',
+      api: 'messages',
+    },
+  ],
+  errors: [],
+  unavailable: [],
+};
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((accept, fail) => {
+    resolve = accept;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  Element.prototype.scrollIntoView = vi.fn();
+  sequence++;
+  config = { ...defaultConfig, providers: signInProviders('hosted', 'Hosted') };
+  native.ready.clear();
+  native.statusFails = '';
+  native.calls.length = 0;
+  container = document.createElement('div');
+  document.body.append(container);
+  root = createRoot(container);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  container.remove();
+  vi.mocked(backend).mockReset();
+  vi.mocked(report).mockClear();
+  vi.unstubAllGlobals();
+});
+
+async function open() {
+  await act(async () => {
+    root.render(
+      <Palette
+        config={config}
+        current=""
+        currentEffort="high"
+        currentWindow={0}
+        recent={[]}
+        choose={vi.fn()}
+        close={vi.fn()}
+      />,
+    );
+  });
+}
+
+/** The host says `account`'s sign-in changed, as `river-pilot-sign-in` does. */
+async function signInChanged(event: string, payload: unknown) {
+  const handler = native.handlers.get(event);
+  expect(handler, `listening for ${event}`).toBeDefined();
+  await act(async () => handler!({ payload }));
+}
+
+const options = () =>
+  [...container.querySelectorAll('[role="option"] strong')].map((option) => option.textContent);
+const notes = () => container.querySelector('.palette-errors')?.textContent ?? '';
+const empty = () => container.querySelector('#model-options .empty')?.textContent;
+
+it('lists a provider as soon as its sign-in completes, saying it loads meanwhile', async () => {
+  vi.mocked(backend).mockResolvedValueOnce(signedOut);
+  await open();
+  expect(notes()).toContain('Hosted: Sign in to Hosted in Settings');
+  expect(empty()).toBe('No model matches.');
+
+  // The sign-in completes well inside the thirty seconds a waiting provider
+  // would otherwise wait for its next listing.
+  native.ready.set('hosted', true);
+  const listing = deferred<ModelList>();
+  vi.mocked(backend).mockReturnValueOnce(listing.promise);
+  await signInChanged('river-pilot-sign-in', { account: 'hosted' });
+  expect(backend).toHaveBeenCalledTimes(2);
+  expect(native.calls).toEqual(['sign_in_status hosted']);
+  expect(notes()).toBe('Hosted: Loading models…');
+  expect(notes()).not.toContain('Sign in');
+  expect(empty()).toBe('Loading models…');
+
+  await act(async () => listing.resolve(signedIn));
+  expect(options()).toEqual(['model-a', 'model-b']);
+  expect(notes()).toBe('');
+});
+
+it('lists again when ChatGPT signs in', async () => {
+  config = { ...defaultConfig, providers: signInProviders('chatgpt', 'ChatGPT') };
+  vi.mocked(backend).mockResolvedValueOnce({
+    models: [],
+    errors: [],
+    unavailable: waiting('chatgpt', 'ChatGPT'),
+  });
+  await open();
+  native.ready.set('chatgpt', true);
+  const listing = deferred<ModelList>();
+  vi.mocked(backend).mockReturnValueOnce(listing.promise);
+  await signInChanged('river-pilot-chatgpt', null);
+  expect(native.calls).toEqual(['chatgpt_status chatgpt']);
+  expect(backend).toHaveBeenCalledTimes(2);
+  expect(notes()).toBe('ChatGPT: Loading models…');
+  await act(async () =>
+    listing.resolve({
+      models: [{ id: 'chatgpt/gpt-5.5', model: 'gpt-5.5', provider: 'chatgpt', api: 'responses' }],
+      errors: [],
+      unavailable: [],
+    }),
+  );
+  expect(options()).toEqual(['gpt-5.5']);
+});
+
+it('lists again without claiming models load while a sign-in has only started', async () => {
+  vi.mocked(backend).mockResolvedValueOnce(signedOut);
+  await open();
+  const listing = deferred<ModelList>();
+  vi.mocked(backend).mockReturnValueOnce(listing.promise);
+  await signInChanged('river-pilot-sign-in', { account: 'hosted' });
+  expect(backend).toHaveBeenCalledTimes(2);
+  expect(notes()).toContain('Hosted: Sign in to Hosted in Settings');
+  await act(async () => listing.resolve(signedOut));
+  expect(notes()).toContain('Hosted: Sign in to Hosted in Settings');
+});
+
+it('marks only the providers of the account that signed in', async () => {
+  config = {
+    ...defaultConfig,
+    providers: [...signInProviders('hosted', 'Hosted'), ...signInProviders('other', 'Other')],
+  };
+  vi.mocked(backend).mockResolvedValueOnce({
+    models: [],
+    errors: [],
+    unavailable: [...waiting('hosted', 'Hosted')!, ...waiting('other', 'Other')!],
+  });
+  await open();
+  native.ready.set('hosted', true);
+  const listing = deferred<ModelList>();
+  vi.mocked(backend).mockReturnValueOnce(listing.promise);
+  await signInChanged('river-pilot-sign-in', { account: 'hosted' });
+  expect(notes()).toContain('Hosted: Loading models…');
+  expect(notes()).toContain('Other: Sign in to Other in Settings');
+  await act(async () => listing.resolve({ ...signedIn, unavailable: waiting('other', 'Other') }));
+  expect(options()).toEqual(['model-a', 'model-b']);
+  expect(notes()).toBe('Other: Sign in to Other in Settings to use this provider');
+});
+
+it('asks again after a listing that started before the sign-in completed', async () => {
+  const before = deferred<ModelList>();
+  vi.mocked(backend).mockReturnValueOnce(before.promise);
+  await open();
+  expect(backend).toHaveBeenCalledTimes(1);
+  native.ready.set('hosted', true);
+  const after = deferred<ModelList>();
+  vi.mocked(backend).mockReturnValueOnce(after.promise);
+  await signInChanged('river-pilot-sign-in', { account: 'hosted' });
+  // The listing under way may have read the account signed out.
+  await act(async () => before.resolve(signedOut));
+  expect(backend).toHaveBeenCalledTimes(2);
+  expect(notes()).toBe('Hosted: Loading models…');
+  await act(async () => after.resolve(signedIn));
+  expect(options()).toEqual(['model-a', 'model-b']);
+});
+
+it('leaves a list nothing shows until its next look, which asks at once', async () => {
+  vi.mocked(backend).mockResolvedValueOnce(signedOut);
+  await open();
+  await act(async () => root.render(null));
+  native.ready.set('hosted', true);
+  // Something else still listens, as the composer's model name does.
+  const other = createRoot(document.createElement('div'));
+  function Reader() {
+    useLoadedModels({ ...config, providers: signInProviders('elsewhere', 'Elsewhere') });
+    return null;
+  }
+  await act(async () => other.render(<Reader />));
+  await signInChanged('river-pilot-sign-in', { account: 'hosted' });
+  expect(backend).toHaveBeenCalledTimes(1);
+  vi.mocked(backend).mockResolvedValueOnce(signedIn);
+  await open();
+  expect(backend).toHaveBeenCalledTimes(2);
+  expect(options()).toEqual(['model-a', 'model-b']);
+  await act(async () => other.unmount());
+});
+
+it('stops listening for sign-ins once nothing shows a model list', async () => {
+  vi.mocked(backend).mockResolvedValueOnce(signedOut);
+  await open();
+  expect(native.handlers.has('river-pilot-sign-in')).toBe(true);
+  expect(native.handlers.has('river-pilot-chatgpt')).toBe(true);
+  await act(async () => root.render(null));
+  await act(async () => undefined);
+  expect(native.handlers.size).toBe(0);
+});
+
+it('asks again at the next look when a listing nothing showed answers after the sign-in', async () => {
+  const before = deferred<ModelList>();
+  vi.mocked(backend).mockReturnValueOnce(before.promise);
+  await open();
+  await act(async () => root.render(null));
+  // Something else keeps the watcher up, as the composer's model name does.
+  const other = createRoot(document.createElement('div'));
+  function Reader() {
+    useLoadedModels({ ...config, providers: signInProviders('elsewhere', 'Elsewhere') });
+    return null;
+  }
+  await act(async () => other.render(<Reader />));
+  native.ready.set('hosted', true);
+  await signInChanged('river-pilot-sign-in', { account: 'hosted' });
+  // The listing asked before the sign-in answers afterwards.
+  await act(async () => before.resolve(signedOut));
+  vi.mocked(backend).mockResolvedValueOnce(signedIn);
+  await open();
+  expect(backend).toHaveBeenCalledTimes(2);
+  expect(options()).toEqual(['model-a', 'model-b']);
+  await act(async () => other.unmount());
+});
+
+it('lists again after a sign-in when the first listing failed', async () => {
+  vi.mocked(backend).mockRejectedValueOnce(new Error('host away'));
+  await open();
+  expect(container.querySelector('[role="alert"]')?.textContent).toContain('host away');
+  native.ready.set('hosted', true);
+  vi.mocked(backend).mockResolvedValueOnce(signedIn);
+  await signInChanged('river-pilot-sign-in', { account: 'hosted' });
+  expect(backend).toHaveBeenCalledTimes(2);
+  expect(options()).toEqual(['model-a', 'model-b']);
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+});
+
+it('keeps saying a provider loads until the last listing its sign-ins asked for answers', async () => {
+  vi.mocked(backend).mockResolvedValueOnce(signedOut);
+  await open();
+  native.ready.set('hosted', true);
+  const first = deferred<ModelList>();
+  const second = deferred<ModelList>();
+  vi.mocked(backend).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  await signInChanged('river-pilot-sign-in', { account: 'hosted' });
+  await signInChanged('river-pilot-sign-in', { account: 'hosted' });
+  expect(backend).toHaveBeenCalledTimes(2);
+  // The first fails; the second, asked after the later change, still runs.
+  await act(async () => first.reject(new Error('blip')));
+  expect(backend).toHaveBeenCalledTimes(3);
+  expect(notes()).toContain('Hosted: Loading models…');
+  expect(notes()).not.toContain('Sign in');
+  await act(async () => second.resolve(signedIn));
+  expect(options()).toEqual(['model-a', 'model-b']);
+  expect(notes()).not.toContain('Loading');
+});
+
+it('reports a status it could not read and lists again all the same', async () => {
+  vi.mocked(backend).mockResolvedValueOnce(signedOut);
+  await open();
+  native.statusFails = 'status unreadable';
+  vi.mocked(backend).mockResolvedValueOnce(signedIn);
+  await signInChanged('river-pilot-sign-in', { account: 'hosted' });
+  expect(report).toHaveBeenCalledWith(new Error('status unreadable'));
+  expect(backend).toHaveBeenCalledTimes(2);
+  expect(options()).toEqual(['model-a', 'model-b']);
+});
+
+it('joins the thread’s own model to its provider with a dot in the row, not a style', async () => {
+  native.ready.set('hosted', true);
+  vi.mocked(backend).mockResolvedValue(signedIn);
+  await act(async () => {
+    root.render(
+      <Palette
+        config={config}
+        current="hosted/model-a"
+        currentEffort="high"
+        currentWindow={0}
+        recent={['hosted/model-a']}
+        choose={vi.fn()}
+        close={vi.fn()}
+      />,
+    );
+  });
+  const rows = [...container.querySelectorAll('[role="option"]')];
+  // The recent row names its provider beside it, and the dot joins them.
+  const recent = rows[0];
+  expect(
+    [...recent.children].map((child) => child.className || child.tagName.toLowerCase()),
+  ).toEqual(['strong', 'model-dot', 'small', 'model-favorite']);
+  expect(recent.querySelector('small')?.textContent).toBe('Hosted');
+  // Under its group's heading, nothing stands beside it to join.
+  expect(container.querySelectorAll('.model-dot')).toHaveLength(1);
+});
+
+async function openWith(
+  list: ModelList,
+  more: { openProviders(): void; close(): void },
+  /** What the daemon says of the thread's own model (`model_availability`). */
+  available: boolean | null = false,
+) {
+  native.ready.set('hosted', true);
+  vi.mocked(backend).mockImplementation((method: string) =>
+    Promise.resolve(method === 'model_availability' ? { available } : list),
+  );
+  await act(async () => {
+    root.render(
+      <DaemonCapabilities value={['model_availability']}>
+        <Palette
+          config={config}
+          current="hosted/model-a"
+          currentEffort="high"
+          currentWindow={0}
+          recent={[]}
+          choose={vi.fn()}
+          {...more}
+        />
+      </DaemonCapabilities>,
+    );
+  });
+}
+
+const connect = () =>
+  [...container.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Connect your own provider',
+  );
+
+it('offers the user’s own provider while no provider lists a model', async () => {
+  const more = { openProviders: vi.fn(), close: vi.fn() };
+  await openWith({ models: [], errors: [], unavailable: [] }, more);
+  expect(container.querySelector('.palette-connect')?.textContent).toContain('No models available');
+  // Nothing to choose, not even the thread's own model as recent.
+  expect(container.querySelectorAll('[role="option"]')).toHaveLength(0);
+  expect(container.querySelector('.palette-group')).toBeNull();
+  // Nor any model's settings beside it.
+  expect(container.querySelector('.palette-footer')).toBeNull();
+  expect(container.textContent).not.toContain('Reasoning effort');
+  await act(async () => connect()!.click());
+  expect(more.close).toHaveBeenCalledTimes(1);
+  expect(more.openProviders).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the thread’s own model beside the offer while no provider lists it but one may serve it', async () => {
+  // Listed by none, yet a provider may serve a model it does not list: the
+  // daemon cannot say it is unavailable, so the model and its settings stay.
+  await openWith(
+    { models: [], errors: [], unavailable: [] },
+    { openProviders: vi.fn(), close: vi.fn() },
+    null,
+  );
+  expect(connect()).toBeDefined();
+  expect(options()).toContain('hosted/model-a');
+  expect(container.querySelector('.palette-footer')).not.toBeNull();
+});
+
+it('keeps a favorite a provider may run unlisted, and its settings, while the thread’s own model is unavailable', async () => {
+  localStorage.setItem('river-pilot-favorite-models', JSON.stringify(['hosted/model-b']));
+  try {
+    await openWith(
+      { models: [], errors: [], unavailable: [] },
+      { openProviders: vi.fn(), close: vi.fn() },
+    );
+    // The thread's own model goes; the favorite, which a provider may run unlisted, stays.
+    expect(connect()).toBeDefined();
+    expect(options()).toEqual(['hosted/model-b']);
+    const row = () =>
+      [...container.querySelectorAll<HTMLElement>('[role="option"]')].find(
+        (option) => option.querySelector('strong')?.textContent === 'hosted/model-b',
+      );
+    await act(async () => row()!.click());
+    expect(container.querySelector('.palette-footer')).not.toBeNull();
+    expect(container.textContent).toContain('Reasoning effort');
+    // Unfavorited, it stays as the pending choice, its settings beside it.
+    await act(async () => row()!.querySelector<HTMLButtonElement>('.model-favorite')!.click());
+    expect(options()).toEqual(['hosted/model-b']);
+    expect(container.textContent).toContain('Reasoning effort');
+  } finally {
+    localStorage.removeItem('river-pilot-favorite-models');
+  }
+});
+
+it('offers no provider of the user’s own while a provider lists models', async () => {
+  await openWith(signedIn, { openProviders: vi.fn(), close: vi.fn() });
+  expect(options()).toContain('model-a');
+  expect(connect()).toBeUndefined();
+});
+
+it('keeps the thread’s own model, and offers no provider, while a listing failed', async () => {
+  await openWith(
+    { models: [], errors: [{ endpoint: 'hosted', error: 'connection refused' }], unavailable: [] },
+    { openProviders: vi.fn(), close: vi.fn() },
+  );
+  expect(connect()).toBeUndefined();
+  expect(container.querySelector('.palette-connect')).toBeNull();
+  expect(options()).toContain('hosted/model-a');
+  expect(notes()).toContain('connection refused');
+});
+
+it('keeps the thread’s own model beside the offer while a provider waits for its sign-in', async () => {
+  await openWith(signedOut, { openProviders: vi.fn(), close: vi.fn() });
+  // Signing in may yet run it: the model and its settings stay.
+  expect(options()).toContain('hosted/model-a');
+  expect(container.querySelector('.palette-footer')).not.toBeNull();
+  // Nothing is listed meanwhile, so the user's own provider is offered too, and the
+  // sign-in is named below.
+  expect(connect()).toBeDefined();
+  expect(notes()).toContain('Sign in to Hosted');
+});

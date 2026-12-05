@@ -1,0 +1,4 @@
+# Pin the toolchain so every contributor and CI lint with the same clippy.
+[toolchain]
+channel = "1.97.1"
+components = ["clippy", "rustfmt"]

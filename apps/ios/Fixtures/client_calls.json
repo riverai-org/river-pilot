@@ -1,0 +1,116 @@
+[
+  {
+    "args": {},
+    "call": "snapshot",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "id": 1,
+    "type": "call"
+  },
+  {
+    "args": {
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "call": "transcript_page",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "id": 2,
+    "type": "call"
+  },
+  {
+    "args": {
+      "before": 42,
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "call": "transcript_page",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "id": 3,
+    "type": "call"
+  },
+  {
+    "args": {
+      "action": {
+        "action": "send",
+        "attachments": [],
+        "delivery": "queue",
+        "id": "11111111-1111-4111-8111-111111111111",
+        "prompt": "Add a settings screen",
+        "request": "5d1a9c2e-0000-4000-8000-000000000005",
+        "skills": []
+      }
+    },
+    "call": "act",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "id": 4,
+    "type": "call"
+  },
+  {
+    "args": {
+      "action": {
+        "action": "stop",
+        "id": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    "call": "act",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "id": 5,
+    "type": "call"
+  },
+  {
+    "args": {
+      "action": {
+        "action": "approve",
+        "allow": true,
+        "answers": {},
+        "id": "33333333-3333-4333-8333-333333333333",
+        "request": "req-ap1"
+      }
+    },
+    "call": "act",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "id": 6,
+    "type": "call"
+  },
+  {
+    "args": {
+      "action": {
+        "action": "set_unread",
+        "id": "11111111-1111-4111-8111-111111111111",
+        "unread": false
+      }
+    },
+    "call": "act",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "id": 7,
+    "type": "call"
+  },
+  {
+    "args": {
+      "action": {
+        "action": "cancel_tool",
+        "call": "t2",
+        "id": "11111111-1111-4111-8111-111111111111"
+      }
+    },
+    "call": "act",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "id": 8,
+    "type": "call"
+  },
+  {
+    "args": {
+      "answers": {
+        "q1": {
+          "selected": [
+            "Roots"
+          ],
+          "text": ""
+        }
+      },
+      "id": "q1",
+      "threadId": "22222222-2222-4222-8222-222222222222"
+    },
+    "call": "answer_question",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "id": 9,
+    "type": "call"
+  }
+]

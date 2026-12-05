@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="offline_title">Not connected</string>
+    <string name="offline_host_title">%1$s is not reachable</string>
+    <string name="offline_last_seen">Last seen %1$s</string>
+    <string name="offline_keeps_sends">What you send is kept on this phone and goes out when the computer is back.</string>
+    <string name="offline_mac">Computer</string>
+    <string name="offline_mac_check">Is the computer awake, with River Pilot open and Allow phones to connect turned on in its Settings → Phones?</string>
+    <string name="offline_network">Network</string>
+    <string name="offline_network_check">Is this phone on a network that reaches the computer: the same Wi-Fi, Tailscale or WireGuard?</string>
+    <string name="offline_retry">Try again</string>
+    <string name="arrange_active">Warps</string>
+    <string name="arrange_backlog">Backlog warps</string>
+    <string name="arrange_help">Drag to reorder. Tap a name to rename it.</string>
+    <string name="arrange_refused">Change not saved. Check the connection and try again.</string>
+    <string name="arrange_offline">Reconnect to the computer to save changes.</string>
+    <string name="arrange_name">Warp name</string>
+    <string name="arrange_blank">Enter a name for each warp.</string>
+    <string name="arrange_move">Reorder %1$s</string>
+    <string name="arrange_up">Move up</string>
+    <string name="arrange_down">Move down</string>
+    <string name="arrange_saving">Saving…</string>
+</resources>

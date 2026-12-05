@@ -1,0 +1,20 @@
+[package]
+name = "river-pilot-sync-bindgen"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Generates the Swift and Kotlin bindings of river-pilot-mobile-ffi from its built library"
+
+[[bin]]
+name = "river-pilot-sync-bindgen"
+path = "src/main.rs"
+
+[dependencies]
+uniffi = { version = "=0.32.2", features = ["cli"] }
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = "deny"

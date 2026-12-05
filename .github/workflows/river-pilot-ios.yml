@@ -1,0 +1,289 @@
+name: River Pilot iOS
+
+on:
+  # Hosted macOS minutes are expensive: a release-* tag or a dispatch only.
+  push:
+    tags: ['release-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Whether this run saves the caches: a run on main. These runs come from
+  # a dispatch or a release-* tag; a dispatch on main seeds the caches a tag
+  # restores (scripts/test_cache_saves.py).
+  CACHE_SAVE: ${{ github.ref == 'refs/heads/main' }}
+
+# Action pins are full-length commit SHAs.
+jobs:
+  test:
+    name: River Pilot iOS tests (advisory)
+    runs-on: macos-26
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 30
+    concurrency:
+      group: river-pilot-ios-test-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/ios
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - uses: ./.github/actions/river-pilot-ios-sync-binding
+
+      - name: Test RiverPilotKit
+        working-directory: apps/ios/RiverPilotKit
+        run: swift test
+
+      - name: Pick an iPhone simulator
+        run: |
+          set -euo pipefail
+          udid="$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          devices = json.load(sys.stdin)["devices"]
+          phones = [
+              (runtime, device)
+              for runtime, entries in devices.items()
+              if "iOS" in runtime
+              for device in entries
+              if device["name"].startswith("iPhone")
+          ]
+          if not phones:
+              sys.exit("no available iPhone simulator on this runner")
+          runtime, device = sorted(phones, key=lambda pair: pair[0])[-1]
+          print(device["udid"])
+          ')"
+          echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
+
+      - name: Test
+        env:
+          TEST_RUNNER_RIVER_PILOT_IOS_RENDERS: ${{ runner.temp }}/river-pilot-ios-renders
+        run: >-
+          xcodebuild test
+          -project RiverPilot.xcodeproj
+          -scheme RiverPilot
+          -configuration Debug
+          -destination "id=$SIMULATOR_UDID"
+          -derivedDataPath "$RUNNER_TEMP/river-pilot-ios-test"
+          CODE_SIGNING_ALLOWED=NO
+
+      - name: Keep the view renders
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: river-pilot-ios-renders
+          path: ${{ runner.temp }}/river-pilot-ios-renders/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # The pinned cargo-about the notices read, from the cache.
+      - uses: ./.github/actions/cargo-about
+
+      # The TestFlight lane's build without its signing: the same project,
+      # scheme, configuration and destination, and the notices it bundles.
+      - name: Write the third-party notices
+        run: python3 ../../scripts/third-party-notices.py --app ios RiverPilot/THIRD-PARTY-NOTICES.txt
+
+      - name: Build Release for a device, unsigned
+        run: >-
+          xcodebuild build
+          -project RiverPilot.xcodeproj
+          -scheme RiverPilot
+          -configuration Release
+          -destination generic/platform=iOS
+          -derivedDataPath "$RUNNER_TEMP/river-pilot-ios-release"
+          -disableAutomaticPackageResolution
+          CODE_SIGNING_ALLOWED=NO
+          CODE_SIGNING_REQUIRED=NO
+
+      - name: Check the privacy manifest against the Release build
+        run: scripts/check-privacy.py "$RUNNER_TEMP/river-pilot-ios-release/Build/Products/Release-iphoneos/RiverPilot.app"
+
+      - name: Check the Release build carries the notices
+        run: cmp RiverPilot/THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/river-pilot-ios-release/Build/Products/Release-iphoneos/RiverPilot.app/THIRD-PARTY-NOTICES.txt"
+
+  sync:
+    name: River Pilot iOS sync binding (advisory)
+    runs-on: macos-26
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 30
+    concurrency:
+      group: river-pilot-ios-sync-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/ios
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - uses: ./.github/actions/river-pilot-ios-sync-binding
+
+      - name: Test on macOS and a simulator, and link for a device
+        env:
+          RIVER_PILOT_IOS_DERIVED_DATA: ${{ runner.temp }}/river-pilot-ios-sync
+        run: scripts/ios-test.sh sync
+
+  testflight:
+    name: River Pilot iOS TestFlight (advisory)
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/release-')
+    needs: test
+    # The signing secrets live in the `mobile-release` environment
+    # (docs/releasing.md).
+    environment: mobile-release
+    runs-on: macos-26
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 60
+    concurrency:
+      group: river-pilot-ios-testflight
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/ios
+    env:
+      BUNDLE_GEMFILE: ${{ github.workspace }}/apps/ios/Gemfile
+      FASTLANE_SKIP_UPDATE_CHECK: '1'
+    steps:
+      - name: Check the TestFlight secrets
+        id: secrets
+        working-directory: .
+        env:
+          IOS_APP_STORE_CONNECT_KEY_ID: ${{ secrets.IOS_APP_STORE_CONNECT_KEY_ID }}
+          IOS_APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.IOS_APP_STORE_CONNECT_ISSUER_ID }}
+          IOS_APP_STORE_CONNECT_API_KEY: ${{ secrets.IOS_APP_STORE_CONNECT_API_KEY }}
+          FASTLANE_MATCH_PASSWORD: ${{ secrets.FASTLANE_MATCH_PASSWORD }}
+          IOS_MATCH_APP_CLIENT_ID: ${{ vars.IOS_MATCH_APP_CLIENT_ID }}
+          IOS_MATCH_APP_PRIVATE_KEY: ${{ secrets.IOS_MATCH_APP_PRIVATE_KEY }}
+          IOS_MATCH_GIT_URL: ${{ secrets.IOS_MATCH_GIT_URL }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          missing=()
+          for name in IOS_APP_STORE_CONNECT_KEY_ID IOS_APP_STORE_CONNECT_ISSUER_ID IOS_APP_STORE_CONNECT_API_KEY \
+            FASTLANE_MATCH_PASSWORD IOS_MATCH_APP_CLIENT_ID IOS_MATCH_APP_PRIVATE_KEY IOS_MATCH_GIT_URL APPLE_TEAM_ID; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::notice title=TestFlight skipped::Missing secrets or variables: ${missing[*]}. docs/releasing.md lists what to set."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # The GitHub App's token is minted for the match repository alone.
+          # An empty repository would ask for every one the App is installed on.
+          owner='' repository=''
+          if [[ "$IOS_MATCH_GIT_URL" =~ ^https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$ ]]; then
+            owner="${BASH_REMATCH[1]}"
+            repository="${BASH_REMATCH[2]%.git}"
+          fi
+          if [[ -z "$owner" || -z "$repository" || "$repository" == . || "$repository" == .. ]]; then
+            echo "::error title=IOS_MATCH_GIT_URL::IOS_MATCH_GIT_URL must be https://github.com/<owner>/<repository>, a repository the GitHub App is installed on."
+            exit 1
+          fi
+          echo "::add-mask::$IOS_MATCH_GIT_URL"
+          echo "::add-mask::$repository"
+          {
+            echo "match_owner=$owner"
+            echo "match_repository=$repository"
+            echo "ready=true"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.secrets.outputs.ready == 'true'
+
+      - uses: ./.github/actions/river-pilot-ios-sync-binding
+        if: steps.secrets.outputs.ready == 'true'
+
+      # The pinned cargo-about the lane's notices read, from the cache.
+      - uses: ./.github/actions/cargo-about
+        if: steps.secrets.outputs.ready == 'true'
+
+      - name: Set up Ruby
+        if: steps.secrets.outputs.ready == 'true'
+        uses: ruby/setup-ruby@824c0e29fdfc7d689c191c27acc969d2d04b7dd8
+        with:
+          ruby-version: '3.1'
+          bundler-cache: true
+          working-directory: apps/ios
+
+      - name: Create signing keychain
+        if: steps.secrets.outputs.ready == 'true'
+        run: |
+          set -euo pipefail
+          keychain_path="$RUNNER_TEMP/river-pilot-ios-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 24)"
+          security create-keychain -p "$keychain_password" "$keychain_path"
+          security set-keychain-settings -lut 21600 "$keychain_path"
+          security unlock-keychain -p "$keychain_password" "$keychain_path"
+          security list-keychains -d user -s "$keychain_path"
+          {
+            echo "IOS_SIGNING_KEYCHAIN_PATH=$keychain_path"
+            echo "IOS_SIGNING_KEYCHAIN_PASSWORD=$keychain_password"
+          } >> "$GITHUB_ENV"
+
+      # A read-only token for the match repository alone; the action revokes
+      # it after the job, and it expires within the hour regardless
+      # (docs/releasing.md, "The match repository's GitHub App").
+      - name: Create a token that can read the match repository
+        id: match_token
+        if: steps.secrets.outputs.ready == 'true'
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.IOS_MATCH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.IOS_MATCH_APP_PRIVATE_KEY }}
+          owner: ${{ steps.secrets.outputs.match_owner }}
+          repositories: ${{ steps.secrets.outputs.match_repository }}
+          permission-contents: read
+
+      - name: Build and upload to TestFlight
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          IOS_APP_STORE_CONNECT_KEY_ID: ${{ secrets.IOS_APP_STORE_CONNECT_KEY_ID }}
+          IOS_APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.IOS_APP_STORE_CONNECT_ISSUER_ID }}
+          IOS_APP_STORE_CONNECT_API_KEY: ${{ secrets.IOS_APP_STORE_CONNECT_API_KEY }}
+          FASTLANE_MATCH_PASSWORD: ${{ secrets.FASTLANE_MATCH_PASSWORD }}
+          IOS_MATCH_GIT_TOKEN: ${{ steps.match_token.outputs.token }}
+          IOS_MATCH_GIT_URL: ${{ secrets.IOS_MATCH_GIT_URL }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          # The TestFlight groups the build joins, by name, separated by commas; unset, none
+          # (apps/ios/README.md).
+          IOS_TESTFLIGHT_GROUPS: ${{ secrets.IOS_TESTFLIGHT_GROUPS }}
+        run: |
+          if [ -n "${IOS_TESTFLIGHT_GROUPS:-}" ]; then
+            _escaped="${IOS_TESTFLIGHT_GROUPS//'%'/%25}"
+            _escaped="${_escaped//$'\r'/%0D}"
+            _escaped="${_escaped//$'\n'/%0A}"
+            printf '::add-mask::%s\n' "$_escaped"
+            IFS=',' read -ra _groups <<< "$IOS_TESTFLIGHT_GROUPS"
+            for _group in "${_groups[@]}"; do
+              _group="${_group#"${_group%%[![:space:]]*}"}"
+              _group="${_group%"${_group##*[![:space:]]}"}"
+              if [ -n "$_group" ]; then
+                _escaped="${_group//'%'/%25}"
+                _escaped="${_escaped//$'\r'/%0D}"
+                _escaped="${_escaped//$'\n'/%0A}"
+                printf '::add-mask::%s\n' "$_escaped"
+              fi
+            done
+          fi
+          bundle exec fastlane ios testflight
+
+      - name: Keep the build's dSYMs
+        if: always() && steps.secrets.outputs.ready == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: river-pilot-ios-dsyms-${{ github.run_id }}-${{ github.run_attempt }}
+          path: apps/ios/build/dsyms/
+          if-no-files-found: ignore
+          retention-days: 90

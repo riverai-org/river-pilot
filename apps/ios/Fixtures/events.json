@@ -1,0 +1,313 @@
+[
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "kind": "status",
+      "status": "running",
+      "threadId": "11111111-1111-4111-8111-111111111111",
+      "turn": true
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "item": {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "id": "a2",
+        "kind": "assistant",
+        "state": "running",
+        "text": "Looking at",
+        "threadId": "11111111-1111-4111-8111-111111111111"
+      },
+      "kind": "item",
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "item": {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "id": "a2",
+        "kind": "assistant",
+        "state": "running",
+        "text": "Looking at the Origin check",
+        "threadId": "11111111-1111-4111-8111-111111111111"
+      },
+      "kind": "item",
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "kind": "tools",
+      "running": [
+        "t3"
+      ],
+      "threadId": "11111111-1111-4111-8111-111111111111",
+      "waiting": false
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "item": {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "id": "t3",
+        "kind": "tool",
+        "state": "pending",
+        "text": "",
+        "threadId": "11111111-1111-4111-8111-111111111111",
+        "tool": {
+          "arguments": {
+            "command": "cargo test -p river-pilot-relay"
+          },
+          "name": "bash"
+        }
+      },
+      "kind": "item",
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "item": {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "doneAt": "2026-10-19T17:00:00.000Z",
+        "id": "t3",
+        "kind": "tool",
+        "state": "complete",
+        "text": "",
+        "threadId": "11111111-1111-4111-8111-111111111111",
+        "tool": {
+          "arguments": {
+            "command": "cargo test -p river-pilot-relay"
+          },
+          "name": "bash",
+          "output": "test result: ok. 19 passed"
+        }
+      },
+      "kind": "item",
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "compacting": true,
+      "kind": "compacting",
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "compacting": false,
+      "kind": "compacting",
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "item": {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "doneAt": "2026-10-19T17:00:00.000Z",
+        "id": "a2",
+        "kind": "assistant",
+        "state": "complete",
+        "text": "Looking at the Origin check: the app sends `Origin: https://relay.example.ts.net`.",
+        "threadId": "11111111-1111-4111-8111-111111111111"
+      },
+      "kind": "item",
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "inputId": "u1",
+      "item": {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "doneAt": "2026-10-19T17:00:00.000Z",
+        "id": "n1",
+        "kind": "assistant",
+        "state": "complete",
+        "text": "Branch pushed; CI is running.",
+        "threadId": "11111111-1111-4111-8111-111111111111"
+      },
+      "kind": "notification",
+      "priority": "urgent",
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "kind": "status",
+      "status": "idle",
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "kind": "thread",
+      "thread": {
+        "compacting": false,
+        "contextWindow": null,
+        "cwd": "/Users/ada/code/webapp-ios",
+        "effort": "",
+        "id": "11111111-1111-4111-8111-111111111111",
+        "lastUsedAt": "2026-10-19T17:00:00.000Z",
+        "model": "",
+        "parent": null,
+        "placement": "active",
+        "position": 0,
+        "runningTools": [
+          "t2"
+        ],
+        "status": "idle",
+        "title": "River Pilot iOS: first-class native client",
+        "unread": true,
+        "waitingOnTools": true,
+        "warp": "a1b2c3d4-0001-4000-8000-000000000001",
+        "window": 0
+      },
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "discarded": [
+        "a2"
+      ],
+      "kind": "retry",
+      "retry": {
+        "attempt": 1,
+        "maxAttempts": 3,
+        "reason": "model gateway 502",
+        "retryAt": "2026-10-19T17:00:00.000Z"
+      },
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "discarded": [],
+      "kind": "retry",
+      "retry": null,
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "kind": "queue",
+      "outstandingRequests": [],
+      "queued": [],
+      "threadId": "11111111-1111-4111-8111-111111111111"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "kind": "status",
+      "status": "failed",
+      "threadId": "33333333-3333-4333-8333-333333333333"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "item": {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "doneAt": "2026-10-19T17:00:00.000Z",
+        "id": "e1",
+        "kind": "error",
+        "state": "complete",
+        "text": "Model gateway unreachable",
+        "threadId": "33333333-3333-4333-8333-333333333333"
+      },
+      "kind": "item",
+      "threadId": "33333333-3333-4333-8333-333333333333"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-event",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": {
+      "kind": "threadDeleted",
+      "threadId": "44444444-4444-4444-8444-444444444444"
+    },
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-warps",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": [
+      {
+        "color": 3,
+        "id": "a1b2c3d4-0001-4000-8000-000000000001",
+        "name": "River Pilot"
+      },
+      {
+        "color": 7,
+        "id": "a1b2c3d4-0002-4000-8000-000000000002",
+        "name": "Infra"
+      }
+    ],
+    "type": "event"
+  },
+  {
+    "event": "river-pilot-changed",
+    "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+    "payload": "11111111-1111-4111-8111-111111111111",
+    "type": "event"
+  }
+]

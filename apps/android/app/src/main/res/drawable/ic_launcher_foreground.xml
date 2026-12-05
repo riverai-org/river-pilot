@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Directional mark from apps/desktop/src-tauri/icons/icon.svg, sized to match Desktop/iOS inside the 72dp adaptive mask. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:pivotX="256"
+        android:pivotY="258.83"
+        android:scaleX="0.13275"
+        android:scaleY="0.13275"
+        android:translateX="-202"
+        android:translateY="-204.83">
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M127.639,266.995 Q116.518,252.841 130.672,241.720 L243.644,152.956 Q256,143.248 268.356,152.956 L395.482,252.841 L379.639,273.005 Q368.518,287.159 354.364,276.038 L256,198.752 L143.482,287.159 L127.639,266.995Z" />
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M135.00,339.82 Q135.00,321.82 152.62,314.02 C189.49,297.45 230.98,305.10 266.35,321.48 C301.28,337.51 341.39,330.35 375.00,314.49 L375.00,343.42 Q375.00,361.42 357.59,367.19 C316.65,381.06 272.52,373.38 234.08,355.81 C201.14,339.60 163.78,352.63 135.00,371.42Z" />
+    </group>
+</vector>

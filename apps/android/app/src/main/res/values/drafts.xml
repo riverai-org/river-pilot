@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="draft_read_failed">Couldn’t open your saved draft. Retry to load it.</string>
+    <string name="draft_write_failed">Your draft is in memory. Free device storage and retry saving it.</string>
+    <string name="draft_waiting_to_save">Other drafts are waiting to save. Return to them to retry, then open this draft.</string>
+    <string name="draft_retry">Retry</string>
+    <string name="draft_storage_full">Draft storage is full. Shorten this draft or send or discard another one, then retry.</string>
+    <string name="draft_saved_drafts">Saved drafts</string>
+    <string name="draft_thread_draft">Thread draft</string>
+    <string name="draft_discard_draft">Discard draft</string>
+    <string name="draft_view_image">View image</string>
+    <string name="draft_saved_edits">Saved queued edits</string>
+    <string name="draft_saved_edit">Saved queued edit</string>
+    <string name="draft_copy">Copy text</string>
+    <string name="draft_discard">Discard edit</string>
+    <string name="draft_copy_failed">Couldn’t copy this text. You can select the part you need.</string>
+    <string name="draft_scan_failed">Couldn’t list saved drafts.</string>
+    <string name="draft_no_changes">This saved editor has no changes to copy.</string>
+</resources>

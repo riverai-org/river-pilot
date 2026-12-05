@@ -1,0 +1,195 @@
+name: Audit
+
+# The license, advisory and secret audits, and the Android Gradle wrapper's
+# checksum, each its own check. docs/building.md ("Checks and tests") runs the same
+# audits locally.
+#
+# Action pins are full-length commit SHAs. Each downloaded tool is pinned to
+# a version and checked against the SHA-256 its release publishes.
+
+on:
+  pull_request:
+  # The merge queue's check of pull requests on top of main, under the same
+  # check names.
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  rust:
+    name: Rust licenses, sources and bans
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 15
+    env:
+      CARGO_DENY_VERSION: 0.22.0
+      CARGO_DENY_SHA256: 98c56e6a408bfa5c3c60744b6015aaa6aa08f743fdeb88386d06fca035bb1786
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-deny
+        run: |
+          name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz"
+          echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/bin"
+          mv "$RUNNER_TEMP/$name/cargo-deny" "$RUNNER_TEMP/bin/"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # deny.toml sets what each check allows. `advisories` runs in the
+      # `rust-advisories` job below.
+      - name: cargo deny check licenses sources bans
+        run: cargo deny --locked check licenses sources bans
+
+  # Known advisories, apart from the job above: a newly published advisory
+  # fails this check with no change to the code, so it gets its own check
+  # name and stays out of the required checks unless the ruleset adds it.
+  # Fix a failure by upgrading the crate, or ignore the advisory by its ID in
+  # deny.toml with the reason.
+  rust-advisories:
+    name: Rust advisories
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 15
+    env:
+      CARGO_DENY_VERSION: 0.22.0
+      CARGO_DENY_SHA256: 98c56e6a408bfa5c3c60744b6015aaa6aa08f743fdeb88386d06fca035bb1786
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-deny
+        run: |
+          name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz"
+          echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/$name.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/bin"
+          mv "$RUNNER_TEMP/$name/cargo-deny" "$RUNNER_TEMP/bin/"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # Fetches the current RustSec database on every run.
+      - name: cargo deny check advisories
+        run: cargo deny --locked check advisories
+
+  npm:
+    name: Desktop npm licenses
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 10
+    env:
+      PNPM_VERSION: 10.34.5
+      PNPM_SHA256: 69a535476f407fb0f64427913c2b592ca2ed6bf93f92e2cb82a32349e31f36eb
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install pnpm
+        run: |
+          wanted=$(node -p 'require("./package.json").packageManager')
+          if [ "$wanted" != "pnpm@$PNPM_VERSION" ]; then
+            echo "::error::package.json asks for $wanted; update PNPM_VERSION and PNPM_SHA256 in .github/workflows/audit.yml"
+            exit 1
+          fi
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/pnpm" \
+            "https://github.com/pnpm/pnpm/releases/download/v$PNPM_VERSION/pnpm-linux-x64"
+          echo "$PNPM_SHA256  $RUNNER_TEMP/pnpm" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/pnpm" "$RUNNER_TEMP/bin/pnpm"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      # Only the packages the app ships, and none of their install scripts,
+      # which a license listing does not need.
+      - name: Install the production packages
+        run: pnpm install --frozen-lockfile --prod --ignore-scripts
+
+      - name: Check their licenses (scripts/check-licenses.mjs)
+        run: |
+          pnpm licenses list --prod --json > "$RUNNER_TEMP/licenses.json"
+          node scripts/check-licenses.mjs < "$RUNNER_TEMP/licenses.json"
+
+  secrets:
+    name: Secrets (gitleaks)
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install gitleaks
+        run: |
+          name="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/$name"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/$name" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$name" -C "$RUNNER_TEMP/bin" gitleaks
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Test the scan (scripts/test_scan_secrets.py)
+        run: GITLEAKS="$RUNNER_TEMP/bin/gitleaks" python3 scripts/test_scan_secrets.py
+
+      # A pull request's own commits; a merge queue's group, the commits it
+      # adds to main; a push to main, all of main's history. .gitleaks.toml
+      # allows the known fixtures. The script fails on a revision this clone
+      # lacks, and keeps a found secret out of the log.
+      - name: Scan the pull request's commits
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: scripts/scan-secrets.sh "$BASE" "$HEAD"
+
+      - name: Scan the merge group's commits
+        if: github.event_name == 'merge_group'
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+          HEAD: ${{ github.event.merge_group.head_sha }}
+        run: scripts/scan-secrets.sh "$BASE" "$HEAD"
+
+      - name: Scan all of main's history
+        if: github.event_name == 'push'
+        run: scripts/scan-secrets.sh "$GITHUB_SHA"
+
+  gradle-wrapper:
+    name: Gradle wrapper
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # apps/android/gradle/wrapper/gradle-wrapper.jar must be a jar Gradle
+      # published.
+      - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1

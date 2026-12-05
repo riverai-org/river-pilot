@@ -1,0 +1,360 @@
+# frozen_string_literal: true
+
+require "pilot"
+require "spaceship"
+require_relative "lib/testflight_groups"
+
+opt_out_usage
+skip_docs
+default_platform(:ios)
+
+APP_IDENTIFIER = "ai.river.pilot"
+TEAM_ID = ENV.fetch("APPLE_TEAM_ID") { UI.user_error!("Set APPLE_TEAM_ID to the Apple team that signs River Pilot (docs/releasing.md)") }.strip
+# The archive passes the team to xcodebuild as an argument, so it is a team ID
+# and nothing else.
+UI.user_error!("APPLE_TEAM_ID must be a 10-character Apple team ID") unless TEAM_ID.match?(/\A[A-Z0-9]{10}\z/)
+PROFILE = "match AppStore #{APP_IDENTIFIER}".freeze
+PROFILE_UUID_ENV = "sigh_#{APP_IDENTIFIER}_appstore".freeze
+
+platform :ios do
+  desc "Register #{APP_IDENTIFIER}, then create its App Store profile in match"
+  lane :sync_profile do |options|
+    api_key = app_store_api_key
+    force = options.fetch(:force, true).to_s == "true"
+
+    bundle_id = Spaceship::ConnectAPI::BundleId.find(APP_IDENTIFIER)
+    if bundle_id.nil?
+      UI.message("Registering App ID #{APP_IDENTIFIER}")
+      bundle_id = Spaceship::ConnectAPI::BundleId.create(
+        name: "River Pilot",
+        platform: Spaceship::ConnectAPI::Platform::IOS,
+        identifier: APP_IDENTIFIER
+      )
+    end
+    match(match_options(api_key, readonly: false, force: force))
+    created = ENV.fetch(PROFILE_UUID_ENV)
+    match(match_options(api_key, readonly: true, force: false))
+    stored = ENV.fetch(PROFILE_UUID_ENV)
+    unless created == stored
+      UI.user_error!(
+        "match created profile #{created} on Apple but the match repository holds #{stored}; " \
+        "the push failed. Rerun with force=false to store the profile Apple already has."
+      )
+    end
+
+    if Spaceship::ConnectAPI::App.find(APP_IDENTIFIER).nil?
+      UI.user_error!(
+        "The App Store profile for #{APP_IDENTIFIER} is in match, but App Store Connect has no app " \
+        "for it, so TestFlight uploads still fail. The API cannot create apps: in App Store Connect " \
+        "choose Apps -> New App -> iOS, bundle ID #{APP_IDENTIFIER}, SKU river-pilot-ios."
+      )
+    end
+  end
+
+  desc "Build River Pilot, sign it with the match App Store profile, upload it to TestFlight, and add it to the groups IOS_TESTFLIGHT_GROUPS names"
+  lane :testflight do
+    api_key = app_store_api_key
+    app = Spaceship::ConnectAPI::App.find(APP_IDENTIFIER)
+    report_testflight(app)
+
+    version = get_version_number(xcodeproj: "RiverPilot.xcodeproj", target: "RiverPilot")
+    highest = app.get_builds(includes: "preReleaseVersion", limit: 200)
+                 .map { |build| build.pre_release_version&.version }
+                 .compact
+                 .max_by { |known| Gem::Version.new(known) }
+    if highest && Gem::Version.new(version) < Gem::Version.new(highest)
+      UI.user_error!(
+        "MARKETING_VERSION #{version} is lower than #{highest}, already on TestFlight. The TestFlight " \
+        "app offers testers the highest version first, so this build would sit under Previous Builds. " \
+        "Raise MARKETING_VERSION in RiverPilot.xcodeproj."
+      )
+    end
+
+    match(match_options(api_key, readonly: true, force: false))
+
+    build_number = latest_testflight_build_number(
+      api_key: api_key,
+      app_identifier: APP_IDENTIFIER,
+      initial_build_number: 0
+    ).to_i + 1
+    UI.message("Building River Pilot #{version} build #{build_number}")
+
+    # The licenses and notices of the third-party software the app ships,
+    # which it bundles from RiverPilot/ and shows in Settings.
+    notices = File.expand_path("../RiverPilot/THIRD-PARTY-NOTICES.txt", __dir__)
+    sh("python3", File.expand_path("../../../scripts/third-party-notices.py", __dir__), "--app", "ios", notices)
+
+    # The notices name the packages Package.resolved pins, so the archive
+    # builds those: xcodebuild may not resolve others, and fails if the
+    # manifests want them. The project names no team, so a fork signs with
+    # its own: the archive takes APPLE_TEAM_ID's.
+    ipa = build_app(
+      project: "RiverPilot.xcodeproj",
+      scheme: "RiverPilot",
+      configuration: "Release",
+      destination: "generic/platform=iOS",
+      skip_package_dependencies_resolution: true,
+      disable_package_automatic_updates: true,
+      clean: true,
+      output_directory: "build",
+      output_name: "RiverPilot.ipa",
+      derived_data_path: "build/derived-data",
+      export_method: "app-store",
+      export_options: {
+        signingStyle: "manual",
+        provisioningProfiles: { APP_IDENTIFIER => PROFILE }
+      },
+      xcargs: "CURRENT_PROJECT_VERSION=#{build_number} DEVELOPMENT_TEAM=#{TEAM_ID}"
+    )
+
+    bundled = sh(
+      "unzip", "-p", ipa, "Payload/RiverPilot.app/THIRD-PARTY-NOTICES.txt",
+      log: false,
+      error_callback: ->(_) { UI.user_error!("#{ipa} carries no THIRD-PARTY-NOTICES.txt") }
+    )
+    UI.user_error!("#{ipa} carries other notices than #{notices}") unless bundled.b == File.binread(notices)
+
+    dsym = lane_context[SharedValues::DSYM_OUTPUT_PATH].to_s
+    UI.user_error!("build_app wrote no dSYM, so this build's crashes could not be symbolicated") unless File.exist?(dsym)
+    kept = File.expand_path("../build/dsyms", __dir__)
+    FileUtils.mkdir_p(kept)
+    FileUtils.cp(dsym, File.join(kept, "RiverPilot-#{version}-#{build_number}.dSYM.zip"))
+
+    upload_to_testflight(**RiverPilotTestFlight.upload_options(api_key: api_key, app_identifier: APP_IDENTIFIER, ipa: ipa))
+
+    build = Spaceship::ConnectAPI::Build.all(
+      app_id: app.id,
+      version: version,
+      build_number: build_number.to_s,
+      includes: "buildBetaDetail,preReleaseVersion"
+    ).first
+    UI.user_error!("Build #{version} (#{build_number}) is not on App Store Connect after upload") if build.nil?
+
+    deliver(app, build, version, build_number, Pilot::BuildManager.sanitize_changelog(RiverPilotTestFlight.what_to_test(
+      version: version,
+      build_number: build_number,
+      repository: ENV.fetch("GITHUB_REPOSITORY", "a local checkout"),
+      sha: git_output("rev-parse", "HEAD"),
+      subject: git_output("log", "-1", "--format=%s")
+    )))
+  end
+
+  desc "Bring a build already on TestFlight to the groups IOS_TESTFLIGHT_GROUPS names, as testflight does after its upload"
+  lane :distribute do |options|
+    app_store_api_key
+    app = Spaceship::ConnectAPI::App.find(APP_IDENTIFIER)
+    number = options[:build].to_s.strip
+    UI.user_error!("Name the build by its number: fastlane ios distribute build:<number>") unless number.match?(/\A\d+\z/)
+    found = app.get_builds(filter: { version: number }, includes: "buildBetaDetail,preReleaseVersion", limit: 200)
+               .select { |build| build.version == number }
+    UI.user_error!("TestFlight has no build #{number} of #{APP_IDENTIFIER}") if found.empty?
+    if found.size > 1
+      UI.user_error!("TestFlight has build #{number} for versions #{found.map { |b| b.pre_release_version&.version }.join(', ')}")
+    end
+    build = found.first
+    report_testflight(app)
+    # The build keeps the What to Test its upload set.
+    deliver(app, build, build.pre_release_version&.version, number, nil)
+  end
+end
+
+# What the testflight and distribute lanes do with a processed build: it joins
+# the groups IOS_TESTFLIGHT_GROUPS names, and no other, since the app's other
+# groups may belong to another build of it. `what_to_test` is the text to set,
+# or nil to keep the build's own.
+def deliver(app, build, version, build_number, what_to_test)
+  groups = testflight_groups(app)
+  in_review = []
+  if groups.empty?
+    UI.important(
+      "IOS_TESTFLIGHT_GROUPS is unset, so build #{build_number} joins no TestFlight group. " \
+      "Only a group that gets every build has it."
+    )
+  else
+    in_review = send_to_groups(app, build, version, groups, what_to_test)
+  end
+
+  report_testflight(app)
+  detail = Spaceship::ConnectAPI::Build.get(build_id: build.id, includes: "buildBetaDetail").build_beta_detail
+  outcome = begin
+    RiverPilotTestFlight.outcome(
+      groups: groups,
+      internal_state: detail&.internal_build_state,
+      external_state: detail&.external_build_state,
+      in_review: in_review
+    )
+  rescue RiverPilotTestFlight::Error => e
+    UI.user_error!("Build #{version} (#{build_number}): #{e.message}")
+  end
+  internal, external = groups.partition(&:is_internal_group)
+  if groups.empty?
+    UI.success("River Pilot #{version} (#{build_number}) is on TestFlight, in no group")
+  elsif outcome == :in_review
+    UI.success("River Pilot #{version} (#{build_number}) is ready for #{internal.map(&:name).join(', ')}") unless internal.empty?
+    UI.success(
+      "River Pilot #{version} (#{build_number}) waits on Beta App Review; the testers of " \
+      "#{external.map(&:name).join(', ')} get it once Apple approves it"
+    )
+  elsif outcome == :waits
+    UI.success("River Pilot #{version} (#{build_number}) is ready for #{internal.map(&:name).join(', ')}") unless internal.empty?
+    waits = "River Pilot #{version} (#{build_number}) waits for review of build #{in_review.join(', ')}: Apple reviews one " \
+            "build of a version at a time, so this one was not sent to Beta App Review and " \
+            "#{external.map(&:name).join(', ')} did not get it. Once that review ends, dispatch " \
+            "river-pilot-ios-testflight-distribute.yml with build #{build_number} to send it on."
+    UI.important(waits)
+    $stdout.puts("::notice title=TestFlight review waits::#{waits}") if ENV["GITHUB_ACTIONS"] == "true"
+  else
+    UI.success("River Pilot #{version} (#{build_number}) is ready for the testers of #{groups.map(&:name).join(', ')}")
+  end
+end
+
+# The groups IOS_TESTFLIGHT_GROUPS names, none when it is unset.
+def testflight_groups(app)
+  all_groups = app.get_beta_groups
+  names = ENV.fetch("IOS_TESTFLIGHT_GROUPS", "")
+  RiverPilotTestFlight.mask_group_names(all_groups, names)
+  RiverPilotTestFlight.groups_named(all_groups, names)
+rescue RiverPilotTestFlight::Error => e
+  UI.user_error!(e.message)
+end
+
+# Brings a processed build to `groups`: sets its What to Test, adds it to the
+# internal groups, sends it to Beta App Review once when a group is external,
+# and then adds it to the external groups. Returns the other builds of
+# `version` in Beta App Review, which keep an unsubmitted build waiting.
+def send_to_groups(app, build, version, groups, what_to_test)
+  external = !groups.all?(&:is_internal_group)
+  external_state = external ? settled_external_state(build) : nil
+  in_review = external && external_state == "READY_FOR_BETA_SUBMISSION" ? builds_in_review(app, build, version) : []
+  in_group = ->(group) { group_build_ids(app, group).include?(build.id) }
+  steps = RiverPilotTestFlight.steps(groups: groups, in_group: in_group, external_state: external_state, in_review: in_review)
+  steps.each do |step, group|
+    case step
+    when :what_to_test
+      set_what_to_test(build, what_to_test) if what_to_test
+    when :submit
+      UI.message("Submitting build #{build.version} to Beta App Review")
+      begin
+        build.post_beta_app_review_submission
+      rescue StandardError => e
+        UI.user_error!(
+          "App Store Connect refused to send build #{build.version} to Beta App Review: #{e.message} " \
+          "(apps/ios/README.md lists what an external group needs)"
+        )
+      end
+    when :add
+      UI.message("Adding build #{build.version} to #{group.name}")
+      build.add_beta_groups(beta_groups: [group])
+    end
+  end
+  in_review
+end
+
+# The build numbers of the other builds of `version` that Beta App Review has.
+def builds_in_review(app, build, version)
+  app.get_builds(
+    filter: {
+      "betaAppReviewSubmission.betaReviewState" => "WAITING_FOR_REVIEW,IN_REVIEW",
+      "expired" => false,
+      "preReleaseVersion.version" => version
+    }
+  ).reject { |other| other.id == build.id }.map(&:version)
+end
+
+# The build's external beta state once processing has settled it, waiting up
+# to five minutes for App Store Connect to move it on.
+def settled_external_state(build)
+  state = nil
+  10.times do |attempt|
+    sleep(30) if attempt.positive?
+    state = Spaceship::ConnectAPI::Build.get(build_id: build.id, includes: "buildBetaDetail")
+                                        .build_beta_detail&.external_build_state
+    return state unless state.nil? || RiverPilotTestFlight::EXTERNAL_SETTLING.include?(state)
+
+    UI.message("Build #{build.version} is #{state || 'without a beta detail'} for external testing; waiting")
+  end
+  state
+end
+
+# Sets the What to Test of each of the build's localizations, or creates the
+# en-US one when it has none.
+def set_what_to_test(build, text)
+  localizations = build.get_beta_build_localizations
+  if localizations.empty?
+    Spaceship::ConnectAPI.post_beta_build_localizations(build_id: build.id, attributes: { locale: "en-US", whatsNew: text })
+  else
+    localizations.each do |localization|
+      Spaceship::ConnectAPI.patch_beta_build_localizations(localization_id: localization.id, attributes: { whatsNew: text })
+    end
+  end
+  UI.message("What to Test: #{text}")
+end
+
+def git_output(*args)
+  output = IO.popen(["git", *args], chdir: __dir__, err: File::NULL, &:read).to_s.strip
+  UI.user_error!("git #{args.join(' ')} failed") unless $?.success?
+  output
+end
+
+# Prints the app's recent builds and its groups. Testers are counted, never
+# named, and every fetched group name is masked in Actions logs before any
+# message is printed: an open repository's Actions logs are public.
+def report_testflight(app)
+  groups = app.get_beta_groups
+  RiverPilotTestFlight.mask_group_names(groups, ENV.fetch("IOS_TESTFLIGHT_GROUPS", ""))
+  in_group = groups.to_h { |group| [group.id, group_build_ids(app, group)] }
+  UI.message("TestFlight builds, newest first: version (build) processing expired internal-state external-state groups")
+  app.get_builds(includes: "buildBetaDetail,preReleaseVersion", sort: "-uploadedDate", limit: 12).each do |build|
+    names = groups.select { |group| in_group[group.id].include?(build.id) }.map(&:name).join(",")
+    detail = build.build_beta_detail
+    UI.message(
+      "  #{build.pre_release_version&.version} (#{build.version}) #{build.processing_state} " \
+      "expired=#{build.expired} #{detail&.internal_build_state} #{detail&.external_build_state} [#{names}]"
+    )
+  end
+  groups.each do |group|
+    testers = Spaceship::ConnectAPI::BetaTester.all(filter: { betaGroups: group.id })
+    UI.message(
+      "#{group.is_internal_group ? 'Internal' : 'External'} group #{group.name}: " \
+      "all builds=#{group.has_access_to_all_builds} testers=#{testers.size}"
+    )
+  end
+end
+
+def group_build_ids(app, group)
+  app.get_builds(filter: { betaGroups: group.id }, limit: 200).map(&:id)
+end
+
+def app_store_api_key
+  app_store_connect_api_key(
+    key_id: required_env("IOS_APP_STORE_CONNECT_KEY_ID"),
+    issuer_id: required_env("IOS_APP_STORE_CONNECT_ISSUER_ID"),
+    key_content: required_env("IOS_APP_STORE_CONNECT_API_KEY").gsub("\\n", "\n"),
+    duration: 1_200,
+    in_house: false
+  )
+end
+
+def match_options(api_key, readonly:, force:)
+  ENV["MATCH_PASSWORD"] = required_env("FASTLANE_MATCH_PASSWORD") if ENV["MATCH_PASSWORD"].to_s.empty?
+  options = {
+    api_key: api_key,
+    type: "appstore",
+    app_identifier: [APP_IDENTIFIER],
+    team_id: TEAM_ID,
+    readonly: readonly,
+    force: force
+  }
+  keychain_path = ENV["IOS_SIGNING_KEYCHAIN_PATH"].to_s.strip
+  unless keychain_path.empty?
+    options[:keychain_name] = keychain_path
+    options[:keychain_password] = ENV["IOS_SIGNING_KEYCHAIN_PASSWORD"].to_s
+  end
+  options
+end
+
+def required_env(name)
+  value = ENV[name].to_s.strip
+  UI.user_error!("Missing required environment variable: #{name}") if value.empty?
+  value
+end

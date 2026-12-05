@@ -1,0 +1,318 @@
+name: River Pilot Android
+
+on:
+  # Android builds on a hosted Linux runner; it runs with the other
+  # platforms' release builds: a release-* tag or a dispatch.
+  push:
+    tags: ['release-*']
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Sign the APK and publish it as a GitHub release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  # Whether this run saves the caches (the pinned cargo-about the native
+  # library's notices read): a run on main. These runs come from a dispatch
+  # or a release-* tag; a dispatch on main seeds the caches a tag restores
+  # (scripts/test_cache_saves.py).
+  CACHE_SAVE: ${{ github.ref == 'refs/heads/main' }}
+
+# Action pins are full-length commit SHAs.
+jobs:
+  # Two kinds of job run at once: River Pilot's native library, as release builds take it
+  # (mobile-release: fat LTO), built for each ABI the app ships in a job of its own; and the tests
+  # and lint, which need none of it. The apk job waits for both: it packages the libraries in the
+  # release APK, compiled against the test job's Kotlin binding, and checks it, building no Rust.
+  native:
+    name: River Pilot Android native library (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+          - abi: armeabi-v7a
+            target: armv7-linux-androideabi
+          - abi: x86_64
+            target: x86_64-linux-android
+    concurrency:
+      group: river-pilot-android-native-${{ matrix.abi }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+
+      # Only this ABI's Rust target; the notices are the apk job's.
+      - uses: ./.github/actions/android-native-library
+        with:
+          targets: ${{ matrix.target }}
+          notices: 'false'
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-android-native
+          key: ${{ matrix.abi }}
+          workspaces: . -> target
+          save-if: ${{ env.CACHE_SAVE == 'true' }}
+
+      - name: Build the native library
+        working-directory: apps/android
+        env:
+          ABI: ${{ matrix.abi }}
+        run: ./gradlew --console=plain :app:rustLibrariesRelease "-PriverPilot.rustAbis=$ABI"
+
+      - name: Upload the native library
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: river-pilot-mobile-ffi-${{ matrix.abi }}
+          path: apps/android/app/build/generated/rust-libraries/mobile-release/
+          if-no-files-found: error
+
+  test:
+    name: River Pilot Android tests (advisory)
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 30
+    outputs:
+      release: ${{ steps.release.outputs.release }}
+    concurrency:
+      group: river-pilot-android-test-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      # A dispatch releases only when asked, and from main; otherwise only a
+      # push of a release-* tag does (scripts/release-mode.sh).
+      - name: Decide whether to release
+        id: release
+        env:
+          EVENT: ${{ github.event_name }}
+          RELEASE: ${{ inputs.release }}
+        run: |
+          release=$(scripts/release-mode.sh android "$EVENT" "$GITHUB_REF" "${RELEASE:-false}")
+          echo "Release: $release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+
+      # The kit's tests load the native library built for this computer: no Android target or NDK.
+      - name: Rust toolchain
+        run: rustup show active-toolchain
+
+      # The binding's generator, in the workspace's target folder, and the native
+      # library built for this computer, which the kit's tests load, in the
+      # kit's: restored on every run, and saved only by a run on main, as the
+      # other Cargo caches are.
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-android
+          workspaces: |
+            . -> target
+            . -> apps/android/kit/build/rust-host
+          save-if: ${{ env.CACHE_SAVE == 'true' }}
+
+      - name: Test and lint
+        run: apps/android/scripts/android-test.sh checks
+
+      # The binding generated from the native library built for this computer, which the apk job
+      # compiles against instead of building that library again.
+      - name: Upload the Kotlin binding
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: river-pilot-android-kotlin-binding
+          path: apps/android/kit/build/generated/uniffi/
+          if-no-files-found: error
+
+      # Reports formatting even when a test failed; it never fails the job.
+      - name: Check Kotlin formatting (advisory)
+        if: always()
+        continue-on-error: true
+        working-directory: apps/android
+        run: ./gradlew --console=plain checkKotlinFormat
+
+      - name: Upload reports
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: river-pilot-android-reports
+          path: |
+            apps/android/kit/build/reports/tests
+            apps/android/app/build/reports/tests
+            apps/android/app/build/reports/lint-results-*
+          if-no-files-found: ignore
+
+  apk:
+    name: River Pilot Android release APK check (advisory)
+    needs: [test, native]
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 30
+    concurrency:
+      group: river-pilot-android-apk-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+
+      # Packaging takes the libraries as the native jobs built them, so it needs
+      # no NDK; the release APK's notices read the workspace's crates (cargo
+      # metadata, no build) with the pinned cargo-about.
+      - name: Rust toolchain
+        run: rustup show active-toolchain
+
+      - uses: ./.github/actions/cargo-about
+
+      - name: Download the native libraries
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: river-pilot-mobile-ffi-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/rust-libraries
+
+      - name: Download the Kotlin binding
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-pilot-android-kotlin-binding
+          path: ${{ runner.temp }}/kotlin-binding
+
+      - name: Build and check the release APK
+        env:
+          RIVER_PILOT_RUST_LIBRARIES: ${{ runner.temp }}/rust-libraries
+          RIVER_PILOT_KOTLIN_BINDING: ${{ runner.temp }}/kotlin-binding
+        run: apps/android/scripts/android-test.sh apks
+
+  release:
+    name: River Pilot Android release APK (advisory)
+    # The release key signs reviewed code only.
+    if: needs.test.outputs.release == 'release'
+    needs: [test, apk]
+    # The signing secrets live in the `mobile-release` environment
+    # (docs/releasing.md).
+    environment: mobile-release
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    concurrency:
+      group: river-pilot-android-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
+
+      - uses: ./.github/actions/android-native-library
+
+      - name: Check the signing secrets
+        id: secrets
+        env:
+          RIVER_PILOT_ANDROID_KEYSTORE_BASE64: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_BASE64 }}
+          RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD }}
+          RIVER_PILOT_ANDROID_KEY_ALIAS: ${{ secrets.RIVER_PILOT_ANDROID_KEY_ALIAS }}
+          RIVER_PILOT_ANDROID_KEY_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=()
+          for name in RIVER_PILOT_ANDROID_KEYSTORE_BASE64 RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD RIVER_PILOT_ANDROID_KEY_ALIAS RIVER_PILOT_ANDROID_KEY_PASSWORD; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::notice title=Android release skipped::Missing secrets: ${missing[*]}. apps/android/README.md says how to create them."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Decode the signing keystore
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          RIVER_PILOT_ANDROID_KEYSTORE_BASE64: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          keystore="$RUNNER_TEMP/river-pilot-android-release.jks"
+          printf '%s' "$RIVER_PILOT_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          echo "RIVER_PILOT_ANDROID_KEYSTORE_PATH=$keystore" >> "$GITHUB_ENV"
+
+      # The run number only rises, and Android installs an update only over a lower version code.
+      - name: Build and sign
+        id: build
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD }}
+          RIVER_PILOT_ANDROID_KEY_ALIAS: ${{ secrets.RIVER_PILOT_ANDROID_KEY_ALIAS }}
+          RIVER_PILOT_ANDROID_KEY_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          apps/android/scripts/android-release.sh "$GITHUB_RUN_NUMBER" | tee "$RUNNER_TEMP/release.log"
+          grep -E '^(apk|version_code|sha256|certificate_sha256)=' "$RUNNER_TEMP/release.log" >> "$GITHUB_OUTPUT"
+
+      - name: Remove the signing keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/river-pilot-android-release.jks"
+
+      - name: Publish
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK: ${{ steps.build.outputs.apk }}
+          VERSION_CODE: ${{ steps.build.outputs.version_code }}
+          APK_SHA256: ${{ steps.build.outputs.sha256 }}
+          CERTIFICATE_SHA256: ${{ steps.build.outputs.certificate_sha256 }}
+          ANDROID_CHECKSUMS_OUT: ${{ runner.temp }}/android-SHA256SUMS
+        run: |
+          set -euo pipefail
+          apps/android/scripts/android-publish.sh "$APK" "$VERSION_CODE" "$APK_SHA256" "$CERTIFICATE_SHA256" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Attest build provenance
+        if: steps.secrets.outputs.ready == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/android-SHA256SUMS

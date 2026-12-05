@@ -1,0 +1,27 @@
+# Anthropic's API with your own key.
+id = "anthropic"
+name = "Anthropic"
+description = "Claude through Anthropic's API, with your API key."
+connect = "key"
+keyUrl = "https://console.anthropic.com/settings/keys"
+default = true
+order = 30
+# Its logo in Settings, from Simple Icons (https://simpleicons.org).
+# SPDX-SnippetBegin
+# SPDX-SnippetCopyrightText: Simple Icons contributors
+# SPDX-License-Identifier: CC0-1.0
+icon = "M17.3041 3.541h-3.6718l6.696 16.918H24Zm-10.6082 0L0 20.459h3.7442l1.3693-3.5527h7.0052l1.3693 3.5528h3.7442L10.5363 3.5409Zm-.3712 10.2232 2.2914-5.9456 2.2914 5.9456Z"
+# SPDX-SnippetEnd
+recommendedModel = "claude-opus-5-5"
+
+[[providers]]
+id = "anthropic"
+name = "Anthropic"
+api = "messages"
+baseUrl = "https://api.anthropic.com/v1"
+auth = "x-api-key"
+credential = "env:ANTHROPIC_API_KEY"
+
+[providers.dialect]
+hostedSearch = true
+efforts = ["low", "medium", "high", "xhigh"]

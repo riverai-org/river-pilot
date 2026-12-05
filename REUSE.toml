@@ -1,0 +1,241 @@
+version = 1
+
+# Copyright and licensing for every file in this repository, per the REUSE
+# specification (https://reuse.software/spec-3.3/); `reuse lint` checks it in
+# CI. No file carries its own license header: the first annotation covers the
+# whole tree as River Pilot's own, under the Apache License 2.0, and the ones after
+# it, which take precedence over it, name each file that is someone else's
+# work. A file added from elsewhere gets its own annotation here, with its
+# real copyright holder and license, and that license's text in `LICENSES/`.
+
+# River Pilot's own files. The text of a file is not read for licensing
+# information, so a string that looks like a notice (for example in NOTICE)
+# cannot add a holder.
+[[annotations]]
+path = "**"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
+SPDX-License-Identifier = "Apache-2.0"
+
+# River Pilot's own, except icons in them that are marked as snippets in the file
+# itself, each with its holder and license: the GitHub mark, which is the
+# `mark-github` Octicon (https://github.com/primer/octicons, MIT) as Bootstrap
+# Icons (https://github.com/twbs/icons, MIT) writes it, and icons that are, or
+# are drawn after, Feather's (https://github.com/feathericons/feather, MIT).
+[[annotations]]
+path = [
+    "apps/desktop/src/QuestionCard.tsx",
+    "apps/desktop/src/StatusBar.tsx",
+    "apps/desktop/src/ThreadChat.tsx",
+    "apps/desktop/src/ThreadPullRequests.tsx",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
+SPDX-License-Identifier = "Apache-2.0"
+
+# River Pilot's own, except the two marks Import sessions shows beside a session to
+# say which tool it came from, marked as snippets in the file itself with
+# their holders and licenses, as the presets they are copied from record them:
+# Claude's from Simple Icons (https://simpleicons.org, CC0-1.0) and OpenAI's
+# from Lobe Icons (https://github.com/lobehub/lobe-icons, MIT). Each is its
+# owner's trademark.
+[[annotations]]
+path = "apps/desktop/src/ToolMark.tsx"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
+SPDX-License-Identifier = "Apache-2.0"
+
+# River Pilot's own, except the logo each preset shows in Settings, marked as a
+# snippet in the file itself with its holder and license. Each logo is its
+# owner's trademark, shown only to say which provider an entry is. The icons
+# come from Simple Icons (https://simpleicons.org, CC0-1.0) and Lobe Icons
+# (https://github.com/lobehub/lobe-icons, MIT, as NOTICE says), and the marks
+# of Groq, Fireworks AI and River Pilot's publisher from their owners' own sites,
+# under no license (LicenseRef-Provider-Mark).
+[[annotations]]
+path = "crates/core/presets/*.toml"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
+SPDX-License-Identifier = "Apache-2.0"
+
+# River Pilot's own README download buttons, except the single-colour platform
+# marks inside them, marked as snippets in each SVG from Simple Icons
+# (https://simpleicons.org, CC0-1.0: `apple`, `linux`, and `windows11` from
+# v11.15.0). Platform logos are trademarks of their respective owners, used to
+# indicate platform compatibility.
+[[annotations]]
+path = "docs/assets/download-*.svg"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
+SPDX-License-Identifier = "Apache-2.0"
+
+# Two of the Android app's icons are Lucide's (https://lucide.dev), as
+# icons-lucide-android 2.2.1 draws them: `square-pen` (New message) and
+# `messages-square` (Threads), each saying so in its first line. Lucide's
+# license ships with the app as assets/licenses/lucide.txt, as NOTICE says.
+[[annotations]]
+path = [
+    "apps/android/app/src/main/res/drawable/ic_new_message.xml",
+    "apps/android/app/src/main/res/drawable/ic_threads.xml",
+    "apps/android/app/src/main/assets/licenses/lucide.txt",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2026 Lucide Icons and Contributors"
+SPDX-License-Identifier = "ISC"
+
+# River Pilot's own, except code ported from idb (https://github.com/facebook/idb),
+# marked as snippets in the file itself with its holder, Meta Platforms, Inc.
+# and affiliates, and its license, MIT, as NOTICE says: the iOS simulator's
+# HID wire format and key and button tables, its XPC connection, and its
+# display discovery and screen callback registration.
+[[annotations]]
+path = [
+    "crates/core/src/simulator/hid.rs",
+    "crates/core/src/simulator/macos/screen.rs",
+    "crates/core/src/simulator/macos/xpc.rs",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
+SPDX-License-Identifier = "Apache-2.0"
+
+# A patch to Mermaid (https://github.com/mermaid-js/mermaid): Mermaid's code
+# with a one-line change, under Mermaid's license, as NOTICE says.
+[[annotations]]
+path = "apps/desktop/patches/mermaid@12.1.0.patch"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2014 - 2022 Knut Sveidqvist"
+SPDX-License-Identifier = "MIT"
+
+# The Gradle wrapper, as Gradle writes it. The scripts carry Gradle's own
+# notice and license, which are read from them; the jar is Gradle's.
+[[annotations]]
+path = [
+    "apps/android/gradlew",
+    "apps/android/gradlew.bat",
+    "apps/android/gradle/wrapper/gradle-wrapper.jar",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "The original author or authors of Gradle"
+SPDX-License-Identifier = "Apache-2.0"
+
+# Files a tool writes: dependency lock files and Gradle's generated
+# properties. They hold no creative expression, so, as the REUSE FAQ
+# suggests for such files, they name no copyright holder and are CC0-1.0.
+[[annotations]]
+path = [
+    "**/Cargo.lock",
+    "**/pnpm-lock.yaml",
+    "**/Gemfile.lock",
+    "**/Package.resolved",
+    "apps/android/gradle/gradle-daemon-jvm.properties",
+    "apps/android/gradle/wrapper/gradle-wrapper.properties",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "NONE"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Upstream license and notice files that scripts/third-party-notices.py ships
+# in the notices of each build, kept verbatim so that a build reads none of
+# them from the network. scripts/notices-upstream/index.json, River Pilot's own,
+# names the URL each was taken from and its SHA-256. Each is its holder's,
+# under its own terms; a license's standard text is its steward's.
+[[annotations]]
+path = "scripts/notices-upstream/JetBrains-kotlin-threetenbp_license.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2007-present, Stephen Colebourne & Michael Nascimento Santos"
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "scripts/notices-upstream/Kotlin-kotlinx.coroutines-NOTICE.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright 2016-2024 JetBrains s.r.o and contributors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "scripts/notices-upstream/Kotlin-kotlinx.serialization-NOTICE.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright 2017-2019 JetBrains s.r.o and respective authors and developers"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "scripts/notices-upstream/OpenByteDev-dlopen2-LICENSE"
+precedence = "override"
+SPDX-FileCopyrightText = [
+    "Copyright (c) 2017 Szymon Wieloch",
+    "Copyright (C) 2019 Ahmed Masud",
+    "Copyright (C) 2022 OpenByte",
+]
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "scripts/notices-upstream/dropbox-rust-alloc-no-stdlib-LICENSE"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2016 Dropbox, Inc."
+SPDX-License-Identifier = "BSD-3-Clause"
+
+[[annotations]]
+path = "scripts/notices-upstream/remarkjs-remark-math-license"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2017 Junyoung Choi"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "scripts/notices-upstream/robinst-autolink-java-LICENSE"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2015 Robin Stocker"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = [
+    "scripts/notices-upstream/spdx-license-list-data-Apache-2.0.txt",
+    "scripts/notices-upstream/swiftlang-swift-markdown-LICENSE.txt",
+    "scripts/notices-upstream/tauri-apps-plugins-workspace-LICENSE_APACHE-2.0",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "The Apache Software Foundation"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "scripts/notices-upstream/spdx-license-list-data-MPL-2.0.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "Mozilla Foundation"
+SPDX-License-Identifier = "MPL-2.0"
+
+[[annotations]]
+path = [
+    "scripts/notices-upstream/spdx-license-list-data-Unicode-3.0.txt",
+    "scripts/notices-upstream/swiftlang-swift-cmark-CaseFolding.txt",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright © 1991-2023 Unicode, Inc."
+SPDX-License-Identifier = "Unicode-3.0"
+
+[[annotations]]
+path = "scripts/notices-upstream/swiftlang-swift-cmark-COPYING"
+precedence = "override"
+SPDX-FileCopyrightText = [
+    "Copyright (c) 2014, John MacFarlane",
+    "Copyright (C) 2012 Vicent Martí",
+    "(C) 2012 Github, Inc.",
+    "(C) 2009 Public Software Group e. V., Berlin, Germany",
+    "Copyright (c) 2013 Karl Dubost",
+]
+SPDX-License-Identifier = "BSD-2-Clause AND MIT"
+
+[[annotations]]
+path = "scripts/notices-upstream/swiftlang-swift-markdown-NOTICE.txt"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2021 Apple Inc. and the Swift project authors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "scripts/notices-upstream/tauri-apps-plugins-workspace-LICENSE_MIT"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2017 - Present Tauri Apps Contributors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = "scripts/notices-upstream/wravery-webview2-rs-LICENSE"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright (c) 2021 Bill Avery"
+SPDX-License-Identifier = "MIT"

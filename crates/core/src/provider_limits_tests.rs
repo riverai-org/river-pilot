@@ -1,0 +1,396 @@
+//! A provider's usage limits (`crate::provider_limits`) against the first-run
+//! preset's local stand-in service (`first_run_tests`): percentage-only
+//! rolling windows read with the account's OAuth session, strict sanitization
+//! against malformed or dollar-containing payloads, empty/404 clearing,
+//! transient error tracking, and local-user-only access.
+
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use crate::{
+    app::{Core, Events, Install, NoopPlatform, State},
+    config::Config,
+    first_run_tests::{Stand, sign_in_with, signed_in_as, stand},
+    provider_limits::{ProviderLimitSnapshot, ProviderLimits, UsageLimitWindow, read_all_in},
+    store::Store,
+};
+
+struct Silent;
+
+impl Events for Silent {
+    fn emit(&self, _: &str, _: Value) -> Result<()> {
+        Ok(())
+    }
+}
+
+async fn core_with_preset(stand: &Stand, root: &Path, sign_in: bool) -> Core {
+    if sign_in {
+        signed_in_as(stand, root, &stand.preset.sign_in).await;
+    }
+    let config = Config {
+        providers: stand.preset.providers.clone(),
+        sign_ins: BTreeMap::from([(
+            stand.preset.sign_in.clone(),
+            stand.preset.oauth.clone().unwrap(),
+        )]),
+        ..Config::default()
+    };
+    let install = Install {
+        root: root.into(),
+        resource_dir: root.into(),
+        system_config_dir: root.into(),
+        version: "test".into(),
+    };
+    let state = Arc::new(State::new(install, Store::open(root).unwrap(), config, None).unwrap());
+    Core::new(state, Arc::new(Silent), Arc::new(NoopPlatform))
+}
+
+#[tokio::test]
+async fn signed_out_account_lists_configured_account_without_network_calls() {
+    let root = tempfile::tempdir().unwrap();
+    let stand = stand().await;
+    let presets = [stand.preset.clone()];
+    let core = core_with_preset(&stand, root.path(), false).await;
+
+    let read = read_all_in(&core, &presets).await;
+    assert_eq!(
+        read,
+        ProviderLimits {
+            accounts: vec![stand.preset.sign_in.clone()],
+            limits: Vec::new(),
+            transient: BTreeMap::new(),
+        }
+    );
+    assert!(stand.service.lock().hits.is_empty());
+}
+
+#[tokio::test]
+async fn reads_percentage_windows_normalizes_timestamps_and_refreshes_expired_token() {
+    let root = tempfile::tempdir().unwrap();
+    let stand = stand().await;
+    let presets = [stand.preset.clone()];
+    let core = core_with_preset(&stand, root.path(), true).await;
+    let account = stand.preset.sign_in.clone();
+
+    stand.service.lock().limits = Some(json!({
+        "windows": [
+            {
+                "id": "five_hour",
+                "label": "5-hour",
+                "used_percent": 28,
+                "remaining_percent": 72,
+                "resets_at": "2026-12-03T21:45:00+00:00",
+                "window_seconds": 18_000,
+            },
+            {
+                "id": "seven_day",
+                "label": "Weekly",
+                "used_percent": 16,
+                "remaining_percent": 84,
+                "resets_at": "2026-12-07T14:00:00Z",
+                "window_seconds": 604_800,
+            }
+        ],
+        "checked_at": "2026-12-03T18:30:00+00:00",
+    }));
+
+    // Expire the current access token on the service side so `json_at` must
+    // refresh via the bound OAuth session and retry once transparently.
+    stand.service.lock().issued += 1;
+
+    let read = read_all_in(&core, &presets).await;
+    assert_eq!(read.accounts, vec![account.clone()]);
+    assert!(read.transient.is_empty());
+    assert_eq!(
+        read.limits,
+        vec![ProviderLimitSnapshot {
+            account: account.clone(),
+            name: stand.preset.name.clone(),
+            sign_in: core.state.sign_ins.get(&account).unwrap().epoch(),
+            windows: vec![
+                UsageLimitWindow {
+                    id: "five_hour".into(),
+                    label: "5-hour".into(),
+                    used_percent: 28,
+                    remaining_percent: 72,
+                    resets_at: Some("2026-12-03T21:45:00Z".into()),
+                    window_seconds: Some(18_000),
+                },
+                UsageLimitWindow {
+                    id: "seven_day".into(),
+                    label: "Weekly".into(),
+                    used_percent: 16,
+                    remaining_percent: 84,
+                    resets_at: Some("2026-12-07T14:00:00Z".into()),
+                    window_seconds: Some(604_800),
+                },
+            ],
+            checked_at: Some("2026-12-03T18:30:00Z".into()),
+        }]
+    );
+    // Serialized wire JSON to the desktop uses camelCase and zero dollar fields.
+    let serialized = serde_json::to_string(&read).unwrap();
+    assert!(
+        serialized.contains("\"remainingPercent\":72"),
+        "{serialized}"
+    );
+    assert!(!serialized.contains("_usd"), "{serialized}");
+    assert!(!serialized.contains('$'), "{serialized}");
+}
+
+#[tokio::test]
+async fn empty_windows_and_404_are_authoritatively_empty_while_503_and_malformed_are_transient() {
+    let root = tempfile::tempdir().unwrap();
+    let stand = stand().await;
+    let presets = [stand.preset.clone()];
+    let core = core_with_preset(&stand, root.path(), true).await;
+    let account = stand.preset.sign_in.clone();
+    let sign_in = core.state.sign_ins.get(&account).unwrap().epoch();
+
+    // 1. Staff / unmetered / paused service response (`200 {"windows": []}`):
+    //    neither in `limits` nor in `transient`, so the UI clears cleanly.
+    stand.service.lock().limits = Some(json!({"windows": []}));
+    let empty = read_all_in(&core, &presets).await;
+    assert!(empty.limits.is_empty());
+    assert!(empty.transient.is_empty());
+
+    // 2. Older service without the limits route (`404`): authoritatively empty.
+    stand.service.lock().limits = None;
+    let not_found = read_all_in(&core, &presets).await;
+    assert!(not_found.limits.is_empty());
+    assert!(not_found.transient.is_empty());
+
+    // 3. Transient upstream 503: marked in `transient` with current sign-in epoch.
+    stand.service.lock().limits_answer = Some((
+        503,
+        Vec::new(),
+        json!({"error": {"code": "unavailable", "message": "retry", "retryable": true}}),
+    ));
+    let busy = read_all_in(&core, &presets).await;
+    assert!(busy.limits.is_empty());
+    assert_eq!(busy.transient.get(&account), Some(&sign_in));
+    stand.service.lock().limits_answer = None;
+
+    // 4. Malformed payloads (dollar sign in label, sum != 100, >8 windows,
+    //    duplicate window IDs, invalid timestamp, non-positive window_seconds)
+    //    are rejected safely.
+    let nine_windows: Vec<Value> = (0..9)
+        .map(|i| {
+            json!({
+                "id": format!("w{i}"),
+                "label": format!("Window {i}"),
+                "used_percent": 10,
+                "remaining_percent": 90,
+            })
+        })
+        .collect();
+    for bad in [
+        json!({"windows": [{"id": "five_hour", "label": "$20 limit", "used_percent": 50, "remaining_percent": 50}]}),
+        json!({"windows": [{"id": "five_hour", "label": "5-hour", "used_percent": 40, "remaining_percent": 50}]}),
+        json!({"windows": [{"id": "five_hour", "label": "5-hour", "used_percent": 50, "remaining_percent": 50, "resets_at": "not-a-date"}]}),
+        json!({"windows": [{"id": "five_hour", "label": "5-hour", "used_percent": 50, "remaining_percent": 50, "window_seconds": 0}]}),
+        json!({"windows": [
+            {"id": "five_hour", "label": "5-hour", "used_percent": 10, "remaining_percent": 90},
+            {"id": "five_hour", "label": "5-hour dup", "used_percent": 20, "remaining_percent": 80},
+        ]}),
+        json!({"windows": nine_windows}),
+    ] {
+        stand.service.lock().limits = Some(bad.clone());
+        let rejected = read_all_in(&core, &presets).await;
+        assert!(rejected.limits.is_empty(), "{bad}");
+        assert_eq!(rejected.transient.get(&account), Some(&sign_in), "{bad}");
+    }
+
+    // 5. Signing out and signing back in raises the sign-in epoch returned with fresh readings.
+    let session = core.state.sign_ins.get(&account).unwrap();
+    session.sign_out().await.unwrap();
+    sign_in_with(&stand, &session).await;
+    let next_epoch = session.epoch();
+    assert!(next_epoch > sign_in);
+    stand.service.lock().limits = Some(json!({
+        "windows": [{
+            "id": "five_hour",
+            "label": "5-hour",
+            "used_percent": 10,
+            "remaining_percent": 90,
+            "resets_at": "2026-12-03T22:00:00Z",
+            "window_seconds": 18_000,
+        }]
+    }));
+    let after_re_sign_in = read_all_in(&core, &presets).await;
+    assert_eq!(after_re_sign_in.limits.len(), 1);
+    assert_eq!(after_re_sign_in.limits[0].sign_in, next_epoch);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_this_computers_user_may_read_provider_limits() -> Result<()> {
+    use crate::{
+        action::Actor,
+        session::{Request, handle},
+    };
+    let (_root, core) = crate::session_tests::core()?;
+    let ask = Request::Backend {
+        method: "provider_limits".into(),
+        params: json!({}),
+    };
+    for actor in [
+        Actor::RemoteControl,
+        Actor::Peer("hub".into()),
+        Actor::Agent("thread".into()),
+    ] {
+        let refused = handle(&core, actor, ask.clone()).await.unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("Only this computer's user"),
+            "{refused:#}"
+        );
+    }
+    assert_eq!(
+        handle(&core, Actor::User, ask).await?,
+        json!({"accounts": [], "limits": []})
+    );
+    Ok(())
+}
+
+#[test]
+fn preset_validation_rejects_non_https_or_non_oauth_limits_url() {
+    let valid = r#"
+id = "example"
+name = "Example"
+description = "Example sign-in provider"
+connect = "sign-in"
+signIn = "example"
+[oauth]
+name = "Example"
+issuer = "https://example.test"
+clientId = "example"
+[limits]
+url = "https://example.test/v1/limits"
+[[providers]]
+id = "example"
+name = "Example"
+api = "responses"
+baseUrl = "https://example.test/v1"
+auth = "bearer"
+credential = "session:example"
+"#;
+    assert!(crate::provider::parse_and_merge_presets(&[("example", valid)], &[]).is_ok());
+
+    let api_key_preset = r#"
+id = "example"
+name = "Example"
+description = "Example API-key provider"
+connect = "key"
+[limits]
+url = "https://example.test/v1/limits"
+[[providers]]
+id = "example"
+name = "Example"
+api = "responses"
+baseUrl = "https://example.test/v1"
+auth = "bearer"
+credential = "token:example"
+"#;
+    let err = format!(
+        "{:#}",
+        crate::provider::parse_and_merge_presets(&[("example", api_key_preset)], &[]).unwrap_err()
+    );
+    assert!(
+        err.contains("only a preset that signs in through [oauth] reports usage limits"),
+        "{err}"
+    );
+
+    let http_url = valid.replace(
+        "url = \"https://example.test/v1/limits\"",
+        "url = \"http://example.test/v1/limits\"",
+    );
+    let err = format!(
+        "{:#}",
+        crate::provider::parse_and_merge_presets(&[("example", &http_url)], &[]).unwrap_err()
+    );
+    assert!(err.contains("limits.url must be https"), "{err}");
+
+    // The built-in first-run preset parses cleanly and declares an https limits URL.
+    let first_run = crate::provider::presets()
+        .iter()
+        .find(|preset| preset.first_run)
+        .expect("first-run preset exists");
+    let limits = first_run
+        .limits
+        .as_ref()
+        .expect("first-run preset declares [limits]");
+    assert!(limits.url.starts_with("https://"));
+}
+
+#[tokio::test]
+async fn sign_in_configure_reconfigure_retire_and_revive_emits_metadata_without_deadlocking() {
+    use parking_lot::Mutex;
+
+    struct Recording(Mutex<Vec<(String, Value)>>);
+    impl Events for Recording {
+        fn emit(&self, name: &str, payload: Value) -> Result<()> {
+            self.0.lock().push((name.to_owned(), payload));
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let stand = stand().await;
+    let account = stand.preset.sign_in.clone();
+    let oauth = stand.preset.oauth.clone().unwrap();
+    signed_in_as(&stand, root.path(), &account).await;
+
+    let config = Config {
+        providers: stand.preset.providers.clone(),
+        sign_ins: BTreeMap::from([(account.clone(), oauth.clone())]),
+        ..Config::default()
+    };
+    let install = Install {
+        root: root.path().into(),
+        resource_dir: root.path().into(),
+        system_config_dir: root.path().into(),
+        version: "test".into(),
+    };
+    let events = Arc::new(Recording(Mutex::new(Vec::new())));
+    let state =
+        Arc::new(State::new(install, Store::open(root.path()).unwrap(), config, None).unwrap());
+    let core = Core::new(state, events.clone(), Arc::new(NoopPlatform));
+
+    // 1. Reconfigure (rename label): must not deadlock and stays ready at same epoch.
+    let mut renamed = oauth.clone();
+    renamed.name = "Renamed".into();
+    core.state
+        .sign_ins
+        .configure(&BTreeMap::from([(account.clone(), renamed)]));
+
+    // 2. Retire (remove from config): must not deadlock, increments epoch, reports ready: false.
+    core.state.sign_ins.configure(&BTreeMap::new());
+
+    // 3. Revive (re-add to config): must not deadlock, increments epoch again, restores ready: true.
+    core.state
+        .sign_ins
+        .configure(&BTreeMap::from([(account.clone(), oauth)]));
+
+    let sign_in_events: Vec<Value> = events
+        .0
+        .lock()
+        .iter()
+        .filter(|(name, _)| name == "river-pilot-sign-in")
+        .map(|(_, payload)| payload.clone())
+        .collect();
+    assert_eq!(sign_in_events.len(), 3, "{sign_in_events:?}");
+    assert_eq!(sign_in_events[0]["account"], account);
+    assert_eq!(sign_in_events[0]["ready"], true);
+    let epoch0 = sign_in_events[0]["signIn"].as_u64().unwrap();
+
+    assert_eq!(sign_in_events[1]["account"], account);
+    assert_eq!(sign_in_events[1]["ready"], false);
+    let epoch1 = sign_in_events[1]["signIn"].as_u64().unwrap();
+    assert!(epoch1 > epoch0, "{sign_in_events:?}");
+
+    assert_eq!(sign_in_events[2]["account"], account);
+    assert_eq!(sign_in_events[2]["ready"], true);
+    let epoch2 = sign_in_events[2]["signIn"].as_u64().unwrap();
+    assert!(epoch2 > epoch1, "{sign_in_events:?}");
+}

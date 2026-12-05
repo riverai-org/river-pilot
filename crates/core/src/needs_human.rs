@@ -1,0 +1,1517 @@
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
+    sync::atomic::Ordering,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, TimeDelta, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    app::Core,
+    model::{Item, Placement, Thread},
+    questions::{AskQuestion, QuestionInput},
+    store::{Store, rows, writable},
+};
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NeedKind {
+    PrApproval,
+    PrFailed,
+    PrBlocked,
+    PrPending,
+    Question,
+    Approval,
+    Decision,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NeedsHuman {
+    pub id: String,
+    pub kind: NeedKind,
+    pub title: String,
+    pub url: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub since: String,
+    #[serde(default)]
+    pub dismissed: bool,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declared_kind: Option<DeclaredKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_on: Option<String>,
+    /// A decision's situation, problem, and proposed fix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// The choice the declaring thread would make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<DecisionPriority>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub legacy: bool,
+    /// The declaring thread is retired; answering restores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<Value>,
+    /// An action's steps, as Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// When an action is due, RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    /// The memory a proposal card is about: it settles with the memory,
+    /// in the Memory tab, not with Done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+pub struct DeclaredNeed {
+    pub kind: DeclaredKind,
+    /// A GitHub pull request URL or `thread:<id>`. `thread:<id>` names the
+    /// thread the item is about: Needs you heads the card with that thread's
+    /// warp and name.
+    #[serde(default)]
+    pub url: String,
+    pub title: String,
+    /// An action card's steps, as Markdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub body: Option<String>,
+    /// When an action card is due, RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub due: Option<String>,
+    /// The memory note this item is about, when it is one's proposal
+    /// (`crate::memory`): the association that settles it, whatever the
+    /// title becomes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+    /// Required for a decision: the question the user can answer inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// Required for a decision: one sentence naming what the user must do or provide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_on: Option<String>,
+    /// For a decision, always: a short paragraph the user can decide from
+    /// without opening the thread: the situation, the problem, and the fix
+    /// you propose. Show what the decision turns on here, as a Markdown
+    /// image or a link, instead of saying where in the thread it is.
+    /// Optional only so callers from before it keep working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// For a decision: the choice you would make. With options, one of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
+    /// For a decision: its priority, p0 (work is stopped) to p3 (can wait indefinitely).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<DecisionPriority>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multiple: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveNeed {
+    /// The ID or exact title of a need declared by this thread.
+    pub need: String,
+}
+
+/// A decision's priority, as an issue tracker ranks them.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionPriority {
+    /// Work is stopped, or harm grows, until the user answers.
+    P0,
+    /// It matters soon: answer it before the rest.
+    P1,
+    /// The ordinary decision.
+    P2,
+    /// It can wait indefinitely.
+    P3,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeclaredKind {
+    Decision,
+    PrApproval,
+    /// A card with steps and a Done button. No tool posts one; a memory
+    /// proposal is one.
+    #[schemars(skip)]
+    Action,
+}
+
+/// Refuses a need a thread may not declare: an action card. What only the
+/// user can do is asked as a decision, so it is answered where every other
+/// question is.
+pub fn ensure_declarable(need: &DeclaredNeed) -> Result<()> {
+    ensure!(
+        need.kind != DeclaredKind::Action,
+        "Needs you takes kind=decision or kind=pr_approval, not kind=action. For something only the user can do, post a decision: a question the user answers once it is done, with the steps in its context."
+    );
+    Ok(())
+}
+
+/// A short digest of an action's declaration, its version on the board.
+fn declaration_version(need: &DeclaredNeed) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(serde_json::to_string(need).unwrap_or_default().as_bytes());
+    hex::encode(digest)[..16].to_owned()
+}
+
+/// The resolution recorded when the user marks an action done.
+pub const USER_COMPLETED: &str = "done by the user";
+
+/// The resolution of a proposal card its memory's decision withdrew.
+const PROPOSAL_SETTLED: &str = "memory proposal settled";
+
+/// The memory a resolved card was about, as an indexed expression.
+const PROPOSAL_OF: &str = "json_extract(body,'$.proposalOf')";
+
+/// A memory proposal card's footer naming its memory, for a build from
+/// before the declaration's `memory` field, which keeps the body through a
+/// board update: a reserved, language-independent comment no renderer
+/// shows and no prose contains, recognized only whole, with a canonical id.
+pub fn memory_card_footer(memory: &str) -> String {
+    format!("<!-- river-pilot-memory-proposal:{memory} -->")
+}
+
+/// The memory a proposal card is about, as SQL over `body`: the
+/// declaration's `memory` field, or — written by a build without that field
+/// — the id in the reserved footer that ends the body of an action card
+/// with a `thread:` link (trailing whitespace aside), read from the end,
+/// where it is validated. Only
+/// that card shape, only a well-formed footer: an action's own https link,
+/// or a body someone wrote, is never read for one.
+const MEMORY_OF_CARD: &str = "COALESCE(json_extract(body,'$.declaration.memory'), CASE WHEN json_extract(body,'$.declaration.kind')='action' AND json_extract(body,'$.declaration.url') LIKE 'thread:%' AND rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' ') GLOB '*<!-- river-pilot-memory-proposal:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] -->' THEN substr(rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' '), -40, 36) END)";
+/// The same, for `human_decisions d`.
+const MEMORY_OF_CARD_D: &str = "COALESCE(json_extract(d.body,'$.declaration.memory'), CASE WHEN json_extract(d.body,'$.declaration.kind')='action' AND json_extract(d.body,'$.declaration.url') LIKE 'thread:%' AND rtrim(json_extract(d.body,'$.declaration.body'),char(9)||char(10)||char(13)||' ') GLOB '*<!-- river-pilot-memory-proposal:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] -->' THEN substr(rtrim(json_extract(d.body,'$.declaration.body'),char(9)||char(10)||char(13)||' '), -40, 36) END)";
+
+impl DeclaredNeed {
+    pub fn validate(&self) -> Result<()> {
+        // Judged as shown: the window leaves citation markers out.
+        let shown = crate::hosted_search::stripped;
+        ensure!(
+            !shown(&self.title).trim().is_empty(),
+            "Needs-you title must not be empty"
+        );
+        if self.kind == DeclaredKind::Action {
+            ensure!(
+                self.url.is_empty()
+                    || self.url.starts_with("thread:")
+                    || self.url.starts_with("https://"),
+                "An action's URL must be a thread:<id> link or an https:// link"
+            );
+            if let Some(due) = &self.due {
+                DateTime::parse_from_rfc3339(due)
+                    .with_context(|| format!("An action's due time must be RFC 3339: {due:?}"))?;
+            }
+            return Ok(());
+        }
+        ensure!(
+            self.url.starts_with("thread:") || crate::pr::parse_url(&self.url).is_ok(),
+            "Needs-you URL must be a thread:<id> link or a full GitHub pull request URL"
+        );
+        if matches!(self.kind, DeclaredKind::PrApproval) {
+            crate::pr::parse_url(&self.url)?;
+        } else {
+            ensure!(
+                self.blocked_on
+                    .as_ref()
+                    .is_some_and(|value| !shown(value).trim().is_empty()),
+                "A decision requires blocked_on: what must the user do or provide?"
+            );
+            if let Some(recommendation) = &self.recommendation
+                && !self.options.is_empty()
+            {
+                ensure!(
+                    self.options.contains(recommendation),
+                    "A decision's recommendation must be one of its options"
+                );
+            }
+            self.question_input()?.validate()?;
+        }
+        Ok(())
+    }
+
+    fn question_input(&self) -> Result<QuestionInput> {
+        Ok(QuestionInput {
+            question: self
+                .question
+                .clone()
+                .context("A decision requires a question the user can answer")?,
+            options: self.options.clone(),
+            multiple: self.multiple,
+            blocked_on: None,
+            about: None,
+            context: None,
+            recommendation: None,
+            priority: None,
+        })
+    }
+}
+
+/// Spans several background PR refresh cycles, so one late cycle does not hide a ready PR.
+const OBSERVATION_LIFETIME: TimeDelta = TimeDelta::minutes(10);
+
+/// How long after its last read the background refresh reads a PR again.
+pub(crate) const REFRESH_INTERVAL: TimeDelta = TimeDelta::seconds(60);
+
+/// GitHub reports `mergeable: UNKNOWN` until a read asks it to compute
+/// mergeability, and answers a later read; so a PR still UNKNOWN is read
+/// again this soon, for `UNKNOWN_RETRY_WINDOW` after its first UNKNOWN read.
+pub(crate) const UNKNOWN_RETRY: TimeDelta = TimeDelta::seconds(10);
+pub(crate) const UNKNOWN_RETRY_WINDOW: TimeDelta = TimeDelta::seconds(60);
+
+/// Sets `unknownSince` on a PR GitHub reports open with UNKNOWN
+/// mergeability: when its current run of UNKNOWN reads began, carried from
+/// `previous`, the PR's last observation.
+pub(crate) fn mark_unknown_since(pr: &mut Value, previous: Option<&Value>, now: &str) {
+    let since = (pr["state"] == "OPEN" && pr["mergeable"] == "UNKNOWN").then(|| {
+        previous
+            .filter(|previous| previous["mergeable"] == "UNKNOWN")
+            .and_then(|previous| previous["unknownSince"].as_str())
+            .unwrap_or(now)
+            .to_owned()
+    });
+    if let Some(object) = pr.as_object_mut() {
+        match since {
+            Some(since) => object.insert("unknownSince".to_owned(), json!(since)),
+            None => object.remove("unknownSince"),
+        };
+    }
+}
+
+/// How long after its last read the background refresh reads `pr` again.
+pub(crate) fn refresh_interval(pr: &Value) -> TimeDelta {
+    let computing = pr["unknownSince"]
+        .as_str()
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .is_some_and(|since| Utc::now().signed_duration_since(since) < UNKNOWN_RETRY_WINDOW);
+    if pr["state"] == "OPEN" && pr["mergeable"] == "UNKNOWN" && computing {
+        UNKNOWN_RETRY
+    } else {
+        REFRESH_INTERVAL
+    }
+}
+
+pub(crate) fn pr_kind(pr: &Value) -> Option<(NeedKind, &'static str)> {
+    if pr["state"] != "OPEN" || pr["isDraft"] == true || pr["mergeQueue"]["state"] == "queued" {
+        return None;
+    }
+    if pr["checks"] == "failed" {
+        return Some((NeedKind::PrFailed, "fix checks"));
+    }
+    if !pr["error"].is_null()
+        || pr["lastCheckedAt"]
+            .as_str()
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .is_none_or(|at| Utc::now().signed_duration_since(at) > OBSERVATION_LIFETIME)
+        || pr["checks"] != "passed"
+        || pr["checkDetails"].as_array().is_some_and(|checks| {
+            let required = checks.iter().any(|check| check["required"] == true);
+            checks
+                .iter()
+                .filter(|check| !required || check["required"] == true)
+                .any(|check| matches!(check["state"].as_str(), Some("failed" | "pending")))
+        })
+        || pr["mergeable"] != "MERGEABLE"
+        || (pr["reviewDecision"] == "APPROVED" && pr["mergeStateStatus"] == "BLOCKED")
+        || pr["reviewDecision"] == "CHANGES_REQUESTED"
+        || pr["unresolvedReviews"].as_u64().unwrap_or(0) > 0
+        || matches!(pr["mergeStateStatus"].as_str(), Some("DIRTY" | "DRAFT"))
+        || (pr["mergeStateStatus"] == "BEHIND" && pr["mergeQueueEnabled"] != true)
+    {
+        return None;
+    }
+    let merge = pr["reviewDecision"] == "APPROVED"
+        || (pr["reviewDecision"].as_str().unwrap_or_default().is_empty()
+            && matches!(
+                pr["mergeStateStatus"].as_str(),
+                Some("CLEAN" | "UNSTABLE" | "HAS_HOOKS" | "BEHIND")
+            ));
+    if merge && pr["autoMerge"].is_object() {
+        return None;
+    }
+    Some((
+        NeedKind::PrApproval,
+        if merge { "merge" } else { "approve" },
+    ))
+}
+
+/// The chip a declared PR item shows: what the PR's GitHub state asks for.
+/// A label only; it never hides the item.
+pub(crate) fn pr_label(pr: Option<&Value>) -> &'static str {
+    let Some(pr) = pr else { return "pending" };
+    match pr["state"].as_str() {
+        Some("MERGED") => return "merged",
+        Some("CLOSED") => return "closed",
+        _ => {}
+    }
+    if pr["isDraft"] == true {
+        return "draft";
+    }
+    if pr["mergeQueue"]["state"] == "queued" {
+        return "queued";
+    }
+    match pr_kind(pr) {
+        Some((NeedKind::PrApproval, action)) => return action,
+        Some((NeedKind::PrFailed, _)) => return "checks failed",
+        Some((NeedKind::PrBlocked, _)) => return "changes requested",
+        Some((NeedKind::PrPending, _)) => return "pending",
+        _ => {}
+    }
+    if pr["mergeable"] == "CONFLICTING" || pr["mergeStateStatus"] == "DIRTY" {
+        "conflict"
+    } else if pr["reviewDecision"] == "CHANGES_REQUESTED"
+        || pr["unresolvedReviews"].as_u64().unwrap_or(0) > 0
+    {
+        "changes requested"
+    } else if pr["autoMerge"].is_object() {
+        "armed"
+    } else if pr["mergeStateStatus"] == "BEHIND" && pr["mergeQueueEnabled"] != true {
+        "behind"
+    } else if pr["checks"] == "passed" && pr["mergeStateStatus"] == "BLOCKED" {
+        "blocked"
+    } else {
+        "pending"
+    }
+}
+
+pub(crate) fn pr_url(url: &str) -> Option<String> {
+    let repo = crate::pr::parse_url(url).ok()?;
+    Some(format!(
+        "https://github.com/{}/{}/pull/{}",
+        repo.owner.to_lowercase(),
+        repo.name.to_lowercase(),
+        repo.number
+    ))
+}
+
+impl NeedsHuman {
+    fn dismissal_key(&self) -> (String, String, String) {
+        let kind = if self.declared_kind == Some(DeclaredKind::PrApproval) {
+            "decision".to_owned()
+        } else {
+            json!(self.kind).as_str().unwrap().to_owned()
+        };
+        (kind, self.id.clone(), self.version.clone())
+    }
+}
+
+impl Store {
+    pub(crate) fn needs_schema(conn: &Connection) -> Result<()> {
+        conn.execute_batch(
+            "BEGIN;
+            CREATE INDEX IF NOT EXISTS human_decisions_item ON human_decisions(thread_id,json_extract(body,'$.itemId'));
+            CREATE TABLE IF NOT EXISTS dismissed_needs(kind TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY(kind,id,version));
+            INSERT OR IGNORE INTO dismissed_needs SELECT 'decision',id,'' FROM human_decisions WHERE json_extract(body,'$.dismissedAt') IS NOT NULL;
+            UPDATE human_decisions SET body=json_remove(body,'$.dismissedAt') WHERE json_extract(body,'$.dismissedAt') IS NOT NULL;
+            UPDATE human_decisions AS d SET body=json_set(body,'$.declaredKind',coalesce((
+                SELECT json_extract(n.value,'$.kind') FROM items i, json_each(i.body,'$.needs') n
+                WHERE i.thread_id=d.thread_id AND i.id=json_extract(d.body,'$.itemId')
+                AND json_extract(n.value,'$.url')=json_extract(d.body,'$.url')
+                AND json_extract(n.value,'$.title')=json_extract(d.body,'$.title')
+                ORDER BY n.key LIMIT 1
+            ),'decision')) WHERE json_extract(body,'$.declaredKind') IS NULL;
+            INSERT OR IGNORE INTO dismissed_needs SELECT kind,'pr_approval:' || substr(id,10),version
+                FROM dismissed_needs WHERE kind='decision' AND id IN (
+                    SELECT id FROM human_decisions WHERE json_extract(body,'$.declaredKind')='pr_approval' AND id LIKE 'decision:%');
+            DELETE FROM dismissed_needs WHERE kind='decision' AND id IN (
+                SELECT id FROM human_decisions WHERE json_extract(body,'$.declaredKind')='pr_approval' AND id LIKE 'decision:%');
+            UPDATE human_decisions SET id='pr_approval:' || substr(id,10),body=json_set(body,'$.id','pr_approval:' || substr(id,10))
+                WHERE json_extract(body,'$.declaredKind')='pr_approval' AND id LIKE 'decision:%';
+            CREATE INDEX IF NOT EXISTS human_decisions_pr ON human_decisions(json_extract(body,'$.prUrl'));
+            CREATE TABLE IF NOT EXISTS completed_needs(id TEXT PRIMARY KEY, declaration TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS human_decisions_open ON human_decisions(id) WHERE json_extract(body,'$.resolved') IS NOT 1;
+            CREATE TABLE IF NOT EXISTS memory_dream_read(thread_id TEXT PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS memory_proposal_cards(memory TEXT PRIMARY KEY, need_id TEXT NOT NULL, thread_id TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS memory_proposal_cards_need ON memory_proposal_cards(need_id);
+            CREATE INDEX IF NOT EXISTS human_decisions_proposal_of ON human_decisions(json_extract(body,'$.proposalOf')) WHERE json_extract(body,'$.proposalOf') IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS human_decisions_memory7 ON human_decisions(COALESCE(json_extract(body,'$.declaration.memory'), CASE WHEN json_extract(body,'$.declaration.kind')='action' AND json_extract(body,'$.declaration.url') LIKE 'thread:%' AND rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' ') GLOB '*<!-- river-pilot-memory-proposal:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] -->' THEN substr(rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' '), -40, 36) END));
+            CREATE INDEX IF NOT EXISTS human_decisions_memory_open7 ON human_decisions(COALESCE(json_extract(body,'$.declaration.memory'), CASE WHEN json_extract(body,'$.declaration.kind')='action' AND json_extract(body,'$.declaration.url') LIKE 'thread:%' AND rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' ') GLOB '*<!-- river-pilot-memory-proposal:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] -->' THEN substr(rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' '), -40, 36) END)) WHERE COALESCE(json_extract(body,'$.declaration.memory'), CASE WHEN json_extract(body,'$.declaration.kind')='action' AND json_extract(body,'$.declaration.url') LIKE 'thread:%' AND rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' ') GLOB '*<!-- river-pilot-memory-proposal:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] -->' THEN substr(rtrim(json_extract(body,'$.declaration.body'),char(9)||char(10)||char(13)||' '), -40, 36) END) IS NOT NULL AND json_extract(body,'$.resolved') IS NOT 1;
+            DROP INDEX IF EXISTS human_decisions_memory6;
+            DROP INDEX IF EXISTS human_decisions_memory_open6;
+            DROP INDEX IF EXISTS human_decisions_memory3;
+            DROP INDEX IF EXISTS human_decisions_memory_open3;
+            DROP INDEX IF EXISTS human_decisions_memory4;
+            DROP INDEX IF EXISTS human_decisions_memory_open4;
+            DROP INDEX IF EXISTS human_decisions_memory5;
+            DROP INDEX IF EXISTS human_decisions_memory_open5;
+            DROP INDEX IF EXISTS human_decisions_memory;
+            DROP INDEX IF EXISTS human_decisions_memory_open;
+            DROP INDEX IF EXISTS human_decisions_memory2;
+            DROP INDEX IF EXISTS human_decisions_memory_open2;
+            COMMIT;",
+        )?;
+        for need in rows(
+            conn,
+            "SELECT body FROM human_decisions WHERE json_extract(body,'$.prUrl') IS NULL AND json_extract(body,'$.url') LIKE 'https://github.com/%'",
+            [],
+        )? {
+            if let Some(url) = need["url"].as_str().and_then(pr_url) {
+                conn.execute(
+                    "UPDATE human_decisions SET body=json_set(body,'$.prUrl',?2) WHERE id=?1",
+                    params![need["id"].as_str(), url],
+                )?;
+            }
+        }
+        restore_dropped_decisions(conn)
+    }
+
+    /// Resolves again every open card whose declaration the user marked
+    /// done — a build from before Done, rolled back to, rewrites the row
+    /// and reopens it — so the board, the archive, and every reader see
+    /// it done, not only this listing.
+    pub fn reconcile_completed_needs(&mut self) -> Result<()> {
+        let reopened: Vec<String> = rows(
+            &self.conn,
+            "SELECT json_object('id', d.id) FROM completed_needs c JOIN human_decisions d INDEXED BY human_decisions_open ON d.id=c.id AND json_extract(d.body,'$.resolved') IS NOT 1 WHERE json(c.declaration)=json(json_extract(d.body,'$.declaration'))",
+            [],
+        )?
+        .into_iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
+        for id in reopened {
+            self.resolve_need_id(&id, USER_COMPLETED)?;
+        }
+        Ok(())
+    }
+
+    pub fn needs_human(&self, thread: Option<&str>) -> Result<Vec<NeedsHuman>> {
+        self.reconcile_needs()?;
+        self.listed_needs(thread)
+    }
+
+    /// The needs `needs_human` lists, without first resolving expired ones;
+    /// safe on a read-only connection. Only threads this daemon owns: a
+    /// replica's needs come from its owner's list, merged in by
+    /// `peers::merged_needs`, with the dismissals the owner keeps.
+    pub(crate) fn listed_needs(&self, thread: Option<&str>) -> Result<Vec<NeedsHuman>> {
+        let threads: Vec<Thread> = self
+            .threads()?
+            .into_iter()
+            .filter(|thread| self.owns(thread) && !thread.deleted)
+            .collect();
+        let by_id: HashMap<&str, &Thread> = threads.iter().map(|t| (t.id.as_str(), t)).collect();
+        let family = thread.map(|id| self.family(id)).transpose()?;
+        let includes = |id: &str, via: Option<&str>| {
+            family.as_ref().is_none_or(|family| {
+                family.contains(id) || via.is_some_and(|via| family.contains(via))
+            })
+        };
+        let mut needs = Vec::new();
+        for (kind, sql) in [
+            (
+                NeedKind::Question,
+                "SELECT body FROM items INDEXED BY items_pending_questions WHERE json_extract(body,'$.kind')='question' AND json_extract(body,'$.state')='pending' AND json_extract(body,'$.request.blocking') IS NULL ORDER BY seq",
+            ),
+            (
+                NeedKind::Approval,
+                "SELECT body FROM items INDEXED BY items_pending_approvals WHERE json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending' ORDER BY seq",
+            ),
+        ] {
+            for value in rows(&self.conn, sql, [])? {
+                let item: Item = serde_json::from_value(value)?;
+                if !includes(&item.thread_id, None) {
+                    continue;
+                }
+                let Some(owner) = by_id.get(item.thread_id.as_str()) else {
+                    continue;
+                };
+                let title = item
+                    .request
+                    .as_ref()
+                    .and_then(|q| q.questions.first())
+                    .map(|q| q.question.clone())
+                    .unwrap_or(item.text);
+                needs.push(NeedsHuman {
+                    id: format!("item:{}:{}", item.thread_id, item.id),
+                    kind,
+                    version: item.id.clone(),
+                    dismissed: false,
+                    title,
+                    url: format!("thread:{}", item.thread_id),
+                    thread_id: item.thread_id,
+                    thread_title: owner.title.clone(),
+                    since: item.at.unwrap_or_default(),
+                    item_id: Some(item.id),
+                    action: None,
+                    via: None,
+                    declared_kind: None,
+                    question: None,
+                    blocked_on: None,
+                    context: None,
+                    recommendation: None,
+                    priority: None,
+                    legacy: false,
+                    retired: false,
+                    pr: None,
+                    body: None,
+                    due: None,
+                    memory: None,
+                });
+            }
+        }
+        // A card's memory is derived the way settlement finds it — the
+        // association table, the declaration, or the footer — so a card
+        // declared by a build from before the field is one too.
+        for value in rows(
+            &self.conn,
+            &format!(
+                "SELECT json_set(d.body,'$.memory',COALESCE((SELECT memory FROM memory_proposal_cards c WHERE c.need_id=d.id),{m})) FROM human_decisions d WHERE json_extract(d.body,'$.resolved') IS NOT 1 AND NOT EXISTS (SELECT 1 FROM completed_needs c WHERE c.id=d.id AND json(c.declaration)=json(json_extract(d.body,'$.declaration'))) ORDER BY d.rowid",
+                m = MEMORY_OF_CARD_D
+            ),
+            [],
+        )? {
+            let question_id = value["questionId"].as_str();
+            let mut need: NeedsHuman = serde_json::from_value(value.clone())?;
+            if value["declaredAction"] == true {
+                need.declared_kind = Some(DeclaredKind::Action);
+            }
+            if let Some(question_id) = question_id {
+                need.question = rows(
+                    &self.conn,
+                    "SELECT body FROM items WHERE thread_id=?1 AND id=?2",
+                    params![need.thread_id, question_id],
+                )?
+                .pop();
+            } else {
+                need.legacy = need.declared_kind == Some(DeclaredKind::Decision);
+            }
+            if !includes(&need.thread_id, None) {
+                continue;
+            }
+            let Some(owner) = by_id.get(need.thread_id.as_str()) else {
+                continue;
+            };
+            need.thread_title = owner.title.clone();
+            need.retired = owner.placement == Placement::Retired;
+            if let Some(url) = pr_url(&need.url)
+                && let Some(pr) = rows(
+                    &self.conn,
+                    "SELECT body FROM prs WHERE lower(json_extract(body,'$.url'))=?1 LIMIT 1",
+                    [&url],
+                )?
+                .pop()
+            {
+                need.pr = Some(pr);
+            }
+            if need.declared_kind == Some(DeclaredKind::PrApproval) {
+                need.kind = NeedKind::PrApproval;
+                need.action = Some(pr_label(need.pr.as_ref()).to_owned());
+            }
+            if let Some(mut pr) = need.pr.take() {
+                pr["readyToMerge"] = json!(pr_kind(&pr) == Some((NeedKind::PrApproval, "merge")));
+                need.pr = Some(crate::pr::lean(pr));
+            }
+            needs.push(need);
+        }
+        let dismissed = self
+            .conn
+            .prepare("SELECT kind,id,version FROM dismissed_needs")?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        for need in &mut needs {
+            need.dismissed = dismissed.contains(&need.dismissal_key());
+        }
+        let pr_of = |need: &NeedsHuman| {
+            (need.kind == NeedKind::PrApproval)
+                .then(|| pr_url(&need.url))
+                .flatten()
+        };
+        let active: HashSet<String> = needs
+            .iter()
+            .filter(|need| !need.dismissed)
+            .filter_map(pr_of)
+            .collect();
+        let mut seen = HashSet::new();
+        let mut prs = HashSet::new();
+        needs.retain(|need| {
+            seen.insert(need.id.clone())
+                && pr_of(need).is_none_or(|url| {
+                    (!need.dismissed || !active.contains(&url)) && prs.insert(url)
+                })
+        });
+        needs.sort_by(|a, b| (&a.since, &a.id).cmp(&(&b.since, &b.id)));
+        Ok(needs)
+    }
+
+    /// Declares each need from the `notify_user` item that carried it. With
+    /// `item` `None`, `ask_question` posted the needs: each links to its own
+    /// question item and outlives the current request. Returns each need's
+    /// ID and question ID.
+    pub fn declare_needs(
+        &mut self,
+        thread: &str,
+        item: Option<&str>,
+        needs: &[DeclaredNeed],
+    ) -> Result<Vec<Value>> {
+        self.declare(thread, item, needs, false)
+    }
+
+    /// `declare_needs`, with each decision's question `blocking` when the
+    /// thread waits on its answer.
+    pub(crate) fn declare(
+        &mut self,
+        thread: &str,
+        item: Option<&str>,
+        needs: &[DeclaredNeed],
+        blocking: bool,
+    ) -> Result<Vec<Value>> {
+        self.writable(thread)?;
+        let owner = self.thread(thread)?;
+        let now = self.now()?;
+        for need in needs {
+            need.validate()?;
+        }
+        let mut declarations = Vec::new();
+        for need in needs {
+            let kind = match need.kind {
+                DeclaredKind::Decision => "decision",
+                DeclaredKind::PrApproval => "pr_approval",
+                DeclaredKind::Action => "action",
+            };
+            let id = match &need.question {
+                Some(question) if need.kind == DeclaredKind::Decision => {
+                    format!("decision:{thread}:{question}")
+                }
+                _ => format!("{kind}:{thread}:{}:{}", need.url, need.title),
+            };
+            let normalized = pr_url(&need.url);
+            let terminal_pr = if let Some(url) = &normalized {
+                rows(&self.conn, "SELECT body FROM human_decisions WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.prState') IS NOT NULL ORDER BY json_extract(body,'$.lastCheckedAt') DESC LIMIT 1", [url])?.pop().filter(|latest| matches!(latest["prState"].as_str(), Some("MERGED" | "CLOSED")))
+            } else {
+                None
+            };
+            let question = if need.kind == DeclaredKind::Decision {
+                Some(self.question_item(
+                    thread,
+                    AskQuestion {
+                        questions: vec![need.question_input()?],
+                    },
+                    blocking,
+                )?)
+            } else {
+                None
+            };
+            let entry = NeedsHuman {
+                id: id.clone(),
+                kind: NeedKind::Decision,
+                version: String::new(),
+                dismissed: false,
+                title: need.title.clone(),
+                url: need.url.clone(),
+                thread_id: thread.to_owned(),
+                thread_title: owner.title.clone(),
+                since: now.clone(),
+                item_id: item
+                    .map(str::to_owned)
+                    .or_else(|| question.as_ref().map(|question| question.id.clone())),
+                action: None,
+                via: None,
+                declared_kind: Some(need.kind),
+                question: None,
+                blocked_on: need.blocked_on.clone(),
+                context: need.context.clone(),
+                recommendation: need.recommendation.clone(),
+                priority: need.priority,
+                legacy: false,
+                retired: false,
+                pr: None,
+                body: need.body.clone(),
+                due: need.due.clone(),
+                memory: need.memory.clone(),
+            };
+            let mut entry = json!(entry);
+            if need.kind == DeclaredKind::Action {
+                entry["declaredKind"] = json!("decision");
+                entry["declaredAction"] = json!(true);
+            }
+            entry["declaration"] = json!(need);
+            if let Some(question) = &question {
+                entry["questionId"] = json!(question.id);
+                entry["version"] = json!(question.id);
+            } else if need.kind == DeclaredKind::Action {
+                // An action's version is its content: a Done or a Dismiss
+                // aimed at an earlier wording is refused rather than
+                // settling what the thread has since changed.
+                entry["version"] = json!(declaration_version(need));
+            }
+            if let Some(url) = normalized {
+                entry["prUrl"] = json!(url);
+            }
+            if let Some(terminal) = terminal_pr {
+                entry["prState"] = terminal["prState"].clone();
+                entry["prEndedAt"] = terminal["prEndedAt"].clone();
+            }
+            declarations.push((id, entry, question, need.kind));
+        }
+        let declared = declarations
+            .iter()
+            .map(|(id, _, question, _)| json!({"id":id,"questionId":question.as_ref().map(|question| &question.id)}))
+            .collect();
+        let tx = self.conn.write_transaction()?;
+        let mut changed = Vec::new();
+        for (id, entry, question, kind) in declarations {
+            if let Some(question) = question {
+                if let Some(previous) = rows(&tx, "SELECT body FROM human_decisions WHERE id=?1 AND json_extract(body,'$.resolved') IS NOT 1", [&id])?.pop()
+                    && let Some(item) = resolve_need_row(&tx, &previous, "replaced", &now)? {
+                    changed.push(item);
+                }
+                tx.execute(
+                    "DELETE FROM dismissed_needs WHERE kind='decision' AND id=?1",
+                    [&id],
+                )?;
+                let mut item = json!(question);
+                tx.execute(
+                    "INSERT INTO events(at,thread_id,body) VALUES(?1,?2,?3)",
+                    params![
+                        now,
+                        thread,
+                        json!({"kind":"item","threadId":thread,"item":item}).to_string()
+                    ],
+                )?;
+                let seq = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO items VALUES(?1,?2,?3,?4)",
+                    params![thread, question.id, item.to_string(), seq],
+                )?;
+                item["seq"] = json!(seq);
+                changed.push(item);
+            }
+            // A memory proposal's association lives in its own table as
+            // well: a build from before the declaration's `memory` field
+            // rewrites the declaration, and the table it never touches.
+            // The declaration decides it: a card declared without one, at
+            // an identity an earlier proposal's card had, is not that
+            // proposal's.
+            tx.execute("DELETE FROM memory_proposal_cards WHERE need_id=?1", [&id])?;
+            if let Some(memory) = entry["declaration"]["memory"].as_str() {
+                tx.execute(
+                    "INSERT INTO memory_proposal_cards VALUES(?1,?2,?3) ON CONFLICT(memory) DO UPDATE SET need_id=excluded.need_id, thread_id=excluded.thread_id",
+                    params![memory, id, thread],
+                )?;
+            }
+            if kind == DeclaredKind::Decision {
+                tx.execute(
+                    "INSERT INTO human_decisions VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                    params![id, thread, entry.to_string()],
+                )?;
+            } else {
+                // The same declaration again — a standing thread posting
+                // its card every tick — is not news: it neither undoes the
+                // user's dismissal nor reopens a card the user marked done.
+                // A changed declaration is news, and does both.
+                let stored =
+                    rows(&tx, "SELECT body FROM human_decisions WHERE id=?1", [&id])?.pop();
+                let unchanged = stored.as_ref().is_some_and(|stored| {
+                    stored["declaration"] == entry["declaration"]
+                        && (stored["resolved"] != true || stored["resolution"] == USER_COMPLETED)
+                });
+                // The user's Done is kept in its own table, which a build
+                // from before Done neither reads nor clears: a declaration
+                // the user marked done stays done, however the row was
+                // rewritten meanwhile.
+                let completed: Option<String> = tx
+                    .query_row(
+                        "SELECT declaration FROM completed_needs WHERE id=?1",
+                        [&id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                // ... as long as nothing came between: a different card
+                // declared since (by any build) ends the completion, and a
+                // stale completion is cleared whichever branch follows.
+                let completed = completed
+                    .and_then(|declaration| serde_json::from_str::<Value>(&declaration).ok());
+                let stored_declaration =
+                    stored.as_ref().map(|stored| stored["declaration"].clone());
+                let done = completed.as_ref().is_some_and(|completed| {
+                    *completed == entry["declaration"]
+                        && stored_declaration
+                            .as_ref()
+                            .is_none_or(|declaration| declaration == completed)
+                });
+                if completed.is_some() && !done {
+                    tx.execute("DELETE FROM completed_needs WHERE id=?1", [&id])?;
+                }
+                if done {
+                    // The row an older build rewrote is put right here.
+                    if let Some(stored) = stored.filter(|stored| stored["resolved"] != true) {
+                        resolve_need_row(&tx, &stored, USER_COMPLETED, &now)?;
+                    }
+                    continue;
+                }
+                if unchanged {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO human_decisions VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET body=CASE WHEN json_extract(human_decisions.body,'$.pr') IS NULL THEN excluded.body ELSE json_set(excluded.body,'$.pr',json_extract(human_decisions.body,'$.pr')) END",
+                    params![id, thread, entry.to_string()],
+                )?;
+                tx.execute(
+                    "DELETE FROM dismissed_needs WHERE kind='decision' AND id=?1",
+                    [&id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        for item in changed {
+            self.needs_outbox.borrow_mut().insert(
+                (
+                    thread.to_owned(),
+                    item["id"]
+                        .as_str()
+                        .context("Question ID missing")?
+                        .to_owned(),
+                ),
+                item,
+            );
+        }
+        self.resolve_cached_needs_prs()?;
+        Ok(declared)
+    }
+
+    pub(crate) fn reconcile_needs(&self) -> Result<()> {
+        for (id, reason) in self.settled_needs()? {
+            self.resolve_need_id(&id, &reason)?;
+        }
+        Ok(())
+    }
+
+    /// The open needs whose question was answered or dismissed, each with
+    /// its resolution: what `reconcile_needs` resolves. Only reads, so a
+    /// reader connection can ask it (`reconcile`).
+    pub(crate) fn settled_needs(&self) -> Result<Vec<(String, String)>> {
+        rows(&self.conn,
+            "SELECT json_object('id',d.id,'reason',CASE
+                WHEN json_extract(i.body,'$.request.dismissed') THEN 'not answered'
+                ELSE 'answered' END)
+            FROM human_decisions d
+            JOIN items i ON i.thread_id=d.thread_id AND i.id=json_extract(d.body,'$.questionId')
+            WHERE json_extract(d.body,'$.resolved') IS NOT 1 AND json_extract(i.body,'$.state')='resolved'", [])?
+        .into_iter()
+        .map(|need| {
+            Ok((
+                need["id"].as_str().context("Need ID missing")?.to_owned(),
+                need["reason"]
+                    .as_str()
+                    .context("Need resolution missing")?
+                    .to_owned(),
+            ))
+        })
+        .collect()
+    }
+
+    pub(crate) fn resolve_need_id(&self, id: &str, reason: &str) -> Result<bool> {
+        let now = self.now()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let Some(need) = rows(&tx, "SELECT body FROM human_decisions WHERE id=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", [id])?.pop() else {
+            return Ok(false);
+        };
+        let changed_question = resolve_need_row(&tx, &need, reason, &now)?;
+        tx.commit()?;
+        if let Some(item) = changed_question {
+            self.needs_outbox.borrow_mut().insert(
+                (
+                    need["threadId"]
+                        .as_str()
+                        .context("Need thread missing")?
+                        .to_owned(),
+                    item["id"]
+                        .as_str()
+                        .context("Question ID missing")?
+                        .to_owned(),
+                ),
+                item,
+            );
+        }
+        Ok(true)
+    }
+
+    /// The memory a need is about, as the card queries read it: the
+    /// association table, the declaration's field, or the footer a build
+    /// without the field kept.
+    pub fn memory_of_need(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!(
+                    "SELECT COALESCE((SELECT memory FROM memory_proposal_cards WHERE need_id=?1), {MEMORY_OF_CARD}) FROM human_decisions WHERE id=?1"
+                ),
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Whether a need about memory note `memory` was ever declared — open,
+    /// dismissed, or resolved: the proposal's item is declared once.
+    pub fn has_memory_need(&self, memory: &str) -> Result<bool> {
+        let found: bool = self.conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM memory_proposal_cards WHERE memory=?1) OR EXISTS(SELECT 1 FROM human_decisions WHERE {}=?1) OR EXISTS(SELECT 1 FROM human_decisions WHERE {PROPOSAL_OF}=?1)",
+                MEMORY_OF_CARD
+            ),
+            [memory],
+            |row| row.get(0),
+        )?;
+        Ok(found)
+    }
+
+    /// The memory ids of every open proposal card of a thread this host
+    /// owns. A replica's cards are the owner's to settle, from its own
+    /// memory store.
+    pub fn open_memory_needs(&self) -> Result<Vec<String>> {
+        // Two indexed branches rather than one join: the table's rows, and
+        // the cards whose declaration names a memory, each over its index.
+        Ok(rows(
+            &self.conn,
+            &format!(
+                "SELECT json_object('memory', memory) FROM (\
+                    SELECT c.memory AS memory FROM memory_proposal_cards c JOIN human_decisions d ON d.id=c.need_id JOIN threads t ON t.id=d.thread_id WHERE json_extract(d.body,'$.resolved') IS NOT 1 AND json_extract(t.body,'$.host') IN (SELECT host FROM local_host) \
+                    UNION \
+                    SELECT {m} AS memory FROM human_decisions d JOIN threads t ON t.id=d.thread_id WHERE {m} IS NOT NULL AND json_extract(d.body,'$.resolved') IS NOT 1 AND json_extract(t.body,'$.host') IN (SELECT host FROM local_host)\
+                )",
+                m = MEMORY_OF_CARD_D
+            ),
+            [],
+        )?
+        .into_iter()
+        .filter_map(|row| row["memory"].as_str().map(str::to_owned))
+        .collect())
+    }
+
+    /// Whether a need about memory note `memory` is unresolved — open or
+    /// dismissed — on a thread this host owns.
+    pub fn has_unresolved_memory_need(&self, memory: &str) -> Result<bool> {
+        let found: bool = self.conn.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM human_decisions d JOIN threads t ON t.id=d.thread_id WHERE (d.id IN (SELECT need_id FROM memory_proposal_cards WHERE memory=?1) OR {m}=?1) AND json_extract(d.body,'$.resolved') IS NOT 1 AND json_extract(t.body,'$.host') IN (SELECT host FROM local_host))",
+                m = MEMORY_OF_CARD_D
+            ),
+            [memory],
+            |row| row.get(0),
+        )?;
+        Ok(found)
+    }
+
+    /// Reopens the card of memory note `memory` that its decision
+    /// withdrew, now that the memory is a proposal again: the newest such
+    /// card of a thread this host owns, as it was — its wording, and a
+    /// dismissal the user gave it, stand. A card resolved any other way
+    /// stays resolved. Whether one was reopened.
+    pub fn reopen_memory_need(&self, memory: &str) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        // Two indexed branches: the cards whose declaration names the
+        // memory, and those that kept it only as `proposalOf`.
+        let Some(card) = rows(
+            &tx,
+            &format!(
+                "SELECT json_object('id', d.id, 'thread', d.thread_id) FROM human_decisions d JOIN threads t ON t.id=d.thread_id WHERE d.id IN (SELECT id FROM human_decisions WHERE {m}=?1 UNION SELECT id FROM human_decisions WHERE {PROPOSAL_OF}=?1) AND json_extract(d.body,'$.resolved')=1 AND json_extract(d.body,'$.resolution')=?2 AND json_extract(t.body,'$.host') IN (SELECT host FROM local_host) AND json_extract(t.body,'$.deleted') IS NOT 1 ORDER BY json_extract(d.body,'$.resolvedAt') DESC, d.id LIMIT 1",
+                m = MEMORY_OF_CARD
+            ),
+            params![memory, PROPOSAL_SETTLED],
+        )?
+        .pop() else {
+            return Ok(false);
+        };
+        let (Some(id), Some(thread)) = (card["id"].as_str(), card["thread"].as_str()) else {
+            return Ok(false);
+        };
+        writable(&tx, thread)?;
+        tx.execute(
+            "UPDATE human_decisions SET body=json_remove(body,'$.resolved','$.resolvedAt','$.resolution','$.proposalOf') WHERE id=?1",
+            [id],
+        )?;
+        tx.execute(
+            "INSERT INTO memory_proposal_cards VALUES(?1,?2,?3) ON CONFLICT(memory) DO UPDATE SET need_id=excluded.need_id, thread_id=excluded.thread_id",
+            params![memory, id, thread],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Resolves every open need about memory note `memory` on a thread
+    /// this host owns; whether any was.
+    pub fn resolve_memory_needs(&self, memory: &str) -> Result<bool> {
+        let ids: Vec<String> = rows(
+            &self.conn,
+            &format!(
+                "SELECT json_object('id', d.id) FROM human_decisions d JOIN threads t ON t.id=d.thread_id WHERE (d.id IN (SELECT need_id FROM memory_proposal_cards WHERE memory=?1) OR {m}=?1) AND json_extract(d.body,'$.resolved') IS NOT 1 AND json_extract(t.body,'$.host') IN (SELECT host FROM local_host)",
+                m = MEMORY_OF_CARD_D
+            ),
+            [memory],
+        )?
+        .into_iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
+        let mut resolved = false;
+        for id in ids {
+            resolved |= self.resolve_need_id(&id, PROPOSAL_SETTLED)?;
+        }
+        Ok(resolved)
+    }
+
+    pub fn resolve_need(&self, thread: &str, input: ResolveNeed) -> Result<Value> {
+        self.reconcile_needs()?;
+        let matches = rows(
+            &self.conn,
+            "SELECT body FROM human_decisions WHERE thread_id=?1 AND (id=?2 OR json_extract(body,'$.title')=?2)",
+            params![thread, input.need],
+        )?;
+        ensure!(
+            matches.len() == 1,
+            "Expected one need declared by this thread matching {:?}; found {}. Use its ID when titles are ambiguous.",
+            input.need,
+            matches.len()
+        );
+        let id = matches[0]["id"].as_str().context("Need ID missing")?;
+        self.resolve_need_id(id, "resolved_by_thread")?;
+        Ok(json!({"id":id,"status":"resolved"}))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn need_resolutions(&self, thread: Option<&str>) -> Result<Vec<Value>> {
+        self.reconcile_needs()?;
+        self.listed_resolutions(thread)
+    }
+
+    /// The needs `need_resolutions` lists, without first resolving settled
+    /// ones; safe on a read-only connection.
+    pub(crate) fn listed_resolutions(&self, thread: Option<&str>) -> Result<Vec<Value>> {
+        rows(
+            &self.conn,
+            "SELECT body FROM human_decisions WHERE (?1 IS NULL OR thread_id=?1) AND json_extract(body,'$.resolved')=1 ORDER BY json_extract(body,'$.resolvedAt') DESC LIMIT 100",
+            [thread],
+        )
+    }
+
+    /// The user marks a declared action done: the card resolves, as the
+    /// declaring thread's `resolve_need` would, and stays resolved through
+    /// identical re-declarations.
+    pub fn complete_need(&mut self, thread: &str, id: &str, version: Option<&str>) -> Result<()> {
+        self.writable(thread)?;
+        let need = self
+            .needs_human(None)?
+            .into_iter()
+            .find(|need| need.id == id && need.thread_id == thread)
+            .with_context(|| {
+                format!(
+                    "Needs-you item {id} is no longer pending or does not belong to thread {thread}"
+                )
+            })?;
+        ensure!(
+            version.is_none_or(|version| version == need.version),
+            "Needs-you item {id} changed; refresh before completing it"
+        );
+        ensure!(
+            need.declared_kind == Some(DeclaredKind::Action),
+            "only an action is marked done; a question is answered and a pull request merges or closes"
+        );
+        ensure!(
+            self.memory_of_need(id)?.is_none(),
+            "a memory proposal's card settles with the memory: confirm or retire it in the Memory tab"
+        );
+        let declaration: String = self
+            .conn
+            .query_row(
+                "SELECT json_extract(body,'$.declaration') FROM human_decisions WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .context("the card's declaration")?;
+        self.conn.execute(
+            "INSERT INTO completed_needs VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET declaration=excluded.declaration",
+            params![id, declaration],
+        )?;
+        self.resolve_need_id(id, USER_COMPLETED)?;
+        self.journal(
+            thread,
+            "decision",
+            "Marked Needs you item done",
+            json!({"id": id}),
+        )?;
+        Ok(())
+    }
+
+    pub fn set_need_dismissed(
+        &mut self,
+        thread: &str,
+        id: &str,
+        version: Option<&str>,
+        dismissed: bool,
+    ) -> Result<()> {
+        let need = self
+            .needs_human(None)?
+            .into_iter()
+            .find(|need| need.id == id && need.thread_id == thread)
+            .with_context(|| {
+                format!(
+                    "Needs-you item {id} is no longer pending or does not belong to thread {thread}"
+                )
+            })?;
+        ensure!(
+            version.is_none_or(|version| version == need.version),
+            "Needs-you item {id} changed; refresh before dismissing or restoring it"
+        );
+        let (kind, need_id, version) = need.dismissal_key();
+        self.conn.execute(
+            if dismissed {
+                "INSERT OR IGNORE INTO dismissed_needs VALUES(?1,?2,?3)"
+            } else {
+                "DELETE FROM dismissed_needs WHERE kind=?1 AND id=?2 AND version=?3"
+            },
+            params![kind, need_id, version],
+        )?;
+        self.journal(
+            thread,
+            "decision",
+            if dismissed {
+                "Dismissed Needs you item"
+            } else {
+                "Restored Needs you item"
+            },
+            json!({"id":id,"dismissed":dismissed}),
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn resolve_cached_needs_prs(&mut self) -> Result<()> {
+        let closed = rows(
+            &self.conn,
+            "SELECT json_object('url',json_extract(d.body,'$.prUrl'),'state',CASE WHEN json_extract(p.body,'$.state') IN ('MERGED','CLOSED') THEN json_extract(p.body,'$.state') ELSE json_extract(d.body,'$.prState') END,'closedAt',CASE WHEN json_extract(p.body,'$.state') IN ('MERGED','CLOSED') THEN coalesce(json_extract(p.body,'$.closedAt'),json_extract(p.body,'$.mergedAt')) ELSE json_extract(d.body,'$.prEndedAt') END)
+            FROM human_decisions d LEFT JOIN prs p ON lower(json_extract(p.body,'$.url'))=json_extract(d.body,'$.prUrl')
+            WHERE json_extract(d.body,'$.prUrl') IS NOT NULL AND json_extract(d.body,'$.resolved') IS NOT 1 AND (json_extract(p.body,'$.state') IN ('MERGED','CLOSED') OR json_extract(d.body,'$.prState') IN ('MERGED','CLOSED'))
+            GROUP BY json_extract(d.body,'$.prUrl')",
+            [],
+        )?;
+        for pr in closed {
+            self.observe_needs_pr(&pr)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observe_needs_pr(&mut self, pr: &Value) -> Result<()> {
+        let url = pr["url"].as_str();
+        let state = pr["state"].as_str();
+        let now = self.now()?;
+        let tx = self.conn.transaction()?;
+        let normalized = url.and_then(pr_url);
+        let ended_at = pr["closedAt"].as_str().or(pr["mergedAt"].as_str());
+        if pr["mergeQueue"]["state"] == "ejected" {
+            tx.execute(
+                "DELETE FROM dismissed_needs WHERE kind='decision' AND id IN (SELECT id FROM human_decisions WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.declaredKind')='pr_approval' AND json_extract(body,'$.pr.mergeQueue.at') IS NOT ?2)",
+                params![normalized, pr["mergeQueue"]["at"].as_str()],
+            )?;
+        }
+        let fetched = pr["checks"].is_string();
+        tx.execute("UPDATE human_decisions SET body=json_set(body,'$.prState',?2,'$.prEndedAt',?3,'$.lastCheckedAt',CASE WHEN ?5 THEN ?4 ELSE json_extract(body,'$.lastCheckedAt') END) WHERE json_extract(body,'$.prUrl')=?1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", params![normalized, state, ended_at, now, fetched])?;
+        if fetched {
+            let previous = rows(&tx, "SELECT json_extract(body,'$.pr') FROM human_decisions WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND json_extract(body,'$.pr') IS NOT NULL LIMIT 1", [&normalized])?.pop();
+            let mut observed = pr.clone();
+            observed["lastCheckedAt"] = json!(now);
+            observed["error"] = Value::Null;
+            mark_unknown_since(&mut observed, previous.as_ref(), &now);
+            tx.execute("UPDATE human_decisions SET body=json_set(body,'$.pr',json(?2)) WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", params![normalized, observed.to_string()])?;
+        }
+        tx.commit()?;
+        if let (Some(url), Some(state @ ("MERGED" | "CLOSED"))) = (normalized.as_deref(), state) {
+            for need in rows(
+                &self.conn,
+                "SELECT body FROM human_decisions WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND (json_extract(body,'$.declaredKind') IS NOT 'decision' OR json_extract(body,'$.declaredAction') IS 1) AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)",
+                params![url],
+            )? {
+                self.resolve_need_id(
+                    need["id"].as_str().context("Need ID missing")?,
+                    if state == "MERGED" {
+                        "pr_merged"
+                    } else {
+                        "pr_closed"
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The PR URL and declaring thread of each unresolved PR-linked need whose
+    /// PR the attached-PR refresh does not poll and is due a read
+    /// (`refresh_interval`). A decision outlives its PR, so its PR stops
+    /// being polled once a fetch succeeds and finds it merged or closed.
+    pub(crate) fn decision_prs_to_refresh(&self) -> Result<Vec<(String, String)>> {
+        rows(
+            &self.conn,
+            "SELECT json_array(json_extract(d.body,'$.prUrl'),json_extract(d.body,'$.threadId'),json_extract(d.body,'$.lastCheckedAt'),json_object('state',json_extract(d.body,'$.pr.state'),'mergeable',json_extract(d.body,'$.pr.mergeable'),'unknownSince',json_extract(d.body,'$.pr.unknownSince'))) FROM human_decisions d WHERE json_extract(d.body,'$.prUrl') IS NOT NULL AND d.thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1) AND (json_extract(d.body,'$.lastCheckedAt') IS NULL OR julianday(json_extract(d.body,'$.lastCheckedAt'))<=julianday('now',?1)) AND json_extract(d.body,'$.resolved') IS NOT 1 AND (json_extract(d.body,'$.declaredKind') IS NOT 'decision' OR json_extract(d.body,'$.declaredAction') IS 1 OR json_extract(d.body,'$.pr.checks') IS NULL OR json_extract(d.body,'$.pr.error') IS NOT NULL OR coalesce(json_extract(d.body,'$.prState'),'OPEN') NOT IN ('MERGED','CLOSED')) AND NOT EXISTS(SELECT 1 FROM prs p WHERE lower(json_extract(p.body,'$.url'))=json_extract(d.body,'$.prUrl') AND json_extract(p.body,'$.state')='OPEN') GROUP BY json_extract(d.body,'$.prUrl')",
+            [format!("-{} seconds", UNKNOWN_RETRY.num_seconds())],
+        )?
+        .into_iter()
+        .filter(|need| {
+            need[2]
+                .as_str()
+                .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                .is_none_or(|at| {
+                    Utc::now().signed_duration_since(at) >= refresh_interval(&need[3])
+                })
+        })
+        .map(|need| {
+            Ok((
+                need[0].as_str().context("Decision PR URL missing")?.to_owned(),
+                need[1].as_str().context("Decision thread missing")?.to_owned(),
+            ))
+        })
+        .collect()
+    }
+}
+
+pub(crate) fn resolve_need_row(
+    conn: &Connection,
+    need: &Value,
+    reason: &str,
+    now: &str,
+) -> Result<Option<Value>> {
+    writable(conn, need["threadId"].as_str().unwrap_or_default())?;
+    conn.execute("UPDATE human_decisions SET body=json_set(body,'$.resolved',json('true'),'$.resolvedAt',?2,'$.resolution',?3) WHERE id=?1", params![need["id"].as_str(), now, reason])?;
+    // A memory proposal's association is the open card's; a resolved card
+    // — or a later card given the same identity — is not that proposal.
+    // The resolved row keeps which memory it was about (`proposalOf`):
+    // a card an older build rewrote names it nowhere else, and whether a
+    // proposal ever had a card, and which, is read from there.
+    conn.execute(
+        "UPDATE human_decisions SET body=json_set(body,'$.proposalOf',(SELECT memory FROM memory_proposal_cards WHERE need_id=?1)) WHERE id=?1 AND EXISTS(SELECT 1 FROM memory_proposal_cards WHERE need_id=?1)",
+        [need["id"].as_str()],
+    )?;
+    conn.execute(
+        "DELETE FROM memory_proposal_cards WHERE need_id=?1",
+        [need["id"].as_str()],
+    )?;
+    let mut changed_question = None;
+    if let Some(question) = need["questionId"].as_str()
+        && let Some(mut item) = rows(
+            conn,
+            "SELECT json_set(body,'$.seq',seq) FROM items WHERE thread_id=?1 AND id=?2",
+            params![need["threadId"].as_str(), question],
+        )?
+        .pop()
+    {
+        if item["state"] == "pending" {
+            item["state"] = json!("resolved");
+            item["doneAt"] = json!(now);
+            item["request"]["skipReason"] = json!(format!("Needs you: {reason}"));
+            if let Some(questions) = item["request"]["questions"].as_array_mut() {
+                for question in questions {
+                    question["answer"] = json!({"selected":[],"text":"","skipped":true});
+                }
+            }
+            conn.execute(
+                "INSERT INTO events(at,thread_id,body) VALUES(?1,?2,?3)",
+                params![
+                    now,
+                    need["threadId"].as_str(),
+                    json!({"kind":"item","threadId":need["threadId"],"item":item}).to_string()
+                ],
+            )?;
+            conn.execute(
+                "UPDATE items SET body=?3 WHERE thread_id=?1 AND id=?2",
+                params![need["threadId"].as_str(), question, item.to_string()],
+            )?;
+        }
+        changed_question = Some(item);
+    }
+    conn.execute("INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'resolved',?2,?3)", params![need["threadId"].as_str(), format!("Resolved Needs you item: {reason}"), json!({"id":need["id"],"title":need["title"],"url":need["url"],"prState":need["prState"],"number":need["url"].as_str().and_then(|url| crate::pr::parse_url(url).ok()).map(|repo| repo.number),"resolved":true,"resolution":reason,"actorKind":"system","actorThread":null}).to_string()])?;
+    Ok(changed_question)
+}
+
+/// Reopens needs that the removed `expired` and `request_completed` sweeps
+/// resolved in the last seven days, unless the user dismissed them. A
+/// decision's question reopens only if that sweep skipped it, so an answered
+/// question stays answered.
+fn restore_dropped_decisions(conn: &Connection) -> Result<()> {
+    let dropped = rows(
+        conn,
+        "SELECT body FROM human_decisions d WHERE json_extract(body,'$.resolved')=1
+            AND json_extract(body,'$.resolution') IN ('expired','request_completed')
+            AND julianday(json_extract(body,'$.resolvedAt'))>=julianday('now','-7 days')
+            AND NOT EXISTS(SELECT 1 FROM dismissed_needs n WHERE n.id=d.id)",
+        [],
+    )?;
+    for need in dropped {
+        let id = need["id"].as_str().context("Need ID missing")?;
+        let thread = need["threadId"].as_str().context("Need thread missing")?;
+        let reason = need["resolution"]
+            .as_str()
+            .context("Need resolution missing")?;
+        let tx = conn.unchecked_transaction()?;
+        if let Some(question) = need["questionId"].as_str() {
+            let Some(mut item) = rows(
+                &tx,
+                "SELECT body FROM items WHERE thread_id=?1 AND id=?2",
+                params![thread, question],
+            )?
+            .pop() else {
+                continue;
+            };
+            if item["state"] != "resolved"
+                || item["request"]["skipReason"] != json!(format!("Needs you: {reason}"))
+            {
+                continue;
+            }
+            item["state"] = json!("pending");
+            let body = item
+                .as_object_mut()
+                .context("Question item is not an object")?;
+            body.remove("doneAt");
+            let request = body["request"]
+                .as_object_mut()
+                .context("Question data is missing")?;
+            request.remove("skipReason");
+            for question in request
+                .get_mut("questions")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(question) = question.as_object_mut() {
+                    question.remove("answer");
+                }
+            }
+            tx.execute(
+                "INSERT INTO events(at,thread_id,body) VALUES(strftime('%Y-%m-%dT%H:%M:%fZ','now'),?1,?2)",
+                params![
+                    thread,
+                    json!({"kind":"item","threadId":thread,"item":item}).to_string()
+                ],
+            )?;
+            tx.execute(
+                "UPDATE items SET body=?3 WHERE thread_id=?1 AND id=?2",
+                params![thread, question, item.to_string()],
+            )?;
+        }
+        tx.execute(
+            "UPDATE human_decisions SET body=json_remove(body,'$.resolved','$.resolvedAt','$.resolution') WHERE id=?1",
+            [id],
+        )?;
+        tx.commit()?;
+        tracing::info!(%id, %thread, %reason, "restored a Needs you item the removed sweep resolved");
+    }
+    Ok(())
+}
+
+/// Publishes Needs you. A call made while another is publishing leaves the
+/// publisher to run once more, so bursts cost one listing each round.
+pub fn emit(core: &Core) -> Result<()> {
+    let state = &core.state;
+    state.needs_stale.store(true, Ordering::SeqCst);
+    while state.needs_stale.load(Ordering::SeqCst) {
+        let Some(_publishing) = state.needs_publisher.try_lock() else {
+            return Ok(());
+        };
+        if state.needs_stale.swap(false, Ordering::SeqCst) {
+            publish(core)?;
+        }
+    }
+    Ok(())
+}
+
+/// `Store::reconcile_needs`, asked first on a reader: the writer is taken
+/// only when a need's question settled, which most calls find none of, and
+/// then reconciles from its own read, since a need can be declared again
+/// between the two.
+pub(crate) fn reconcile(core: &Core) -> Result<()> {
+    if core.state.reader.lock().settled_needs()?.is_empty() {
+        return Ok(());
+    }
+    core.state.store.lock().reconcile_needs()
+}
+
+fn publish(core: &Core) -> Result<()> {
+    reconcile(core)?;
+    let questions = std::mem::take(&mut *core.state.store.lock().needs_outbox.borrow_mut());
+    let needs = core.state.reader.lock().listed_needs(None)?;
+    for ((thread, _), item) in questions {
+        core.emit(
+            "river-pilot-event",
+            json!({"kind":"item","threadId":thread,"item":item}),
+        )?;
+    }
+    let needs = crate::peers::merged_needs(core, json!(needs));
+    if !changed(core, &needs) {
+        return Ok(());
+    }
+    core.emit("river-pilot-needs-human", needs)
+}
+
+/// Records `needs` as the list windows and peers last got, and whether it
+/// differs from the one before.
+fn changed(core: &Core, needs: &Value) -> bool {
+    let mut hasher = std::hash::DefaultHasher::new();
+    needs.to_string().hash(&mut hasher);
+    let hash = Some(hasher.finish());
+    let mut published = core.state.needs_published.lock();
+    let changed = *published != hash;
+    *published = hash;
+    changed
+}
+
+/// A list relayed from a peer reached the windows but not the other peers,
+/// so the next publication is sent whatever it holds.
+pub(crate) fn relayed(core: &Core) {
+    *core.state.needs_published.lock() = None;
+}
+
+pub async fn publish_periodically(core: &Core, period: Duration) {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        relayed(core);
+        if let Err(error) = emit(core) {
+            tracing::error!(error = format!("{error:#}"), "publishing needs-you update");
+        }
+    }
+}
+
+pub async fn refresh_decisions(core: &Core) -> Result<()> {
+    let decisions = core.state.store.lock().decision_prs_to_refresh()?;
+    for (url, thread) in decisions {
+        let (url, thread) = (url.as_str(), thread.as_str());
+        core.state.store.lock().conn.execute("UPDATE human_decisions SET body=json_set(body,'$.lastCheckedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE json_extract(body,'$.resolved') IS NOT 1 AND json_extract(body,'$.prUrl')=?1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", [url])?;
+        if let Err(error) =
+            crate::workflow::execute(core, thread, "pr_status", json!({"url":url}), false).await
+        {
+            core.state.store.lock().conn.execute("UPDATE human_decisions SET body=json_set(body,'$.pr.error',?2) WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", params![url, format!("{error:#}")])?;
+            tracing::warn!(%url, error = format!("{error:#}"), "refreshing needs-you decision PR");
+        }
+    }
+    Ok(())
+}

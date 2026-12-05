@@ -1,0 +1,58 @@
+[package]
+name = "river-pilot-installer"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "river_pilot_installer"
+
+[[bin]]
+name = "river-pilot-installer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+flate2 = "1"
+fs-err = "3"
+futures-util = "0.3"
+minisign-verify = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+river-pilot-process = { path = "../process" }
+rustls-provider = { path = "../rustls-provider" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tar = "0.4"
+tokio = { version = "1", features = ["net", "rt", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+river-pilot-process = { path = "../process", features = ["test-hooks"] }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt"] }
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = "deny"

@@ -1,0 +1,295 @@
+/* The work log: results by day, with Up next and the summary preview beside
+   them when the view is wide enough. */
+.work-log {
+  container-type: inline-size;
+  font-size: 12px;
+}
+.conversation > .work-log {
+  padding: 28px;
+  width: 100%;
+  max-width: 1240px;
+  margin: 0 auto;
+  overflow: auto;
+}
+.work-log-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.work-log-heading h1 {
+  font-size: 17px;
+  font-weight: 600;
+  margin: 0;
+}
+.work-counts {
+  flex: 1;
+  color: var(--subtle);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.work-log-heading button {
+  font-size: 11px;
+  padding: 4px 7px;
+}
+.range-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.range-presets button {
+  color: var(--muted);
+  border-color: transparent;
+  background: transparent;
+  border-radius: 4px;
+}
+.range-presets button[aria-pressed='true'] {
+  background: var(--selected);
+  color: var(--text);
+}
+.range-presets button:hover {
+  background: var(--hover);
+}
+.work-range-label {
+  margin: 10px 0 0;
+  color: var(--muted);
+}
+.work-dates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 10px 0 0;
+}
+.work-dates label {
+  flex: 1;
+  font-size: 11px;
+  color: var(--muted);
+}
+.work-dates input {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  font-size: 12px;
+}
+.work-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+@container (min-width: 860px) {
+  .work-columns {
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 380px);
+  }
+  .work-aside {
+    padding-left: 24px;
+    border-left: 1px solid var(--border);
+  }
+}
+.work-results,
+.work-aside {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.work-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.work-filters input[type='search'] {
+  flex: 1 1 200px;
+  padding: 6px 10px;
+  border-color: var(--control);
+  background: var(--canvas);
+}
+/* The kinds wrap to a second row before any is cut off. */
+.work-filters .segmented {
+  flex-wrap: wrap;
+}
+.work-filters .segmented button {
+  white-space: nowrap;
+}
+.work-filters .checkbox {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  color: var(--muted);
+}
+.work-filters .checkbox input {
+  width: auto;
+  margin: 0;
+}
+.work-empty,
+.work-coverage {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.6;
+  margin: 0;
+}
+.work-day h2,
+.work-preview h2 {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 4px 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.work-day h2 span,
+.work-preview h2 span {
+  color: var(--subtle);
+  font-size: 11px;
+  font-weight: 400;
+}
+.work-day-entries {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  overflow: hidden;
+}
+.work-entry + .work-entry {
+  border-top: 1px solid var(--border);
+}
+.work-entry summary {
+  display: grid;
+  grid-template-columns: 62px 96px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 14px;
+  cursor: pointer;
+  list-style: none;
+}
+.work-entry summary::-webkit-details-marker {
+  display: none;
+}
+.work-entry summary:hover {
+  background: var(--hover);
+}
+.work-entry time {
+  color: var(--subtle);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.work-kind,
+.work-pr {
+  justify-self: start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--hover);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.work-kind[data-kind='merged PR'],
+.work-pr {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.work-entry-title {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  font-weight: 500;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.work-entry-title small {
+  color: var(--warning);
+  font-weight: 400;
+}
+.work-entry-owner {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  color: var(--subtle);
+  font-size: 11px;
+  font-weight: 400;
+}
+.work-owner,
+.work-evidence button {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+.work-owner {
+  color: var(--muted);
+  font-size: 11px;
+}
+.work-owner:hover,
+.work-evidence button:hover {
+  background: transparent;
+  color: var(--text);
+}
+.work-evidence {
+  font-size: 11px;
+  padding: 0 14px 12px 88px;
+  overflow-wrap: anywhere;
+}
+.work-evidence ul {
+  padding-left: 14px;
+  margin: 0 0 8px;
+}
+.work-evidence button {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.work-planned summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+}
+.work-planned > .muted {
+  margin: 6px 0 0;
+  font-size: 11px;
+}
+.work-warp h3 {
+  font-size: 11px;
+  color: var(--subtle);
+  margin: 12px 0 4px;
+}
+.work-group {
+  margin-top: 8px;
+}
+.work-group > .work-owner {
+  display: block;
+}
+.planned-result {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 6px 0;
+}
+.planned-result strong {
+  min-width: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.work-preview pre {
+  max-height: 320px;
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--canvas);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}

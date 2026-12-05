@@ -1,0 +1,378 @@
+{
+  "new_thread": {
+    "scope": "app",
+    "label": "New thread",
+    "keys": ["cmd+n"],
+    "opens": false,
+    "repeats": true
+  },
+  "new_thread_dialog": {
+    "scope": "app",
+    "label": "New thread with options",
+    "keys": ["cmd+shift+n"],
+    "opens": true
+  },
+  "new_debug_thread": {
+    "scope": "app",
+    "label": "New debug thread on this machine",
+    "keys": ["cmd+shift+d"],
+    "yields": true,
+    "opens": false,
+    "repeats": true
+  },
+  "command_palette": {
+    "scope": "app",
+    "label": "Command palette",
+    "keys": ["cmd+k"],
+    "yields": true,
+    "opens": false,
+    "repeats": true
+  },
+  "open_search": {
+    "scope": "app",
+    "label": "Search threads",
+    "keys": ["cmd+shift+f"],
+    "opens": true
+  },
+  "import_sessions": {
+    "scope": "app",
+    "label": "Import Claude Code or Codex sessions",
+    "keys": [],
+    "opens": true
+  },
+  "open_chief": {
+    "scope": "app",
+    "label": "Chief of Staff",
+    "keys": ["cmd+shift+c"],
+    "yields": true,
+    "opens": true
+  },
+  "find_in_chat": {
+    "scope": "app",
+    "label": "Find in conversation",
+    "keys": ["cmd+f"],
+    "yields": true,
+    "opens": true
+  },
+  "select_thread": {
+    "scope": "app",
+    "label": "Select thread by number (1–9)",
+    "keys": ["cmd+{n}"],
+    "opens": true
+  },
+  "move_thread_up": {
+    "scope": "app",
+    "label": "Move thread up",
+    "keys": ["cmd+shift+arrowup"],
+    "opens": false,
+    "repeats": true
+  },
+  "move_thread_down": {
+    "scope": "app",
+    "label": "Move thread down",
+    "keys": ["cmd+shift+arrowdown"],
+    "opens": false,
+    "repeats": true
+  },
+  "navigate_back": {
+    "scope": "app",
+    "label": "Go back",
+    "keys": ["cmd+["],
+    "opens": false,
+    "repeats": true
+  },
+  "navigate_forward": {
+    "scope": "app",
+    "label": "Go forward",
+    "keys": ["cmd+]"],
+    "opens": false,
+    "repeats": true
+  },
+  "model_palette": {
+    "scope": "app",
+    "label": "Model picker",
+    "keys": ["cmd+/"],
+    "opens": false,
+    "repeats": true
+  },
+  "cycle_effort": {
+    "scope": "app",
+    "label": "Cycle reasoning effort",
+    "keys": ["cmd+."],
+    "opens": false,
+    "repeats": true
+  },
+  "cycle_context": {
+    "scope": "app",
+    "label": "Cycle context length",
+    "keys": ["cmd+'"],
+    "opens": false,
+    "repeats": true
+  },
+  "cycle_favorite_model": {
+    "scope": "app",
+    "label": "Cycle favorite models",
+    "keys": ["cmd+shift+?"],
+    "opens": false,
+    "repeats": true
+  },
+  "cycle_host": {
+    "scope": "app",
+    "label": "Cycle host",
+    "keys": ["cmd+;"],
+    "opens": true
+  },
+  "focus_composer": {
+    "scope": "app",
+    "label": "Focus composer",
+    "keys": ["cmd+l"],
+    "opens": true
+  },
+  "quote_selection": {
+    "scope": "app",
+    "label": "Quote the selected text in the message",
+    "keys": ["cmd+e"],
+    "yields": true,
+    "opens": false
+  },
+  "stop": {
+    "scope": "app",
+    "label": "Stop (kill the thread…)",
+    "keys": ["cmd+\\"],
+    "opens": true
+  },
+  "stop_all": {
+    "scope": "menu",
+    "label": "Stop all threads",
+    "keys": ["cmd+shift+."],
+    "opens": false,
+    "repeats": true
+  },
+  "toggle_sidebar": {
+    "scope": "app",
+    "label": "Toggle thread list",
+    "keys": ["cmd+b"],
+    "opens": false,
+    "repeats": true
+  },
+  "toggle_record": {
+    "scope": "app",
+    "label": "Toggle record pane",
+    "keys": ["cmd+alt+b"],
+    "opens": false,
+    "repeats": true
+  },
+  "toggle_mirror": {
+    "scope": "app",
+    "label": "Mirror layout",
+    "keys": ["cmd+shift+m"],
+    "opens": false,
+    "repeats": true
+  },
+  "toggle_split": {
+    "scope": "app",
+    "label": "Split view: open the last thread beside this one, or close the split",
+    "keys": ["cmd+alt+v"],
+    "yields": true,
+    "opens": false,
+    "repeats": true
+  },
+  "focus_left_pane": {
+    "scope": "app",
+    "label": "Split view: focus the left pane",
+    "keys": ["cmd+alt+arrowleft"],
+    "yields": true,
+    "opens": true
+  },
+  "focus_right_pane": {
+    "scope": "app",
+    "label": "Split view: focus the right pane",
+    "keys": ["cmd+alt+arrowright"],
+    "yields": true,
+    "opens": true
+  },
+  "close_pane": {
+    "scope": "app",
+    "label": "Split view: close the focused pane",
+    "keys": ["cmd+alt+w"],
+    "yields": true,
+    "opens": false
+  },
+  "swap_panes": {
+    "scope": "app",
+    "label": "Split view: swap sides",
+    "keys": [],
+    "opens": false,
+    "repeats": true
+  },
+  "zoom_in": {
+    "scope": "app",
+    "label": "Zoom in",
+    "keys": ["cmd+=", "cmd+shift++", "cmd++"],
+    "opens": false,
+    "repeats": true
+  },
+  "zoom_out": {
+    "scope": "app",
+    "label": "Zoom out",
+    "keys": ["cmd+-"],
+    "opens": false,
+    "repeats": true
+  },
+  "zoom_reset": {
+    "scope": "app",
+    "label": "Reset zoom",
+    "keys": ["cmd+0"],
+    "opens": false
+  },
+  "open_work_log": {
+    "scope": "app",
+    "label": "Open Work Log",
+    "keys": [],
+    "opens": true
+  },
+  "open_instructions": {
+    "scope": "app",
+    "label": "Open Instructions",
+    "keys": [],
+    "opens": true
+  },
+  "open_plans": {
+    "scope": "app",
+    "label": "Open Plans",
+    "keys": [],
+    "opens": true
+  },
+  "open_needs": {
+    "scope": "app",
+    "label": "Open Status board",
+    "keys": [],
+    "opens": true
+  },
+  "open_prs": {
+    "scope": "app",
+    "label": "Open PRs",
+    "keys": [],
+    "opens": true
+  },
+  "open_daily": {
+    "scope": "app",
+    "label": "Open Daily",
+    "keys": [],
+    "opens": true
+  },
+  "open_analytics": {
+    "scope": "app",
+    "label": "Open Analytics",
+    "keys": [],
+    "opens": true
+  },
+  "open_simulator": {
+    "scope": "app",
+    "label": "Open Simulator",
+    "keys": [],
+    "opens": true
+  },
+  "open_memory": {
+    "scope": "app",
+    "label": "Open Memory",
+    "keys": [],
+    "opens": true
+  },
+  "open_scratchpad": {
+    "scope": "app",
+    "label": "Open Scratchpad",
+    "keys": [],
+    "opens": true
+  },
+  "open_file": {
+    "scope": "menu",
+    "label": "Open file",
+    "keys": ["cmd+o"],
+    "opens": true
+  },
+  "quick_open": {
+    "scope": "menu",
+    "label": "Quick open",
+    "keys": ["cmd+p"],
+    "opens": true
+  },
+  "save": {
+    "scope": "menu",
+    "label": "Save the open document",
+    "keys": ["cmd+s"],
+    "opens": false
+  },
+  "close_tab": {
+    "scope": "menu",
+    "label": "Close tab",
+    "keys": ["cmd+w"],
+    "opens": false,
+    "repeats": true
+  },
+  "settings": {
+    "scope": "menu",
+    "label": "Settings",
+    "keys": ["cmd+,"],
+    "opens": true
+  },
+  "refresh_thread": {
+    "scope": "menu",
+    "label": "Refresh thread and connection",
+    "keys": ["cmd+r"],
+    "opens": false,
+    "repeats": true
+  },
+  "refresh_all": {
+    "scope": "menu",
+    "label": "Refresh everything",
+    "keys": ["cmd+shift+r"],
+    "opens": false,
+    "repeats": true
+  },
+  "send": {
+    "scope": "message",
+    "label": "Send the message",
+    "keys": ["enter", "cmd+enter"],
+    "opens": false
+  },
+  "newline": {
+    "scope": "message",
+    "label": "New line in a message",
+    "keys": ["shift+enter"],
+    "opens": false
+  },
+  "send_after_turn": {
+    "scope": "message",
+    "label": "Send after the turn (when Send after the turn is on)",
+    "keys": ["tab"],
+    "opens": false
+  },
+  "build_plan": {
+    "scope": "plan",
+    "label": "Build the plan",
+    "keys": ["cmd+enter"],
+    "opens": false
+  },
+  "daily_toggle": {
+    "scope": "daily",
+    "label": "Daily: check or uncheck",
+    "keys": ["cmd+enter"],
+    "opens": false,
+    "repeats": true
+  },
+  "daily_indent": {
+    "scope": "daily",
+    "label": "Daily: indent",
+    "keys": ["tab"],
+    "opens": false,
+    "repeats": true
+  },
+  "daily_outdent": {
+    "scope": "daily",
+    "label": "Daily: outdent",
+    "keys": ["shift+tab"],
+    "opens": false,
+    "repeats": true
+  }
+}

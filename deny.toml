@@ -1,0 +1,65 @@
+# cargo deny check licenses sources bans advisories: what River Pilot's Rust
+# dependencies may be, where they may come from, and which known advisories
+# they may carry. CI runs licenses, sources and bans in one job and
+# advisories in its own (.github/workflows/audit.yml).
+
+[graph]
+all-features = true
+
+# The RustSec advisory database. A vulnerability in any crate fails the check.
+# An unmaintained or unsound notice fails it only for a crate that one of the
+# workspace's own crates depends on directly: cargo-deny's default, set here
+# so it cannot change unnoticed. The transitive notices need their own review:
+# most sit in the Tauri, GTK and D-Bus stacks, where only those crates'
+# maintainers can clear them. A yanked crate is a warning. An advisory with
+# no fix yet is ignored below by its ID, never by crate, with the reason and
+# what lifts it.
+[advisories]
+unmaintained = "workspace"
+unsound = "workspace"
+ignore = [
+    # chrono is unmaintained (RUSTSEC-2026-0543). The advisory covers every
+    # version, names no vulnerability, and offers no fixed release; jiff and
+    # time are the suggested replacements, and neither is a drop-in.
+    # river-pilot-core and the desktop app call chrono in about 40 files.
+    # Follow-up: move them to jiff or time, then delete this entry.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no safe upgrade; replacing it is a follow-up" },
+]
+
+# The licenses they may use. Every one is permissive or weak copyleft at file
+# level (MPL-2.0); a new license needs a review before it joins this list.
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[licenses.private]
+# The workspace's own crates are Apache-2.0 and unpublished.
+ignore = true
+
+# Every dependency names the versions it accepts; a workspace crate's own
+# path dependencies need none. Several versions of one crate are allowed: the
+# Tauri and GTK stack carries dozens, and a warning for each is noise.
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+# Crates come from crates.io alone: no other registry, no Git repository.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

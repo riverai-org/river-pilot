@@ -1,0 +1,46 @@
+{
+  "asOf": 480,
+  "before": 209,
+  "entries": [
+    {
+      "key": "[\"11111111-1111-4111-8111-111111111111\",209]",
+      "row": {
+        "body": {
+          "entries": [
+            {
+              "endAt": "2026-11-15T06:00:00.000Z",
+              "events": 7,
+              "id": "call-2-63",
+              "kind": "work",
+              "lastTool": "bash",
+              "seq": 209,
+              "startAt": "2026-11-15T06:00:00.000Z",
+              "through": 215,
+              "unfinished": 0
+            },
+            {
+              "at": "2026-11-15T06:00:00.000Z",
+              "completedSeq": 216,
+              "id": "reply-2",
+              "kind": "assistant",
+              "reply": true,
+              "seq": 216,
+              "state": "complete",
+              "text": "A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply l",
+              "textBytes": 4200
+            }
+          ]
+        },
+        "items": 8,
+        "seq": 209,
+        "shown": 1,
+        "thread_id": "11111111-1111-4111-8111-111111111111",
+        "through": 216
+      },
+      "seq": 480,
+      "tbl": "turns"
+    }
+  ],
+  "generation": "5a3d4c8e-b1f2-4d9e-8c7b-6a5f7b2c9e40",
+  "rest": []
+}

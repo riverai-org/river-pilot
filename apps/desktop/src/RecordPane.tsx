@@ -1,0 +1,2774 @@
+import {
+  createRef,
+  Fragment,
+  useCallback,
+  useContext,
+  useImperativeHandle,
+  useLayoutEffect,
+  lazy,
+  Suspense,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from 'react';
+import { ChatFind, type ChatFindHandle } from './ChatFind';
+import { ChiefHint } from './ChiefHint';
+import { openEditorFind, visibleEditorIn } from './editorFind';
+import type { PanePlacement } from './workspacePane';
+import { createPortal } from 'react-dom';
+import { NavigationContext } from './navigation';
+import { BrowserPage, browserCall } from './BrowserPage';
+import { copyText } from './clipboard';
+import { invoke } from '@tauri-apps/api/core';
+import { fileArgs, fileHost, hostName, hostsSnapshot, isLocal } from './hosts';
+import { listen } from '@tauri-apps/api/event';
+import { open } from '@tauri-apps/plugin-dialog';
+import { revealItemInDir } from '@tauri-apps/plugin-opener';
+import { Activity } from './Activity';
+import { PlanPane } from './PlanPane';
+import { ThreadChanges } from './ThreadChanges';
+import { Scratchpad, ThreadInstructions } from './ThreadInstructions';
+import { BriefList } from './BriefList';
+import { PlanList } from './PlanList';
+import { usePlanIndex, usePlans, type PlanEntry } from './planStore';
+import { Daily } from './Daily';
+import { Memory } from './Memory';
+import { StatusBoard } from './StatusBoard';
+import { Analytics } from './Analytics';
+import { OPEN_DAILY, type OpenDaily } from './dailyWriter';
+import { MilestoneEditor } from './MilestoneEditor';
+import { ContextMenu } from './ContextMenu';
+import { ActionMenu, below, belowEnd, type MenuAction, type MenuPlace } from './ActionMenu';
+import { DeleteMenuItem } from './DeleteDialog';
+import { DaemonCapabilities, useDismiss } from './hooks';
+import { FilePicker } from './FilePicker';
+import { ChangeWorkspace, workspaceChangeBlocked } from './ChangeWorkspace';
+import { ImagePreview } from './ImagePreview';
+import type { QuoteTarget } from './QuoteSelection';
+import { useLaunchCommitted } from './compose';
+import { useSubmitting } from './outbox';
+import { fileReference, type FileReference } from './fileReference';
+import { act, type ThreadPatch, workflow } from './api';
+import { useWaitOwner } from './afterConfirmed';
+import { confirmedLatest } from './provisional';
+import { isMissingDocument } from './missingDocument';
+import { report } from './report';
+import {
+  browserTab,
+  closeTab,
+  moveTab,
+  OPEN_WORKSPACE_VIEW,
+  OPEN_WORKSPACE_DOCUMENT,
+  OPEN_WORKSPACE_BROWSER,
+  FILE_ALTERNATE_HOST,
+  type WorkspaceDocumentRequest,
+  type WorkspaceBrowserRequest,
+  type FileAlternateHostUpdate,
+  OPEN_MACHINE_FILE,
+  type MachineFileRequest,
+  type AlternateHost,
+  fileKey,
+  fileTab,
+  getAlternateHost,
+  isDocumentTab,
+  isLocalAbsolutePath,
+  isWindowsAbsolutePath,
+  localFilePath,
+  openTab,
+  planOwnerId,
+  savedWorkspace,
+  type WorkspaceState,
+  type WorkspaceTab,
+  workspacePath,
+  tabMachine,
+  linkFiles,
+} from './workspace';
+import {
+  copyLinkPath,
+  openLinkRemoteForge,
+  resolveRemoteFileUrl,
+  type RemoteFileUrl,
+} from './linkActions';
+import type { EditorCommands } from './editorCommands';
+import {
+  beginDocumentCacheRequest,
+  deleteCachedDocument,
+  rememberCachedDocument,
+} from './documentCache';
+import type { FilePreview } from './fileBuffer';
+import type {
+  ActivityEvent,
+  Config,
+  KeyAction,
+  Milestone,
+  NeedsHuman,
+  PlanSummary,
+  Thread,
+  ThreadDetails,
+  Warp,
+} from './types';
+import { imeKey, label as keyLabel, openPlace, pressed, resolve } from './keys';
+import riverPilotIcon from '../icon.png';
+import { useSimulatorAvailable } from './simulatorAvailable';
+
+const FileEditor = lazy(() => import('./FileEditor'));
+const SimulatorPane = lazy(() =>
+  import('./SimulatorPane').then((module) => ({ default: module.SimulatorPane })),
+);
+const fileActions: [KeyAction, string][] = [
+  ['quick_open', 'quick-open'],
+  ['open_file', 'open'],
+  ['save', 'save'],
+  ['close_tab', 'close'],
+];
+const allViews = [
+  {
+    kind: 'instructions',
+    action: 'open_instructions',
+    label: 'Instructions',
+    path: 'M4 2h8l4 4v12H4z M11 2v5h5 M7 11h6 M7 14h6',
+  },
+  {
+    kind: 'scratchpad',
+    action: 'open_scratchpad',
+    label: 'Scratchpad',
+    path: 'M5 2h10v16H5z M8 2v16 M10 6h3 M10 9h3 M10 12h3',
+  },
+  {
+    kind: 'work',
+    action: 'open_work_log',
+    label: 'Work Log',
+    path: 'M4 3h12v14H4z M7 7h6 M7 10h6 M7 13h4',
+  },
+  {
+    kind: 'changes',
+    // No key opens it yet.
+    action: null,
+    label: 'Changes',
+    path: 'M5 3h7l3 3v11H5z M8 9h4 M10 7v4 M8 14h4',
+  },
+  {
+    kind: 'plans',
+    action: 'open_plans',
+    label: 'Plans',
+    path: 'M7 4h10 M7 10h10 M7 16h10 M2 4l1 1 2-2 M2 10l1 1 2-2 M2 16l1 1 2-2',
+  },
+  {
+    kind: 'briefs',
+    action: null,
+    label: 'Briefs',
+    path: 'M5 2h7l3 3v13H5z M8 8h4 M8 11h4 M8 14h2',
+  },
+  {
+    kind: 'needs',
+    action: 'open_needs',
+    label: 'Status board',
+    path: 'M10 3a6 6 0 1 0 0 12a6 6 0 1 0 0-12 M10 6v4 M10 12v1',
+  },
+  {
+    kind: 'daily',
+    action: 'open_daily',
+    label: 'Daily',
+    path: 'M3 4h14v13H3z M3 8h14 M7 2v4 M13 2v4 M6 11h2 M6 14h2 M10 11h4',
+  },
+  {
+    kind: 'memory',
+    action: 'open_memory',
+    label: 'Memory',
+    path: 'M10 3a5 5 0 0 0-5 5v1a4 4 0 0 0 2 3.5V16h6v-3.5A4 4 0 0 0 15 9V8a5 5 0 0 0-5-5z M8 16h4',
+  },
+  {
+    kind: 'analytics',
+    action: 'open_analytics',
+    label: 'Analytics',
+    path: 'M3 17h14 M5 14v-4 M9 14V5 M13 14v-6 M16 14V3',
+  },
+  {
+    kind: 'simulator',
+    action: 'open_simulator',
+    label: 'Simulator',
+    path: 'M6 2h8a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M8.5 15.5h3',
+  },
+] as const;
+type View = (typeof allViews)[number];
+/** Which of the strip's one-time hints have been seen: none, `plus`, then `seen`. */
+const STRIP_HINT_KEY = 'river-pilot-strip-hint';
+/** When the strip's next hint may show, in ms since the epoch: set as the wait for it begins. */
+const STRIP_HINT_AFTER_KEY = 'river-pilot-strip-hint-after';
+/** How long a new user works before the strip's first hint, and between its two hints. */
+export const STRIP_HINT_WAIT = 10 * 60_000;
+
+/** The icon of a browser tab: a globe. */
+const WEB_ICON =
+  'M10 3a7 7 0 1 0 0 14a7 7 0 1 0 0-14 M3 10h14 M10 3c2.6 2.4 2.6 11.6 0 14 M10 3c-2.6 2.4-2.6 11.6 0 14';
+
+/** Delay before showing the overlaid file-opening pill, so fast opens do not flicker. */
+const FILE_OPENING_DELAY_MS = 250;
+let lastLocationRequest = 0;
+
+/** Monotonic anchor-scroll request ID that stays distinct across reloads and history restoration. */
+function nextLocationRequest(floor = 0): number {
+  const base = Math.max(lastLocationRequest, floor);
+  const now = Date.now();
+  lastLocationRequest = now > base ? now : base + 1;
+  return lastLocationRequest;
+}
+
+function isWindowsFileUrlPath(path: string): boolean {
+  return /^\/[a-zA-Z]:[\\/]/.test(path);
+}
+
+function parentDirectory(path: string): string {
+  const windows = isWindowsAbsolutePath(path) || isWindowsFileUrlPath(path);
+  const target = isWindowsFileUrlPath(path) ? path.slice(1) : path;
+  const slash = windows
+    ? Math.max(target.lastIndexOf('/'), target.lastIndexOf('\\'))
+    : target.lastIndexOf('/');
+  if (windows) {
+    if (/^[a-zA-Z]:[\\/]/.test(target) && slash <= 2) return `${target[0]}:\\`;
+    if (target.startsWith('\\\\')) {
+      const parts = target
+        .slice(2)
+        .split(/[\\/]+/)
+        .filter(Boolean);
+      if (parts.length <= 2) return `\\\\${parts.join('\\')}`;
+    }
+  }
+  if (slash <= 0) return target.startsWith('/') ? '/' : '';
+  return target.slice(0, slash);
+}
+
+function normalizeCleanPosixPath(path: string): string {
+  const parts: string[] = [];
+  for (const segment of path.split('/')) {
+    if (!segment || segment === '.') continue;
+    parts.push(segment);
+  }
+  return `/${parts.join('/')}`;
+}
+
+function normalizeCleanWindowsPath(path: string): string {
+  let raw = path;
+  if (/^\\\\\?\\UNC\\/i.test(raw)) raw = `\\\\${raw.slice(8)}`;
+  else if (/^\\\\\?\\[a-zA-Z]:[\\/]/.test(raw)) raw = raw.slice(4);
+  else if (isWindowsFileUrlPath(raw)) raw = raw.slice(1);
+
+  if (raw.startsWith('\\\\') || raw.startsWith('//')) {
+    const parts = raw
+      .slice(2)
+      .split(/[\\/]+/)
+      .filter((segment) => segment && segment !== '.');
+    return parts.length >= 2 ? `\\\\${parts.join('\\')}` : raw.replace(/\//g, '\\');
+  }
+  const drive = `${raw[0].toUpperCase()}:`;
+  const parts = raw
+    .slice(2)
+    .split(/[\\/]+/)
+    .filter((segment) => segment && segment !== '.');
+  return `${drive}\\${parts.join('\\')}`;
+}
+
+function resolveOpenTabPath(path: string, cwd: string, host: string | null): string | undefined {
+  const windowsCwd = isWindowsAbsolutePath(cwd);
+  let candidate = path;
+  if (candidate === '~' || candidate.startsWith('~/') || candidate.startsWith('~\\')) {
+    const hosts = hostsSnapshot();
+    const home =
+      host === null ? hosts.self.home : hosts.hosts.find((link) => link.id === host)?.daemon?.home;
+    if (!home) return undefined;
+    candidate = `${home.replace(/[\\/]+$/, '')}${candidate.slice(1)}`;
+  }
+  const windowsPath =
+    windowsCwd ||
+    isWindowsAbsolutePath(candidate) ||
+    isWindowsFileUrlPath(candidate) ||
+    candidate.startsWith('\\\\?\\');
+
+  // Parent-directory segments depend on filesystem symlinks/junctions, so defer to backend canonicalization.
+  const splitPattern = windowsPath ? /[\\/]/ : '/';
+  if (candidate.split(splitPattern).includes('..')) return undefined;
+
+  if (windowsPath) {
+    if (
+      isWindowsAbsolutePath(candidate) ||
+      isWindowsFileUrlPath(candidate) ||
+      candidate.startsWith('\\\\?\\')
+    ) {
+      return normalizeCleanWindowsPath(candidate);
+    }
+    if (candidate.startsWith('/') || candidate.startsWith('\\')) return undefined;
+    if (!windowsCwd || cwd.split(/[\\/]/).includes('..')) return undefined;
+    return normalizeCleanWindowsPath(`${cwd}\\${candidate}`);
+  }
+
+  if (candidate.startsWith('/')) return normalizeCleanPosixPath(candidate);
+  if (cwd.startsWith('/')) {
+    if (cwd.split('/').includes('..')) return undefined;
+    return normalizeCleanPosixPath(`${cwd}/${candidate}`);
+  }
+  return undefined;
+}
+
+function normalizeForTabMatch(path: string, windows: boolean): string {
+  if (
+    windows ||
+    isWindowsAbsolutePath(path) ||
+    isWindowsFileUrlPath(path) ||
+    path.startsWith('\\\\?\\')
+  )
+    return normalizeCleanWindowsPath(path);
+  return path.startsWith('/') ? normalizeCleanPosixPath(path) : path;
+}
+
+function findOpenFileTab(
+  tabs: WorkspaceTab[],
+  path: string,
+  cwd: string,
+  host: string | null,
+): Extract<WorkspaceTab, { kind: 'file' | 'image' | 'external' }> | undefined {
+  // Legacy SSH remote-qualified cwds (`box:/repo`) carry machine identity outside `host`;
+  // defer them to backend `preview_document` so they can never match a local tab.
+  if (!isLocalAbsolutePath(cwd)) return undefined;
+  const resolved = resolveOpenTabPath(path, cwd, host);
+  if (!resolved) return undefined;
+  const windows = isWindowsAbsolutePath(resolved);
+  const candidateId = `file:${fileKey(cwd, resolved, host ?? undefined)}`;
+  return tabs.find((tab): tab is Extract<WorkspaceTab, { kind: 'file' | 'image' | 'external' }> => {
+    if (tab.kind !== 'file' && tab.kind !== 'image' && tab.kind !== 'external') return false;
+    if (!isLocalAbsolutePath(tab.cwd)) return false;
+    if (tab.id === candidateId) return true;
+    if ((tab.host ?? null) !== host) return false;
+    const normalizedTab = normalizeForTabMatch(tab.path, windows);
+    return normalizedTab === resolved || tab.path === resolved || tab.path === path;
+  });
+}
+
+/** Reads a document preview from its host and keeps the stale-while-revalidate document cache in sync. */
+async function fetchFilePreview(
+  path: string,
+  cwd: string,
+  machine: Pick<Thread, 'host'> | null,
+): Promise<FilePreview> {
+  const args = fileArgs(cwd, machine);
+  const tabHost = args.host ?? null;
+  const ticket = beginDocumentCacheRequest(tabHost);
+  try {
+    const preview = await invoke<FilePreview>('preview_document', { path, ...args });
+    if (preview.kind === 'text')
+      rememberCachedDocument(tabHost, cwd, preview.document.path, preview.document, ticket);
+    else {
+      deleteCachedDocument(tabHost, cwd, preview.path, ticket);
+      if (preview.path !== path) deleteCachedDocument(tabHost, cwd, path, ticket);
+    }
+    return preview;
+  } catch (error) {
+    deleteCachedDocument(tabHost, cwd, path, ticket);
+    throw error;
+  }
+}
+
+/** Imperative find handle exposed by `RecordPane` to route `find_in_chat` into the active tab. */
+export interface WorkspaceFindHandle {
+  canFind(): boolean;
+  focused(): boolean;
+  open(): boolean;
+}
+
+const WORKSPACE_SCROLLER_SELECTOR = [
+  ':scope > .document-body:not(p):not(.html-file-preview)',
+  ':scope > .plan-pane .document-body:not(p):not(.plan-live)',
+  ':scope > .file-editor > .document-body:not(p):not(.code-editor-live):not(.html-file-preview)',
+  ':scope > .daily',
+  ':scope > .memory',
+  ':scope > .changes',
+  ':scope > .status-board',
+].join(', ');
+
+export function RecordPane({
+  actionsTarget,
+  findRef,
+  tabCount,
+  placePane,
+  roomForSidebar,
+  visible = true,
+  inSheet = false,
+  takeover = false,
+  showChat,
+  config,
+  warps,
+  threads,
+  reveal,
+  thread,
+  details,
+  openPalette,
+  fail,
+  select,
+  requestDelete,
+  dates,
+  setDates,
+  needsHuman = [],
+  openNeed = select,
+  openWarp,
+  statusEvent,
+  openStatusEvent,
+  save,
+  finish,
+  agentSimulators,
+  agentSimulatorActivity,
+}: {
+  actionsTarget: HTMLDivElement | null;
+  findRef?: RefObject<WorkspaceFindHandle | null>;
+  /** Told how many tabs the pane has open, for the title bar's button to count. */
+  tabCount?(count: number): void;
+  /** Makes the pane a sidebar beside the chat, or tabs in the chat's place. */
+  placePane?(placement: PanePlacement): void;
+  /** Whether the window is wide enough for the pane as a column beside the chat. */
+  roomForSidebar?: boolean;
+  visible?: boolean;
+  /** The pane is currently displayed as a sheet over the conversation. */
+  inSheet?: boolean;
+  /** The pane is in the chat's place: its strip leads with the chat, which `showChat` brings back. */
+  takeover?: boolean;
+  showChat?(): void;
+  config: Config;
+  warps: Warp[];
+  threads: Thread[];
+  reveal(): void;
+  thread?: Thread;
+  details?: ThreadDetails;
+  openPalette(): void;
+  fail(error: unknown): void;
+  select(id: string): void;
+  requestDelete?(id: string): void;
+  dates: { from: string; to: string };
+  setDates(dates: { from: string; to: string }): void;
+  needsHuman?: NeedsHuman[];
+  openNeed?(threadId: string, itemId?: string, needId?: string): void;
+  openWarp?(id: string): void;
+  statusEvent?: ActivityEvent;
+  openStatusEvent?(event: ActivityEvent): void;
+  /**
+   * Saves a thread edit; the window's own applies it at once and confirms it by id. `from` is
+   * the control that asked, which a confirmation of the move opens beside.
+   */
+  save(patch: ThreadPatch, from?: Element): Promise<unknown>;
+  /** Marks a delegated thread's work finished, which retires it; the window's own asks first for a persistent one. */
+  finish(thread: Thread, from?: Element): Promise<unknown>;
+  /** The devices agents act on now (`agentSimulatorDevices`), for the Simulator pane. */
+  agentSimulators?: string;
+  /** Encoded `<udid>\t<threadId>\t<action>` lines of running simulator calls on this daemon. */
+  agentSimulatorActivity?: string;
+}) {
+  const capabilities = useContext(DaemonCapabilities);
+  /** Owns a copy's wait for a thread being created: it ends with the pane, or its thread. */
+  const copyWaits = useWaitOwner(thread?.id);
+  const simulators = useSimulatorAvailable();
+  const views = useMemo(
+    () =>
+      allViews.filter(
+        (view) =>
+          (view.kind !== 'daily' || config.daily) &&
+          // Memory is experimental and off by default; Settings turns it on.
+          (view.kind !== 'memory' || !!config.memory?.enabled) &&
+          // A daemon from before `thread_diff` cannot read a diff, so it offers no Changes.
+          (view.kind !== 'changes' || capabilities.includes('thread_diff')) &&
+          // Simulators run where Xcode (macOS) or the Android SDK (macOS/Linux) is installed.
+          (view.kind !== 'simulator' || simulators),
+      ),
+    [config.daily, config.memory, capabilities, simulators],
+  );
+  // A tab is offered while its view is: a document, or a view this window lists now. Memory or
+  // Daily turned off in Settings, or a view a newer build retired, offers none.
+  /**
+   * Whether this window can show a web page. The page is a native window laid over the pane,
+   * which the host can place only on macOS so far: a Wayland session does not let a window say
+   * where it is. Elsewhere browser tabs are not offered, and a saved one stays saved.
+   */
+  const pages = 'mac' in window.document.documentElement.dataset;
+  const offered = (tab: WorkspaceTab) =>
+    tab.kind === 'browser'
+      ? pages
+      : isDocumentTab(tab) || views.some((view) => view.kind === tab.kind);
+  /**
+   * `state` with an offered tab active, or none. A tab whose view is off stays saved, so turning
+   * the view back on brings it back, but is never the one shown.
+   */
+  const settled = (state: WorkspaceState): WorkspaceState =>
+    state.active && !state.tabs.some((tab) => tab.id === state.active && offered(tab))
+      ? { ...state, active: '' }
+      : state;
+  const navigation = useContext(NavigationContext);
+  const storageKey = `river-pilot-workspace-${thread?.id ?? 'empty'}`;
+  const [workspace, setWorkspace] = useState<WorkspaceState>(() => {
+    const workspace = savedWorkspace(localStorage.getItem(storageKey));
+    const tab = navigation?.entry.location.document;
+    return tab && offered(tab)
+      ? openTab(workspace, tab)
+      : navigation
+        ? { ...workspace, active: '' }
+        : workspace;
+  });
+  const latestWorkspace = useRef(workspace);
+  useLayoutEffect(() => {
+    latestWorkspace.current = workspace;
+  }, [workspace]);
+  const destination = navigation?.entry;
+  const [handledDestination, setHandledDestination] = useState(destination);
+  if (destination && destination !== handledDestination) {
+    const tab = destination.location.document;
+    setWorkspace(tab && offered(tab) ? openTab(workspace, tab) : { ...workspace, active: '' });
+    setHandledDestination(destination);
+  }
+  const [viewActions, setViewActions] = useState<HTMLDivElement | null>(null);
+  /** The right of the document's action row, beside Reveal, for a document's own icons. */
+  const [documentIcons, setDocumentIcons] = useState<HTMLDivElement | null>(null);
+  const [dirty, setDirty] = useState<Record<string, boolean>>({});
+  const editors = useMemo(
+    () => new Map(workspace.tabs.map((tab) => [tab.id, createRef<EditorCommands>()])),
+    [workspace.tabs],
+  );
+  const commandsFor = (id: string) => editors.get(id)!;
+  const [names, setNames] = useState<Record<string, string>>({});
+  const [tabMenu, setTabMenu] = useState<{ tab: WorkspaceTab; x: number; y: number }>();
+  const [tabMenuRemoteEntry, setTabMenuRemoteEntry] = useState<{
+    tabId: string;
+    remote: RemoteFileUrl | null;
+  }>();
+  const tabMenuRemote =
+    tabMenu && tabMenu.tab.kind === 'file' && tabMenuRemoteEntry?.tabId === tabMenu.tab.id
+      ? tabMenuRemoteEntry.remote
+      : null;
+  useEffect(() => {
+    if (!tabMenu || tabMenu.tab.kind !== 'file') return;
+    let active = true;
+    const { id: tabId, path, cwd, host } = tabMenu.tab;
+    void resolveRemoteFileUrl(path, cwd, host, capabilities).then((resolved) => {
+      if (active) setTabMenuRemoteEntry({ tabId, remote: resolved });
+    });
+    return () => {
+      active = false;
+    };
+  }, [tabMenu, capabilities]);
+  const tabMenuCommands = tabMenu ? (editors.get(tabMenu.tab.id)?.current ?? null) : null;
+  const editorChanged = (tabId: string, dirty: boolean, name?: string) => {
+    setDirty((current) => (current[tabId] === dirty ? current : { ...current, [tabId]: dirty }));
+    if (name !== undefined)
+      setNames((current) => (current[tabId] === name ? current : { ...current, [tabId]: name }));
+    setTabMenu((menu) => (menu?.tab.id === tabId ? { ...menu } : menu));
+  };
+  const tabMenuRef = useRef<HTMLDivElement>(null);
+  useDismiss(!!tabMenu, tabMenuRef, () => setTabMenu(undefined));
+  const [draggedTab, setDraggedTab] = useState('');
+  // A tab opened since the pane came up grows into the strip; one being closed shrinks out of
+  // it first. The tabs the pane came up with are simply there.
+  const [settledTabs, setSettledTabs] = useState(
+    () => new Set(workspace.tabs.map((tab) => tab.id)),
+  );
+  const [closingTabs, setClosingTabs] = useState<Record<string, number>>({});
+  /** Closes tab `id`: at once without motion, or once `from`, its tab, has shrunk away. */
+  const shutTab = (id: string, from: HTMLElement | null) => {
+    // No motion where it is unwanted, or where there is no telling.
+    if (!from || (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? true)) {
+      change((state) => closeTab(state, id));
+      return;
+    }
+    setClosingTabs((closing) => ({ ...closing, [id]: from.getBoundingClientRect().width }));
+    // What comes in front next does so at once, while the tab shrinks.
+    change((state) => ({ ...state, active: closeTab(state, id).active }));
+  };
+  /** Whether the press that just ended moved a tab, so its click selects nothing. */
+  const tabMoved = useRef(false);
+  /** The tab being dragged: where the pointer holds it, and how to put it under the pointer. */
+  const tabDrag = useRef<{ place(): void }>(undefined);
+  /**
+   * Drags a tab along the strip. Once the pointer has travelled the tab lifts and follows it,
+   * and changes places with a neighbour each time its leading edge passes that neighbour's middle.
+   * Only the order changes, so history and the open document stay as they are.
+   */
+  const dragTab = (id: string, down: ReactPointerEvent<HTMLDivElement>) => {
+    if (down.button !== 0 || (down.target as Element).closest('.close-tab')) return;
+    const strip = down.currentTarget.parentElement!;
+    const start = down.clientX;
+    const held = start - down.currentTarget.getBoundingClientRect().left;
+    let pointer = start;
+    let shift = 0;
+    let moving = false;
+    tabMoved.current = false;
+    const own = () => strip.querySelector<HTMLElement>(`.editor-tab[data-tab="${CSS.escape(id)}"]`);
+    // Keeps the tab under the pointer, wherever the order now lays it out, within the strip.
+    const place = () => {
+      const tab = own();
+      if (!tab) return;
+      const box = tab.getBoundingClientRect();
+      const bounds = strip.getBoundingClientRect();
+      const laidOut = box.left - shift;
+      const left = Math.min(Math.max(pointer - held, bounds.left), bounds.right - box.width);
+      shift = left - laidOut;
+      tab.style.transform = `translateX(${shift}px)`;
+    };
+    const move = (event: PointerEvent) => {
+      if (!moving && Math.abs(event.clientX - start) < 4) return;
+      if (!moving) {
+        moving = true;
+        tabMoved.current = true;
+        tabDrag.current = { place };
+        setDraggedTab(id);
+      }
+      const rightwards = event.clientX > pointer;
+      pointer = event.clientX;
+      place();
+      const tab = own();
+      if (!tab) return;
+      const items = [...strip.querySelectorAll<HTMLElement>('.editor-tab')];
+      const at = items.indexOf(tab);
+      const middle = (item: HTMLElement) => {
+        const box = item.getBoundingClientRect();
+        return box.left + box.width / 2;
+      };
+      // The edge the tab leads with decides, so a wide tab still reaches the first and last places.
+      const box = tab.getBoundingClientRect();
+      const next = items[at + 1];
+      const previous = items[at - 1];
+      const to =
+        rightwards && next && box.right > middle(next)
+          ? next
+          : !rightwards && previous && box.left < middle(previous)
+            ? previous
+            : undefined;
+      if (!to) return;
+      const state = moveTab(latestWorkspace.current, id, to.dataset.tab!);
+      latestWorkspace.current = state;
+      setWorkspace(state);
+    };
+    const end = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', end);
+      window.removeEventListener('pointercancel', end);
+      const tab = own();
+      if (tab) tab.style.transform = '';
+      tabDrag.current = undefined;
+      setDraggedTab('');
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', end);
+    window.addEventListener('pointercancel', end);
+  };
+  /** Keeps a browser tab's saved address and title in step with its page, outside history. */
+  const patchBrowserTab = (id: string, patch: { url?: string; title?: string }) => {
+    const state = latestWorkspace.current;
+    const next = {
+      ...state,
+      tabs: state.tabs.map((tab) =>
+        tab.id === id && tab.kind === 'browser'
+          ? {
+              ...tab,
+              url: patch.url ?? tab.url,
+              // A page keeps its title until it is another page.
+              title: patch.title ?? (patch.url && patch.url !== tab.url ? undefined : tab.title),
+            }
+          : tab,
+      ),
+    };
+    latestWorkspace.current = next;
+    setWorkspace(next);
+    // The place in history that shows this tab keeps its page's address too, so going back
+    // to the tab once it is closed opens the page it had, not an empty one.
+    const patched = next.tabs.find((tab) => tab.id === id);
+    const current = navigation?.history.getState().current.location;
+    if (navigation && patched && current?.document?.id === id)
+      navigation.history.amend({ ...current, document: patched });
+  };
+  // A browser tab closed in this thread closes its page; a change of thread only hides it.
+  const browserTabs = useRef({ key: storageKey, ids: [] as string[] });
+  useEffect(() => {
+    const ids = workspace.tabs.flatMap((tab) => (tab.kind === 'browser' ? [tab.id] : []));
+    const before = browserTabs.current;
+    browserTabs.current = { key: storageKey, ids };
+    if (before.key !== storageKey) return;
+    for (const id of before.ids)
+      if (!ids.includes(id)) browserCall('browser_close', id).catch(fail);
+  }, [workspace.tabs, storageKey, fail]);
+  // The open tab is in view in a strip that scrolls.
+  useLayoutEffect(() => {
+    pane.current
+      ?.querySelector('.editor-tab.active')
+      ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [workspace.active]);
+  // A change of order lays the dragged tab out elsewhere: put it back under the pointer before paint.
+  useLayoutEffect(() => tabDrag.current?.place(), [workspace.tabs]);
+  const [rename, setRename] = useState<{ tab: WorkspaceTab; name: string }>();
+  const [renaming, setRenaming] = useState(false);
+  const [renameError, setRenameError] = useState('');
+  const renameWasOpen = useRef(false);
+  useEffect(() => {
+    if (!rename && renameWasOpen.current && window.document.activeElement === window.document.body)
+      pane.current
+        ?.querySelector<HTMLElement>('.workspace-panel:not([hidden]) .cm-content')
+        ?.focus();
+    renameWasOpen.current = !!rename;
+  }, [rename]);
+
+  const [milestone, setMilestone] = useState<Partial<Milestone>>();
+  const [focusDaily, setFocusDaily] = useState<OpenDaily>();
+  const [openingMilestone, setOpeningMilestone] = useState(false);
+  const milestoneRequest = useRef(0);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [filePicker, setFilePicker] = useState(false);
+  const [changingWorkspace, setChangingWorkspace] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const openFileRequest = useRef(0);
+  const failedTabs = useRef(new Set<string>());
+  const [reopenNonce, setReopenNonce] = useState<Record<string, number>>({});
+  const tabErrorChanged = (id: string, failed: boolean) => {
+    if (failed) failedTabs.current.add(id);
+    else failedTabs.current.delete(id);
+  };
+  const pane = useRef<HTMLElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const chatFind = useRef<ChatFindHandle>(null);
+  const findViewportRef = useRef<HTMLElement | null>(null);
+  const findContentRef = useRef<HTMLElement | null>(null);
+  const pendingEditorFindTab = useRef<string | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findTargetRevision, setFindTargetRevision] = useState(0);
+  const handleFindOpenChange = useCallback((open: boolean) => {
+    setFindOpen(open);
+    if (!open) pendingEditorFindTab.current = null;
+  }, []);
+  const planIds = workspace.tabs.flatMap((tab) => (tab.kind === 'plan' ? [tab.artifactId] : []));
+  const openPlans = usePlans(planIds);
+  const knownPlans = planIds.flatMap((id) => openPlans.plan(id).plan ?? []);
+  const plansIndex = usePlanIndex(
+    visible &&
+      workspace.tabs.some(
+        (tab) => tab.id === workspace.active && (tab.kind === 'plans' || tab.kind === 'briefs'),
+      ),
+    threads,
+    warps,
+  );
+  // Saved tabs outlive the views they name: a view tab shows only while its
+  // view exists and is enabled (a Daily tab saved while Daily was on stays
+  // hidden until it is on again; a tab whose view was removed never shows).
+  const tabs = workspace.tabs
+    .filter(offered)
+    .map((tab) => (tab.kind === 'plan' ? { ...tab, threadId: planOwnerId(tab, knownPlans) } : tab));
+  useDismiss(menuOpen, menuRef, () => setMenuOpen(false));
+  /** The menu's ··· button: what a move chosen in the menu points back to once the menu closes. */
+  const menuToggle = () => menuRef.current?.querySelector('.pane-menu-toggle') ?? undefined;
+  const activeTab = tabs.find((tab) => tab.id === workspace.active);
+  const activeFile = activeTab && localFilePath(activeTab);
+  const resolveActiveFind = ():
+    | { kind: 'none' }
+    | { kind: 'editor'; editor: HTMLElement }
+    | { kind: 'dom'; viewport: HTMLElement; content: HTMLElement } => {
+    if (!visible || !activeTab || activeTab.kind === 'browser' || activeTab.kind === 'image')
+      return { kind: 'none' };
+    const panel = pane.current?.querySelector<HTMLElement>('.workspace-panel:not([hidden])');
+    if (!panel) return { kind: 'none' };
+    const editor = visibleEditorIn(panel);
+    if (editor) return { kind: 'editor', editor };
+    if (panel.querySelector('.html-file-preview')) return { kind: 'none' };
+    const scroller = panel.querySelector<HTMLElement>(WORKSPACE_SCROLLER_SELECTOR);
+    const target = scroller && !scroller.closest('[hidden]') ? scroller : panel;
+    return { kind: 'dom', viewport: target, content: target };
+  };
+  const isEditorLoading = (panel: HTMLElement): boolean => {
+    if (!activeTab) return false;
+    if (activeTab.kind === 'plan' || activeTab.kind === 'new-plan') {
+      if (panel.querySelector('.plan-preview:not(.plan-live)')) return false;
+      return !!(
+        panel.querySelector('.plan-source, .plan-live, [role="status"]') ||
+        (activeTab.kind === 'plan' && !openPlans.plan(activeTab.artifactId).plan)
+      );
+    }
+    if (activeTab.kind === 'file') {
+      if (
+        panel.querySelector(
+          '.file-preview:not(.code-editor-live), .html-file-preview, .document-error',
+        )
+      )
+        return false;
+      return !!panel.querySelector(
+        '.code-editor:not([hidden]), .code-editor-live:not([hidden]), [role="status"], .file-editor > p.muted',
+      );
+    }
+    return false;
+  };
+  const syncActiveTabFind = useEffectEvent(() => {
+    if (pendingEditorFindTab.current && pendingEditorFindTab.current !== workspace.active)
+      pendingEditorFindTab.current = null;
+    const resolved = resolveActiveFind();
+    if (resolved.kind === 'dom') {
+      findViewportRef.current = resolved.viewport;
+      findContentRef.current = resolved.content;
+      return;
+    }
+    findViewportRef.current = null;
+    findContentRef.current = null;
+    if (findOpen && visible) chatFind.current?.close(false);
+  });
+  useLayoutEffect(() => {
+    syncActiveTabFind();
+  }, [visible, workspace.active]);
+  const refreshFindTarget = useEffectEvent(() => {
+    const resolved = resolveActiveFind();
+    if (resolved.kind === 'dom') {
+      const panel = pane.current?.querySelector<HTMLElement>('.workspace-panel:not([hidden])');
+      if (panel && !isEditorLoading(panel)) pendingEditorFindTab.current = null;
+      if (
+        findViewportRef.current !== resolved.viewport ||
+        findContentRef.current !== resolved.content
+      ) {
+        findViewportRef.current = resolved.viewport;
+        findContentRef.current = resolved.content;
+        setFindTargetRevision((current) => current + 1);
+      }
+      return;
+    }
+    findViewportRef.current = null;
+    findContentRef.current = null;
+    const activeEl = window.document.activeElement;
+    const stillInWorkspace =
+      !window.document.querySelector('dialog[open]') &&
+      (takeover ||
+        inSheet ||
+        pane.current?.closest<HTMLElement>('[data-active-surface]')?.dataset.activeSurface ===
+          'workspace') &&
+      (!activeEl ||
+        activeEl === window.document.body ||
+        activeEl === window.document.documentElement ||
+        !!pane.current?.contains(activeEl));
+    const handoff =
+      visible &&
+      stillInWorkspace &&
+      resolved.kind === 'editor' &&
+      !!activeTab &&
+      pendingEditorFindTab.current === activeTab.id;
+    const initial = handoff ? chatFind.current?.state() : undefined;
+    pendingEditorFindTab.current = null;
+    if (visible) chatFind.current?.close(false);
+    if (handoff) openEditorFind(resolved.editor, initial);
+  });
+  useEffect(() => {
+    if (!findOpen || !visible) return;
+    const panel = pane.current?.querySelector<HTMLElement>('.workspace-panel:not([hidden])');
+    if (!panel) return;
+    refreshFindTarget();
+    const observer = new MutationObserver(() => refreshFindTarget());
+    observer.observe(panel, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['hidden'],
+    });
+    return () => observer.disconnect();
+  }, [findOpen, visible, workspace.active]);
+  useImperativeHandle(findRef, (): WorkspaceFindHandle => ({
+    canFind() {
+      return resolveActiveFind().kind !== 'none';
+    },
+    focused() {
+      const resolved = resolveActiveFind();
+      if (resolved.kind === 'editor') {
+        const active = window.document.activeElement;
+        return (
+          !!active &&
+          resolved.editor.contains(active) &&
+          active.matches('.cm-search input[main-field="true"]')
+        );
+      }
+      if (resolved.kind === 'dom') {
+        return (
+          !!pane.current &&
+          !!window.document.activeElement?.matches('.chat-find input[type="text"]') &&
+          pane.current.contains(window.document.activeElement)
+        );
+      }
+      return false;
+    },
+    open() {
+      const resolved = resolveActiveFind();
+      if (resolved.kind === 'editor') {
+        pendingEditorFindTab.current = null;
+        chatFind.current?.close(false);
+        return openEditorFind(resolved.editor);
+      }
+      if (resolved.kind === 'dom') {
+        const panel = pane.current?.querySelector<HTMLElement>('.workspace-panel:not([hidden])');
+        pendingEditorFindTab.current =
+          activeTab && panel && isEditorLoading(panel) ? activeTab.id : null;
+        if (
+          findViewportRef.current !== resolved.viewport ||
+          findContentRef.current !== resolved.content
+        ) {
+          findViewportRef.current = resolved.viewport;
+          findContentRef.current = resolved.content;
+          setFindTargetRevision((current) => current + 1);
+        }
+        chatFind.current?.open();
+        return true;
+      }
+      return false;
+    },
+  }));
+  const revealInFinder = (path: string) => void revealItemInDir(path).catch(fail);
+  /** Reveal in Finder, for the open file or from a tab's menu. */
+  const revealClicked = (path: string) => {
+    revealInFinder(path);
+  };
+  /** A tab's close button, or Close tab in its menu. */
+  const closeTabClicked = (id: string) => {
+    change((state) => closeTab(state, id));
+  };
+  const planSummary = (id: string) =>
+    openPlans.plan(id).summary ?? plansIndex.index?.plans.find((plan) => plan.id === id);
+  const artifactKind = (tab: Extract<WorkspaceTab, { kind: 'plan' }>) =>
+    openPlans.plan(tab.artifactId).plan?.kind ??
+    planSummary(tab.artifactId)?.kind ??
+    tab.artifactKind;
+  function title(tab: WorkspaceTab) {
+    if (tab.kind !== 'file' && names[tab.id]) return names[tab.id];
+    if ('path' in tab) return tab.path.split('/').pop() ?? tab.path;
+    if (tab.kind === 'plan') {
+      const plan = openPlans.plan(tab.artifactId).plan ?? planSummary(tab.artifactId);
+      return plan?.title ?? (artifactKind(tab) === 'brief' ? 'Brief' : 'Plan');
+    }
+    if (tab.kind === 'new-plan') return 'New plan';
+    if (tab.kind === 'browser') {
+      if (tab.title) return tab.title;
+      return tab.url ? host(tab.url) : 'New tab';
+    }
+    return views.find((view) => view.kind === tab.kind)!.label;
+  }
+  /** `quiet` brings a document no one asked for just now in front without showing the pane. */
+  const change = (
+    update: (state: WorkspaceState) => WorkspaceState,
+    replace = false,
+    quiet = false,
+  ) => {
+    if (!pane.current) return;
+    // Closing a tab never lands on one whose view is off.
+    const next = settled(update(latestWorkspace.current));
+    latestWorkspace.current = next;
+    setWorkspace(next);
+    const document = next.tabs.find((tab) => tab.id === next.active);
+    if (navigation)
+      navigation.history.navigate(
+        {
+          ...navigation.history.getState().current.location,
+          document,
+          destination: undefined,
+          statusEvent: document?.kind === 'needs' ? statusEvent : undefined,
+        },
+        { replace, quiet, title: document ? title(document) : undefined },
+      );
+  };
+  useEffect(() => {
+    localStorage.setItem(
+      storageKey,
+      JSON.stringify(workspace, (key, value) => (key === 'location' ? undefined : value)),
+    );
+  }, [storageKey, workspace]);
+  const openWorkspaceTab = (tab: WorkspaceTab) => change((state) => openTab(state, tab));
+  const [handledStatusEvent, setHandledStatusEvent] = useState(statusEvent);
+  if (statusEvent && statusEvent !== handledStatusEvent) {
+    setWorkspace(openTab(workspace, { id: 'needs', kind: 'needs' }));
+    setHandledStatusEvent(statusEvent);
+  }
+  const openMilestone = async (threadId: string, id: string) => {
+    const version = ++milestoneRequest.current;
+    setOpeningMilestone(true);
+    try {
+      const record = await workflow<ThreadDetails>(threadId, 'details', {
+        milestones: 'newest',
+        milestone: id,
+      });
+      if (version !== milestoneRequest.current) return;
+      const result = record.milestones.find((result) => result.id === id);
+      if (!result) throw new Error(`Result ${id} was not found in thread ${threadId}`);
+      setMilestone(result);
+    } catch (error) {
+      if (version === milestoneRequest.current) fail(error);
+    } finally {
+      if (version === milestoneRequest.current) setOpeningMilestone(false);
+    }
+  };
+  useEffect(
+    () => () => {
+      milestoneRequest.current++;
+      openFileRequest.current++;
+    },
+    [],
+  );
+  const openPlan = (plan: PlanSummary) =>
+    openWorkspaceTab({
+      id: `plan:${plan.id}`,
+      kind: 'plan',
+      artifactId: plan.id,
+      threadId: plan.threadId,
+      artifactKind: plan.kind,
+    });
+  // Text selected in a rendered document quotes into this thread's message box.
+  const submitting = useSubmitting(thread?.id ?? '');
+  const launchIsCommitted = useLaunchCommitted();
+  const quoteTarget: QuoteTarget | undefined = thread && {
+    threadId: thread.id,
+    locked: submitting || !launchIsCommitted,
+  };
+  /** Opens the file `reference` names from `cwd` on `machine`'s host, or this machine's for `null`. */
+  const openFileTab = async (
+    reference: FileReference,
+    cwd: string,
+    machine: Pick<Thread, 'host'> | null,
+    alternateHost?: AlternateHost,
+  ) => {
+    const tabHost = fileArgs(cwd, machine).host ?? null;
+    const existing = findOpenFileTab(latestWorkspace.current.tabs, reference.path, cwd, tabHost);
+    const revalidatingExisting = !!existing;
+    if (existing) {
+      reveal();
+      setOpening(false);
+      if (existing.kind === 'file') {
+        const alternate =
+          alternateHost ?? getAlternateHost(tabHost, existing.path) ?? existing.alternateHost;
+        openWorkspaceTab({
+          ...existing,
+          ...(reference.location
+            ? {
+                location: {
+                  ...reference.location,
+                  request: nextLocationRequest(existing.location?.request),
+                },
+              }
+            : {}),
+          ...(alternate ? { alternateHost: alternate } : {}),
+        });
+      } else {
+        openWorkspaceTab(existing);
+      }
+    }
+
+    const version = ++openFileRequest.current;
+    if (!revalidatingExisting) {
+      reveal();
+      setOpening(true);
+    }
+    const startMove = navigation?.history.getMove();
+    try {
+      const preview = await fetchFilePreview(reference.path, cwd, machine);
+      if (version !== openFileRequest.current || startMove !== navigation?.history.getMove())
+        return;
+      const resolvedPath = preview.kind === 'text' ? preview.document.path : preview.path;
+      const alternate = alternateHost ?? getAlternateHost(tabHost, resolvedPath);
+      const nextTab = fileTab(
+        preview,
+        cwd,
+        reference.location && { ...reference.location, request: nextLocationRequest() },
+        tabHost,
+        alternate,
+      );
+      if (revalidatingExisting) {
+        const sameTab = nextTab.id === existing.id;
+        if (sameTab && nextTab.kind === existing.kind) {
+          if (existing.kind === 'file') {
+            if (!failedTabs.current.has(existing.id)) return;
+            setReopenNonce((counts) => ({
+              ...counts,
+              [nextTab.id]: (counts[nextTab.id] ?? 0) + 1,
+            }));
+            return;
+          }
+          if (existing.kind === 'image') {
+            setReopenNonce((counts) => ({
+              ...counts,
+              [nextTab.id]: (counts[nextTab.id] ?? 0) + 1,
+            }));
+            return;
+          }
+          if (nextTab.kind === 'external' && nextTab.reason === existing.reason) return;
+        } else if (
+          (nextTab.kind === 'image' || failedTabs.current.has(nextTab.id)) &&
+          latestWorkspace.current.tabs.some(
+            (tab) => tab.id === nextTab.id && tab.kind === nextTab.kind,
+          )
+        ) {
+          setReopenNonce((counts) => ({
+            ...counts,
+            [nextTab.id]: (counts[nextTab.id] ?? 0) + 1,
+          }));
+        }
+        change((state) => openTab(state, nextTab), true);
+      } else openWorkspaceTab(nextTab);
+    } catch (error) {
+      if (version !== openFileRequest.current || startMove !== navigation?.history.getMove())
+        return;
+      throw error;
+    } finally {
+      if (version === openFileRequest.current) setOpening(false);
+    }
+  };
+  /** Opens a plan, or a file at `path` from `cwd` on `machine`'s host: by default the workspace
+   * of `owner`, the selected thread. A file tab passes its own folder and host, so its links open
+   * whichever thread is selected, or none. */
+  const view = async (
+    path: string,
+    owner = thread,
+    cwd = owner && workspacePath(owner),
+    machine: Pick<Thread, 'host'> | undefined = owner,
+  ) => {
+    if (!path) return;
+    if (path.startsWith('artifact:') || path.startsWith('brief:')) {
+      const brief = path.startsWith('brief:');
+      const id = path.slice((brief ? 'brief:' : 'artifact:').length);
+      const summary = knownPlans.find((plan) => plan.id === id) ?? planSummary(id);
+      const threadId = summary?.threadId ?? owner?.id;
+      if (!threadId) return;
+      const artifactKind = summary?.kind ?? (brief ? 'brief' : undefined);
+      reveal();
+      openWorkspaceTab({
+        id: `plan:${id}`,
+        kind: 'plan',
+        artifactId: id,
+        threadId,
+        ...(artifactKind ? { artifactKind } : {}),
+      });
+    } else {
+      const reference = fileReference(path);
+      if (!reference) throw new Error(`Not a local file: ${path}`);
+      const resolvedCwd =
+        cwd ||
+        (isLocalAbsolutePath(reference.path) || isWindowsFileUrlPath(reference.path)
+          ? parentDirectory(reference.path)
+          : '');
+      if (!resolvedCwd) return;
+      await openFileTab(reference, resolvedCwd, machine ?? null);
+    }
+  };
+  /** The files a Needs-you card or Daily item links to: from the workspace of the thread that
+   * wrote it, or this pane's thread's when that thread is not here. */
+  const filesOf = (threadId: string | undefined) =>
+    linkFiles(threads, thread, threadId, (path, owner) => void view(path, owner).catch(fail));
+  const openDocument = useEffectEvent(({ document, threadId }: WorkspaceDocumentRequest) => {
+    if (threadId === thread?.id)
+      void view(document, thread).catch((error: unknown) => {
+        if (threadId) void report(error, threadId);
+        else fail(error);
+      });
+  });
+  const runOpenMachineFile = ({
+    path,
+    host,
+    location,
+    threadId,
+    alternateHost,
+  }: MachineFileRequest) => {
+    const directory = parentDirectory(path) || '/';
+    void openFileTab(
+      { path, location },
+      directory,
+      host === null ? null : { host },
+      alternateHost,
+    ).catch((error: unknown) => {
+      // The link that asked is its thread's; a file it found that does not open is too.
+      if (threadId) void report(error, threadId);
+      else fail(error);
+    });
+  };
+  const openMachineFile = useEffectEvent(runOpenMachineFile);
+  const openBrowserUrl = useEffectEvent(({ url }: WorkspaceBrowserRequest) => {
+    if (!pages || !url) return;
+    reveal();
+    const existing = workspace.tabs.find((item) => item.kind === 'browser' && item.url === url);
+    openWorkspaceTab(existing ?? browserTab(url));
+  });
+  const updateAlternateHost = useEffectEvent(
+    ({ host: targetHost, path: targetPath, alternateHost }: FileAlternateHostUpdate) => {
+      const state = latestWorkspace.current;
+      let changed = false;
+      const tabs = state.tabs.map((tab) => {
+        if (tab.kind !== 'file' || tab.host !== targetHost || tab.path !== targetPath) return tab;
+        if (
+          tab.alternateHost?.host === alternateHost?.host &&
+          tab.alternateHost?.path === alternateHost?.path
+        )
+          return tab;
+        changed = true;
+        return { ...tab, alternateHost };
+      });
+      if (!changed) return;
+      const next = { ...state, tabs };
+      latestWorkspace.current = next;
+      setWorkspace(next);
+      const current = navigation?.history.getState().current.location;
+      const patched = current?.document && tabs.find((tab) => tab.id === current.document?.id);
+      if (navigation && current && patched) {
+        navigation.history.amend({ ...current, document: patched });
+      }
+    },
+  );
+  useEffect(() => {
+    const open = (event: Event) =>
+      openDocument((event as CustomEvent<WorkspaceDocumentRequest>).detail);
+    const openOnMachine = (event: Event) =>
+      openMachineFile((event as CustomEvent<MachineFileRequest>).detail);
+    const openBrowser = (event: Event) =>
+      openBrowserUrl((event as CustomEvent<WorkspaceBrowserRequest>).detail);
+    const onAlternate = (event: Event) =>
+      updateAlternateHost((event as CustomEvent<FileAlternateHostUpdate>).detail);
+    window.addEventListener(OPEN_WORKSPACE_DOCUMENT, open);
+    window.addEventListener(OPEN_MACHINE_FILE, openOnMachine);
+    window.addEventListener(OPEN_WORKSPACE_BROWSER, openBrowser);
+    window.addEventListener(FILE_ALTERNATE_HOST, onAlternate);
+    return () => {
+      window.removeEventListener(OPEN_WORKSPACE_DOCUMENT, open);
+      window.removeEventListener(OPEN_MACHINE_FILE, openOnMachine);
+      window.removeEventListener(OPEN_WORKSPACE_BROWSER, openBrowser);
+      window.removeEventListener(FILE_ALTERNATE_HOST, onAlternate);
+    };
+  }, []);
+  // The native picker browses this Mac; a thread elsewhere reads on its host.
+  const remoteHost = isLocal(thread) ? '' : hostName(thread);
+  const pickerHint = remoteHost
+    ? `Files open on ${remoteHost}; use Search files or a path in the thread`
+    : undefined;
+  // The system's file picker is open: asked for again, it stays the one.
+  const picking = useRef(false);
+  const openFile = async () => {
+    if (remoteHost || picking.current) return;
+    picking.current = true;
+    let path: string | null;
+    try {
+      path = await open({
+        multiple: false,
+        defaultPath: thread?.cwd,
+        title: 'Open file',
+      });
+    } finally {
+      picking.current = false;
+    }
+    if (path) await view(path, thread, path.slice(0, path.lastIndexOf('/')) || '/');
+  };
+  /** Open file…, on the empty pane or in the workspace menu. */
+  const openFileClicked = () => {
+    void openFile().catch(fail);
+  };
+  /** Whether the pane shows the view `kind`. */
+  const viewShows = useEffectEvent(
+    (kind: View['kind']) => visible && latestWorkspace.current.active === kind,
+  );
+  const presentView = useEffectEvent((kind: View['kind']) => {
+    reveal();
+    openWorkspaceTab({ id: kind, kind });
+  });
+  /** Shows the view `kind`; whether that changed anything: one already showing is not. */
+  const openView = useEffectEvent((kind: View['kind']) => {
+    if (viewShows(kind)) return false;
+    presentView(kind);
+    return true;
+  });
+  /**
+   * Runs a view, Search files or Open file as the menu or a key asks
+   * (`openPlace`): counted only where it was not showing already. Whether
+   * the pane took it: Search files and Open file need a thread, and Open
+   * file one on this Mac.
+   */
+  const placeAction = useEffectEvent((action: string, asked: KeyboardEvent | 'menu') => {
+    const view = views.find((view) => view.action === action);
+    if (view?.action) {
+      openPlace(asked, viewShows(view.kind), () => presentView(view.kind));
+      return true;
+    }
+    if (!thread) return false;
+    if (action === 'quick_open') {
+      openPlace(asked, filePicker, () => {
+        reveal();
+        setFilePicker(true);
+      });
+      return true;
+    }
+    // A remote host's files open through Search files or a path instead.
+    if (action === 'open_file' && !remoteHost) {
+      openPlace(asked, picking.current, () => void openFile().catch(fail));
+      return true;
+    }
+    return false;
+  });
+  /** Runs Save or Close tab, of the menu or a shortcut; whether it ran, for its report. */
+  const fileAction = useEffectEvent((action: string): boolean => {
+    if (!thread) return false;
+    if (action === 'close') {
+      if (!latestWorkspace.current.active) return false;
+      change((state) => closeTab(state, state.active));
+      return true;
+    }
+    if (action === 'save') {
+      return editors.get(workspace.active)?.current?.save() ?? false;
+    }
+    return false;
+  });
+  const dailyRequest = useEffectEvent((request: OpenDaily) => {
+    reveal();
+    openWorkspaceTab({ id: 'daily', kind: 'daily' });
+    setFocusDaily({ ...request });
+  });
+  useEffect(() => {
+    const opened = (event: Event) => dailyRequest((event as CustomEvent<OpenDaily>).detail);
+    window.addEventListener(OPEN_DAILY, opened);
+    return () => window.removeEventListener(OPEN_DAILY, opened);
+  }, []);
+  useEffect(() => {
+    const opened = (event: Event) => {
+      const kind = (event as CustomEvent<string>).detail;
+      const view = views.find((view) => view.kind === (kind === 'status' ? 'needs' : kind));
+      if (view) openView(view.kind);
+    };
+    window.addEventListener(OPEN_WORKSPACE_VIEW, opened);
+    return () => window.removeEventListener(OPEN_WORKSPACE_VIEW, opened);
+  }, [views]);
+  useEffect(() => {
+    const listener = listen<string>('river-pilot-file-action', ({ payload }) => {
+      // The menu names a view by its shortcut action and a file action by its own word.
+      const command =
+        views.find((view) => view.action === payload)?.action ??
+        fileActions.find(([, name]) => name === payload)?.[0];
+      if (!command || placeAction(command, 'menu')) return;
+      fileAction(payload);
+    });
+    const key = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || imeKey(event) || window.document.querySelector('dialog[open]'))
+        return;
+      const hit = resolve(config, event);
+      const view = hit && views.find((view) => view.action === hit.action);
+      if (view?.action) {
+        placeAction(view.action, event);
+        return;
+      }
+      const action = fileActions.find(([key]) => pressed(config, key, event));
+      if (action && !placeAction(action[0], event)) {
+        event.preventDefault();
+        fileAction(action[1]);
+      }
+    };
+    window.addEventListener('keydown', key);
+    return () => {
+      void listener.then((stop) => stop());
+      window.removeEventListener('keydown', key);
+    };
+  }, [config, views]);
+  const [documentRequest, setDocumentRequest] = useState(0);
+  const [handledRequest, setHandledRequest] = useState(0);
+  const requestDocument = useEffectEvent(() => setDocumentRequest((request) => request + 1));
+  const threadId = thread?.id;
+  const shownThread = useRef(threadId);
+  useLayoutEffect(() => {
+    shownThread.current = threadId;
+  }, [threadId]);
+  useEffect(() => {
+    let active = true;
+    const listener = listen<string>('river-pilot-open-document', ({ payload }) => {
+      if (active && payload === shownThread.current) requestDocument();
+    });
+    return () => {
+      active = false;
+      void listener.then((stop) => stop());
+    };
+  }, []);
+  const document = thread?.document ?? '';
+  const pendingDocument =
+    !!document && (document !== workspace.document || documentRequest !== handledRequest);
+  // Whether a request on screen asked for the thread's document (`ui open_document` while the
+  // thread shows), which shows the pane. Otherwise it is the thread's own as it opens, such as
+  // one its agent opened while it was off screen: it comes in front without showing the pane.
+  const asked = documentRequest !== handledRequest;
+  const builtIn = views.find((view) => view.kind === (document === 'status' ? 'needs' : document));
+  const requestedTab = useMemo<WorkspaceTab | undefined>(
+    () =>
+      builtIn
+        ? { id: builtIn.kind, kind: builtIn.kind }
+        : threadId && document.startsWith('artifact:')
+          ? {
+              id: `plan:${document.slice('artifact:'.length)}`,
+              kind: 'plan',
+              artifactId: document.slice('artifact:'.length),
+              threadId,
+            }
+          : undefined,
+    [builtIn, document, threadId],
+  );
+  if (
+    pendingDocument &&
+    requestedTab &&
+    (!navigation ||
+      (!destination?.location.destination &&
+        destination?.location.document?.id === requestedTab.id))
+  ) {
+    setWorkspace({ ...openTab(workspace, requestedTab), document });
+    setHandledRequest(documentRequest);
+  }
+  // A thread's pull requests are the sidebar's Pull requests page, not a view here: a request
+  // for them, from an agent or an older window's saved state, opens that page.
+  const pullRequests = pendingDocument && document === 'prs';
+  if (pullRequests && (!navigation || destination?.location.destination === 'prs')) {
+    setWorkspace({ ...workspace, document });
+    setHandledRequest(documentRequest);
+  }
+  useLayoutEffect(() => {
+    if (pullRequests && navigation)
+      navigation.history.navigate({
+        ...navigation.history.getState().current.location,
+        destination: 'prs',
+      });
+  }, [pullRequests, navigation]);
+  const shownWith = useRef({ threadId, document });
+  useLayoutEffect(() => {
+    if (shownWith.current.threadId !== threadId) shownWith.current = { threadId, document };
+  }, [threadId, document]);
+  useLayoutEffect(() => {
+    if (pendingDocument && requestedTab && navigation) {
+      const restoring =
+        shownWith.current.threadId === threadId && shownWith.current.document === document;
+      navigation.history.navigate(
+        {
+          ...navigation.history.getState().current.location,
+          document: requestedTab,
+          destination: undefined,
+        },
+        { replace: documentRequest === 0 && restoring, quiet: !asked },
+      );
+    }
+  }, [pendingDocument, requestedTab, navigation, documentRequest, threadId, document, asked]);
+  const receivedDocument = useEffectEvent(
+    (preview: FilePreview, document: string, request: number) => {
+      if (!thread) return;
+      const location = fileReference(document)?.location;
+      change(
+        (state) => ({
+          ...openTab(
+            state,
+            fileTab(
+              preview,
+              workspacePath(thread),
+              location && { ...location, request: nextLocationRequest() },
+              fileArgs(workspacePath(thread), thread).host ?? null,
+            ),
+          ),
+          document,
+        }),
+        false,
+        request === handledRequest,
+      );
+      setHandledRequest(request);
+    },
+  );
+  const finishDocument = useEffectEvent((document: string, request: number, error?: unknown) => {
+    setWorkspace((state) => ({ ...state, document }));
+    setHandledRequest(request);
+    if (!error) return;
+    // A document the agent asked to open (`ui open_document`) failed: the
+    // agent can fix that, the user can't.
+    if (request !== 0 && thread) void report(error, thread.id);
+    else fail(error);
+  });
+  const cwd = thread && workspacePath(thread);
+  const fileDocument = !builtIn && document !== 'prs' && !document.startsWith('artifact:');
+  const navigationHistory = navigation?.history;
+  useEffect(() => {
+    if (!cwd || !pendingDocument || !fileDocument) return;
+    let active = true;
+    const requestedAt = navigationHistory?.getState().current;
+    const reference = fileReference(document);
+    const preview = reference
+      ? fetchFilePreview(reference.path, cwd, thread ?? null)
+      : Promise.reject(new Error(`Not a local file: ${document}`));
+    void preview
+      .then((preview) => {
+        if (!active) return;
+        if (navigationHistory?.getState().current !== requestedAt)
+          finishDocument(document, documentRequest);
+        else receivedDocument(preview, document, documentRequest);
+      })
+      .catch((error) => {
+        if (!active) return;
+        if (documentRequest === 0 && isMissingDocument(error)) {
+          console.debug(`not showing the saved document ${document}: ${String(error)}`);
+          finishDocument(document, documentRequest);
+          return;
+        }
+        finishDocument(
+          document,
+          documentRequest,
+          navigationHistory?.getState().current === requestedAt ? error : undefined,
+        );
+      });
+    return () => {
+      active = false;
+    };
+  }, [document, cwd, thread, documentRequest, pendingDocument, fileDocument, navigationHistory]);
+  const currentWorkspace =
+    details?.workspaces[0]?.cwd === thread?.cwd ? details?.workspaces[0] : undefined;
+  const branch = currentWorkspace?.branch;
+  const branchLabel = branch || (currentWorkspace?.head ? 'Detached HEAD' : 'Unknown');
+  const warpName = thread?.warp
+    ? (warps.find((warp) => warp.id === thread.warp)?.name ?? 'Unknown warp')
+    : 'Unwarped';
+  const modifier = navigator.platform.toLowerCase().includes('mac') ? '⌘' : 'Ctrl+';
+  const searchShortcut = `${modifier}P`;
+  const openShortcut = `${modifier}O`;
+  /** Opens a view's tab: its button where the pane is empty, or its item in the views menu. */
+  const showView = (kind: View['kind']) => {
+    // Showing already: nothing to do, and nothing to count.
+    if (visible && workspace.active === kind) return;
+    reveal();
+    openWorkspaceTab({ id: kind, kind });
+  };
+  const browserAction: MenuAction = {
+    label: 'New browser tab',
+    icon: WEB_ICON,
+    run: () => {
+      reveal();
+      openWorkspaceTab(browserTab());
+    },
+  };
+  const viewMenu: MenuAction[] = [
+    ...(pages ? [browserAction] : []),
+    ...views.map(({ kind, action, label, path }, index): MenuAction => ({
+      separator: pages && index === 0,
+      label,
+      icon: path,
+      shortcut: (action && keyLabel(config, action)) || undefined,
+      current: workspace.active === kind,
+      run: () => showView(kind),
+    })),
+  ];
+  const openCount = tabs.length;
+  useEffect(() => tabCount?.(openCount), [tabCount, openCount]);
+  const openingDocument = opening || (!!cwd && pendingDocument && fileDocument && !activeTab);
+  const openingBusy = openingDocument || openingMilestone;
+  const [delayedBusy, setDelayedBusy] = useState(false);
+  const [wasBusy, setWasBusy] = useState(openingBusy);
+  if (openingBusy !== wasBusy) {
+    setWasBusy(openingBusy);
+    if (!openingBusy) setDelayedBusy(false);
+  }
+  useEffect(() => {
+    if (!openingBusy) return;
+    const timer = window.setTimeout(() => setDelayedBusy(true), FILE_OPENING_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [openingBusy]);
+  const showOpening = openingBusy && delayedBusy;
+  // In the chat's place the pane has no page of its own: with no tab to show, though some are
+  // open, the chat is in front.
+  const empty = takeover && visible && !activeTab && !openingDocument;
+  useEffect(() => {
+    if (empty) showChat?.();
+  }, [empty, showChat]);
+  // Shown once each, one at a time, where the tabs are above the chat: what the strip's "+"
+  // opens, then that the tabs can be a sidebar. They wait for the Chief of Staff's hint, and
+  // are not shown to a test's driver.
+  const [plusMark, setPlusMark] = useState<HTMLDivElement | null>(null);
+  const [placeMark, setPlaceMark] = useState<HTMLButtonElement | null>(null);
+  const [stripHint, setStripHint] = useState(() => localStorage.getItem(STRIP_HINT_KEY));
+  // Neither hint comes at once: the first waits until a new user has worked a while, the
+  // second as long again after the first. The wait is kept, so it runs across launches.
+  const [hintAfter, setHintAfter] = useState(() =>
+    Number(localStorage.getItem(STRIP_HINT_AFTER_KEY)),
+  );
+  const [hintClock, setHintClock] = useState(0);
+  const waitForHint = () => {
+    const after = Date.now() + STRIP_HINT_WAIT;
+    localStorage.setItem(STRIP_HINT_AFTER_KEY, String(after));
+    setHintAfter(after);
+  };
+  const hintStrip = (seen: string) => {
+    localStorage.setItem(STRIP_HINT_KEY, seen);
+    setStripHint(seen);
+    if (seen === 'plus') waitForHint();
+  };
+  const [viewsOpen, setViewsOpen] = useState(false);
+  const hinting =
+    takeover &&
+    !viewsOpen &&
+    !navigator.webdriver &&
+    typeof ResizeObserver === 'function' &&
+    localStorage.getItem('river-pilot-chief-hint') === 'seen';
+  const hintWaiting = hinting && stripHint !== 'seen';
+  useEffect(() => {
+    if (!hintWaiting) return;
+    // The first wait begins the first time a hint could show, written down at once.
+    let after = hintAfter;
+    if (!after) {
+      after = Date.now() + STRIP_HINT_WAIT;
+      localStorage.setItem(STRIP_HINT_AFTER_KEY, String(after));
+    }
+    const timer = setTimeout(
+      () => {
+        setHintAfter(after);
+        setHintClock(Date.now());
+      },
+      Math.max(0, after - Date.now()),
+    );
+    return () => clearTimeout(timer);
+  }, [hintWaiting, hintAfter]);
+  const hintDue = !!hintAfter && hintClock >= hintAfter;
+  /** The tab in front: none while the chat is, in the chat's place. */
+  const shownTab = takeover && !visible ? '' : workspace.active;
+  const shortcuts = (
+    <div className="workspace-empty-shortcuts" aria-label="Workspace views">
+      <button
+        aria-label="Search files"
+        disabled={!thread}
+        onClick={() => {
+          setFilePicker(true);
+        }}
+      >
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <circle cx="8.5" cy="8.5" r="5.5" />
+          <path d="m13 13 4 4" />
+        </svg>
+        <span>Search files</span>
+        <kbd>{searchShortcut}</kbd>
+      </button>
+      <button
+        aria-label="Open file"
+        title={pickerHint ?? `Open file ${openShortcut}`}
+        disabled={!thread || Boolean(pickerHint)}
+        onClick={openFileClicked}
+      >
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <path d="M2 16V4h6l2 2h8v3 M2 16l3-7h14l-3 7Z" />
+        </svg>
+        <span>Open file…</span>
+        <kbd>{openShortcut}</kbd>
+      </button>
+      {/* What the strip's "+" offers, a row each: the start of a new tab. */}
+      <ViewRows views={viewMenu} />
+    </div>
+  );
+  /** Moves the tabs to the other place, from the strip's button or the pane's menu. */
+  const placeClicked = () => {
+    placePane?.(takeover ? 'beside' : 'takeover');
+  };
+  /** "Got it" on a hint card of the strip. */
+  const hintSeen = (next: 'plus' | 'seen') => {
+    hintStrip(next);
+  };
+  /** The file search's button: at the far end of the strip, or in the title bar without one. */
+  const quickOpen = (className: string) => (
+    <button
+      className={className}
+      aria-label="Quick Open"
+      title={`Search workspace files (${searchShortcut})`}
+      disabled={!thread}
+      onClick={() => {
+        reveal();
+        setFilePicker(true);
+      }}
+    >
+      <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+        <circle cx="7" cy="7" r="4.25" fill="none" stroke="currentColor" strokeWidth="1.3" />
+        <path
+          d="m10.25 10.25 3.25 3.25"
+          stroke="currentColor"
+          strokeWidth="1.3"
+          strokeLinecap="round"
+        />
+      </svg>
+    </button>
+  );
+  const exported = (property: string) => {
+    // A thread its host has not confirmed is exported once it is, unless a
+    // newer copy replaces this one.
+    if (thread)
+      void confirmedLatest('copy', [thread.id], copyWaits())
+        .then(() => workflow<Record<string, string>>(thread.id, 'export'))
+        .then((paths) => copyText(paths[property]))
+        .catch(fail);
+  };
+  return (
+    <aside className="document-pane" ref={pane} data-lightbox-scope="">
+      {changingWorkspace && thread && (
+        <ChangeWorkspace
+          key={thread.id}
+          thread={thread}
+          close={() => setChangingWorkspace(false)}
+        />
+      )}
+      {filePicker && thread && (
+        <FilePicker
+          cwd={workspacePath(thread)}
+          host={fileHost(thread) ?? null}
+          close={() => setFilePicker(false)}
+          open={view}
+        />
+      )}
+      {showOpening && openingBusy && (
+        <div className="file-opening" role="status" data-empty={!activeTab ? 'true' : undefined}>
+          <span className="file-opening-spinner" aria-hidden="true" />
+          <span>{openingMilestone ? 'Opening result…' : 'Opening file…'}</span>
+        </div>
+      )}
+      {actionsTarget &&
+        createPortal(
+          <div className="workspace-tools">
+            <div className="pane-menu" ref={menuRef}>
+              <button
+                className="pane-menu-toggle"
+                aria-label="Workspace menu"
+                aria-expanded={menuOpen}
+                onClick={() => {
+                  setMenuOpen(!menuOpen);
+                }}
+              >
+                ···
+              </button>
+              {menuOpen && (
+                <div
+                  role="menu"
+                  onClick={(event) => {
+                    if ((event.target as Element).closest('button')) setMenuOpen(false);
+                  }}
+                >
+                  {thread && (
+                    <>
+                      <label className="workspace-menu-name">
+                        Thread name
+                        <input
+                          defaultValue={thread.title}
+                          onBlur={(event) => {
+                            if (event.target.value !== thread.title)
+                              void save({ id: thread.id, title: event.target.value }).catch(fail);
+                          }}
+                        />
+                      </label>
+                      <button
+                        role="menuitem"
+                        aria-label="Copy worktree path"
+                        disabled={!currentWorkspace}
+                        onClick={() => {
+                          if (currentWorkspace) void copyText(currentWorkspace.cwd).catch(fail);
+                        }}
+                      >
+                        <span>Worktree</span>
+                        <small>{currentWorkspace?.cwd ?? 'Unknown'}</small>
+                      </button>
+                      <button
+                        role="menuitem"
+                        aria-label="Copy branch name"
+                        disabled={!branch}
+                        onClick={() => {
+                          if (branch) void copyText(branch).catch(fail);
+                        }}
+                      >
+                        <span>Branch</span>
+                        <small>{branchLabel}</small>
+                      </button>
+                      <div className="workspace-menu-info">
+                        <span>Warp</span>
+                        <small>{warpName}</small>
+                      </div>
+                      <button
+                        role="menuitem"
+                        disabled={workspaceChangeBlocked(thread) || changingWorkspace}
+                        onClick={() => {
+                          setMenuOpen(false);
+                          setChangingWorkspace(true);
+                        }}
+                      >
+                        Change workspace…
+                      </button>
+                      <hr />
+                    </>
+                  )}
+                  <button
+                    role="menuitem"
+                    disabled={!thread || Boolean(pickerHint)}
+                    title={pickerHint}
+                    onClick={openFileClicked}
+                  >
+                    Open file…
+                  </button>
+                  <button
+                    role="menuitem"
+                    disabled={!thread}
+                    onClick={() => {
+                      setMilestone({
+                        title: '',
+                        kind: 'investigation',
+                        state: 'completed',
+                        evidence: [],
+                        area: '',
+                        revision: 0,
+                      });
+                    }}
+                  >
+                    Add result…
+                  </button>
+                  <hr />
+                  {placePane && (
+                    <button role="menuitem" onClick={placeClicked}>
+                      {takeover ? 'Show tabs in a sidebar' : 'Show tabs above the chat'}
+                    </button>
+                  )}
+                  {placePane && <hr />}
+                  <button
+                    role="menuitem"
+                    disabled={!thread}
+                    onClick={() => {
+                      exported('record');
+                    }}
+                  >
+                    Copy record path
+                  </button>
+                  <button
+                    role="menuitem"
+                    disabled={!thread}
+                    onClick={() => {
+                      exported('transcript');
+                    }}
+                  >
+                    Copy transcript path
+                  </button>
+                  <button
+                    role="menuitem"
+                    disabled={!thread}
+                    onClick={() => {
+                      exported('manifest');
+                    }}
+                  >
+                    Export archive
+                  </button>
+                  {thread?.parent && !thread.published && (
+                    <>
+                      <hr />
+                      <button
+                        role="menuitem"
+                        onClick={() => {
+                          void act({ action: 'make_independent', id: thread.id }).catch(fail);
+                        }}
+                      >
+                        Make independent
+                      </button>
+                      {thread.delegation !== 'finished' && (
+                        <button
+                          role="menuitem"
+                          disabled={
+                            thread.delegation !== 'result_ready' ||
+                            ['running', 'waiting', 'delegating'].includes(thread.status)
+                          }
+                          title="Mark this subthread’s work finished. Keeps conversation and files; does not approve or merge code."
+                          onClick={() => {
+                            void finish(thread, menuToggle()).catch(fail);
+                          }}
+                        >
+                          Mark finished
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {thread && !thread.parent && (
+                    <>
+                      <hr />
+                      <button
+                        role="menuitem"
+                        disabled={['running', 'waiting', 'delegating'].includes(thread.status)}
+                        onClick={() => {
+                          void save(
+                            {
+                              id: thread.id,
+                              placement: thread.placement === 'retired' ? 'active' : 'retired',
+                            },
+                            menuToggle(),
+                          ).catch(fail);
+                        }}
+                      >
+                        {thread.placement === 'retired' ? 'Restore' : 'Retire'}
+                      </button>
+                      {requestDelete && <DeleteMenuItem thread={thread} request={requestDelete} />}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>,
+          actionsTarget,
+        )}
+      <div className="workspace-header">
+        {takeover && (
+          <button
+            className={`chat-tab ${visible ? '' : 'active'}`}
+            aria-pressed={!visible}
+            onClick={() => {
+              showChat?.();
+            }}
+          >
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M4 4h12v9H9l-4 3v-3H4z" />
+            </svg>
+            {/* The conversation, under its thread's name. */}
+            <span>{thread ? thread.title || 'New thread' : 'Chat'}</span>
+          </button>
+        )}
+        <div
+          className="editor-tabs"
+          role="tablist"
+          aria-label="Open editors"
+          onKeyDown={(event) => {
+            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+            event.preventDefault();
+            const index = tabs.findIndex((tab) => tab.id === workspace.active);
+            const next =
+              event.key === 'Home'
+                ? 0
+                : event.key === 'End'
+                  ? tabs.length - 1
+                  : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+            change((state) => ({ ...state, active: tabs[next].id }));
+            const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+            buttons[next]?.focus();
+          }}
+        >
+          {tabs.map((tab) => {
+            // A view's tab leads with its icon, and a web page's with a globe.
+            const icon =
+              tab.kind === 'browser'
+                ? WEB_ICON
+                : views.find((view) => view.kind === tab.kind)?.path;
+            const docTabClass =
+              tab.kind === 'new-plan'
+                ? 'plan-tab'
+                : tab.kind === 'plan'
+                  ? artifactKind(tab) === 'brief'
+                    ? 'brief-tab'
+                    : 'plan-tab'
+                  : '';
+            return (
+              <div
+                className={`editor-tab ${shownTab === tab.id ? 'active' : ''} ${docTabClass} ${icon ? 'view-tab' : ''} ${draggedTab === tab.id ? 'dragging' : ''} ${tab.id in closingTabs ? 'closing' : settledTabs.has(tab.id) ? '' : 'opening'}`}
+                key={tab.id}
+                data-tab={tab.id}
+                style={
+                  tab.id in closingTabs
+                    ? ({ '--tab-width': `${closingTabs[tab.id]}px` } as CSSProperties)
+                    : undefined
+                }
+                onAnimationEnd={(event) => {
+                  if (event.target !== event.currentTarget) return;
+                  if (tab.id in closingTabs) {
+                    setClosingTabs((closing) =>
+                      Object.fromEntries(Object.entries(closing).filter(([id]) => id !== tab.id)),
+                    );
+                    change((state) => closeTab(state, tab.id));
+                  } else setSettledTabs((settled) => new Set(settled).add(tab.id));
+                }}
+                onPointerDown={(event) => dragTab(tab.id, event)}
+                onAuxClick={(event) => {
+                  if (event.button === 1) shutTab(tab.id, event.currentTarget);
+                }}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  setTabMenu({
+                    tab,
+                    x: event.clientX,
+                    y: event.clientY,
+                  });
+                }}
+              >
+                <button
+                  role="tab"
+                  id={`tab-${tab.id}`}
+                  aria-controls={`panel-${tab.id}`}
+                  aria-selected={shownTab === tab.id}
+                  tabIndex={workspace.active === tab.id ? 0 : -1}
+                  title={tab.kind === 'file' ? tab.path : title(tab)}
+                  onClick={() => {
+                    if (tabMoved.current) return;
+                    // In the chat's place, choosing a tab brings the pane in front of the chat.
+                    if (!visible) reveal();
+                    change((state) => ({ ...state, active: tab.id }));
+                  }}
+                >
+                  {icon && (
+                    <svg viewBox="0 0 20 20" aria-hidden="true">
+                      <path d={icon} />
+                    </svg>
+                  )}
+                  <span>{title(tab)}</span>
+                </button>
+                <button
+                  className={`close-tab ${dirty[tab.id] ? 'dirty' : ''}`}
+                  aria-label={`Close ${title(tab)}`}
+                  title="Close tab (unsaved drafts are kept)"
+                  onClick={(event) => shutTab(tab.id, event.currentTarget.parentElement)}
+                >
+                  {dirty[tab.id] ? (
+                    <span aria-label="Unsaved changes">●</span>
+                  ) : (
+                    <svg viewBox="0 0 8 8" aria-hidden="true">
+                      <path d="M1 1l6 6M7 1 1 7" />
+                    </svg>
+                  )}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+        {/* After the last tab, as a browser has it; in a column its menu keeps to the pane. */}
+        <ViewMenu
+          views={viewMenu}
+          end={!takeover}
+          hint={pages ? 'Open a view or a browser tab' : 'Open a view'}
+          mark={setPlusMark}
+          shown={(open) => {
+            // The menu opens where the hints are: they wait while it is open, and opening it
+            // is having seen the hint about it.
+            setViewsOpen(open);
+            if (open && stripHint === null) hintStrip('plus');
+          }}
+        />
+        <div className="strip-tools">
+          {quickOpen('pane-menu-toggle strip-tool')}
+          {/* At the strip's far end, in a window with room for both: sidebar or tabs. */}
+          {placePane && roomForSidebar && (
+            <button
+              ref={setPlaceMark}
+              className="pane-menu-toggle strip-tool"
+              aria-label={takeover ? 'Show tabs in a sidebar' : 'Show tabs above the chat'}
+              title={
+                takeover ? 'Move tabs to a sidebar beside the chat' : 'Expand tabs above the chat'
+              }
+              onClick={placeClicked}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path
+                  d={
+                    takeover
+                      ? 'M6.5 2.5v4h-4 M9.5 13.5v-4h4 M6.5 6.5 2.5 2.5 M9.5 9.5l4 4'
+                      : 'M2.5 6.5v-4h4 M13.5 9.5v4h-4 M2.5 2.5l4 4 M13.5 13.5l-4-4'
+                  }
+                />
+              </svg>
+            </button>
+          )}
+        </div>
+      </div>
+      {hinting && hintDue && stripHint === null && (
+        <ChiefHint anchor={plusMark} centred>
+          <span className="chief-hint-text">
+            <strong>Open things as tabs</strong>
+            <span>
+              {pages
+                ? 'Plans, the work log, files and web pages open here, next to the chat.'
+                : 'Plans, the work log and files open here, next to the chat.'}
+            </span>
+          </span>
+          <span className="chief-hint-actions">
+            <button type="button" className="primary" onClick={() => hintSeen('plus')}>
+              Got it
+            </button>
+          </span>
+        </ChiefHint>
+      )}
+      {hinting && hintDue && stripHint === 'plus' && placeMark && (
+        <ChiefHint anchor={placeMark} centred>
+          <span className="chief-hint-text">
+            <strong>Prefer a sidebar?</strong>
+            <span>
+              This moves the tabs beside the chat. You can also switch in Settings › Appearance.
+            </span>
+          </span>
+          <span className="chief-hint-actions">
+            <button type="button" className="primary" onClick={() => hintSeen('seen')}>
+              Got it
+            </button>
+          </span>
+        </ChiefHint>
+      )}
+      <div className="workspace-document-actions" role="group" aria-label="Document actions">
+        <div className="document-view-actions" ref={setViewActions} />
+        <div className="document-file-actions" ref={setDocumentIcons} />
+        {activeFile && (
+          <div className="workspace-shortcuts workspace-file-actions">
+            <button
+              aria-label="Reveal in Finder"
+              title={`Reveal ${activeFile} in Finder`}
+              onClick={() => revealClicked(activeFile)}
+            >
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M2 16V4h6l2 2h8v10Z M7 11h6m-2.5-2.5L13 11l-2.5 2.5" />
+              </svg>
+            </button>
+          </div>
+        )}
+      </div>
+      <div className="workspace-panels">
+        {!activeTab && !openingDocument && (
+          <div className="workspace-empty" aria-label="Empty editor">
+            <span
+              className="workspace-empty-mark"
+              style={{ '--mark': `url(${riverPilotIcon})` } as CSSProperties}
+            >
+              <img src={riverPilotIcon} alt="River Pilot" draggable={false} />
+            </span>
+            {shortcuts}
+          </div>
+        )}
+        {tabs.map((tab) => {
+          const ownerId = 'threadId' in tab ? tab.threadId : thread?.id;
+          const owner =
+            threads.find((item) => item.id === ownerId) ??
+            (ownerId === thread?.id ? thread : undefined);
+          const planEntry = tab.kind === 'plan' ? openPlans.plan(tab.artifactId) : undefined;
+          const plan = planEntry?.plan ?? undefined;
+          return (
+            <div
+              key={tab.id}
+              className="workspace-panel"
+              id={`panel-${tab.id}`}
+              role="tabpanel"
+              aria-labelledby={`tab-${tab.id}`}
+              hidden={workspace.active !== tab.id}
+              // An enlarged image steps through this tab's images with the arrow
+              // keys; other tabs stay mounted but hidden, so the series is per tab.
+              data-image-gallery=""
+            >
+              {tab.kind === 'instructions' &&
+                (thread ? (
+                  <ThreadInstructions
+                    key={thread.id}
+                    thread={thread}
+                    openDocument={(path) => void view(path).catch(fail)}
+                  />
+                ) : (
+                  <p className="document-body muted">Select a thread.</p>
+                ))}
+              {tab.kind === 'scratchpad' &&
+                (thread ? (
+                  <Scratchpad
+                    key={thread.id}
+                    thread={thread}
+                    openDocument={(path) => void view(path).catch(fail)}
+                  />
+                ) : (
+                  <p className="document-body muted">Select a thread.</p>
+                ))}
+              {tab.kind === 'work' && (
+                <div className="document-body work-log-page">
+                  <Activity
+                    select={select}
+                    dates={dates}
+                    setDates={setDates}
+                    threadId={thread?.id}
+                    edit={thread ? (id) => void openMilestone(thread.id, id) : undefined}
+                  />
+                </div>
+              )}
+              {!thread && ['plans', 'briefs', 'changes'].includes(tab.kind) && (
+                <p className="document-body muted">Select a thread to view its {tab.kind}.</p>
+              )}
+              {tab.kind === 'changes' && thread && (
+                <ThreadChanges
+                  key={thread.id}
+                  thread={thread}
+                  active={visible && workspace.active === tab.id}
+                />
+              )}
+              {tab.kind === 'briefs' && thread && (
+                <BriefList
+                  index={plansIndex.index}
+                  error={plansIndex.error}
+                  retry={plansIndex.retry}
+                  threadId={thread.id}
+                  open={openPlan}
+                />
+              )}
+              {tab.kind === 'plans' && thread && (
+                <PlanList
+                  index={
+                    plansIndex.index && {
+                      ...plansIndex.index,
+                      plans: plansIndex.index.plans.filter((plan) => plan.kind !== 'brief'),
+                    }
+                  }
+                  error={plansIndex.error}
+                  retry={plansIndex.retry}
+                  threadId={thread.id}
+                  delegate={thread.delegate}
+                  needs={needsHuman}
+                  selectThread={select}
+                  open={openPlan}
+                  create={() =>
+                    openWorkspaceTab({
+                      id: `new-plan:${thread.id}`,
+                      kind: 'new-plan',
+                      threadId: thread.id,
+                    })
+                  }
+                />
+              )}
+              {tab.kind === 'needs' && (
+                <StatusBoard
+                  needs={needsHuman}
+                  threads={threads}
+                  warps={warps}
+                  selectedThreadId={thread?.id}
+                  active={visible && workspace.active === tab.id}
+                  focusEvent={statusEvent}
+                  openEvent={
+                    openStatusEvent ??
+                    ((event) => {
+                      if (event.recordThreadId)
+                        openNeed(event.recordThreadId, event.itemId ?? undefined);
+                    })
+                  }
+                  openThread={openNeed}
+                  filesOf={filesOf}
+                  openWarp={(id) => openWarp?.(id)}
+                  openMilestone={(threadId, id) => void openMilestone(threadId, id)}
+                  fail={fail}
+                />
+              )}
+              {tab.kind === 'simulator' && (
+                <Suspense fallback={null}>
+                  <SimulatorPane
+                    active={visible && workspace.active === tab.id}
+                    agentDevices={agentSimulators}
+                    agentActivity={agentSimulatorActivity}
+                    thread={thread}
+                    threads={threads}
+                    warps={warps}
+                    select={select}
+                  />
+                </Suspense>
+              )}
+              {tab.kind === 'analytics' && (
+                <Analytics
+                  warps={warps}
+                  threads={threads}
+                  active={visible && workspace.active === tab.id}
+                  openThread={openNeed}
+                />
+              )}
+              {tab.kind === 'memory' && (
+                <Memory
+                  threads={threads}
+                  thread={thread}
+                  enabled={Boolean(config.memory?.enabled)}
+                  consumeByDefault={config.memory?.defaults.consume ?? true}
+                  setEnabled={(enabled) =>
+                    void act({ action: 'set_config', patch: { memory: { enabled } } }).catch(fail)
+                  }
+                  select={select}
+                  fail={fail}
+                />
+              )}
+              {tab.kind === 'daily' && (
+                <Daily
+                  active={visible && workspace.active === tab.id}
+                  pageReplies={config.pageReplies}
+                  threads={threads}
+                  warps={warps}
+                  focus={focusDaily}
+                  select={select}
+                  fail={fail}
+                  needsHuman={needsHuman}
+                  openNeed={openNeed}
+                  filesOf={filesOf}
+                  quoteTarget={quoteTarget}
+                />
+              )}
+              {(tab.kind === 'plan' || tab.kind === 'new-plan') &&
+                (owner && (plan || tab.kind === 'new-plan') ? (
+                  <>
+                    {planEntry?.error && !planEntry.offline && (
+                      <div className="plan-load-warning" role="alert">
+                        <span>Couldn't refresh this plan: {planEntry.error}</span>
+                        <button
+                          onClick={() => tab.kind === 'plan' && openPlans.retry(tab.artifactId)}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    )}
+                    {!!plan?.previousOwners?.length && (
+                      <div className="plan-provenance">
+                        Owned by{' '}
+                        <button
+                          onClick={() => {
+                            select(owner.id);
+                          }}
+                        >
+                          {owner.title}
+                        </button>
+                        {' · Delegated from '}
+                        {plan.previousOwners.map((id, position) => (
+                          <span key={id}>
+                            {position > 0 && ', '}
+                            <button
+                              onClick={() => {
+                                select(id);
+                              }}
+                            >
+                              {threads.find((thread) => thread.id === id)?.title ?? id}
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    <PlanPane
+                      key={plan?.id ?? owner.id}
+                      thread={owner}
+                      plan={plan}
+                      commands={commandsFor(tab.id)}
+                      viewActions={workspace.active === tab.id ? viewActions : null}
+                      changed={(dirty, name) => editorChanged(tab.id, dirty, name)}
+                      view={(path) => void view(path, owner).catch(fail)}
+                      quoteTarget={quoteTarget}
+                      openPalette={() => {
+                        select(owner.id);
+                        openPalette();
+                      }}
+                      saved={(plan) => {
+                        if (tab.kind === 'new-plan')
+                          change(
+                            (state) =>
+                              openTab(closeTab(state, tab.id), {
+                                id: `plan:${plan.id}`,
+                                kind: 'plan',
+                                artifactId: plan.id,
+                                threadId: plan.threadId,
+                                artifactKind: plan.kind,
+                              }),
+                            true,
+                          );
+                      }}
+                      trashed={() => change((state) => closeTab(state, tab.id))}
+                    />
+                  </>
+                ) : (
+                  <PlanStatus
+                    entry={planEntry}
+                    owner={owner?.id ?? ownerId}
+                    retry={() => tab.kind === 'plan' && openPlans.retry(tab.artifactId)}
+                  />
+                ))}
+              {tab.kind === 'browser' && (
+                <BrowserPage
+                  tab={tab}
+                  active={visible && workspace.active === tab.id}
+                  update={(patch) => patchBrowserTab(tab.id, patch)}
+                  fail={fail}
+                />
+              )}
+              {tab.kind === 'image' && (
+                <ImagePreview
+                  key={`${tab.id}:${reopenNonce[tab.id] ?? 0}`}
+                  src={tab.path}
+                  cwd={tab.cwd}
+                  host={tab.host}
+                  alt={title(tab)}
+                  variant="document"
+                />
+              )}
+              {tab.kind === 'external' && (
+                <div className="file-unavailable">
+                  <p>
+                    {tab.reason === 'binary'
+                      ? 'This file isn’t a text document.'
+                      : 'This file is too large for the editor (2 MiB limit).'}
+                  </p>
+                  <p className="muted">{tab.path}</p>
+                  <div className="actions">
+                    {tab.host === null && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void invoke('open_external_file', {
+                            path: tab.path,
+                            cwd: tab.cwd,
+                            host: tab.host,
+                          }).catch(fail);
+                        }}
+                      >
+                        Open in default app
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void copyLinkPath(tab.path, null).catch(fail)}
+                    >
+                      Copy path
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => change((state) => closeTab(state, tab.id))}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+              {tab.kind === 'file' && (
+                <Suspense fallback={<p role="status">Opening editor…</p>}>
+                  <FileEditor
+                    key={`${tab.id}:${reopenNonce[tab.id] ?? 0}`}
+                    path={tab.path}
+                    viewActions={workspace.active === tab.id ? viewActions : null}
+                    fileActions={workspace.active === tab.id ? documentIcons : null}
+                    openDocument={(path) =>
+                      void view(path, thread, tab.cwd, tabMachine(tab)).catch(fail)
+                    }
+                    quoteTarget={quoteTarget}
+                    pageReplies={config.pageReplies}
+                    commands={commandsFor(tab.id)}
+                    renamed={(document) =>
+                      change(
+                        (state) => ({
+                          ...state,
+                          tabs: state.tabs.map((item) =>
+                            item.id === tab.id
+                              ? {
+                                  ...tab,
+                                  id: `file:${fileKey(tab.cwd, document.path, tab.host ?? undefined)}`,
+                                  path: document.path,
+                                }
+                              : item,
+                          ),
+                          active:
+                            state.active === tab.id
+                              ? `file:${fileKey(tab.cwd, document.path, tab.host ?? undefined)}`
+                              : state.active,
+                        }),
+                        true,
+                      )
+                    }
+                    cwd={tab.cwd}
+                    host={tab.host}
+                    active={visible && workspace.active === tab.id}
+                    location={tab.location}
+                    alternateHost={tab.alternateHost}
+                    onOpenAlternate={(alternate) =>
+                      runOpenMachineFile({
+                        path: alternate.path,
+                        host: alternate.host,
+                        location: tab.location
+                          ? { line: tab.location.line, column: tab.location.column }
+                          : undefined,
+                        threadId: thread?.id,
+                        alternateHost: { host: tab.host, path: tab.path },
+                      })
+                    }
+                    dirtyChanged={(dirty) => editorChanged(tab.id, dirty)}
+                    errorChanged={(failed) => tabErrorChanged(tab.id, failed)}
+                  />
+                </Suspense>
+              )}
+            </div>
+          );
+        })}
+        <ChatFind
+          threadId={thread?.id ?? ''}
+          viewport={findViewportRef}
+          content={findContentRef}
+          handle={chatFind}
+          label="Find in document"
+          active={
+            visible && !!activeTab && activeTab.kind !== 'browser' && activeTab.kind !== 'image'
+          }
+          overSheet={inSheet}
+          targetKey={`${workspace.active}:${findTargetRevision}`}
+          onOpenChange={handleFindOpenChange}
+        />
+      </div>
+      {tabMenu &&
+        createPortal(
+          <ContextMenu ref={tabMenuRef} x={tabMenu.x} y={tabMenu.y} className="editor-tab-menu">
+            {(tabMenu.tab.kind === 'file' ||
+              tabMenu.tab.kind === 'image' ||
+              tabMenu.tab.kind === 'external' ||
+              tabMenu.tab.kind === 'plan') && (
+              <button
+                role="menuitem"
+                title={
+                  tabMenu.tab.kind === 'plan'
+                    ? 'Copy path to a Markdown snapshot of the saved document'
+                    : 'Copy absolute file path'
+                }
+                onClick={() => {
+                  const tab = tabMenu.tab;
+                  setTabMenu(undefined);
+                  if (tab.kind === 'file' || tab.kind === 'image' || tab.kind === 'external')
+                    void copyText(tab.path).catch(fail);
+                  if (tab.kind === 'plan')
+                    void workflow<string>(tab.threadId, 'export_artifact', { id: tab.artifactId })
+                      .then(copyText)
+                      .catch(fail);
+                }}
+              >
+                Copy path
+              </button>
+            )}
+            {tabMenu.tab.kind === 'file' && tabMenuRemote && (
+              <button
+                role="menuitem"
+                onClick={() => {
+                  const remote = tabMenuRemote;
+                  setTabMenu(undefined);
+                  openLinkRemoteForge(
+                    remote.url,
+                    thread?.id,
+                    config.webLinks?.defaultBrowser === true,
+                  );
+                }}
+              >
+                Open on {tabMenuRemote.forge}
+              </button>
+            )}
+            {localFilePath(tabMenu.tab) && (
+              <button
+                role="menuitem"
+                onClick={() => {
+                  const path = localFilePath(tabMenu.tab);
+                  setTabMenu(undefined);
+                  if (path) revealClicked(path);
+                }}
+              >
+                Reveal in Finder
+              </button>
+            )}
+            {tabMenuCommands && (
+              <>
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setRenameError('');
+                    setRename({ tab: tabMenu.tab, name: tabMenuCommands.name });
+                    setTabMenu(undefined);
+                  }}
+                >
+                  Rename…
+                </button>
+                {tabMenuCommands.actions.map((action) => (
+                  <button
+                    key={action.label}
+                    role="menuitem"
+                    disabled={action.disabled}
+                    onClick={() => {
+                      action.run();
+                      setTabMenu(undefined);
+                    }}
+                  >
+                    {action.label}
+                  </button>
+                ))}
+                <hr />
+              </>
+            )}
+            <button
+              role="menuitem"
+              onClick={() => {
+                closeTabClicked(tabMenu.tab.id);
+                setTabMenu(undefined);
+              }}
+            >
+              Close tab
+            </button>
+          </ContextMenu>,
+          window.document.body,
+        )}
+      {rename &&
+        createPortal(
+          <div
+            className="modal-backdrop"
+            onKeyDown={(event) => {
+              if (event.key === 'Escape' && !renaming) {
+                event.stopPropagation();
+                setRename(undefined);
+              }
+            }}
+          >
+            <form
+              className="modal editor-rename"
+              role="dialog"
+              aria-label="Rename document"
+              aria-modal="true"
+              onSubmit={(event) => {
+                event.preventDefault();
+                const command = commandsFor(rename.tab.id).current;
+                if (!command || renaming) return;
+                if (rename.name === command.name) {
+                  setRename(undefined);
+                  return;
+                }
+                if (rename.tab.kind === 'file') {
+                  const destination =
+                    rename.tab.path.slice(0, rename.tab.path.lastIndexOf('/') + 1) + rename.name;
+                  if (
+                    workspace.tabs.some(
+                      (tab) =>
+                        tab.kind === 'file' && tab.id !== rename.tab.id && tab.path === destination,
+                    )
+                  ) {
+                    setRenameError('Close the existing editor for this path before renaming.');
+                    return;
+                  }
+                }
+                setRenaming(true);
+                setRenameError('');
+                void command
+                  .rename(rename.name)
+                  .then(() => setRename(undefined))
+                  .catch((error) => setRenameError(String(error)))
+                  .finally(() => setRenaming(false));
+              }}
+            >
+              <h2>Rename</h2>
+              <input
+                autoFocus
+                aria-label="Name"
+                value={rename.name}
+                disabled={renaming}
+                onFocus={(event) => event.currentTarget.select()}
+                onChange={(event) => setRename({ ...rename, name: event.target.value })}
+              />
+              {renameError && <p role="alert">{renameError}</p>}
+              <div className="actions">
+                <button type="button" disabled={renaming} onClick={() => setRename(undefined)}>
+                  Cancel
+                </button>
+                <button className="primary" disabled={renaming || !rename.name.trim()}>
+                  Rename
+                </button>
+              </div>
+            </form>
+          </div>,
+          window.document.body,
+        )}
+      {milestone && (milestone.threadId || thread) && (
+        <MilestoneEditor
+          value={milestone}
+          close={() => setMilestone(undefined)}
+          save={async (input) => {
+            await workflow(milestone.threadId ?? thread!.id, 'milestone', input);
+            setMilestone(undefined);
+          }}
+        />
+      )}
+    </aside>
+  );
+}
+
+function PlanStatus({ entry, owner, retry }: { entry?: PlanEntry; owner?: string; retry(): void }) {
+  if (entry?.plan === null)
+    return (
+      <p className="document-body muted" role="status">
+        Plan not found. It may have been deleted on this host.
+      </p>
+    );
+  if (entry?.plan)
+    return (
+      <p className="document-body document-error" role="alert">
+        The thread that owns this plan ({owner}) is not on this host.
+      </p>
+    );
+  if (entry?.error)
+    return (
+      <div className="document-body" role="alert">
+        <div className="plan-load-error">
+          <p>
+            {entry.offline ? "Can't reach the host to load this plan" : "Couldn't load this plan"}:{' '}
+            {entry.error}
+          </p>
+          <button onClick={retry}>Retry</button>
+        </div>
+      </div>
+    );
+  return (
+    <p className="document-body muted" role="status">
+      Loading plan…
+    </p>
+  );
+}
+
+/** The host of `url`, or all of it where it is not an address. */
+function host(url: string): string {
+  try {
+    return new URL(url).host || url;
+  } catch {
+    return url;
+  }
+}
+
+/** The empty pane's rows for what the strip's "+" offers: New browser tab and each view. */
+function ViewRows({ views }: { views: MenuAction[] }) {
+  return views.map((action, index) => (
+    <Fragment key={action.label}>
+      {(action.separator || index === 0) && <hr />}
+      <button aria-label={action.label} onClick={action.run}>
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <path d={action.icon} />
+        </svg>
+        <span>{action.label}</span>
+        {action.shortcut && <kbd>{action.shortcut}</kbd>}
+      </button>
+    </Fragment>
+  ));
+}
+
+/** The strip's "+": a menu of the views and New browser tab, each opening its own tab. */
+function ViewMenu({
+  views,
+  end,
+  hint,
+  mark,
+  shown,
+}: {
+  views: MenuAction[];
+  /** What the button says under the pointer. */
+  hint: string;
+  /** Told the menu's element, for a hint to point at. */
+  mark?(element: HTMLDivElement | null): void;
+  /** Told when the menu opens and closes. */
+  shown?(open: boolean): void;
+  /** Whether the menu's right edge lines up with the button's, for a button at a row's end. */
+  end: boolean;
+}) {
+  const [at, setAt] = useState<MenuPlace>();
+  const toggle = useRef<HTMLButtonElement>(null);
+  const open = !!at;
+  const tell = useEffectEvent((open: boolean) => shown?.(open));
+  useEffect(() => tell(open), [open]);
+  return (
+    <div className="view-menu" ref={mark}>
+      <button
+        ref={toggle}
+        className="pane-menu-toggle"
+        aria-label="Views"
+        title={hint}
+        aria-haspopup="menu"
+        aria-expanded={!!at}
+        onClick={(event) => {
+          setAt(at ? undefined : (end ? belowEnd : below)(event.currentTarget));
+        }}
+      >
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <path d="M10 4v12M4 10h12" />
+        </svg>
+      </button>
+      {at && (
+        <ActionMenu
+          at={at}
+          label="Views"
+          className="view-menu-items"
+          actions={views}
+          toggle={toggle}
+          close={() => setAt(undefined)}
+        />
+      )}
+    </div>
+  );
+}

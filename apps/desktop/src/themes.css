@@ -1,0 +1,690 @@
+/*
+ * Themes. A theme is a palette: values for the colour variables style.css
+ * defines, in a light and a dark, and nothing else. River Pilot is style.css's own
+ * values, so it has no block here. Mac is the one a new install opens in
+ * (`currentPalette` in colorTheme.ts).
+ *
+ * `data-theme` on the root is the mode, light or dark; `data-palette` is the
+ * theme, and `data-glass` is set while it is drawn on glass. Every dark block sets each variable its light block sets, so no
+ * light value shows through in dark. tests/theme-contrast.test.ts measures
+ * the pairs the window draws: text 4.5:1 and a control's edge 3:1.
+ *
+ * Each block also names `.theme-swatch`, the miniature window on a theme's
+ * tile in Settings, so a swatch wears its own theme inside a window wearing
+ * another. tests/theme-swatch.test.tsx holds every theme to that.
+ */
+
+/* Mac: macOS greys, with River Pilot's neutral accent in place of the system blue. */
+:root[data-palette='mac'],
+.theme-swatch[data-palette='mac'] {
+  --canvas: #ffffff;
+  --sidebar: #eaecf1;
+  --panel: #f5f6f9;
+  --surface: #f3f4f7;
+  --hover: #e6e8ed;
+  --selected: #d9dbe1;
+  --text: #17191c;
+  --muted: #4d535c;
+  --subtle: #5a606a;
+  --border: #dcdee4;
+  --control: #7d828b;
+  --accent: #303030;
+  --accent-hover: #171717;
+  --accent-ink: #ffffff;
+  --unread: #0a63d6;
+  --selection-bg: #b9d6ff;
+  --selection-text: #0b1f3a;
+  --error: #b3372b;
+  --error-bg: #fdecea;
+  --warning: #8a4b00;
+  --warning-bg: #fdf1de;
+  --success: #1a7741;
+  --success-bg: #e6f5eb;
+  --overlay: #1419233d;
+}
+:root[data-palette='mac'][data-theme='dark'],
+:root[data-theme='dark'] .theme-swatch[data-palette='mac'] {
+  --canvas: #1e1e20;
+  --sidebar: #26262b;
+  --panel: #222225;
+  --surface: #2a2a2e;
+  --hover: #323236;
+  --selected: #3a3a40;
+  --text: #ededef;
+  --muted: #b8bbc2;
+  --subtle: #a3a7b0;
+  --border: #3a3a40;
+  --control: #78787f;
+  --accent: #e3e3e3;
+  --accent-hover: #ffffff;
+  --accent-ink: #181818;
+  --unread: #78b8ff;
+  --selection-bg: #1f4f8a;
+  --selection-text: #ffffff;
+  --error: #f79a8e;
+  --error-bg: #3a2523;
+  --warning: #f2a63c;
+  --warning-bg: #37291a;
+  --success: #5fc67f;
+  --success-bg: #1f3327;
+  --overlay: #00000066;
+  --syntax-invalid: #ff7b72;
+}
+
+/* Sakura: cherry blossom. Pinks on blush white; at night, pink on black. */
+:root[data-palette='sakura'],
+.theme-swatch[data-palette='sakura'] {
+  --canvas: #fff3f7;
+  --sidebar: #fbe0ea;
+  --panel: #fde9f0;
+  --surface: #fffafc;
+  --hover: #f7d3e0;
+  --selected: #f3c3d5;
+  --text: #3b2030;
+  --muted: #6b4057;
+  --subtle: #734a60;
+  --border: #f0c6d6;
+  --control: #b06e8c;
+  --accent: #b63174;
+  --accent-hover: #a3245f;
+  --accent-ink: #ffffff;
+  --unread: #b63174;
+  --selection-bg: #f8b9d0;
+  --selection-text: #3b1226;
+  --error: #b8321f;
+  --error-bg: #fde8e3;
+  --warning: #7a5600;
+  --warning-bg: #fbefd0;
+  --success: #2b6e3f;
+  --success-bg: #e2f2e4;
+  --overlay: #3b20303d;
+  --syntax-keyword: #b0266a;
+  --syntax-string: #2f6f4a;
+  --syntax-literal: #8a5a00;
+  --syntax-name: #6a3fa0;
+  --syntax-invalid: #b8321f;
+  --syntax-tag: #7a4a2a;
+}
+:root[data-palette='sakura'][data-theme='dark'],
+:root[data-theme='dark'] .theme-swatch[data-palette='sakura'] {
+  --canvas: #100e10;
+  --sidebar: #0b0a0b;
+  --panel: #0d0c0d;
+  --surface: #1a171a;
+  --hover: #2b1622;
+  --selected: #4a1b34;
+  --text: #fdf4f8;
+  --muted: #eaa9c8;
+  --subtle: #c7849f;
+  --border: #4a2238;
+  --control: #b65585;
+  --accent: #ff5fa9;
+  --accent-hover: #ff86bf;
+  --accent-ink: #1c0612;
+  --unread: #ff5fa9;
+  --selection-bg: #c02477;
+  --selection-text: #ffffff;
+  --error: #ffa08c;
+  --error-bg: #3a1712;
+  --warning: #f0c873;
+  --warning-bg: #33260f;
+  --success: #9bdcab;
+  --success-bg: #122a1a;
+  --overlay: #000000b3;
+  --syntax-keyword: #ff5fa9;
+  --syntax-string: #b0dfa8;
+  --syntax-literal: #f4cf90;
+  --syntax-name: #dab4f8;
+  --syntax-invalid: #ffa08c;
+  --syntax-tag: #f4bda1;
+}
+
+/*
+ * Clearwater: one quiet ground. The thread list, the panes and the
+ * conversation share the canvas, the lines between them are close to it, and
+ * the rows' hover and selection are soft enough for a white list. Solid, with
+ * Mac's text, accent and state colours. Its rules are after the glass.
+ */
+:root[data-palette='clearwater'],
+.theme-swatch[data-palette='clearwater'] {
+  --canvas: #ffffff;
+  --sidebar: #ffffff;
+  --panel: #ffffff;
+  --surface: #f5f6f8;
+  --hover: #f0f1f4;
+  --selected: #e6e8ec;
+  --text: #17191c;
+  --muted: #4d535c;
+  --subtle: #5a606a;
+  --border: #ebecf0;
+  --control: #7d828b;
+  --accent: #303030;
+  --accent-hover: #171717;
+  --accent-ink: #ffffff;
+  --unread: #0a63d6;
+  --selection-bg: #b9d6ff;
+  --selection-text: #0b1f3a;
+  --error: #b3372b;
+  --error-bg: #fdecea;
+  --warning: #8a4b00;
+  --warning-bg: #fdf1de;
+  --success: #1a7741;
+  --success-bg: #e6f5eb;
+  --overlay: #1419233d;
+}
+:root[data-palette='clearwater'][data-theme='dark'],
+:root[data-theme='dark'] .theme-swatch[data-palette='clearwater'] {
+  --canvas: #1e1e20;
+  --sidebar: #1e1e20;
+  --panel: #1e1e20;
+  --surface: #27272a;
+  --hover: #2a2a2e;
+  --selected: #333338;
+  --text: #ededef;
+  --muted: #b8bbc2;
+  --subtle: #a3a7b0;
+  --border: #2c2c30;
+  --control: #78787f;
+  --accent: #e3e3e3;
+  --accent-hover: #ffffff;
+  --accent-ink: #181818;
+  --unread: #78b8ff;
+  --selection-bg: #1f4f8a;
+  --selection-text: #ffffff;
+  --error: #f79a8e;
+  --error-bg: #3a2523;
+  --warning: #f2a63c;
+  --warning-bg: #37291a;
+  --success: #5fc67f;
+  --success-bg: #1f3327;
+  --overlay: #00000066;
+  --syntax-invalid: #ff7b72;
+}
+
+/*
+ * Sortie: a launch console. Black grounds and warm white text, lines in a
+ * dark sea green, a hot orange kept for what acts and what commands, yellow
+ * for what is at work, violet for what is chosen, a signal green for what is
+ * new or done, pink for what has gone wrong, and red for what waits on the
+ * user (sortie.css). By day it is the same console in the colours of the
+ * machine it launches: violet grounds, lines in its green, black ink, the
+ * orange deepened only as far as it must be to read. Solid.
+ * Its rules are a file of their own, sortie.css.
+ */
+:root[data-palette='sortie'],
+.theme-swatch[data-palette='sortie'] {
+  --canvas: #f6f4fb;
+  --sidebar: #ebe5f8;
+  --panel: #f1edfa;
+  --surface: #ffffff;
+  --hover: #d9cff0;
+  --selected: #c9b8f3;
+  --text: #0c0618;
+  --muted: #3d3156;
+  --subtle: #54476f;
+  --border: #9fd0b4;
+  --control: #4f7a63;
+  --accent: #b53800;
+  --accent-hover: #962e00;
+  --accent-ink: #ffffff;
+  --unread: #00702f;
+  --selection-bg: #c3aef7;
+  --selection-text: #1c0f3d;
+  --error: #c4005e;
+  --error-bg: #fde1ee;
+  --warning: #7a5600;
+  --warning-bg: #ffec99;
+  --success: #00702f;
+  --success-bg: #d4f5df;
+  --overlay: #0c06184d;
+  --syntax-keyword: #b53800;
+  --syntax-string: #00702f;
+  --syntax-literal: #7a5600;
+  --syntax-name: #5a2fc0;
+  --syntax-invalid: #c4005e;
+  --syntax-tag: #3f6551;
+}
+:root[data-palette='sortie'][data-theme='dark'],
+:root[data-theme='dark'] .theme-swatch[data-palette='sortie'] {
+  --canvas: #050403;
+  --sidebar: #020201;
+  --panel: #040302;
+  --surface: #110b06;
+  --hover: #201406;
+  --selected: #241643;
+  --text: #ffe6c4;
+  --muted: #cdb9a0;
+  --subtle: #a39480;
+  --border: #26352f;
+  --control: #7d7466;
+  --accent: #ff8a00;
+  --accent-hover: #ffa63d;
+  --accent-ink: #120700;
+  --unread: #37e6a0;
+  --selection-bg: #6a35d8;
+  --selection-text: #ffffff;
+  --error: #ff4f8b;
+  --error-bg: #36091c;
+  --warning: #ffd21e;
+  --warning-bg: #2e2503;
+  --success: #37e6a0;
+  --success-bg: #05281a;
+  --overlay: #000000d0;
+  --syntax-keyword: #ff5a48;
+  --syntax-string: #7dffc0;
+  --syntax-literal: #ffd21e;
+  --syntax-name: #c7a2ff;
+  --syntax-invalid: #ff4f8b;
+  --syntax-tag: #ffb057;
+}
+
+/*
+ * Glass, for the themes `palettes` marks so (`data-glass`); River Pilot and
+ * Clearwater are solid. What floats over the window is translucent and blurs
+ * what is under it, as menus and panels do on a Mac: menus, popovers,
+ * tooltips and dialogs.
+ */
+:root[data-glass]
+  :is(
+    .context-menu,
+    .pane-menu [role='menu'],
+    .daily-menu-items,
+    .host-menu,
+    .palette,
+    .file-picker,
+    .slash-completer,
+    .running-popover,
+    .thread-pr-popover,
+    .context-usage,
+    .chat-find,
+    .thread-tooltip,
+    .instant-tooltip,
+    .link-hover-bar,
+    .link-missing-popover,
+    .toast
+  ) {
+  border-color: color-mix(in srgb, var(--text) 14%, transparent);
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(28px) saturate(180%);
+}
+:root[data-glass] .modal {
+  border-color: color-mix(in srgb, var(--text) 14%, transparent);
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(28px) saturate(180%);
+}
+/*
+ * Where the window blurs the desktop behind it (`data-vibrancy`, set once a
+ * macOS window has taken the effect), the chrome lets it through: the title
+ * bar, the thread list and the status bar. The conversation and the document
+ * pane stay solid, and so does everything before the window is drawn.
+ *
+ * Mac lets the most through. Sakura is its colour, so it keeps more of it. The colour alone is set: Sakura draws its branch on the
+ * same ground.
+ */
+:root[data-glass][data-vibrancy]:has(.app) {
+  background: none;
+}
+:root[data-glass][data-vibrancy] :is(.title-bar, .sidebar, .status-bar) {
+  background-color: color-mix(in srgb, var(--sidebar) 72%, transparent);
+}
+:root[data-palette='mac'][data-vibrancy] :is(.title-bar, .sidebar, .status-bar) {
+  background-color: color-mix(in srgb, var(--sidebar) 60%, transparent);
+}
+/* On that glass a flat fill reads as a patch, so the list's fills become washes. */
+:root[data-glass][data-vibrancy] .thread-search {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+:root[data-glass][data-vibrancy] .thread-row.selected {
+  background: color-mix(in srgb, var(--warp, var(--text)) 13%, transparent);
+}
+:root[data-glass][data-vibrancy] .thread-row:not(.selected):is(:hover, :focus-within) {
+  background: color-mix(in srgb, var(--warp, var(--text)) 6%, transparent);
+}
+/* Settings is two panes of the one sheet: the pages let more through. */
+:root[data-glass] .settings-window {
+  background: none;
+}
+:root[data-glass] .settings-side {
+  background-color: color-mix(in srgb, var(--sidebar) 58%, transparent);
+}
+:root[data-glass] .settings-main {
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+}
+/* On glass the chosen page is a wash of the text colour: a flat fill would vanish into it. */
+:root[data-glass] .settings-nav > button[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--text) 11%, transparent);
+}
+
+/*
+ * Sakura: a few cherry blossoms, on a branch at the foot of the thread list
+ * and of the pages in Settings. They are drawn behind what is there.
+ */
+:root[data-palette='sakura'] :is(.sidebar, .settings-side) {
+  background-image: url('./sakura.svg');
+  background-repeat: no-repeat;
+  background-position: right -22px bottom -6px;
+  background-size: 210px auto;
+}
+/* In Settings it sits above the build, clear of the list of pages. */
+:root[data-palette='sakura'] .settings-side {
+  background-position: right -16px bottom 84px;
+  background-size: 150px auto;
+}
+
+/*
+ * Clearwater draws the window with fewer lines: no rule under a thread's
+ * header or a document's path, and the line between the thread list and the
+ * chat shows only while the pointer is over the thread list or the line
+ * itself. The lines beside the chat's other panes always show, and so do the
+ * rules under the title bar, the tab strip and a split pane's bar: the
+ * conversation scrolls under them. Pointing at, dragging, or focusing a pane
+ * separator deepens it in the theme's neutral control grey instead of the blue
+ * accent.
+ */
+:root[data-palette='clearwater'] :is(.thread-header, .document-path) {
+  border-bottom-color: transparent;
+}
+:root[data-palette='clearwater'] :is(.splitter, .split-divider) {
+  transition: background-color 120ms ease;
+}
+:root[data-palette='clearwater'] .splitter[aria-label='Resize sidebar'] {
+  background: transparent;
+}
+:root[data-palette='clearwater']
+  :where(.app:has(> .sidebar:hover))
+  > .splitter[aria-label='Resize sidebar'] {
+  background: var(--border);
+}
+:root[data-palette='clearwater']
+  :is(.splitter, .split-divider):is(:hover, :active, :focus-visible, [data-dragging]) {
+  background: var(--control);
+}
+:root[data-palette='clearwater'] .new-thread-options {
+  border-left-color: transparent;
+}
+/*
+ * With one ground across the window, the strip's tabs stand level with the
+ * thread list's New button across the seam. They take its height, that of
+ * every control at the top of the thread list (sidebar-focus.css), and its
+ * line: 6px under the title bar. The strip keeps its height; 2px at its top
+ * lowers the middle its tabs centre on by one, to New's.
+ */
+:root[data-palette='clearwater'] .workspace-header {
+  --tab-height: 30px;
+  padding-top: 2px;
+}
+
+/*
+ * A warp is a faint wash of its colour with no outline, its name small,
+ * spaced and tinted toward the colour. Its threads read as they do outside a
+ * warp, in the text colour and its muted shades. A warp's own background,
+ * outline and name and thread colours give way to the wash; its accent,
+ * fonts and sizes still apply. Mixed in OKLab, which keeps the warp's hue.
+ */
+:root[data-palette='clearwater'] .warp {
+  --warp-fill: color-mix(in oklab, var(--warp) 9%, var(--canvas));
+  --warp-ink: color-mix(in oklab, var(--warp) 55%, var(--text));
+  --warp-ink-muted: color-mix(in oklab, var(--warp-ink) 85%, var(--warp-fill));
+  color: var(--warp-ink);
+}
+/* As specific as sidebar-focus.css's light-mode card, and later, so these win
+   in both modes. Rows sit 4px inside: the 1px border and 3px padding. */
+:root[data-palette='clearwater'] .warp:not(.drop-target),
+:root[data-palette='clearwater'] .warp.drop-target {
+  margin: 4px 0 6px;
+  padding: 0 3px 2px;
+  border-color: transparent;
+  border-radius: 10px;
+}
+:root[data-palette='clearwater'] .warp:not(.drop-target) {
+  background: var(--warp-fill);
+}
+:root[data-palette='clearwater'] .warp.drop-target {
+  background: color-mix(in oklab, var(--warp) 20%, var(--canvas));
+}
+/* While sorting, the frame draws the block; the block itself stays clear. */
+:root[data-palette='clearwater'] .sidebar-preview .warp:not(.sidebar-drop-gap) {
+  background: transparent;
+}
+:root[data-palette='clearwater'] .sidebar-warp-frame {
+  border-color: transparent;
+  background: var(--warp-fill, var(--warp));
+}
+:root[data-palette='clearwater'] .drop-target > .sidebar-warp-frame {
+  background: color-mix(in oklab, var(--warp) 20%, var(--canvas));
+}
+:root[data-palette='clearwater'] .warp-header {
+  min-height: 24px;
+  padding: 4px 8px 2px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+:root[data-palette='clearwater'] .warp-header,
+:root[data-palette='clearwater'] .warp .warp-name {
+  color: var(--warp-ink);
+}
+/* A thread's own name colour still applies; the warp's does not. */
+:root[data-palette='clearwater'] .warp .thread-row {
+  color: var(--text);
+}
+:root[data-palette='clearwater'] .warp .thread-label strong {
+  color: var(--thread-name-color, var(--text));
+}
+:root[data-palette='clearwater']
+  .warp
+  .thread-row[data-status='idle']:not(.selected):not([data-unread])
+  .thread-label
+  strong {
+  color: var(--thread-name-color, color-mix(in srgb, var(--text) 78%, var(--warp-fill)));
+}
+:root[data-palette='clearwater'] .warp :is(.warp-summary, .warp-count, .warp-toggle, .warp-add) {
+  color: var(--warp-ink-muted);
+}
+:root[data-palette='clearwater'] .warp .warp-add:hover {
+  color: var(--warp-ink);
+  background: color-mix(in oklab, var(--warp) 15%, transparent);
+}
+:root[data-palette='clearwater'] .warp .thread-actions button:hover {
+  background: color-mix(in oklab, var(--warp) 15%, transparent);
+}
+/* A warp's + shows while the pointer is over its header, or it has focus. */
+:root[data-palette='clearwater'] .warp-add {
+  opacity: 0;
+}
+:root[data-palette='clearwater'] .warp-header:is(:hover, :focus-within) .warp-add {
+  opacity: 1;
+}
+:root[data-palette='clearwater'] .warp .thread-row.selected {
+  background: color-mix(in oklab, var(--warp) 15%, transparent);
+}
+:root[data-palette='clearwater'] .warp .thread-row:not(.selected):is(:hover, :focus-within) {
+  background: color-mix(in oklab, var(--warp) 8%, transparent);
+}
+:root[data-palette='clearwater'] .warp .thread-unread-dot {
+  stroke: var(--warp-fill);
+}
+/* The selected title thickens with a thin stroke, so its letters keep their width. */
+:root[data-palette='clearwater'] .thread-row.selected .thread-label strong {
+  font-weight: 400;
+  -webkit-text-stroke: 0.35px currentColor;
+}
+
+/*
+ * One column of icons down the thread list. Rows outside warps take the 4px
+ * inset rows have inside one; the warp toggle, before the name, and the
+ * Backlog and Retired carets take the thread icon's 16px box, so their
+ * centres line up and the names after them start where thread titles do.
+ * The pinned Chief of Staff is a card, not a row: it keeps its own margin,
+ * edge to edge with the search field, the tabs and the warps.
+ */
+:root[data-palette='clearwater'] .thread-row:not(.warp .thread-row, .chief-home) {
+  margin-inline: 4px;
+}
+:root[data-palette='clearwater'] .warp-toggle {
+  order: 0;
+  flex-basis: 16px;
+}
+:root[data-palette='clearwater'] .section-toggle .caret {
+  width: 16px;
+  text-align: center;
+}
+/* Backlog and Retired: rounded rows like the warps, no rule above them, and
+   even padding so a hover's backing sits evenly around the label. */
+:root[data-palette='clearwater'] .section-toggle {
+  border-top-color: transparent;
+  border-radius: 10px;
+  padding: 8px 12px;
+}
+
+/* One tile per theme, the swatch over its name: in Settings, and in setup. */
+.theme-picker {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(58px, 1fr));
+  gap: 10px;
+}
+.theme-tile {
+  display: grid;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+/* Four across, or two by two where there is no room; never three and one. */
+/* Setup offers the themes under the folder it asks for. */
+.setup-theme {
+  display: grid;
+  gap: 10px;
+  margin-top: 28px;
+  padding-top: 20px;
+  border-top: 1px solid var(--border);
+}
+.setup-theme h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.setup-theme p {
+  margin: 0;
+  font-size: 12px;
+}
+.theme-tile:hover {
+  background: none;
+}
+.theme-tile[aria-checked='true'] {
+  color: var(--text);
+  font-weight: 600;
+}
+.theme-tile svg {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+/* The ring is the window's accent, not the swatch's: it belongs to Settings. */
+.theme-tile[aria-checked='true'] svg {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+/*
+ * Settings' other picture choices: the same tile, as many to a row as there
+ * are built-in themes, so every miniature window in Settings is one size.
+ */
+.choice {
+  display: grid;
+  gap: 6px;
+}
+.choice-caption {
+  color: var(--muted);
+  font-size: 12px;
+}
+.choice-tiles {
+  grid-template-columns: repeat(var(--tiles), minmax(0, 1fr));
+}
+.choice-swatch .type {
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+.choice-swatch .composer-box {
+  fill: var(--surface);
+  stroke: var(--border);
+}
+.choice-swatch .table-edge {
+  fill: none;
+  stroke: var(--border);
+}
+/* The mode tiles show light and dark themselves, whatever the window wears. */
+.mode-swatch[data-mode='light'] {
+  --canvas: #ffffff;
+  --sidebar: #ececee;
+  --surface: #f4f4f6;
+  --border: #d4d4d8;
+  --selected: #d9d9de;
+  --text: #1d1d1f;
+  --muted: #8a8a90;
+  --accent: #303030;
+}
+.mode-swatch[data-mode='dark'] {
+  --canvas: #1e1e20;
+  --sidebar: #26262b;
+  --surface: #2a2a2e;
+  --border: #3a3a40;
+  --selected: #3a3a40;
+  --text: #ededef;
+  --muted: #8d9099;
+  --accent: #e3e3e3;
+}
+
+/* A swatch shows its own theme's ornament and no other: Sakura's blossoms, the cells of Sortie's display. */
+.theme-swatch .blossoms {
+  display: none;
+  fill: var(--accent);
+}
+.theme-swatch[data-palette='sakura'] .blossoms {
+  display: inline;
+}
+.theme-swatch .honeycomb {
+  display: none;
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 0.5;
+}
+.theme-swatch[data-palette='sortie'] .honeycomb {
+  display: inline;
+}
+.theme-swatch .honeycomb .lit {
+  fill: var(--accent);
+}
+/* Sortie is square in the window, so it is in its swatch. */
+.theme-swatch[data-palette='sortie'] rect {
+  rx: 0;
+}
+/* A line of text in the swatch. */
+.theme-swatch .type {
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+/* The swatch's three shapes that are not one flat colour, drawn as the window draws them. */
+.theme-swatch .selected-thread {
+  fill: var(--selected);
+}
+:root:not([data-theme='dark']) .theme-swatch .selected-thread {
+  fill: color-mix(in srgb, var(--unread) 12%, var(--canvas));
+}
+.theme-swatch .selected-edge {
+  fill: var(--unread);
+}
+:root[data-theme='dark'] .theme-swatch .selected-edge {
+  display: none;
+}
+.theme-swatch .composer-box {
+  fill: var(--surface);
+  stroke: var(--border);
+}

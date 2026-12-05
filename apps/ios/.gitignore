@@ -1,0 +1,11 @@
+/build/
+/fastlane/report.xml
+/fastlane/README.md
+/RiverPilotKit/.build/
+/RiverPilotKit/.swiftpm/
+/RiverPilotSync/.build/
+/RiverPilotSync/.swiftpm/
+/RiverPilotSync/Artifacts/
+/RiverPilotSync/Sources/
+# Written by the testflight lane (scripts/third-party-notices.py --app ios).
+/RiverPilot/THIRD-PARTY-NOTICES.txt

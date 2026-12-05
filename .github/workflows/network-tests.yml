@@ -1,0 +1,236 @@
+name: Network tests
+
+# Action pins are full-length commit SHAs.
+
+# The phones' network tests (crates/core/src/netns_tests.rs) and the
+# mixed-version matrix against the previous published river-pilot/main
+# daemon (crates/daemon/tests/version_matrix.rs), once a night on main,
+# and on demand. Every published River Pilot release includes Iroh, so
+# real-binary upgrade and rollback tests run against the previous
+# published river-pilot/main daemon (N-1) while pre-Iroh phones.toml
+# migration and rollback-pairing recovery remain tested end-to-end via
+# seeded on-disk state; in-process pre-Iroh rollback simulation remains
+# covered on every PR by crates/core/src/phones_live_tests.rs.
+#
+# They run in network namespaces made with bubblewrap, as an unprivileged
+# user: a computer and a phone behind NATs of their own, a relay, a router
+# running miniupnpd, and no route to the internet. No pull request, push
+# or merge queue runs them: a red night is read from this run's output.
+on:
+  schedule:
+    # 06:30 UTC, after the desktop scenarios start.
+    - cron: '30 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run of a ref at a time; a second waits for the first.
+concurrency:
+  group: network-tests-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  network:
+    name: Network namespaces and versions
+    runs-on: ubuntu-latest
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # bubblewrap for the namespaces, tcpdump for the captures, and
+      # miniupnpd's nftables build unpacked rather than installed, so the
+      # runner never starts it as a service. What AppArmor keeps from
+      # bubblewrap's namespaces is the next step's.
+      - name: Install the network tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev bubblewrap tcpdump nftables iproute2
+          mkdir -p "$RUNNER_TEMP/miniupnpd"
+          (cd "$RUNNER_TEMP" && apt-get download miniupnpd-nftables)
+          dpkg-deb -x "$RUNNER_TEMP"/miniupnpd-nftables_*.deb "$RUNNER_TEMP/miniupnpd"
+          echo "RIVER_PILOT_MINIUPNPD=$RUNNER_TEMP/miniupnpd/usr/sbin/miniupnpd" >> "$GITHUB_ENV"
+
+      # The runner's Ubuntu confines unprivileged user namespaces with
+      # AppArmor twice: kernel.apparmor_restrict_unprivileged_userns, and
+      # the bwrap-userns-restrict profile, which lets bubblewrap make one but
+      # takes every capability in it away. Either way `ip netns add` cannot
+      # mount /run/netns, and every test fails at its first step. Both are
+      # turned off on this runner, which is this job's alone and ends with
+      # it: the tests still run as the runner's own user, and the check
+      # below does what the tests do first.
+      - name: Let the tests' namespaces use their capabilities
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          ls /etc/apparmor.d | grep -i bwrap || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+          fi
+          bwrap --unshare-user --unshare-net --unshare-pid --uid 0 --gid 0 --cap-add ALL \
+            --dev-bind / / --proc /proc --tmpfs /run --die-with-parent \
+            sh -c 'ip netns add check && ip -n check link set lo up && ip netns del check'
+
+      # The runner image carries SDKs nothing here uses, and the builds need
+      # the disk they take: the test relay and the two crates' tests in
+      # `target` can otherwise fill a standard runner's disk.
+      - name: Free the disk the builds need
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /opt/ghc \
+            /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Keep only the pinned Rust toolchain
+        run: |
+          rustc --version
+          pinned=$(rustup show active-toolchain | cut -d' ' -f1)
+          rustup toolchain list | cut -d' ' -f1 | grep -vxF "$pinned" | xargs -r -n1 rustup toolchain uninstall
+
+      - name: Restore the Cargo cache, saved on main
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: river-pilot-linux
+          shared-key: linux
+          save-if: false
+
+      - name: Install cargo-nextest
+        env:
+          NEXTEST_VERSION: 0.9.152
+          NEXTEST_SHA256: 521c5f790ed07ee69d0a88403d9d86a8c8ab27977f12fc73f22aa4e7e14a0f71
+        run: |
+          archive="cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          scripts/fetch-pinned.sh "$RUNNER_TEMP/$archive" "$NEXTEST_SHA256" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/$archive"
+          mkdir -p "$RUNNER_TEMP/nextest"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/nextest" cargo-nextest
+          echo "$RUNNER_TEMP/nextest" >> "$GITHUB_PATH"
+
+      # The previous published river-pilot/main daemon for this architecture,
+      # downloaded from this repository's GitHub Releases and verified against
+      # the release's SHA256SUMS. Paginates all repository releases (matching
+      # scripts/release.sh) and selects the newest published build whose commit
+      # is a strict ancestor of HEAD (true N-1); falls back to an identical
+      # published build only when no earlier ancestor release exists, and warns
+      # loudly when comparing identical builds.
+      - name: Download the previous published daemon
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          case "$arch" in
+            x86_64|aarch64) ;;
+            *) echo "unsupported architecture: $arch" >&2; exit 1 ;;
+          esac
+          archive="river-pilot-daemon-linux-${arch}.tar.gz"
+          head_sha="${GITHUB_SHA,,}"
+          head_short="${head_sha:0:8}"
+          releases_json="$RUNNER_TEMP/releases.json"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq -s 'add // []' > "$releases_json"
+          tag=""
+          identical_tag=""
+          while IFS=$'\t' read -r candidate_tag candidate_sha; do
+            [ -n "$candidate_tag" ] || continue
+            if [ "$candidate_sha" = "$head_sha" ]; then
+              [ -n "$identical_tag" ] || identical_tag="$candidate_tag"
+              continue
+            fi
+            status=$(gh api "repos/$GITHUB_REPOSITORY/compare/${candidate_sha}...${head_sha}" --jq '.status')
+            case "$status" in
+              ahead)
+                tag="$candidate_tag"
+                break
+                ;;
+              identical)
+                [ -n "$identical_tag" ] || identical_tag="$candidate_tag"
+                ;;
+              behind|diverged)
+                ;;
+              *)
+                echo "Unexpected comparison status '$status' for $candidate_tag ($candidate_sha) vs $head_sha" >&2
+                exit 1
+                ;;
+            esac
+          done < <(jq -r --arg archive "$archive" '
+            [
+              .[]
+              | select(.draft == false)
+              | select(.tag_name | test("^river-pilot/main-[0-9]{6}-[0-9a-f]{8}$"))
+              | select((.target_commitish // "") | test("^[0-9a-f]{40}$"))
+              | select(
+                  ((.assets // []) | any(.name == $archive and .state == "uploaded"))
+                  and ((.assets // []) | any(.name == "SHA256SUMS" and .state == "uploaded"))
+                )
+            ]
+            | sort_by(.published_at // .created_at)
+            | reverse
+            | .[]
+            | "\(.tag_name)\t\(.target_commitish)"
+          ' "$releases_json")
+          if [ -n "$tag" ]; then
+            echo "Selected N-1 published daemon release: $tag (strict ancestor of HEAD $head_short)"
+          elif [ -n "$identical_tag" ]; then
+            tag="$identical_tag"
+            echo "::warning::No earlier published river-pilot/main release is an ancestor of HEAD ($head_short); falling back to $tag, which matches HEAD. This run compares identical daemon builds."
+          else
+            echo "No published river-pilot/main release is an ancestor of HEAD ($head_short)" >&2
+            exit 1
+          fi
+          old_dir="$RUNNER_TEMP/old-daemon"
+          rm -rf "$old_dir"
+          mkdir -p "$old_dir"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$archive" --pattern SHA256SUMS --dir "$old_dir"
+          expected=$(grep -E "^[0-9a-f]{64}  ${archive//./\\.}$" "$old_dir/SHA256SUMS" || true)
+          if [ -z "$expected" ] || [ "$(printf '%s\n' "$expected" | wc -l)" -ne 1 ]; then
+            echo "expected exactly one SHA256SUMS entry for $archive" >&2
+            exit 1
+          fi
+          (cd "$old_dir" && printf '%s\n' "$expected" | sha256sum -c --strict -)
+          tar -xzf "$old_dir/$archive" --no-same-owner --no-same-permissions -C "$old_dir" river-pilot-daemon build-id
+          test -f "$old_dir/river-pilot-daemon" && test ! -L "$old_dir/river-pilot-daemon" && test -x "$old_dir/river-pilot-daemon"
+          test -f "$old_dir/build-id" && test ! -L "$old_dir/build-id"
+          actual_build_id=$(tr -d '\r\n' < "$old_dir/build-id")
+          expected_build_id="${tag#river-pilot/main-}"
+          if [ "$actual_build_id" != "$expected_build_id" ]; then
+            echo "old daemon build-id mismatch: archive has '$actual_build_id', expected '$expected_build_id'" >&2
+            exit 1
+          fi
+          echo "Verified old daemon build-id: $actual_build_id"
+          echo "RIVER_PILOT_OLD_DAEMON=$old_dir/river-pilot-daemon" >> "$GITHUB_ENV"
+
+      - name: Build the test relay
+        run: |
+          cargo build --locked -p river-pilot-net --example test_relay
+          echo "RIVER_PILOT_TEST_RELAY=$PWD/target/debug/examples/test_relay" >> "$GITHUB_ENV"
+
+      # Only the ignored tests these two files hold: the rest run in every
+      # pull request.
+      - name: Network tests
+        env:
+          RIVER_PILOT_PROVIDER_SIGNIN: openai
+          RIVER_PILOT_HOME: ${{ runner.temp }}/inherited-profile
+        run: |
+          cargo nextest run --locked -p river-pilot-core -p river-pilot-daemon --all-features --no-fail-fast \
+            --run-ignored only -E 'test(/^netns_tests::/) | binary(version_matrix)'
+          scripts/check-inherited-profile.sh "$RIVER_PILOT_HOME"
+
+      # What the builds left on the disk, and the room left.
+      - name: Disk use
+        if: always()
+        run: |
+          du -sh target 2>/dev/null || true
+          df -h /

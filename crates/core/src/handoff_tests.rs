@@ -1,0 +1,1510 @@
+use std::{future::Future, path::Path, pin::Pin, sync::Arc};
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{
+    action::{Action, Actor, dispatch},
+    app::{Core, Events, Install, NoopPlatform, State, WeakCore},
+    config::Config,
+    model::{SetupState, Status, Workspace},
+    peers::Peer,
+    session::{Request, handle_in},
+    store::{Store, rows},
+};
+
+struct Silent;
+
+impl Events for Silent {
+    fn emit(&self, _: &str, _: Value) -> Result<()> {
+        Ok(())
+    }
+}
+
+fn core(root: &Path) -> Result<Core> {
+    core_with(root, Arc::new(Silent))
+}
+
+/// Every event a core emitted, to a window, a phone or a linked host.
+#[derive(Default)]
+struct Emitted(parking_lot::Mutex<Vec<String>>);
+
+impl Events for Emitted {
+    fn emit(&self, event: &str, payload: Value) -> Result<()> {
+        self.0.lock().push(format!("{event} {payload}"));
+        Ok(())
+    }
+}
+
+fn core_with(root: &Path, events: Arc<dyn Events>) -> Result<Core> {
+    let state = State::new(
+        Install {
+            root: root.to_path_buf(),
+            resource_dir: root.to_path_buf(),
+            system_config_dir: root.to_path_buf(),
+            version: "test".into(),
+        },
+        Store::open(root)?,
+        Config::default(),
+        None,
+    )?;
+    Ok(Core::new(Arc::new(state), events, Arc::new(NoopPlatform)))
+}
+
+/// How a linked peer answers: as its daemon would, or refusing.
+enum Answer {
+    Runs(WeakCore),
+    /// Runs on the linked daemon, and keeps each request as it was sent and
+    /// each answer as it came back.
+    Records(WeakCore, Arc<parking_lot::Mutex<Vec<String>>>),
+    Refuses,
+}
+
+/// A link to another daemon whose hello named `capabilities`.
+struct Link {
+    answer: Answer,
+    from: String,
+    capabilities: Vec<&'static str>,
+    /// This end dialed the link, so it has a data connection.
+    dialed: bool,
+}
+
+impl crate::peers::Session for Link {
+    fn request(
+        &self,
+        request: Request,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+        Box::pin(async move {
+            match &self.answer {
+                Answer::Runs(peer) => {
+                    let peer = peer.upgrade().context("the linked daemon is gone")?;
+                    handle_in(&peer, Actor::Peer(self.from.clone()), request, None).await
+                }
+                Answer::Records(peer, sent) => {
+                    sent.lock().push(serde_json::to_string(&request)?);
+                    let peer = peer.upgrade().context("the linked daemon is gone")?;
+                    let answer =
+                        handle_in(&peer, Actor::Peer(self.from.clone()), request, None).await;
+                    sent.lock().push(match &answer {
+                        Ok(answer) => answer.to_string(),
+                        Err(error) => format!("{error:#}"),
+                    });
+                    answer
+                }
+                Answer::Refuses => anyhow::bail!("the disk is full"),
+            }
+        })
+    }
+
+    fn connected(&self) -> bool {
+        true
+    }
+
+    fn state(&self) -> Value {
+        json!({"state": "connected", "daemon": {"capabilities": self.capabilities}})
+    }
+
+    fn data_lane(&self) -> bool {
+        self.dialed
+    }
+}
+
+fn host(core: &Core) -> String {
+    core.state.store.lock().host.clone()
+}
+
+/// Links `from` to `to` under the name `name`, answering as `answer`,
+/// over a link `from` dialed.
+fn link(from: &Core, to: &Core, name: &str, answer: Answer, capabilities: Vec<&'static str>) {
+    link_as(from, to, name, answer, capabilities, true);
+}
+
+fn link_as(
+    from: &Core,
+    to: &Core,
+    name: &str,
+    answer: Answer,
+    capabilities: Vec<&'static str>,
+    dialed: bool,
+) {
+    from.state
+        .peers
+        .register(Arc::new(Peer::new(
+            host(to),
+            name.into(),
+            Arc::new(Link {
+                answer,
+                from: host(from),
+                capabilities,
+                dialed,
+            }),
+        )))
+        .unwrap();
+}
+
+const HANDOFF: [&str; 2] = [
+    crate::session::HOSTS_CAPABILITY,
+    crate::link::wire::THREAD_HANDOFF,
+];
+
+/// A thread with two exchanged messages, a scratchpad, saved
+/// instructions, a queued message, and a PR.
+fn source(core: &Core) -> Result<String> {
+    source_in(core, workspace("/home/a/code/repo", None, None))
+}
+
+fn workspace(cwd: &str, repository: Option<&str>, branch: Option<&str>) -> Workspace {
+    Workspace {
+        cwd: cwd.into(),
+        repository: repository.map(str::to_owned),
+        branch: branch.map(str::to_owned),
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    }
+}
+
+/// `source` on `workspace`.
+fn source_in(core: &Core, workspace: Workspace) -> Result<String> {
+    let mut store = core.state.store.lock();
+    let id = Uuid::new_v4().to_string();
+    store.create(&id, "Source", workspace)?;
+    for text in ["first", "second"] {
+        store.event(&json!({"kind":"modelItem","threadId":id,"item":{"type":"message","id":text,"role":"user","content":[{"type":"input_text","text":text}]}}))?;
+        store.event(&json!({"kind":"item","threadId":id,"item":{"id":text,"threadId":id,"kind":"user","text":text,"state":"complete"}}))?;
+    }
+    let image = core.state.root.join("attachments").join("shot.png");
+    fs_err::create_dir_all(image.parent().unwrap())?;
+    fs_err::write(&image, b"png bytes")?;
+    let capture = core.state.root.join("captures").join(&id).join("out.txt");
+    fs_err::create_dir_all(capture.parent().unwrap())?;
+    fs_err::write(&capture, b"capture bytes")?;
+    let attached = format!(
+        "see image\nAttached file: {}\n(full output: {})",
+        image.display(),
+        capture.display()
+    );
+    store.event(&json!({"kind":"modelItem","threadId":id,"item":{"type":"message","id":"third","role":"user","content":[{"type":"input_text","text":attached}]}}))?;
+    store.event(&json!({"kind":"item","threadId":id,"item":{"id":"third","threadId":id,"kind":"user","text":"see image","state":"complete",
+        "attachments":[{"path":image,"name":"shot.png","mediaType":"image/png"}]}}))?;
+    store.set_scratchpad(&id, "open loops", 0)?;
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.instructions','Be brief') WHERE id=?1",
+        [&id],
+    )?;
+    store.enqueue(&id, "later".into(), Vec::new(), Vec::new())?;
+    store.conn.execute(
+        "INSERT INTO prs VALUES('https://github.com/a/b/pull/1',?1,json_object('url','https://github.com/a/b/pull/1','threadId',?1))",
+        [&id],
+    )?;
+    Ok(id)
+}
+
+/// Everything thread `id` holds on `core` but the log of actions taken on
+/// it, to compare before and after.
+fn footprint(core: &Core, id: &str) -> Result<Vec<Value>> {
+    let store = core.state.store.lock();
+    let mut rows_of = rows(
+        &store.conn,
+        "SELECT body FROM threads WHERE id=?1 UNION ALL SELECT body FROM items WHERE thread_id=?1 UNION ALL SELECT body FROM queued_messages WHERE thread_id=?1 UNION ALL SELECT body FROM prs WHERE thread_id=?1",
+        [id],
+    )?;
+    rows_of.push(json!(
+        rows(
+            &store.conn,
+            "SELECT json_object('n',count(*)) FROM events WHERE thread_id=?1 AND json_extract(body,'$.kind')!='action'",
+            [id]
+        )?
+    ));
+    Ok(rows_of)
+}
+
+/// Every thread `core` holds, owned or not.
+fn all(core: &Core) -> Result<Vec<String>> {
+    Ok(core
+        .state
+        .store
+        .lock()
+        .threads()?
+        .into_iter()
+        .map(|thread| thread.id)
+        .collect())
+}
+
+/// The threads `core` owns.
+fn owned(core: &Core) -> Result<Vec<String>> {
+    let store = core.state.store.lock();
+    Ok(store
+        .threads()?
+        .into_iter()
+        .filter(|thread| store.owns(thread))
+        .map(|thread| thread.id)
+        .collect())
+}
+
+fn texts(core: &Core, id: &str) -> Result<Vec<Value>> {
+    rows(
+        &core.state.store.lock().conn,
+        "SELECT json_quote(json_extract(body,'$.text')) FROM items WHERE thread_id=?1 ORDER BY seq",
+        [id],
+    )
+}
+
+async fn fork_to(a: &Core, id: &str, item: Option<&str>, b: &Core) -> Result<Value> {
+    dispatch(
+        a,
+        Actor::User,
+        Action::ForkToHost {
+            id: id.into(),
+            item: item.map(str::to_owned),
+            host: host(b),
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_to_another_host_is_that_hosts_thread_and_leaves_the_source_as_it_was() -> Result<()>
+{
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    let id = source(&a)?;
+    let before = footprint(&a, &id)?;
+
+    let fork = fork_to(&a, &id, None, &b).await?;
+
+    let fork_id = fork["id"].as_str().unwrap().to_owned();
+    assert_ne!(fork_id, id);
+    assert_eq!(
+        owned(&b)?,
+        vec![fork_id.clone()],
+        "the fork is the target's thread"
+    );
+    let thread = b.state.store.lock().thread(&fork_id)?;
+    assert_eq!(thread.host, host(&b));
+    assert_eq!(thread.status, Status::Idle);
+    assert!(
+        thread
+            .setup
+            .as_ref()
+            .is_some_and(|setup| setup.state == SetupState::Failed),
+        "a folder on the source is not taken as one here"
+    );
+    assert!(
+        thread.title.starts_with("Source (from "),
+        "{}",
+        thread.title
+    );
+    assert_eq!(thread.scratchpad, "open loops");
+    assert_eq!(thread.instructions, "Be brief");
+    assert_eq!(
+        texts(&b, &fork_id)?,
+        texts(&a, &id)?,
+        "the whole transcript went"
+    );
+    let store = b.state.store.lock();
+    assert!(
+        store.queued(Some(&fork_id))?.is_empty(),
+        "queued work stays with the source"
+    );
+    let prs: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM prs", [], |row| row.get(0))?;
+    assert_eq!(prs, 0, "PR ownership stays with the source");
+    drop(store);
+    let attached = rows(
+        &b.state.store.lock().conn,
+        "SELECT json_quote(json_extract(body,'$.attachments[0].path')) FROM items WHERE thread_id=?1 AND id='third'",
+        [&fork_id],
+    )?;
+    let attached = attached[0].as_str().unwrap();
+    assert!(
+        attached.starts_with(b_root.path().to_str().unwrap()),
+        "{attached}"
+    );
+    assert_eq!(
+        fs_err::read(attached)?,
+        b"png bytes",
+        "the attached file went with it"
+    );
+    let history = serde_json::to_string(&b.state.store.lock().history(&fork_id)?.active)?;
+    let b_needle = serde_json::to_string(&format!("Attached file: {}", b_root.path().display()))?;
+    let a_needle = serde_json::to_string(a_root.path().to_str().unwrap())?;
+    assert!(
+        history.contains(&b_needle[1..b_needle.len() - 1])
+            && !history.contains(&a_needle[1..a_needle.len() - 1]),
+        "the model reads the attached file where it now is: {history}"
+    );
+    let carried: Vec<Vec<u8>> = fs_err::read_dir(b_root.path().join("attachments"))?
+        .map(|entry| fs_err::read(entry?.path()).map_err(Into::into))
+        .collect::<Result<_>>()?;
+    assert!(
+        carried.contains(&b"capture bytes".to_vec()),
+        "the thread's captures went with it"
+    );
+    assert_eq!(footprint(&a, &id)?, before, "the source is untouched");
+    assert_eq!(owned(&a)?, vec![id], "no fork is left behind on the source");
+    assert!(
+        a.state
+            .store
+            .lock()
+            .thread(&fork_id)
+            .is_ok_and(|row| row.host == host(&b)),
+        "the source's host holds the fork as the target's"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_to_another_host_through_a_message_ends_at_that_message() -> Result<()> {
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    let id = source(&a)?;
+
+    let fork = fork_to(&a, &id, Some("first"), &b).await?;
+
+    assert_eq!(
+        texts(&b, fork["id"].as_str().unwrap())?,
+        vec![json!("first")]
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_that_dialed_the_owner_fetches_the_thread_over_its_own_link() -> Result<()> {
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link_as(
+        &a,
+        &b,
+        "b",
+        Answer::Runs(b.downgrade()),
+        HANDOFF.to_vec(),
+        false,
+    );
+    link(&b, &a, "a", Answer::Runs(a.downgrade()), HANDOFF.to_vec());
+    let id = source(&a)?;
+
+    let fork = fork_to(&a, &id, None, &b).await?;
+
+    let fork_id = fork["id"].as_str().unwrap();
+    assert_eq!(owned(&b)?, vec![fork_id.to_owned()]);
+    assert_eq!(texts(&b, fork_id)?, texts(&a, &id)?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_fork_to_another_host_leaves_both_hosts_as_they_were() -> Result<()> {
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Refuses, HANDOFF.to_vec());
+    let id = source(&a)?;
+    let before = footprint(&a, &id)?;
+
+    let refused = fork_to(&a, &id, None, &b).await;
+
+    assert!(
+        format!("{:#}", refused.unwrap_err()).contains("the disk is full"),
+        "the target's reason reaches the window"
+    );
+    assert_eq!(footprint(&a, &id)?, before);
+    assert_eq!(all(&a)?, vec![id], "no transient fork survives a refusal");
+    assert!(owned(&b)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_without_thread_handoff_is_asked_to_update() -> Result<()> {
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(
+        &a,
+        &b,
+        "old-vm",
+        Answer::Runs(b.downgrade()),
+        vec![crate::session::HOSTS_CAPABILITY],
+    );
+    let id = source(&a)?;
+
+    let refused = fork_to(&a, &id, None, &b).await;
+
+    assert!(
+        format!("{:#}", refused.unwrap_err()).contains("Update River Pilot on old-vm"),
+        "an older peer is named for an update"
+    );
+    assert_eq!(owned(&a)?, vec![id]);
+    assert!(owned(&b)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_import_is_refused_from_anything_but_a_linked_daemon() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let b = core(root.path())?;
+    let refused = handle_in(
+        &b,
+        Actor::RemoteControl,
+        Request::ImportThread {
+            manifest: json!({}),
+            offer: None,
+        },
+        None,
+    )
+    .await;
+    assert!(refused.is_err());
+    Ok(())
+}
+
+/// Marks `id`'s move to host `b` pending, or ends it at a newer lease.
+fn moving(core: &Core, id: &str, pending: bool) -> Result<()> {
+    let store = core.state.store.lock();
+    let mut thread = store.thread(id)?;
+    thread.moved_to = pending.then(|| crate::model::MovedTo {
+        host: "b".into(),
+        name: "b".into(),
+        at: String::new(),
+        pending: true,
+    });
+    thread.lease += 1;
+    store.save_thread(&thread)?;
+    Ok(())
+}
+
+fn blank(core: &Core, title: &str) -> Result<String> {
+    let id = Uuid::new_v4().to_string();
+    core.state.store.lock().create(
+        &id,
+        title,
+        Workspace {
+            cwd: "/home/a".into(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        },
+    )?;
+    Ok(id)
+}
+
+fn inbox(core: &Core, id: &str) -> Result<Vec<Value>> {
+    rows(
+        &core.state.store.lock().conn,
+        "SELECT json_quote(json_extract(body,'$.text')) FROM peer_inbox WHERE recipient=?1 ORDER BY seq",
+        [id],
+    )
+}
+
+fn post(core: &Core, to: &Core, from: &str, recipient: &str, text: &str) -> Result<()> {
+    core.state.store.lock().peer_outbox_push(
+        &host(to),
+        &json!({"op": "post_peer", "recipient": recipient, "event": {
+            "id": Uuid::new_v4().to_string(), "from": from, "requestId": null,
+            "kind": "message", "text": text, "at": "2026-11-18T00:00:00Z"
+        }}),
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_event_for_a_moving_thread_waits_with_its_sender_and_holds_up_no_other() -> Result<()>
+{
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    let (pending, other) = (blank(&b, "Pending")?, blank(&b, "Other")?);
+    moving(&b, &pending, true)?;
+    for (recipient, text) in [(&pending, "first"), (&pending, "second"), (&other, "third")] {
+        post(&a, &b, "sender", recipient, text)?;
+    }
+
+    crate::peers::deliver_outbox(&a, &host(&b)).await?;
+
+    assert_eq!(
+        inbox(&b, &other)?,
+        vec![json!("third")],
+        "the other thread's event arrives"
+    );
+    assert!(
+        inbox(&b, &pending)?.is_empty(),
+        "the moving thread takes none"
+    );
+    assert_eq!(
+        a.state.store.lock().peer_outbox_pending(&host(&b))?.len(),
+        2,
+        "its sender keeps both"
+    );
+    moving(&b, &pending, false)?;
+    crate::peers::deliver_outbox(&a, &host(&b)).await?;
+    assert_eq!(
+        inbox(&b, &pending)?,
+        vec![json!("first"), json!("second")],
+        "in order, once the move ends"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moving_sender_still_learns_its_recipient_was_deleted_once_the_move_ends() -> Result<()> {
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    let (sender, gone) = (blank(&a, "Sender")?, blank(&b, "Gone")?);
+    b.state.store.lock().mark_deleted(&gone)?;
+    post(&a, &b, &sender, &gone, "hello")?;
+    let pending = |a: &Core| a.state.store.lock().peer_outbox_pending(&host(&b));
+    let (_, row) = pending(&a)?.remove(0);
+    moving(&a, &sender, true)?;
+
+    crate::peers::deliver_outbox(&a, &host(&b)).await?;
+    assert!(inbox(&a, &sender)?.is_empty(), "no notice while it moves");
+    assert_eq!(pending(&a)?.len(), 1, "the event stays to tell it later");
+
+    moving(&a, &sender, false)?;
+    crate::peers::deliver_outbox(&a, &host(&b)).await?;
+    assert_eq!(
+        inbox(&a, &sender)?.len(),
+        1,
+        "the notice arrives once the move ends"
+    );
+    assert!(pending(&a)?.is_empty());
+
+    a.state.store.lock().peer_outbox_push(&host(&b), &row)?;
+    crate::peers::deliver_outbox(&a, &host(&b)).await?;
+    assert_eq!(
+        inbox(&a, &sender)?.len(),
+        1,
+        "a redelivery stores no second notice"
+    );
+    assert!(pending(&a)?.is_empty());
+    Ok(())
+}
+
+fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "init.defaultBranch=main",
+        ])
+        .args(args)
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// An origin with one commit on `main`, host a's checkout of it with a
+/// worktree on `branch` one commit ahead, and host b's own checkout.
+struct Repos {
+    _dir: tempfile::TempDir,
+    origin: String,
+    origin_dir: std::path::PathBuf,
+    a_checkout: std::path::PathBuf,
+    a_worktree: std::path::PathBuf,
+    b_checkout: std::path::PathBuf,
+}
+
+fn repos(branch: &str, pushed: bool) -> Result<Repos> {
+    let dir = tempfile::tempdir()?;
+    let root =
+        river_pilot_installer::ipc::strip_windows_verbatim(fs_err::canonicalize(dir.path())?);
+    git(&root, &["init", "--bare", "-b", "main", "origin.git"])?;
+    let origin_dir = root.join("origin.git");
+    let origin = if cfg!(windows) {
+        format!(
+            "file:///{}",
+            origin_dir.to_string_lossy().replace('\\', "/")
+        )
+    } else {
+        origin_dir.to_string_lossy().into_owned()
+    };
+    let a_checkout = root.join("a").join("repo");
+    fs_err::create_dir_all(&a_checkout)?;
+    git(&a_checkout, &["init", "-b", "main"])?;
+    fs_err::write(a_checkout.join("README"), "hi")?;
+    git(&a_checkout, &["add", "."])?;
+    git(&a_checkout, &["commit", "-m", "init"])?;
+    git(&a_checkout, &["remote", "add", "origin", &origin])?;
+    git(&a_checkout, &["push", "-u", "origin", "main"])?;
+    let a_worktree = root.join("a").join("repo-work");
+    git(
+        &a_checkout,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            &a_worktree.to_string_lossy(),
+        ],
+    )?;
+    fs_err::write(a_worktree.join("WORK"), "done")?;
+    git(&a_worktree, &["add", "."])?;
+    git(&a_worktree, &["commit", "-m", "work"])?;
+    if pushed {
+        git(&a_worktree, &["push", "-u", "origin", branch])?;
+    }
+    let b_checkout = root.join("b").join("repo");
+    fs_err::create_dir_all(b_checkout.parent().unwrap())?;
+    git(&root, &["clone", &origin, &b_checkout.to_string_lossy()])?;
+    Ok(Repos {
+        _dir: dir,
+        origin,
+        origin_dir,
+        a_checkout,
+        a_worktree,
+        b_checkout,
+    })
+}
+
+/// A thread on `repos`' worktree on host a.
+fn source_on(a: &Core, repos: &Repos, branch: &str) -> Result<String> {
+    let common = repos.a_checkout.join(".git");
+    source_in(
+        a,
+        workspace(
+            &repos.a_worktree.to_string_lossy(),
+            Some(&common.to_string_lossy()),
+            Some(branch),
+        ),
+    )
+}
+
+/// Gives host b a thread on its checkout, so it knows the repository.
+fn knows_checkout(b: &Core, repos: &Repos) -> Result<()> {
+    let common = repos.b_checkout.join(".git");
+    b.state.store.lock().create(
+        &Uuid::new_v4().to_string(),
+        "Local",
+        workspace(
+            &repos.b_checkout.to_string_lossy(),
+            Some(&common.to_string_lossy()),
+            Some("main"),
+        ),
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_to_a_host_with_the_repository_works_in_a_worktree_of_the_pushed_branch()
+-> Result<()> {
+    let repos = repos("feature", true)?;
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    knows_checkout(&b, &repos)?;
+    let id = source_on(&a, &repos, "feature")?;
+    fs_err::remove_dir_all(&repos.a_worktree)?;
+
+    let fork = fork_to(&a, &id, None, &b).await?;
+
+    let thread = crate::action::await_setup(&b, fork["id"].as_str().unwrap()).await?;
+    let cwd = Path::new(&thread.cwd);
+    assert!(
+        cwd.starts_with(repos.b_checkout.parent().unwrap()),
+        "the fork works in a worktree of b's checkout: {}",
+        thread.cwd
+    );
+    assert_eq!(git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?, "feature");
+    let pushed = git(&repos.origin_dir, &["rev-parse", "feature"])?;
+    assert_eq!(
+        git(cwd, &["rev-parse", "HEAD"])?,
+        pushed,
+        "the worktree has the pushed work"
+    );
+
+    let again = fork_to(&a, &id, None, &b).await?;
+
+    let second = crate::action::await_setup(&b, again["id"].as_str().unwrap()).await?;
+    assert_ne!(second.cwd, thread.cwd);
+    let cwd = Path::new(&second.cwd);
+    assert_eq!(
+        git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?,
+        "feature-2",
+        "a branch checked out here already gets a fresh name"
+    );
+    assert_eq!(git(cwd, &["rev-parse", "HEAD"])?, pushed);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_of_a_thread_on_the_default_branch_gets_a_fresh_branch_from_it() -> Result<()> {
+    let repos = repos("feature", true)?;
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    knows_checkout(&b, &repos)?;
+    let common = repos.a_checkout.join(".git");
+    let id = source_in(
+        &a,
+        workspace(
+            &repos.a_checkout.to_string_lossy(),
+            Some(&common.to_string_lossy()),
+            Some("main"),
+        ),
+    )?;
+
+    let fork = fork_to(&a, &id, None, &b).await?;
+
+    let thread = crate::action::await_setup(&b, fork["id"].as_str().unwrap()).await?;
+    let cwd = Path::new(&thread.cwd);
+    assert_ne!(cwd, repos.b_checkout.as_path());
+    assert_eq!(git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?, "main-2");
+    assert_eq!(
+        git(cwd, &["rev-parse", "HEAD"])?,
+        git(&repos.origin_dir, &["rev-parse", "main"])?
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_of_an_unpushed_branch_starts_that_branch_off_the_default_branch() -> Result<()> {
+    let repos = repos("unpushed", false)?;
+    git(
+        &repos.a_checkout,
+        &["push", "origin", "main:refs/heads/alice/unpushed"],
+    )?;
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    knows_checkout(&b, &repos)?;
+    let id = source_on(&a, &repos, "stale")?;
+
+    let fork = fork_to(&a, &id, None, &b).await?;
+
+    let fork_id = fork["id"].as_str().unwrap();
+    let thread = crate::action::await_setup(&b, fork_id).await?;
+    let cwd = Path::new(&thread.cwd);
+    assert!(cwd.starts_with(repos.b_checkout.parent().unwrap()));
+    assert_eq!(
+        git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?,
+        "unpushed"
+    );
+    assert_eq!(
+        git(cwd, &["rev-parse", "HEAD"])?,
+        git(&repos.origin_dir, &["rev-parse", "main"])?,
+        "the branch starts at origin's default branch"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_to_a_host_without_the_repository_says_to_clone_it() -> Result<()> {
+    let repos = repos("feature", true)?;
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    let id = source_on(&a, &repos, "feature")?;
+
+    let fork = fork_to(&a, &id, None, &b).await?;
+
+    let fork_id = fork["id"].as_str().unwrap();
+    let setup = b.state.store.lock().thread(fork_id)?.setup.unwrap();
+    assert_eq!(setup.state, SetupState::Failed);
+    assert_eq!(
+        setup.reason,
+        Some(crate::model::SetupFailure::RepositoryMissing)
+    );
+    assert!(setup.detail.contains(&repos.origin), "{}", setup.detail);
+    crate::workflow::execute(&b, fork_id, "retry_setup", json!({}), false).await?;
+    assert_eq!(
+        b.state.store.lock().thread(fork_id)?.setup,
+        Some(setup),
+        "Retry keeps the failure that says what to do"
+    );
+    crate::workflow::retry_failed_setup(&b, fork_id)?;
+    let refused = crate::action::await_setup(&b, fork_id).await;
+    assert!(
+        format!("{:#}", refused.unwrap_err()).contains(&repos.origin),
+        "a message to the fork still names the missing repository"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forks_imported_while_origin_is_unreachable_never_share_a_worktree() -> Result<()> {
+    let repos = repos("feature", true)?;
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    knows_checkout(&b, &repos)?;
+    let id = source_on(&a, &repos, "feature")?;
+    let away = repos.origin_dir.with_extension("git.away");
+    fs_err::rename(&repos.origin_dir, &away)?;
+
+    let first = fork_to(&a, &id, None, &b).await?;
+    let second = fork_to(&a, &id, None, &b).await?;
+
+    fs_err::rename(&away, &repos.origin_dir)?;
+    let mut worktrees = Vec::new();
+    for fork in [first, second] {
+        let fork_id = fork["id"].as_str().unwrap();
+        let setup = b.state.store.lock().thread(fork_id)?.setup.unwrap();
+        assert_eq!(setup.state, SetupState::Failed, "{}", setup.detail);
+        crate::workflow::retry_failed_setup(&b, fork_id)?;
+        let thread = crate::action::await_setup(&b, fork_id).await?;
+        let branch = git(
+            Path::new(&thread.cwd),
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+        )?;
+        worktrees.push((thread.cwd, branch));
+    }
+    assert_ne!(
+        worktrees[0].0, worktrees[1].0,
+        "each fork has its own folder"
+    );
+    assert_eq!(worktrees[0].1, "feature");
+    assert_eq!(worktrees[1].1, "feature-2");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_to_a_single_branch_checkout_fetches_the_branch_and_tracks_it() -> Result<()> {
+    let repos = repos("feature", true)?;
+    fs_err::remove_dir_all(&repos.b_checkout)?;
+    git(
+        repos.b_checkout.parent().unwrap(),
+        &[
+            "clone",
+            "--single-branch",
+            "--branch",
+            "main",
+            &repos.origin,
+            &repos.b_checkout.to_string_lossy(),
+        ],
+    )?;
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    knows_checkout(&b, &repos)?;
+    let id = source_on(&a, &repos, "feature")?;
+
+    let fork = fork_to(&a, &id, None, &b).await?;
+
+    let thread = crate::action::await_setup(&b, fork["id"].as_str().unwrap()).await?;
+    let cwd = Path::new(&thread.cwd);
+    assert_eq!(
+        git(cwd, &["rev-parse", "HEAD"])?,
+        git(&repos.origin_dir, &["rev-parse", "feature"])?
+    );
+    assert_eq!(
+        git(cwd, &["config", "branch.feature.merge"])?,
+        "refs/heads/feature",
+        "the branch pulls from and pushes to origin's"
+    );
+    keeps_the_clones_fetch_mapping(cwd, &repos, "feature")?;
+    Ok(())
+}
+
+/// A fork into a single-branch clone leaves the clone's fetch mapping as it
+/// was, so a plain fetch, in the clone or the fork's worktree, still works
+/// once origin deletes the source branch (its pull request merged).
+fn keeps_the_clones_fetch_mapping(cwd: &Path, repos: &Repos, from: &str) -> Result<()> {
+    assert_eq!(
+        git(
+            &repos.b_checkout,
+            &["config", "--get-all", "remote.origin.fetch"]
+        )?,
+        "+refs/heads/main:refs/remotes/origin/main",
+        "the clone's fetch mapping is its own"
+    );
+    git(&repos.origin_dir, &["branch", "-D", from])?;
+    git(&repos.b_checkout, &["fetch", "origin"])?;
+    git(cwd, &["fetch"])?;
+    Ok(())
+}
+
+/// A fork that takes a fresh branch name in a single-branch checkout, since
+/// the checkout has a branch of the source's name, tracks the source's
+/// branch under that name, and leaves the clone's fetch mapping alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_fork_in_a_single_branch_checkout_tracks_the_source_branch() -> Result<()> {
+    let repos = repos("feature", true)?;
+    fs_err::remove_dir_all(&repos.b_checkout)?;
+    git(
+        repos.b_checkout.parent().unwrap(),
+        &[
+            "clone",
+            "--single-branch",
+            "--branch",
+            "main",
+            &repos.origin,
+            &repos.b_checkout.to_string_lossy(),
+        ],
+    )?;
+    git(&repos.b_checkout, &["branch", "feature"])?;
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    knows_checkout(&b, &repos)?;
+    let id = source_on(&a, &repos, "feature")?;
+
+    let fork = fork_to(&a, &id, None, &b).await?;
+
+    let thread = crate::action::await_setup(&b, fork["id"].as_str().unwrap()).await?;
+    let cwd = Path::new(&thread.cwd);
+    let branch = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    assert_ne!(
+        branch, "feature",
+        "the checkout's own feature is left alone"
+    );
+    assert_eq!(
+        git(cwd, &["rev-parse", "HEAD"])?,
+        git(&repos.origin_dir, &["rev-parse", "feature"])?
+    );
+    assert_eq!(
+        git(cwd, &["config", &format!("branch.{branch}.merge")])?,
+        "refs/heads/feature",
+        "the fork tracks the source's branch"
+    );
+    keeps_the_clones_fetch_mapping(cwd, &repos, "feature")?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_in_the_origin_url_stays_on_the_sender() -> Result<()> {
+    let repos = repos("feature", true)?;
+    git(
+        &repos.a_checkout,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://user:secret@example.invalid/team/repo.git",
+        ],
+    )?;
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    let id = source_on(&a, &repos, "feature")?;
+
+    let fork = fork_to(&a, &id, None, &b).await?;
+
+    let detail = b
+        .state
+        .store
+        .lock()
+        .thread(fork["id"].as_str().unwrap())?
+        .setup
+        .unwrap()
+        .detail;
+    assert!(
+        detail.contains("https://example.invalid/team/repo.git") && !detail.contains("secret"),
+        "{detail}"
+    );
+    Ok(())
+}
+
+/// No form of origin URL takes a credential to another host: not in what a
+/// fork sends, nor in the setup detail the other host writes. A form that
+/// cannot be sent without one is not sent at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_credential_in_any_form_of_origin_url_reaches_the_other_host() -> Result<()> {
+    let repos = repos("feature", true)?;
+    let a_root = tempfile::tempdir()?;
+    let a = core(a_root.path())?;
+    let id = source_on(&a, &repos, "feature")?;
+    for (origin, shown) in [
+        (
+            "https://user:secret@example.invalid/team/repo.git",
+            Some("https://example.invalid/team/repo.git"),
+        ),
+        (
+            "https://secret@example.invalid/team/repo.git",
+            Some("https://example.invalid/team/repo.git"),
+        ),
+        (
+            "https://example.invalid/team/repo.git?access_token=secret#secret",
+            None,
+        ),
+        ("ssh://user:secret@example.invalid/team/repo.git", None),
+        (
+            "git+ssh://user:secret@example.invalid:2222/team/repo.git",
+            None,
+        ),
+        (
+            "git+ssh://user@example.invalid:2222/team/repo.git",
+            Some("git+ssh://user@example.invalid:2222/team/repo.git"),
+        ),
+        ("ssh://user%3Asecret@example.invalid/team/repo.git", None),
+        ("ftp://user:pa(secret)@example.invalid/team/repo.git", None),
+        (
+            "file://user:secret@localhost/srv/team/repo.git",
+            Some("file://localhost/srv/team/repo.git"),
+        ),
+        ("user:secret@example.invalid:team/repo.git", None),
+        ("git@example.invalid:team/repo.git?secret", None),
+        (
+            "ext::sshpass -p secret ssh example.invalid %S /team/repo.git",
+            None,
+        ),
+    ] {
+        git(&repos.a_checkout, &["remote", "set-url", "origin", origin])?;
+        // Another host, with no checkout of the repository: the fork's
+        // setup detail names the origin it was sent.
+        let b_root = tempfile::tempdir()?;
+        let b = core(b_root.path())?;
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        link(
+            &a,
+            &b,
+            "b",
+            Answer::Records(b.downgrade(), sent.clone()),
+            HANDOFF.to_vec(),
+        );
+
+        let fork = fork_to(&a, &id, None, &b).await?;
+
+        let sent = sent.lock().join("\n");
+        assert!(!sent.is_empty(), "the fork sent nothing for {origin}");
+        assert!(
+            !sent.contains("secret"),
+            "{origin} reached the other host: {sent}"
+        );
+        let detail = b
+            .state
+            .store
+            .lock()
+            .thread(fork["id"].as_str().unwrap())?
+            .setup
+            .unwrap()
+            .detail;
+        assert!(!detail.contains("secret"), "{origin}: {detail}");
+        match shown {
+            Some(shown) => {
+                assert!(sent.contains(shown), "{origin} was sent as {shown}");
+                assert!(detail.contains(shown), "{origin}: {detail}");
+            }
+            None => assert!(
+                detail.starts_with("Choose a workspace"),
+                "{origin} was not sent: {detail}"
+            ),
+        }
+        assert!(!stored(&b)?.contains("secret"), "{origin} is stored on b");
+    }
+    Ok(())
+}
+
+/// Every text and blob a core's store holds, in one string.
+fn stored(core: &Core) -> Result<String> {
+    let store = core.state.store.lock();
+    let tables = rows(
+        &store.conn,
+        "SELECT json_quote(name) FROM sqlite_master WHERE type='table'",
+        [],
+    )?;
+    let mut all = String::new();
+    for table in tables {
+        let table = table.as_str().unwrap_or_default().to_owned();
+        let mut query = store.conn.prepare(&format!("SELECT * FROM \"{table}\""))?;
+        let columns = query.column_count();
+        let mut found = query.query([])?;
+        while let Some(row) = found.next()? {
+            for column in 0..columns {
+                if let rusqlite::types::ValueRef::Text(bytes)
+                | rusqlite::types::ValueRef::Blob(bytes) = row.get_ref(column)?
+                {
+                    all.push_str(&String::from_utf8_lossy(bytes));
+                    all.push('\n');
+                }
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// Every event and span field this process logs at debug or above that
+/// holds `CAPTURED`, and how many it logged in all, while the guard is held.
+fn logs() -> (Arc<Capture>, crate::test_process::GlobalSubscriberGuard) {
+    let capture = Arc::new(Capture::default());
+    let guard = crate::test_process::add_global_subscriber(capture.clone());
+    (capture, guard)
+}
+
+/// What `logs` keeps: only lines with this in them, so a test can look for
+/// a canary without the process's every log line.
+const CAPTURED: &str = "Cnry";
+
+#[derive(Default)]
+struct Capture {
+    kept: parking_lot::Mutex<String>,
+    events: std::sync::atomic::AtomicUsize,
+    spans: std::sync::atomic::AtomicU64,
+}
+
+impl Capture {
+    fn keep(&self, line: String) {
+        if line.contains(CAPTURED) {
+            let mut kept = self.kept.lock();
+            kept.push_str(&line);
+            kept.push('\n');
+        }
+    }
+}
+
+struct Fields<'a>(&'a Capture);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.keep(format!("{}={value}", field.name()));
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.keep(format!("{}={value:?}", field.name()));
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::DEBUG
+    }
+
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        span.record(&mut Fields(self));
+        let id = self
+            .spans
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tracing::span::Id::from_u64(id + 1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+        values.record(&mut Fields(self));
+    }
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.events
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        event.record(&mut Fields(self));
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Each file under `root` whose bytes hold `canary`.
+fn files_holding(root: &Path, canary: &str) -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs_err::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if fs_err::read(&path)?
+                .windows(canary.len())
+                .any(|window| window == canary.as_bytes())
+            {
+                found.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A credential in the receiving host's origin, a canary, never leaves that
+/// host. Git quotes the origin when a thread's diff needs an object from it,
+/// when a fork's first setup fails to reach it, on a Retry, and on a later
+/// failure. After each, the canary is in nothing either host stores (its
+/// database, work log, archive and every other file under its data
+/// directory), emits to a window, phone or linked host, sends the other or
+/// answers it, logs, or gives a linked host that syncs the threads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_canary_credential_in_an_origin_never_leaves_its_host() -> Result<()> {
+    const CANARY: &str = "Cnry7Zq4Xv";
+    let (logs, _log_guard) = logs();
+    let repos = repos("feature", true)?;
+    // The branch changes README, so its diff against main needs main's.
+    fs_err::write(repos.a_worktree.join("README"), "changed")?;
+    git(&repos.a_worktree, &["commit", "-am", "change"])?;
+    git(&repos.a_worktree, &["push", "origin", "feature"])?;
+    // b's checkout is a partial clone that has fetched no file yet: its
+    // worktrees fetch what they check out, and a diff what it compares.
+    git(
+        &repos.origin_dir,
+        &["config", "uploadpack.allowFilter", "true"],
+    )?;
+    fs_err::remove_dir_all(&repos.b_checkout)?;
+    let filter_url = if repos.origin.starts_with("file://") {
+        repos.origin.clone()
+    } else {
+        format!("file://{}", repos.origin)
+    };
+    git(
+        repos.b_checkout.parent().unwrap(),
+        &[
+            "clone",
+            "--quiet",
+            "--filter=blob:none",
+            "--no-checkout",
+            &filter_url,
+            &repos.b_checkout.to_string_lossy(),
+        ],
+    )?;
+    git(
+        &repos.b_checkout,
+        &["remote", "set-url", "origin", &repos.origin],
+    )?;
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a_events, b_events) = (Arc::new(Emitted::default()), Arc::new(Emitted::default()));
+    let a = core_with(a_root.path(), a_events.clone())?;
+    let b = core_with(b_root.path(), b_events.clone())?;
+    let sent = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    link(
+        &a,
+        &b,
+        "b",
+        Answer::Records(b.downgrade(), sent.clone()),
+        HANDOFF.to_vec(),
+    );
+    knows_checkout(&b, &repos)?;
+    let id = source_on(&a, &repos, "feature")?;
+    let clean = |when: &str, also: &str| -> Result<()> {
+        for (place, text) in [
+            ("what b stores", stored(&b)?),
+            ("what a stores", stored(&a)?),
+            ("what a and b sent each other", sent.lock().join("\n")),
+            ("what b emitted", b_events.0.lock().join("\n")),
+            ("what a emitted", a_events.0.lock().join("\n")),
+            ("the log", logs.kept.lock().clone()),
+            ("what came back", also.to_owned()),
+        ] {
+            assert!(
+                !text.contains(CANARY),
+                "{when}: the canary is in {place}: {text}"
+            );
+        }
+        for root in [a_root.path(), b_root.path()] {
+            let files = files_holding(root, CANARY)?;
+            assert!(files.is_empty(), "{when}: the canary is in {files:?}");
+        }
+        Ok(())
+    };
+    let peer = |request: Value| {
+        let (b, a) = (b.clone(), host(&a));
+        async move {
+            match handle_in(&b, Actor::Peer(a), serde_json::from_value(request)?, None).await {
+                Ok(answer) => Ok::<_, anyhow::Error>(answer.to_string()),
+                Err(error) => Ok(format!("{error:#}")),
+            }
+        }
+    };
+
+    // A fork lands in a worktree of b's checkout, while origin answers.
+    let landed = fork_to(&a, &id, None, &b).await?;
+    let landed = landed["id"].as_str().unwrap().to_owned();
+    crate::action::await_setup(&b, &landed).await?;
+
+    // Now b's origin holds the canary, and nothing answers there.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    git(
+        &repos.b_checkout,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!(
+                "https://user:{CANARY}@127.0.0.1:{port}/team/repo.git?access_token={CANARY}#{CANARY}"
+            ),
+        ],
+    )?;
+    let diff = peer(json!({
+        "request": "workflow",
+        "threadId": landed,
+        "operation": "thread_diff",
+    }))
+    .await?;
+    // The diff needed main's README from origin, and git's words about it
+    // are withheld, saying a remote holds a credential and why.
+    assert!(
+        diff.contains(crate::credentials::WITHHELD) && diff.contains("a remote has"),
+        "{diff}"
+    );
+    clean("a diff", &diff)?;
+
+    // Forks to b now fail to reach origin. A fork lands in a checkout whose
+    // origin names the sender's repository, which an origin with a query
+    // cannot be shown to (`credentials::repository`): b's names it plainly
+    // for the fork to land, then holds the canary again for what follows.
+    let plain = format!("https://127.0.0.1:{port}/team/repo.git");
+    git(&repos.a_checkout, &["remote", "set-url", "origin", &plain])?;
+    git(&repos.b_checkout, &["remote", "set-url", "origin", &plain])?;
+    let fork = fork_to(&a, &id, None, &b).await?;
+    let fork_id = fork["id"].as_str().unwrap().to_owned();
+    // A failure's detail says what failed: git's own words while origin
+    // holds no credential, and why they are withheld once it does.
+    let failed = |fork_id: &str, says: &str| -> Result<()> {
+        let setup = b.state.store.lock().thread(fork_id)?.setup.unwrap();
+        assert_eq!(setup.state, SetupState::Failed);
+        assert!(setup.detail.contains(says), "{says}: {}", setup.detail);
+        Ok(())
+    };
+    failed(&fork_id, &format!("127.0.0.1:{port}"))?;
+    clean("a fork's first setup", &fork.to_string())?;
+    git(
+        &repos.b_checkout,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!(
+                "https://user:{CANARY}@127.0.0.1:{port}/team/repo.git?access_token={CANARY}#{CANARY}"
+            ),
+        ],
+    )?;
+
+    crate::workflow::execute(&b, &fork_id, "retry_setup", json!({}), false).await?;
+    let retried = crate::action::await_setup(&b, &fork_id).await;
+    let retried = format!("{:#}", retried.expect_err("origin is unreachable"));
+    failed(&fork_id, "a remote has a user name, token or password")?;
+    let journaled = rows(
+        &b.state.store.lock().conn,
+        "SELECT json_quote(text) FROM journal WHERE thread_id=?1 AND kind='setup'",
+        [&fork_id],
+    )?;
+    assert!(!journaled.is_empty(), "the failed setup was journaled");
+    clean("a Retry", &retried)?;
+
+    crate::workflow::retry_failed_setup(&b, &fork_id)?;
+    let later = crate::action::await_setup(&b, &fork_id).await;
+    clean(
+        "a later failure",
+        &format!("{:#}", later.expect_err("still unreachable")),
+    )?;
+
+    // An ssh origin's password, which ssh quotes without a scheme: only
+    // withholding keeps it, not any reading of the text. b's ssh answers as
+    // ssh does.
+    let ssh = repos.b_checkout.join(".git").join("answering-ssh");
+    river_pilot_harness::fixture::executable(
+        &ssh,
+        "#!/bin/sh\nfor a; do case \"$a\" in *@*) echo \"$a: Permission denied (publickey).\" >&2;; esac; done\nexit 255\n",
+    )?;
+    git(
+        &repos.b_checkout,
+        &["config", "core.sshCommand", &ssh.to_string_lossy()],
+    )?;
+    git(
+        &repos.b_checkout,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("ssh://git:{CANARY}@example.invalid/team/repo.git"),
+        ],
+    )?;
+    crate::workflow::retry_failed_setup(&b, &fork_id)?;
+    let sshed = crate::action::await_setup(&b, &fork_id).await;
+    let sshed = format!("{:#}", sshed.expect_err("ssh refuses"));
+    assert!(
+        sshed.contains(crate::credentials::WITHHELD) && sshed.contains("a remote has"),
+        "{sshed}"
+    );
+    clean("an ssh origin's password", &sshed)?;
+
+    let mut synced = peer(json!({"request": "snapshot"})).await?;
+    for thread in [&landed, &fork_id] {
+        synced.push_str(
+            &peer(json!({"request": "items_since", "threadId": thread, "afterSeq": 0})).await?,
+        );
+    }
+    clean("the synced copy on a linked host", &synced)?;
+
+    // The log capture saw this test's work, and keeps what it is asked to.
+    tracing::warn!(probe = format!("{CAPTURED}Probe"), "log capture probe");
+    assert!(
+        logs.kept.lock().contains(&format!("{CAPTURED}Probe")),
+        "the log capture keeps lines it is asked to"
+    );
+    assert!(
+        logs.events.load(std::sync::atomic::Ordering::Relaxed) > 0,
+        "the log capture saw events"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_never_takes_the_worktree_cleanup_keeps_for_a_dormant_thread() -> Result<()> {
+    let repos = repos("feature", true)?;
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    knows_checkout(&b, &repos)?;
+    let kept = repos.b_checkout.with_file_name("repo-feature");
+    let dormant = Uuid::new_v4().to_string();
+    b.state.store.lock().create(
+        &dormant,
+        "Dormant",
+        workspace(&kept.to_string_lossy(), None, Some("feature")),
+    )?;
+    {
+        let store = b.state.store.lock();
+        let mut thread = store.thread(&dormant)?;
+        thread.worktree_removed = Some(crate::model::RemovedWorktree {
+            pull_request: "https://github.com/a/b/pull/1".into(),
+            number: 1,
+            branch: "feature".into(),
+            path: kept.to_string_lossy().into_owned(),
+            repository: repos.b_checkout.to_string_lossy().into_owned(),
+            removing: false,
+            deleting: false,
+            previous: None,
+        });
+        store.save_thread(&thread)?;
+    }
+    let id = source_on(&a, &repos, "feature")?;
+
+    let fork = fork_to(&a, &id, None, &b).await?;
+
+    let thread = crate::action::await_setup(&b, fork["id"].as_str().unwrap()).await?;
+    assert_ne!(Path::new(&thread.cwd), kept.as_path());
+    assert_eq!(
+        git(
+            Path::new(&thread.cwd),
+            &["rev-parse", "--abbrev-ref", "HEAD"]
+        )?,
+        "feature-2"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_waits_while_worktree_cleanup_is_choosing_names() -> Result<()> {
+    let repos = repos("feature", true)?;
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    link(&a, &b, "b", Answer::Runs(b.downgrade()), HANDOFF.to_vec());
+    knows_checkout(&b, &repos)?;
+    let id = source_on(&a, &repos, "feature")?;
+    let naming = crate::worktree_cleanup::NAMING.lock().await;
+
+    let fork = tokio::spawn({
+        let (a, b, id) = (a.clone(), b.clone(), id.clone());
+        async move { fork_to(&a, &id, None, &b).await }
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!fork.is_finished(), "the import waits for cleanup's names");
+    drop(naming);
+    let fork = fork.await??;
+    crate::action::await_setup(&b, fork["id"].as_str().unwrap()).await?;
+    Ok(())
+}

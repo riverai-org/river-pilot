@@ -1,0 +1,84 @@
+event: response.output_item.added
+data: {"type":"response.output_item.added","item":{"id":"ws_04167456b33afb18016aed27fd8edc87d2a30731fc90302b66","type":"web_search_call","status":"in_progress"},"output_index":0}
+
+event: response.web_search_call.in_progress
+data: {"type":"response.web_search_call.in_progress","item_id":"ws_04167456b33afb18016aed27fd8edc87d2a30731fc90302b66","output_index":0}
+
+event: response.web_search_call.searching
+data: {"type":"response.web_search_call.searching","item_id":"ws_04167456b33afb18016aed27fd8edc87d2a30731fc90302b66","output_index":0}
+
+event: response.web_search_call.completed
+data: {"type":"response.web_search_call.completed","item_id":"ws_04167456b33afb18016aed27fd8edc87d2a30731fc90302b66","output_index":0}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"id":"ws_04167456b33afb18016aed27fd8edc87d2a30731fc90302b66","type":"web_search_call","status":"completed","action":{"type":"search","queries":["site.rust-lang.org latest stable Rust release November 2026"],"query":"site.rust-lang.org latest stable Rust release November 2026","sources":[{"type":"url","url":"https://forge.rust-lang.org/"},{"type":"url","url":"https://blog.rust-lang.org/releases/"},{"type":"url","url":"https://www.rust.dev/updates"}]}},"output_index":0}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","item":{"id":"ws_04167456b33afb18016aed2800d3a887d284958888126831a3","type":"web_search_call","status":"in_progress"},"output_index":1}
+
+event: response.web_search_call.in_progress
+data: {"type":"response.web_search_call.in_progress","item_id":"ws_04167456b33afb18016aed2800d3a887d284958888126831a3","output_index":1}
+
+event: response.web_search_call.searching
+data: {"type":"response.web_search_call.searching","item_id":"ws_04167456b33afb18016aed2800d3a887d284958888126831a3","output_index":1}
+
+event: response.web_search_call.completed
+data: {"type":"response.web_search_call.completed","item_id":"ws_04167456b33afb18016aed2800d3a887d284958888126831a3","output_index":1}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"id":"ws_04167456b33afb18016aed2800d3a887d284958888126831a3","type":"web_search_call","status":"completed","action":{"type":"open_page","url":"https://blog.rust-lang.org/2026/10/15/Rust-1.99.1/"}},"output_index":1}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","item":{"id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","type":"message","status":"in_progress","content":[],"phase":"final_answer","role":"assistant"},"output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":"The latest stable Rust","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":" release is **1","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":".99.1**,","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":" released October 15, 202","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":"6, according","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":" to the [official Rust","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":" announcement](https","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":"://blog","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":".rust-lang.org/2026","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":"/10/15/Rust-1.99","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":".1/).","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":" ","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":"([blog.rust-lang.org](https://blog.rust-lang.org/2026/10/15/Rust-1.99.1/)","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","content_index":0,"delta":")","item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_text.annotation.added
+data: {"type":"response.output_text.annotation.added","annotation":{"type":"url_citation","end_index":246,"start_index":172,"title":"Announcing Rust 1.99.1 | Rust Blog","url":"https://blog.rust-lang.org/2026/10/15/Rust-1.99.1/"},"annotation_index":0,"content_index":0,"item_id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","output_index":2}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"id":"msg_04167456b33afb18016aed2803182087d28f0bdae3cb9b5460","type":"message","status":"completed","content":[{"type":"output_text","annotations":[{"type":"url_citation","end_index":246,"start_index":172,"title":"Announcing Rust 1.99.1 | Rust Blog","url":"https://blog.rust-lang.org/2026/10/15/Rust-1.99.1/"}],"text":"The latest stable Rust release is **1.99.1**, released October 15, 2026, according to the [official Rust announcement](https://blog.rust-lang.org/2026/10/15/Rust-1.99.1/). ([blog.rust-lang.org](https://blog.rust-lang.org/2026/10/15/Rust-1.99.1/))"}],"phase":"final_answer","role":"assistant"},"output_index":2}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_fixture","status":"completed","output":[],"usage":{"input_tokens":12918,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":3968},"output_tokens":176,"output_tokens_details":{"reasoning_tokens":95},"total_tokens":13094},"tool_usage":{"web_search":{"num_requests":1}}}}
+

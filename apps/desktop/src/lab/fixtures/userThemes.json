@@ -1,0 +1,18 @@
+{
+  "folder": "/Users/sam/.config/river-pilot/themes",
+  "files": [
+    {
+      "name": "dusk.json",
+      "text": "{\"name\":\"Dusk\",\"light\":{\"canvas\":\"#fbfaff\",\"sidebar\":\"#f1eef9\",\"panel\":\"#f6f4fc\",\"surface\":\"#f4f1fb\",\"hover\":\"#e9e4f5\",\"selected\":\"#ddd6ef\",\"text\":\"#1d1830\",\"muted\":\"#514a68\",\"subtle\":\"#5c5574\",\"border\":\"#ddd8ea\",\"control\":\"#827b99\",\"accent\":\"#5b3fc0\",\"accent-hover\":\"#4a31a3\",\"accent-ink\":\"#ffffff\",\"unread\":\"#5b3fc0\",\"warning\":\"#855600\",\"success\":\"#1a7741\"},\"dark\":{\"canvas\":\"#17141f\",\"sidebar\":\"#120f19\",\"panel\":\"#15121c\",\"surface\":\"#1f1b2a\",\"hover\":\"#282336\",\"selected\":\"#322c44\",\"text\":\"#eeeaf6\",\"muted\":\"#b9b2cc\",\"subtle\":\"#a59dba\",\"border\":\"#352f47\",\"control\":\"#7a7391\",\"accent\":\"#b9a5ff\",\"accent-hover\":\"#cdbfff\",\"accent-ink\":\"#17141f\",\"unread\":\"#b9a5ff\"}}"
+    },
+    {
+      "name": "fog.json",
+      "text": "{\"name\":\"Fog\",\"glass\":true,\"dark\":{\"canvas\":\"oklch(0.25 0.02 250)\",\"subtle\":\"hsl(215 10% 42%)\"}}"
+    },
+    {
+      "name": "notes.json",
+      "text": "{\"name\":\"Notes\",\"dark\":{\"canvas\":\"var(--accent)\"}}"
+    },
+    { "name": "draft.json", "text": "{ \"name\": \"Draft\"," }
+  ]
+}

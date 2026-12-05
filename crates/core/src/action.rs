@@ -1,0 +1,2772 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "it changes the disk outside the reset paths; the spawn types stay refused (clippy::disallowed_types)"
+)]
+use std::collections::HashMap;
+
+use std::ops::Not;
+
+use anyhow::{Context, Result, bail};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::thread_refs::mark as thread_ref;
+use crate::{
+    agent::Turn,
+    app::Core,
+    delegation::RequestState,
+    journal::JournalActor,
+    model::{
+        Attachment, Item, ItemKind, ItemState, Placement, RuntimeEvent, ScrollAnchor, SetupState,
+        Skill, Status, Thread,
+    },
+    queue::{self, Delivery, QueuedMessage},
+};
+
+/// What the window, a phone or a peer asks of this host. Every field that
+/// names a thread is marked with `thread_refs::mark`: the window sends none
+/// naming a thread its host has not confirmed (`thread_refs`).
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    SelectThread {
+        #[schemars(transform = thread_ref)]
+        id: Option<String>,
+    },
+    SetModel {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        model: String,
+        effort: String,
+        #[serde(default)]
+        window: u64,
+        #[serde(default, rename = "contextWindow", alias = "context_window")]
+        context_window: Option<u64>,
+    },
+    SetTitle {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        title: String,
+    },
+    SetUnread {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        unread: bool,
+        /// What the reader showed, set on a read of a peer thread: the
+        /// owner keeps the thread unread unless it is still that process and
+        /// has not raised it since.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seen: Option<Seen>,
+    },
+    DismissNeed {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        need: String,
+        #[serde(default)]
+        version: Option<String>,
+    },
+    RestoreNeed {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        need: String,
+        #[serde(default)]
+        version: Option<String>,
+    },
+    /// The user marks a declared action done: it resolves, as the thread's
+    /// own `resolve_need` would.
+    CompleteNeed {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        need: String,
+        #[serde(default)]
+        version: Option<String>,
+    },
+    DismissAlert {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        item: String,
+    },
+    DismissError {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        item: String,
+    },
+    /// An error the window hit on a thread, for that thread's agent.
+    ReportError {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        error: String,
+    },
+    DismissNotice {
+        notice: String,
+    },
+    SetInstructions {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        instructions: String,
+    },
+    SetScratchpad {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        text: String,
+        revision: u64,
+    },
+    OpenDocument {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        document: String,
+    },
+    MoveThread {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        position: usize,
+        #[serde(default)]
+        warp: Option<String>,
+    },
+    MoveWarp {
+        warp: String,
+        placement: Placement,
+        #[schemars(transform = thread_ref)]
+        before: Option<String>,
+    },
+    CreateWarp {
+        name: String,
+        color: Option<u8>,
+        #[serde(default)]
+        #[schemars(transform = thread_ref)]
+        threads: Vec<String>,
+    },
+    UpdateWarp {
+        warp: String,
+        name: Option<String>,
+        color: Option<u8>,
+    },
+    /// A read of memory, or a change to it, made by the user.
+    Memory {
+        op: crate::memory::MemoryOp,
+    },
+    /// A change to Daily, made by the user.
+    Daily {
+        op: crate::daily::DailyOp,
+    },
+    AssignWarp {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        warp: Option<String>,
+    },
+    DeleteWarp {
+        warp: String,
+    },
+    FinishDelegation {
+        #[schemars(transform = thread_ref)]
+        id: String,
+    },
+    MakeIndependent {
+        #[schemars(transform = thread_ref)]
+        id: String,
+    },
+    ForkThread {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        #[serde(default)]
+        item: Option<String>,
+    },
+    /// Forks `id`, through `item` when given, onto the linked host whose
+    /// id is `host`; the fork is that host's thread (`crate::handoff`).
+    ForkToHost {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        #[serde(default)]
+        item: Option<String>,
+        host: String,
+    },
+    CloseThread {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        /// Close only a thread still under its placeholder title, as the
+        /// window's discard of a new thread left unused does, and answer
+        /// `{"kept": true}` rather than an error for any other. Needs
+        /// `link::CLOSE_IF_UNTITLED`: an older owner would close regardless.
+        #[serde(
+            default,
+            rename = "ifUntitled",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        if_untitled: bool,
+    },
+    /// Deletes a retired thread for good; only the user may.
+    DeleteThread {
+        #[schemars(transform = thread_ref)]
+        id: String,
+    },
+    SetPlacement {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        placement: Placement,
+    },
+    SetHold {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        hold: String,
+    },
+    /// The thread `id` answers to: its `notify_user` goes there as a peer
+    /// event. `None` clears it.
+    SetReportsTo {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        #[serde(default)]
+        #[schemars(transform = thread_ref)]
+        thread: Option<String>,
+    },
+    SetPersistent {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        persistent: Option<crate::model::Persistence>,
+    },
+    /// The user marks a thread as acting for them, or stops it.
+    SetDelegate {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        delegate: bool,
+    },
+    SaveDraft {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        draft: Option<String>,
+        scroll: Option<f64>,
+        #[serde(rename = "scrollAnchor")]
+        scroll_anchor: Option<ScrollAnchor>,
+    },
+    Send {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        #[serde(default)]
+        request: Option<String>,
+        prompt: String,
+        #[serde(default)]
+        skills: Vec<Skill>,
+        #[serde(default)]
+        attachments: Vec<Attachment>,
+        /// `steer` joins the running turn; `queue` waits for it to end, for
+        /// the send-after-turn key and for every released client's Queue.
+        #[serde(default)]
+        delivery: Delivery,
+        /// Provenance and structured payload when sent from an interactive HTML
+        /// preview (`link::PAGE_REPLY`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<Box<crate::message::PageReply>>,
+    },
+    Resume {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        request: String,
+    },
+    EditQueued {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        request: String,
+        prompt: Option<String>,
+        #[serde(default)]
+        attachments: Option<Vec<Attachment>>,
+        editing: bool,
+    },
+    DeleteQueued {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        request: String,
+    },
+    SendQueued {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        request: String,
+        delivery: Delivery,
+        prompt: Option<String>,
+        #[serde(default)]
+        attachments: Option<Vec<Attachment>>,
+    },
+    Stop {
+        #[schemars(transform = thread_ref)]
+        id: String,
+    },
+    /// Stops every running turn and pauses every persistent thread's tick,
+    /// including threads that act for the user when `include_acting`;
+    /// what it paused is marked so `ResumeAll` can release exactly that.
+    StopAll {
+        #[serde(default = "default_true")]
+        include_acting: bool,
+    },
+    /// Releases the threads `StopAll` paused: ticks re-arm, and threads it
+    /// interrupted mid-turn resume.
+    ResumeAll,
+    /// Ends the thread's session at once and puts the thread on hold.
+    KillThread {
+        #[schemars(transform = thread_ref)]
+        id: String,
+    },
+    /// `KillThread`, and every process the thread's tools started is
+    /// terminated as well, including ones that left their process group. A
+    /// separate action, so a daemon without it refuses it instead of killing
+    /// only the thread.
+    KillThreadAndTools {
+        #[schemars(transform = thread_ref)]
+        id: String,
+    },
+    /// `KillThread`, or with `tools` `KillThreadAndTools`, once per `kill`:
+    /// an id the window makes at the click and sends again, unchanged, until
+    /// it hears an answer. A repeat runs nothing: it answers with the thread
+    /// once the kill is done, the kill's error if it failed, or "kill still
+    /// in progress". `at` is the click, in Unix milliseconds; a kill older
+    /// than `KILLS_RUN_FOR`, or more than `KILLS_AHEAD` in this daemon's
+    /// future, is refused. A separate action, so a daemon without it refuses
+    /// it instead of running each repeat as a new kill.
+    KillRequest {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        kill: String,
+        #[serde(default)]
+        tools: bool,
+        at: i64,
+    },
+    CancelTool {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        call: String,
+    },
+    Approve {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        request: String,
+        allow: bool,
+        #[serde(default)]
+        answers: HashMap<String, String>,
+        /// Also allow, for the rest of thread `id`, every call the rule
+        /// behind this request would hold. Only the user may.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        for_thread: bool,
+    },
+    /// The user takes back a rule a thread was allowed for its whole life
+    /// (`Thread::allowed`); the thread asks again.
+    RevokeGrant {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        rule: crate::model::ApprovalRule,
+    },
+    SetView {
+        #[serde(flatten)]
+        patch: ViewPatch,
+    },
+    SetConfig {
+        patch: Value,
+    },
+    /// Legacy action from older clients that configured usage analytics.
+    /// Accepted and ignored without error so older windows do not break.
+    SetUsage {},
+    PreviewSound {
+        sound: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AgentAction {
+    OpenDocument {
+        document: String,
+    },
+    SetPlacement {
+        placement: Placement,
+    },
+    SetHold {
+        hold: String,
+    },
+    SetTitle {
+        /// Thread name, ≤40 characters; put task details in the prompt.
+        #[serde(deserialize_with = "crate::tools::deserialize_title")]
+        title: String,
+    },
+}
+
+impl AgentAction {
+    pub fn into_action(self, id: String) -> Action {
+        match self {
+            Self::OpenDocument { document } => Action::OpenDocument { id, document },
+            Self::SetPlacement { placement } => Action::SetPlacement { id, placement },
+            Self::SetHold { hold } => Action::SetHold { id, hold },
+            Self::SetTitle { title } => Action::SetTitle { id, title },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub enum Actor {
+    User,
+    Agent(String),
+    /// A paired phone (`crate::phones`).
+    RemoteControl,
+    /// A linked daemon forwarding its user's request; the host id.
+    Peer(String),
+    /// A thread doing what the user could do on another thread, by the
+    /// authority `Store::authority_over` found (`warp op=act`).
+    OnBehalf {
+        agent: String,
+        authority: crate::delegation::Authority,
+    },
+}
+
+impl Actor {
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Self::User => "the user",
+            Self::Agent(_) => "an agent",
+            Self::RemoteControl => "remote control",
+            Self::Peer(_) => "a linked daemon",
+            Self::OnBehalf { .. } => "a thread acting with your authority",
+        }
+    }
+
+    fn journal_actor(&self) -> JournalActor {
+        match self {
+            Self::Agent(id) | Self::OnBehalf { agent: id, .. } => JournalActor::Thread(id.clone()),
+            Self::User | Self::RemoteControl | Self::Peer(_) => JournalActor::Human,
+        }
+    }
+
+    /// The user: at this window, a phone, or a linked daemon's window.
+    fn human(&self) -> bool {
+        self.journal_actor() == JournalActor::Human
+    }
+
+    /// The user made this action themself: at this window, a phone or a
+    /// linked daemon's window, or through a thread acting for them. Their
+    /// delivery carries along a steer they are editing again, as their
+    /// own send always has (`queue::submit_as`); every other one leaves it.
+    pub(crate) fn for_user(&self) -> bool {
+        self.human()
+            || matches!(
+                self,
+                Self::OnBehalf {
+                    authority: crate::delegation::Authority::ActsForUser,
+                    ..
+                }
+            )
+    }
+
+    fn thread(&self) -> Option<&str> {
+        match self {
+            Self::Agent(id) => Some(id),
+            Self::User | Self::RemoteControl | Self::Peer(_) | Self::OnBehalf { .. } => None,
+        }
+    }
+}
+
+/// What `Actor::OnBehalf` may do on another thread: a parent or captain
+/// runs its worker's lifecycle; a thread acting for the user also changes
+/// its settings and answers for the user.
+pub fn on_behalf_permits(authority: crate::delegation::Authority, action: &Action) -> bool {
+    // Replacing a queued request's text or attachments keeps its sender, so
+    // it speaks as that sender: only a thread acting for the user may.
+    let rewrites = matches!(
+        action,
+        Action::EditQueued {
+            prompt: Some(_),
+            ..
+        } | Action::EditQueued {
+            attachments: Some(_),
+            ..
+        } | Action::SendQueued {
+            prompt: Some(_),
+            ..
+        } | Action::SendQueued {
+            attachments: Some(_),
+            ..
+        }
+    );
+    if rewrites {
+        return authority == crate::delegation::Authority::ActsForUser;
+    }
+    let lifecycle = matches!(
+        action,
+        Action::Resume { .. }
+            | Action::Stop { .. }
+            | Action::KillThread { .. }
+            | Action::KillThreadAndTools { .. }
+            | Action::KillRequest { .. }
+            | Action::CancelTool { .. }
+            | Action::EditQueued { .. }
+            | Action::DeleteQueued { .. }
+            | Action::SendQueued { .. }
+            | Action::SetPlacement { .. }
+            | Action::SetHold { .. }
+            | Action::SetPersistent { .. }
+            | Action::DismissAlert { .. }
+            | Action::DismissError { .. }
+            | Action::SetUnread { .. }
+    );
+    let for_user = matches!(
+        action,
+        Action::Approve {
+            for_thread: false,
+            ..
+        } | Action::SetModel { .. }
+            | Action::SetTitle { .. }
+            | Action::SetInstructions { .. }
+            | Action::MakeIndependent { .. }
+            | Action::DismissNeed { .. }
+            | Action::RestoreNeed { .. }
+            | Action::CompleteNeed { .. }
+            | Action::SetReportsTo { .. }
+            | Action::MoveThread { .. }
+            | Action::MoveWarp { .. }
+    );
+    lifecycle || (for_user && authority == crate::delegation::Authority::ActsForUser)
+}
+
+/// The row a hub's window showed when the user read a peer thread.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Seen {
+    /// The row's `unread_rev`; 0 for a row from before the owner counted.
+    pub unread_rev: u64,
+    /// The owner's `link::INSTANCE` the count belongs to.
+    pub instance: String,
+}
+
+impl Seen {
+    /// Whether the owner holds nothing the reader did not see: the same
+    /// process, raised no further.
+    fn current(&self, instance: &str, unread_rev: Option<u64>) -> bool {
+        self.instance == instance && unread_rev.unwrap_or(0) <= self.unread_rev
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct View {
+    pub selected: Option<String>,
+    pub settings_open: bool,
+    pub record_tab: String,
+    pub activity_open: bool,
+    pub palette_open: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewPatch {
+    pub settings_open: Option<bool>,
+    pub record_tab: Option<String>,
+    pub activity_open: Option<bool>,
+    pub palette_open: Option<bool>,
+}
+
+impl Action {
+    pub fn name(&self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|value| value["action"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| format!("{self:?}"))
+    }
+
+    pub fn thread_id(&self) -> Option<&str> {
+        match self {
+            Self::SelectThread { id } => id.as_deref(),
+            Self::SetModel { id, .. }
+            | Self::SetTitle { id, .. }
+            | Self::SetUnread { id, .. }
+            | Self::DismissNeed { id, .. }
+            | Self::RestoreNeed { id, .. }
+            | Self::CompleteNeed { id, .. }
+            | Self::DismissAlert { id, .. }
+            | Self::DismissError { id, .. }
+            | Self::ReportError { id, .. }
+            | Self::SetInstructions { id, .. }
+            | Self::SetScratchpad { id, .. }
+            | Self::OpenDocument { id, .. }
+            | Self::MoveThread { id, .. }
+            | Self::AssignWarp { id, .. }
+            | Self::FinishDelegation { id }
+            | Self::MakeIndependent { id }
+            | Self::ForkThread { id, .. }
+            | Self::ForkToHost { id, .. }
+            | Self::CloseThread { id, .. }
+            | Self::DeleteThread { id }
+            | Self::SetPlacement { id, .. }
+            | Self::SetHold { id, .. }
+            | Self::SetReportsTo { id, .. }
+            | Self::SetPersistent { id, .. }
+            | Self::SetDelegate { id, .. }
+            | Self::SaveDraft { id, .. }
+            | Self::Send { id, .. }
+            | Self::Resume { id, .. }
+            | Self::EditQueued { id, .. }
+            | Self::DeleteQueued { id, .. }
+            | Self::SendQueued { id, .. }
+            | Self::Stop { id }
+            | Self::KillThread { id }
+            | Self::KillThreadAndTools { id }
+            | Self::KillRequest { id, .. }
+            | Self::CancelTool { id, .. }
+            | Self::Approve { id, .. }
+            | Self::RevokeGrant { id, .. } => Some(id),
+            Self::SetView { .. }
+            | Self::DismissNotice { .. }
+            | Self::StopAll { .. }
+            | Self::ResumeAll
+            | Self::SetConfig { .. }
+            | Self::SetUsage { .. }
+            | Self::PreviewSound { .. }
+            | Self::MoveWarp { .. }
+            | Self::CreateWarp { .. }
+            | Self::UpdateWarp { .. }
+            | Self::Memory { .. }
+            | Self::Daily { .. }
+            | Self::DeleteWarp { .. } => None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Whether a command (`crate::receipts`) may wrap `action`: one a phone
+/// may send, or one a daemon names a capability for.
+pub fn commandable(action: &Action) -> bool {
+    permitted(&Actor::RemoteControl, action) || command_capability(action).is_some()
+}
+
+/// The capability a daemon lists when it runs a command wrapping `action`,
+/// for an action a phone may not send. A daemon from before it refuses
+/// such a command, so a client sends the bare action to it.
+pub fn command_capability(action: &Action) -> Option<&'static str> {
+    match action {
+        Action::SetTitle { .. } => Some(crate::link::COMMAND_SET_TITLE),
+        Action::SetPlacement { .. } => Some(crate::link::COMMAND_SET_PLACEMENT),
+        _ => None,
+    }
+}
+
+pub fn permitted(actor: &Actor, action: &Action) -> bool {
+    match actor {
+        Actor::User => true,
+        // Memory is managed by the user on the host that keeps it: a linked
+        // daemon neither records a directive in the user's name nor reads
+        // the store.
+        Actor::Peer(_) => !matches!(
+            action,
+            Action::SelectThread { .. }
+                | Action::SetView { .. }
+                | Action::SetConfig { .. }
+                | Action::SetUsage { .. }
+                | Action::Memory { .. }
+        ),
+        Actor::Agent(owner) => match action {
+            Action::OpenDocument { id, .. }
+            | Action::SetPlacement { id, .. }
+            | Action::SetHold { id, .. }
+            | Action::SetPersistent { id, .. }
+            | Action::SetTitle { id, .. } => id == owner,
+            _ => false,
+        },
+        Actor::OnBehalf { authority, .. } => on_behalf_permits(*authority, action),
+        Actor::RemoteControl => match action {
+            Action::Send { .. }
+            | Action::Stop { .. }
+            | Action::StopAll { .. }
+            | Action::ResumeAll
+            | Action::KillThread { .. }
+            | Action::KillThreadAndTools { .. }
+            | Action::KillRequest { .. }
+            | Action::CancelTool { .. }
+            | Action::Approve {
+                for_thread: false, ..
+            }
+            | Action::SetUnread { .. }
+            | Action::Resume { .. }
+            | Action::EditQueued { .. }
+            | Action::DeleteQueued { .. }
+            | Action::SendQueued { .. }
+            | Action::DismissNeed { .. }
+            | Action::RestoreNeed { .. }
+            | Action::CompleteNeed { .. }
+            | Action::DismissAlert { .. }
+            | Action::DismissError { .. }
+            | Action::SetModel { .. }
+            // The phone rearranges and renames warps from a sheet; threads stay in the desktop's order.
+            | Action::MoveWarp { .. }
+            | Action::UpdateWarp { .. } => true,
+            Action::SelectThread { .. }
+            | Action::ReportError { .. }
+            | Action::DismissNotice { .. }
+            | Action::SetTitle { .. }
+            | Action::SetInstructions { .. }
+            | Action::SetScratchpad { .. }
+            | Action::OpenDocument { .. }
+            | Action::MoveThread { .. }
+            | Action::CreateWarp { .. }
+            | Action::Memory { .. }
+            | Action::Daily { .. }
+            | Action::AssignWarp { .. }
+            | Action::DeleteWarp { .. }
+            | Action::FinishDelegation { .. }
+            | Action::MakeIndependent { .. }
+            | Action::ForkThread { .. }
+            | Action::ForkToHost { .. }
+            | Action::CloseThread { .. }
+            | Action::DeleteThread { .. }
+            | Action::SetPlacement { .. }
+            | Action::SetHold { .. }
+            | Action::SetReportsTo { .. }
+            | Action::SetPersistent { .. }
+            | Action::SetDelegate { .. }
+            | Action::SaveDraft { .. }
+            | Action::SetView { .. }
+            | Action::SetConfig { .. }
+            | Action::SetUsage { .. }
+            | Action::Approve {
+                for_thread: true, ..
+            }
+            | Action::RevokeGrant { .. }
+            | Action::PreviewSound { .. } => false,
+        },
+    }
+}
+
+/// Refuses `action` when `actor` may not take it.
+pub fn authorize(actor: &Actor, action: &Action) -> Result<()> {
+    if permitted(actor, action) {
+        return Ok(());
+    }
+    match actor {
+        Actor::RemoteControl => bail!(
+            "Remote control may only send, stop, approve, answer, change the model, and manage the queue; {} is desktop-only",
+            action.name()
+        ),
+        Actor::OnBehalf { authority, .. } => bail!(
+            "A thread that is this thread's {} may not {}; only a thread acting for the user may",
+            authority.label(),
+            action.name()
+        ),
+        _ => bail!(
+            "Agents may only change their own thread's document, placement, hold, persistence, or title"
+        ),
+    }
+}
+
+/// The shared daemon that owns warp `warp` here, if one does: what is done
+/// to that warp is that host's to do.
+fn shared_warp_host(core: &Core, warp: &str) -> Option<String> {
+    core.state
+        .store
+        .lock()
+        .warp(warp)
+        .ok()
+        .and_then(|warp| warp.shared_host)
+}
+
+/// The shared daemon whose threads `threads` are, when they are one's: a
+/// warp of them is made there. Threads of a shared daemon never share a
+/// warp with this daemon's, a personal host's, or another shared daemon's.
+fn shared_warp_owner(core: &Core, threads: &[String]) -> Result<Option<String>> {
+    // Read before the store is held: a host away is looked up in it.
+    let shared = crate::peers::shared_hosts(core);
+    let store = core.state.store.lock();
+    let (mut owner, mut personal) = (None::<String>, false);
+    for id in threads {
+        let thread = store
+            .find_thread(id)?
+            .with_context(|| format!("Thread {id} not found; no warp was made"))?;
+        if store.owns(&thread) || !shared.contains(&thread.host) {
+            personal = true;
+        } else if owner.as_ref().is_some_and(|owner| *owner != thread.host) {
+            bail!("Threads on different shared hosts cannot be combined into one warp");
+        } else {
+            owner = Some(thread.host);
+        }
+    }
+    if owner.is_some() && personal {
+        bail!("Threads on a shared host cannot be combined into a warp with personal threads");
+    }
+    Ok(owner)
+}
+pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value> {
+    let dispatch_started = std::time::Instant::now();
+    authorize(&actor, &action)?;
+    let state = &core.state;
+    let mut action = match action {
+        Action::SelectThread { id: Some(id) } if state.store.lock().find_thread(&id)?.is_none() => {
+            tracing::debug!(%id, "selecting nothing: the selected thread was deleted");
+            Action::SelectThread { id: None }
+        }
+        action => action,
+    };
+    // The thread's Stop and Kill counts as the user acted: read first, in
+    // the hold of the store's lock that records the action (a Stop raises
+    // them under it), before anything the action does. Every handler that
+    // can release a delivery passes these on (`queue::submit`,
+    // `queue::advance`, `resume_stopped`), so a Stop at any later point
+    // applies to what the action releases.
+    let mut pressed = None;
+    if !matches!(action, Action::SaveDraft { .. } | Action::SetModel { .. }) {
+        let mut store = state.store.lock();
+        pressed = action.thread_id().map(|id| state.agent.epochs(id));
+        if let Some(id) = action.thread_id()
+            && store.find_thread(id)?.is_none()
+        {
+            drop(store);
+            if matches!(action, Action::CloseThread { .. }) {
+                core.emit(
+                    "river-pilot-event",
+                    json!({"kind":"threadDeleted","threadId":id}),
+                )?;
+                return Ok(Value::Null);
+            }
+            bail!("Thread {id} no longer exists");
+        }
+        // A steer from a phone was sent before the phone could know of a
+        // Stop that has paused this thread and is still ending its turn. A
+        // steer typed here after that Stop is the user's word and lifts the
+        // pause (`queue::deliver`); this one is not, so it is taken as every
+        // phone send was before steering: it waits for the turn and leaves
+        // the pause alone. Decided in this hold of the lock: a Stop that
+        // comes after it raises the counts just read, and `queue::submit`
+        // then leaves that Stop's pause alone too.
+        if matches!(actor, Actor::RemoteControl)
+            && let Action::Send { id, delivery, .. } = &mut action
+            && *delivery == Delivery::Steer
+            && let Some(thread) = store.find_thread(id)?
+            && thread.status.busy()
+            && thread.queue_paused
+        {
+            *delivery = Delivery::Queue;
+        }
+        // A memory operation's text is the memory store's, redacted and
+        // purgeable there; the log keeps only what was done.
+        let mut logged = match &action {
+            Action::Memory { op } => json!({"action": "memory", "op": op.name()}),
+            action => json!(action),
+        };
+        if let Action::SetConfig { .. } = action
+            && let Some(patch) = logged.get_mut("patch")
+        {
+            crate::config::redact(patch);
+        }
+        let record = json!({"kind":"action","actor":actor,"action":logged});
+        store.record(action.thread_id(), &record)?;
+    }
+    let result = match action {
+        Action::SelectThread { id } => {
+            if let Some(id) = &id {
+                let thread = state.store.lock().touch_thread(id)?;
+                crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
+            }
+            state.view.lock().selected = id.clone();
+            crate::peers::selection_changed(core, id.as_deref());
+            emit_view(core)?;
+            crate::badge::viewing(core);
+            Value::Null
+        }
+        Action::SetView { patch } => {
+            {
+                let mut view = state.view.lock();
+                if let Some(value) = patch.settings_open {
+                    view.settings_open = value;
+                }
+                if let Some(value) = patch.record_tab {
+                    view.record_tab = value;
+                }
+                if let Some(value) = patch.activity_open {
+                    view.activity_open = value;
+                }
+                if let Some(value) = patch.palette_open {
+                    view.palette_open = value;
+                }
+            }
+            emit_view(core)?;
+            Value::Null
+        }
+        Action::SetConfig { patch } => {
+            crate::config::patch(core, patch).await?;
+            Value::Null
+        }
+        Action::SetUsage {} => {
+            json!({ "usage": false, "usageSaved": true })
+        }
+        Action::PreviewSound { sound } => {
+            crate::notify::preview(&sound).await?;
+            Value::Null
+        }
+        action @ Action::SetModel { .. } => set_model(core, &actor, action).await?,
+        Action::SetUnread { id, unread, seen } => {
+            let thread = {
+                let mut store = state.store.lock();
+                let instance = state.peers.instance.lock().clone();
+                let unseen = match &seen {
+                    Some(seen) if !unread => {
+                        !seen.current(&instance, store.thread(&id)?.unread_rev)
+                    }
+                    _ => false,
+                };
+                if unseen {
+                    None
+                } else {
+                    store.set_unread(&id, unread)?
+                }
+            };
+            if let Some(thread) = &thread {
+                crate::warps::emit_threads(core, std::slice::from_ref(thread))?;
+            }
+            json!(thread)
+        }
+        Action::DismissNeed { id, need, version } => {
+            let released =
+                state
+                    .store
+                    .lock()
+                    .with_journal_actor(actor.journal_actor(), |store| {
+                        let held = store.pending_question(&id)?.is_some();
+                        store.set_need_dismissed(&id, &need, version.as_deref(), true)?;
+                        if held {
+                            store.release_held(&id)
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    })?;
+            crate::needs_human::emit(core)?;
+            if !released.is_empty() {
+                let thread = state.store.lock().thread(&id)?;
+                crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
+                state.agent.wake_recipients(core, &id)?;
+            }
+            json!({"dismissed": need})
+        }
+        Action::RestoreNeed { id, need, version } => {
+            state
+                .store
+                .lock()
+                .with_journal_actor(actor.journal_actor(), |store| {
+                    store.set_need_dismissed(&id, &need, version.as_deref(), false)
+                })?;
+            crate::needs_human::emit(core)?;
+            json!({"restored": need})
+        }
+        Action::CompleteNeed { id, need, version } => {
+            state
+                .store
+                .lock()
+                .with_journal_actor(actor.journal_actor(), |store| {
+                    store.complete_need(&id, &need, version.as_deref())
+                })?;
+            crate::needs_human::emit(core)?;
+            json!({"completed": need})
+        }
+        Action::DismissError { id, item } => {
+            let thread = state.store.lock().dismiss_error(&id, &item)?;
+            crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
+            json!(thread)
+        }
+        Action::ReportError { id, error } => {
+            let sent = crate::errors::to_agent(core, &id, &error)?;
+            json!({"sent": sent})
+        }
+        Action::DismissNotice { notice } => json!(crate::errors::dismiss(core, &notice)?),
+        Action::DismissAlert { id, item } => {
+            let started = std::time::Instant::now();
+            let mut store = state.store.lock();
+            let lock_wait = started.elapsed();
+            let result = store.dismiss_alert(&id, &item).and_then(|mut item| {
+                store.set_item_seq(&mut item)?;
+                Ok(item)
+            });
+            drop(store);
+            tracing::debug!(
+                thread = %id,
+                alert = %item,
+                dispatch_before_ms = started.duration_since(dispatch_started).as_secs_f64() * 1000.0,
+                lock_wait_ms = lock_wait.as_secs_f64() * 1000.0,
+                store_ms = (started.elapsed() - lock_wait).as_secs_f64() * 1000.0,
+                success = result.is_ok(),
+                "dismiss_alert completed"
+            );
+            let item = result?;
+            core.emit(
+                "river-pilot-event",
+                json!({"kind":"item","threadId":id,"item":item}),
+            )?;
+            item
+        }
+        Action::SetTitle { id, title } => {
+            patch_thread(core, &actor, &id, json!({"title":title, "untitled": false}))?
+        }
+        Action::SetInstructions { id, instructions } => {
+            patch_thread(core, &actor, &id, json!({"instructions":instructions}))?
+        }
+        Action::SetScratchpad { id, text, revision } => {
+            let thread = state.store.lock().set_scratchpad(&id, &text, revision)?;
+            crate::warps::emit_thread(core, &thread)?;
+            json!(thread)
+        }
+        Action::OpenDocument { id, document } => {
+            let document = if document == "status" {
+                "needs".to_owned()
+            } else {
+                state.store.lock().document_ref(&document)?
+            };
+            let thread = patch_thread(core, &actor, &id, json!({"document":document}))?;
+            core.emit("river-pilot-open-document", &id)?;
+            thread
+        }
+        Action::FinishDelegation { id } => {
+            let thread = state.store.lock().finish_delegation(&id, None)?;
+            crate::warps::emit_thread(core, &thread)?;
+            crate::delegation::retired(core, &id);
+            if let Some(parent) = &thread.parent {
+                state.store.lock().post_peer(
+                    parent,
+                    &id,
+                    None,
+                    crate::delegation::PeerKind::Message,
+                    "The user accepted this delegated result. This child is finished.",
+                )?;
+            }
+            state.agent.wake_recipients(core, &id)?;
+            json!(thread)
+        }
+        Action::ForkThread { id, item } => {
+            let mut fork = crate::fork::execute(core, id, item).await?;
+            state.store.lock().watch_created(&fork.id);
+            crate::delegation::flush_watches(core, actor.thread());
+            if let Actor::Peer(host) = &actor
+                && !crate::fork::peer_reads_completed_forks(core, host)
+            {
+                let id = fork.id.clone();
+                fork = await_workspace(crate::fork::LEGACY_FORK_WAIT, || {
+                    state.store.lock().thread(&id)
+                })
+                .await
+                .with_context(|| {
+                    format!("Fork {id} is still copying its history; it appears on this host once the copy completes")
+                })?;
+            }
+            json!(fork)
+        }
+        Action::ForkToHost { id, item, host } => {
+            json!(crate::handoff::fork_to_host(core, &id, item.as_deref(), &host).await?)
+        }
+        Action::MakeIndependent { id } => {
+            let parent = state.store.lock().thread(&id)?.parent;
+            // A retired parent takes no peer events (`post_peer`), so it is
+            // not told; the child is independent all the same.
+            let parent = parent.filter(|parent| {
+                state
+                    .store
+                    .lock()
+                    .find_thread(parent)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|parent| parent.placement != Placement::Retired)
+            });
+            let thread = state.store.lock().make_independent(&id)?;
+            crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
+            if let Some(parent) = parent {
+                let event = state.store.lock().post_peer(&parent, &id, None, crate::delegation::PeerKind::Message, "The user made this child independent. Outstanding request results will still be delivered to their callers.")?;
+                crate::delegation::emit_peers(core, &parent, &[event]);
+                state.agent.wake_peer(core, &parent)?;
+            }
+            json!(thread)
+        }
+        Action::DeleteThread { id } => {
+            let behind = crate::peers::lacking(core, crate::link::DELETE_THREAD);
+            if !behind.is_empty() {
+                bail!(
+                    "Cannot delete thread {id}: linked host {} has not said it runs delete_thread (an older River Pilot, or offline). A host without it keeps the thread's copy and would undo the delete; update or unlink it first",
+                    behind.join(", ")
+                );
+            }
+            let thread = {
+                let mut store = state.store.lock();
+                let thread = store.delete_thread(&id)?;
+                state.agent.forget_wake_failure(&id);
+                thread
+            };
+            crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
+            crate::needs_human::emit(core)?;
+            crate::purge::spawn(core);
+            // A simulator only it owned is shut down, as for a thread that retires.
+            crate::simulator::lifecycle::threads_retired(core);
+            json!(thread)
+        }
+        Action::CloseThread { id, if_untitled } => {
+            // A host on an older build may show this thread in a window that
+            // cannot offer back unsaved editor text, so an automatic close
+            // waits until no host that may observe it runs one.
+            let older_host = if_untitled
+                && !crate::peers::older_hosts(core, crate::link::CLOSE_IF_UNTITLED)?.is_empty();
+            let _order = crate::warps::ANNOUNCE.lock();
+            let deleted = {
+                let mut store = state.store.lock();
+                if if_untitled && (older_host || !store.thread(&id)?.untitled) {
+                    None
+                } else {
+                    store.delete_empty_thread(&id)?
+                }
+            };
+            match deleted {
+                Some(recipients) => {
+                    emit_thread_deleted(core, &id, &recipients)?;
+                    Value::Null
+                }
+                None if if_untitled => json!({"kept": true}),
+                None => bail!(
+                    "Only unused threads can be closed. Retire this thread to keep its saved content."
+                ),
+            }
+        }
+        Action::SetPlacement { id, placement } => {
+            let epochs = pressed.context("the counts as the user acted")?;
+            if matches!(actor, Actor::Agent(_)) && placement == Placement::Retired {
+                let queues = state.store.lock().queued_recipients(&id)?;
+                let thread = state.store.lock().retire_after_reply(&id)?;
+                if thread.placement == Placement::Retired {
+                    // Retired at once (it was idle): what only it booted or used is let go of.
+                    crate::simulator::lifecycle::threads_retired(core);
+                }
+                crate::warps::emit_thread(core, &thread)?;
+                for thread_id in &queues {
+                    queue::emit(core, thread_id)?;
+                }
+                state.agent.wake_recipients(core, &id)?;
+                let mut result = json!(thread);
+                result["retirement"] = json!(if !thread.retire_on_idle {
+                    "retired"
+                } else if thread.delegated() {
+                    "after_reply_and_parent_acceptance"
+                } else {
+                    "after_reply"
+                });
+                result
+            } else {
+                if placement == Placement::Retired {
+                    end_wait(core, &id).await?;
+                }
+                let patched = patch_thread(core, &actor, &id, json!({"placement":placement}))?;
+                // The memory agent restored: the proposals that waited
+                // unfiled while it was retired are asked for now.
+                // A retired empty thread may be gone now; only a restored
+                // thread is read back, for the memory agent's sake.
+                let restored = (placement != Placement::Retired)
+                    .then(|| state.store.lock().thread(&id))
+                    .transpose()?;
+                if let Some(restored) = restored.filter(|restored| restored.memory_agent) {
+                    crate::memory_agent::request_missing_filings(core)?;
+                    // And what already waited in its queue runs, unless a
+                    // hold — memory's, or the user's pause or Stop — stands.
+                    if !restored.memory_hold
+                        && !restored.queue_paused
+                        && !restored.stopped_by_user
+                        && !restored.stopped_by_all
+                    {
+                        queue::advance(core, &id, None, Delivery::Queue, epochs);
+                    }
+                }
+                patched
+            }
+        }
+        Action::SetHold { id, hold } => patch_thread(core, &actor, &id, json!({"hold":hold}))?,
+        Action::SetReportsTo { id, thread } => {
+            if let Some(target) = thread.as_deref() {
+                crate::peers::reject_shared_thread(
+                    core,
+                    target,
+                    "reporting to a thread on a shared host",
+                )?;
+            }
+            let updated = state.store.lock().set_reports_to(&id, thread)?;
+            crate::warps::emit_thread(core, &updated)?;
+            json!(updated)
+        }
+        Action::SetPersistent { id, persistent } => {
+            let thread = state.store.lock().set_persistent(&id, persistent)?;
+            crate::warps::emit_thread(core, &thread)?;
+            crate::sleep::check_due(core);
+            json!(thread)
+        }
+        Action::SetDelegate { id, delegate } => {
+            if !matches!(actor, Actor::User | Actor::Peer(_)) {
+                bail!("Only the user can mark a thread as acting for them");
+            }
+            let thread = state.store.lock().set_delegate(&id, delegate)?;
+            crate::warps::emit_thread(core, &thread)?;
+            json!(thread)
+        }
+        Action::SaveDraft {
+            id,
+            draft,
+            scroll,
+            scroll_anchor,
+        } => {
+            let mut patch = json!({});
+            if let Some(draft) = draft {
+                patch["draft"] = json!(draft);
+            }
+            if let Some(scroll) = scroll {
+                patch["scroll"] = json!(scroll);
+                patch["scrollAnchor"] = json!(scroll_anchor);
+            }
+            patch_thread(core, &actor, &id, patch)?
+        }
+        Action::MoveThread { id, position, warp } => {
+            let mut owner_rev = None;
+            if let crate::peers::Owner::Peer(host) = crate::peers::owner(core, &id)
+                && state.store.lock().thread(&id)?.warp != warp
+            {
+                if let Some(target) = warp.as_deref()
+                    && crate::peers::is_shared_host(core, &host)
+                    && !state
+                        .store
+                        .lock()
+                        .warp(target)
+                        .is_ok_and(|target| target.shared_host.as_deref() == Some(host.as_str()))
+                {
+                    bail!("Cannot assign a thread on a shared host to a personal warp");
+                }
+                let assigned = crate::peers::forward_to_owner(
+                    core,
+                    &id,
+                    Action::AssignWarp {
+                        id: id.clone(),
+                        warp: warp.clone(),
+                    },
+                )
+                .await?;
+                owner_rev = assigned
+                    .as_array()
+                    .and_then(|rows| rows.iter().find(|row| row["id"] == id.as_str()))
+                    .and_then(|row| row["rev"].as_u64());
+            }
+            let threads =
+                state
+                    .store
+                    .lock()
+                    .with_journal_actor(actor.journal_actor(), |store| {
+                        store.atomically("move_thread", |store| {
+                            let threads = store.reorder(&id, position, warp.as_deref())?;
+                            store.count_move(&id, threads)
+                        })
+                    })?;
+            crate::warps::emit_warps(core)?;
+            crate::warps::emit_threads(core, &threads)?;
+            crate::delegation::flush_watches(core, actor.thread());
+            let mut moved = json!(threads);
+            if let Some(rev) = owner_rev
+                && let Some(row) = moved
+                    .as_array_mut()
+                    .and_then(|rows| rows.iter_mut().find(|row| row["id"] == id.as_str()))
+            {
+                row["rev"] = json!(rev);
+            }
+            moved
+        }
+        Action::MoveWarp {
+            warp,
+            placement,
+            before,
+        } => {
+            let threads = state
+                .store
+                .lock()
+                .reorder_warp(&warp, placement, before.as_deref())?;
+            crate::warps::emit_threads(core, &threads)?;
+            json!(threads)
+        }
+        Action::CreateWarp {
+            name,
+            threads,
+            color,
+        } => {
+            // A shared host's threads go into a warp of that host's, which
+            // it makes: what this daemon does never reaches it otherwise.
+            // They never share one with this daemon's or another host's.
+            if let Some(host) = shared_warp_owner(core, &threads)? {
+                return crate::peers::forward(
+                    core,
+                    &host,
+                    crate::session::Request::Act {
+                        action: Action::CreateWarp {
+                            name,
+                            threads,
+                            color,
+                        },
+                    },
+                )
+                .await;
+            }
+            let (warp, moved, elsewhere) = {
+                let mut store = state.store.lock();
+                // Every member is looked up before anything is written, and
+                // the warp is made with this host's members in one
+                // transaction: an unknown or deleted member, or one that
+                // cannot move, leaves no warp and moves no thread. Members
+                // another host owns join once the warp exists here.
+                let mut elsewhere = Vec::new();
+                let all = store.threads()?;
+                for id in &threads {
+                    let thread = store
+                        .find_thread(id)?
+                        .with_context(|| format!("Thread {id} not found; no warp was made"))?;
+                    if thread.deleted {
+                        bail!("Thread {id} was deleted; no warp was made");
+                    }
+                    let family = store.family(id)?;
+                    for member in all.iter().filter(|member| family.contains(&member.id)) {
+                        crate::delegation::keeps_pin(member, member.placement, None)?;
+                    }
+                    if !store.owns(&thread) {
+                        elsewhere.push(id.clone());
+                    }
+                }
+                let (warp, moved) = store.atomically("create_warp", |store| {
+                    let mut warp = store.create_warp(&name)?;
+                    if color.is_some() {
+                        warp = store.update_warp(&warp.id, None, color)?;
+                    }
+                    let mut moved: Vec<Thread> = Vec::new();
+                    for id in threads.iter().filter(|id| !elsewhere.contains(id)) {
+                        let changed = store.with_journal_actor(actor.journal_actor(), |store| {
+                            store.assign_warp(id, Some(&warp.id))
+                        })?;
+                        moved.retain(|thread| !changed.iter().any(|row| row.id == thread.id));
+                        moved.extend(changed);
+                    }
+                    Ok((warp, moved))
+                })?;
+                (warp, moved, elsewhere)
+            };
+            crate::warps::emit_warps(core)?;
+            crate::warps::emit_threads(core, &moved)?;
+            crate::delegation::flush_watches(core, actor.thread());
+            for id in elsewhere {
+                crate::peers::forward_to_owner(
+                    core,
+                    &id,
+                    Action::AssignWarp {
+                        id: id.clone(),
+                        warp: Some(warp.id.clone()),
+                    },
+                )
+                .await?;
+            }
+            json!(warp)
+        }
+        Action::UpdateWarp { warp, name, color } => {
+            if let Some(host) = shared_warp_host(core, &warp) {
+                return crate::peers::forward(
+                    core,
+                    &host,
+                    crate::session::Request::Act {
+                        action: Action::UpdateWarp { warp, name, color },
+                    },
+                )
+                .await;
+            }
+            let warp = state
+                .store
+                .lock()
+                .update_warp(&warp, name.as_deref(), color)?;
+            crate::warps::emit_warps(core)?;
+            json!(warp)
+        }
+        Action::Memory { op } => crate::memory::execute(core, op)?,
+        Action::Daily { op } => crate::daily::execute(core, None, op)?,
+        Action::AssignWarp { id, warp } => {
+            if warp
+                .as_deref()
+                .is_some_and(|target| shared_warp_host(core, target).is_some())
+            {
+                bail!("Cannot assign a personal thread to a warp owned by a shared host");
+            }
+            let threads =
+                state
+                    .store
+                    .lock()
+                    .with_journal_actor(actor.journal_actor(), |store| {
+                        store.atomically("assign_warp", |store| {
+                            let threads = store.assign_warp(&id, warp.as_deref())?;
+                            store.count_move(&id, threads)
+                        })
+                    })?;
+            crate::warps::emit_warps(core)?;
+            crate::warps::emit_threads(core, &threads)?;
+            crate::delegation::flush_watches(core, actor.thread());
+            json!(threads)
+        }
+        Action::DeleteWarp { warp } => {
+            if let Some(host) = shared_warp_host(core, &warp) {
+                return crate::peers::forward(
+                    core,
+                    &host,
+                    crate::session::Request::Act {
+                        action: Action::DeleteWarp { warp },
+                    },
+                )
+                .await;
+            }
+            let (threads, hosts) = {
+                let mut store = state.store.lock();
+                let threads = store
+                    .with_journal_actor(actor.journal_actor(), |store| store.delete_warp(&warp))?;
+                let mut hosts: Vec<String> = threads
+                    .iter()
+                    .filter(|thread| !store.owns(thread))
+                    .map(|thread| thread.host.clone())
+                    .collect();
+                hosts.sort();
+                hosts.dedup();
+                (threads, hosts)
+            };
+            crate::warps::emit_warps(core)?;
+            crate::warps::emit_threads(core, &threads)?;
+            if !matches!(actor, Actor::Peer(_)) {
+                for host in hosts {
+                    crate::peers::forward(
+                        core,
+                        &host,
+                        crate::session::Request::Act {
+                            action: Action::DeleteWarp { warp: warp.clone() },
+                        },
+                    )
+                    .await?;
+                }
+            }
+            Value::Null
+        }
+        Action::Send {
+            id,
+            request,
+            prompt,
+            skills,
+            attachments,
+            delivery,
+            page,
+        } => {
+            let epochs = pressed.context("the counts as the user acted")?;
+            #[cfg(test)]
+            action_pause::at(&id, "sampled").await;
+            let (prompt, origin) = match page {
+                Some(page) => {
+                    let page = *page;
+                    page.validate()?;
+                    let display = page.display_text();
+                    (display, queue::RequestOrigin::PageReply { request, page })
+                }
+                None => (
+                    prompt,
+                    queue::RequestOrigin::Send {
+                        request,
+                        from: None,
+                    },
+                ),
+            };
+            let (request, delivered) = queue::submit_as(
+                core,
+                &id,
+                prompt,
+                skills,
+                attachments,
+                delivery,
+                origin,
+                actor.for_user(),
+                epochs,
+            )?;
+            if delivery != Delivery::Queue {
+                acknowledge_delivery(core, &id, delivered).await?;
+            }
+            json!({"request": request})
+        }
+        Action::Resume { id, request } => {
+            let epochs = pressed.context("the counts as the user acted")?;
+            #[cfg(test)]
+            action_pause::at(&id, "sampled").await;
+            let thread = state.store.lock().thread(&id)?;
+            if thread.stopped_by_all {
+                // A Resume its checks reject changed nothing (`resume_stopped`),
+                // so there is nothing to put back.
+                resume_stopped(core, &thread, epochs, actor.for_user())?;
+                json!({"resumed": id})
+            } else {
+                let (request, _) = queue::submit_as(
+                    core,
+                    &id,
+                    String::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Delivery::Now,
+                    queue::RequestOrigin::Resume { request },
+                    actor.for_user(),
+                    epochs,
+                )?;
+                json!({"request": request})
+            }
+        }
+        Action::EditQueued {
+            id,
+            request,
+            prompt,
+            attachments,
+            editing,
+        } => {
+            let epochs = pressed.context("the counts as the user acted")?;
+            #[cfg(test)]
+            action_pause::at(&id, "sampled").await;
+            state
+                .store
+                .lock()
+                .edit_queued(&id, &request, prompt, attachments, editing)?;
+            queue::emit(core, &id)?;
+            if !editing {
+                queue::advance(core, &id, None, Delivery::Queue, epochs);
+            }
+            Value::Null
+        }
+        Action::DeleteQueued { id, request } => {
+            let epochs = pressed.context("the counts as the user acted")?;
+            #[cfg(test)]
+            action_pause::at(&id, "sampled").await;
+            state.store.lock().delete_queued(&id, &request)?;
+            queue::emit_canceled(core, &id, &[&request])?;
+            state.agent.wake_recipients(core, &id)?;
+            queue::advance(core, &id, None, Delivery::Queue, epochs);
+            Value::Null
+        }
+        Action::SendQueued {
+            id,
+            request,
+            delivery,
+            prompt,
+            attachments,
+        } => {
+            if delivery == Delivery::Queue {
+                bail!("Choose Send now or Steer for a queued message");
+            }
+            // A Stop (or Stop All) at any point after the user pressed Send
+            // cancels this delivery, which checks the count before it claims
+            // the message.
+            let epochs = pressed.context("the counts as the user acted")?;
+            #[cfg(test)]
+            action_pause::at(&id, "sampled").await;
+            // Before the delivery, which a drain may hold past this
+            // daemon's restart: the queue is released, as the delivery would
+            // release it, and the message, with any edit, waits as Queued,
+            // so the user's choice still goes after a restart. A Stop since
+            // the user pressed Send leaves the queue as the Stop left it
+            // (it raises the count under this lock), and sends nothing.
+            let stopped = {
+                let mut store = state.store.lock();
+                let checked = store.edit_to_send(&id, &request, prompt, attachments)?;
+                !state.agent.release_queue(&mut store, checked, epochs)?
+            };
+            let thread = state.store.lock().touch_thread(&id)?;
+            crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
+            if stopped {
+                queue::emit(core, &id)?;
+                return Ok(Value::Null);
+            }
+            #[cfg(test)]
+            action_pause::at(&id, "saved").await;
+            let delivered =
+                queue::advance_as(core, &id, Some(request), delivery, actor.for_user(), epochs);
+            acknowledge_delivery(core, &id, delivered).await?;
+            Value::Null
+        }
+        Action::Stop { id } => {
+            stop(core, &id).await?;
+            Value::Null
+        }
+        Action::StopAll { include_acting } => {
+            // Every target is marked and its queue paused first, so a stop
+            // that fails (an agent that has to be killed) cannot leave the
+            // threads after it running; failures are collected, not fatal.
+            let (threads, own, waiting) = {
+                let store = state.store.lock();
+                // Threads with a message waiting to start a turn, as one a
+                // drain holds: it starts when the drain ends
+                // (`queue::deliver`) or at the restart
+                // (`sleep::start_held`) unless Stop All holds it too.
+                // A message a delivery has claimed but not yet handed over
+                // (Sending) counts: its turn has not been admitted.
+                let mut waiting: std::collections::HashSet<String> = store
+                    .queued(None)?
+                    .into_iter()
+                    .filter(|message| {
+                        matches!(
+                            message.state,
+                            queue::QueueState::Queued | queue::QueueState::Sending
+                        )
+                    })
+                    .map(|message| message.thread_id)
+                    .collect();
+                // And threads with peer events or answers waiting, which a
+                // wake would start a turn for: one in flight, or one a drain
+                // holds for its end (`agent::wake_held`) or the restart.
+                let threads = store.threads()?;
+                for thread in &threads {
+                    if store.has_pending_peers(&thread.id)?
+                        || store.has_pending_answers(&thread.id)?
+                    {
+                        waiting.insert(thread.id.clone());
+                    }
+                }
+                (threads, store.host.clone(), waiting)
+            };
+            let chosen: Vec<String> = threads
+                .into_iter()
+                .filter(|thread| {
+                    thread.host == own
+                        && thread.placement != Placement::Retired
+                        && thread.moved_to.is_none()
+                        && (thread.delegate.not() || include_acting)
+                })
+                .filter_map(|thread| {
+                    let busy = thread.status.busy() || thread.active_turn;
+                    let ticking = thread.persistent.is_some() && !thread.queue_paused;
+                    // A dream's analyses are the memory agent's work
+                    // though no turn of its thread: pausing its queue
+                    // ends them (`memory_agent::takes_dreams`) and holds
+                    // the dream they lead to.
+                    let dreaming = thread.memory_agent && state.memory.analyzing();
+                    let held = !thread.queue_paused && waiting.contains(&thread.id);
+                    (busy || ticking || dreaming || held).then_some(thread.id)
+                })
+                .collect();
+            #[cfg(test)]
+            for id in &chosen {
+                action_pause::at(id, "chosen").await;
+            }
+            // Whether each target is busy is read again in the hold of the
+            // store's lock that pauses it: a turn that started since the
+            // threads were read (a delivery a drain held, released between
+            // the two) is stopped, not merely paused. A delivery marks its
+            // thread Running under this lock, and one after it is refused at
+            // the gate.
+            let targets: Vec<(String, bool)> = {
+                let mut store = state.store.lock();
+                let mut targets = Vec::with_capacity(chosen.len());
+                for id in chosen {
+                    let thread = store.thread(&id)?;
+                    let busy = thread.status.busy() || thread.active_turn;
+                    take_for_stop_all(state, &mut store, &id, busy)?;
+                    targets.push((id, busy));
+                }
+                targets
+            };
+            let mut stopped = 0usize;
+            let mut paused = 0usize;
+            let mut failures = Vec::new();
+            for (id, busy) in &targets {
+                if !*busy {
+                    paused += 1;
+                    let thread = state.store.lock().thread(id)?;
+                    crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
+                    continue;
+                }
+                let outcome: Result<()> = async {
+                    let _guard = state.agent.lock_delivery(id).await?;
+                    let was_stopped = state.agent.stop(core, id).await?;
+                    let status = state.store.lock().thread(id)?.status;
+                    if !was_stopped && (status.busy() || status == Status::Failed) {
+                        crate::agent::emit(
+                            core,
+                            id,
+                            RuntimeEvent::Status {
+                                status: Status::Idle,
+                                turn: false,
+                                failed_on: None,
+                            },
+                        );
+                    }
+                    Ok(())
+                }
+                .await;
+                match outcome {
+                    Ok(()) => stopped += 1,
+                    Err(error) => {
+                        // Killed rather than stopped: the thread is no longer
+                        // running either way, and Resume All recovers it.
+                        stopped += 1;
+                        failures.push(format!("{id}: {error:#}"));
+                    }
+                }
+            }
+            let mut totals = json!({"stopped": stopped, "paused": paused, "failures": failures});
+            if !matches!(actor, Actor::Peer(_)) {
+                crate::peers::fan_out(core, &Action::StopAll { include_acting }, &mut totals).await;
+            }
+            totals
+        }
+        Action::ResumeAll => {
+            // A persistent thread's armed tick is its recovery; a
+            // non-persistent turn that Stop All cut short gets the same
+            // recovery request the Resume button sends. One thread's
+            // failure keeps its markers and does not stop the others.
+            // Every target and its Stop count as the user pressed Resume All,
+            // read in one pass under the store's lock, where Stop raises the
+            // count, before any thread resumes: a Stop on any of them after
+            // the press, even one landing while an earlier thread resumes,
+            // wins over this Resume All.
+            let targets: Vec<_> = {
+                let store = state.store.lock();
+                let own = store.host.clone();
+                store
+                    .threads()?
+                    .into_iter()
+                    .filter(|thread| thread.host == own && thread.stopped_by_all)
+                    .map(|thread| {
+                        let epochs = state.agent.epochs(&thread.id);
+                        (thread, epochs)
+                    })
+                    .collect()
+            };
+            #[cfg(test)]
+            for (thread, _) in &targets {
+                action_pause::at(&thread.id, "sampled").await;
+            }
+            let mut resumed = 0usize;
+            let mut failures = Vec::new();
+            for (thread, epochs) in targets {
+                let id = thread.id.clone();
+                let outcome = resume_stopped(core, &thread, epochs, actor.for_user());
+                #[cfg(test)]
+                action_pause::at(&id, "resumed").await;
+                match outcome {
+                    Ok(true) => resumed += 1,
+                    Ok(false) => {}
+                    // Rejected before it changed anything (`resume_stopped`).
+                    Err(error) => failures.push(format!("{id}: {error:#}")),
+                }
+            }
+            let mut totals = json!({"resumed": resumed, "failures": failures});
+            if !matches!(actor, Actor::Peer(_)) {
+                crate::peers::fan_out(core, &Action::ResumeAll, &mut totals).await;
+            }
+            totals
+        }
+        Action::KillThread { id } => kill_thread(core, &id, false, None).await?,
+        Action::KillThreadAndTools { id } => kill_thread(core, &id, true, None).await?,
+        Action::KillRequest {
+            id,
+            kill,
+            tools,
+            at,
+        } => {
+            let age = chrono::Utc::now().timestamp_millis() - at;
+            if age > KILLS_RUN_FOR.num_milliseconds() {
+                bail!("kill expired: {kill} was made {}s ago", age / 1000);
+            }
+            if -age > KILLS_AHEAD.num_milliseconds() {
+                bail!(
+                    "kill from the future: {kill} was made {}s ahead of this daemon (clock skew)",
+                    -age / 1000
+                );
+            }
+            kill_thread(core, &id, tools, Some(&kill)).await?
+        }
+        Action::CancelTool { id, call } => {
+            state.agent.cancel_tool(&id, &call)?;
+            Value::Null
+        }
+        Action::Approve {
+            id,
+            request,
+            allow,
+            for_thread,
+            ..
+        } => {
+            if for_thread && allow {
+                if !matches!(actor, Actor::User | Actor::Peer(_)) {
+                    bail!("Only the user can allow a request for the rest of a thread");
+                }
+                let thread =
+                    state
+                        .agent
+                        .approve_for_thread(core, &id, &request, |store, rule| {
+                            store.set_allowed(&id, rule, true)
+                        })?;
+                crate::warps::emit_thread(core, &thread)?;
+            } else {
+                state.agent.approve(&request, allow)?;
+            }
+            Value::Null
+        }
+        Action::RevokeGrant { id, rule } => {
+            let thread = state.store.lock().set_allowed(&id, rule, false)?;
+            crate::warps::emit_thread(core, &thread)?;
+            json!(thread)
+        }
+    };
+    crate::badge::refresh(core);
+    Ok(result)
+}
+
+/// How long a `kill_request` receipt is kept, as an SQLite date modifier. A
+/// window gives up resending a kill after ten minutes.
+const KILLS_KEPT_FOR: &str = "-7 days";
+
+/// How old a `kill_request` may be and still run: inside `KILLS_KEPT_FOR`,
+/// so a repeat that runs nothing is never mistaken for a new kill.
+const KILLS_RUN_FOR: chrono::TimeDelta = chrono::TimeDelta::days(6);
+
+/// How far ahead of this daemon's clock a `kill_request` may be made: a
+/// window clock further ahead could keep a repeat young past its receipt.
+const KILLS_AHEAD: chrono::TimeDelta = chrono::TimeDelta::days(1);
+
+/// The user's Stop: pauses the thread's queue and ends its turn.
+async fn stop(core: &Core, id: &str) -> Result<()> {
+    admit_stop(core, &mut core.state.store.lock(), id)?;
+    end_turn(core, id).await
+}
+
+/// Stop's store-locked first step: the queue pauses, so nothing new starts,
+/// and the thread is marked stopped by the user.
+fn admit_stop(core: &Core, store: &mut crate::store::Store, id: &str) -> Result<()> {
+    // The user's own Stop supersedes a Stop All: Resume All is not
+    // the way back for this thread any more.
+    store.pause_queue(id)?;
+    let mut thread = store.thread(id)?;
+    thread.stopped_by_all = false;
+    thread.interrupted_by_all = false;
+    thread.stopped_by_user = true;
+    store.save_thread(&thread)?;
+    // A delivery waiting for workspace setup holds the delivery lock,
+    // and setup may take minutes. It gives up instead, leaving its
+    // message queued, so Stop does not wait for setup.
+    core.state.agent.request_stop(id);
+    Ok(())
+}
+
+/// Stop's second step, after `admit_stop`: ends the turn and settles the
+/// thread idle.
+async fn end_turn(core: &Core, id: &str) -> Result<()> {
+    let state = &core.state;
+    let _guard = state.agent.lock_delivery(id).await?;
+    state.store.lock().pause_queue(id)?;
+    let stopped = state.agent.stop(core, id).await?;
+    let status = state.store.lock().thread(id)?.status;
+    if !stopped && (status.busy() || status == Status::Failed) {
+        crate::agent::emit(
+            core,
+            id,
+            RuntimeEvent::Status {
+                status: Status::Idle,
+                turn: false,
+                failed_on: None,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Ends the wait of a thread the user retires while it waits on them, so
+/// the store accepts the retirement: it stops, and its open question is
+/// skipped. One store-locked step checks that the thread may retire, admits
+/// the stop and skips the question: a status the session records after it
+/// finds the queue paused, which settles the thread's requests as stopped
+/// (`Store::event`), and no question to record the thread waiting again.
+async fn end_wait(core: &Core, id: &str) -> Result<()> {
+    let skipped = {
+        let mut store = core.state.store.lock();
+        let thread = store.thread(id)?;
+        if thread.placement == Placement::Retired || thread.status != Status::Waiting {
+            return Ok(());
+        }
+        store.writable(id)?;
+        let family = store.family(id)?;
+        for member in store.threads()?.iter().filter(|t| family.contains(&t.id)) {
+            crate::delegation::keeps_pin(member, Placement::Retired, member.warp.as_deref())?;
+        }
+        store.may_retire(&thread)?;
+        admit_stop(core, &mut store, id)?;
+        let skipped = store.skip_pending_question(
+            id,
+            None,
+            crate::questions::SKIPPED_BY_RETIREMENT.into(),
+        )?;
+        skipped
+            .map(|item| -> Result<Value> {
+                let mut item = serde_json::to_value(item)?;
+                store.set_item_seq(&mut item)?;
+                Ok(item)
+            })
+            .transpose()?
+    };
+    if let Some(item) = skipped {
+        core.emit(
+            "river-pilot-event",
+            json!({"kind":"item","threadId":id,"item":item}),
+        )?;
+        crate::needs_human::emit(core)?;
+    }
+    end_turn(core, id).await
+}
+
+/// Kills thread `id`: Stop, the Stop shortcut, and Kill all end here.
+/// One store-locked step takes the thread: it moves the kill epoch, pauses
+/// the queue, marks the stop, and saves `killed` when Stop cut an active
+/// request short, `idle` otherwise. From then on nothing the old session
+/// sends records a status (`agent::record_event`) and no turn admitted
+/// before starts a session; the session is killed after. With `tools`,
+/// every process its tools started is killed too. No new session starts
+/// until the kill ends (`Agent::cleanup`): a Send meanwhile waits to
+/// start, and a peer event or answer that arrived meanwhile wakes the
+/// thread after it if the queue allows, whether the kill succeeded or
+/// not. Nothing resumes until the user sends or resumes.
+///
+/// A `kill` a window may send again (`Action::KillRequest`) runs once: the
+/// same step records its receipt first, and a repeat changes nothing and
+/// answers with the thread as it is.
+async fn kill_thread(core: &Core, id: &str, tools: bool, kill: Option<&str>) -> Result<Value> {
+    let Some(admitted) = admit_kill(core, id, kill)? else {
+        let store = core.state.store.lock();
+        return Ok(serde_json::to_value(store.view(&store.thread(id)?)?)?);
+    };
+    let killed = end_and_reap(core, id, tools, admitted).await;
+    if let Some(kill) = kill {
+        core.state.store.lock().conn.execute(
+            "UPDATE kill_receipts SET state=?3, error=?4 WHERE thread_id=?1 AND kill=?2",
+            rusqlite::params![
+                id,
+                kill,
+                if killed.is_ok() { "done" } else { "failed" },
+                killed.as_ref().err().map(|error| format!("{error:#}")),
+            ],
+        )?;
+    }
+    if let Err(error) = core.state.agent.wake_peer(core, id) {
+        crate::errors::internal(core, Some(id), "Waking the thread after its kill", &error);
+    }
+    killed
+}
+
+/// `kill_thread` after its admission, up to the wake: its `Cleanup` guard
+/// drops on every return.
+async fn end_and_reap(
+    core: &Core,
+    id: &str,
+    tools: bool,
+    admitted: Result<crate::agent::Cleanup<'_>>,
+) -> Result<Value> {
+    let state = &core.state;
+    #[cfg(test)]
+    BEFORE_KILL_SESSION.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    let session = state.agent.kill_session(id);
+    let cleanup = admitted?;
+    let killed = if tools {
+        state.agent.wait_killed(id, session).await?;
+        #[cfg(test)]
+        BEFORE_REAP.with(|hook| hook.borrow_mut().take().map_or(Ok(()), |hook| hook()))?;
+        river_pilot_harness::ops::kill_thread_processes(id)
+            .with_context(|| format!("Killing the tool processes of thread {id}"))?
+    } else {
+        0
+    };
+    drop(cleanup);
+    let thread = {
+        let store = state.store.lock();
+        store.view(&store.thread(id)?)?
+    };
+    crate::warps::emit_threads(core, std::slice::from_ref(&thread))?;
+    let (summary, detail) = if tools {
+        (
+            "Killed by user, with its tools",
+            json!({"tools": true, "processes": killed}),
+        )
+    } else {
+        ("Killed by user", json!({}))
+    };
+    state.store.lock().journal(id, "kill", summary, detail)?;
+    Ok(serde_json::to_value(thread)?)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once in a Kill, after its admission and before it kills the
+    /// session.
+    pub(crate) static BEFORE_KILL_SESSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+    /// Runs once in a Kill with tools, after its session ended and before it
+    /// reaps the thread's processes; its error fails the kill there.
+    pub(crate) static BEFORE_REAP: std::cell::RefCell<Option<FallibleHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) type FallibleHook = Box<dyn FnOnce() -> Result<()>>;
+
+/// Takes thread `id` for a kill in one store-locked step: records a
+/// window's `kill` receipt, then moves its kill epoch, stops it, returns the
+/// messages handed to its session to the queue, and saves its status. The
+/// kill's cleanup is marked under way until the returned guard drops.
+///
+/// The outer error refuses a repeat of a `kill` that failed or still runs;
+/// `None` is a repeat of one done, which changes nothing. Both come before
+/// the fence, so a repeat never stops anything.
+fn admit_kill<'a>(
+    core: &'a Core,
+    id: &str,
+    kill: Option<&str>,
+) -> Result<Option<Result<crate::agent::Cleanup<'a>>>> {
+    let state = &core.state;
+    let mut store = state.store.lock();
+    if let Some(kill) = kill
+        && !take_receipt(&mut store, id, kill)?
+    {
+        return Ok(None);
+    }
+    // Like Stop, a kill cancels a delivery waiting on setup and supersedes
+    // a Stop All, so Resume All does not restart this thread's queue.
+    state.agent.request_stop(id);
+    state.agent.fence(id);
+    let cleanup = state.agent.cleanup(id);
+    let stopped = (|| -> Result<()> {
+        store.pause_queue(id)?;
+        store.release_sending(id)?;
+        let mut thread = store.thread(id)?;
+        thread.stopped_by_all = false;
+        thread.interrupted_by_all = false;
+        thread.stopped_by_user = true;
+        thread.sleep = None;
+        store.save_thread(&thread)
+    })();
+    if let Err(error) = stopped {
+        return Ok(Some(Err(error)));
+    }
+    let interrupted = match store.requests(id, RequestState::Active) {
+        Ok(requests) => !requests.is_empty(),
+        Err(error) => return Ok(Some(Err(error))),
+    };
+    let emitted = crate::agent::emit_locked(
+        core,
+        store,
+        id,
+        RuntimeEvent::Status {
+            status: if interrupted {
+                Status::Killed
+            } else {
+                Status::Idle
+            },
+            turn: false,
+            failed_on: None,
+        },
+    );
+    Ok(Some(emitted.map(|()| cleanup)))
+}
+
+/// Records `kill` on thread `id` as pending. False for a repeat of one done,
+/// and an error for a repeat of one that failed or still runs.
+fn take_receipt(store: &mut crate::store::Store, id: &str, kill: &str) -> Result<bool> {
+    store.conn.execute(
+        "DELETE FROM kill_receipts WHERE at < strftime('%Y-%m-%dT%H:%M:%fZ','now',?1)",
+        [KILLS_KEPT_FOR],
+    )?;
+    let taken = store.conn.execute(
+        "INSERT INTO kill_receipts(thread_id,kill) VALUES(?1,?2) ON CONFLICT DO NOTHING",
+        [id, kill],
+    )?;
+    if taken == 0 {
+        let (outcome, error): (String, Option<String>) = store.conn.query_row(
+            "SELECT state,error FROM kill_receipts WHERE thread_id=?1 AND kill=?2",
+            [id, kill],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        match outcome.as_str() {
+            "done" => return Ok(false),
+            "failed" => bail!("{}", error.unwrap_or_default()),
+            _ => bail!("kill still in progress: {kill}"),
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn context_window_settings(
+    config: &crate::config::Config,
+    thread: &crate::model::Thread,
+    model: &str,
+    requested: Option<u64>,
+) -> Result<(u64, Option<u64>)> {
+    let current_model = if thread.model.is_empty() {
+        &config.default_model
+    } else {
+        &thread.model
+    };
+    if model == current_model
+        && thread.context_window.is_none()
+        && thread.window > 0
+        && requested == Some(thread.window)
+    {
+        return Ok((thread.window, None));
+    }
+    config.validate_context_window(model, requested)?;
+    Ok((0, requested))
+}
+
+/// Sets a thread's model in one hold of the store's lock: the action's
+/// record, the read of the thread it is checked against, and the patch.
+async fn set_model(core: &Core, actor: &Actor, action: Action) -> Result<Value> {
+    let record = json!({"kind": "action", "actor": actor, "action": action});
+    let Action::SetModel {
+        id,
+        model,
+        effort,
+        window,
+        context_window,
+    } = action
+    else {
+        bail!("set_model was given a {} action", action.name());
+    };
+    if model.trim().is_empty() {
+        bail!("Model must not be empty");
+    }
+    let config = core.state.config.lock().clone();
+    let model = core
+        .state
+        .catalog
+        .resolve(&config, &model)
+        .await?
+        .unwrap_or_else(|| model.trim().to_owned());
+    let requested = context_window.or((window > 0).then_some(window));
+    patch_thread_with(core, actor, &id, |store| {
+        let Some(thread) = store.find_thread(&id)? else {
+            bail!("Thread {id} no longer exists");
+        };
+        store.record(Some(&id), &record)?;
+        let (window, context_window) =
+            context_window_settings(&config, &thread, &model, requested)?;
+        // Only the user's own pick makes the model theirs; an agent's, or
+        // the memory agent's upgrade, makes it not (`user_model_at`).
+        let user_model_at = (actor.human() && !thread.memory_agent).then(crate::store::utc_now);
+        Ok(
+            json!({"model": model, "effort": effort, "window": window, "contextWindow": context_window, "userModelAt": user_model_at}),
+        )
+    })
+}
+
+fn patch_thread(core: &Core, actor: &Actor, id: &str, patch: Value) -> Result<Value> {
+    patch_thread_with(core, actor, id, |_| Ok(patch))
+}
+
+/// Patches thread `id` with what `patch` makes of the store, in the same
+/// hold of its lock that writes the patch.
+fn patch_thread_with(
+    core: &Core,
+    actor: &Actor,
+    id: &str,
+    patch: impl FnOnce(&mut crate::store::Store) -> Result<Value>,
+) -> Result<Value> {
+    let state = &core.state;
+    let order = crate::warps::ANNOUNCE.lock();
+    let (thread, deleted, changed, skipped, queues, moved) = {
+        let mut store = state.store.lock();
+        let mut patch = patch(&mut store)?;
+        patch["id"] = json!(id);
+        let moved = patch.get("placement").is_some();
+        let retiring =
+            patch["placement"] == "retired" && store.thread(id)?.placement != Placement::Retired;
+        let queues = if retiring {
+            let mut queues = store.queued_recipients(id)?;
+            queues.push(id.to_owned());
+            queues
+        } else {
+            Vec::new()
+        };
+        let thread = store.with_journal_actor(actor.journal_actor(), |store| store.patch(patch))?;
+        let mut skipped = Vec::new();
+        if retiring {
+            for member in store.family(id)? {
+                let item = crate::store::rows(
+                    &store.conn,
+                    "SELECT json_set(body,'$.seq',seq) FROM items INDEXED BY items_questions WHERE thread_id=?1 AND json_extract(body,'$.kind')='question' ORDER BY seq DESC LIMIT 1",
+                    [&member],
+                )?.pop();
+                if let Some(item) = item.filter(|item| item["request"]["skipReason"].is_string()) {
+                    skipped.push(item);
+                }
+            }
+        }
+        let deleted = store.delete_empty_retired(id)?;
+        let changed = if deleted.is_some() {
+            Vec::new()
+        } else if moved {
+            let mut changed = store.arrange(thread.placement)?;
+            for member in store.family(id)? {
+                if !changed.iter().any(|other| other.id == member) {
+                    changed.push(store.thread(&member)?);
+                }
+            }
+            changed
+        } else {
+            vec![thread.clone()]
+        };
+        (thread, deleted, changed, skipped, queues, moved)
+    };
+    if let Some(recipients) = &deleted {
+        emit_thread_deleted(core, id, recipients)?;
+    }
+    drop(order);
+    for item in &skipped {
+        core.emit(
+            "river-pilot-event",
+            json!({"kind":"item","threadId":item["threadId"],"item":item}),
+        )?;
+        state.agent.wake_recipients(
+            core,
+            item["threadId"]
+                .as_str()
+                .context("Skipped question has no thread ID")?,
+        )?;
+    }
+    if !skipped.is_empty() {
+        crate::needs_human::emit(core)?;
+    }
+    let thread = changed
+        .iter()
+        .find(|t| t.id == thread.id)
+        .cloned()
+        .unwrap_or(thread);
+    crate::warps::emit_threads(core, &changed)?;
+    if moved && thread.placement == Placement::Retired && deleted.is_none() {
+        crate::delegation::retired(core, id);
+        for thread_id in &queues {
+            queue::emit(core, thread_id)?;
+        }
+        state.agent.wake_recipients(core, id)?;
+    }
+    Ok(serde_json::to_value(thread)?)
+}
+
+/// Announces a deleted thread, then removes its archive folder in the
+/// background: the archive lock waits out a sweep or a full `events` scan,
+/// and a caller holds `ANNOUNCE`, which every status emit takes.
+fn emit_thread_deleted(core: &Core, id: &str, recipients: &[String]) -> Result<()> {
+    // A simulator only it booted or used is shut down, as for a thread that retires: an empty
+    // thread retired (deleted at once) or closed never reaches `delegation::retired`.
+    crate::simulator::lifecycle::threads_retired(core);
+    let remover = core.clone();
+    let thread = id.to_owned();
+    core.runtime().spawn_blocking(move || {
+        let archive = remover.state.archive.lock().forget_thread_archive(&thread);
+        if archive.exists()
+            && let Err(error) = fs_err::remove_dir_all(&archive)
+        {
+            crate::errors::internal(
+                &remover,
+                None,
+                "Removing a deleted thread's archive failed",
+                &error.into(),
+            );
+        }
+    });
+    {
+        let mut view = core.state.view.lock();
+        if view.selected.as_deref() == Some(id) {
+            view.selected = None;
+        }
+    }
+    emit_view(core)?;
+    core.emit(
+        "river-pilot-event",
+        json!({"kind":"threadDeleted","threadId":id}),
+    )?;
+    for recipient in recipients {
+        crate::delegation::emit_inbox(core, recipient);
+    }
+    Ok(())
+}
+
+pub fn emit_view(core: &Core) -> Result<()> {
+    let view = core.state.view.lock().clone();
+    core.emit("river-pilot-view", &view)?;
+    Ok(())
+}
+
+/// Normal immediate sends acknowledge backend delivery. Setup can begin
+/// while they wait for the delivery lock, so keep checking rather than
+/// choosing once at dispatch. During setup, acknowledge queue acceptance
+/// instead: dropping the JoinHandle leaves delivery running, with its result
+/// reported in the thread, without outlasting an attached client's deadline.
+async fn acknowledge_delivery(
+    core: &Core,
+    id: &str,
+    mut delivered: tokio::task::JoinHandle<Result<()>>,
+) -> Result<()> {
+    loop {
+        // A delivery a drain holds waits with its message queued, which is
+        // all a sender can be told until the drain ends.
+        if core.state.store.lock().thread(id)?.setup.is_some() || core.state.agent.draining() {
+            return Ok(());
+        }
+        tokio::select! {
+            result = &mut delivered => return result.context("Joining message delivery")?,
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+    }
+}
+
+pub async fn await_setup(core: &Core, id: &str) -> Result<Thread> {
+    let state = &core.state;
+    await_workspace(state.agent.delivery_wait, || state.store.lock().thread(id)).await
+}
+
+pub(crate) async fn await_workspace(
+    wait: std::time::Duration,
+    mut read: impl FnMut() -> Result<Thread>,
+) -> Result<Thread> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let thread = read()?;
+        match &thread.setup {
+            None => return Ok(thread),
+            Some(setup) if setup.state == SetupState::Failed => {
+                bail!(
+                    "Workspace setup failed: {}. Retry setup or bind a valid checkout before starting this request",
+                    setup.detail
+                )
+            }
+            Some(_) if tokio::time::Instant::now() >= deadline => {
+                bail!(
+                    "Workspace setup is still running after {} seconds",
+                    wait.as_secs()
+                )
+            }
+            Some(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
+        }
+    }
+}
+
+pub(crate) enum DeliveryOutcome {
+    Accepted,
+    ReportedFailure,
+    /// The thread was killed or stopped before its turn was admitted (its
+    /// gate refused it) or while waiting for workspace setup, or River Pilot began
+    /// shutting down before the request started; it stays queued.
+    Killed,
+}
+
+pub(crate) async fn send(
+    core: &Core,
+    message: &QueuedMessage,
+    epoch: u64,
+    stops: u64,
+) -> Result<DeliveryOutcome> {
+    let id = &message.thread_id;
+    let prompt = &message.prompt;
+    let attachments = &message.attachments;
+    let state = &core.state;
+    #[cfg(test)]
+    crate::agent::gate_hook::run(id, "send");
+    let prompt = {
+        let mut store = state.store.lock();
+        // The gate: the turn is admitted here, under the store's lock, only
+        // while no Stop or Kill has come since the delivery read its counts
+        // and the queue is not paused; otherwise the message goes back to
+        // the queue untouched.
+        let epochs = crate::agent::Epochs {
+            stops,
+            kills: epoch,
+        };
+        let admitted = state.agent.admit_turn(&store, id, epochs)?;
+        if admitted {
+            state.agent.count_admission(id);
+        }
+        if !admitted {
+            // A Kill since leaves the thread Killed, as it would have once
+            // this delivery had marked it Running and then seen the Kill.
+            let killed =
+                state.agent.kill_epoch(id) != epoch && store.thread(id)?.status != Status::Killed;
+            drop(store);
+            if killed {
+                crate::agent::emit(
+                    core,
+                    id,
+                    RuntimeEvent::Status {
+                        status: Status::Killed,
+                        turn: false,
+                        failed_on: None,
+                    },
+                );
+            }
+            return Ok(DeliveryOutcome::Killed);
+        }
+        let mut thread = store.thread(id)?;
+        thread.request_id = Some(message.id.clone());
+        thread.peer_only = false;
+        store.save_thread(&thread)?;
+        if thread.placement == Placement::Retired {
+            bail!("Restore this thread before starting a turn");
+        }
+        if prompt.trim().is_empty() && attachments.is_empty() {
+            bail!("Message must not be empty");
+        }
+        if thread.untitled && !prompt.trim().is_empty() {
+            let named = store.patch(json!({
+                "id": id,
+                "title": crate::model::title_from(prompt),
+            }))?;
+            let _ = core.emit(
+                "river-pilot-event",
+                crate::warps::thread_event(&store, &named)?,
+            );
+            crate::title::spawn(core.clone(), id.to_owned(), prompt.clone());
+        }
+        // A delegating thread's session is idle, waiting on its children:
+        // this turn runs it. Marked here, in the lock hold that admitted the
+        // turn, so a delivery a drain held marks it only once admitted.
+        if !thread.status.busy() || thread.status == Status::Delegating {
+            store.event(&json!({"threadId":id,"kind":"status","status":"running","turn":true}))?;
+            let _ = core.emit(
+                "river-pilot-event",
+                json!({"threadId":id,"kind":"status","status":"running"}),
+            );
+        }
+        crate::message::queued_prompt(&store, message)?
+    };
+    let turn = Turn {
+        id: message.id.clone(),
+        prompt,
+        skills: message.skills.clone(),
+        attachments: attachments.clone(),
+    };
+    let started = async {
+        if state.agent.kill_epoch(id) != epoch {
+            return Ok(false);
+        }
+        crate::workflow::retry_failed_setup(core, id)?;
+        // Setup that has finished wins over a Stop, as it does without one.
+        let thread = tokio::select! {
+            biased;
+            thread = await_setup(core, id) => thread?,
+            () = state.agent.stopped_since(id, stops) => return Ok(false),
+        };
+        let observing = core.clone();
+        let observed = id.to_owned();
+        core.runtime().spawn(async move {
+            crate::git::observe_head(&observing, &observed).await;
+        });
+        state.agent.cleaned(id).await;
+        if state.agent.kill_epoch(id) != epoch {
+            return Ok(false);
+        }
+        state.agent.send(core, &thread, turn, epoch)
+    }
+    .await;
+    if matches!(started, Ok(false)) {
+        // This delivery marked the thread Running before it saw the Kill or
+        // Stop; put back what that left.
+        let status = if state.agent.kill_epoch(id) != epoch {
+            Status::Killed
+        } else {
+            Status::Idle
+        };
+        if state.store.lock().thread(id)?.status.busy() {
+            crate::agent::emit(
+                core,
+                id,
+                RuntimeEvent::Status {
+                    status,
+                    turn: false,
+                    failed_on: None,
+                },
+            );
+        }
+        return Ok(DeliveryOutcome::Killed);
+    }
+    if started.is_err() && state.agent.shutting_down() {
+        return Ok(DeliveryOutcome::Killed);
+    }
+    if let Err(error) = &started {
+        state
+            .store
+            .lock()
+            .request_delivery_failed(id, &message.id, &format!("{error:#}"))?;
+        state.agent.kill(id);
+        crate::agent::emit(
+            core,
+            id,
+            RuntimeEvent::Item {
+                item: Item {
+                    id: format!("start-{}", uuid::Uuid::new_v4()),
+                    thread_id: id.clone(),
+                    kind: ItemKind::Error,
+                    text: format!("{error:#}"),
+                    state: ItemState::Complete,
+                    request: None,
+                    tool: None,
+                    at: None,
+                    done_at: None,
+                    attachments: Vec::new(),
+                    answer_to: None,
+                    message: None,
+                    from: None,
+                    interrupted_at: None,
+                    display: Default::default(),
+                    notification: false,
+                    answers: None,
+                    needs: Vec::new(),
+                    reply: false,
+                    scheduled: false,
+                    to: None,
+                    peer: None,
+                }
+                .into(),
+            },
+        );
+        crate::agent::emit(
+            core,
+            id,
+            RuntimeEvent::Status {
+                status: Status::Failed,
+                turn: false,
+                failed_on: None,
+            },
+        );
+        return Ok(DeliveryOutcome::ReportedFailure);
+    }
+    Ok(DeliveryOutcome::Accepted)
+}
+
+pub(crate) fn user_item(message: &QueuedMessage, at: String) -> Item {
+    Item {
+        id: message.id.clone(),
+        thread_id: message.thread_id.clone(),
+        kind: ItemKind::User,
+        text: message.prompt.clone(),
+        state: ItemState::Complete,
+        attachments: message.attachments.clone(),
+        answer_to: message.answer_to.clone(),
+        message: message.message.clone(),
+        request: None,
+        tool: None,
+        at: Some(at),
+        done_at: None,
+        from: message.from.clone(),
+        interrupted_at: message.interrupted_at.clone(),
+        display: Default::default(),
+        notification: false,
+        answers: None,
+        needs: Vec::new(),
+        reply: false,
+        scheduled: message.scheduled,
+        to: None,
+        peer: None,
+    }
+}
+
+/// Brings back one thread Stop All stopped, the way Resume Stopped Threads
+/// does: unpause its queue, re-arm a persistent thread's tick, and send a
+/// recovery request for a turn Stop All cut short.
+/// Takes thread `id` for Stop All, in the caller's hold of the store's lock,
+/// whatever made it a target (a turn, a message waiting or held, a tick, a
+/// dream): its Stop count rises with its pause, as one step, so a delivery
+/// that read the count before (a held message's, a restart notice's, a
+/// tick's) leaves its message queued. Then it is marked as Stop All's. Stop
+/// All pauses a queue no other way.
+fn take_for_stop_all(
+    state: &crate::app::State,
+    store: &mut crate::store::Store,
+    id: &str,
+    busy: bool,
+) -> Result<()> {
+    state.agent.request_stop(id);
+    store.pause_queue(id)?;
+    let mut thread = store.thread(id)?;
+    thread.stopped_by_all = true;
+    thread.interrupted_by_all = busy;
+    thread.stopped_by_user = false;
+    store.save_thread(&thread)?;
+    store.journal(id, "stop_all", "Stopped by Stop All Threads", json!({}))?;
+    Ok(())
+}
+
+/// Resumes `thread`, which Stop All stopped, given its Stop count `epochs`
+/// as the user pressed Resume (or Resume All). A Stop after the press wins:
+/// one before this releases the queue (Stop raises the count under the
+/// store's lock) leaves the thread as that Stop left it, and this returns
+/// false; one after cancels what this delivers.
+/// What River Pilot tells a thread whose peer-only turn Stop All cut short, as
+/// Resume resumes it.
+pub(crate) const STOP_ALL_RESUMED: &str = "Stop All Threads cut your last turn short, and Resume has resumed you. What you were working on is above: continue where you left off.";
+
+fn resume_stopped(
+    core: &Core,
+    thread: &crate::model::Thread,
+    epochs: crate::agent::Epochs,
+    by_user: bool,
+) -> Result<bool> {
+    let state = &core.state;
+    let id = thread.id.clone();
+    // Everything Resume does to the store happens in one hold of its lock,
+    // after every check that could reject it: the checks, the release, the
+    // marks, and, for a turn Stop All cut short, its recovery recorded and
+    // queued. So a Resume one of the checks rejects changes nothing, and
+    // nothing can start on the thread between the release and the recovery
+    // (a steer, a peer wake) and make the recovery fail after the release.
+    let mut resumed_peers = None;
+    let recovery = {
+        let mut store = state.store.lock();
+        // The thread as it is now, not as Resume All sampled it: a
+        // retirement since, say, has cleared its persistence.
+        let current = store.thread(&id)?;
+        let persistent = current.persistent.is_some();
+        let interrupted = current.interrupted_by_all || crate::sleep::interrupted(&current);
+        // A turn its peer events alone started (a captain reading its
+        // workers' reports) has no request to recover: it starts again as
+        // it began, persistent or not.
+        let peer_only = interrupted && store.peer_only_interruption(&current)?;
+        let checked = store.check_resume(&current, interrupted && !persistent)?;
+        if peer_only {
+            store.check_peer_resume(&current)?;
+        }
+        if !state.agent.release_queue(&mut store, checked, epochs)? {
+            return Ok(false);
+        }
+        let mut current = store.thread(&id)?;
+        current.stopped_by_all = false;
+        current.interrupted_by_all = false;
+        if persistent {
+            store.arm_tick(&mut current)?;
+        }
+        store.save_thread(&current)?;
+        if peer_only {
+            // The events it was reading are in its history (`take_peers`
+            // recorded them as it handed them over); one more, from River Pilot,
+            // wakes it to finish what it was doing, as a peer-only turn.
+            if current.status != Status::Idle {
+                store.event(&json!({"threadId":id,"kind":"status","status":"idle"}))?;
+            }
+            resumed_peers = Some(store.post_peer(
+                &id,
+                crate::errors::SENDER,
+                None,
+                crate::delegation::PeerKind::Message,
+                STOP_ALL_RESUMED,
+            )?);
+            None
+        } else if interrupted && !persistent {
+            store.mark_interrupted_for_recovery(&id)?;
+            let (message, mut alerts) =
+                store.enqueue_resume(&id, uuid::Uuid::new_v4().to_string())?;
+            // One already being sent, or delivered, is that recovery.
+            let underway = message.state == queue::QueueState::Sending
+                || store.queued_message(&id, &message.id).is_err();
+            for item in &mut alerts {
+                store.set_item_seq(item)?;
+            }
+            Some((message.id, underway, alerts))
+        } else {
+            None
+        }
+    };
+    #[cfg(test)]
+    action_pause::run_hook(&id, "released");
+    if let Some((request, underway, alerts)) = recovery {
+        for item in alerts {
+            core.emit(
+                "river-pilot-event",
+                json!({"kind":"item","threadId":id,"item":item}),
+            )?;
+        }
+        queue::emit(core, &id)?;
+        if !underway {
+            queue::advance_as(core, &id, Some(request), Delivery::Now, by_user, epochs);
+        }
+    } else {
+        if let Some(event) = &resumed_peers {
+            crate::delegation::emit_peers(core, &id, std::slice::from_ref(event));
+        }
+        queue::advance_as(core, &id, None, Delivery::Queue, by_user, epochs);
+        // Peer events that arrived while paused keep a
+        // persistent thread from arming a tick; they start
+        // its turn instead. The Resume is done by now (its marks released,
+        // its note posted, its queue advanced), so a wake that fails is not
+        // its rejection: one whose session cannot start settles the thread
+        // itself (Failed, its error in the transcript, its callers and
+        // watchers told), and any other failure goes to the thread's agent,
+        // as after a kill.
+        if let Err(error) = state.agent.wake_peer(core, &id) {
+            crate::errors::internal(core, Some(&id), "Waking the resumed thread", &error);
+        }
+        let current = state.store.lock().thread(&id)?;
+        crate::warps::emit_threads(core, std::slice::from_ref(&current))?;
+    }
+    Ok(true)
+}
+
+/// Test-only pauses in Send now and Resume All, at named points for one
+/// thread, so a test can act (a Stop, a Stop All) exactly there.
+#[cfg(test)]
+pub(crate) mod action_pause {
+    use std::sync::Mutex;
+
+    use tokio::sync::oneshot;
+
+    type Pause = (
+        String,
+        &'static str,
+        oneshot::Sender<()>,
+        oneshot::Receiver<()>,
+    );
+
+    static PAUSES: Mutex<Vec<Pause>> = Mutex::new(Vec::new());
+
+    type Hook = (String, &'static str, Box<dyn FnOnce() + Send>);
+
+    static HOOKS: Mutex<Vec<Hook>> = Mutex::new(Vec::new());
+
+    /// Runs `hook` once, where a synchronous step on `thread` reaches `point`.
+    pub(crate) fn install_hook(thread: &str, point: &'static str, hook: Box<dyn FnOnce() + Send>) {
+        HOOKS.lock().unwrap().push((thread.to_owned(), point, hook));
+    }
+
+    pub(crate) fn run_hook(thread: &str, point: &'static str) {
+        let hook = {
+            let mut hooks = HOOKS.lock().unwrap();
+            hooks
+                .iter()
+                .position(|(at, named, _)| at == thread && *named == point)
+                .map(|index| hooks.remove(index).2)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Pauses the action on `thread` at `point`: the first receiver resolves
+    /// when it gets there, and it goes on once the sender is used.
+    pub(crate) fn install(
+        thread: &str,
+        point: &'static str,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, at) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        PAUSES
+            .lock()
+            .unwrap()
+            .push((thread.to_owned(), point, reached, held));
+        (at, release)
+    }
+
+    pub(crate) async fn at(thread: &str, point: &'static str) {
+        let pause = {
+            let mut pauses = PAUSES.lock().unwrap();
+            pauses
+                .iter()
+                .position(|(id, at, _, _)| id == thread && *at == point)
+                .map(|index| pauses.remove(index))
+        };
+        if let Some((_, _, reached, held)) = pause {
+            let _ = reached.send(());
+            let _ = held.await;
+        }
+    }
+}

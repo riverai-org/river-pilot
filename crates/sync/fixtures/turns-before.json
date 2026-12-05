@@ -1,0 +1,84 @@
+{
+  "asOf": 480,
+  "before": 137,
+  "entries": [
+    {
+      "key": "[\"11111111-1111-4111-8111-111111111111\",145]",
+      "row": {
+        "body": {
+          "entries": [
+            {
+              "at": "2026-11-15T06:00:00.000Z",
+              "id": "prompt-2",
+              "kind": "user",
+              "message": {
+                "type": "text"
+              },
+              "seq": 145,
+              "state": "complete",
+              "text": "Prompt 2"
+            },
+            {
+              "endAt": "2026-11-15T06:00:00.000Z",
+              "events": 63,
+              "id": "call-2-0",
+              "kind": "work",
+              "lastTool": "bash",
+              "seq": 146,
+              "startAt": "2026-11-15T06:00:00.000Z",
+              "through": 208,
+              "unfinished": 0
+            }
+          ]
+        },
+        "items": 64,
+        "seq": 145,
+        "shown": 1,
+        "thread_id": "11111111-1111-4111-8111-111111111111",
+        "through": 208
+      },
+      "seq": 480,
+      "tbl": "turns"
+    },
+    {
+      "key": "[\"11111111-1111-4111-8111-111111111111\",137]",
+      "row": {
+        "body": {
+          "entries": [
+            {
+              "endAt": "2026-11-15T06:00:00.000Z",
+              "events": 7,
+              "id": "call-1-63",
+              "kind": "work",
+              "lastTool": "bash",
+              "seq": 137,
+              "startAt": "2026-11-15T06:00:00.000Z",
+              "through": 143,
+              "unfinished": 0
+            },
+            {
+              "at": "2026-11-15T06:00:00.000Z",
+              "completedSeq": 144,
+              "id": "reply-1",
+              "kind": "assistant",
+              "reply": true,
+              "seq": 144,
+              "state": "complete",
+              "text": "A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply longer than a row carries. A reply l",
+              "textBytes": 4200
+            }
+          ]
+        },
+        "items": 8,
+        "seq": 137,
+        "shown": 1,
+        "thread_id": "11111111-1111-4111-8111-111111111111",
+        "through": 144
+      },
+      "seq": 480,
+      "tbl": "turns"
+    }
+  ],
+  "generation": "5a3d4c8e-b1f2-4d9e-8c7b-6a5f7b2c9e40",
+  "rest": []
+}

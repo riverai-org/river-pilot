@@ -1,0 +1,41 @@
+{
+  "plan": {
+    "id": "5b0c8f3e-7a51-4c1d-9d0b-2f6f0e4a9c11",
+    "threadId": "e7ebc0d2-8123-4d22-ba93-555619299145",
+    "kind": "plan",
+    "state": "active",
+    "title": "Explain the extrema search",
+    "summary": "Read the search, check it against the tests, then write it up.",
+    "text": "# Explain the extrema search\n\nRead the search, check it against the tests, then write it up.\n",
+    "revision": 2,
+    "at": "2026-11-17T07:57:10.000Z",
+    "todos": [
+      {
+        "id": "1",
+        "content": "Read extrema() and height()",
+        "status": "completed"
+      },
+      {
+        "id": "2",
+        "content": "Check it against the tests",
+        "status": "in_progress"
+      },
+      {
+        "id": "3",
+        "content": "Write the explanation",
+        "status": "pending"
+      }
+    ]
+  },
+  "files": [
+    "README.md",
+    "package.json",
+    "bin/tides.js",
+    "src/format.js",
+    "src/stations.js",
+    "src/tides.js",
+    "test/format.test.js",
+    "test/stations.test.js",
+    "test/tides.test.js"
+  ]
+}

@@ -1,0 +1,279 @@
+import assert from 'node:assert/strict';
+import { browser, $, $$ } from '@wdio/globals';
+import { before, describe, it } from 'mocha';
+
+async function snapshot() {
+  const response = await browser.executeAsync((done) => {
+    window.__TAURI__.core.invoke('snapshot').then(
+      (result) => done({ result }),
+      (error) => done({ error: String(error) }),
+    );
+  });
+  if (response.error) throw new Error(response.error);
+  return response.result;
+}
+
+const search = () => $('[aria-label="Model search"]');
+const threadSettings = (thread) => ({
+  model: thread.model,
+  effort: thread.effort,
+  contextWindow: thread.contextWindow,
+});
+
+describe('Model selection confirmation', () => {
+  before(async () => {
+    await $('.status-bar').waitForExist();
+    await browser.keys(['Meta', 'n']);
+    // The window with no thread open has a message box too, so wait for the thread itself.
+    await $('.composer:not(.new-thread-bar) [aria-label="Message"]').waitForDisplayed();
+  });
+
+  it('caches choices across openings while a slow first load gives immediate feedback', async () => {
+    await browser.execute(() => {
+      const fetch = window.fetch;
+      const backendUrl = window.__TAURI_INTERNALS__.convertFileSrc('backend', 'ipc');
+      window.modelRequests = 0;
+      window.restoreModelFetch = () => {
+        window.fetch = fetch;
+      };
+      const gate = new Promise((resolve) => {
+        window.releaseModels = resolve;
+      });
+      window.fetch = async (url, options) => {
+        if (url === backendUrl && JSON.parse(options.body).method === 'models') {
+          window.modelRequests += 1;
+          await gate;
+        }
+        return fetch(url, options);
+      };
+    });
+    try {
+      await $('[aria-label="Model"]').click();
+      await search().waitForDisplayed();
+      await browser.waitUntil(async () =>
+        (await $('.palette [role="status"]').getText()).includes('Loading models'),
+      );
+      await browser.keys('Escape');
+      await $('.palette').waitForExist({ reverse: true });
+      await $('[aria-label="Model"]').click();
+      await search().waitForDisplayed();
+      assert.equal(await browser.execute(() => window.modelRequests), 1);
+      await browser.execute(() => window.releaseModels());
+      await browser.waitUntil(async () => (await $$('.palette [role="option"]')).length >= 2);
+      const choices = (await $$('.palette [role="option"]')).length;
+      for (let index = 0; index < 3; index++) {
+        await browser.keys('Escape');
+        await $('.palette').waitForExist({ reverse: true });
+        await $('[aria-label="Model"]').click();
+        await search().waitForDisplayed();
+        assert.equal((await $$('.palette [role="option"]')).length, choices);
+        assert.equal(await browser.execute(() => window.modelRequests), 1);
+      }
+      await browser.keys('Escape');
+      await $('.palette').waitForExist({ reverse: true });
+    } finally {
+      await browser.execute(() => {
+        window.releaseModels();
+        window.restoreModelFetch();
+        delete window.restoreModelFetch;
+        delete window.releaseModels;
+        delete window.modelRequests;
+      });
+    }
+  });
+
+  it('keeps settings stable while browsing and commits only through Apply', async () => {
+    const initial = (await snapshot()).threads[0];
+    await $('[aria-label="Model"]').click();
+    await search().waitForDisplayed();
+    await browser.waitUntil(async () => (await $$('.palette [role="option"]')).length >= 2);
+    await $('[aria-label="Reasoning effort"]').$('button=low').click();
+    await $('[aria-label="Context window"]').$('button*=400K').click();
+    await search().setValue('mini');
+    // A search result shows the id its provider serves, beside its provider's name.
+    const row = $('.palette').$('strong=gpt-5.5-mini');
+    await row.click();
+    assert.equal(await $('.palette').isDisplayed(), true);
+    assert.equal(
+      await $('[aria-label="Reasoning effort"]').$('button=low').getAttribute('aria-checked'),
+      'true',
+    );
+    assert.equal(
+      await $('[aria-label="Context window"]').$('button*=Default ·').getAttribute('aria-checked'),
+      'true',
+    );
+    assert.deepEqual(threadSettings((await snapshot()).threads[0]), threadSettings(initial));
+    await $('.palette-actions').$('button=Apply').click();
+    await $('.palette').waitForExist({ reverse: true });
+    assert.deepEqual(threadSettings((await snapshot()).threads[0]), {
+      model: 'openai/gpt-5.5-mini',
+      effort: 'low',
+      contextWindow: null,
+    });
+    await browser.waitUntil(() => $('[aria-label="Message"]').isFocused());
+  });
+
+  for (const key of ['/', 'Escape']) {
+    it(`reports a delayed Apply failure after global ${key} closes the picker`, async () => {
+      const initial = threadSettings((await snapshot()).threads[0]);
+      await $('[aria-label="Model"]').click();
+      await search().waitForDisplayed();
+      await browser.execute(() => {
+        const fetch = window.fetch;
+        const actionUrl = window.__TAURI_INTERNALS__.convertFileSrc('act', 'ipc');
+        window.restoreModelInvoke = () => {
+          window.fetch = fetch;
+        };
+        window.fetch = (url, options) => {
+          if (url === actionUrl && JSON.parse(options.body).action?.action === 'set_model') {
+            return new Promise((resolve) => {
+              window.failModelApply = () =>
+                resolve(
+                  new window.Response(JSON.stringify('Model update connection lost'), {
+                    headers: { 'Content-Type': 'application/json', 'Tauri-Response': 'error' },
+                  }),
+                );
+            });
+          }
+          return fetch(url, options);
+        };
+      });
+      try {
+        await $('.palette-actions').$('button=Apply').click();
+        await $('.palette[aria-busy="true"]').waitForExist();
+        await browser.execute((key) => {
+          document.body.dispatchEvent(
+            new window.KeyboardEvent('keydown', {
+              key,
+              code: key === '/' ? 'Slash' : 'Escape',
+              metaKey: key === '/',
+              bubbles: true,
+            }),
+          );
+        }, key);
+        await $('.palette').waitForExist({ reverse: true });
+        const loggedBefore = await browser.execute(() => (window.__riverPilotDebugLog ?? []).length);
+        await browser.execute(() => window.failModelApply());
+        await browser.waitUntil(async () =>
+          browser.execute(
+            (from) =>
+              (window.__riverPilotDebugLog ?? [])
+                .slice(from)
+                .some((entry) =>
+                  /Could not apply model selection.*Model update connection lost/s.test(entry),
+                ),
+            loggedBefore,
+          ),
+        );
+        assert.equal(await $('[aria-label="Reported error"]').isExisting(), false);
+        assert.deepEqual(threadSettings((await snapshot()).threads[0]), initial);
+      } finally {
+        await browser.execute(() => {
+          window.restoreModelInvoke();
+          delete window.restoreModelInvoke;
+          delete window.failModelApply;
+        });
+      }
+    });
+  }
+
+  it('persists hover stars and cycles only favorites with Command-Shift-slash', async () => {
+    const initial = threadSettings((await snapshot()).threads[0]);
+    await browser.keys(['Meta', 'Shift', '?']);
+    assert.deepEqual(threadSettings((await snapshot()).threads[0]), initial);
+    await $('[aria-label="Model"]').click();
+    await search().waitForDisplayed();
+    const star = (id) => $(`[aria-label="Favorite ${id}"]`);
+    const opacity = (id) =>
+      browser.execute(
+        (id) =>
+          window.getComputedStyle(document.querySelector(`[aria-label="Favorite ${id}"]`)).opacity,
+        id,
+      );
+    assert.equal(await opacity('openai/gpt-5.5'), '0');
+    // The test WebView stays behind other windows. Exercise its actual hover rule
+    // through an equivalent pseudo-state.
+    await browser.execute(() => {
+      for (const sheet of document.styleSheets) {
+        for (const rule of [...sheet.cssRules]) {
+          if (rule.selectorText?.includes('li:hover .model-favorite')) {
+            sheet.insertRule(
+              rule.cssText.replaceAll(':hover', '.test-hover'),
+              sheet.cssRules.length,
+            );
+          }
+        }
+      }
+      document
+        .querySelector('[aria-label="Favorite openai/gpt-5.5"]')
+        .closest('li')
+        .classList.add('test-hover');
+    });
+    assert.equal(await opacity('openai/gpt-5.5'), '1');
+    await star('openai/gpt-5.5').click();
+    await browser.execute(() =>
+      document.querySelector('.test-hover')?.classList.remove('test-hover'),
+    );
+    assert.equal(await opacity('openai/gpt-5.5'), '1');
+    assert.deepEqual(threadSettings((await snapshot()).threads[0]), initial);
+    await star('openai/gpt-5.5-mini').click();
+    assert.equal(await $('.palette-group').getText(), 'Favorites');
+    assert.deepEqual(
+      await browser.execute(() =>
+        [...document.querySelectorAll('.palette [role="option"] strong')]
+          .slice(0, 2)
+          .map((el) => el.textContent),
+      ),
+      // Each favorite shows the id its provider serves, beside the provider's name.
+      ['gpt-5.5', 'gpt-5.5-mini'],
+    );
+    await browser.keys('Escape');
+    await $('.palette').waitForExist({ reverse: true });
+    await browser.refresh();
+    await $('.status-bar').waitForExist();
+    await $('[aria-label="Model"]').click();
+    await search().waitForDisplayed();
+    assert.equal(await star('openai/gpt-5.5').getAttribute('aria-pressed'), 'true');
+    assert.equal(await star('openai/gpt-5.5-mini').getAttribute('aria-pressed'), 'true');
+    await browser.keys('Escape');
+    await $('.palette').waitForExist({ reverse: true });
+    for (const model of ['openai/gpt-5.5', 'openai/gpt-5.5-mini', 'openai/gpt-5.5']) {
+      await browser.keys(['Meta', 'Shift', '?']);
+      await browser.waitUntil(async () => (await snapshot()).threads[0].model === model);
+    }
+    // The driver sends the shifted "?"; macOS reports the same keystroke as "/".
+    await browser.execute(() => {
+      document.body.dispatchEvent(
+        new window.KeyboardEvent('keydown', {
+          key: '/',
+          code: 'Slash',
+          metaKey: true,
+          shiftKey: true,
+          bubbles: true,
+        }),
+      );
+    });
+    await browser.waitUntil(
+      async () => (await snapshot()).threads[0].model === 'openai/gpt-5.5-mini',
+    );
+    await $('[aria-label="Model"]').click();
+    await search().waitForDisplayed();
+    await star('openai/gpt-5.5').click();
+    await star('openai/gpt-5.5-mini').click();
+    await browser.keys('Escape');
+    await $('.palette').waitForExist({ reverse: true });
+    await browser.keys(['Meta', 'Shift', '?']);
+    assert.equal((await snapshot()).threads[0].model, 'openai/gpt-5.5-mini');
+  });
+
+  it('cancels edits from a focused settings control without changing the thread', async () => {
+    const initial = threadSettings((await snapshot()).threads[0]);
+    await $('[aria-label="Model"]').click();
+    await search().waitForDisplayed();
+    await search().setValue('gpt-5.5');
+    await $('[aria-label="Reasoning effort"]').$('button=high').click();
+    await browser.keys('Escape');
+    await $('.palette').waitForExist({ reverse: true });
+    assert.deepEqual(threadSettings((await snapshot()).threads[0]), initial);
+  });
+});

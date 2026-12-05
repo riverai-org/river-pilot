@@ -1,0 +1,109 @@
+River Pilot
+Copyright 2026 River AI Inc.
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It depends on third-party software distributed under its own licenses,
+including the MIT, MIT-0, Apache-2.0, BSD, ISC, Unicode-3.0, Zlib,
+BSL-1.0, CDLA-Permissive-2.0, CC0-1.0, Unlicense and MPL-2.0 licenses for Rust
+crates, and the MIT, ISC, BSD, Apache-2.0, Unlicense, MPL-2.0 OR Apache-2.0
+(DOMPurify) and EPL-2.0 (elkjs, a dependency of Mermaid) licenses for
+JavaScript packages, the Apache-2.0 (swift-markdown) and BSD-2-Clause
+and MIT (swift-cmark) licenses for the iPhone app's Swift packages, and the
+Apache-2.0, BSD-2-Clause, BSD-3-Clause, MIT and MPL-2.0 licenses for the
+Android app's libraries.
+The desktop app's, the Linux daemon's and the phone apps' builds carry the
+licenses and notices of the crates and packages they bundle in
+THIRD-PARTY-NOTICES.txt, which the apps show in their Settings; `deny.toml`
+lists the licenses Rust dependencies may use.
+
+The Android app's New message and Threads icons
+(apps/android/app/src/main/res/drawable/ic_new_message.xml and
+ic_threads.xml) are Lucide's `square-pen` and `messages-square`
+(https://lucide.dev), Copyright (c) 2026 Lucide Icons and Contributors,
+licensed under the ISC License; the app carries Lucide's license as
+assets/licenses/lucide.txt.
+
+The iOS simulator support in crates/core/src/simulator includes code
+ported from idb (https://github.com/facebook/idb), Copyright (c) Meta
+Platforms, Inc. and affiliates, licensed under the MIT License: the parts
+of hid.rs, macos/screen.rs and macos/xpc.rs marked as SPDX snippets.
+macos/mod.rs calls CoreSimulator by the selector names idb's class-dumped
+headers record. idb's license:
+
+  MIT License
+
+  Copyright (c) Meta Platforms, Inc. and affiliates.
+
+  Permission is hereby granted, free of charge, to any person obtaining a
+  copy of this software and associated documentation files (the
+  "Software"), to deal in the Software without restriction, including
+  without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to permit
+  persons to whom the Software is furnished to do so, subject to the
+  following conditions:
+
+  The above copyright notice and this permission notice shall be included
+  in all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+  OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+  NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+  USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+apps/desktop/patches/mermaid@12.1.0.patch modifies Mermaid
+(https://github.com/mermaid-js/mermaid), Copyright (c) 2014 - 2022 Knut
+Sveidqvist, licensed under the MIT License.
+
+Provider logos. Settings shows each provider's logo beside its name, only to
+say which provider an entry is; each logo is its owner's trademark, and
+showing it implies no affiliation with or endorsement by its owner. They are
+drawn in one colour, the text's, and their sources are recorded beside each
+in crates/core/presets/:
+- OpenAI's (also shown for ChatGPT), xAI's, Together AI's and Cerebras's come
+  from Lobe Icons (https://github.com/lobehub/lobe-icons), under the MIT
+  License below.
+- Anthropic's, Claude's, DeepSeek's, Google's, LM Studio's, Meta's,
+  Ollama's and OpenRouter's come from Simple Icons
+  (https://simpleicons.org), under CC0-1.0.
+- Groq's and Fireworks AI's come from their owners' own websites, and the
+  logo of River Pilot's publisher, for its hosted sign-in, from its own. None of
+  them is licensed here (LICENSES/LicenseRef-Provider-Mark.txt).
+Import sessions shows Claude's mark beside a Claude Code session and OpenAI's
+beside a Codex one, only to say which tool a session came from: the same
+marks, from the same sources, in one colour
+(apps/desktop/src/ToolMark.tsx).
+
+Platform logos. The README download buttons (docs/assets/download-*.svg)
+include single-colour marks for macOS (`apple`), Linux (`linux`), and Windows
+(`windows11`, v11.15.0) from Simple Icons (https://simpleicons.org), under
+CC0-1.0. Platform logos are trademarks of their respective owners, used to
+indicate platform compatibility.
+
+Lobe Icons' license:
+
+  MIT License
+
+  Copyright (c) 2023 LobeHub
+
+  Permission is hereby granted, free of charge, to any person obtaining a
+  copy of this software and associated documentation files (the
+  "Software"), to deal in the Software without restriction, including
+  without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to permit
+  persons to whom the Software is furnished to do so, subject to the
+  following conditions:
+
+  The above copyright notice and this permission notice shall be included
+  in all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+  OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+  MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+  NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+  DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+  OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+  USE OR OTHER DEALINGS IN THE SOFTWARE.

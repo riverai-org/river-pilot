@@ -1,0 +1,75 @@
+[package]
+name = "river-pilot-daemon"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Headless River Pilot for a Linux server: river-pilot-core as one of the user's hosts"
+
+[lib]
+name = "river_pilot_daemon"
+
+[[bin]]
+name = "river-pilot-daemon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+fs-err = { version = "3", features = ["tokio"] }
+indicatif = "0.18.6"
+parking_lot = "0.12"
+ratatui = "0.30"
+river-pilot-core = { path = "../core" }
+river-pilot-harness = { path = "../harness" }
+river-pilot-installer = { path = "../installer" }
+river-pilot-net = { path = "../net" }
+rustls-provider = { path = "../rustls-provider" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["full"] }
+toml = "1.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-width = "0.2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["event", "fs", "process", "stdio", "termios"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+aws-lc-rs = "1"
+base64 = "0.23"
+futures-util = "0.3"
+river-pilot-harness = { path = "../harness", features = ["testing"] }
+river-pilot-phone-client = { path = "../phone-client" }
+river-pilot-process = { path = "../process", features = ["test-hooks"] }
+river-pilot-relay-protocol = { path = "../relay-protocol" }
+# The features rustls-provider gives it: no more, so the workspace builds one
+# rustls for every crate.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-webpki = "0.103"
+tempfile = "3"
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+url = "2"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs", "process", "pty", "thread"] }
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = "deny"

@@ -1,0 +1,58 @@
+[package]
+name = "river-pilot-harness"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "river_pilot_harness"
+
+[features]
+# What only a test may name: `isolation::ToolIsolation::none`, a daemon whose
+# tool commands run in its own cgroup. Enabled by dev-dependencies alone, so
+# no production build has it.
+testing = []
+
+[dependencies]
+anyhow = "1"
+base64 = "0.23"
+fs-err = { version = "3", features = ["tokio"] }
+futures-util = "0.3"
+httpdate = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+parking_lot = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+river-pilot-process = { path = "../process", features = ["tokio"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9.34"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["fs", "process", "signal", "user"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+axum = "0.8"
+river-pilot-process = { path = "../process", features = ["test-hooks", "tokio"] }
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+tokio-stream = "0.1"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = "deny"

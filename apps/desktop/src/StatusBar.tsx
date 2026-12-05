@@ -1,0 +1,643 @@
+import { Fragment, type ReactNode, useEffect, useMemo, useState } from 'react';
+import { backend as callBackend, workflow } from './api';
+import { isLinkError } from './linkError';
+import { dismissNotice, useNotice } from './report';
+import type { AttachState } from './HostChip';
+import { HostChip, manageHosts } from './HostChip';
+import { HostsBlock } from './HostsBlock';
+import { fileHost, hostOf, useHosts } from './hosts';
+import { useAsksHost } from './model-catalog';
+import { groupLead } from './providerGroups';
+import { StatusLimitsWidget } from './UsageLimits';
+import { useStatusUnreachable } from './StatusBoard';
+import { StatusUpdate } from './StatusUpdate';
+import { CopyValue } from './ThreadHeader';
+import { isRunning } from './threadStatus';
+import type { Config, ProviderConfig, StatusBarConfig, Thread, ThreadDetails } from './types';
+import type { Updates } from './UpdateControls';
+import { activeUpdateChannel, type UpdateChannel, type UpdateStatus } from './updateInstall';
+
+export type StatusBarWidgetId =
+  | 'branch'
+  | 'workspace'
+  | 'head'
+  | 'running_threads'
+  | 'active_tools'
+  | 'backend'
+  | 'usage_limits'
+  | 'host'
+  | 'update'
+  | 'build';
+
+export const DEFAULT_STATUS_BAR_LEFT: readonly StatusBarWidgetId[] = [
+  'branch',
+  'workspace',
+  'head',
+];
+
+export const DEFAULT_STATUS_BAR_RIGHT: readonly StatusBarWidgetId[] = [
+  'running_threads',
+  'active_tools',
+  'backend',
+  'usage_limits',
+  'host',
+  'update',
+  'build',
+];
+
+const STATUS_BAR_WIDGET_IDS = new Set<string>([
+  ...DEFAULT_STATUS_BAR_LEFT,
+  ...DEFAULT_STATUS_BAR_RIGHT,
+]);
+
+function isStatusBarWidgetId(id: string): id is StatusBarWidgetId {
+  return STATUS_BAR_WIDGET_IDS.has(id);
+}
+
+/** Resolves the left and right status bar widgets, applying `hide` and skipping unknown IDs. */
+export function resolveStatusBarWidgets(config?: StatusBarConfig): {
+  left: StatusBarWidgetId[];
+  right: StatusBarWidgetId[];
+} {
+  const hidden = new Set(config?.hide ?? []);
+  const clean = (ids: readonly string[], exclude?: ReadonlySet<StatusBarWidgetId>) => {
+    const seen = new Set<StatusBarWidgetId>();
+    const result: StatusBarWidgetId[] = [];
+    for (const id of ids) {
+      if (!isStatusBarWidgetId(id) || hidden.has(id) || exclude?.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      result.push(id);
+    }
+    return result;
+  };
+  const explicitLeft = config?.left !== undefined;
+  const explicitRight = config?.right !== undefined;
+  if (explicitLeft && !explicitRight) {
+    const left = clean(config.left!);
+    return { left, right: clean(DEFAULT_STATUS_BAR_RIGHT, new Set(left)) };
+  }
+  if (!explicitLeft && explicitRight) {
+    const right = clean(config.right!);
+    return { left: clean(DEFAULT_STATUS_BAR_LEFT, new Set(right)), right };
+  }
+  return {
+    left: clean(config?.left ?? DEFAULT_STATUS_BAR_LEFT),
+    right: clean(config?.right ?? DEFAULT_STATUS_BAR_RIGHT),
+  };
+}
+
+/** Counts live running threads and active tool calls across all hosts. */
+export function liveActivityCounts(threads: readonly Thread[]): {
+  runningThreads: number;
+  activeTools: number;
+} {
+  let runningThreads = 0;
+  let activeTools = 0;
+  for (const thread of threads) {
+    if (thread.deleted || thread.movedTo || thread.placement === 'retired') continue;
+    if (isRunning(thread.status)) runningThreads += 1;
+    activeTools += thread.runningTools?.length ?? 0;
+  }
+  return { runningThreads, activeTools };
+}
+
+/** Where the thread's model requests go (`Route::description` in crates/core/src/providers.rs). */
+export interface ModelRoute {
+  provider: string;
+  providerName: string;
+  /** The name its provider's group reads as on the host that resolved it. */
+  groupName?: string | null;
+  model: string;
+  baseUrl: string;
+  api: string;
+  auth: string;
+  /** The signed-in account a session credential names. */
+  account?: string | null;
+}
+
+/** Resolved routes, kept across launches so a model's first visit never says "Resolving route…". */
+const ROUTES_KEY = 'river-pilot-model-routes';
+const routes = new Map<string, ModelRoute>(
+  (() => {
+    try {
+      return JSON.parse(localStorage.getItem(ROUTES_KEY) ?? '[]') as [string, ModelRoute][];
+    } catch {
+      return [];
+    }
+  })(),
+);
+function rememberRoute(key: string, route: ModelRoute) {
+  routes.set(key, route);
+  try {
+    localStorage.setItem(ROUTES_KEY, JSON.stringify([...routes].slice(-32)));
+  } catch {
+    /* storage full or unavailable; the in-memory map still serves this launch */
+  }
+}
+
+/** The configured provider a `<provider>/<model>` reference names, if any. */
+export function providerOf(config: Config, model: string): ProviderConfig | undefined {
+  const slash = model.indexOf('/');
+  if (slash <= 0 || slash === model.length - 1) return undefined;
+  const id = model.slice(0, slash);
+  return config.providers.find((provider) => provider.id === id);
+}
+
+const API_NAMES: Record<string, string> = {
+  responses: 'Responses',
+  messages: 'Messages',
+  interactions: 'Interactions',
+  chat: 'Chat Completions',
+};
+
+/**
+ * What the status bar says about a model's backend: the route the host
+ * resolved, else the provider a reference names, which needs no host.
+ */
+export function backendFor(config: Config, model: string, route?: ModelRoute) {
+  const provider = route ? undefined : providerOf(config, model);
+  const baseUrl = route?.baseUrl ?? provider?.baseUrl ?? '';
+  let host = baseUrl;
+  try {
+    host = new URL(baseUrl).host;
+  } catch {
+    /* not a URL; show it as typed */
+  }
+  const credential = route?.auth ?? provider?.credential ?? '';
+  // One sign-in's providers read as one: the group's name, its lead's.
+  const lead = groupLead(config.providers, route?.provider ?? provider?.id ?? '');
+  const name = lead
+    ? lead.name || lead.id
+    : (route?.groupName ?? route?.providerName ?? provider?.name ?? provider?.id ?? '');
+  return {
+    known: !!route || !!provider,
+    api: route?.api ?? (provider ? (API_NAMES[provider.api] ?? provider.api) : ''),
+    host,
+    auth: credential.startsWith('token') ? 'token' : credential,
+    label: name && host ? `${name} · ${host}` : name || host,
+  };
+}
+
+/** The model backend's dot, by its `status-dot` class: the route's state in words, as colour is not enough. */
+const ROUTE_STATES = {
+  failed: 'Route unavailable',
+  connecting: 'Resolving route…',
+  connected: 'Route resolved',
+  idle: 'Not set up',
+} as const;
+
+/**
+ * The route of a model named without its provider, which only the host can
+ * resolve: the first provider that lists it. On a linked host (`host`) every
+ * model's route is asked of it: its providers are its own, not `config`'s.
+ * Asked again each time that host's link comes up (`up`), so one asked while
+ * it was away resolves once it is back.
+ */
+function useModelRoute(
+  config: Config,
+  model: string,
+  host?: string,
+  up = true,
+  active = true,
+): { route?: ModelRoute; error?: string; pending?: boolean } {
+  const enabled = active && !!model && (!!host || !providerOf(config, model));
+  const key = JSON.stringify(host ? [model, host] : [model, config.providers, enabled]);
+  const [current, setCurrent] = useState<{ key: string; route?: ModelRoute; error?: string }>();
+  useEffect(() => {
+    if (!enabled) return;
+    let disposed = false;
+    void callBackend<ModelRoute>('model_route', host ? { model, host } : { model })
+      .then((route) => {
+        rememberRoute(key, route);
+        if (!disposed) setCurrent({ key, route });
+      })
+      .catch((error: unknown) => {
+        // A dead link is not a routing failure: keep showing whatever the
+        // route was; the status bar's chip already says the host is away.
+        if (!disposed && !isLinkError(error)) setCurrent({ key, error: String(error) });
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [enabled, key, model, host, up]);
+  const value: { route?: ModelRoute; error?: string } =
+    current?.key === key ? current : { route: routes.get(key) };
+  return enabled ? { ...value, pending: !value.route && !value.error } : {};
+}
+
+function channelLabel(channel: UpdateChannel): string {
+  return channel === 'main' ? 'Main' : 'Release';
+}
+
+/** Label and tooltip for the status bar's `build` widget. */
+export function buildBadge(status: UpdateStatus): { label: string; title: string } {
+  if (status.development || status.installedChannel === 'dev') {
+    const channel = status.channel ? ` · Update channel: ${channelLabel(status.channel)}` : '';
+    return {
+      label: 'Dev build',
+      title: `Installed build: ${status.currentBuildId}${channel}. Open update settings.`,
+    };
+  }
+  const channel = activeUpdateChannel(status);
+  const label = channelLabel(channel);
+  const installedSuffix =
+    status.installedChannel && status.installedChannel !== channel
+      ? ` (${channelLabel(status.installedChannel)})`
+      : '';
+  return {
+    label,
+    title: `Update channel: ${label} · Installed build: ${status.currentBuildId}${installedSuffix}. Open update settings.`,
+  };
+}
+
+export function StatusBar({
+  attach,
+  refreshAll,
+  thread,
+  threads,
+  details,
+  config,
+  home,
+  fail,
+  openEndpoints,
+  openHosts,
+  chooseFolder,
+  updates,
+}: {
+  attach: AttachState;
+  refreshAll(): void;
+  openHosts(): void;
+  thread?: Thread;
+  /** Every thread the window holds, for activity and host counts. */
+  threads: Thread[];
+  details?: ThreadDetails;
+  config: Config;
+  home: string;
+  fail(error: unknown): void;
+  openEndpoints(): void;
+  /** Opens the Change Workspace dialog for a parked thread. */
+  chooseFolder?(threadId: string): void;
+  /** The client app's own updates (`useUpdates`), never an attached daemon's. */
+  updates?: Updates;
+}) {
+  const layout = useMemo(() => resolveStatusBarWidgets(config.statusBar), [config.statusBar]);
+  const showsBackend = layout.left.includes('backend') || layout.right.includes('backend');
+  const showsLimits = layout.left.includes('usage_limits') || layout.right.includes('usage_limits');
+  const model = thread ? thread.model || config.defaultModel : '';
+  // A thread on a linked host goes to that host's providers, not this
+  // computer's: they are asked of it, once this computer's daemon can.
+  const hosts = useHosts();
+  const linkedHost = fileHost(thread, hosts);
+  const modelHost = useAsksHost(linkedHost) === true ? linkedHost : undefined;
+  const resolution = useModelRoute(
+    config,
+    model,
+    modelHost,
+    hostOf(thread, hosts)?.state === 'connected',
+    showsBackend || (showsLimits && !linkedHost),
+  );
+  // Local usage limits reflect this computer's signed-in providers; never
+  // match a linked remote host's account ID against this computer's limits.
+  const activeAccount = useMemo(() => {
+    if (linkedHost) return null;
+    if (resolution.route?.account) return resolution.route.account;
+    const cred = model ? providerOf(config, model)?.credential : undefined;
+    return cred?.startsWith('session:') ? cred.slice('session:'.length) : null;
+  }, [linkedHost, resolution.route?.account, model, config]);
+  const unreachable = useStatusUnreachable();
+  const activity = useMemo(() => liveActivityCounts(threads), [threads]);
+  const updateStatus = updates?.status;
+  const badge = updateStatus ? buildBadge(updateStatus) : null;
+  const workspace = details?.workspaces[0];
+  const branch = workspace?.branch;
+  const path =
+    thread &&
+    (home && thread.cwd.startsWith(home) ? `~${thread.cwd.slice(home.length)}` : thread.cwd);
+  const setup = thread?.setup;
+  const setupDetail = setup?.detail;
+
+  const renderWidget = (id: StatusBarWidgetId, previous?: StatusBarWidgetId): ReactNode => {
+    switch (id) {
+      case 'branch':
+        return thread && branch ? (
+          <CopyValue label="git branch" value={branch} fail={fail}>
+            <svg className="status-icon" viewBox="0 0 24 24" aria-hidden="true">
+              {/* Feather's `git-branch` (https://github.com/feathericons/feather). */}
+              {/* SPDX-SnippetBegin */}
+              {/* SPDX-SnippetCopyrightText: Copyright (c) 2013-2023 Cole Bemis */}
+              {/* SPDX-License-Identifier: MIT */}
+              <path d="M6 3v12M18 9a9 9 0 0 1-9 9" />
+              <circle cx="6" cy="18" r="3" />
+              <circle cx="18" cy="6" r="3" />
+              {/* SPDX-SnippetEnd */}
+            </svg>
+            <span>{branch}</span>
+          </CopyValue>
+        ) : null;
+      case 'workspace':
+        return thread && path ? (
+          <CopyValue label="worktree path" value={thread.cwd} fail={fail}>
+            <svg className="status-icon" viewBox="0 0 24 24" aria-hidden="true">
+              {/* After Feather's `folder` (https://github.com/feathericons/feather). */}
+              {/* SPDX-SnippetBegin */}
+              {/* SPDX-SnippetCopyrightText: Copyright (c) 2013-2023 Cole Bemis */}
+              {/* SPDX-License-Identifier: MIT */}
+              <path d="M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2Z" />
+              {/* SPDX-SnippetEnd */}
+            </svg>
+            <span>{path}</span>
+          </CopyValue>
+        ) : null;
+      case 'head':
+        return thread && details?.stats.head ? (
+          <CopyValue label="HEAD" value={details.stats.head.oid} fail={fail}>
+            <svg className="status-icon" viewBox="0 0 24 24" aria-hidden="true">
+              {/* After Feather's `git-commit` (https://github.com/feathericons/feather). */}
+              {/* SPDX-SnippetBegin */}
+              {/* SPDX-SnippetCopyrightText: Copyright (c) 2013-2023 Cole Bemis */}
+              {/* SPDX-License-Identifier: MIT */}
+              <circle cx="12" cy="12" r="4" />
+              <path d="M3 12h5m8 0h5" />
+              {/* SPDX-SnippetEnd */}
+            </svg>
+            <span>{details.stats.head.oid.slice(0, 8)}</span>
+          </CopyValue>
+        ) : null;
+      case 'running_threads':
+        return (
+          <span
+            className="status-metric"
+            data-widget="running_threads"
+            aria-label="Running threads"
+            title={
+              activity.runningThreads === 0
+                ? 'No running threads'
+                : `${activity.runningThreads} running ${activity.runningThreads === 1 ? 'thread' : 'threads'}`
+            }
+          >
+            Running: {activity.runningThreads}{' '}
+            {activity.runningThreads === 1 ? 'thread' : 'threads'}
+          </span>
+        );
+      case 'active_tools': {
+        const joined = previous === 'running_threads';
+        return (
+          <span
+            className={`status-metric${joined ? ' joined' : ''}`}
+            data-widget="active_tools"
+            aria-label="Active tool calls"
+            title={
+              activity.activeTools === 0
+                ? 'No active tool calls'
+                : `${activity.activeTools} active ${activity.activeTools === 1 ? 'tool call' : 'tool calls'}`
+            }
+          >
+            {joined ? (
+              <span className="status-metric-sep" aria-hidden="true">
+                ·
+              </span>
+            ) : (
+              'Running: '
+            )}
+            {activity.activeTools} {activity.activeTools === 1 ? 'tool' : 'tools'}
+          </span>
+        );
+      }
+      case 'backend': {
+        if (!thread) return null;
+        const backend = backendFor(
+          modelHost ? { ...config, providers: [] } : config,
+          model,
+          resolution.route,
+        );
+        // Only a model named without its provider has a route to resolve; a
+        // reference shows its provider at once.
+        const routePending = resolution.pending;
+        const routeState: keyof typeof ROUTE_STATES = resolution.error
+          ? 'failed'
+          : routePending
+            ? 'connecting'
+            : backend.known
+              ? 'connected'
+              : 'idle';
+        // A failed or pending route says so; a resolved one names where it goes.
+        const routeLabel =
+          routeState === 'failed' || routeState === 'connecting'
+            ? ROUTE_STATES[routeState]
+            : backend.label;
+        return (
+          <button
+            className="backend"
+            title={
+              resolution.error ||
+              (routePending
+                ? 'Resolving the model route'
+                : backend.known
+                  ? `${backend.api} API → ${backend.host} · ${backend.auth}. Click to change providers.`
+                  : 'Click to set up providers.')
+            }
+            aria-label="Model backend"
+            onClick={() => {
+              openEndpoints();
+            }}
+          >
+            <span
+              className={`status-dot ${routeState}`}
+              role="img"
+              aria-label={ROUTE_STATES[routeState]}
+              title={ROUTE_STATES[routeState]}
+            />
+            <span className="backend-label">{routeLabel}</span>
+          </button>
+        );
+      }
+      case 'usage_limits':
+        return linkedHost ? null : (
+          <StatusLimitsWidget activeAccount={activeAccount} openEndpoints={openEndpoints} />
+        );
+      case 'host':
+        return (
+          <HostChip attach={attach} thread={thread} refreshAll={refreshAll} openHosts={openHosts}>
+            <HostsBlock
+              threads={threads}
+              unreachable={unreachable}
+              heading={false}
+              hub={attach.state === 'connected' && !attach.syncing ? undefined : attach}
+            />
+          </HostChip>
+        );
+      case 'update':
+        // The control never gives way to the rest of the bar (`.status-updates`).
+        return updates ? <StatusUpdate updates={updates} /> : null;
+      case 'build':
+        return badge ? (
+          <button
+            className="status-build"
+            aria-label="Update channel"
+            title={badge.title}
+            onClick={() => {
+              updates?.setOpen(true);
+            }}
+          >
+            {badge.label}
+          </button>
+        ) : null;
+    }
+  };
+
+  // Each is offered both for a removed worktree and for a failed setup.
+  const chooseWorktreeFolder = (choose: (threadId: string) => void, threadId: string) => {
+    choose(threadId);
+  };
+  /** Recreates the worktree off the default branch: after its PR merged, or its branch was deleted. */
+  const recreateWorktree = (threadId: string, operation: 'retry_setup' | 'recreate_worktree') => {
+    void workflow(threadId, operation).catch(fail);
+  };
+  const dismissSetup = (threadId: string) => {
+    void workflow(threadId, 'dismiss_setup').catch(fail);
+  };
+  // A setup notice shows whatever the widgets are.
+  const setupNotice =
+    thread && setup?.state === 'failed' && thread.worktreeRemoved ? (
+      <span className="setup removed" role="status" aria-label="Workspace connection">
+        <span className="status-dot idle" aria-hidden="true" />
+        <span className="setup-detail" title={setupDetail}>
+          Worktree removed after PR #{thread.worktreeRemoved.number} merged · the next message
+          recreates it on {thread.worktreeRemoved.branch}
+        </span>
+        <button
+          onClick={() => recreateWorktree(thread.id, 'retry_setup')}
+          aria-label="Recreate the worktree now"
+          title="A fresh worktree in the same folder on a new branch off the default branch"
+        >
+          Recreate now
+        </button>
+        {chooseFolder && (
+          <button
+            onClick={() => chooseWorktreeFolder(chooseFolder, thread.id)}
+            aria-label="Choose a folder for this thread"
+          >
+            Choose folder…
+          </button>
+        )}
+        <button
+          onClick={() => dismissSetup(thread.id)}
+          aria-label="Dismiss the removed worktree note"
+          title="Keep the thread on its folder without recreating the worktree"
+        >
+          Dismiss
+        </button>
+      </span>
+    ) : thread && setup ? (
+      <span
+        className={`setup ${setup.state}`}
+        role={setup.state === 'failed' ? 'alert' : 'status'}
+        aria-label="Workspace connection"
+        title={setupDetail}
+      >
+        <span
+          className={`status-dot ${setup.state === 'failed' ? 'failed' : 'connecting'}`}
+          aria-hidden="true"
+        />
+        <span className="setup-detail">
+          {setup.state === 'failed' ? `Workspace setup failed: ${setup.detail}` : setupDetail}
+        </span>
+        {setup.state === 'failed' && (
+          <>
+            {setup.reason === 'branch_deleted' && (
+              <button
+                onClick={() => recreateWorktree(thread.id, 'recreate_worktree')}
+                aria-label="Recreate the worktree off the default branch"
+                title="A fresh worktree at the same path on a new branch off the default branch"
+              >
+                Recreate off main
+              </button>
+            )}
+            {chooseFolder && (
+              <button
+                onClick={() => chooseWorktreeFolder(chooseFolder, thread.id)}
+                aria-label="Choose a folder for this thread"
+              >
+                Choose folder…
+              </button>
+            )}
+            <button
+              onClick={() => {
+                void workflow(thread.id, 'retry_setup').catch(fail);
+              }}
+              aria-label="Retry workspace setup"
+            >
+              Retry
+            </button>
+            <button
+              onClick={() => dismissSetup(thread.id)}
+              aria-label="Dismiss workspace setup failure"
+            >
+              Dismiss
+            </button>
+          </>
+        )}
+      </span>
+    ) : null;
+
+  const renderSection = (ids: readonly StatusBarWidgetId[]) =>
+    ids.flatMap((id, index) => {
+      const node = renderWidget(id, index > 0 ? ids[index - 1] : undefined);
+      return node ? [<Fragment key={id}>{node}</Fragment>] : [];
+    });
+
+  const leftItems = renderSection(layout.left);
+  const rightItems = renderSection(layout.right);
+  const refusedHost = hosts.hosts.find((link) => link.state === 'incompatible' && link.error);
+  const hostNoticeText = refusedHost?.error ?? null;
+  const hostNotice = hostNoticeText ? (
+    <span className="status-reported" role="status" aria-label="Host mode warning">
+      <span className="status-reported-text" title={hostNoticeText}>
+        {hostNoticeText}
+      </span>
+      <button onClick={() => manageHosts(openHosts)} aria-label="Open host settings">
+        Hosts
+      </button>
+    </span>
+  ) : null;
+
+  // The sections keep their places, and each widget its key, whether or not
+  // a thread is open, so a control keeps its focus as the bar changes.
+  return (
+    <footer className="status-bar" aria-label={thread ? 'Workspace status' : undefined}>
+      {leftItems.length > 0 && (
+        <div className="status-bar-section status-bar-left">{leftItems}</div>
+      )}
+      {setupNotice}
+      {hostNotice}
+      <NoticeLine />
+      {rightItems.length > 0 && (
+        <div className="status-bar-section status-bar-right">
+          {/* Keeps the right-hand widgets at the bar's right end, whichever of them show:
+              a margin on a widget that is hidden, or only a box around others, moves nothing. */}
+          <span className="status-bar-push" aria-hidden="true" />
+          {rightItems}
+        </div>
+      )}
+    </footer>
+  );
+}
+
+/** How something the user asked for went differently, as one quiet line; never an error. */
+function NoticeLine() {
+  const notice = useNotice();
+  if (!notice) return null;
+  return (
+    <span className="status-reported" role="status" aria-label="Notice" data-notice>
+      <span className="status-reported-text">{notice}</span>
+      <button
+        aria-label="Dismiss notice"
+        onClick={() => {
+          dismissNotice();
+        }}
+      >
+        ×
+      </button>
+    </span>
+  );
+}

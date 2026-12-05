@@ -1,0 +1,142 @@
+[package]
+name = "river-pilot"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "river_pilot_lib"
+
+[features]
+desktop-test = [
+    "river-pilot-core/desktop-test",
+    "dep:aws-lc-rs",
+    "dep:river-pilot-phone-client",
+    "dep:river-pilot-relay-protocol",
+    "dep:tauri-plugin-wdio",
+    "dep:tauri-plugin-wdio-webdriver",
+]
+
+[dependencies]
+anyhow = "1"
+aws-lc-rs = { version = "1", optional = true }
+base64 = "0.23"
+chrono = "0.4"
+fs-err = "3"
+indicatif = "0.18.6"
+parking_lot = "0.12"
+river-pilot-core = { path = "../../../crates/core" }
+river-pilot-daemon = { path = "../../../crates/daemon" }
+river-pilot-harness = { path = "../../../crates/harness" }
+river-pilot-installer = { path = "../../../crates/installer" }
+river-pilot-phone-client = { path = "../../../crates/phone-client", optional = true }
+river-pilot-relay-protocol = { path = "../../../crates/relay-protocol", optional = true }
+rustls-provider = { path = "../../../crates/rustls-provider" }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tauri = { version = "~2.12", features = [] }
+tauri-plugin-clipboard-manager = "~2.4"
+tauri-plugin-dialog = "~2.8"
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "~2.7"
+tauri-plugin-single-instance = "2"
+tauri-plugin-wdio = { version = "1", optional = true }
+tauri-plugin-wdio-webdriver = { version = "1", optional = true }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The versions tauri's web view is built on, so `with_webview` hands over
+# these crates' own types (`pinch.rs`).
+gtk = "0.18"
+webkit2gtk = { version = "2.0", features = ["v2_22"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSEvent",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSBundle",
+    "NSDictionary",
+    "NSNotification",
+    "NSObject",
+    "NSString",
+    "NSURL",
+    "NSUUID",
+    "NSUserNotification",
+] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "WKContentWorld",
+    "WKScriptMessage",
+    "WKScriptMessageHandler",
+    "WKUserContentController",
+    "WKUserScript",
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebsiteDataStore",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+# `crates/core/build_settings.rs`, which this build includes, checks the
+# telemetry endpoint with the exporter's URL parser.
+url = "2"
+
+[dev-dependencies]
+plist = "1"
+tauri = { version = "~2.12", features = ["test"] }
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The key hook's test makes AppKit events (`frame_keys.rs`).
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSEvent",
+    "NSGraphicsContext",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSGeometry",
+    "NSURLRequest",
+] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "WKNavigation",
+] }
+
+[[test]]
+name = "browser_url_macos"
+harness = false
+
+[[test]]
+name = "writing_tools_macos"
+harness = false
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = "deny"

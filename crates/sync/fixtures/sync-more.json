@@ -1,0 +1,82 @@
+{
+  "entries": [
+    {
+      "key": "33333333-3333-4333-8333-333333333333",
+      "row": null,
+      "seq": 484,
+      "tbl": "directory"
+    },
+    {
+      "key": "[\"33333333-3333-4333-8333-333333333333\",221]",
+      "row": null,
+      "seq": 485,
+      "tbl": "turns"
+    },
+    {
+      "key": "22222222-2222-4222-8222-222222222222",
+      "row": {
+        "body": {
+          "compacting": false,
+          "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+          "id": "22222222-2222-4222-8222-222222222222",
+          "last": {
+            "at": "2026-11-15T06:00:00.000Z",
+            "kind": "assistant",
+            "seq": 220,
+            "text": "Two findings, both fixed."
+          },
+          "parent": null,
+          "placement": "active",
+          "position": 1,
+          "status": "idle",
+          "title": "Review the fold again",
+          "warp": null
+        },
+        "id": "22222222-2222-4222-8222-222222222222"
+      },
+      "seq": 633,
+      "tbl": "directory"
+    },
+    {
+      "key": "[\"11111111-1111-4111-8111-111111111111\",224]",
+      "row": {
+        "body": {
+          "entries": [
+            {
+              "at": "2026-11-15T06:00:00.000Z",
+              "id": "prompt-3",
+              "kind": "user",
+              "message": {
+                "type": "text"
+              },
+              "seq": 224,
+              "state": "complete",
+              "text": "Prompt 3"
+            },
+            {
+              "endAt": "2026-11-15T06:00:00.000Z",
+              "events": 63,
+              "id": "call-3-0",
+              "kind": "work",
+              "lastTool": "bash",
+              "seq": 225,
+              "startAt": "2026-11-15T06:00:00.000Z",
+              "through": 287,
+              "unfinished": 0
+            }
+          ]
+        },
+        "items": 64,
+        "seq": 224,
+        "shown": 1,
+        "thread_id": "11111111-1111-4111-8111-111111111111",
+        "through": 287
+      },
+      "seq": 634,
+      "tbl": "turns"
+    }
+  ],
+  "generation": "5a3d4c8e-b1f2-4d9e-8c7b-6a5f7b2c9e40",
+  "more": true,
+  "through": 634
+}

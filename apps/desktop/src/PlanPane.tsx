@@ -1,0 +1,641 @@
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useEffectEvent,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
+import type { RefObject } from 'react';
+import { createPortal } from 'react-dom';
+import type { EditorCommands } from './editorCommands';
+import { workflow } from './api';
+import { DocumentMarkdown } from './DocumentMarkdown';
+import {
+  autosaveDelay,
+  documentViewActions,
+  DocumentViewSwitch,
+  useDocumentView,
+  type DocumentMode,
+} from './DocumentView';
+import type { Artifact, PlanTask, Thread } from './types';
+import {
+  cancelScheduled,
+  flushSaves,
+  lastSaved,
+  saveNow,
+  saveReturned,
+  saveSoon,
+  savesPending,
+  savesWaiting,
+  useDocumentSaves,
+} from './liveSave';
+import { workspacePath } from './workspace';
+import { fileHost } from './hosts';
+import { FileThread } from './hooks';
+import { registerPlanDraft } from './planDrafts';
+import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
+import { copyRichSelection } from './richCopy';
+import { KeyConfig, pressed } from './keys';
+import { DocumentQuote, type QuoteTarget } from './QuoteSelection';
+import { buildPlanClicked, completePlanClicked, trashPlanClicked } from './planButtons';
+
+const PlanEditor = lazy(() => import('./PlanEditor'));
+
+export function PlanPane(props: {
+  thread: Thread;
+  plan?: Artifact;
+  view(path: string): void;
+  /** Where text selected in the preview quotes to; absent with no chat to quote in. */
+  quoteTarget?: QuoteTarget;
+  openPalette(): void;
+  saved(plan: Artifact): void;
+  trashed(plan: Artifact): void;
+  commands: RefObject<EditorCommands | null>;
+  viewActions: HTMLDivElement | null;
+  changed(dirty: boolean, name: string): void;
+}) {
+  return (
+    <section className="plan-pane">
+      {props.plan?.trashed ? (
+        <div className="document-body">
+          <p>This plan is in Trash. Restore it from the Plans list.</p>
+        </div>
+      ) : (
+        // A plan's links are its owner's, as in its chat: a failed one is reported there, also
+        // where the pane shows another thread's plan.
+        <FileThread value={props.thread.id}>
+          <PlanSession {...props} />
+        </FileThread>
+      )}
+    </section>
+  );
+}
+
+type Draft = { revision: number; name: string; overview: string; plan: string; todos: PlanTask[] };
+const draftOf = (plan?: Artifact): Draft => ({
+  revision: plan?.revision ?? 0,
+  name: plan?.title ?? 'Untitled plan',
+  overview: plan?.summary ?? '',
+  plan: plan?.text ?? '# Plan\n\n',
+  todos: plan?.todos ?? [],
+});
+
+function PlanSession({
+  plan,
+  thread,
+  view,
+  quoteTarget,
+  openPalette,
+  saved,
+  trashed,
+  commands,
+  viewActions,
+  changed,
+}: {
+  plan?: Artifact;
+  thread: Thread;
+  view(path: string): void;
+  quoteTarget?: QuoteTarget;
+  saved(plan: Artifact): void;
+  trashed(plan: Artifact): void;
+  commands: RefObject<EditorCommands | null>;
+  viewActions: HTMLDivElement | null;
+  changed(dirty: boolean, name: string): void;
+  openPalette(): void;
+}) {
+  const draftOwner = plan?.previousOwners?.[0] ?? thread.id;
+  const storageKey = `river-pilot-plan-draft-${draftOwner}-${plan?.id ?? 'new'}`;
+  const keys = useContext(KeyConfig);
+  const [recovery] = useState(() => localStorage.getItem(storageKey));
+  const [draft, setDraftState] = useState<Draft>(() =>
+    recovery ? (JSON.parse(recovery) as Draft) : draftOf(plan),
+  );
+  const currentDraft = useRef(draft);
+  const setDraft = (value: Draft) => {
+    currentDraft.current = value;
+    setDraftState(value);
+  };
+  const [editing, setEditing] = useState(!plan || !!recovery);
+  const [storedMode, setMode] = useDocumentView(
+    `${storageKey}-view`,
+    !plan || !!recovery || !['plan', 'brief'].includes(plan.kind) ? 'editor' : 'preview',
+  );
+  const [local, setLocal] = useState(plan);
+  const latest = plan && (!local || plan.revision > local.revision) ? plan : local;
+  // Live preview saves a plan that exists; a new one is created from Editor first.
+  const mode = storedMode === 'live' && !latest ? 'editor' : storedMode;
+  const showEditor = mode !== 'preview';
+  const isPlan = !plan || plan.kind === 'plan';
+  const preview = useRef<HTMLDivElement>(null);
+  const contentMenu = useRef<ContentContextMenuHandle>(null);
+  const [renderedText, setRenderedText] = useState<string>();
+  const restorePreviewScroll = useCallback(() => {
+    if (preview.current)
+      preview.current.scrollTop = Number(localStorage.getItem(`${storageKey}-scroll`)) || 0;
+  }, [storageKey]);
+  useLayoutEffect(() => restorePreviewScroll(), [showEditor, restorePreviewScroll]);
+  const [requesting, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const pending = useRef<{ key: string; draft: Draft } | undefined>(
+    editing ? { key: storageKey, draft } : undefined,
+  );
+  const draftTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const cancelDraftTimer = useCallback(() => {
+    if (draftTimer.current !== undefined) {
+      clearTimeout(draftTimer.current);
+      draftTimer.current = undefined;
+    }
+  }, []);
+  // The draft is stored a moment after the last edit, and at once whenever a
+  // save may read it: in live preview, while a save is pending, and before
+  // an explicit save. Closing stores it too (below).
+  useEffect(() => {
+    cancelDraftTimer();
+    // Synchronous edits, flushes, discards, and saves update `pending.current`
+    // and `currentDraft.current` before React flushes passive effects; skip
+    // stale effect passes so an older render cannot overwrite a newer draft.
+    if (draft !== currentDraft.current) return;
+    const latestPending = pending.current;
+    if (!editing) {
+      if (!latestPending) localStorage.removeItem(storageKey);
+      return;
+    }
+    if (!latestPending || latestPending.key !== storageKey) return;
+    draftTimer.current = setTimeout(() => {
+      draftTimer.current = undefined;
+      const current = pending.current;
+      if (current && current.key === storageKey && !savesPending(storageKey))
+        localStorage.setItem(current.key, JSON.stringify(current.draft));
+    }, 250);
+    return cancelDraftTimer;
+  }, [draft, editing, storageKey, cancelDraftTimer]);
+  const storeNow = () => {
+    cancelDraftTimer();
+    if (pending.current)
+      localStorage.setItem(pending.current.key, JSON.stringify(pending.current.draft));
+  };
+  // Saves of this plan run one at a time, in order, and outlast this view:
+  // each reads the stored draft when it starts and records its result there,
+  // and every view of the plan reloads the draft when a save starts or ends.
+  const queued = useDocumentSaves(storageKey, () => {
+    cancelDraftTimer();
+    const stored = localStorage.getItem(storageKey);
+    const result = lastSaved<Artifact>(storageKey);
+    if (result) setLocal((local) => (local && local.revision >= result.revision ? local : result));
+    if (stored) {
+      const next = JSON.parse(stored) as Draft;
+      pending.current = { key: storageKey, draft: next };
+      setDraft(next);
+      setEditing(true);
+    } else if (plan) {
+      pending.current = undefined;
+      setEditing(false);
+    }
+  });
+  const busy = requesting || queued;
+  useEffect(() => {
+    const preserve = () => {
+      cancelDraftTimer();
+      if (pending.current)
+        localStorage.setItem(pending.current.key, JSON.stringify(pending.current.draft));
+    };
+    const unregister = registerPlanDraft(storageKey, preserve);
+    window.addEventListener('pagehide', preserve);
+    return () => {
+      unregister();
+      window.removeEventListener('pagehide', preserve);
+      preserve();
+    };
+  }, [storageKey, cancelDraftTimer]);
+  const change = (patch: Partial<Draft>) => {
+    cancelDraftTimer();
+    const next = { ...currentDraft.current, ...patch };
+    const changed = !latest || JSON.stringify(next) !== JSON.stringify(draftOf(latest));
+    pending.current = changed || queued ? { key: storageKey, draft: next } : undefined;
+    // While a save runs the draft stays even when it matches the saved plan,
+    // so a revert outlasts it.
+    if (changed || queued) {
+      if (mode === 'live' || savesPending(storageKey))
+        localStorage.setItem(storageKey, JSON.stringify(next));
+    } else localStorage.removeItem(storageKey);
+    setDraft(next);
+    setEditing(changed || queued);
+  };
+  const discard = () => {
+    cancelDraftTimer();
+    pending.current = undefined;
+    localStorage.removeItem(storageKey);
+    setDraft(draftOf(latest));
+    setEditing(false);
+    setError('');
+    setConfirmDiscard(false);
+  };
+  const dirty = !latest || (editing && JSON.stringify(draft) !== JSON.stringify(draftOf(latest)));
+  const conflict = dirty && latest && draft.revision !== latest.revision;
+  const working = ['running', 'waiting', 'delegating'].includes(thread.status);
+  const completed = latest?.state === 'completed';
+  const canBuild =
+    isPlan &&
+    !!latest &&
+    !dirty &&
+    !busy &&
+    !working &&
+    !completed &&
+    (showEditor || renderedText === latest.text);
+  const notifyChanged = useEffectEvent(changed);
+  useEffect(
+    () => notifyChanged(dirty, editing ? draft.name : (latest?.title ?? draft.name)),
+    [dirty, editing, draft.name, latest?.title, busy, working, completed, canBuild, mode],
+  );
+  const setCompleted = async () => {
+    if (!latest || busy || working || (dirty && !completed)) return;
+    setBusy(true);
+    setError('');
+    try {
+      const value = await workflow<Artifact>(thread.id, 'update_plan', {
+        id: latest.id,
+        revision: latest.revision,
+        state: completed ? 'active' : 'completed',
+      });
+      setLocal(value);
+      saved(value);
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const trashPlan = async () => {
+    if (!latest || busy || working || dirty) return;
+    setBusy(true);
+    setError('');
+    try {
+      const value = await workflow<Artifact>(thread.id, 'trash_plan', {
+        id: latest.id,
+        revision: latest.revision,
+      });
+      trashed(value);
+    } catch (error) {
+      setError(String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  /**
+   * Saves the stored draft over the revision it names, with `text` as the
+   * plan when given: live preview saves the text it saw, not Editor edits
+   * made after leaving it. The draft left over takes the new revision.
+   */
+  const saveStored = (text?: string) => async () => {
+    const stored = localStorage.getItem(storageKey);
+    if (!stored || !latest) return;
+    const draft = JSON.parse(stored) as Draft;
+    const submitted = text === undefined ? draft : { ...draft, plan: text };
+    // Saved even when it matches the version this view last knew: after a
+    // failed save, the plan may hold another writer's revision, which refuses it.
+    setError('');
+    try {
+      const value = await workflow<Artifact>(thread.id, isPlan ? 'update_plan' : 'update_note', {
+        ...submitted,
+        overview: submitted.overview || submitted.name,
+        id: latest.id,
+      });
+      const after = localStorage.getItem(storageKey);
+      const rest = after && (JSON.parse(after) as Draft);
+      // The draft stays for a save still waiting, which needs the new revision.
+      if (rest && (JSON.stringify(rest) !== JSON.stringify(submitted) || savesWaiting(storageKey)))
+        localStorage.setItem(storageKey, JSON.stringify({ ...rest, revision: value.revision }));
+      else localStorage.removeItem(storageKey);
+      saveReturned(storageKey, value);
+      setLocal(value);
+      saved(value);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+  const create = async () => {
+    setBusy(true);
+    setError('');
+    const submitted = currentDraft.current;
+    try {
+      const value = await workflow<Artifact>(thread.id, 'create_plan', {
+        ...submitted,
+        overview: submitted.overview || submitted.name,
+      });
+      const current = currentDraft.current;
+      setLocal(value);
+      localStorage.setItem(`river-pilot-plan-draft-${draftOwner}-${value.id}-view`, mode);
+      if (current && current !== submitted) {
+        const next = { ...current, revision: value.revision };
+        const key = `river-pilot-plan-draft-${draftOwner}-${value.id}`;
+        cancelDraftTimer();
+        pending.current = { key, draft: next };
+        localStorage.setItem(key, JSON.stringify(next));
+        localStorage.removeItem(storageKey);
+        setDraft(next);
+        setEditing(true);
+      } else {
+        cancelDraftTimer();
+        pending.current = undefined;
+        localStorage.removeItem(storageKey);
+        setEditing(false);
+      }
+      saved(value);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  /**
+   * An explicit save writes the latest draft, which covers any scheduled
+   * live save; whether a save ran.
+   */
+  const persist = () => {
+    if (requesting || conflict || !dirty) return false;
+    if (!latest) {
+      void create();
+      return true;
+    }
+    storeNow();
+    cancelScheduled(storageKey);
+    saveNow(storageKey, saveStored());
+    return true;
+  };
+  /** Leaving live preview saves its edits at once, after any save in flight. */
+  const changeMode = (next: DocumentMode) => {
+    if (mode === 'live' && next !== 'live') flushSaves(storageKey);
+    // Entering live preview with unsaved edits saves them after the pause.
+    if (next === 'live' && mode !== 'live' && dirty && !conflict) {
+      storeNow();
+      saveSoon(storageKey, saveStored(currentDraft.current.plan), autosaveDelay);
+    }
+    setMode(next);
+  };
+  // A plan reopened in live preview with unsaved edits saves them after the pause.
+  const resume = useEffectEvent(() => {
+    if (mode === 'live' && dirty && !conflict && !savesPending(storageKey))
+      saveSoon(storageKey, saveStored(currentDraft.current.plan), autosaveDelay);
+  });
+  useEffect(() => resume(), []);
+  /** Build, on the view's own button or in the tab's menu. */
+  const buildClicked = () => buildPlanClicked(() => void build());
+  /**
+   * Discard edits, in the tab's menu or on a conflict's note, where the
+   * first click asks to confirm: every click is the same button's.
+   */
+  const discardEdits = (confirmed: boolean) => {
+    if (confirmed) discard();
+    else setConfirmDiscard(true);
+  };
+  const build = async () => {
+    if (!canBuild || !latest) return;
+    setBusy(true);
+    setError('');
+    try {
+      await workflow(thread.id, 'build_plan', { id: latest.id, revision: latest.revision });
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const toggleTask = async (task: PlanTask) => {
+    if (!latest || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      setLocal(
+        await workflow<Artifact>(thread.id, 'update_plan', {
+          id: latest.id,
+          revision: latest.revision,
+          todos: (latest.todos ?? []).map((item) =>
+            item.id === task.id
+              ? { ...item, status: item.status === 'completed' ? 'pending' : 'completed' }
+              : item,
+          ),
+        }),
+      );
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const rename = async (name: string) => {
+    if (!name.trim()) throw new Error('Enter a name.');
+    if (busy || conflict)
+      throw new Error('Resolve the pending save or document conflict before renaming.');
+    if (!latest) {
+      change({ name: name.trim() });
+      return;
+    }
+    setBusy(true);
+    try {
+      const value = await workflow<Artifact>(thread.id, isPlan ? 'update_plan' : 'update_note', {
+        id: latest.id,
+        revision: latest.revision,
+        name: name.trim(),
+      });
+      setLocal(value);
+      if (editing) change({ name: value.title, revision: value.revision });
+      else setDraft(draftOf(value));
+      saved(value);
+    } finally {
+      setBusy(false);
+    }
+  };
+  useImperativeHandle(commands, (): EditorCommands => ({
+    name: editing ? draft.name : (latest?.title ?? draft.name),
+    save: persist,
+    rename,
+    actions: [
+      ...documentViewActions(mode, changeMode, !!latest),
+      {
+        label: 'Discard changes',
+        disabled: !dirty || busy,
+        run: () => discardEdits(true),
+      },
+      ...(isPlan
+        ? ([
+            {
+              label: 'Build plan',
+              disabled: !canBuild,
+              run: buildClicked,
+            },
+            {
+              label: 'Choose build model…',
+              run: () => {
+                openPalette();
+              },
+            },
+            {
+              label: completed ? 'Reopen plan' : 'Mark plan completed',
+              disabled: !latest || busy || working || dirty,
+              run: () => completePlanClicked(() => void setCompleted()),
+            },
+            {
+              label: 'Move plan to Trash',
+              disabled: !latest || busy || working || dirty,
+              run: () => trashPlanClicked(() => void trashPlan()),
+            },
+          ] satisfies EditorCommands['actions'])
+        : []),
+    ],
+  }));
+  const tasks = editing ? draft.todos : (latest?.todos ?? []);
+  const summary = editing ? draft.overview : latest?.summary;
+  const overview = summary && <p className="plan-overview">{summary}</p>;
+  const taskList = isPlan && tasks.length > 0 && (
+    <div className="plan-tasks">
+      <div className="plan-task-heading">
+        <span>Tasks</span>
+        <span>
+          {tasks.filter((task) => task.status === 'completed').length} / {tasks.length}
+        </span>
+      </div>
+      {tasks.map((task) => (
+        <div className={`plan-task ${task.status}`} key={task.id}>
+          <input
+            type="checkbox"
+            aria-label={`Complete ${task.content}`}
+            checked={task.status === 'completed'}
+            disabled={busy || dirty || completed || task.status === 'cancelled'}
+            onChange={() => void toggleTask(task)}
+          />
+          <span>{task.content}</span>
+          {task.status === 'in_progress' && <small>In progress</small>}
+        </div>
+      ))}
+    </div>
+  );
+  return (
+    <div
+      className="plan-session"
+      onKeyDown={(event) => {
+        if (pressed(keys, 'save', event.nativeEvent)) {
+          event.preventDefault();
+          event.stopPropagation();
+          persist();
+        }
+        if (pressed(keys, 'build_plan', event.nativeEvent) && canBuild) {
+          event.preventDefault();
+          event.stopPropagation();
+          void build();
+        }
+      }}
+    >
+      {viewActions &&
+        createPortal(
+          <>
+            <DocumentViewSwitch mode={mode} onChange={changeMode} live={!!latest} />
+            {isPlan && latest && !completed && (
+              <button
+                type="button"
+                className="primary plan-build"
+                disabled={!canBuild}
+                title={
+                  dirty
+                    ? 'Save changes before building'
+                    : working
+                      ? 'Wait for the current request to finish'
+                      : !showEditor && renderedText !== latest.text
+                        ? 'Wait for the latest plan preview to render'
+                        : 'Build this saved plan'
+                }
+                onClick={buildClicked}
+              >
+                Build
+              </button>
+            )}
+          </>,
+          viewActions,
+        )}
+      {conflict && (
+        <div role="alert" className="plan-warning plan-conflict">
+          <span>
+            {confirmDiscard
+              ? 'Discard your unsaved edits and reload the latest saved version?'
+              : 'This document changed since you opened it. Copy any edits you want to keep before reloading.'}
+          </span>
+          <div className="row">
+            <button disabled={busy} onClick={() => discardEdits(confirmDiscard)}>
+              {confirmDiscard ? 'Confirm discard' : 'Discard edits and reload'}
+            </button>
+            {confirmDiscard && <button onClick={() => setConfirmDiscard(false)}>Cancel</button>}
+          </div>
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="plan-warning">
+          {error}
+        </p>
+      )}
+      {showEditor ? (
+        <div className={mode === 'live' ? 'document-body plan-preview plan-live' : 'plan-source'}>
+          {mode === 'live' && overview}
+          <Suspense fallback={<p role="status">Opening editor…</p>}>
+            <PlanEditor
+              initialValue={editing ? draft.plan : (latest?.text ?? draft.plan)}
+              onChange={(text) => {
+                change({ ...(!editing ? draftOf(latest) : {}), plan: text });
+                // Live preview saves after a pause; a scheduled save still runs once the view closes.
+                if (mode === 'live' && !conflict)
+                  saveSoon(storageKey, saveStored(text), autosaveDelay);
+              }}
+              label={
+                isPlan
+                  ? 'Plan Markdown'
+                  : plan?.kind === 'brief'
+                    ? 'Brief Markdown'
+                    : 'Note Markdown'
+              }
+              live={mode === 'live'}
+              cwd={workspacePath(thread)}
+              host={fileHost(thread) ?? null}
+              openDocument={view}
+            />
+          </Suspense>
+          {mode === 'live' && taskList}
+        </div>
+      ) : (
+        <div
+          className="document-body plan-preview"
+          ref={preview}
+          onCopy={copyRichSelection}
+          onContextMenu={(event) => contentMenu.current?.handleContextMenu(event)}
+          onScroll={(event) =>
+            localStorage.setItem(`${storageKey}-scroll`, String(event.currentTarget.scrollTop))
+          }
+        >
+          {overview}
+          <div className="markdown">
+            <DocumentMarkdown
+              text={editing ? draft.plan : (latest?.text ?? '')}
+              cwd={workspacePath(thread)}
+              host={fileHost(thread) ?? null}
+              openDocument={view}
+              onReady={(text) => {
+                setRenderedText(text);
+                restorePreviewScroll();
+              }}
+            />
+          </div>
+          {taskList}
+        </div>
+      )}
+      {!showEditor && (
+        <>
+          <DocumentQuote scroller={preview} target={quoteTarget} />
+          <ContentContextMenu ref={contentMenu} scroller={preview} label="Document actions" />
+        </>
+      )}
+    </div>
+  );
+}

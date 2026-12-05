@@ -1,0 +1,1031 @@
+//! Web pages in the workspace pane. Each browser tab's page is a borderless
+//! window of its own, a child of the main window laid over the place the
+//! window gives it in the pane, so it moves with the window and stays above
+//! it. A page is anyone's code, so it gets none of the window's commands (no
+//! capability names its window, or a remote origin, and `app.rs` refuses every
+//! command a page's window sends), nor the scripts the window's plugins would
+//! put into every web view (`WindowScripts`), it keeps its cookies and
+//! storage apart from the window's, it loads only `http` and `https`, and it
+//! is refused the microphone and the camera (`make`). The
+//! window hears where a page is and what it is called through `PAGE_EVENT`,
+//! and nothing else from it.
+//!
+//! Making a page takes a while, and the window may leave or close its tab
+//! meanwhile. `Pages` holds what the window last asked of each tab, so a page
+//! that has just been made is shown only if that is still wanted.
+
+use std::{collections::HashMap, path::PathBuf};
+
+use parking_lot::Mutex;
+
+use serde::Serialize;
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, RunEvent, Runtime, Url, Webview,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window,
+    ipc::Invoke,
+    plugin::Plugin,
+    webview::{NewWindowResponse, PageLoadEvent, PageLoadPayload, PermissionResponse},
+};
+
+const WINDOW: &str = "main";
+const PAGE_EVENT: &str = "river-pilot-browser-page";
+/// The pages' own cookie and storage jar, apart from the window's (macOS 14 and later).
+#[cfg(test)]
+const DATA_STORE: [u8; 16] = *b"river-pilot-web\0";
+/// What a tab shows before it is given an address.
+const BLANK: &str = "about:blank";
+
+/// What changed in tab `id`'s page; a field that did not change is left out.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PageChange {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loading: Option<bool>,
+}
+
+/// Where a tab's page is now, and what it is called.
+#[derive(Serialize)]
+pub struct Seen {
+    url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
+/// Where the window puts a page: logical pixels from the window's top left.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+pub struct Frame {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// What the window wants of a tab's page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wanted {
+    Shown(Frame),
+    Hidden,
+    Closed,
+}
+
+struct Page {
+    turn: u64,
+    wanted: Wanted,
+}
+
+/// What the window last asked of each browser tab. The window numbers what it asks (`turn`),
+/// so asks that arrive out of order settle on the last one made. A closed tab's entry stays,
+/// so a show heard late does not reopen its page; one asked after the close does, as when
+/// history brings the tab back.
+#[derive(Default)]
+pub struct Pages {
+    asked: Mutex<HashMap<String, Page>>,
+    /// Each page's title as it last was, for a window that was not listening when it changed.
+    titles: Mutex<HashMap<String, String>>,
+    /// Each tab's last requested or loaded address, so Reload can retry after a failed initial
+    /// provisional load leaves the webview with no current URL.
+    urls: Mutex<HashMap<String, Url>>,
+    /// Held while a page is brought to what the window wants of it, one tab at a time: an
+    /// ask heard meanwhile is acted on after, never between the reading and the doing.
+    settling: tokio::sync::Mutex<()>,
+    /// Isolated WebView data directory (Linux WebKitGTK) when running in an
+    /// isolated profile or renamed side-by-side instance.
+    data_dir: Mutex<Option<PathBuf>>,
+    /// Renamed side-by-side instance ID used to derive an isolated macOS
+    /// `WKWebsiteDataStore` identifier for browser tabs.
+    instance_id: Mutex<Option<String>>,
+}
+
+impl Pages {
+    /// Configures isolated browser storage for this window. Default instances
+    /// leave both unset so existing browser tabs keep their storage unchanged.
+    pub fn configure(&self, data_dir: Option<PathBuf>, instance_id: Option<String>) {
+        *self.data_dir.lock() = data_dir;
+        *self.instance_id.lock() = instance_id;
+    }
+
+    /// 16-byte `WKWebsiteDataStore` identifier for embedded browser tabs:
+    /// unchanged for the default app, isolated per renamed instance.
+    pub fn data_store_identifier(&self) -> [u8; 16] {
+        match self.instance_id.lock().as_deref() {
+            Some(id) if !id.is_empty() => river_pilot_core::instance::browser_data_store_id(id),
+            _ => river_pilot_core::flavor::current().browser_data_store_id,
+        }
+    }
+
+    /// Isolated browser WebView directory on Linux, if configured.
+    pub fn data_directory(&self) -> Option<PathBuf> {
+        self.data_dir.lock().clone()
+    }
+    /// Records that the window wants `wanted` of tab `id` as of `turn`, unless it has asked
+    /// something later.
+    fn want(&self, id: &str, turn: u64, wanted: Wanted) {
+        let mut asked = self.asked.lock();
+        let page = asked.entry(id.to_owned()).or_insert(Page { turn, wanted });
+        if turn >= page.turn {
+            page.turn = turn;
+            page.wanted = wanted;
+        }
+    }
+
+    /// What the window wants of tab `id` now.
+    fn wanted(&self, id: &str) -> Option<Wanted> {
+        self.asked.lock().get(id).map(|page| page.wanted)
+    }
+
+    fn remember_url(&self, id: &str, url: Url) {
+        if url.as_str() != BLANK {
+            self.urls.lock().insert(id.to_owned(), url);
+        }
+    }
+
+    fn last_url(&self, id: &str) -> Option<Url> {
+        self.urls.lock().get(id).cloned()
+    }
+
+    fn forget_if_closed(&self, id: &str) {
+        let asked = self.asked.lock();
+        if asked
+            .get(id)
+            .is_some_and(|page| page.wanted == Wanted::Closed)
+        {
+            self.titles.lock().remove(id);
+            self.urls.lock().remove(id);
+        }
+    }
+}
+
+/// Brings tab `id`'s page to what the window wants of it now, making it at `url` if it is
+/// wanted on screen and a show brought its address. Every ask ends here, in turn, so the
+/// page is left as the last ask has it however long a page took to make.
+async fn settle(app: &AppHandle, id: &str, url: Option<&str>) -> Result<(), String> {
+    let pages = app.state::<Pages>();
+    let _settling = pages.settling.lock().await;
+    let page = tab(app, id)?;
+    match (pages.wanted(id), page, url) {
+        (Some(Wanted::Shown(frame)), Some(page), _) => {
+            place(app, &page, frame)?;
+            show(app, &page)
+        }
+        (Some(Wanted::Shown(_)), None, Some(url)) => {
+            let page = make(app, id, url).await?;
+            // Making a page takes a while, and the window may have asked again meanwhile:
+            // what it wants now decides, not what it wanted when the making began.
+            match pages.wanted(id) {
+                Some(Wanted::Shown(frame)) => {
+                    place(app, &page, frame)?;
+                    show(app, &page)
+                }
+                Some(Wanted::Closed) => {
+                    pages.forget_if_closed(id);
+                    page.destroy().map_err(|error| error.to_string())
+                }
+                Some(Wanted::Hidden) | None => Ok(()),
+            }
+        }
+        (Some(Wanted::Hidden), Some(page), _) => page.hide().map_err(|error| error.to_string()),
+        (Some(Wanted::Closed), Some(page), _) => {
+            pages.forget_if_closed(id);
+            page.destroy().map_err(|error| error.to_string())
+        }
+        (Some(Wanted::Closed), None, _) => {
+            pages.forget_if_closed(id);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The webview label of tab `id`. The id is the window's, so it is held to what a label allows.
+fn label(id: &str) -> Result<String, String> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '-')
+    {
+        return Err(format!("{id:?} is not a browser tab id"));
+    }
+    Ok(format!("browser-{id}"))
+}
+
+/// A page a tab may load: `http` or `https`, or the blank page.
+fn page(url: &str) -> Result<Url, String> {
+    let parsed = Url::parse(url).map_err(|error| format!("{url:?} is not an address: {error}"))?;
+    if allowed(&parsed) {
+        Ok(parsed)
+    } else {
+        Err(format!(
+            "a browser tab opens http and https pages, not {}",
+            parsed.scheme()
+        ))
+    }
+}
+
+fn allowed(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https") || url.as_str() == BLANK
+}
+
+/// Whether the window labelled `label` is a browser tab's page.
+pub fn is_page(label: &str) -> bool {
+    label.starts_with("browser-")
+}
+
+fn tab(app: &AppHandle, id: &str) -> Result<Option<WebviewWindow>, String> {
+    Ok(app.get_webview_window(&label(id)?))
+}
+
+fn main(app: &AppHandle) -> Result<WebviewWindow, String> {
+    app.get_webview_window(WINDOW)
+        .ok_or_else(|| "the window is closed".to_owned())
+}
+
+fn tell(app: &AppHandle, change: PageChange) {
+    if let Err(error) = app.emit_to(WINDOW, PAGE_EVENT, change) {
+        tracing::error!(%error, "telling the window about a browser tab's page");
+    }
+}
+
+/// Lays `page` over `frame` of the main window.
+fn place(app: &AppHandle, page: &WebviewWindow, frame: Frame) -> Result<(), String> {
+    let main = main(app)?;
+    let scale = main.scale_factor().map_err(|error| error.to_string())?;
+    let origin = main.inner_position().map_err(|error| error.to_string())?;
+    let physical = |length: f64| (length * scale).round();
+    page.set_size(PhysicalSize::new(
+        physical(frame.width).max(1.0) as u32,
+        physical(frame.height).max(1.0) as u32,
+    ))
+    .and_then(|()| {
+        page.set_position(PhysicalPosition::new(
+            origin.x + physical(frame.x) as i32,
+            origin.y + physical(frame.y) as i32,
+        ))
+    })
+    .map_err(|error| error.to_string())
+}
+
+/// Puts `page` on screen above the main window. A window taken off screen stops being its
+/// parent's child on macOS, so showing it makes it one again; that also brings it forward
+/// without taking the keyboard.
+fn show(app: &AppHandle, page: &WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::{msg_send, runtime::AnyObject};
+        let parent = main(app)?.ns_window().map_err(|error| error.to_string())? as usize;
+        let child = page.ns_window().map_err(|error| error.to_string())? as usize;
+        page.run_on_main_thread(move || {
+            // SAFETY: both are live NSWindows of this app, used on the main thread; 1 is
+            // NSWindowAbove.
+            unsafe {
+                let parent = parent as *mut AnyObject;
+                let child = child as *mut AnyObject;
+                let _: () = msg_send![parent, addChildWindow: child, ordered: 1isize];
+            }
+        })
+        .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        page.show().map_err(|error| error.to_string())
+    }
+}
+
+/// Reads `page`'s active URL without calling `WebviewWindow::url()`, which panics in
+/// `wry`/`tauri-runtime-wry` when a webview has no active URL yet (for example on macOS
+/// when `WKWebView.URL == nil` after a failed initial provisional load, or on Linux when
+/// `WebKitWebView::uri()` returns `None`).
+async fn current_url(page: &WebviewWindow) -> Option<Url> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::url(page).await
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use webkit2gtk::WebViewExt;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        page.with_webview(move |webview| {
+            let current = webview
+                .inner()
+                .uri()
+                .and_then(|uri| Url::parse(uri.as_str()).ok());
+            drop(send.send(current));
+        })
+        .ok()?;
+        receive.await.ok().flatten()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        page.url().ok()
+    }
+}
+
+/// Shows tab `id`'s page in `frame`, opening it at `url` if the tab has no page yet. A page
+/// that takes a while to make is shown only if the window still wants it shown by then.
+#[tauri::command]
+pub async fn browser_show(
+    app: AppHandle,
+    id: String,
+    turn: u64,
+    url: String,
+    frame: Frame,
+) -> Result<Option<Seen>, String> {
+    let pages = app.state::<Pages>();
+    pages.want(&id, turn, Wanted::Shown(frame));
+    settle(&app, &id, Some(&url)).await?;
+    // The page may have gone elsewhere while its tab was out of the window, where no one
+    // heard: the window is told where the page is now.
+    let seen = match tab(&app, &id)? {
+        Some(page) => current_url(&page).await.map(|url| Seen {
+            url: url.to_string(),
+            title: pages.titles.lock().get(&id).cloned(),
+        }),
+        None => None,
+    };
+    Ok(seen)
+}
+
+/// Makes tab `id`'s page at `url`, off screen.
+async fn make(app: &AppHandle, id: &str, url: &str) -> Result<WebviewWindow, String> {
+    let id = id.to_owned();
+    let events = app.clone();
+    let titles = app.clone();
+    let opener = app.clone();
+    let page_id = id.clone();
+    let title_id = id.clone();
+    let tab_label = label(&id)?;
+    let opened_label = tab_label.clone();
+    let opened_id = id.clone();
+    let url = page(url)?;
+    let parent = main(app)?;
+    let pages = app.state::<Pages>();
+    pages.remember_url(&id, url.clone());
+    let store_id = pages.data_store_identifier();
+    let data_dir = pages.data_directory();
+    let mut builder = WebviewWindowBuilder::new(app, tab_label, WebviewUrl::External(url))
+        .parent(&parent)
+        .map_err(|error| error.to_string())?
+        .decorations(false)
+        .resizable(false)
+        .shadow(false)
+        .skip_taskbar(true)
+        .focused(false)
+        .visible(false)
+        // A web view with no answer of its app's grants a page's request to
+        // capture audio or video, and macOS gives the microphone to River Pilot
+        // as a whole: the page would hear it with nothing asked. River Pilot
+        // has no way yet for the user to say yes to one site, so every request
+        // the web view puts to the app is refused; on macOS those are the ones
+        // for the microphone and the camera. The main window has its own web
+        // view and is not affected.
+        .on_permission_request(|_page, _kind| PermissionResponse::Deny)
+        .on_navigation(allowed)
+        // A link that asks for a window of its own opens in its tab instead.
+        .on_new_window(move |url, _features| {
+            if allowed(&url)
+                && let Some(page) = opener.get_webview_window(&opened_label)
+            {
+                opener
+                    .state::<Pages>()
+                    .remember_url(&opened_id, url.clone());
+                if let Err(error) = page.navigate(url) {
+                    tracing::error!(%error, "opening a browser tab's link in the tab");
+                }
+            }
+            NewWindowResponse::Deny
+        })
+        .on_page_load(move |_page, payload| {
+            events
+                .state::<Pages>()
+                .remember_url(&page_id, payload.url().clone());
+            tell(
+                &events,
+                PageChange {
+                    id: page_id.clone(),
+                    url: Some(payload.url().to_string()),
+                    title: None,
+                    loading: Some(matches!(payload.event(), PageLoadEvent::Started)),
+                },
+            );
+        })
+        .on_document_title_changed(move |_page, title| {
+            titles
+                .state::<Pages>()
+                .titles
+                .lock()
+                .insert(title_id.clone(), title.clone());
+            tell(
+                &titles,
+                PageChange {
+                    id: title_id.clone(),
+                    url: None,
+                    title: Some(title),
+                    loading: None,
+                },
+            );
+        });
+    if let Some(dir) = data_dir {
+        builder = builder.data_directory(dir);
+    }
+    #[cfg(target_os = "macos")]
+    let builder =
+        builder.with_webview_configuration(macos::configuration(app, store_id).await?.into_inner());
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.data_store_identifier(store_id);
+    let page = builder.build().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "macos")]
+    if let Err(error) = crate::startup::suppress_writing_tools_affordance(&page) {
+        tracing::error!(
+            error = %format!("{error:#}"),
+            "macOS Writing Tools affordance suppression unavailable for browser tab"
+        );
+    }
+    Ok(page)
+}
+
+/// A picture of tab `id`'s page as it looks now, as a JPEG `data:` address, for the window to
+/// show in the page's place while a menu or dialog of its own lies over the pane. `None` where
+/// there is no page, or no way to picture one.
+#[tauri::command]
+pub async fn browser_snapshot(app: AppHandle, id: String) -> Result<Option<String>, String> {
+    let Some(page) = tab(&app, &id)? else {
+        return Ok(None);
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use base64::Engine;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        macos::snapshot(&page, send)?;
+        let jpeg = receive.await.map_err(|error| error.to_string())?;
+        Ok(jpeg.map(|bytes| {
+            format!(
+                "data:image/jpeg;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        }))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        drop(page);
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use macos::{wkwebview_url, wkwebview_url_from_ptr};
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::c_void;
+
+    use block2::RcBlock;
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
+    use parking_lot::Mutex;
+    use tauri::{AppHandle, Url, WebviewWindow};
+    use tokio::sync::oneshot::Sender;
+    use uuid::Uuid;
+
+    /// Reads the active URL of a live `WKWebView` on the main thread, returning `None`
+    /// when `WKWebView.URL` is `nil`, has no `absoluteString`, or is not a valid URL.
+    ///
+    /// Unlike `WebviewWindow::url` (which calls `wry::wkwebview::url_from_webview` and
+    /// panics on `webview.URL().unwrap()`), this never panics after a failed initial
+    /// provisional load.
+    pub fn wkwebview_url(webview: &WKWebView) -> Option<Url> {
+        // SAFETY: `webview` is a live `WKWebView` accessed on the main thread
+        // (`WKWebView` is `MainThreadOnly`). `URL` and `absoluteString` are public
+        // APIs returning nullable Objective-C objects.
+        let url = unsafe { webview.URL() }?;
+        let text = url.absoluteString()?.to_string();
+        Url::parse(&text).ok()
+    }
+
+    /// Reads the active URL from a raw `WKWebView` pointer on the main thread,
+    /// returning `None` for a null pointer or a webview whose `URL` is `nil`.
+    ///
+    /// # Safety
+    /// When non-null, `webview` must point to a live `WKWebView` (or subclass)
+    /// accessed on the main thread.
+    pub unsafe fn wkwebview_url_from_ptr(webview: *mut c_void) -> Option<Url> {
+        // SAFETY: Checked non-null by `as_ref()`; caller upholds liveness and
+        // main-thread affinity.
+        let view = unsafe { webview.cast::<WKWebView>().as_ref() }?;
+        wkwebview_url(view)
+    }
+
+    /// Reads `page`'s active URL on the main thread via `with_webview`.
+    pub async fn url(page: &WebviewWindow) -> Option<Url> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        page.with_webview(move |webview| {
+            // SAFETY: `inner()` is the page's live `WKWebView` (or null) and
+            // `with_webview` runs this closure on the main thread that owns it.
+            let current = unsafe { wkwebview_url_from_ptr(webview.inner()) };
+            drop(send.send(current));
+        })
+        .ok()?;
+        receive.await.ok().flatten()
+    }
+
+    pub struct MainThreadConfig(Retained<WKWebViewConfiguration>);
+
+    // SAFETY: Constructed on the main thread and handed straight to Tauri's
+    // `WebviewWindowBuilder::with_webview_configuration`, which stores it in
+    // `WebviewAttributes` (already `Send`) and passes it back to the main
+    // thread for `WKWebView` creation.
+    unsafe impl Send for MainThreadConfig {}
+
+    impl MainThreadConfig {
+        pub fn into_inner(self) -> Retained<WKWebViewConfiguration> {
+            self.0
+        }
+    }
+
+    /// Builds a browser tab's `WKWebViewConfiguration` on the main thread with
+    /// `store_id` as its isolated website data store and Writing Tools disabled.
+    pub async fn configuration(
+        app: &AppHandle,
+        store_id: [u8; 16],
+    ) -> Result<MainThreadConfig, String> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let result = crate::startup::webview_configuration(Some(Uuid::from_bytes(store_id)))
+                .map(MainThreadConfig)
+                .map_err(|error| format!("{error:#}"));
+            drop(send.send(result));
+        })
+        .map_err(|error| error.to_string())?;
+        receive.await.map_err(|error| error.to_string())?
+    }
+
+    /// Asks `page`'s WKWebView for a picture of itself and sends it on as JPEG bytes.
+    pub fn snapshot(page: &WebviewWindow, send: Sender<Option<Vec<u8>>>) -> Result<(), String> {
+        page.with_webview(move |webview| {
+            // WebKit calls the handler once; the lock is what lets a `Fn` block give the sender away.
+            let send = Mutex::new(Some(send));
+            let done = RcBlock::new(move |image: *mut AnyObject, _error: *mut AnyObject| {
+                // SAFETY: WebKit hands the handler a live NSImage, or nil with an error.
+                let bytes = unsafe { jpeg(image) };
+                if let Some(send) = send.lock().take() {
+                    drop(send.send(bytes));
+                }
+            });
+            // SAFETY: `inner` is the page's live WKWebView and `with_webview` runs this on the
+            // main thread that owns it. `takeSnapshotWithConfiguration:completionHandler:` is
+            // public API; a nil configuration pictures the visible page.
+            unsafe {
+                let view: &AnyObject = &*webview.inner().cast::<AnyObject>();
+                let _: () = msg_send![
+                    view,
+                    takeSnapshotWithConfiguration: std::ptr::null::<AnyObject>(),
+                    completionHandler: &*done
+                ];
+            }
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    /// `image` (an NSImage, or nil) as JPEG bytes.
+    ///
+    /// # Safety
+    /// `image` is nil or a live NSImage, on the main thread.
+    unsafe fn jpeg(image: *mut AnyObject) -> Option<Vec<u8>> {
+        if image.is_null() {
+            return None;
+        }
+        // SAFETY: public AppKit API on live objects; 3 is NSBitmapImageFileTypeJPEG. Each result
+        // is checked for nil before it is used, and the bytes are copied before `data` is freed.
+        unsafe {
+            let tiff: *mut AnyObject = msg_send![image, TIFFRepresentation];
+            if tiff.is_null() {
+                return None;
+            }
+            let bitmap: *mut AnyObject =
+                msg_send![class!(NSBitmapImageRep), imageRepWithData: tiff];
+            if bitmap.is_null() {
+                return None;
+            }
+            let properties: *mut AnyObject = msg_send![class!(NSDictionary), dictionary];
+            let data: *mut AnyObject =
+                msg_send![bitmap, representationUsingType: 3usize, properties: properties];
+            if data.is_null() {
+                return None;
+            }
+            let length: usize = msg_send![data, length];
+            let bytes: *const u8 = msg_send![data, bytes];
+            (!bytes.is_null()).then(|| std::slice::from_raw_parts(bytes, length).to_vec())
+        }
+    }
+}
+
+/// Takes tab `id`'s page off the window; the page stays loaded.
+#[tauri::command]
+pub async fn browser_hide(app: AppHandle, id: String, turn: u64) -> Result<(), String> {
+    app.state::<Pages>().want(&id, turn, Wanted::Hidden);
+    settle(&app, &id, None).await
+}
+
+/// Sends tab `id` to `url`.
+#[tauri::command]
+pub async fn browser_navigate(app: AppHandle, id: String, url: String) -> Result<(), String> {
+    let webview = tab(&app, &id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
+    let url = page(&url)?;
+    app.state::<Pages>().remember_url(&id, url.clone());
+    webview.navigate(url).map_err(|error| error.to_string())
+}
+
+/// Moves tab `id` through its history: back for a negative `steps`, forward for a positive, and
+/// a reload for none.
+#[tauri::command]
+pub async fn browser_step(app: AppHandle, id: String, steps: i32) -> Result<(), String> {
+    let webview = tab(&app, &id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
+    if steps == 0 {
+        // When an initial provisional load fails, WKWebView.URL stays nil and
+        // `reload()` is a no-op; retry the last requested address instead.
+        if current_url(&webview).await.is_none()
+            && let Some(url) = app.state::<Pages>().last_url(&id)
+        {
+            return webview.navigate(url).map_err(|error| error.to_string());
+        }
+        webview.reload()
+    } else {
+        webview.eval(format!("history.go({steps})"))
+    }
+    .map_err(|error| error.to_string())
+}
+
+/// Closes tab `id`'s page. A page still being made is closed as soon as it is.
+#[tauri::command]
+pub async fn browser_close(app: AppHandle, id: String, turn: u64) -> Result<(), String> {
+    app.state::<Pages>().want(&id, turn, Wanted::Closed);
+    settle(&app, &id, None).await
+}
+
+/// Opens `url` in the default browser instead of a browser tab, where the user chose it
+/// (`web-links.toml`).
+#[tauri::command]
+pub async fn browser_open_external(url: String) -> Result<(), String> {
+    open_external(&url, |url| {
+        tauri_plugin_opener::open_url(url, None::<&str>).map_err(|error| error.to_string())
+    })
+}
+
+/// Hands `url` to `open` only where `validate_open_url` takes it: an `http` or `https` address
+/// with a host, and nothing a shell or another app's handler could read differently.
+fn open_external(url: &str, open: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
+    river_pilot_core::link::serve::validate_open_url(url)
+        .map_err(|error| format!("Refused to open a link in the default browser: {error:#}"))?;
+    open(url)
+}
+
+/// The scripts of the window's plugins, which run in the window alone (`keep`).
+#[derive(Default)]
+pub struct WindowScripts(Vec<(String, bool)>);
+
+impl WindowScripts {
+    /// `plugin`, with the script Tauri would run in every web view taken out to run in the
+    /// window alone (`add`). A browser tab's page may call none of the plugins' commands,
+    /// so their scripts only fail there: the notification plugin's asks whether
+    /// notifications are allowed as each page loads and leaves the refusal unhandled, in
+    /// the page's own error reports; the dialog plugin's makes `alert` do nothing and
+    /// `confirm` return a promise, which a page takes for yes; and the opener plugin's
+    /// swallows each click on a link that opens a window of its own.
+    pub fn keep<R: Runtime, P: Plugin<R>>(&mut self, plugin: P) -> WindowOnly<P> {
+        if let Some(script) = plugin.initialization_script_2() {
+            // Wrapped as Tauri wraps a plugin's script.
+            self.0.push((
+                format!("(function () {{ {} }})();", script.script),
+                script.for_main_frame_only,
+            ));
+        }
+        WindowOnly(plugin)
+    }
+
+    /// `window`, the app's own, with the scripts `keep` took.
+    pub fn add<'a, R: Runtime, M: Manager<R>>(
+        &self,
+        window: WebviewWindowBuilder<'a, R, M>,
+    ) -> WebviewWindowBuilder<'a, R, M> {
+        self.0
+            .iter()
+            .fold(window, |window, (script, main_frame_only)| {
+                if *main_frame_only {
+                    window.initialization_script(script)
+                } else {
+                    window.initialization_script_for_all_frames(script)
+                }
+            })
+    }
+}
+
+/// A plugin whose script runs in the window alone (`WindowScripts::keep`); it is the
+/// plugin in everything else.
+pub struct WindowOnly<P>(P);
+
+impl<R: Runtime, P: Plugin<R>> Plugin<R> for WindowOnly<P> {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn initialize(
+        &mut self,
+        app: &AppHandle<R>,
+        config: serde_json::Value,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.0.initialize(app, config)
+    }
+
+    fn window_created(&mut self, window: Window<R>) {
+        self.0.window_created(window);
+    }
+
+    fn webview_created(&mut self, webview: Webview<R>) {
+        self.0.webview_created(webview);
+    }
+
+    fn on_navigation(&mut self, webview: &Webview<R>, url: &Url) -> bool {
+        self.0.on_navigation(webview, url)
+    }
+
+    fn on_page_load(&mut self, webview: &Webview<R>, payload: &PageLoadPayload<'_>) {
+        self.0.on_page_load(webview, payload);
+    }
+
+    fn on_event(&mut self, app: &AppHandle<R>, event: &RunEvent) {
+        self.0.on_event(app, event);
+    }
+
+    fn extend_api(&mut self, invoke: Invoke<R>) -> bool {
+        self.0.extend_api(invoke)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tauri::{Manager, plugin::Plugin};
+
+    use super::{Frame, Pages, Wanted, WindowScripts, label, open_external, page};
+
+    #[test]
+    fn a_tab_loads_only_web_pages() {
+        assert!(page("https://example.com/a?b#c").is_ok());
+        assert!(page("http://127.0.0.1:3000/").is_ok());
+        assert!(page("about:blank").is_ok());
+        for url in [
+            "file:///etc/passwd",
+            "tauri://localhost/",
+            "javascript:alert(1)",
+            "about:config",
+            "example.com",
+        ] {
+            assert!(page(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn only_a_web_address_reaches_the_default_browser() {
+        let mut opened = Vec::new();
+        for url in ["https://example.com/a?b#c", "http://127.0.0.1:3000/"] {
+            assert!(
+                open_external(url, |url| {
+                    opened.push(url.to_owned());
+                    Ok(())
+                })
+                .is_ok(),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            opened,
+            ["https://example.com/a?b#c", "http://127.0.0.1:3000/"]
+        );
+        for url in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "mailto:someone@example.com",
+            "smb://server/share",
+            "about:blank",
+            "example.com",
+            "https://example.com/a b",
+            "https://example.com/\n",
+        ] {
+            let refused = open_external(url, |url| panic!("{url:?} reached the opener"));
+            assert!(refused.is_err(), "{url:?}");
+        }
+        // The opener's own failure is the caller's to report.
+        assert_eq!(
+            open_external("https://example.com", |_| Err("no browser".to_owned())),
+            Err("no browser".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_tab_id_is_held_to_a_webview_label() {
+        assert_eq!(label("3f2a-9b").as_deref(), Ok("browser-3f2a-9b"));
+        for id in ["", "main", "a/b", "a b", "../x", &"a".repeat(65)] {
+            if id != "main" {
+                assert!(label(id).is_err(), "{id}");
+            }
+        }
+        // Every label carries the prefix, so no id names the window's own webview.
+        assert_eq!(label("main").as_deref(), Ok("browser-main"));
+    }
+
+    const FRAME: Frame = Frame {
+        x: 0.0,
+        y: 0.0,
+        width: 400.0,
+        height: 300.0,
+    };
+
+    #[test]
+    fn a_page_made_after_its_tab_was_left_or_closed_is_not_shown() {
+        let pages = Pages::default();
+        pages.want("a", 1, Wanted::Shown(FRAME));
+        // The window leaves the tab while its page is being made: that is what is found
+        // when the making is over.
+        pages.want("a", 2, Wanted::Hidden);
+        assert_eq!(pages.wanted("a"), Some(Wanted::Hidden));
+
+        pages.want("b", 3, Wanted::Shown(FRAME));
+        pages.want("b", 4, Wanted::Closed);
+        assert_eq!(pages.wanted("b"), Some(Wanted::Closed));
+    }
+
+    #[test]
+    fn asks_that_arrive_out_of_order_settle_on_the_last_one_made() {
+        let pages = Pages::default();
+        let moved = Frame { x: 10.0, ..FRAME };
+        pages.want("a", 5, Wanted::Hidden);
+        // An earlier show, heard late, does not bring the page back.
+        pages.want("a", 4, Wanted::Shown(FRAME));
+        assert_eq!(pages.wanted("a"), Some(Wanted::Hidden));
+        pages.want("a", 6, Wanted::Shown(moved));
+        assert_eq!(pages.wanted("a"), Some(Wanted::Shown(moved)));
+        // A show heard after the close it was asked before does not reopen the page.
+        pages.want("a", 8, Wanted::Closed);
+        pages.want("a", 7, Wanted::Shown(FRAME));
+        assert_eq!(pages.wanted("a"), Some(Wanted::Closed));
+        // One asked after the close does: history brought the tab back.
+        pages.want("a", 9, Wanted::Shown(FRAME));
+        assert_eq!(pages.wanted("a"), Some(Wanted::Shown(FRAME)));
+    }
+
+    #[test]
+    fn browser_tabs_keep_default_store_when_unconfigured_and_isolate_when_renamed() {
+        let default_pages = Pages::default();
+        assert_eq!(default_pages.data_store_identifier(), super::DATA_STORE);
+        assert_eq!(default_pages.data_directory(), None);
+
+        let a = Pages::default();
+        a.configure(
+            Some(std::path::PathBuf::from("/isolated/a/browser-webview")),
+            Some(river_pilot_core::instance::derive_id("River Pilot 1")),
+        );
+        let b = Pages::default();
+        b.configure(
+            Some(std::path::PathBuf::from("/isolated/b/browser-webview")),
+            Some(river_pilot_core::instance::derive_id("River-Pilot-1")),
+        );
+        assert_ne!(a.data_store_identifier(), super::DATA_STORE);
+        assert_ne!(a.data_store_identifier(), b.data_store_identifier());
+        assert_eq!(
+            a.data_directory(),
+            Some(std::path::PathBuf::from("/isolated/a/browser-webview"))
+        );
+        assert_ne!(a.data_directory(), b.data_directory());
+    }
+
+    #[test]
+    fn pages_tracks_last_url_and_clears_it_only_on_effective_close() {
+        let pages = Pages::default();
+        assert_eq!(pages.last_url("a"), None);
+
+        let first = page("http://192.0.2.10:5174/").unwrap();
+        pages.want("a", 11, Wanted::Shown(FRAME));
+        pages.remember_url("a", first.clone());
+        assert_eq!(pages.last_url("a"), Some(first.clone()));
+
+        // `about:blank` does not overwrite a real address remembered for retry.
+        pages.remember_url("a", page("about:blank").unwrap());
+        assert_eq!(pages.last_url("a"), Some(first.clone()));
+
+        let next = page("https://example.com/docs").unwrap();
+        pages.remember_url("a", next.clone());
+        assert_eq!(pages.last_url("a"), Some(next.clone()));
+
+        pages
+            .titles
+            .lock()
+            .insert("a".to_owned(), "Docs".to_owned());
+
+        // A stale close arriving after a newer reopen is ignored and must preserve
+        // the current tab's retry URL and title.
+        pages.want("a", 10, Wanted::Closed);
+        pages.forget_if_closed("a");
+        assert_eq!(pages.wanted("a"), Some(Wanted::Shown(FRAME)));
+        assert_eq!(pages.last_url("a"), Some(next));
+        assert_eq!(
+            pages.titles.lock().get("a").map(String::as_str),
+            Some("Docs")
+        );
+
+        // An effective close clears both the retry URL and cached title.
+        pages.want("a", 12, Wanted::Closed);
+        pages.forget_if_closed("a");
+        assert_eq!(pages.wanted("a"), Some(Wanted::Closed));
+        assert_eq!(pages.last_url("a"), None);
+        assert_eq!(pages.titles.lock().get("a"), None);
+    }
+
+    #[test]
+    fn the_plugins_scripts_run_in_the_window_and_in_no_page() {
+        type R = tauri::test::MockRuntime;
+        let mut scripts = WindowScripts::default();
+        let kept: Vec<Box<dyn Plugin<R>>> = vec![
+            Box::new(scripts.keep(tauri_plugin_clipboard_manager::init())),
+            Box::new(scripts.keep(tauri_plugin_dialog::init())),
+            Box::new(scripts.keep(tauri_plugin_opener::init())),
+            Box::new(scripts.keep(tauri_plugin_notification::init())),
+        ];
+        // Tauri runs every plugin's script in every web view, a browser tab's page too:
+        // a kept plugin gives it none.
+        for plugin in &kept {
+            assert!(
+                plugin.initialization_script_2().is_none(),
+                "{}",
+                plugin.name()
+            );
+        }
+        // The window is given each script the plugins have, as Tauri would run it.
+        let own: Vec<_> = [
+            tauri_plugin_clipboard_manager::init::<R>().initialization_script_2(),
+            tauri_plugin_dialog::init::<R>().initialization_script_2(),
+            tauri_plugin_opener::init::<R>().initialization_script_2(),
+            tauri_plugin_notification::init::<R>().initialization_script_2(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        assert!(!own.is_empty());
+        assert_eq!(scripts.0.len(), own.len());
+        for ((script, main_frame_only), own) in scripts.0.iter().zip(&own) {
+            assert!(script.contains(&own.script));
+            assert_eq!(*main_frame_only, own.for_main_frame_only);
+        }
+
+        // In everything else a kept plugin is the plugin: it sets itself up in the app.
+        let app = tauri::test::mock_builder()
+            .plugin(WindowScripts::default().keep(tauri_plugin_notification::init()))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        assert!(
+            app.try_state::<tauri_plugin_notification::Notification<R>>()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn macos_info_plists_allow_web_content_http_without_disabling_app_ats() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for file in ["Info.plist", "Info.plist.tpl"] {
+            let path = manifest_dir.join(file);
+            let value = plist::Value::from_file(&path)
+                .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+            let root = value
+                .as_dictionary()
+                .unwrap_or_else(|| panic!("{} root must be a dict", path.display()));
+            let ats = root
+                .get("NSAppTransportSecurity")
+                .and_then(plist::Value::as_dictionary)
+                .unwrap_or_else(|| {
+                    panic!("{} must define NSAppTransportSecurity dict", path.display())
+                });
+            assert_eq!(
+                ats.get("NSAllowsArbitraryLoadsInWebContent")
+                    .and_then(plist::Value::as_boolean),
+                Some(true),
+                "{} must set NSAllowsArbitraryLoadsInWebContent = true",
+                path.display()
+            );
+            assert!(
+                ats.get("NSAllowsArbitraryLoads").is_none(),
+                "{} must not weaken non-web ATS via NSAllowsArbitraryLoads",
+                path.display()
+            );
+            assert!(
+                ats.get("NSAllowsLocalNetworking").is_none(),
+                "{} must not broaden app-wide ATS via NSAllowsLocalNetworking",
+                path.display()
+            );
+        }
+    }
+}

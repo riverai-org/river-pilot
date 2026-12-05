@@ -1,0 +1,205 @@
+/*
+ * Controls: the button, the field, the switch and the segmented choice, each
+ * in one height, one radius and one focus ring, with an edge that reaches
+ * 3:1 (`--control`).
+ *
+ * They apply inside `.modal`, the shell of Settings and of every dialog, and
+ * nowhere else: every selector here starts at `.modal` or at a part of the
+ * Settings window. The base rules weigh what style.css's own `button` and
+ * `input` weigh, so a place that draws its own control, such as a list row,
+ * keeps it.
+ */
+
+/* The shell. */
+.modal {
+  padding: 22px 24px;
+  border-radius: 12px;
+  box-shadow: 0 24px 64px rgb(0 0 0 / 0.32);
+}
+.modal h2 {
+  font-size: 16px;
+  font-weight: 600;
+}
+.modal label {
+  font-size: 12px;
+}
+
+/*
+ * Button. `primary` is the one action a dialog is for, `danger` cannot be
+ * undone, and `subtle` is there when wanted and quiet until then. A button
+ * that is a row of a list is a row, and keeps its own look.
+ */
+:where(.modal) button:where(:not([class]), .primary, .danger, .subtle):not(:where(li > button)) {
+  min-height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+:where(.modal) button:where(:not([class]), .danger, .subtle):hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+:where(.modal) button:where(:not([class]), .danger, .subtle):active:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 15%, transparent);
+}
+:where(.modal) button.primary {
+  border-color: transparent;
+}
+:where(.modal) button.primary:active:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-hover) 86%, var(--accent-ink));
+}
+:where(.modal) button.danger {
+  border-color: color-mix(in srgb, var(--error) 62%, transparent);
+  color: var(--error);
+}
+:where(.modal) button.danger:hover:not(:disabled) {
+  background: var(--error-bg);
+}
+:where(.modal) button.subtle {
+  border-color: transparent;
+  background: none;
+  color: var(--muted);
+  font-weight: 400;
+}
+:where(.modal) button.subtle:hover:not(:disabled) {
+  color: var(--text);
+}
+/* The action a dialog ends on, when it spans the dialog. */
+.modal > .primary {
+  min-height: 32px;
+}
+/* Closing a dialog: a square in its top corner. */
+.modal > .row button,
+.modal > header > button,
+.settings-head button {
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  font-size: 18px;
+  font-weight: 400;
+  line-height: 1;
+}
+.modal > .row button:hover,
+.modal > header > button:hover,
+.settings-head button:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+}
+
+/* Field: a line of text, a longer text, or a choice from a menu. */
+.modal
+  input:where(
+    :not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'])
+  ),
+.modal select,
+.modal textarea {
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  background: var(--canvas);
+  color: var(--text);
+  font-size: 13px;
+}
+.modal
+  input:where(
+    :not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file'])
+  ),
+.modal select {
+  height: 28px;
+  padding: 0 10px;
+}
+.modal textarea {
+  padding: 6px 10px;
+}
+.modal :where(input, textarea)::placeholder {
+  color: var(--subtle);
+}
+.modal :where(input, select, textarea):disabled {
+  opacity: 0.5;
+}
+/* A tick or a dot takes the theme's accent, not the system's. */
+.modal input:where([type='checkbox'], [type='radio']) {
+  accent-color: var(--accent);
+}
+
+/*
+ * Switch: an on-off choice whose label has the class `check`. It is still a
+ * checkbox to the keyboard and to a screen reader.
+ */
+.modal label.check input[type='checkbox'] {
+  flex: none;
+  appearance: none;
+  width: 30px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 9px;
+  background: var(--control) radial-gradient(circle closest-side, var(--surface) 94%, transparent)
+    2px 50% / 14px 14px no-repeat;
+  cursor: pointer;
+  transition:
+    background-position 0.12s,
+    background-color 0.12s;
+}
+.modal label.check input[type='checkbox']:checked {
+  background-color: var(--accent);
+  background-image: radial-gradient(circle closest-side, var(--accent-ink) 94%, transparent);
+  background-position: 14px 50%;
+}
+
+/*
+ * Segmented choice: a few radios in a row, drawn from their labels. The
+ * radios stay in the page for the keyboard and for a screen reader.
+ */
+.modal .row[role='radiogroup'] {
+  gap: 0;
+}
+.modal .row[role='radiogroup'] > label {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+  margin: 0 0 0 -1px;
+  padding: 0 12px;
+  border: 1px solid var(--control);
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.modal .row[role='radiogroup'] > label:first-child {
+  margin-left: 0;
+  border-radius: 6px 0 0 6px;
+}
+.modal .row[role='radiogroup'] > label:has(+ :not(label)),
+.modal .row[role='radiogroup'] > label:last-child {
+  border-radius: 0 6px 6px 0;
+}
+.modal .row[role='radiogroup'] > label:has(input:checked) {
+  background: var(--selected);
+  color: var(--text);
+  font-weight: 500;
+}
+.modal .row[role='radiogroup'] > label:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.modal .row[role='radiogroup'] > label input {
+  position: absolute;
+  width: auto;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+.modal .row[role='radiogroup'] > .muted {
+  margin-left: 12px;
+  font-size: 12px;
+}

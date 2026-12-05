@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="dashboard_also_unread">%1$s, unread</string>
+    <string name="dashboard_count">%1$d</string>
+    <string name="dashboard_stage_blocked">Blocked</string>
+    <string name="dashboard_stage_in_flight">In flight</string>
+    <string name="dashboard_stage_ready">Ready to merge</string>
+
+    <string name="message_answer_skipped">Skipped</string>
+    <string name="message_answer_unavailable">Answer details unavailable</string>
+    <string name="message_answered">↳ Answered</string>
+    <string name="message_answered_at">↳ Answered · %1$s</string>
+    <string name="message_code_copy">Copy</string>
+    <string name="message_code_copied">Copied</string>
+    <string name="message_compacted">Context compacted</string>
+    <string name="message_finding_question">Finding question…</string>
+    <string name="message_from">From %1$s</string>
+    <string name="message_from_unavailable">From unavailable thread</string>
+    <string name="message_load_answer">Read full answer</string>
+    <string name="message_load_answer_failed">Retry loading full answer</string>
+    <string name="message_load_rest_failed">Could not load the rest of this message. Try again</string>
+    <string name="message_load_whole">Show the whole message (%1$d KB)</string>
+    <string name="message_question_quote">“%1$s”</string>
+    <string name="message_question_reply">Reply to question</string>
+    <string name="message_question_unavailable">Question unavailable</string>
+    <string name="message_shorten_questions">Shorten questions</string>
+    <string name="message_show_answer">Show answer</string>
+    <string name="message_show_question">Show question</string>
+    <string name="message_show_questions">Show full questions</string>
+
+    <string name="settings_advanced">Advanced</string>
+    <string name="settings_cache">Cache</string>
+    <string name="settings_cache_explanation">Queued messages are kept when you clear saved conversations.</string>
+    <string name="settings_clear_cache">Clear cache</string>
+    <string name="settings_clear_failed">Couldn’t clear the cache. Try again.</string>
+    <string name="settings_clearing">Clearing…</string>
+    <string name="settings_done">Done</string>
+    <string name="settings_saved_conversations">Saved conversations</string>
+    <string name="settings_title">Settings</string>
+
+    <string name="thread_mark_delegating">Delegating</string>
+    <string name="thread_mark_disconnected">Disconnected</string>
+    <string name="thread_mark_failed">Failed</string>
+    <string name="thread_mark_idle">Idle</string>
+    <string name="thread_mark_stopped">Stopped</string>
+    <string name="thread_mark_unread">Unread</string>
+    <string name="thread_mark_waiting">Needs you</string>
+
+    <string name="time_date_clock">%1$s, %2$s</string>
+    <plurals name="time_days_ago">
+        <item quantity="one">%1$dd ago</item>
+        <item quantity="other">%1$dd ago</item>
+    </plurals>
+    <plurals name="time_hours_ago">
+        <item quantity="one">%1$dh ago</item>
+        <item quantity="other">%1$dh ago</item>
+    </plurals>
+    <string name="time_just_now">just now</string>
+    <plurals name="time_minutes_ago">
+        <item quantity="one">%1$dm ago</item>
+        <item quantity="other">%1$dm ago</item>
+    </plurals>
+    <string name="time_now">now</string>
+    <plurals name="time_seconds_ago">
+        <item quantity="one">%1$ds ago</item>
+        <item quantity="other">%1$ds ago</item>
+    </plurals>
+    <plurals name="time_short_minutes">
+        <item quantity="one">%1$dm</item>
+        <item quantity="other">%1$dm</item>
+    </plurals>
+    <string name="time_yesterday_clock">Yesterday, %1$s</string>
+</resources>

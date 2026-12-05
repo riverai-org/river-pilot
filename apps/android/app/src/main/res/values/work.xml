@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="work_title">Working</string>
+    <string name="work_done">Worked</string>
+    <string name="work_done_in">Worked %1$s</string>
+    <string name="work_close">Close work details</string>
+    <string name="work_expanded">Expanded</string>
+    <string name="work_collapsed">Collapsed</string>
+    <string name="work_output">Output</string>
+    <plurals name="work_loading_steps">
+        <item quantity="one">Loading %1$d step…</item>
+        <item quantity="other">Loading %1$d steps…</item>
+    </plurals>
+    <string name="work_steps_failed">Couldn’t load these steps.</string>
+    <string name="work_retry">Try again</string>
+    <string name="work_show_all">Show all</string>
+    <string name="work_show_output">Show output</string>
+    <string name="work_arguments_preview">Long arguments are cut at 1 KB.</string>
+    <string name="work_content_changed">This content changed while loading. Load it again.</string>
+    <string name="work_body_failed">Couldn’t load the rest. Try again.</string>
+    <string name="work_loading">Loading…</string>
+    <string name="work_load_size">%1$s (%2$s)</string>
+    <string name="work_show_more">Show more (%1$s of %2$s shown)</string>
+    <string name="work_bytes">%1$d B</string>
+    <string name="work_kilobytes">%1$d KB</string>
+    <string name="work_megabytes">%1$d MB</string>
+</resources>

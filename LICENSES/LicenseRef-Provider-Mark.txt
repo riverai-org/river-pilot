@@ -1,0 +1,13 @@
+A provider's mark
+
+The logo marked with this identifier is the trademark of the company whose
+service River Pilot connects to, and that company holds every right in it. River Pilot
+shows it in Settings, beside the provider's name, only to say which provider
+an entry is. It is shown unmodified apart from being drawn in one colour (the
+text's) and scaled to fit the icon's grid, and showing it implies no
+affiliation with or endorsement by its owner.
+
+It is not licensed under River Pilot's license, the Apache License 2.0, or any
+other license: nothing here grants a right to use, copy, modify or
+distribute it. Anyone who wants to use it elsewhere needs its owner's
+permission or another lawful basis of their own.

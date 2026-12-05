@@ -1,0 +1,38 @@
+name: Android's native library
+description: >-
+  What the Android app's build needs to build River Pilot's native library
+  (river-pilot-mobile-ffi): the workspace's Rust toolchain with the Android targets
+  asked for (the three the app ships by default), cargo-ndk, the NDK, and,
+  unless asked not to, the pinned cargo-about for the release notices' Rust
+  part. Requires checkout, python3 and the Android SDK's sdkmanager.
+inputs:
+  targets:
+    description: The Rust targets to add, separated by spaces.
+    required: false
+    default: aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+  notices:
+    description: Whether to restore the pinned cargo-about ('true' or 'false').
+    required: false
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    # cargo-ndk 4.1.2 and NDK r27d, as apps/android/README.md says: cargo-ndk
+    # aligns the 64-bit libraries for 16 KB pages with that NDK.
+    - name: Rust targets, cargo-ndk and the NDK
+      shell: bash
+      env:
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        set -euo pipefail
+        rustup show active-toolchain
+        # shellcheck disable=SC2086 # one target per word
+        rustup target add $TARGETS
+        command -v cargo-ndk > /dev/null || cargo install cargo-ndk --version 4.1.2 --locked
+        sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+        yes | "$sdkmanager" --licenses > /dev/null || true
+        "$sdkmanager" --install "ndk;27.3.13750724" > /dev/null
+        echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.3.13750724" >> "$GITHUB_ENV"
+
+    - if: inputs.notices == 'true'
+      uses: ./.github/actions/cargo-about

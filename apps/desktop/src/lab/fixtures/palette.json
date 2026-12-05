@@ -1,0 +1,21 @@
+{
+  "files": [
+    "README.md",
+    "package.json",
+    "bin/tidewatch.js",
+    "src/cli.js",
+    "src/extrema.js",
+    "src/format.js",
+    "src/harmonics.js",
+    "src/render.js",
+    "src/stations.js",
+    "src/stations/boston.json",
+    "src/stations/reykjavik.json",
+    "test/extrema.test.js",
+    "test/format.test.js",
+    "test/harmonics.test.js",
+    "test/render.test.js",
+    "docs/constituents.md",
+    "docs/release.md"
+  ]
+}

@@ -1,0 +1,11 @@
+allowBuilds:
+  edgedriver: false
+  esbuild: false
+  geckodriver: false
+overrides:
+  '@puppeteer/browsers': ^3.2.3
+  'cross-spawn@>=7.0.0 <7.1.0': ^7.1.0
+  katex: $katex
+  serialize-javascript: ^7.1.2
+patchedDependencies:
+  mermaid@12.1.0: patches/mermaid@12.1.0.patch

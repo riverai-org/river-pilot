@@ -1,0 +1,3449 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, hash_map::RandomState},
+    future::Future,
+    hash::BuildHasher,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+use anyhow::{Context, Result};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tracing::warn;
+
+pub use crate::auth::{
+    AuthScheme, Authorizer, Credential, Endpoint, SessionAuth, SessionCredentials,
+};
+use crate::{
+    dialect::{Dialect, LateToolOutputs},
+    item::{FunctionCall, Item, ReasoningSource},
+};
+
+impl Dialect {
+    /// The source this dialect's reasoning items carry.
+    pub fn reasoning_source(&self) -> ReasoningSource {
+        ReasoningSource::scope(if self.reasoning_scope.is_empty() {
+            ReasoningSource::LEGACY_SCOPE
+        } else {
+            &self.reasoning_scope
+        })
+    }
+
+    fn output_item(&self, value: Value) -> Result<Item, RequestError> {
+        let mut item = serde_json::from_value::<Item>(value)
+            .map_err(|error| RequestError::Terminal(format!("invalid output item: {error}")))?;
+        if let Item::Reasoning(reasoning) = &mut item {
+            reasoning.source = Some(self.reasoning_source());
+        }
+        Ok(item)
+    }
+
+    /// Whether a refused response's headers say the account's quota is
+    /// spent (`quota_header`), which waiting does not fix.
+    pub fn quota_exhausted(&self, headers: &reqwest::header::HeaderMap) -> bool {
+        self.quota_header
+            .as_deref()
+            .is_some_and(|name| headers.contains_key(name))
+    }
+}
+
+/// A Tab suggestion's reply is cut at 64 KiB of stream (`preview_text`).
+/// Confirmed by the maintainer, Nov 30, 2026.
+pub(crate) const PREVIEW_STREAM_BYTES: usize = 64 * 1024;
+/// A Tab suggestion asks for at most 768 output tokens, and no cap on a
+/// ChatGPT seat, which takes none (`preview_text`). Confirmed by the maintainer, Nov 30, 2026.
+pub(crate) const PREVIEW_OUTPUT_TOKENS: u32 = 768;
+
+pub fn request_header(
+    value: &str,
+) -> Result<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
+    let (name, value) = value
+        .split_once(':')
+        .context("request header must use 'name: value'")?;
+    let name = reqwest::header::HeaderName::from_bytes(name.trim().as_bytes())
+        .context("invalid request header name")?;
+    let value = reqwest::header::HeaderValue::from_str(value.trim())
+        .context("invalid request header value")?;
+    Ok((name, value))
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Request {
+    pub model: String,
+    pub instructions: String,
+    pub input: Vec<Item>,
+    pub tools: Vec<Value>,
+    pub effort: Option<String>,
+    /// The thread's cache routing key for OpenAI. Meta shares an app-level key.
+    pub thread: Option<String>,
+    /// Send `tools` for the cached prefix but forbid calling them, as a
+    /// compaction summary does.
+    #[serde(default)]
+    pub tools_read_only: bool,
+    /// The provider-hosted web search to offer, while it is enabled.
+    #[serde(default)]
+    pub web_search: Option<crate::HostedSearch>,
+}
+
+/// One entry of an endpoint's `GET /models`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelEntry {
+    pub id: String,
+    pub owned_by: Option<String>,
+}
+
+impl Request {
+    pub(crate) fn preview(model: &str, instructions: &str, input: String) -> Self {
+        Self {
+            model: model.into(),
+            instructions: instructions.into(),
+            input: vec![Item::user_text(input)],
+            tools: vec![],
+            effort: Some("low".into()),
+            thread: None,
+            tools_read_only: true,
+            web_search: None,
+        }
+    }
+
+    /// The Responses body for a server that reads every flag
+    /// (`Dialect::full`).
+    pub fn body(&self) -> Value {
+        self.body_for(&Dialect::full())
+    }
+
+    /// The Responses body for a server that reads `dialect`.
+    pub fn body_for(&self, dialect: &Dialect) -> Value {
+        // Only a server whose dialect hosts web search gets the tool.
+        let web_search = self.web_search.as_ref().filter(|_| dialect.hosted_search);
+        let mut tools = match web_search {
+            Some(_) => crate::hosted_search::without_replaced(&self.tools),
+            None => self.tools.clone(),
+        };
+        let mut include = vec!["reasoning.encrypted_content"];
+        if let Some(search) = web_search {
+            tools.push(search.openai_tool());
+            include.push(crate::hosted_search::OPENAI_SOURCES);
+        }
+        let mut input = input_items(&self.input, dialect, web_search.is_some());
+        let instructions_lead_input =
+            !caches_instructions(&self.model) && !self.instructions.is_empty();
+        // `instructions` is then left out on every route, as Codex
+        // (codex-rs 0.162 and later) leaves it out on the ChatGPT backend.
+        if instructions_lead_input {
+            input.insert(0, json!(Item::developer_text(self.instructions.clone())));
+        }
+        let mut body = json!({
+            "model": self.model,
+            "input": input,
+            "tools": tools,
+            "tool_choice": if self.tools_read_only { "none" } else { "auto" },
+            "parallel_tool_calls": true,
+            "stream": true,
+            "store": false,
+            "include": include,
+        });
+        if !instructions_lead_input {
+            body["instructions"] = json!(self.instructions);
+        }
+        if let Some(effort) = &self.effort {
+            body["reasoning"] = json!({"effort": effort, "summary": "auto"});
+        }
+        if let Some(key) = &dialect.cache_key {
+            body["prompt_cache_key"] = json!(key);
+        } else if let Some(thread) = &self.thread {
+            body["prompt_cache_key"] = json!(thread);
+        }
+        body
+    }
+}
+
+fn supports_reasoning_effort(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    // GPT-3.5 / GPT-4 family models (e.g. gpt-4o-mini, gpt-4.1-mini, gpt-4.1-nano)
+    // are non-reasoning models and reject the `reasoning` parameter on Responses.
+    let Some(rest) = lower.strip_prefix("gpt-") else {
+        return true;
+    };
+    !matches!(rest.as_bytes().first(), Some(b'3' | b'4'))
+}
+
+/// Whether the server reads a request's top-level `instructions` from the
+/// prompt cache for `model`. From GPT-6.2 on, OpenAI's Responses API appends
+/// them after `input` and bills them uncached on every request, so the
+/// system prompt must lead `input` as a developer message to be cached.
+///
+/// The rule follows the model, not the provider: a `gpt-<major>.<minor>`
+/// model is OpenAI's wherever it is served, so it reaches OpenAI's API, the
+/// ChatGPT seat and a gateway that relays OpenAI's models under their own
+/// names alike. Every other model, `gpt-oss` included, keeps `instructions`.
+fn caches_instructions(model: &str) -> bool {
+    let Some(version) = model
+        .strip_prefix("gpt-")
+        .and_then(|rest| rest.split('-').next())
+    else {
+        return true;
+    };
+    let mut parts = version.split('.');
+    let Some(Ok(major)) = parts.next().map(str::parse::<u32>) else {
+        return true;
+    };
+    let minor = match parts.next().map(str::parse::<u32>) {
+        None => 0,
+        Some(Ok(minor)) => minor,
+        Some(Err(_)) => return true,
+    };
+    (major, minor) < (6, 2)
+}
+
+/// A call's first output fills its `function_call_output` slot. A later one
+/// is its result arriving after the model saw the running placeholder in that
+/// slot. It is appended, never swapped in, so every earlier request stays a
+/// prefix of this one and the provider's prompt cache still matches it. A
+/// dialect with `late_tool_outputs = "tool"` takes it as a second tool
+/// message, which keeps the turn's reasoning; the others take it as a user
+/// message.
+/// Hosted-tool records (`Item::Other`) go only back to a server that hosts
+/// the tool, and only while its web search is offered: another server, or
+/// the same one without the tool, rejects them.
+pub(crate) fn input_items(items: &[Item], dialect: &Dialect, web_search: bool) -> Vec<Value> {
+    let calls: HashMap<&str, &FunctionCall> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::FunctionCall(call) => Some((call.call_id.as_str(), call)),
+            _ => None,
+        })
+        .collect();
+    let mut answered: HashSet<&str> = HashSet::new();
+    let mut input: Vec<Value> = items
+        .iter()
+        .filter_map(|item| {
+            if let Item::Other(other) = item
+                && !(web_search && crate::hosted_search::belongs_to(other, "openai"))
+                && crate::hosted_search::is_hosted(other)
+            {
+                return None;
+            }
+            if let Item::FunctionCallOutput(output) = item
+                && !answered.insert(output.call_id.as_str())
+                && dialect.late_tool_outputs == LateToolOutputs::User
+            {
+                let call = calls.get(output.call_id.as_str()).copied();
+                return Some(json!(Item::user_text(output.late_text(call))));
+            }
+            if let Item::Reasoning(reasoning) = item {
+                if reasoning.source() != dialect.reasoning_source() {
+                    return None;
+                }
+                let mut value = json!(reasoning);
+                let object = value.as_object_mut().unwrap();
+                object.remove("source");
+                object.remove("native_step");
+                if !dialect.reasoning_text {
+                    object.remove("content");
+                }
+                return Some(value);
+            }
+            let mut value = json!(item);
+            if matches!(item, Item::Message(_) | Item::FunctionCall(_))
+                && let Some(object) = value.as_object_mut()
+            {
+                object.remove("id");
+                object.remove("native_step");
+            }
+            if !dialect.cache_breakpoints {
+                strip_breakpoint(&mut value);
+            }
+            if matches!(item, Item::Message(_)) {
+                outgoing_annotations(&mut value, dialect.annotations);
+            }
+            if matches!(item, Item::FunctionCallOutput(_))
+                && let Some(object) = value.as_object_mut()
+            {
+                object.remove("is_error");
+                object.remove("capture");
+                object.remove("exit_code");
+            }
+            Some(value)
+        })
+        .collect();
+    if dialect.message_phases {
+        let mut pending_reasoning = false;
+        let mut index = 0;
+        while index < input.len() {
+            match input[index]["type"].as_str() {
+                Some("reasoning") => pending_reasoning = true,
+                Some("function_call") => pending_reasoning = false,
+                Some("message") if input[index]["role"] == "assistant" => {
+                    pending_reasoning = false;
+                    if input[index + 1..]
+                        .iter()
+                        .find(|item| item["type"] != "reasoning")
+                        .is_some_and(|item| item["type"] == "function_call")
+                    {
+                        input[index]["phase"] = json!("commentary");
+                    }
+                }
+                Some("message") if pending_reasoning => {
+                    input.insert(
+                        index,
+                        json!({
+                            "type":"message", "role":"assistant",
+                            "content":[{"type":"output_text", "text":"(no visible output)"}]
+                        }),
+                    );
+                    pending_reasoning = false;
+                    index += 1;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+    input
+}
+
+/// Annotations are kept for display. Only a dialect with `annotations` takes
+/// them back, and only the `url_citation` shape with text offsets: Messages
+/// citations converted for display carry none.
+fn outgoing_annotations(item: &mut Value, annotations_allowed: bool) {
+    let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for part in content.iter_mut().filter_map(Value::as_object_mut) {
+        let Some(Value::Array(annotations)) = part.get_mut("annotations") else {
+            continue;
+        };
+        if annotations_allowed {
+            annotations.retain(|annotation| {
+                annotation["start_index"].is_u64() && annotation["end_index"].is_u64()
+            });
+        } else {
+            annotations.clear();
+        }
+        if annotations.is_empty() {
+            part.remove("annotations");
+        }
+    }
+}
+
+const BREAKPOINT: &str = "prompt_cache_breakpoint";
+
+/// Whether a raw stream event starts the response's first output item, for
+/// call timing: a Responses item, a Messages content block (thinking
+/// included), an Interactions step, or a Chat Completions chunk with output.
+pub fn starts_item(payload: &Value) -> bool {
+    let kind = payload["type"]
+        .as_str()
+        .or_else(|| payload["event_type"].as_str());
+    if payload["object"] == crate::chat::CHUNK {
+        let delta = &payload["choices"][0]["delta"];
+        return ["content", "reasoning_content", "reasoning"]
+            .iter()
+            .any(|key| delta[key].as_str().is_some_and(|text| !text.is_empty()))
+            || delta["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty());
+    }
+    matches!(
+        kind,
+        Some("response.output_item.added" | "content_block_start" | "step.start")
+    )
+}
+
+fn strip_breakpoint(item: &mut Value) {
+    if let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) {
+        for part in content {
+            if let Some(part) = part.as_object_mut() {
+                part.remove(BREAKPOINT);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_output_tokens: u64,
+    pub total_tokens: u64,
+    /// Provider-hosted web searches the response ran, as the provider
+    /// counts (and bills) them: OpenAI's `tool_usage.web_search.num_requests`,
+    /// which leaves out page opens, and Anthropic's
+    /// `usage.server_tool_use.web_search_requests`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub web_search_requests: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl Usage {
+    /// A Responses API response's usage, with the hosted searches it
+    /// reports beside `usage` in `tool_usage`.
+    pub fn of_response(response: &Value) -> Self {
+        Self {
+            web_search_requests: response["tool_usage"]["web_search"]["num_requests"]
+                .as_u64()
+                .unwrap_or(0),
+            ..Self::from_response(&response["usage"])
+        }
+    }
+
+    pub fn from_response(usage: &Value) -> Self {
+        Self {
+            input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
+            cached_input_tokens: usage["input_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0),
+            output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
+            reasoning_output_tokens: usage["output_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .unwrap_or(0),
+            total_tokens: usage["total_tokens"].as_u64().unwrap_or(0),
+            cache_creation_input_tokens: 0,
+            web_search_requests: 0,
+        }
+    }
+}
+
+/// Where one answered model request went and what identified it on the
+/// wire: the facts that decide which provider cache it can hit. A ChatGPT
+/// seat and the company API key keep separate caches.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Routing {
+    pub base_url: String,
+    /// The `model` the request body named. `None` on records from builds
+    /// that did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// `Credential::label` of the endpoint's credential.
+    pub auth: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_response_id: Option<String>,
+    /// Response headers that identify the upstream account and request,
+    /// passed through by the gateway: `openai-*`, `anthropic-*`, `x-codex-*`,
+    /// `x-gateway-*` and request ids.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// Whether the response carried `x-reasoning-included`: the provider's
+    /// usage already counts past encrypted reasoning. `None` on records
+    /// from builds that did not look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_included: Option<bool>,
+}
+
+impl Routing {
+    pub fn observe(
+        endpoint: &Endpoint,
+        body: &Value,
+        headers: &reqwest::header::HeaderMap,
+    ) -> Self {
+        let text = |key: &str| body[key].as_str().map(str::to_owned);
+        Self {
+            base_url: endpoint.base_url.clone(),
+            model: text("model"),
+            auth: endpoint.credential.label(),
+            prompt_cache_key: text("prompt_cache_key"),
+            previous_response_id: text("previous_response_id")
+                .or_else(|| text("previous_interaction_id")),
+            headers: headers
+                .iter()
+                .filter(|(name, _)| {
+                    let name = name.as_str();
+                    ["openai-", "anthropic-", "x-codex-", "x-gateway-"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+                        || matches!(name, "x-request-id" | "request-id")
+                })
+                .filter_map(|(name, value)| {
+                    Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
+                })
+                .collect(),
+            reasoning_included: Some(headers.contains_key("x-reasoning-included")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StreamEvent {
+    Retry {
+        retry: Option<Retry>,
+        discard: bool,
+    },
+    /// The endpoint accepted a request attempt and began its response.
+    Answered(Routing),
+    ItemAdded(Item),
+    TextDelta {
+        item_id: String,
+        delta: String,
+    },
+    ReasoningDelta {
+        item_id: String,
+        delta: String,
+    },
+    ArgumentsDelta {
+        item_id: String,
+        delta: String,
+    },
+    ItemDone(Item),
+    Completed {
+        usage: Usage,
+        response_id: String,
+    },
+    Failed(String),
+    Raw(Value),
+}
+
+pub type EventSink = mpsc::Sender<StreamEvent>;
+
+pub trait ResponsesClient: Send + Sync {
+    fn stream<'a>(
+        &'a self,
+        request: &'a Request,
+        sink: EventSink,
+    ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>>;
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Completion {
+    pub items: Vec<Item>,
+    pub usage: Usage,
+    pub response_id: String,
+    /// The response stopped at the output token limit. `items` holds what was
+    /// written before the cut, and a function call cut off mid-input carries
+    /// arguments that are not valid JSON.
+    pub truncated: bool,
+    /// The provider paused a long server-side tool turn (Anthropic
+    /// `pause_turn`); the next request resumes it with no new input.
+    pub paused: bool,
+}
+
+impl Completion {
+    /// Only a complete, single assistant reply can become an editable suggestion.
+    pub(crate) fn preview_text(self) -> Option<String> {
+        if self.truncated || self.paused {
+            return None;
+        }
+        let mut visible = self
+            .items
+            .into_iter()
+            .filter(|item| !matches!(item, Item::Reasoning(_)));
+        let text = visible.next()?.assistant_text()?;
+        visible.next().is_none().then_some(text)
+    }
+}
+
+/// How a client retries one request. `idle_timeout` bounds a silence between
+/// substantive stream events; `thinking_timeout` bounds silence while a
+/// reasoning or thought item is open (providers buffer hidden thinking tokens
+/// server-side between coarse summary chunks); `first_event_timeout` bounds
+/// the wait for the first substantive stream event (and response headers on
+/// Responses, Messages, and Chat Completions); `first_byte_timeout` bounds
+/// the wait for response headers where the provider sends none until the
+/// model starts answering.
+/// `attempts` bounds retries of an answered request (HTTP 5xx, a stream
+/// that broke mid-response);
+/// `unreachable_window` bounds the monotonic time spent retrying a request
+/// the endpoint never received (DNS, connect, TLS,
+/// HTTP 408), and `rate_limit_window` the time spent waiting out rate limits
+/// and provider overload (HTTP 429 and 529). Monotonic time stops while the
+/// host sleeps. A zero `unreachable_window` retries an unanswered request
+/// like an answered one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetryPolicy {
+    pub attempts: u32,
+    pub base_delay: Duration,
+    pub idle_timeout: Duration,
+    pub thinking_timeout: Duration,
+    pub first_event_timeout: Duration,
+    pub first_byte_timeout: Duration,
+    pub unreachable_window: Duration,
+    pub rate_limit_window: Duration,
+}
+
+/// Kept under the no-artificial-limits rule (confirmed by the maintainer,
+/// 2026-11-24): a request to a provider that keeps failing ends with an error
+/// instead of retrying for ever.
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            attempts: 4,
+            base_delay: Duration::from_millis(500),
+            idle_timeout: Duration::from_secs(120),
+            thinking_timeout: Duration::from_secs(420),
+            first_event_timeout: Duration::from_secs(420),
+            first_byte_timeout: Duration::from_secs(600),
+            unreachable_window: Duration::from_secs(600),
+            rate_limit_window: Duration::from_secs(600),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamPhase {
+    FirstEvent,
+    Thinking,
+    Idle,
+}
+
+impl RetryPolicy {
+    pub(crate) fn stream_timeout(&self, phase: StreamPhase) -> Duration {
+        match phase {
+            StreamPhase::FirstEvent => self.first_event_timeout,
+            StreamPhase::Thinking => self.thinking_timeout,
+            StreamPhase::Idle => self.idle_timeout,
+        }
+    }
+
+    pub(crate) fn stream_timeout_error(&self, prefix: &str, phase: StreamPhase) -> RequestError {
+        let message = match phase {
+            StreamPhase::FirstEvent => format!(
+                "{prefix}stream timed out waiting {:?} for first stream event",
+                self.first_event_timeout
+            ),
+            StreamPhase::Thinking => format!(
+                "{prefix}stream idle for {:?} while thinking",
+                self.thinking_timeout
+            ),
+            StreamPhase::Idle => format!(
+                "{prefix}stream idle for {:?} with no model events",
+                self.idle_timeout
+            ),
+        };
+        RequestError::Retryable {
+            message,
+            after: None,
+        }
+    }
+}
+
+/// Kept under the no-artificial-limits rule (confirmed by the maintainer,
+/// 2026-11-24): retries stay frequent enough to recover soon after the provider
+/// does.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// The longest a server's `Retry-After` on a retryable answer is waited
+/// out; a longer one ends the request instead.
+///
+/// Kept under the no-artificial-limits rule (confirmed by the maintainer,
+/// 2026-11-24): a provider that asks for a longer pause ends the request with
+/// an error instead of a silent wait.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Retry {
+    pub attempt: u32,
+    /// Zero while the endpoint is unreachable or rate limited: a window, not
+    /// a count, bounds those retries.
+    pub max_attempts: u32,
+    pub delay: Duration,
+    pub reason: String,
+    pub unreachable_since: Option<SystemTime>,
+    pub rate_limited_since: Option<SystemTime>,
+}
+
+/// An endpoint that never answered for the whole `unreachable_window`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outage {
+    pub base_url: String,
+    pub since: SystemTime,
+    pub attempts: u32,
+}
+
+#[derive(Debug)]
+pub enum RequestError {
+    ContextLimit(String),
+    Exhausted {
+        message: String,
+        attempts: u32,
+        outage: Option<Outage>,
+        /// How long the request waited out rate limits before giving up.
+        rate_limited_for: Option<Duration>,
+    },
+    Terminal(String),
+    /// The endpoint rejected one optional request parameter by name; the
+    /// request is valid without it.
+    UnsupportedParameter {
+        param: String,
+        message: String,
+    },
+    Retryable {
+        message: String,
+        after: Option<Duration>,
+    },
+    /// The provider refused for now: a rate limit or overload (HTTP 429 or
+    /// 529). Retried within `rate_limit_window`, not the attempt budget.
+    RateLimited {
+        message: String,
+        after: Option<Duration>,
+    },
+    /// The connection could not be established, or
+    /// an HTTP 408 saying the request did not arrive in time.
+    Unreachable {
+        message: String,
+        base_url: String,
+    },
+    /// The service refused the account itself (`REFUSALS`): final until
+    /// someone changes the account's access. `message` is the service's
+    /// own words, empty when it gave none, and `url` the page it links to
+    /// about the refusal, if any.
+    Refused {
+        code: String,
+        message: String,
+        url: Option<String>,
+    },
+}
+
+/// The refusals a service that answers in the service error shape
+/// (`service_error`) gives an account it will not serve: not on its access
+/// list, its access could not be confirmed, blocked, not sharing the data
+/// the service requires of it (the provider's data-sharing consent, which
+/// the user may turn on), or not yet agreed to terms at the refusal's
+/// `url`. None is retried or refreshed.
+pub const REFUSALS: [&str; 5] = [
+    "not_allowed",
+    "staff_check_failed",
+    "blocked",
+    SHARING_REQUIRED,
+    TERMS_REQUIRED,
+];
+
+/// The refusal of an account that does not share the data its provider
+/// requires: final until the user turns on that provider's data sharing.
+pub const SHARING_REQUIRED: &str = "sharing_required";
+
+/// The refusal of an account that has not agreed to its provider's terms:
+/// final until the user accepts them on the page the refusal's `url` names.
+pub const TERMS_REQUIRED: &str = "terms_required";
+
+/// The service error code when shared capacity is exhausted for the period.
+pub const CAPACITY_EXHAUSTED: &str = "capacity_exhausted";
+
+/// The code of a refusal `usage_refusal` recognized.
+pub const USAGE_REFUSAL: &str = "usage";
+
+/// A refusal body whose `error.message` holds one of the dialect's
+/// `usage_refusals`, in any case: the account's paid usage is spent or not
+/// enabled. Final, with the server's own message, which says what to do.
+pub fn usage_refusal(dialect: &Dialect, text: &str) -> Option<RequestError> {
+    if dialect.usage_refusals.is_empty() {
+        return None;
+    }
+    let body: Value = serde_json::from_str(text).ok()?;
+    usage_refused(dialect, body["error"]["message"].as_str()?)
+}
+
+/// `usage_refusal` for an error the server streamed after accepting the
+/// request: an event whose `error.message` or `response.error.message` is
+/// one.
+pub fn streamed_usage_refusal(dialect: &Dialect, event: &Value) -> Option<RequestError> {
+    if dialect.usage_refusals.is_empty() {
+        return None;
+    }
+    [
+        &event["error"]["message"],
+        &event["response"]["error"]["message"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .find_map(|message| usage_refused(dialect, message))
+}
+
+fn usage_refused(dialect: &Dialect, message: &str) -> Option<RequestError> {
+    let message = message.trim();
+    let lower = message.to_lowercase();
+    dialect
+        .usage_refusals
+        .iter()
+        .any(|phrase| !phrase.is_empty() && lower.contains(&phrase.to_lowercase()))
+        .then(|| RequestError::Refused {
+            code: USAGE_REFUSAL.to_owned(),
+            message: message.to_owned(),
+            url: None,
+        })
+}
+
+/// Classifies a refusal in the service error shape, `{"error": {"code",
+/// "message", "retryable", "retry_after_seconds"}}`, from any provider: a
+/// body whose `error` has a string `code` and a boolean `retryable` says
+/// itself whether trying again can help, which every client honours before
+/// it falls back to the status. `None` for a body in any other shape (such
+/// as OpenAI's, Anthropic's or Google's own, which carry no `retryable`),
+/// and for a 401, which the credential's driver decides. A spent quota
+/// (`quota_exhausted`, or another quota code) is final, even on a 429 the
+/// body calls retryable. `after` is the response's `Retry-After`, which
+/// wins over the body's.
+///
+/// The service's own `message` is written for people, so every error but a
+/// refusal leads with it, a blank line ahead of `message`'s detail (the
+/// request, its status and the body): a turn that fails on it, at once or
+/// once its retries run out, says what the service said first.
+pub fn service_error(
+    status: reqwest::StatusCode,
+    text: &str,
+    message: String,
+    after: Option<Duration>,
+) -> Option<RequestError> {
+    let body: Value = serde_json::from_str(text).ok()?;
+    let error = body.get("error")?;
+    let code = error["code"].as_str()?;
+    let retryable = error["retryable"].as_bool()?;
+    let said = error["message"].as_str().map(str::trim).unwrap_or_default();
+    if REFUSALS.contains(&code) {
+        return Some(RequestError::Refused {
+            code: code.to_owned(),
+            message: said.to_owned(),
+            url: error["url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(str::to_owned),
+        });
+    }
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    let message = if said.is_empty() {
+        message
+    } else {
+        format!("{said}\n\n{message}")
+    };
+    if quota_code(code) {
+        return Some(RequestError::Terminal(message));
+    }
+    let after = after.or_else(|| {
+        error["retry_after_seconds"]
+            .as_u64()
+            .map(Duration::from_secs)
+    });
+    Some(if !retryable {
+        RequestError::Terminal(message)
+    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        RequestError::RateLimited { message, after }
+    } else {
+        RequestError::Retryable { message, after }
+    })
+}
+
+impl RequestError {
+    /// Classifies an HTTP failure status, with the response's `body`, after
+    /// the client's API-specific checks. A 408 is a transport failure,
+    /// retried within the unreachable window, so a 408 for an upload a
+    /// sleeping host left unfinished does not spend the answered-retry budget. A
+    /// 404 with no body is a route the server does not serve yet, as a
+    /// service rolling out a new route answers from a server that predates
+    /// it: retried like a server error, and said so, rather than taken for
+    /// a provider that is set up wrong. A 413 is a context too large to
+    /// send. A 429 rate limit and Anthropic's 529 overload are waited out
+    /// within the rate-limit window.
+    pub(crate) fn from_status(
+        status: reqwest::StatusCode,
+        body: &str,
+        message: String,
+        after: Option<Duration>,
+        base_url: &str,
+    ) -> Self {
+        match status.as_u16() {
+            408 => Self::Unreachable {
+                message,
+                base_url: base_url.to_owned(),
+            },
+            404 if body.trim().is_empty() => Self::Retryable {
+                message: format!(
+                    "{} (no body: {base_url} does not serve this route yet; try again shortly)",
+                    message.trim_end_matches([':', ' '])
+                ),
+                after,
+            },
+            413 => Self::ContextLimit(message),
+            429 | 529 => Self::RateLimited { message, after },
+            _ if status.is_server_error() => Self::Retryable { message, after },
+            _ => Self::Terminal(message),
+        }
+    }
+
+    pub(crate) fn from_send(error: reqwest::Error, message: String, base_url: &str) -> Self {
+        if error.is_builder() {
+            Self::Terminal(message)
+        } else if error.is_connect() {
+            Self::Unreachable {
+                message,
+                base_url: base_url.to_owned(),
+            }
+        } else {
+            // A connection was established. A timeout or reset here does not
+            // establish that the provider never received the request, and must
+            // not enter the much longer connectivity-outage retry window.
+            let detail = if error.is_timeout() {
+                "timed out waiting for response headers; provider acceptance is unknown"
+            } else {
+                "connection failed before response headers; provider acceptance is unknown"
+            };
+            Self::Retryable {
+                message: format!("{message} ({detail})"),
+                after: None,
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exhausted {
+                message,
+                attempts,
+                outage: Some(outage),
+                ..
+            } => {
+                let elapsed = outage.since.elapsed().unwrap_or_default().as_secs();
+                write!(
+                    f,
+                    "{message} (unreachable for {}m{:02}s, {attempts} attempts)",
+                    elapsed / 60,
+                    elapsed % 60
+                )
+            }
+            Self::Exhausted {
+                message,
+                attempts,
+                rate_limited_for: Some(waited),
+                ..
+            } => {
+                let waited = waited.as_secs();
+                write!(
+                    f,
+                    "{message} (rate limited for {}m{:02}s, {attempts} attempts; send the thread a message to retry)",
+                    waited / 60,
+                    waited % 60
+                )
+            }
+            Self::Exhausted {
+                message, attempts, ..
+            } => write!(
+                f,
+                "{message} (after {attempts} attempts; send the thread a message to retry)"
+            ),
+            Self::Terminal(message) | Self::ContextLimit(message) => write!(f, "{message}"),
+            Self::Refused { code, message, .. } if message.is_empty() => write!(f, "{code}"),
+            Self::Refused { code, message, .. } => write!(f, "{message} ({code})"),
+            Self::Retryable { message, .. }
+            | Self::RateLimited { message, .. }
+            | Self::Unreachable { message, .. }
+            | Self::UnsupportedParameter { message, .. } => {
+                write!(f, "{message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RequestError {}
+
+struct Unreachable {
+    base_url: String,
+    since: SystemTime,
+    started: Instant,
+    attempts: u32,
+}
+
+struct RateLimit {
+    since: SystemTime,
+    started: Instant,
+    attempts: u32,
+}
+
+pub async fn with_retries<T, F, Fut>(
+    policy: &RetryPolicy,
+    sink: Option<&EventSink>,
+    mut attempt: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, RequestError>>,
+{
+    let attempts = policy.attempts.max(1);
+    let mut answered_failures = 0;
+    let mut delay = policy.base_delay;
+    let mut unreachable: Option<Unreachable> = None;
+    let mut rate_limit: Option<RateLimit> = None;
+    let mut index = 0;
+    let result = loop {
+        index += 1;
+        let error = match attempt().await {
+            Ok(value) => break Ok(value),
+            Err(RequestError::Unreachable { message, .. })
+                if policy.unreachable_window.is_zero() =>
+            {
+                RequestError::Retryable {
+                    message,
+                    after: None,
+                }
+            }
+            Err(error) => error,
+        };
+        let (message, wait, retry) = match error {
+            RequestError::Unreachable { message, base_url } => {
+                let outage = unreachable.get_or_insert_with(|| Unreachable {
+                    base_url,
+                    since: SystemTime::now(),
+                    started: Instant::now(),
+                    attempts: 0,
+                });
+                outage.attempts += 1;
+                let elapsed = outage.started.elapsed();
+                if elapsed >= policy.unreachable_window {
+                    break Err(RequestError::Exhausted {
+                        message,
+                        attempts: index,
+                        outage: Some(Outage {
+                            base_url: outage.base_url.clone(),
+                            since: outage.since,
+                            attempts: outage.attempts,
+                        }),
+                        rate_limited_for: None,
+                    });
+                }
+                let step = policy
+                    .base_delay
+                    .saturating_mul(1 << (outage.attempts - 1).min(16))
+                    .min(MAX_BACKOFF);
+                let wait = step
+                    .mul_f64(jitter())
+                    .min(policy.unreachable_window - elapsed);
+                let retry = Retry {
+                    attempt: index + 1,
+                    max_attempts: 0,
+                    delay: wait,
+                    reason: message.clone(),
+                    unreachable_since: Some(outage.since),
+                    rate_limited_since: None,
+                };
+                (message, wait, retry)
+            }
+            RequestError::RateLimited { message, after } => {
+                let limit = rate_limit.get_or_insert_with(|| RateLimit {
+                    since: SystemTime::now(),
+                    started: Instant::now(),
+                    attempts: 0,
+                });
+                limit.attempts += 1;
+                let elapsed = limit.started.elapsed();
+                if elapsed >= policy.rate_limit_window {
+                    break Err(RequestError::Exhausted {
+                        message,
+                        attempts: index,
+                        outage: None,
+                        rate_limited_for: Some(elapsed),
+                    });
+                }
+                let wait = match after {
+                    Some(after) => {
+                        after + (after / 4).max(Duration::from_secs(1)).mul_f64(spread())
+                    }
+                    None => policy
+                        .base_delay
+                        .saturating_mul(1 << (limit.attempts - 1).min(16))
+                        .min(MAX_BACKOFF)
+                        .mul_f64(jitter()),
+                }
+                .min(policy.rate_limit_window - elapsed);
+                let retry = Retry {
+                    attempt: index + 1,
+                    max_attempts: 0,
+                    delay: wait,
+                    reason: format!(
+                        "rate limited, retrying in {}s: {message}",
+                        wait.as_secs_f64().ceil()
+                    ),
+                    unreachable_since: None,
+                    rate_limited_since: Some(limit.since),
+                };
+                (message, wait, retry)
+            }
+            RequestError::Retryable { message, after } => {
+                answered_failures += 1;
+                // A server that asks for more time than a turn waits is
+                // not asked again early: the turn stops, and the thread
+                // retries when it is sent a message.
+                if answered_failures >= attempts
+                    || after.is_some_and(|after| after > MAX_RETRY_AFTER)
+                {
+                    break Err(RequestError::Exhausted {
+                        message,
+                        attempts: index,
+                        outage: None,
+                        rate_limited_for: None,
+                    });
+                }
+                // A server's own delay is honoured, up to ten minutes; only
+                // the generated backoff is held to 30 seconds.
+                let wait = after.unwrap_or_else(|| delay.min(Duration::from_secs(30)));
+                delay = delay.saturating_mul(2);
+                let retry = Retry {
+                    attempt: index + 1,
+                    max_attempts: attempts,
+                    delay: wait,
+                    reason: message.clone(),
+                    unreachable_since: None,
+                    rate_limited_since: None,
+                };
+                (message, wait, retry)
+            }
+            error => break Err(error),
+        };
+        warn!(attempt = index, ?wait, "{message}; retrying");
+        if let Some(sink) = sink {
+            let _ = sink
+                .send(StreamEvent::Retry {
+                    retry: Some(retry),
+                    discard: true,
+                })
+                .await;
+        }
+        tokio::time::sleep(wait).await;
+    };
+    if let Some(sink) = sink {
+        let _ = sink
+            .send(StreamEvent::Retry {
+                retry: None,
+                discard: result.is_err(),
+            })
+            .await;
+    }
+    result.map_err(Into::into)
+}
+
+/// Over 0.5 up to 1.0: scales a backoff step down by a random share.
+fn jitter() -> f64 {
+    0.5 + spread() / 2.0
+}
+
+/// Over 0.0 up to 1.0, uniformly random: spreads the retries of many threads
+/// that failed at the same instant, and is never zero, so a wait on top of a
+/// server's `retry-after` always lands after it. Each draw hashes a fresh
+/// counter with `RandomState`'s per-process random keys, so it does not
+/// depend on the clock's resolution.
+fn spread() -> f64 {
+    static DRAWS: AtomicU64 = AtomicU64::new(0);
+    let draw = DRAWS.fetch_add(1, Ordering::Relaxed);
+    let hash = RandomState::new().hash_one((std::thread::current().id(), draw));
+    ((hash >> 11) + 1) as f64 / (1u64 << 53) as f64
+}
+
+/// Whether `base_url` answers HTTP at all: any status counts, since the
+/// question is reachability, not authorization.
+pub async fn reachable(base_url: &str) -> bool {
+    let Ok(http) = reqwest::Client::builder()
+        .user_agent(crate::build::user_agent())
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build()
+    else {
+        return false;
+    };
+    http.get(format!("{}/models", base_url.trim_end_matches('/')))
+        .send()
+        .await
+        .is_ok()
+}
+
+pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    value
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+        .or_else(|| {
+            httpdate::parse_http_date(value).ok().map(|date| {
+                date.duration_since(std::time::SystemTime::now())
+                    .unwrap_or_default()
+            })
+        })
+}
+
+/// The longest reply a refusal says the caller's credit still covers: a
+/// gateway that reserves credit for the longest reply a request allows
+/// (OpenRouter, which reserves a model's whole output budget when a request
+/// sets none) refuses with HTTP 402 "You requested up to N tokens, but can
+/// only afford M." A request asking for at most M then runs, so the reply is
+/// as long as the balance pays for; no fixed limit is chosen here. Only that
+/// sentence, in a 402 as `send` reports one (`<api>: HTTP 402 …: <body>`),
+/// counts; any other wording stays final.
+pub(crate) fn affordable_output(error: &RequestError) -> Option<u64> {
+    let RequestError::Terminal(message) = error else {
+        return None;
+    };
+    // The status is the first one the message names, not one a body quotes.
+    let (_, after) = message.split_once(": HTTP ")?;
+    let (status, body) = after.split_once(": ")?;
+    if !status.starts_with("402 ") && status != "402" {
+        return None;
+    }
+    let said = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|body| body["error"]["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| body.to_owned());
+    let (_, rest) = said.split_once("You requested up to ")?;
+    let (requested, rest) = whole_number(rest)?;
+    let rest = rest.strip_prefix(" tokens, but can only afford ")?;
+    let (afford, rest) = whole_number(rest)?;
+    // The number ends the sentence: "afford 13333." or "afford 13333", not
+    // "afford 13.5".
+    let ends = match rest.strip_prefix('.') {
+        Some(after) => !after.starts_with(|character: char| character.is_ascii_digit()),
+        None => rest.is_empty() || rest.starts_with(char::is_whitespace),
+    };
+    if !ends {
+        return None;
+    }
+    (afford > 0 && afford < requested).then_some(afford)
+}
+
+/// A whole number of plain digits at the start of `text`, and what follows.
+fn whole_number(text: &str) -> Option<(u64, &str)> {
+    let end = text
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(text.len());
+    Some((text[..end].parse().ok()?, &text[end..]))
+}
+
+pub(crate) async fn read_error_body(
+    response: reqwest::Response,
+    timeout: Duration,
+) -> Option<String> {
+    match tokio::time::timeout(timeout, response.text()).await {
+        Ok(Ok(text)) => Some(text),
+        Ok(Err(_)) => Some(String::new()),
+        Err(_) => None,
+    }
+}
+
+pub(crate) fn quota_error(text: &str) -> bool {
+    let Ok(body) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    [
+        body["error"]["code"].as_str(),
+        body["error"]["type"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(quota_code)
+}
+
+/// Whether a service or vendor error `code` / `type` names an exhausted
+/// quota or allowance, which is final until renewed or topped up.
+pub fn quota_code(code: &str) -> bool {
+    matches!(
+        code,
+        "insufficient_quota"
+            | "quota_exhausted"
+            | "billing_hard_limit_reached"
+            | "credit_balance_too_low"
+            | "usage_limit_reached"
+    )
+}
+
+pub struct HttpClient {
+    authorizer: Authorizer,
+    dialect: Dialect,
+    http: reqwest::Client,
+    retry: RetryPolicy,
+    headers: reqwest::header::HeaderMap,
+    breakpoints_rejected: AtomicBool,
+}
+
+/// The HTTP client every wire client sends through: no redirects, which
+/// would carry credentials elsewhere, and reads bounded by the idle timeout.
+pub(crate) fn http_client(retry: &RetryPolicy) -> Result<reqwest::Client> {
+    Ok(http_client_builder()
+        .read_timeout(retry.idle_timeout)
+        .build()?)
+}
+
+/// `http_client` without the read timeout, for a provider that sends no
+/// response headers until the model starts answering: the caller bounds
+/// that wait with `first_byte_timeout`, and each silence in the stream with
+/// `idle_timeout`.
+pub(crate) fn http_client_awaiting_headers() -> Result<reqwest::Client> {
+    Ok(http_client_builder().build()?)
+}
+
+fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(crate::build::user_agent())
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+}
+
+impl HttpClient {
+    pub fn new(endpoint: Endpoint, retry: RetryPolicy) -> Result<Self> {
+        Ok(Self {
+            authorizer: Authorizer::new(endpoint)?,
+            dialect: Dialect::default(),
+            http: http_client_awaiting_headers()?,
+            retry,
+            headers: reqwest::header::HeaderMap::new(),
+            breakpoints_rejected: AtomicBool::new(false),
+        })
+    }
+
+    pub fn with_header(mut self, header: Option<&str>) -> Result<Self> {
+        if let Some(header) = header {
+            let (name, value) = request_header(header)?;
+            self.headers.insert(name, value);
+        }
+        Ok(self)
+    }
+
+    pub fn with_dialect(mut self, dialect: Dialect) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
+    /// The signed-in account a `session:` credential names.
+    pub fn with_session(mut self, session: Option<Arc<dyn SessionAuth>>) -> Self {
+        self.authorizer = self.authorizer.with_session(session);
+        self
+    }
+
+    fn endpoint(&self) -> &Endpoint {
+        self.authorizer.endpoint()
+    }
+
+    /// Sends `body` to `path`. A one-shot request (a next-message preview)
+    /// is sent once: a rejected sign-in is not refreshed for it.
+    async fn send(
+        &self,
+        path: &str,
+        body: &Value,
+        one_shot: bool,
+    ) -> Result<reqwest::Response, RequestError> {
+        let url = self.endpoint().url(path);
+        // A ChatGPT seat routes a conversation to the replica holding its
+        // prompt cache by headers, not by the body's `prompt_cache_key`.
+        let conversation = body["prompt_cache_key"]
+            .as_str()
+            .map(|key| self.authorizer.conversation_headers(key))
+            .unwrap_or_default();
+        let build = || {
+            let mut request = self.http.post(&url).headers(self.headers.clone());
+            for (name, value) in &conversation {
+                request = request.header(name, value);
+            }
+            request.json(body)
+        };
+        let send = async {
+            if one_shot {
+                self.authorizer.send_once(path, build).await
+            } else {
+                self.authorizer.send(path, build).await
+            }
+        };
+        let response = tokio::time::timeout(self.retry.first_event_timeout, send)
+            .await
+            .map_err(|_| RequestError::Retryable {
+                message: format!(
+                    "request to {path} timed out waiting {:?} for response headers; provider acceptance is unknown",
+                    self.retry.first_event_timeout
+                ),
+                after: None,
+            })??;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        if one_shot {
+            // A provider error body can include the input. Record only the status.
+            tracing::info!(
+                http_status = status.as_u16(),
+                "next-message preview rejected"
+            );
+            return Err(RequestError::Terminal(format!("HTTP {status}")));
+        }
+        let quota = self.dialect.quota_exhausted(response.headers());
+        let after = retry_after(response.headers());
+        let text = read_error_body(response, self.retry.idle_timeout).await;
+        let message = match &text {
+            Some(text) => format!("{path}: HTTP {status}: {}", text.trim()),
+            None => format!(
+                "{path}: HTTP {status} body not received within {:?}",
+                self.retry.idle_timeout
+            ),
+        };
+        let text = text.unwrap_or_default();
+        if let Some(error) = usage_refusal(&self.dialect, &text) {
+            return Err(error);
+        }
+        if quota {
+            return Err(RequestError::Terminal(message));
+        }
+        if let Some(error) = service_error(status, &text, message.clone(), after) {
+            return Err(error);
+        }
+        let error = serde_json::from_str::<Value>(&text)
+            .map(|body| body["error"].clone())
+            .unwrap_or(Value::Null);
+        if error["code"] == "context_length_exceeded" {
+            return Err(RequestError::ContextLimit(message));
+        }
+        if status == reqwest::StatusCode::BAD_REQUEST
+            && let Some(param) = error["param"].as_str().filter(|param| !param.is_empty())
+        {
+            return Err(RequestError::UnsupportedParameter {
+                param: param.to_owned(),
+                message,
+            });
+        }
+        if quota
+            || quota_error(&text)
+            || status.as_u16() == 401
+            || status.as_u16() == 403
+            || status.as_u16() == 400
+        {
+            return Err(RequestError::Terminal(message));
+        }
+        Err(RequestError::from_status(
+            status,
+            &text,
+            message,
+            after,
+            &self.endpoint().base_url,
+        ))
+    }
+
+    async fn stream_once(
+        &self,
+        body: &Value,
+        sink: &EventSink,
+        mut byte_budget: Option<usize>,
+    ) -> Result<Completion, RequestError> {
+        let response = self.send("responses", body, byte_budget.is_some()).await?;
+        let routing = Routing::observe(self.endpoint(), body, response.headers());
+        let _ = sink.send(StreamEvent::Answered(routing)).await;
+        let mut body = response.bytes_stream();
+        let mut frames = SseFrames::default();
+        let mut completion = Completion::default();
+        let mut open_reasoning: HashSet<String> = HashSet::new();
+        let started_at = tokio::time::Instant::now();
+        let mut last_event_at = started_at;
+        let mut phase = StreamPhase::FirstEvent;
+        let mut deadline = started_at + self.retry.stream_timeout(phase);
+        loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(self.retry.stream_timeout_error("", phase));
+            }
+            let chunk = match tokio::time::timeout_at(deadline, body.next()).await {
+                Err(_) => return Err(self.retry.stream_timeout_error("", phase)),
+                Ok(None) => break,
+                Ok(Some(Err(error))) => {
+                    return Err(RequestError::Retryable {
+                        message: format!("stream read failed: {error}"),
+                        after: None,
+                    });
+                }
+                Ok(Some(Ok(chunk))) => chunk,
+            };
+            frames.push_bounded(&chunk, &mut byte_budget)?;
+            while let Some(frame) = frames.next_frame()? {
+                let Some(event) = parse_frame(&frame)? else {
+                    if self.dialect.progress_keepalives
+                        && frame.lines().any(|line| line.starts_with(':'))
+                    {
+                        let max_silence = self
+                            .retry
+                            .first_byte_timeout
+                            .max(self.retry.first_event_timeout)
+                            .max(self.retry.thinking_timeout)
+                            .max(self.retry.idle_timeout);
+                        deadline = (tokio::time::Instant::now() + self.retry.idle_timeout)
+                            .max(deadline)
+                            .min(last_event_at + max_silence);
+                    }
+                    continue;
+                };
+                let _ = sink.send(StreamEvent::Raw(event.clone())).await;
+                if let Some(refused) = streamed_usage_refusal(&self.dialect, &event) {
+                    let _ = sink.send(StreamEvent::Failed(refused.to_string())).await;
+                    return Err(refused);
+                }
+                let event_type = event["type"].as_str().unwrap_or("");
+                match event_type {
+                    "response.output_item.added" => {
+                        let item = self.dialect.output_item(event["item"].clone())?;
+                        if let Item::Reasoning(reasoning) = &item {
+                            open_reasoning.insert(reasoning.id.clone());
+                        }
+                        let _ = sink.send(StreamEvent::ItemAdded(item)).await;
+                    }
+                    "response.output_text.delta" => {
+                        let _ = sink
+                            .send(StreamEvent::TextDelta {
+                                item_id: event["item_id"].as_str().unwrap_or("").to_owned(),
+                                delta: event["delta"].as_str().unwrap_or("").to_owned(),
+                            })
+                            .await;
+                    }
+                    "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                        let _ = sink
+                            .send(StreamEvent::ReasoningDelta {
+                                item_id: event["item_id"].as_str().unwrap_or("").to_owned(),
+                                delta: event["delta"].as_str().unwrap_or("").to_owned(),
+                            })
+                            .await;
+                    }
+                    "response.function_call_arguments.delta" => {
+                        let _ = sink
+                            .send(StreamEvent::ArgumentsDelta {
+                                item_id: event["item_id"].as_str().unwrap_or("").to_owned(),
+                                delta: event["delta"].as_str().unwrap_or("").to_owned(),
+                            })
+                            .await;
+                    }
+                    "response.output_item.done" => {
+                        let item = self.dialect.output_item(event["item"].clone())?;
+                        if let Item::Reasoning(reasoning) = &item {
+                            open_reasoning.remove(&reasoning.id);
+                        }
+                        completion.items.push(item.clone());
+                        let _ = sink.send(StreamEvent::ItemDone(item)).await;
+                    }
+                    "response.completed" => {
+                        completion.usage = Usage::of_response(&event["response"]);
+                        completion.response_id =
+                            event["response"]["id"].as_str().unwrap_or("").to_owned();
+                        let _ = sink
+                            .send(StreamEvent::Completed {
+                                usage: completion.usage.clone(),
+                                response_id: completion.response_id.clone(),
+                            })
+                            .await;
+                        return Ok(completion);
+                    }
+                    "response.incomplete"
+                        if event["response"]["incomplete_details"]["reason"]
+                            == "max_output_tokens" =>
+                    {
+                        let response = &event["response"];
+                        let done: HashSet<&str> = completion
+                            .items
+                            .iter()
+                            .filter_map(|item| match item {
+                                Item::Message(message) => message.id.as_deref(),
+                                Item::FunctionCall(call) => call.id.as_deref(),
+                                _ => None,
+                            })
+                            .collect();
+                        let cut = response["output"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|value| {
+                                matches!(value["type"].as_str(), Some("message" | "function_call"))
+                                    && value["id"].as_str().is_some_and(|id| !done.contains(id))
+                            })
+                            .map(|value| self.dialect.output_item(value.clone()))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        completion.items.extend(cut);
+                        completion.usage = Usage::of_response(response);
+                        completion.response_id = response["id"].as_str().unwrap_or("").to_owned();
+                        completion.truncated = true;
+                        let _ = sink
+                            .send(StreamEvent::Completed {
+                                usage: completion.usage.clone(),
+                                response_id: completion.response_id.clone(),
+                            })
+                            .await;
+                        return Ok(completion);
+                    }
+                    "response.failed" | "response.incomplete" | "error" => {
+                        let message = event["response"]["error"]["message"]
+                            .as_str()
+                            .or(event["error"]["message"].as_str())
+                            .or(event["message"].as_str())
+                            .or(event["response"]["incomplete_details"]["reason"].as_str())
+                            .unwrap_or("response failed")
+                            .to_owned();
+                        let _ = sink.send(StreamEvent::Failed(message.clone())).await;
+                        return Err(stream_failure(&event, message));
+                    }
+                    _ => {}
+                }
+                if is_responses_progress_event(event_type) {
+                    phase = if open_reasoning.is_empty() {
+                        StreamPhase::Idle
+                    } else {
+                        StreamPhase::Thinking
+                    };
+                    last_event_at = tokio::time::Instant::now();
+                    deadline = last_event_at + self.retry.stream_timeout(phase);
+                }
+            }
+        }
+        let message = "stream ended before response.completed".to_owned();
+        Err(RequestError::Retryable {
+            message,
+            after: None,
+        })
+    }
+
+    /// One tool-less, non-stored text completion. No retries, cache key, session history,
+    /// or event publication. Bound the wire stream even on a seat that doesn't take a token cap.
+    pub async fn preview_text(
+        &self,
+        model: &str,
+        instructions: &str,
+        input: String,
+    ) -> Result<Option<String>> {
+        let mut request = Request::preview(model, instructions, input);
+        let reasoning = supports_reasoning_effort(model);
+        if !reasoning {
+            request.effort = None;
+        }
+        let mut body = request.body_for(&self.dialect);
+        // Previews have no follow-up turn that could use a reasoning summary or encrypted state.
+        body["include"] = json!([]);
+        // Nothing of a preview is kept or tied to a conversation: no prompt
+        // cache key (from which conversation headers are also derived), and
+        // `store` stays false.
+        if let Some(body) = body.as_object_mut() {
+            body.remove("prompt_cache_key");
+        }
+        if reasoning {
+            body["reasoning"] = json!({"effort":"low"});
+        }
+        // A ChatGPT seat takes no output-token cap; the stream budget bounds it.
+        let seat = matches!(&self.endpoint().credential, Credential::Session(account) if account == "chatgpt");
+        if !seat {
+            // The provider counts internal reasoning against this limit before writing any text.
+            body["max_output_tokens"] = json!(PREVIEW_OUTPUT_TOKENS);
+        }
+        let (sink, events) = mpsc::channel(1);
+        drop(events);
+        let done = self
+            .stream_once(&body, &sink, Some(PREVIEW_STREAM_BYTES))
+            .await?;
+        Ok(done.preview_text())
+    }
+
+    /// The models `GET <base>/models` lists.
+    pub async fn models(&self) -> Result<Vec<ModelEntry>> {
+        let url = self.endpoint().url("models");
+        crate::auth::list_models(&self.authorizer, &url, || self.http.get(&url)).await
+    }
+}
+
+fn is_responses_progress_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "response.output_item.added"
+            | "response.output_item.done"
+            | "response.content_part.added"
+            | "response.content_part.done"
+            | "response.output_text.delta"
+            | "response.output_text.done"
+            | "response.output_text.annotation.added"
+            | "response.refusal.delta"
+            | "response.refusal.done"
+            | "response.reasoning_summary_part.added"
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_text.done"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.web_search_call.in_progress"
+            | "response.web_search_call.searching"
+            | "response.web_search_call.completed"
+            | "response.file_search_call.in_progress"
+            | "response.file_search_call.searching"
+            | "response.file_search_call.completed"
+            | "response.code_interpreter_call.in_progress"
+            | "response.code_interpreter_call.interpreting"
+            | "response.code_interpreter_call.completed"
+            | "response.code_interpreter_call_code.delta"
+            | "response.code_interpreter_call_code.done"
+            | "response.image_generation_call.in_progress"
+            | "response.image_generation_call.generating"
+            | "response.image_generation_call.partial_image"
+            | "response.image_generation_call.completed"
+            | "response.mcp_call.in_progress"
+            | "response.mcp_call.completed"
+            | "response.mcp_call.failed"
+            | "response.mcp_call_arguments.delta"
+            | "response.mcp_call_arguments.done"
+            | "response.mcp_list_tools.in_progress"
+            | "response.mcp_list_tools.completed"
+            | "response.mcp_list_tools.failed"
+            | "response.completed"
+    )
+}
+
+/// Classifies a `response.failed`, `response.incomplete`, or `error` stream
+/// event by every code and type it carries. The endpoint accepted the request
+/// before it streamed, so an error `type` that names the server's side decides
+/// whatever `code` says, even a code this client does not know. A context
+/// limit and an exhausted quota or billing limit still win. Some open-weights
+/// servers' Responses `error` event carries only a code (`stream_error`), so
+/// its server-side codes are listed too.
+fn stream_failure(event: &Value, message: String) -> RequestError {
+    let errors = [&event["response"]["error"], &event["error"]];
+    let codes: Vec<&str> = errors
+        .iter()
+        .chain([&event])
+        .filter_map(|error| error["code"].as_str())
+        .collect();
+    let types: Vec<&str> = errors
+        .iter()
+        .filter_map(|error| error["type"].as_str())
+        .collect();
+    let any = |names: &[&str]| codes.iter().chain(&types).any(|name| names.contains(name));
+    if codes.contains(&"context_length_exceeded") {
+        RequestError::ContextLimit(message)
+    } else if codes.iter().chain(&types).any(|code| quota_code(code)) {
+        RequestError::Terminal(message)
+    } else if any(&[
+        "overloaded_error",
+        "rate_limit_error",
+        "rate_limit_exceeded",
+        "serving_overloaded",
+        "account_rate_limit_exceeded",
+    ]) {
+        RequestError::RateLimited {
+            message,
+            after: None,
+        }
+    } else if any(&[
+        "server_error",
+        "internal_error",
+        "inference_error",
+        "inference_timeout",
+    ]) {
+        RequestError::Retryable {
+            message,
+            after: None,
+        }
+    } else {
+        RequestError::Terminal(message)
+    }
+}
+
+/// Splits a server-sent event byte stream into complete event frames. A frame
+/// ends at a blank line under any SSE line ending and is decoded only once
+/// complete, so a UTF-8 character split across chunks survives.
+#[derive(Default)]
+pub(crate) struct SseFrames {
+    buffer: Vec<u8>,
+}
+
+impl SseFrames {
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        self.buffer.extend_from_slice(chunk);
+    }
+
+    pub(crate) fn push_bounded(
+        &mut self,
+        chunk: &[u8],
+        byte_budget: &mut Option<usize>,
+    ) -> Result<(), RequestError> {
+        if let Some(left) = byte_budget {
+            *left = left
+                .checked_sub(chunk.len())
+                .ok_or_else(|| RequestError::Terminal("Preview exceeds stream budget".into()))?;
+        }
+        self.push(chunk);
+        Ok(())
+    }
+
+    pub(crate) fn next_frame(&mut self) -> Result<Option<String>, RequestError> {
+        let Some((end, separator)) = (0..self.buffer.len()).find_map(|index| {
+            [&b"\r\n\r\n"[..], b"\n\n", b"\r\r"]
+                .into_iter()
+                .find(|separator| self.buffer[index..].starts_with(separator))
+                .map(|separator| (index, separator.len()))
+        }) else {
+            return Ok(None);
+        };
+        let frame: Vec<u8> = self.buffer.drain(..end + separator).take(end).collect();
+        String::from_utf8(frame)
+            .map(Some)
+            .map_err(|error| RequestError::Terminal(format!("stream event is not UTF-8: {error}")))
+    }
+}
+
+pub(crate) fn parse_frame(frame: &str) -> Result<Option<Value>, RequestError> {
+    let data: String = frame
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim_start)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(None);
+    }
+    let event: Value = serde_json::from_str(&data)
+        .map_err(|error| RequestError::Terminal(format!("invalid stream event JSON: {error}")))?;
+    if event["type"].as_str().is_none() {
+        return Err(RequestError::Terminal("stream event has no type".into()));
+    }
+    Ok(Some(event))
+}
+
+impl ResponsesClient for HttpClient {
+    fn stream<'a>(
+        &'a self,
+        request: &'a Request,
+        sink: EventSink,
+    ) -> Pin<Box<dyn Future<Output = Result<Completion>> + Send + 'a>> {
+        Box::pin(async move {
+            loop {
+                let mut body = request.body_for(&self.dialect);
+                if self.breakpoints_rejected.load(Ordering::Relaxed)
+                    && let Some(input) = body["input"].as_array_mut()
+                {
+                    input.iter_mut().for_each(strip_breakpoint);
+                }
+                let result = with_retries(&self.retry, Some(&sink), || {
+                    self.stream_once(&body, &sink, None)
+                })
+                .await;
+                let rejected = match result.as_ref().map_err(|error| error.downcast_ref()) {
+                    Err(Some(RequestError::UnsupportedParameter { param, .. })) => param.clone(),
+                    _ => return result,
+                };
+                if rejected.contains(BREAKPOINT)
+                    && !self.breakpoints_rejected.swap(true, Ordering::Relaxed)
+                {
+                    warn!(
+                        model = %request.model,
+                        base_url = %self.endpoint().base_url,
+                        param = %rejected,
+                        "endpoint rejects prompt_cache_breakpoint; retrying without explicit cache breakpoints"
+                    );
+                } else {
+                    return result;
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::{Duration, SystemTime},
+    };
+
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    #[test]
+    fn only_a_402_naming_the_affordable_reply_counts() {
+        let refused = |status: &str, body: &str| {
+            affordable_output(&RequestError::Terminal(format!(
+                "chat/completions: HTTP {status}: {body}"
+            )))
+        };
+        let said = |text: &str| json!({"error": {"message": text, "code": 402}}).to_string();
+        let sentence = "This request requires more credits, or fewer max_tokens. You requested up to 65536 tokens, but can only afford 13333. To increase, visit https://openrouter.ai/settings/credits";
+        assert_eq!(
+            refused("402 Payment Required", &said(sentence)),
+            Some(13_333)
+        );
+        // A plain-text body says it the same way, and the sentence may end it.
+        assert_eq!(
+            refused(
+                "402 Payment Required",
+                "You requested up to 900 tokens, but can only afford 12"
+            ),
+            Some(12)
+        );
+        for (status, body) in [
+            // Another unit, a grouped number, a decimal, nothing affordable.
+            (
+                "402 Payment Required",
+                said("You requested up to 9 requests, but can only afford 3."),
+            ),
+            (
+                "402 Payment Required",
+                said("You requested up to 65536 tokens, but can only afford 13,333."),
+            ),
+            (
+                "402 Payment Required",
+                said("You requested up to 65536 tokens, but can only afford 13.5"),
+            ),
+            (
+                "402 Payment Required",
+                said("You requested up to 65536 tokens, but can only afford 0."),
+            ),
+            (
+                "402 Payment Required",
+                said("You requested up to 100 tokens, but can only afford 100."),
+            ),
+            ("402 Payment Required", said("can only afford 12 requests")),
+            ("402 Payment Required", said("Insufficient credits.")),
+            // Another status quoting one.
+            (
+                "403 Forbidden",
+                format!("upstream said HTTP 402: {}", said(sentence)),
+            ),
+            ("429 Too Many Requests", said(sentence)),
+        ] {
+            assert_eq!(refused(status, &body), None, "{status}: {body}");
+        }
+        assert_eq!(
+            affordable_output(&RequestError::Retryable {
+                message: format!("chat/completions: HTTP 402: {}", said(sentence)),
+                after: None
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn streamed_and_answered_usage_refusals_read_alike() {
+        let dialect = Dialect {
+            usage_refusals: vec!["Usage Credits".into()],
+            ..Dialect::default()
+        };
+        let said = "Fable 5 requires usage credits.";
+        for event in [
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": said}}),
+            json!({"type": "response.failed", "response": {"error": {"code": "x", "message": said}}}),
+        ] {
+            assert!(matches!(
+                streamed_usage_refusal(&dialect, &event),
+                Some(RequestError::Refused { code, message, url: None }) if code == USAGE_REFUSAL && message == said
+            ));
+            assert!(streamed_usage_refusal(&Dialect::default(), &event).is_none());
+        }
+        let other = json!({"type": "error", "error": {"message": "overloaded"}});
+        assert!(streamed_usage_refusal(&dialect, &other).is_none());
+        let body = json!({"error": {"message": format!("  {said} ")}}).to_string();
+        assert!(matches!(
+            usage_refusal(&dialect, &body),
+            Some(RequestError::Refused { message, .. }) if message == said
+        ));
+        let empty = Dialect {
+            usage_refusals: vec![String::new()],
+            ..Dialect::default()
+        };
+        assert!(usage_refusal(&empty, &body).is_none());
+    }
+
+    /// A server that reads every flag.
+    fn full() -> Dialect {
+        Dialect::full()
+    }
+
+    /// A server with its own encrypted reasoning, commentary phases and one
+    /// app-level cache key.
+    fn meta() -> Dialect {
+        Dialect {
+            reasoning_scope: "meta".into(),
+            message_phases: true,
+            cache_key: Some("river-pilot".into()),
+            ..Dialect::default()
+        }
+    }
+
+    /// A server that keeps no reasoning of its own: plaintext reasoning and
+    /// late results as tool messages.
+    fn open_weights() -> Dialect {
+        Dialect {
+            reasoning_scope: "weights".into(),
+            reasoning_text: true,
+            late_tool_outputs: LateToolOutputs::Tool,
+            ..Dialect::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn response_header_timeout_is_not_an_outage() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 4096];
+            assert!(socket.read(&mut buffer).await.unwrap() > 0);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let error = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(100))
+            .build()
+            .unwrap()
+            .post(format!("http://{address}/v1beta/interactions"))
+            .body("accepted request")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_timeout());
+        assert!(!error.is_connect());
+        let classified =
+            RequestError::from_send(error, "Gemini request failed".into(), "http://gateway");
+        assert!(matches!(classified, RequestError::Retryable { .. }));
+        let text = classified.to_string();
+        assert!(
+            text.contains("timed out waiting for response headers"),
+            "{text}"
+        );
+        assert!(text.contains("acceptance is unknown"), "{text}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_connection_failure_is_unreachable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let error = reqwest::Client::new()
+            .get(format!("http://{address}"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(error.is_connect());
+        let classified = RequestError::from_send(error, "request failed".into(), "http://gateway");
+        assert!(matches!(classified, RequestError::Unreachable { .. }));
+    }
+
+    /// An endpoint that is down for `down`: until then its name does not
+    /// resolve, so every request fails before it connects, as one to a host
+    /// that is down does. Once up it serves one completed response per
+    /// request. The server listens from the start, holding its port, which
+    /// no other test can then take. (A connection taken and reset would not
+    /// do: a request the endpoint may have received is an answered failure,
+    /// not an outage (`RequestError::from_send`). Nor would a port bound but
+    /// not listening: on macOS a connection to it waits out its timeout,
+    /// unanswered, rather than being refused.)
+    async fn outage_server(down: Duration) -> (Endpoint, Arc<AtomicUsize>, Arc<Outage>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let outage = Arc::new(Outage {
+            up: tokio::time::Instant::now() + down,
+            address,
+        });
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = served.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                let body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"total_tokens\":1}}}\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (
+            Endpoint {
+                base_url: format!("http://outage.test:{}/v1", address.port()),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Token("key".into()),
+            },
+            served,
+            outage,
+        )
+    }
+
+    /// How `outage_server`'s name resolves: not at all until `up`, then to
+    /// the server's address.
+    struct Outage {
+        up: tokio::time::Instant,
+        address: std::net::SocketAddr,
+    }
+
+    impl reqwest::dns::Resolve for Outage {
+        fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+            let (up, address) = (self.up, self.address);
+            Box::pin(async move {
+                if tokio::time::Instant::now() < up {
+                    Err("the endpoint is down".into())
+                } else {
+                    Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs)
+                }
+            })
+        }
+    }
+
+    impl Outage {
+        /// `HttpClient::new`, sending through a client that resolves the
+        /// outage server's name as the outage does.
+        fn client(self: &Arc<Self>, endpoint: Endpoint, retry: RetryPolicy) -> HttpClient {
+            let mut client = HttpClient::new(endpoint, retry.clone()).unwrap();
+            client.http = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .read_timeout(retry.idle_timeout)
+                .dns_resolver(self.clone())
+                .build()
+                .unwrap();
+            client
+        }
+    }
+
+    fn request() -> Request {
+        Request {
+            model: "gpt-test".into(),
+            instructions: String::new(),
+            input: vec![Item::user_text("go")],
+            tools: Vec::new(),
+            effort: None,
+            thread: None,
+            tools_read_only: false,
+            web_search: None,
+        }
+    }
+
+    /// Serves `body` as one streamed answer and records the request body.
+    async fn serve_once(body: &'static str) -> (Endpoint, Arc<parking_lot::Mutex<Option<Value>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 65536];
+            let sent = loop {
+                let count = socket.read(&mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..count]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                let Some((head, sent)) = text.split_once("\r\n\r\n") else {
+                    continue;
+                };
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|value| value.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                if sent.len() >= length {
+                    break sent.to_owned();
+                }
+            };
+            record.lock().replace(serde_json::from_str(&sent).unwrap());
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let endpoint = Endpoint {
+            base_url: format!("http://{address}/v1"),
+            auth: AuthScheme::Bearer,
+            credential: Credential::Token("key".into()),
+        };
+        (endpoint, seen)
+    }
+
+    fn searching() -> crate::HostedSearch {
+        crate::HostedSearch::default()
+    }
+
+    #[test]
+    fn gpt_6_2_and_later_get_the_system_prompt_as_the_leading_developer_message() {
+        let request = |model: &str| Request {
+            model: model.into(),
+            instructions: "sys".into(),
+            ..request()
+        };
+        for model in [
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.10-sol",
+            "gpt-7-astra",
+        ] {
+            let body = request(model).body_for(&full());
+            assert!(body.get("instructions").is_none(), "{model}: {body}");
+            assert_eq!(
+                body["input"],
+                json!([
+                    {"type":"message","role":"developer","content":[{"type":"input_text","text":"sys"}]},
+                    {"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]},
+                ]),
+                "{model}"
+            );
+        }
+        for model in [
+            "gpt-6-astra",
+            "gpt-6.1-sol",
+            "gpt-5.6-luna",
+            "gpt-test",
+            "gpt-oss-120b",
+            "o4",
+        ] {
+            let body = request(model).body_for(&full());
+            assert_eq!(body["instructions"], "sys", "{model}");
+            assert_eq!(body["input"].as_array().unwrap().len(), 1, "{model}");
+        }
+        // Meta's models and an open-weights server's keep `instructions`.
+        for (model, dialect) in [
+            ("muse-wonder-1.0", meta()),
+            ("open-weights-1", open_weights()),
+        ] {
+            let body = request(model).body_for(&dialect);
+            assert_eq!(body["instructions"], "sys", "{model}");
+        }
+        let empty = Request {
+            instructions: String::new(),
+            ..request("gpt-6.2-astra")
+        }
+        .body_for(&full());
+        assert_eq!(empty["input"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn only_openai_requests_offer_hosted_web_search_and_its_sources() {
+        let request = Request {
+            tools: vec![json!({"type": "function", "name": "bash"})],
+            web_search: Some(searching()),
+            ..request()
+        };
+        let openai = request.body_for(&full());
+        assert_eq!(openai["tools"][0]["name"], "bash");
+        assert_eq!(openai["tools"][1]["type"], "web_search");
+        assert_eq!(openai["tools"][1]["search_context_size"], "medium");
+        assert_eq!(
+            openai["include"],
+            json!([
+                "reasoning.encrypted_content",
+                "web_search_call.action.sources"
+            ])
+        );
+        for provider in [meta(), open_weights()] {
+            let body = request.body_for(&provider);
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1, "{provider:?}");
+            assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+        }
+        let off = Request {
+            web_search: None,
+            ..request.clone()
+        }
+        .body_for(&full());
+        assert_eq!(off["tools"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hosted_search_replaces_the_serper_tool_only_where_the_provider_hosts_it() {
+        let request = Request {
+            tools: vec![
+                json!({"type": "function", "name": "bash"}),
+                json!({"type": "function", "name": "web_search"}),
+            ],
+            web_search: Some(searching()),
+            ..request()
+        };
+        let names = |body: &Value| -> Vec<String> {
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| {
+                    tool["name"]
+                        .as_str()
+                        .unwrap_or(tool["type"].as_str().unwrap())
+                        .to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(names(&request.body_for(&full())), ["bash", "web_search"]);
+        assert_eq!(
+            request.body_for(&full())["tools"][1]["type"],
+            "web_search",
+            "OpenAI gets the hosted tool, not the function"
+        );
+        for provider in [meta(), open_weights()] {
+            let body = request.body_for(&provider);
+            assert_eq!(names(&body), ["bash", "web_search"], "{provider:?}");
+            assert_eq!(
+                body["tools"][1]["type"], "function",
+                "{provider:?} keeps Serper"
+            );
+        }
+        let anthropic = crate::messages::body(&Request {
+            model: "claude-sonnet-5-5".into(),
+            ..request.clone()
+        })
+        .unwrap();
+        let tools = anthropic["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "bash");
+        assert_eq!(tools[1]["type"], crate::hosted_search::ANTHROPIC_DYNAMIC);
+    }
+
+    #[test]
+    fn hosted_records_replay_only_to_their_provider_while_search_is_offered() {
+        let call = json!({"type": "web_search_call", "id": "ws_1", "status": "completed",
+            "action": {"type": "search", "query": "rust release"}});
+        let block = json!({"type": "anthropic_block", "id": "m:0",
+            "block": {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}});
+        let request = Request {
+            input: vec![
+                Item::user_text("go"),
+                Item::Other(call.clone()),
+                Item::Other(block),
+                Item::Other(json!({"type": "anthropic_pause"})),
+            ],
+            web_search: Some(searching()),
+            ..request()
+        };
+        let types = |body: &Value| -> Vec<String> {
+            body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["type"].as_str().unwrap_or("").to_owned())
+                .collect()
+        };
+        let openai = request.body_for(&full());
+        assert_eq!(types(&openai), ["message", "web_search_call"]);
+        assert_eq!(openai["input"][1], call);
+        for provider in [meta(), open_weights()] {
+            assert_eq!(
+                types(&request.body_for(&provider)),
+                ["message"],
+                "{provider:?}"
+            );
+        }
+        let off = Request {
+            web_search: None,
+            ..request
+        }
+        .body_for(&full());
+        assert_eq!(types(&off), ["message"]);
+    }
+
+    /// Both OpenAI routes stream the same hosted-search items. The ChatGPT
+    /// subscription route's `response.completed` carries an empty `output`,
+    /// so the items must come from `response.output_item.done`.
+    #[tokio::test]
+    async fn web_search_items_and_citations_survive_both_openai_routes() {
+        for (route, body) in [
+            (
+                "api key",
+                include_str!("fixtures/web_search_openai_api.sse"),
+            ),
+            (
+                "subscription",
+                include_str!("fixtures/web_search_openai_seat.sse"),
+            ),
+        ] {
+            let (endpoint, seen) = serve_once(body).await;
+            let client = HttpClient::new(endpoint, RetryPolicy::default())
+                .unwrap()
+                .with_dialect(full());
+            let request = Request {
+                web_search: Some(searching()),
+                ..request()
+            };
+            let (result, _) = run(&client, &request).await;
+            let completion = result.unwrap();
+            let sent = seen.lock().clone().unwrap();
+            assert_eq!(sent["tools"][0]["type"], "web_search", "{route}");
+
+            let calls: Vec<&Value> = completion
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Other(other) if other["type"] == "web_search_call" => Some(other),
+                    _ => None,
+                })
+                .collect();
+            assert!(!calls.is_empty(), "{route}");
+            assert_eq!(
+                completion.usage.web_search_requests, 1,
+                "{route}: the provider's billed count, not the page opens"
+            );
+            assert_eq!(calls[0]["action"]["type"], "search", "{route}");
+            assert!(
+                !calls[0]["action"]["sources"].as_array().unwrap().is_empty(),
+                "{route}"
+            );
+            let Some(Item::Message(message)) = completion.items.last() else {
+                panic!("{route}: the answer comes last");
+            };
+            let crate::item::Content::OutputText { text, annotations } = &message.content[0] else {
+                panic!("{route}: output text");
+            };
+            assert!(!text.is_empty(), "{route}");
+            assert_eq!(annotations[0]["type"], "url_citation", "{route}");
+            assert!(
+                annotations[0]["url"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("https://")
+            );
+
+            // The next request replays the search and the cited answer as is.
+            let replay = Request {
+                input: [request.input.clone(), completion.items.clone()].concat(),
+                ..request.clone()
+            }
+            .body_for(&full());
+            let replayed = replay["input"].as_array().unwrap();
+            assert!(replayed.iter().any(|item| item == calls[0]), "{route}");
+            assert_eq!(
+                replayed.last().unwrap()["content"][0]["annotations"][0]["type"],
+                "url_citation"
+            );
+        }
+    }
+
+    async fn run(client: &HttpClient, request: &Request) -> (Result<Completion>, Vec<Retry>) {
+        let (sink, mut events) = mpsc::channel(100);
+        let (result, retries) = tokio::join!(client.stream(request, sink), async {
+            let mut retries = Vec::new();
+            while let Some(event) = events.recv().await {
+                if let StreamEvent::Retry {
+                    retry: Some(retry), ..
+                } = event
+                {
+                    retries.push(retry);
+                }
+            }
+            retries
+        });
+        (result, retries)
+    }
+
+    #[tokio::test]
+    async fn rejected_cache_breakpoints_are_dropped_and_the_request_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bodies = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let seen = bodies.clone();
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 65536];
+                let body = loop {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    request.extend_from_slice(&buffer[..count]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    if body.len() >= length {
+                        break body.to_owned();
+                    }
+                };
+                seen.lock().push(serde_json::from_str(&body).unwrap());
+                let (status, body) = if attempt == 0 {
+                    ("400 Bad Request", r#"{"error":{"message":"Unknown parameter","param":"input[0].content[0].prompt_cache_breakpoint"}}"#.to_owned())
+                } else {
+                    ("200 OK", "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"total_tokens\":1}}}\n\n".to_owned())
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = HttpClient::new(
+            Endpoint {
+                base_url: format!("http://{address}/v1"),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Token("key".into()),
+            },
+            RetryPolicy::default(),
+        )
+        .unwrap()
+        .with_dialect(full());
+        let request = Request {
+            input: vec![
+                Item::developer_breakpoint_text("Peer events"),
+                Item::user_text("go"),
+            ],
+            ..request()
+        };
+        let (result, _) = run(&client, &request).await;
+        result.unwrap();
+        let bodies = bodies.lock();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(
+            bodies[0]["input"][0]["content"][0]["prompt_cache_breakpoint"],
+            json!({"mode": "explicit"})
+        );
+        assert!(
+            bodies[1]["input"][0]["content"][0]
+                .get("prompt_cache_breakpoint")
+                .is_none()
+        );
+        assert_eq!(bodies[1]["input"][0]["content"][0]["text"], "Peer events");
+    }
+
+    #[tokio::test]
+    async fn answered_request_reports_its_routing_from_the_gateway_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                let count = socket.read(&mut buffer).await.unwrap();
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let body = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"total_tokens\":1}}}\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-request-id: req_1\r\nopenai-organization: acme\r\nx-codex-primary-used-percent: 8\r\nset-cookie: secret=1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let endpoint = Endpoint {
+            base_url: format!("http://{address}/v1"),
+            auth: AuthScheme::Bearer,
+            credential: Credential::Token("key".into()),
+        };
+        let client = HttpClient::new(endpoint.clone(), RetryPolicy::default()).unwrap();
+        let request = Request {
+            thread: Some("t-1".into()),
+            ..request()
+        };
+        let (sink, mut events) = mpsc::channel(100);
+        let (result, routing) = tokio::join!(client.stream(&request, sink), async {
+            let mut routing = Vec::new();
+            while let Some(event) = events.recv().await {
+                if let StreamEvent::Answered(answered) = event {
+                    routing.push(answered);
+                }
+            }
+            routing
+        });
+        result.unwrap();
+        assert_eq!(
+            routing,
+            [Routing {
+                base_url: endpoint.base_url,
+                model: Some("gpt-test".into()),
+                auth: "token".into(),
+                prompt_cache_key: Some("t-1".into()),
+                previous_response_id: None,
+                headers: [
+                    ("openai-organization", "acme"),
+                    ("x-codex-primary-used-percent", "8"),
+                    ("x-request-id", "req_1"),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
+                reasoning_included: Some(false),
+            }]
+        );
+    }
+
+    #[test]
+    fn routing_records_whether_the_response_included_reasoning() {
+        let endpoint = Endpoint {
+            base_url: "http://gateway/v1".into(),
+            auth: AuthScheme::Bearer,
+            credential: Credential::None,
+        };
+        let mut headers = HeaderMap::new();
+        let absent = Routing::observe(&endpoint, &json!({}), &headers);
+        assert_eq!(absent.reasoning_included, Some(false));
+        headers.insert("x-reasoning-included", "true".parse().unwrap());
+        let present = Routing::observe(&endpoint, &json!({}), &headers);
+        assert_eq!(present.reasoning_included, Some(true));
+        assert!(!present.headers.contains_key("x-reasoning-included"));
+
+        let stored = serde_json::to_value(&absent).unwrap();
+        assert_eq!(stored["reasoningIncluded"], false);
+        let before: Routing =
+            serde_json::from_value(json!({"baseUrl": "http://gateway/v1", "auth": "tailnet"}))
+                .unwrap();
+        assert_eq!(before.reasoning_included, None);
+        assert_eq!(before.model, None);
+    }
+
+    #[test]
+    fn routing_records_the_requested_model() {
+        let endpoint = Endpoint {
+            base_url: "http://gateway/v1".into(),
+            auth: AuthScheme::Bearer,
+            credential: Credential::None,
+        };
+        let named = Routing::observe(
+            &endpoint,
+            &json!({"model": "gpt-test", "input": []}),
+            &HeaderMap::new(),
+        );
+        assert_eq!(serde_json::to_value(&named).unwrap()["model"], "gpt-test");
+        let unnamed = Routing::observe(&endpoint, &json!({}), &HeaderMap::new());
+        let stored = serde_json::to_value(&unnamed).unwrap();
+        assert!(stored.get("model").is_none(), "{stored}");
+    }
+
+    #[tokio::test]
+    async fn unreachable_endpoint_is_retried_until_it_answers_within_the_window() {
+        let (endpoint, served, outage) = outage_server(Duration::from_millis(700)).await;
+        let client = outage.client(
+            endpoint,
+            RetryPolicy {
+                base_delay: Duration::from_millis(100),
+                unreachable_window: Duration::from_secs(10),
+                ..RetryPolicy::default()
+            },
+        );
+        let started = Instant::now();
+        let (result, retries) = run(&client, &request()).await;
+        result.unwrap();
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        assert!(retries.len() >= 2, "{retries:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let since = retries[0].unreachable_since.unwrap();
+        for (index, retry) in retries.iter().enumerate() {
+            assert_eq!(retry.attempt as usize, index + 2);
+            assert_eq!(retry.max_attempts, 0);
+            assert_eq!(retry.unreachable_since, Some(since));
+            assert!(retry.delay <= MAX_BACKOFF);
+        }
+    }
+
+    #[tokio::test]
+    async fn unreachable_endpoint_fails_with_the_outage_after_the_window() {
+        let (endpoint, served, outage) = outage_server(Duration::from_secs(30)).await;
+        let client = outage.client(
+            endpoint.clone(),
+            RetryPolicy {
+                base_delay: Duration::from_millis(50),
+                unreachable_window: Duration::from_millis(600),
+                ..RetryPolicy::default()
+            },
+        );
+        let (result, retries) = run(&client, &request()).await;
+        let error = result.unwrap_err();
+        let Some(RequestError::Exhausted {
+            attempts,
+            outage: Some(outage),
+            ..
+        }) = error.downcast_ref::<RequestError>()
+        else {
+            panic!("{error:#}");
+        };
+        assert_eq!(outage.base_url, endpoint.base_url);
+        assert_eq!(outage.attempts, *attempts);
+        assert_eq!(retries.len() + 1, *attempts as usize);
+        assert!(*attempts >= 3, "{attempts}");
+        assert!(outage.since.elapsed().unwrap() >= Duration::from_millis(600));
+        let text = format!("{error:#}");
+        assert!(text.contains("unreachable for 0m00s"), "{text}");
+        assert!(text.contains(&format!("{attempts} attempts")), "{text}");
+        assert_eq!(served.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn zero_window_retries_an_unreachable_endpoint_like_an_answered_one() {
+        let (endpoint, _, outage) = outage_server(Duration::from_secs(30)).await;
+        let client = outage.client(
+            endpoint,
+            RetryPolicy {
+                attempts: 3,
+                base_delay: Duration::ZERO,
+                unreachable_window: Duration::ZERO,
+                ..RetryPolicy::default()
+            },
+        );
+        let (result, retries) = run(&client, &request()).await;
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<RequestError>(),
+                Some(RequestError::Exhausted {
+                    attempts: 3,
+                    outage: None,
+                    ..
+                })
+            ),
+            "{error:#}"
+        );
+        assert_eq!(
+            retries
+                .iter()
+                .map(|retry| retry.max_attempts)
+                .collect::<Vec<_>>(),
+            [3, 3]
+        );
+        assert!(
+            retries
+                .iter()
+                .all(|retry| retry.unreachable_since.is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn answered_failures_keep_the_attempt_budget() {
+        let calls = AtomicUsize::new(0);
+        let (sink, mut events) = mpsc::channel(100);
+        let policy = RetryPolicy {
+            attempts: 4,
+            base_delay: Duration::ZERO,
+            ..RetryPolicy::default()
+        };
+        let result: Result<()> = with_retries(&policy, Some(&sink), || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err(RequestError::Retryable {
+                    message: "HTTP 503".into(),
+                    after: None,
+                })
+            }
+        })
+        .await;
+        drop(sink);
+        let error = result.unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "HTTP 503 (after 4 attempts; send the thread a message to retry)"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        let mut attempts = Vec::new();
+        while let Some(event) = events.recv().await {
+            if let StreamEvent::Retry {
+                retry: Some(retry), ..
+            } = event
+            {
+                attempts.push(retry.attempt);
+            }
+        }
+        assert_eq!(attempts, [2, 3, 4]);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_call_ends_an_unreachable_wait_at_once() {
+        let (endpoint, _, outage) = outage_server(Duration::from_secs(30)).await;
+        let client = Arc::new(outage.client(
+            endpoint,
+            RetryPolicy {
+                base_delay: Duration::from_secs(30),
+                unreachable_window: Duration::from_secs(600),
+                ..RetryPolicy::default()
+            },
+        ));
+        let (sink, mut events) = mpsc::channel(100);
+        let task = tokio::spawn(async move { client.stream(&request(), sink).await });
+        loop {
+            match events.recv().await {
+                Some(StreamEvent::Retry { retry: Some(_), .. }) => break,
+                Some(_) => {}
+                None => panic!("stream ended before retrying"),
+            }
+        }
+        task.abort();
+        let joined = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("aborted call ends promptly");
+        assert!(joined.unwrap_err().is_cancelled());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Answers the first `limited` requests with an organization rate limit,
+    /// HTTP 429 carrying `headers`, then serves one completed response per
+    /// request.
+    async fn rate_limited_server(
+        limited: usize,
+        headers: &'static str,
+    ) -> (Endpoint, Arc<AtomicUsize>) {
+        refusing_server(
+            limited,
+            "429 Too Many Requests",
+            headers,
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your organization's rate limit of 10,000,000 input tokens per minute."}}"#,
+        )
+        .await
+    }
+
+    /// A server that answers its first `limited` requests with `status`,
+    /// the header lines `headers` and `body`, and completes every later one.
+    async fn refusing_server(
+        limited: usize,
+        status: &'static str,
+        headers: &'static str,
+        body: &'static str,
+    ) -> (Endpoint, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = Arc::new(AtomicUsize::new(0));
+        let counter = served.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0; 4096];
+                while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let (status, extra, body) = if counter.fetch_add(1, Ordering::SeqCst) < limited {
+                    (status, headers, body)
+                } else {
+                    (
+                        "200 OK",
+                        "",
+                        "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"total_tokens\":1}}}\n\n",
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (
+            Endpoint {
+                base_url: format!("http://{address}/v1"),
+                auth: AuthScheme::Bearer,
+                credential: Credential::Token("key".into()),
+            },
+            served,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retryable_answer_waits_out_the_server_s_whole_delay() {
+        for (after, expected) in [
+            (Duration::from_secs(90), Duration::from_secs(90)),
+            (MAX_RETRY_AFTER, MAX_RETRY_AFTER),
+        ] {
+            let (sink, mut events) = mpsc::channel(16);
+            let calls = AtomicUsize::new(0);
+            let started = tokio::time::Instant::now();
+            let result = with_retries(&RetryPolicy::default(), Some(&sink), || {
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    if first {
+                        Err(RequestError::Retryable {
+                            message: "busy".into(),
+                            after: Some(after),
+                        })
+                    } else {
+                        Ok(())
+                    }
+                }
+            })
+            .await;
+            result.unwrap();
+            assert_eq!(started.elapsed(), expected);
+            let Some(StreamEvent::Retry {
+                retry: Some(retry), ..
+            }) = events.recv().await
+            else {
+                panic!("a retry event");
+            };
+            assert_eq!(retry.delay, expected);
+        }
+        // A longer delay than a turn waits ends the request at once, without
+        // asking again early.
+        let calls = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        let error = with_retries(&RetryPolicy::default(), None, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err::<(), _>(RequestError::Retryable {
+                    message: "not live".into(),
+                    after: Some(Duration::from_secs(3600)),
+                })
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(error.to_string().contains("not live"), "{error}");
+        // Without a server delay the backoff stays short.
+        let calls = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        with_retries(&RetryPolicy::default(), None, || {
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    Err(RequestError::Retryable {
+                        message: "busy".into(),
+                        after: None,
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(started.elapsed() <= Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn rate_limit_waits_out_retry_after_plus_positive_jitter() {
+        let (endpoint, served) = rate_limited_server(2, "retry-after: 1\r\n").await;
+        let client = HttpClient::new(
+            endpoint,
+            RetryPolicy {
+                base_delay: Duration::ZERO,
+                ..RetryPolicy::default()
+            },
+        )
+        .unwrap();
+        let started = Instant::now();
+        let (result, retries) = run(&client, &request()).await;
+        result.unwrap();
+        assert_eq!(served.load(Ordering::SeqCst), 3);
+        assert_eq!(retries.len(), 2, "{retries:?}");
+        for retry in &retries {
+            assert!(retry.delay > Duration::from_secs(1), "{retry:?}");
+            assert!(retry.delay <= Duration::from_secs(2), "{retry:?}");
+            assert!(retry.rate_limited_since.is_some(), "{retry:?}");
+            assert!(retry.reason.starts_with("rate limited"), "{retry:?}");
+        }
+        assert!(started.elapsed() > Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn rate_limits_without_retry_after_outlast_the_attempt_budget() {
+        let (endpoint, served) = rate_limited_server(6, "").await;
+        let client = HttpClient::new(
+            endpoint,
+            RetryPolicy {
+                attempts: 4,
+                base_delay: Duration::from_millis(10),
+                ..RetryPolicy::default()
+            },
+        )
+        .unwrap();
+        let (result, retries) = run(&client, &request()).await;
+        result.unwrap();
+        assert_eq!(served.load(Ordering::SeqCst), 7);
+        assert_eq!(retries.len(), 6, "{retries:?}");
+        let since = retries[0].rate_limited_since.unwrap();
+        for (index, retry) in retries.iter().enumerate() {
+            assert_eq!(retry.attempt as usize, index + 2);
+            assert_eq!(retry.max_attempts, 0);
+            assert_eq!(retry.rate_limited_since, Some(since));
+            assert_eq!(retry.unreachable_since, None);
+            assert!(
+                retry.delay <= Duration::from_millis(10 << index),
+                "{retry:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_fails_loudly_after_the_window() {
+        let (endpoint, served) = rate_limited_server(usize::MAX, "").await;
+        let client = HttpClient::new(
+            endpoint,
+            RetryPolicy {
+                base_delay: Duration::from_millis(50),
+                rate_limit_window: Duration::from_millis(600),
+                ..RetryPolicy::default()
+            },
+        )
+        .unwrap();
+        let (result, retries) = run(&client, &request()).await;
+        let error = result.unwrap_err();
+        let Some(RequestError::Exhausted {
+            attempts,
+            outage: None,
+            rate_limited_for: Some(waited),
+            ..
+        }) = error.downcast_ref::<RequestError>()
+        else {
+            panic!("{error:#}");
+        };
+        assert!(*waited >= Duration::from_millis(600), "{waited:?}");
+        assert!(*attempts > 4, "{attempts}");
+        assert_eq!(retries.len() + 1, *attempts as usize);
+        assert_eq!(served.load(Ordering::SeqCst), *attempts as usize);
+        let text = format!("{error:#}");
+        assert!(text.contains("HTTP 429"), "{text}");
+        assert!(text.contains("rate limited for 0m0"), "{text}");
+        assert!(text.contains(&format!("{attempts} attempts")), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_busy_service_is_waited_out_then_said_in_its_own_words() {
+        let said = "Capacity is busy; try again shortly.";
+        let (endpoint, served) = refusing_server(
+            usize::MAX,
+            "429 Too Many Requests",
+            "retry-after: 0\r\n",
+            r#"{"error":{"code":"capacity_busy","message":"Capacity is busy; try again shortly.","retryable":true}}"#,
+        )
+        .await;
+        let client = HttpClient::new(
+            endpoint,
+            RetryPolicy {
+                rate_limit_window: Duration::from_millis(1500),
+                ..RetryPolicy::default()
+            },
+        )
+        .unwrap();
+        let (result, retries) = run(&client, &request()).await;
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<RequestError>(),
+                Some(RequestError::Exhausted {
+                    rate_limited_for: Some(_),
+                    ..
+                })
+            ),
+            "{error:#}"
+        );
+        // Waited out as any rate limit is, with Retry-After honoured.
+        assert!(!retries.is_empty());
+        assert!(
+            retries
+                .iter()
+                .all(|retry| retry.rate_limited_since.is_some())
+        );
+        assert_eq!(served.load(Ordering::SeqCst), retries.len() + 1);
+        // The failed turn says the service's own words first, and keeps the
+        // detail after them.
+        let text = format!("{error:#}");
+        let (first, detail) = text.split_once("\n\n").unwrap();
+        assert_eq!(first, said);
+        assert!(detail.starts_with("responses: HTTP 429"), "{text}");
+        assert!(detail.contains("rate limited for"), "{text}");
+
+        // Spent capacity is final: said at once, never retried.
+        let said = "Capacity is unavailable for now.";
+        let (endpoint, served) = refusing_server(
+            usize::MAX,
+            "503 Service Unavailable",
+            "",
+            r#"{"error":{"code":"capacity_exhausted","message":"Capacity is unavailable for now.","retryable":false}}"#,
+        )
+        .await;
+        let client = HttpClient::new(endpoint, RetryPolicy::default()).unwrap();
+        let (result, retries) = run(&client, &request()).await;
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<RequestError>(),
+                Some(RequestError::Terminal(_))
+            ),
+            "{error:#}"
+        );
+        assert!(retries.is_empty());
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        let text = format!("{error:#}");
+        assert_eq!(text.split_once("\n\n").unwrap().0, said, "{text}");
+    }
+
+    #[test]
+    fn rate_limits_and_overload_are_classified_apart_from_server_errors() {
+        let classify = |status: u16| {
+            RequestError::from_status(
+                reqwest::StatusCode::from_u16(status).unwrap(),
+                "{}",
+                String::new(),
+                None,
+                "http://gateway/v1",
+            )
+        };
+        assert!(matches!(classify(429), RequestError::RateLimited { .. }));
+        assert!(matches!(classify(529), RequestError::RateLimited { .. }));
+        assert!(matches!(classify(503), RequestError::Retryable { .. }));
+        assert!(matches!(classify(404), RequestError::Terminal(_)));
+    }
+
+    #[test]
+    fn a_route_answered_with_an_empty_404_is_one_not_served_yet() {
+        let classify = |body: &str| {
+            RequestError::from_status(
+                reqwest::StatusCode::NOT_FOUND,
+                body,
+                format!("messages: HTTP 404 Not Found: {}", body.trim()),
+                None,
+                "http://gateway/v1",
+            )
+        };
+        // A server that predates the route: tried again, and said so.
+        for body in ["", " \n"] {
+            let RequestError::Retryable { message, .. } = classify(body) else {
+                panic!("{body:?}: {:?}", classify(body));
+            };
+            assert_eq!(
+                message,
+                "messages: HTTP 404 Not Found (no body: http://gateway/v1 does not serve \
+                 this route yet; try again shortly)"
+            );
+        }
+        // A 404 that says something is the server's answer.
+        assert!(matches!(
+            classify(r#"{"error":{"message":"model not found"}}"#),
+            RequestError::Terminal(_)
+        ));
+    }
+
+    #[test]
+    fn retry_jitter_is_random_and_bounded() {
+        let spreads: Vec<f64> = (0..256).map(|_| spread()).collect();
+        assert!(spreads.iter().all(|value| *value > 0.0 && *value <= 1.0));
+        let distinct: HashSet<u64> = spreads.iter().map(|value| value.to_bits()).collect();
+        assert!(distinct.len() > 200, "{} distinct of 256", distinct.len());
+        assert!(spreads.iter().any(|value| *value < 0.25), "{spreads:?}");
+        assert!(spreads.iter().any(|value| *value > 0.75), "{spreads:?}");
+        let jitters: Vec<f64> = (0..256).map(|_| jitter()).collect();
+        assert!(jitters.iter().all(|value| *value > 0.5 && *value <= 1.0));
+        let distinct: HashSet<u64> = jitters.iter().map(|value| value.to_bits()).collect();
+        assert!(distinct.len() > 200, "{} distinct of 256", distinct.len());
+    }
+
+    #[tokio::test]
+    async fn alternating_outage_and_rate_limits_keep_each_window_start() {
+        let errors = parking_lot::Mutex::new(vec![
+            RequestError::RateLimited {
+                message: "HTTP 429".into(),
+                after: None,
+            },
+            RequestError::Unreachable {
+                message: "connect refused".into(),
+                base_url: "http://gateway/v1".into(),
+            },
+            RequestError::RateLimited {
+                message: "HTTP 429".into(),
+                after: None,
+            },
+            RequestError::Unreachable {
+                message: "connect refused".into(),
+                base_url: "http://gateway/v1".into(),
+            },
+        ]);
+        let (sink, mut events) = mpsc::channel(100);
+        let policy = RetryPolicy {
+            base_delay: Duration::ZERO,
+            ..RetryPolicy::default()
+        };
+        let result: Result<()> = with_retries(&policy, Some(&sink), || {
+            let error = errors.lock().pop();
+            async move { error.map_or(Ok(()), Err) }
+        })
+        .await;
+        drop(sink);
+        result.unwrap();
+        let mut retries = Vec::new();
+        while let Some(event) = events.recv().await {
+            if let StreamEvent::Retry {
+                retry: Some(retry), ..
+            } = event
+            {
+                retries.push(retry);
+            }
+        }
+        assert_eq!(retries.len(), 4, "{retries:?}");
+        let unreachable = retries[0].unreachable_since.unwrap();
+        let limited = retries[1].rate_limited_since.unwrap();
+        assert_eq!(retries[2].unreachable_since, Some(unreachable));
+        assert_eq!(retries[3].rate_limited_since, Some(limited));
+        assert!(retries.iter().all(|retry| retry.max_attempts == 0));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_call_ends_a_rate_limit_wait_at_once() {
+        let (endpoint, _) = rate_limited_server(usize::MAX, "retry-after: 30\r\n").await;
+        let client = Arc::new(HttpClient::new(endpoint, RetryPolicy::default()).unwrap());
+        let (sink, mut events) = mpsc::channel(100);
+        let task = tokio::spawn(async move { client.stream(&request(), sink).await });
+        loop {
+            match events.recv().await {
+                Some(StreamEvent::Retry { retry: Some(_), .. }) => break,
+                Some(_) => {}
+                None => panic!("stream ended before retrying"),
+            }
+        }
+        task.abort();
+        let joined = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("aborted call ends promptly");
+        assert!(joined.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn open_weights_replays_only_its_own_plaintext_reasoning() {
+        let input = json!([
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]},
+            {"type":"reasoning","id":"rs_openai","summary":[],"encrypted_content":"openai"},
+            {"type":"reasoning","id":"rs_resp_1_0","summary":[],"content":[{"type":"reasoning_text","text":"check the file"}],"source":"weights"},
+            {"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_1","output":"done"}
+        ]);
+        let items: Vec<Item> = serde_json::from_value(input).unwrap();
+        let Item::Reasoning(plaintext) = &items[2] else {
+            panic!("open-weights reasoning did not parse as reasoning");
+        };
+        assert_eq!(plaintext.source(), ReasoningSource::scope("weights"));
+        assert_eq!(plaintext.text(), "check the file");
+        let sent = input_items(&items, &open_weights(), false);
+        assert_eq!(sent.len(), 4);
+        assert_eq!(
+            sent[1],
+            json!({"type":"reasoning","id":"rs_resp_1_0","summary":[],"content":[{"type":"reasoning_text","text":"check the file"}]})
+        );
+        let openai = input_items(&items, &full(), false);
+        assert_eq!(openai[1]["id"], "rs_openai");
+        assert!(
+            openai
+                .iter()
+                .all(|item| item.get("content").is_none() || item["type"] == "message")
+        );
+    }
+
+    #[test]
+    fn a_late_result_follows_its_placeholder_as_a_tool_message_on_open_weights_and_text_elsewhere()
+    {
+        let input = json!([
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]},
+            {"type":"reasoning","id":"rs_resp_1_0","summary":[],"content":[{"type":"reasoning_text","text":"start the build"}],"source":"weights"},
+            {"type":"function_call","call_id":"slow","name":"bash","arguments":"{}"},
+            {"type":"function_call_output","call_id":"slow","output":crate::context::RUNNING_PLACEHOLDER},
+            {"type":"reasoning","id":"rs_resp_2_0","summary":[],"content":[{"type":"reasoning_text","text":"wait for it"}],"source":"weights"},
+            {"type":"function_call","call_id":"fast","name":"bash","arguments":"{}"},
+            {"type":"function_call_output","call_id":"fast","output":"listed"},
+            {"type":"function_call_output","call_id":"slow","output":"built"}
+        ]);
+        let items: Vec<Item> = serde_json::from_value(input).unwrap();
+        let open_weights = input_items(&items, &open_weights(), false);
+        assert!(
+            open_weights
+                .iter()
+                .all(|item| item["role"] != "user" || item == &open_weights[0]),
+            "An open-weights server sees no user message after the first, so the turn keeps its reasoning: {open_weights:#?}"
+        );
+        assert_eq!(
+            open_weights.last().unwrap(),
+            &json!({"type":"function_call_output","call_id":"slow","output":"built"})
+        );
+        assert_eq!(
+            open_weights[3]["output"],
+            crate::context::RUNNING_PLACEHOLDER
+        );
+        let openai = input_items(&items, &full(), false);
+        let late = openai.last().unwrap();
+        assert_eq!(late["role"], "user");
+        assert!(
+            late["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("built")
+        );
+        assert_eq!(
+            openai[..openai.len() - 1],
+            without_reasoning(&open_weights)[..]
+        );
+    }
+
+    fn without_reasoning(items: &[Value]) -> Vec<Value> {
+        items[..items.len() - 1]
+            .iter()
+            .filter(|item| item["type"] != "reasoning")
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn meta_request_uses_native_responses_and_keeps_only_its_own_reasoning() {
+        let input = json!([
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]},
+            {"type":"reasoning","id":"rs_openai","summary":[],"encrypted_content":"openai"},
+            {"type":"reasoning","id":"msg_a:0","summary":[],"encrypted_content":"anthropic"},
+            {"type":"reasoning","id":"gemini/interaction:1/0","summary":[],"encrypted_content":"gemini","native_step":{"type":"thought","signature":"gemini","summary":[],"provider_metadata":{"keep":true}}},
+            {"type":"reasoning","id":"rs_meta:rs_1","summary":[],"encrypted_content":"meta","source":"meta"},
+            {"type":"function_call","id":"fc_1","call_id":"call_1","name":"read_file","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_1","output":"done","capture":"/captures/full.txt","exit_code":1}
+        ]);
+        let mut request = Request {
+            model: "muse-wonder-1.0".into(),
+            instructions: "be brief".into(),
+            input: serde_json::from_value(input).unwrap(),
+            tools: vec![],
+            effort: Some("max".into()),
+            thread: Some("private-thread-id".into()),
+            tools_read_only: false,
+            web_search: None,
+        };
+        request.input =
+            serde_json::from_str(&serde_json::to_string(&request.input).unwrap()).unwrap();
+        assert_eq!(
+            request.body_for(&meta()),
+            json!({
+                "model":"muse-wonder-1.0", "instructions":"be brief",
+                "input":[
+                    {"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]},
+                    {"type":"reasoning","id":"rs_meta:rs_1","summary":[],"encrypted_content":"meta"},
+                    {"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{}"},
+                    {"type":"function_call_output","call_id":"call_1","output":"done"}
+                ],
+                "tools":[], "tool_choice":"auto", "parallel_tool_calls":true,
+                "stream":true, "store":false, "include":["reasoning.encrypted_content"],
+                "reasoning":{"effort":"max","summary":"auto"}, "prompt_cache_key":"river-pilot"
+            })
+        );
+        let openai = request.body();
+        assert_eq!(openai["input"][1]["encrypted_content"], "openai");
+        assert_eq!(openai["input"].as_array().unwrap().len(), 4);
+        assert_eq!(openai["prompt_cache_key"], "private-thread-id");
+        let anthropic = crate::messages::messages(&request.input);
+        let thinking: Vec<_> = anthropic
+            .iter()
+            .flat_map(|message| message["content"].as_array().unwrap())
+            .filter(|block| block["type"] == "thinking")
+            .collect();
+        assert_eq!(thinking.len(), 1);
+        assert_eq!(thinking[0]["signature"], "anthropic");
+        let gemini = crate::interactions::input(&request.input).unwrap();
+        let thoughts: Vec<_> = gemini
+            .iter()
+            .filter(|step| step["type"] == "thought")
+            .collect();
+        assert_eq!(
+            thoughts,
+            vec![
+                &json!({"type":"thought","signature":"gemini","summary":[],"provider_metadata":{"keep":true}}),
+                // No other provider's reasoning: only the documented dummy
+                // ahead of the foreign call.
+                &json!({"type":"thought","signature":crate::interactions::DUMMY_THOUGHT_SIGNATURE}),
+            ]
+        );
+    }
+
+    #[test]
+    fn meta_normalizes_imported_tool_preambles_and_reasoning_only_turns() {
+        let items: Vec<Item> = serde_json::from_value(json!([
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking."}]},
+            {"type":"reasoning","id":"msg_a:0","summary":[],"encrypted_content":"anthropic"},
+            {"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_1","output":"done"},
+            {"type":"reasoning","id":"rs_meta:rs_1","summary":[],"encrypted_content":"meta","source":"meta"},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
+        ])).unwrap();
+        let meta = input_items(&items, &meta(), false);
+        assert_eq!(meta[1]["phase"], "commentary");
+        assert_eq!(meta[2]["type"], "function_call");
+        assert_eq!(meta[3]["call_id"], "call_1");
+        assert_eq!(meta[4]["encrypted_content"], "meta");
+        assert_eq!(meta[5]["role"], "assistant");
+        assert_eq!(meta[6]["role"], "user");
+        let openai = input_items(&items, &full(), false);
+        assert!(openai[1].get("phase").is_none());
+        assert_eq!(openai.len(), 5);
+    }
+
+    #[test]
+    fn explicit_reasoning_sources_override_id_shapes_and_survive_history() {
+        for (source, id) in [
+            (ReasoningSource::scope("openai"), "contains:colon"),
+            (ReasoningSource::Anthropic, "no_colon"),
+            (ReasoningSource::scope("meta"), "rs_meta:rs_item"),
+            (ReasoningSource::scope("meta"), "gemini/interaction/0"),
+            (ReasoningSource::Gemini, "no_prefix"),
+        ] {
+            let item: Item = serde_json::from_value(json!({
+                "type":"reasoning", "id":id, "summary":[],
+                "encrypted_content":"opaque", "source":source
+            }))
+            .unwrap();
+            let restored: Item =
+                serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
+            let Item::Reasoning(reasoning) = restored else {
+                panic!("typed reasoning");
+            };
+            assert_eq!(reasoning.source(), source);
+            let items = [Item::Reasoning(reasoning)];
+            for provider in [full(), meta()] {
+                let sent = input_items(&items, &provider, false);
+                assert_eq!(
+                    sent.len(),
+                    usize::from(source == provider.reasoning_source())
+                );
+                assert!(sent.iter().all(
+                    |value| value.get("source").is_none() && value.get("native_step").is_none()
+                ));
+            }
+            let anthropic = crate::messages::messages(&items);
+            let thoughts = anthropic
+                .iter()
+                .flat_map(|message| message["content"].as_array().unwrap())
+                .filter(|block| block["type"] == "thinking")
+                .count();
+            assert_eq!(thoughts, usize::from(source == ReasoningSource::Anthropic));
+            let gemini = crate::interactions::input(&items).unwrap();
+            assert_eq!(gemini.len(), usize::from(source == ReasoningSource::Gemini));
+        }
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_http_dates() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("12"));
+        assert_eq!(retry_after(&headers), Some(Duration::from_secs(12)));
+        let deadline = SystemTime::now() + Duration::from_secs(60);
+        headers.insert(
+            RETRY_AFTER,
+            httpdate::fmt_http_date(deadline).parse().unwrap(),
+        );
+        let wait = retry_after(&headers).unwrap();
+        assert!(wait > Duration::from_secs(58) && wait <= Duration::from_secs(60));
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(retry_after(&headers), Some(Duration::ZERO));
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-delay"));
+        assert_eq!(retry_after(&headers), None);
+    }
+}

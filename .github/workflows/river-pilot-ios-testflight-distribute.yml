@@ -1,0 +1,106 @@
+name: River Pilot iOS TestFlight distribute
+
+# Brings a build already on TestFlight to the groups IOS_TESTFLIGHT_GROUPS
+# names, as the upload in river-pilot-ios.yml does after uploading: the internal
+# groups at once, and once no other build of its version is in Beta App
+# Review, the review submission and the external groups. It changes nothing
+# else and builds nothing, so it needs no Mac (apps/ios/README.md).
+
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: The build number on TestFlight, such as 22
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: river-pilot-ios-testflight
+  cancel-in-progress: false
+
+# Action pins are full-length commit SHAs.
+jobs:
+  distribute:
+    name: Bring a TestFlight build to its groups
+    # The App Store Connect key lives in the `mobile-release` environment
+    # (docs/releasing.md), which admits main and release-* tags alone.
+    environment: mobile-release
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/ios
+    env:
+      BUNDLE_GEMFILE: ${{ github.workspace }}/apps/ios/Gemfile
+      FASTLANE_SKIP_UPDATE_CHECK: '1'
+    steps:
+      - name: Check the App Store Connect secrets
+        id: secrets
+        working-directory: .
+        env:
+          IOS_APP_STORE_CONNECT_KEY_ID: ${{ secrets.IOS_APP_STORE_CONNECT_KEY_ID }}
+          IOS_APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.IOS_APP_STORE_CONNECT_ISSUER_ID }}
+          IOS_APP_STORE_CONNECT_API_KEY: ${{ secrets.IOS_APP_STORE_CONNECT_API_KEY }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          missing=()
+          for name in IOS_APP_STORE_CONNECT_KEY_ID IOS_APP_STORE_CONNECT_ISSUER_ID IOS_APP_STORE_CONNECT_API_KEY APPLE_TEAM_ID; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::notice title=TestFlight distribute skipped::Missing secrets or variables: ${missing[*]}. docs/releasing.md lists what to set."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.secrets.outputs.ready == 'true'
+        with:
+          persist-credentials: false
+
+      # No bundler cache: a run is short, and saves nothing for others.
+      - name: Set up Ruby
+        if: steps.secrets.outputs.ready == 'true'
+        uses: ruby/setup-ruby@824c0e29fdfc7d689c191c27acc969d2d04b7dd8
+        with:
+          ruby-version: '3.1'
+          working-directory: apps/ios
+
+      - name: Install fastlane
+        if: steps.secrets.outputs.ready == 'true'
+        run: bundle install --jobs 4
+
+      - name: Bring the build to its groups
+        if: steps.secrets.outputs.ready == 'true'
+        env:
+          IOS_APP_STORE_CONNECT_KEY_ID: ${{ secrets.IOS_APP_STORE_CONNECT_KEY_ID }}
+          IOS_APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.IOS_APP_STORE_CONNECT_ISSUER_ID }}
+          IOS_APP_STORE_CONNECT_API_KEY: ${{ secrets.IOS_APP_STORE_CONNECT_API_KEY }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          IOS_TESTFLIGHT_GROUPS: ${{ secrets.IOS_TESTFLIGHT_GROUPS }}
+          # Read from the environment, never pasted into the script; the lane
+          # takes digits alone.
+          BUILD: ${{ inputs.build }}
+        run: |
+          if [ -n "${IOS_TESTFLIGHT_GROUPS:-}" ]; then
+            _escaped="${IOS_TESTFLIGHT_GROUPS//'%'/%25}"
+            _escaped="${_escaped//$'\r'/%0D}"
+            _escaped="${_escaped//$'\n'/%0A}"
+            printf '::add-mask::%s\n' "$_escaped"
+            IFS=',' read -ra _groups <<< "$IOS_TESTFLIGHT_GROUPS"
+            for _group in "${_groups[@]}"; do
+              _group="${_group#"${_group%%[![:space:]]*}"}"
+              _group="${_group%"${_group##*[![:space:]]}"}"
+              if [ -n "$_group" ]; then
+                _escaped="${_group//'%'/%25}"
+                _escaped="${_escaped//$'\r'/%0D}"
+                _escaped="${_escaped//$'\n'/%0A}"
+                printf '::add-mask::%s\n' "$_escaped"
+              fi
+            done
+          fi
+          bundle exec fastlane ios distribute "build:$BUILD"

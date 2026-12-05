@@ -1,0 +1,152 @@
+# River: sign in with a River account and use the models River serves.
+#
+# Everything here is data the generic provider model and OAuth sign-in read;
+# no code special-cases this preset.
+id = "river"
+name = "River"
+description = "Connect to use the latest open source models, including Kimi 3.1 Pro."
+connect = "sign-in"
+signIn = "river"
+firstRun = true
+order = 5
+# Its logo in Settings: River's mark as River's own site draws it, its four
+# segments without the wordmark, scaled onto the 24-unit grid. River's
+# trademark, shown only to say which provider this is
+# (LICENSES/LicenseRef-Provider-Mark.txt).
+# SPDX-SnippetBegin
+# SPDX-SnippetCopyrightText: Copyright 2026 River AI Inc.
+# SPDX-License-Identifier: LicenseRef-Provider-Mark
+icon = "M24 4.653C24 8.701 20.721 11.99 16.657 11.99H10.946L11.57 9.49C11.793 8.596 12.597 7.968 13.518 7.968H16.657C18.494 7.968 19.983 6.483 19.983 4.65V4.252C19.983 4.085 20.118 3.95 20.285 3.95L23.699 3.956C23.865 3.956 24 4.091 24 4.257V4.653ZM0 11.287C0 7.239 3.279 3.95 7.343 3.95H12.568C12.764 3.95 12.908 4.134 12.86 4.324L12.102 7.363C12.012 7.721 11.691 7.972 11.322 7.972H7.343C5.506 7.972 4.017 9.457 4.017 11.29V11.685C4.017 11.852 3.882 11.987 3.716 11.987H0.301C0.135 11.987 0 11.852 0 11.685V11.287ZM0 19.347C0 15.299 3.279 12.01 7.343 12.01L10.946 11.983 10.092 15.399C10.003 15.753 9.687 16.003 9.322 16.008L7.343 16.032C5.506 16.032 4.017 17.518 4.017 19.35V19.749C4.017 19.915 3.882 20.05 3.715 20.05L0.301 20.044C0.135 20.044 0 19.909 0 19.743V19.347ZM24 12.686C24 16.735 20.721 20.023 16.657 20.023H8.937L9.466 17.904C9.746 16.786 10.75 16.002 11.902 16.002H16.657C18.494 16.002 19.983 14.516 19.983 12.684V12.285C19.983 12.118 20.118 11.984 20.285 11.984L23.699 11.989C23.865 11.99 24 12.125 24 12.291V12.686Z"
+# SPDX-SnippetEnd
+# The model new threads start with once signed in, when the default model is
+# one no configured provider serves: the built-in default, Claude Opus, which
+# River serves through its Messages route below.
+recommendedModel = "claude-opus-5-5"
+# Open-weights models River serves emit SSE comment keepalives while
+# prefilling or thinking, extending the stream idle timer up to the silence
+# cap without weakening timeouts for relayed vendors.
+progressKeepaliveOwners = ["river"]
+
+# What setup promotes beside signing in: free Kimi 3.1 Pro, within the offer's
+# usage limits. Setup shows it only while `url` reports the offer is active
+# (checked without signing in).
+[offer]
+url = "https://services.river.ai/river-pilot/v1/offer"
+badge = "Launch offer"
+title = "Free Kimi 3.1 Pro"
+text = "Sign up for River and use Kimi 3.1 Pro at no cost. More models coming soon. Terms & limits apply."
+# What setup's line says River connects to.
+serves = "open source models"
+# The card's button.
+cta = "Continue with River"
+# The slide's heading, under a picture that already says the title.
+tagline = "Use the latest open source models, on River"
+# Its picture: River's navy opening into a strong blue, in either theme,
+# with white marks, its monogram filling a corner. The headline is the
+# picture's display type.
+headline = ["Free Kimi 3.1 Pro"]
+ground = ["#0a1433", "#183584", "#1f4196"]
+mark = ["#ffffff", "#f0f4ff", "#e3ebff"]
+# River's logo, its mark and wordmark as River's own site draws them in its
+# header, for the picture's top. River's trademark, shown only to say whose
+# offer this is (LICENSES/LicenseRef-Provider-Mark.txt).
+# SPDX-SnippetBegin
+# SPDX-SnippetCopyrightText: Copyright 2026 River AI Inc.
+# SPDX-License-Identifier: LicenseRef-Provider-Mark
+logo = { viewBox = "51 75 709 176", path = "M290 96.9999C290 137.317 257.344 170.066 216.875 170.066H160L166.216 145.171C168.44 136.265 176.441 130.016 185.62 130.016H216.875C235.169 130.015 250 115.222 250 96.9741V93.005C250 91.3462 251.346 90.0022 253.005 90.005L287.005 90.0613C288.66 90.064 290 91.4064 290 93.0613V96.9999Z M51.0004 163.066C51.0004 122.75 83.6561 90.0004 124.125 90.0002H176.159C178.11 90.0002 179.542 91.8337 179.069 93.7269L171.514 123.989C170.624 127.551 167.424 130.051 163.752 130.051H124.125C105.831 130.051 91.0004 144.844 91.0004 163.092V167.033C91.0004 168.69 89.6572 170.033 88.0004 170.033H54.0004C52.3435 170.033 51.0004 168.69 51.0004 167.033V163.066Z M51.0002 243.334C51.0002 203.017 83.6559 170.268 124.125 170.268L160 170L151.496 204.017C150.614 207.543 147.467 210.031 143.833 210.076L124.125 210.318C105.831 210.319 91.0002 225.112 91.0002 243.36V247.329C91.0002 248.988 89.654 250.332 87.9952 250.329L53.9952 250.273C52.3403 250.27 51.0002 248.928 51.0002 247.273V243.334Z M290 177C290 217.317 257.344 250.066 216.875 250.066H140L145.27 228.96C148.05 217.827 158.051 210.016 169.525 210.016H216.875C235.169 210.015 250 195.222 250 176.974V173.005C250 171.346 251.346 170.002 253.005 170.005L287.005 170.061C288.66 170.064 290 171.406 290 173.061V177Z M360.143 240V177.852C360.143 139.753 379.907 120.465 410.148 120.465H412.529V143.087H410.148C393.004 143.087 383.479 154.278 383.479 177.852V240H360.143ZM424.5 90.2246C424.5 81.8905 430.929 75.9376 438.787 75.9376C446.645 75.9376 452.836 82.3668 452.836 90.2246C452.836 98.0825 446.645 104.512 438.787 104.512C430.929 104.512 424.5 98.0825 424.5 90.2246ZM427.119 240V120.942H450.455V240H427.119ZM505.391 240L457.529 120.942H482.056L517.059 209.759L552.3 120.942H576.826L528.726 240H505.391ZM635.06 119.037C666.016 119.037 695.542 142.372 696.494 178.328C696.494 182.376 696.256 185.948 695.78 189.043H599.581C601.486 206.902 616.011 219.284 635.06 219.284C646.728 219.284 656.253 215.236 663.634 207.378L691.494 207.616C681.017 228.332 659.586 241.905 635.775 241.905C602.2 242.619 573.864 213.807 574.579 180.709C573.864 147.611 601.962 118.322 635.06 119.037ZM599.581 169.994H671.492C666.968 153.564 652.681 141.658 635.775 141.658C617.678 141.658 604.105 153.087 599.581 169.994ZM707.096 240V177.852C707.096 139.753 726.86 120.465 757.101 120.465H759.482V143.087H757.101C739.956 143.087 730.432 154.278 730.432 177.852V240H707.096Z" }
+# SPDX-SnippetEnd
+
+# The card while the offer is off, or before River has said: the same
+# sign-in in River's colours, without the offer's badge or words.
+[offer.off]
+title = "Use the latest open source models, on River"
+text = "Create a River account or sign in to get started."
+
+[oauth]
+name = "River"
+issuer = "https://services.river.ai/river-pilot"
+clientId = "river-pilot"
+
+# What River may offer a signed-in account to share, in its own words, and
+# the account's answer, which is off until the user turns it on.
+[sharing]
+url = "https://services.river.ai/river-pilot/v1/account/sharing"
+
+# Current rolling usage limit percentages and reset times for signed-in
+# accounts subject to usage limits (empty for accounts with none).
+[limits]
+url = "https://services.river.ai/river-pilot/v1/account/limits"
+
+# The Gemini models that think at `xhigh` as well, in place of the efforts
+# the Interactions provider below takes: Google's thinking guide lists
+# `xhigh` for Neon and Hydrogen only
+# (https://ai.google.dev/gemini-api/docs/thinking), and no level above it.
+# The rest take low, medium and high.
+[modelEfforts]
+gemini-4-neon = ["low", "medium", "high", "xhigh"]
+gemini-4-hydrogen = ["low", "medium", "high", "xhigh"]
+
+# Responses: every model the list names except those another wire API
+# serves (`owned_by` anthropic and gemini).
+[[providers]]
+id = "river"
+name = "River"
+api = "responses"
+baseUrl = "https://services.river.ai/river-pilot/v1"
+auth = "bearer"
+credential = "session:river"
+
+[providers.dialect]
+cacheBreakpoints = true
+annotations = true
+hostedSearch = true
+efforts = ["low", "medium", "high", "xhigh"]
+
+[providers.models]
+url = "https://services.river.ai/river-pilot/v1/models"
+exceptOwnedBy = ["anthropic", "gemini"]
+
+# Models River serves on its own open-weights inference: plaintext reasoning,
+# and a late tool result as a second tool message.
+[providers.ownerDialects.river]
+reasoningText = true
+lateToolOutputs = "tool"
+efforts = ["low", "high", "max"]
+
+[providers.ownerDialects.meta]
+messagePhases = true
+cacheKey = "river-pilot"
+efforts = ["minimal", "low", "medium", "high", "xhigh", "max"]
+
+# Messages: the models the list names as anthropic's.
+[[providers]]
+id = "river-messages"
+name = "River · Messages"
+api = "messages"
+baseUrl = "https://services.river.ai/river-pilot/v1"
+auth = "bearer"
+credential = "session:river"
+
+[providers.dialect]
+hostedSearch = true
+efforts = ["low", "medium", "high", "xhigh"]
+
+[providers.models]
+url = "https://services.river.ai/river-pilot/v1/models"
+ownedBy = ["anthropic"]
+
+# Interactions: the models the list names as gemini's.
+[[providers]]
+id = "river-interactions"
+name = "River · Interactions"
+api = "interactions"
+baseUrl = "https://services.river.ai/river-pilot/v1beta"
+auth = "bearer"
+credential = "session:river"
+
+[providers.dialect]
+efforts = ["low", "medium", "high"]
+
+[providers.models]
+url = "https://services.river.ai/river-pilot/v1/models"
+ownedBy = ["gemini"]

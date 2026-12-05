@@ -1,0 +1,32 @@
+{
+  "entries": [
+    {
+      "key": "33333333-3333-4333-8333-333333333333",
+      "row": {
+        "body": {
+          "compacting": false,
+          "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+          "id": "33333333-3333-4333-8333-333333333333",
+          "last": {
+            "at": "2026-11-15T06:00:00.000Z",
+            "kind": "assistant",
+            "seq": 223,
+            "text": "Done."
+          },
+          "parent": null,
+          "placement": "active",
+          "position": 2,
+          "status": "idle",
+          "title": "A thread its owner deletes",
+          "warp": null
+        },
+        "id": "33333333-3333-4333-8333-333333333333"
+      },
+      "seq": 480,
+      "tbl": "directory"
+    }
+  ],
+  "generation": "5a3d4c8e-b1f2-4d9e-8c7b-6a5f7b2c9e40",
+  "next": null,
+  "through": 480
+}

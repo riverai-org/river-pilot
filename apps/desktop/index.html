@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>River Pilot</title>
+    <style>
+      @layer startup {
+        :root {
+          color-scheme: light dark;
+          background: #fff;
+          color: #666;
+        }
+        @media (prefers-color-scheme: dark) {
+          :root {
+            background: #1c1c1c;
+            color: #aaa;
+          }
+        }
+        :root[data-theme='light'] {
+          background: #fff;
+          color: #666;
+          color-scheme: light;
+        }
+        :root[data-theme='dark'] {
+          background: #1c1c1c;
+          color: #aaa;
+          color-scheme: dark;
+        }
+        :root[data-palette='mac'] {
+          background: #fff;
+        }
+        :root[data-palette='mac'][data-theme='dark'] {
+          background: #1e1e20;
+        }
+        :root[data-palette='chart-room'] {
+          background: #f7f8fa;
+        }
+        :root[data-palette='chart-room'][data-theme='dark'] {
+          background: #0c283b;
+        }
+        :root[data-palette='sakura'] {
+          background: #fff3f7;
+        }
+        :root[data-palette='sakura'][data-theme='dark'] {
+          background: #100e10;
+        }
+        :root[data-palette='sortie'] {
+          background: #f6f3ec;
+        }
+        :root[data-palette='sortie'][data-theme='dark'] {
+          background: #050403;
+        }
+        :root[data-palette='salmon'] {
+          background: #fff0eb;
+        }
+        :root[data-palette='salmon'][data-theme='dark'] {
+          background: #4f1e20;
+        }
+        body {
+          margin: 0;
+        }
+        .startup-shell {
+          display: grid;
+          place-content: center;
+          min-height: 100vh;
+          padding: 32px;
+          box-sizing: border-box;
+          font:
+            14px -apple-system,
+            BlinkMacSystemFont,
+            sans-serif;
+          text-align: center;
+        }
+        .startup-shell strong {
+          font-size: 20px;
+          font-weight: 500;
+        }
+        #startup-message {
+          max-width: 640px;
+          white-space: pre-wrap;
+          overflow-wrap: anywhere;
+        }
+        #startup-message.startup-migration {
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 8px;
+        }
+        #startup-message progress {
+          width: 320px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div class="startup-shell">
+        <strong>River Pilot</strong>
+        <p id="startup-message" role="status">Opening saved threads…</p>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

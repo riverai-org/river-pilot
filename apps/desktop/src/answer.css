@@ -1,0 +1,249 @@
+/* What waits on the user, where they answer: the open question panel, which
+   takes the composer's place, and the approval card above the composer. */
+
+/* The composer gives way while a question that blocks the thread is open, and
+   returns when the panel is folded or nothing waits. */
+.question-panel[data-replaces-composer] ~ .composer {
+  display: none;
+}
+.question-panel[data-replaces-composer] {
+  max-height: 70%;
+  margin-bottom: 10px;
+}
+
+.question-panel-progress {
+  margin-left: auto;
+  color: var(--muted);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.question-panel .question-paused + .question-panel-progress,
+.question-panel-progress + .chevron {
+  margin-left: 0;
+}
+.question-panel-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 5px 12px;
+  border-top: 1px solid var(--border);
+}
+.question-panel-skip-note {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+.waiting-stop {
+  flex: none;
+  margin-left: auto;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+}
+.waiting-stop:hover:not(:disabled) {
+  border-color: var(--error);
+  color: var(--error);
+}
+.waiting-stop:disabled {
+  opacity: 0.5;
+}
+
+.approval-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  gap: 6px;
+  width: calc(100% - 2 * var(--column-inset));
+  max-width: var(--column-width);
+  min-height: 0;
+  max-height: 50%;
+  margin: 0 auto 8px;
+}
+.approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.approval-heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+}
+.approval-indicator {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--warning);
+}
+.approval-command {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--sidebar);
+}
+.approval-command pre,
+.approval-fields dd,
+.approval-answered code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.approval-command pre {
+  margin: 0;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.approval-prompt {
+  color: var(--subtle);
+  user-select: none;
+}
+.approval-description,
+.approval-folder {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.approval-description {
+  margin-bottom: 4px;
+}
+.approval-folder {
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.approval-edits {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.approval-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+}
+.approval-fields dt {
+  color: var(--muted);
+  font-size: 11px;
+}
+.approval-fields dd {
+  margin: 0;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.approval-text {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.approval-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+/* Drawn, not text: the button's name stays "Allow once". */
+.approval-key {
+  margin-left: 0;
+  color: inherit;
+  opacity: 0.7;
+}
+.approval-key::after {
+  content: '↵';
+}
+.approval-answered,
+.approval-waiting {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.approval-answered span {
+  flex: none;
+}
+.approval-answered code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Why the approval is asked: the setting that holds the call. */
+.approval-reason {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+/* What the thread does without asking, tucked above the composer, with the way back. */
+.thread-grants {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: calc(100% - 2 * var(--column-inset));
+  max-width: var(--column-width);
+  margin: 0 auto 6px;
+  padding: 7px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  list-style: none;
+  color: var(--muted);
+  font-size: 12px;
+}
+.thread-grants:has(+ .composer) {
+  width: calc(100% - 2 * var(--column-inset) - 28px);
+  max-width: calc(var(--column-width) - 28px);
+  margin: 0 auto -12px;
+  padding: 7px 14px 18px;
+  border-bottom: 0;
+  border-radius: 12px 12px 0 0;
+}
+.thread-grants li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.thread-grants button {
+  flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.thread-grants button:hover {
+  color: var(--text);
+}

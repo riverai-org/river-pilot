@@ -1,0 +1,143 @@
+name: Desktop scenarios
+
+# Action pins are full-length commit SHAs.
+
+# The portable desktop scenarios (apps/desktop/tests/*.e2e.mjs, run by
+# `pnpm run test:desktop`) on main once a night, and on demand. No pull
+# request, push or merge queue runs them: a red night is read from this
+# run's summary and the failed shards' results.
+on:
+  schedule:
+    # 06:00 UTC, an hour with few merges.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run of a ref at a time; a second waits for the first.
+concurrency:
+  group: desktop-scenarios-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Desktop test app
+    runs-on: ubuntu-24.04-arm
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install WebKitGTK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev \
+            build-essential file
+
+      - uses: dtolnay/rust-toolchain@59a558e8c538bf4a23bbffa19e5a278b703f2920 # 1.97.1
+
+      # The scenario scripts run pnpm by name: the version package.json pins.
+      - name: Install pnpm
+        working-directory: apps/desktop
+        run: npm install --global "$(node -p 'require("./package.json").packageManager')"
+
+      # No Cargo cache: the repository's cache space is all but full with
+      # main's, and a cache saved here would evict them.
+      - name: Build the desktop test app
+        working-directory: apps/desktop
+        run: |
+          pnpm install --frozen-lockfile
+          node --input-type=module -e "import { desktopTestBinary } from './scripts/cargo-app.mjs'; desktopTestBinary({ build: true });"
+          tar -czf "$RUNNER_TEMP/river-pilot-desktop-test.tar.gz" -C ../../target/river-pilot-desktop-tests/debug river-pilot
+
+      - name: Share the desktop test app with the shards
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: river-pilot-desktop-test-app
+          path: ${{ runner.temp }}/river-pilot-desktop-test.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+          compression-level: 0
+
+  scenarios:
+    name: Desktop scenarios (${{ matrix.shard }}/8)
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Fetch the desktop test app
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-pilot-desktop-test-app
+          path: ${{ runner.temp }}
+
+      # Xvfb: the runner gives each scenario an X display of its own.
+      - name: Install the scenario toolchain
+        working-directory: apps/desktop
+        run: |
+          tar -xzf "$RUNNER_TEMP/river-pilot-desktop-test.tar.gz" -C "$RUNNER_TEMP"
+          echo "RIVER_PILOT_TEST_BINARY=$RUNNER_TEMP/river-pilot" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-0 libayatana-appindicator3-1 xvfb
+          npm install --global "$(node -p 'require("./package.json").packageManager')"
+          pnpm install --frozen-lockfile
+
+      - name: Desktop scenarios
+        working-directory: apps/desktop
+        env:
+          RIVER_PILOT_TEST_SCENARIOS: portable
+          # One at a time: two at once on one runner flake under software rendering.
+          RIVER_PILOT_TEST_JOBS: 1
+          RIVER_PILOT_TEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+          # Test stores live on tmpfs: fsync on a runner's disk stalls for
+          # seconds at a time, and each SQLite commit waits for one.
+          TMPDIR: /dev/shm
+        # The runner's output goes with the shard's results, as the summary's source.
+        run: |
+          mkdir -p test-results
+          pnpm run test:desktop -- --no-build 2>&1 | tee test-results/scenarios.log
+
+      # Each scenario's verdict in the run's summary, failures first, those
+      # that failed before they ran included: a red night reads there which
+      # failed, then their results below.
+      - name: Summarize the shard
+        if: always()
+        working-directory: apps/desktop
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: node scripts/desktop-summary.mjs test-results/scenarios.log "$SHARD" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep a failed shard's results
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: desktop-scenarios-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: apps/desktop/test-results
+          if-no-files-found: ignore
+          retention-days: 14
+          compression-level: 0

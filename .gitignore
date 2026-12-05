@@ -1,0 +1,16 @@
+target/
+node_modules
+dist/
+dist-*/
+.acme/
+.onboarding-demo/
+test-results/
+playwright-report/
+.DS_Store
+apps/desktop/src-tauri/resources/
+apps/desktop/src-tauri/gen/
+apps/desktop/docs/status-board/*.png
+__pycache__/
+*.pyc
+.env
+.env.local

@@ -1,0 +1,81 @@
+{
+  "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+  "id": 2,
+  "result": {
+    "before": null,
+    "items": [
+      {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "doneAt": "2026-10-19T17:00:00.000Z",
+        "id": "u1",
+        "kind": "user",
+        "seq": 1,
+        "state": "complete",
+        "text": "Port the mobile web client to Swift.\n\nKeep **parity**; fix reconnects at the source.",
+        "threadId": "11111111-1111-4111-8111-111111111111"
+      },
+      {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "doneAt": "2026-10-19T17:00:00.000Z",
+        "id": "r1",
+        "kind": "reasoning",
+        "seq": 3,
+        "state": "complete",
+        "text": "Reading relay.ts first.",
+        "threadId": "11111111-1111-4111-8111-111111111111"
+      },
+      {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "doneAt": "2026-10-19T17:00:00.000Z",
+        "id": "t1",
+        "kind": "tool",
+        "seq": 4,
+        "state": "complete",
+        "text": "",
+        "threadId": "11111111-1111-4111-8111-111111111111",
+        "tool": {
+          "arguments": {
+            "command": "swift test",
+            "description": "Run RiverPilotKit tests"
+          },
+          "name": "bash",
+          "output": "Executed 24 tests, with 0 failures"
+        }
+      },
+      {
+        "at": "2026-10-19T17:00:00.000Z",
+        "completedSeq": 5,
+        "display": "reply",
+        "doneAt": "2026-10-19T17:00:00.000Z",
+        "id": "a1",
+        "kind": "assistant",
+        "seq": 5,
+        "state": "complete",
+        "text": "Done. `RelayClient` reconnects with jittered backoff.\n\n```swift\nlet relay = RelayClient(url: relayURL)\n```\n\n- re-sends `snapshot` on every connect\n- pins ISRG roots",
+        "threadId": "11111111-1111-4111-8111-111111111111"
+      },
+      {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "id": "t2",
+        "kind": "tool",
+        "seq": 6,
+        "state": "running",
+        "text": "",
+        "threadId": "11111111-1111-4111-8111-111111111111",
+        "tool": {
+          "arguments": {
+            "query": "Origin"
+          },
+          "name": "search"
+        }
+      }
+    ],
+    "related": [],
+    "threadId": "11111111-1111-4111-8111-111111111111"
+  },
+  "type": "result"
+}

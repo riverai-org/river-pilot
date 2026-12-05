@@ -1,0 +1,94 @@
+[
+  {
+    "id": "work-first",
+    "kind": "tool",
+    "at": "2026-10-26T20:45:00Z",
+    "doneAt": "2026-10-26T20:45:05Z",
+    "tool": { "name": "read_thread", "arguments": {} }
+  },
+  {
+    "id": "prose-a",
+    "kind": "assistant",
+    "at": "2026-10-26T20:45:05Z",
+    "text": "Captain is rebuilding the image now…"
+  },
+  {
+    "id": "digest-first",
+    "kind": "peer",
+    "at": "2026-10-26T20:44:00Z",
+    "from": "captain",
+    "peer": { "kind": "watch" },
+    "text": "The image build is running."
+  },
+  {
+    "id": "digest-second",
+    "kind": "peer",
+    "at": "2026-10-26T20:43:00Z",
+    "from": "reviewer",
+    "peer": { "kind": "watch" },
+    "text": "The PR 4 review is complete."
+  },
+  {
+    "id": "prose-b",
+    "kind": "assistant",
+    "at": "2026-10-26T20:45:08Z",
+    "reply": true,
+    "text": "The PR 4 reviewer confirmed…"
+  },
+  {
+    "id": "prose-c",
+    "kind": "assistant",
+    "at": "2026-10-26T20:45:10Z",
+    "reply": true,
+    "text": "The worker reports #189 green…"
+  },
+  {
+    "id": "work-second",
+    "kind": "tool",
+    "at": "2026-10-26T20:45:10Z",
+    "doneAt": "2026-10-26T20:45:14Z",
+    "tool": { "name": "pr_status", "arguments": {} }
+  },
+  {
+    "id": "prose-d",
+    "kind": "assistant",
+    "at": "2026-10-26T20:45:11Z",
+    "text": "The pr_status on #189 is in flight…"
+  },
+  {
+    "id": "prose-e",
+    "kind": "assistant",
+    "at": "2026-10-26T20:45:12Z",
+    "text": "Verified myself: #189…"
+  },
+  {
+    "id": "notify",
+    "kind": "tool",
+    "at": "2026-10-26T20:45:13Z",
+    "doneAt": "2026-10-26T20:45:31Z",
+    "tool": { "name": "notify_user", "arguments": {} }
+  },
+  {
+    "id": "scratchpad",
+    "kind": "tool",
+    "state": "running",
+    "at": "2026-10-26T20:45:18Z",
+    "tool": { "name": "scratchpad", "arguments": {} }
+  },
+  {
+    "id": "digest-third",
+    "kind": "peer",
+    "at": "2026-10-26T20:44:30Z",
+    "from": "worker",
+    "peer": { "kind": "watch" },
+    "text": "All checks passed."
+  },
+  {
+    "id": "digest-fourth",
+    "kind": "peer",
+    "at": "2026-10-26T20:44:20Z",
+    "from": "captain",
+    "peer": { "kind": "watch" },
+    "text": "The image is ready."
+  }
+]

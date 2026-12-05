@@ -1,0 +1,137 @@
+/* The readable turn: command cards, inline diffs, file links in tool lines,
+   and the reply that concludes a turn. */
+
+/* A command card whose title is the command itself shows it as code. */
+.run-block:not([data-described]) .run-title,
+.run-line {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.run-block:not([data-described]) .run-title {
+  color: var(--text);
+}
+.run-line {
+  display: block;
+  padding: 0 10px 7px 34px;
+  background: none;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-folder {
+  flex: none;
+  max-width: 30%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--subtle);
+}
+
+.trace a.file-reference {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  color: var(--accent);
+  text-decoration: none;
+}
+.trace a.file-reference:hover {
+  text-decoration: underline;
+}
+
+.inline-diff {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--sidebar);
+}
+.diff-header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+}
+.diff-header:empty {
+  display: none;
+}
+.diff-added,
+.diff-removed {
+  flex: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+.diff-added {
+  color: var(--success);
+}
+.diff-removed {
+  color: var(--error);
+}
+.diff-line {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.diff-line code {
+  padding: 0 10px 0 0;
+  background: none;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.diff-sign {
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--subtle);
+  user-select: none;
+}
+.diff-line.add {
+  background: var(--success-bg);
+}
+.diff-line.add .diff-sign {
+  color: var(--success);
+}
+.diff-line.del {
+  background: var(--error-bg);
+}
+.diff-line.del .diff-sign {
+  color: var(--error);
+}
+.diff-more {
+  display: block;
+  width: 100%;
+  padding: 5px 10px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: left;
+}
+.diff-more:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* The reply that ends a turn's work stands apart from the commentary before it. */
+.message.assistant.conclusion {
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.turn-totals {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}

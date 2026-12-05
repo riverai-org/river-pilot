@@ -1,0 +1,546 @@
+import { useEffect, useState } from 'react';
+import { open } from '@tauri-apps/plugin-dialog';
+import { act, workflow } from './api';
+import { defaultHost, hostChoices, hostOffline, useHosts } from './hosts';
+import { onBackdropClick, useEscape } from './hooks';
+import { ImportSessions } from './ImportSessions';
+import { windowChoices, windowLabel } from './Palette';
+
+/**
+ * The form's memory is per host: a project typed for one machine is a
+ * path on that machine and means nothing on another.
+ */
+function formKey(host: string): string {
+  return host ? `river-pilot-new-thread:${host}` : 'river-pilot-new-thread';
+}
+
+function restoreForm(host: string): { title: string; project: string } {
+  try {
+    return {
+      title: '',
+      project: '',
+      ...JSON.parse(localStorage.getItem(formKey(host)) ?? '{}'),
+    };
+  } catch {
+    return { title: '', project: '' };
+  }
+}
+import type {
+  Config,
+  ImportCandidate,
+  Project,
+  Thread,
+  Warp,
+  Worktree,
+  WorktreeDefaults,
+} from './types';
+
+const NEW_WORKTREE = 'new';
+
+/** A project's workspace lookup, tagged with the project root it answers for. */
+export type WorkspaceListing = { root: string; worktrees: Worktree[]; gitless: boolean };
+
+/** The checkout a new thread would use, or undefined until `project`'s own lookup lists it. */
+export function threadCwd(
+  project: Project | undefined,
+  listing: WorkspaceListing | undefined,
+  workspace: string,
+): string | undefined {
+  if (!project || listing?.root !== project.root) return undefined;
+  if (listing.gitless || workspace === NEW_WORKTREE) return project.root;
+  return listing.worktrees.find((w) => w.path === workspace)?.path;
+}
+
+export function NewThread({
+  close,
+  created,
+  importSessions,
+  threads,
+  warps,
+  project: launched,
+  defaultWorkspace,
+  model,
+  effort,
+  config,
+  initialHost,
+}: {
+  close(): void;
+  created(thread: Thread): void;
+  /** Opens Import sessions in this dialog's place; absent, the dialog offers none. */
+  importSessions?(): void;
+  /** The host preselected; the configured default otherwise. */
+  initialHost?: string;
+  threads: Thread[];
+  warps: Warp[];
+  project?: Project;
+  defaultWorkspace: string;
+  model: string;
+  effort: string;
+  config: Config;
+}) {
+  const hosts = useHosts();
+  const choices = hostChoices(hosts);
+  // A launch project is a path on this machine, so a form opened for one
+  // starts here whatever the default host is.
+  const [host, setHost] = useState(() => initialHost ?? (launched ? '' : defaultHost(hosts)));
+  const remote = host !== '';
+  const launchedHere = remote ? undefined : launched;
+  const attachedHost = remote ? host : '';
+  const [chosenWindow, setChosenWindow] = useState<number | null>(null);
+  const [windowModel, setWindowModel] = useState(model);
+  const windows = windowChoices(config, model);
+  const contextWindow =
+    chosenWindow !== null && windows.includes(chosenWindow) ? chosenWindow : null;
+  if (windowModel !== model) {
+    setWindowModel(model);
+    setChosenWindow(contextWindow);
+  }
+  const [id] = useState(() => crypto.randomUUID());
+  const [project, setProject] = useState<Project | undefined>(launchedHere);
+  const [restored, setRestored] = useState(() => restoreForm(host));
+  const [title, setTitle] = useState(restored.title);
+  const [projects, setProjects] = useState<Project[]>(launchedHere ? [launchedHere] : []);
+  // A project is a path on the chosen host; this machine's default means
+  // nothing elsewhere, so another host starts from its own first project.
+  const localDefault = remote ? '' : defaultWorkspace;
+  const [projectInput, setProjectInput] = useState(
+    launchedHere?.root ?? (localDefault || restored.project),
+  );
+  const [formHost, setFormHost] = useState(host);
+  if (formHost !== host) {
+    setFormHost(host);
+    const remembered = restoreForm(host);
+    setRestored(remembered);
+    setProjectInput((remote ? '' : defaultWorkspace) || remembered.project);
+    setProject(undefined);
+    setProjects([]);
+  }
+  useEffect(() => {
+    localStorage.setItem(formKey(host), JSON.stringify({ title, project: projectInput }));
+  }, [host, title, projectInput]);
+  const [listing, setListing] = useState<WorkspaceListing>();
+  const listed = listing?.root === project?.root ? listing : undefined;
+  const worktrees = listed?.worktrees ?? [];
+  const gitless = listed?.gitless ?? false;
+  const [workspace, setWorkspace] = useState(NEW_WORKTREE);
+  const fresh = !gitless && workspace === NEW_WORKTREE;
+  const [branch, setBranch] = useState('');
+  const [destination, setDestination] = useState('');
+  const [defaults, setDefaults] = useState<WorktreeDefaults>();
+  const [candidates, setCandidates] = useState<ImportCandidate[]>([]);
+  const [saving, setSaving] = useState(false);
+  const dismiss = () => {
+    if (!saving) close();
+  };
+  useEscape(!saving, dismiss);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    // Every initialization write is conditional on the input still being
+    // what the dialog opened with: once the user has typed a path, no
+    // late reply (the project list, a resolved default) may replace it.
+    // And on the host the dialog shows now: a reply from the host it showed
+    // a moment ago is dropped.
+    let active = true;
+    const opened = (launchedHere?.root ?? (localDefault || restored.project)).trim();
+    const offer = (candidate: Project) => {
+      if (!active) return;
+      setProjectInput((current) => (current.trim() === opened ? candidate.root : current));
+      setProject((current) => current ?? candidate);
+    };
+    void workflow<Project[]>('', 'projects', { host })
+      .then((known) => {
+        if (!active) return;
+        setProjects(known);
+        if (launchedHere) return;
+        // The first project offered must work on this host: the configured
+        // default or the remembered one, resolved there (so `~` and
+        // symlinks are the host's), else the host's own first project. A
+        // path from another machine is never offered.
+        if (!opened) {
+          if (known[0]) offer(known[0]);
+          return;
+        }
+        const listed = known.find((candidate) => candidate.root === opened);
+        if (listed) {
+          offer(listed);
+          return;
+        }
+        void workflow<Project>('', 'project_root', { path: opened, host })
+          .then(offer)
+          .catch(() => {
+            if (known[0]) offer(known[0]);
+          });
+      })
+      .catch((e) => {
+        if (active) setError(String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [launchedHere, localDefault, restored.project, host]);
+  useEffect(() => {
+    const typed = projectInput.trim();
+    if (!typed || typed === project?.root) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      void workflow<Project>('', 'project_root', { path: typed, host })
+        .then((resolved) => {
+          if (!active) return;
+          setProject(resolved);
+          if (resolved.root !== typed) setProjectInput(resolved.root);
+          setError('');
+        })
+        .catch((e) => {
+          if (active) {
+            setProject(undefined);
+            setError(String(e));
+          }
+        });
+    }, 300);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [projectInput, project, host]);
+  useEffect(() => {
+    if (!project) return;
+    let active = true;
+    const root = project.root;
+    void workflow<Worktree[]>('', 'worktrees', { project: root, host })
+      .then((list) => {
+        if (!active) return;
+        setListing({ root, worktrees: list, gitless: false });
+        setWorkspace((current) =>
+          current === NEW_WORKTREE || list.some((w) => w.path === current) ? current : NEW_WORKTREE,
+        );
+      })
+      .catch(() => {
+        if (active) setListing({ root, worktrees: [], gitless: true });
+      });
+    void workflow<ImportCandidate[]>('', 'import_candidates', { cwd: root, host })
+      .then((found) => {
+        if (active) setCandidates(found);
+      })
+      .catch((e) => {
+        if (active) {
+          setCandidates([]);
+          setError(String(e));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [project, host]);
+  useEffect(() => {
+    if (!project || !fresh) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      void workflow<WorktreeDefaults>('', 'worktree_defaults', {
+        project: project.root,
+        title,
+        host,
+      })
+        .then((next) => {
+          if (active) setDefaults(next);
+        })
+        .catch((e) => {
+          if (active) setError(String(e));
+        });
+    }, 250);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [project, title, fresh, host]);
+  const cwd = threadCwd(project, listing, workspace);
+  // A shared daemon's warp holds only that host's threads, and its threads
+  // join no other warp: only a warp of the chosen host's kind is offered.
+  const chosen = choices.find((choice) => choice.value === host)?.link ?? null;
+  const chosenShared =
+    chosen?.shared === true || chosen?.daemon?.shared === true ? (chosen.id ?? '') : undefined;
+  const sharedWarp = fresh
+    ? undefined
+    : warps.find(
+        (w) =>
+          (w.sharedHost ?? undefined) === chosenShared &&
+          threads.some((t) => t.cwd === cwd && t.warp === w.id),
+      );
+  const [joinWarp, setJoinWarp] = useState(false);
+  async function create(threadId: string, input: object) {
+    setSaving(true);
+    setError('');
+    try {
+      let thread = await workflow<Thread>(threadId, 'create', input);
+      if (sharedWarp && joinWarp) {
+        const moved = await act<Thread[]>({
+          action: 'assign_warp',
+          id: thread.id,
+          warp: sharedWarp.id,
+        });
+        thread = moved.find((t) => t.id === thread.id) ?? thread;
+      }
+      localStorage.removeItem(formKey(host));
+      created(thread);
+    } catch (e) {
+      setError(String(e));
+      setSaving(false);
+    }
+  }
+  async function importSession(candidate: ImportCandidate) {
+    setSaving(true);
+    setError('');
+    try {
+      localStorage.removeItem(formKey(host));
+      created(
+        await workflow<Thread>(id, 'import', {
+          source: candidate.source,
+          path: candidate.path,
+          cwd,
+          host,
+          title: title.trim() || candidate.title,
+          model,
+          effort,
+          contextWindow,
+        }),
+      );
+    } catch (e) {
+      setError(String(e));
+      setSaving(false);
+    }
+  }
+  const ready =
+    Boolean(project) &&
+    projectInput.trim() === project?.root &&
+    Boolean(cwd) &&
+    (!fresh || Boolean(defaults));
+  return (
+    <div
+      className="modal-backdrop"
+      data-tauri-drag-region="deep"
+      onClick={onBackdropClick(dismiss)}
+    >
+      <form
+        className="modal new-thread-form"
+        data-tauri-drag-region="false"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!project || !ready || saving) return;
+          void create(id, {
+            title,
+            cwd,
+            host,
+            newWorktree: fresh,
+            branch: fresh ? branch : undefined,
+            destination: fresh ? destination : undefined,
+            model,
+            effort,
+            contextWindow,
+          });
+        }}
+      >
+        <div className="row">
+          <h2>New thread</h2>
+          <button type="button" aria-label="Cancel new thread" disabled={saving} onClick={dismiss}>
+            ×
+          </button>
+        </div>
+        <label>
+          Thread name
+          <input
+            required
+            autoFocus
+            aria-label="Thread name"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Investigate startup latency"
+          />
+        </label>
+        {choices.length > 1 && (
+          <div className="host-segment" role="radiogroup" aria-label="Host">
+            {choices.map((choice) => (
+              <button
+                key={choice.value}
+                type="button"
+                role="radio"
+                aria-checked={host === choice.value}
+                className={`host-choice${host === choice.value ? ' selected' : ''}${hostOffline(choice.link) ? ' offline' : ''}`}
+                disabled={saving}
+                title={
+                  hostOffline(choice.link)
+                    ? `${choice.label} is offline; the thread is created when it returns`
+                    : `Create the thread on ${choice.label}`
+                }
+                onClick={() => {
+                  setHost(choice.value);
+                }}
+              >
+                {choice.label}
+                {hostOffline(choice.link) && <span className="muted"> · offline</span>}
+              </button>
+            ))}
+          </div>
+        )}
+        {windows.length > 1 && (
+          <label>
+            Context window
+            <select
+              aria-label="Context window"
+              value={contextWindow ?? ''}
+              onChange={(e) => setChosenWindow(e.target.value ? Number(e.target.value) : null)}
+            >
+              <option value="">Model default ({windowLabel(windows[0])})</option>
+              {windows.slice(1).map((tokens) => (
+                <option key={tokens} value={tokens}>
+                  {windowLabel(tokens)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <label>
+          Project
+          <div className="row">
+            <input
+              aria-label="Project"
+              required
+              list="known-projects"
+              value={projectInput}
+              onChange={(e) => setProjectInput(e.target.value)}
+              placeholder="/path/to/repository"
+            />
+            <datalist id="known-projects">
+              {projects.map((p) => (
+                <option key={p.root} value={p.root}>
+                  {p.name}
+                </option>
+              ))}
+            </datalist>
+            <button
+              type="button"
+              disabled={Boolean(attachedHost)}
+              title={
+                attachedHost
+                  ? `Type a path on ${attachedHost}; this picker browses this computer`
+                  : undefined
+              }
+              onClick={() => {
+                void open({ directory: true, multiple: false })
+                  .then((p) => {
+                    if (p) setProjectInput(p);
+                  })
+                  .catch((e) => setError(String(e)));
+              }}
+            >
+              Browse
+            </button>
+          </div>
+        </label>
+        {!gitless && (
+          <label>
+            Workspace
+            <select
+              aria-label="Workspace"
+              value={workspace}
+              onChange={(e) => setWorkspace(e.target.value)}
+            >
+              <option value={NEW_WORKTREE}>New worktree from fresh default branch</option>
+              {worktrees.map((w) => (
+                <option key={w.path} value={w.path}>
+                  {w.path
+                    .replace(/[\\/]+$/, '')
+                    .split(/[\\/]/)
+                    .pop() || w.path}{' '}
+                  · {w.branch ?? 'detached'}
+                  {w.primary ? ' · primary' : ''}
+                  {w.owner ? ` · used by ${w.owner}` : ''}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {fresh && project && defaults && (
+          <details className="worktree-plan">
+            <summary>
+              <code>{branch || defaults.branch}</code> →{' '}
+              <code>{destination || defaults.destination}</code>
+            </summary>
+            <div className="row">
+              <label>
+                Branch
+                <input
+                  aria-label="New branch"
+                  value={branch}
+                  placeholder={defaults.branch}
+                  onChange={(e) => setBranch(e.target.value)}
+                />
+              </label>
+              <label>
+                Destination
+                <input
+                  aria-label="Worktree destination"
+                  value={destination}
+                  placeholder={defaults.destination}
+                  onChange={(e) => setDestination(e.target.value)}
+                />
+              </label>
+            </div>
+          </details>
+        )}
+        {sharedWarp && (
+          <label className="join-warp">
+            <input
+              type="checkbox"
+              aria-label="Join warp"
+              checked={joinWarp}
+              onChange={(e) => setJoinWarp(e.target.checked)}
+            />
+            Join warp “{sharedWarp.name}”
+          </label>
+        )}
+        {candidates.length > 0 && (
+          <ImportSessions
+            key={project?.root}
+            candidates={candidates}
+            disabled={saving || !cwd}
+            importSession={(candidate) => void importSession(candidate)}
+          />
+        )}
+        {importSessions && (
+          <button
+            type="button"
+            className="link import-sessions-open"
+            disabled={saving}
+            onClick={() => {
+              importSessions();
+            }}
+          >
+            Import from Claude Code or Codex…
+          </button>
+        )}
+        {error && <p role="alert">{error}</p>}
+        <button className="primary" disabled={saving || !ready}>
+          {saving ? 'Creating…' : 'Create thread'}
+        </button>
+        <button
+          type="button"
+          className="subtle"
+          disabled={saving || Boolean(attachedHost)}
+          title={
+            attachedHost
+              ? `Restore is a folder on ${attachedHost}; this picker browses this computer`
+              : undefined
+          }
+          onClick={() => {
+            void open({ multiple: false, directory: true })
+              .then(async (path) => {
+                if (path) created(await workflow<Thread>('', 'restore', { path, host }));
+              })
+              .catch((e) => setError(String(e)));
+          }}
+        >
+          Restore from an archive folder…
+        </button>
+      </form>
+    </div>
+  );
+}

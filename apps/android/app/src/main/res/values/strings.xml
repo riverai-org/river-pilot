@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">River Pilot</string>
+    <string name="send_storage_failed">Couldn’t save this message on your device. Your draft is still here.</string>
+</resources>

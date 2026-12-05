@@ -1,0 +1,386 @@
+import groovy.json.JsonOutput
+import javax.inject.Inject
+import javax.xml.parsers.DocumentBuilderFactory
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+import org.gradle.api.artifacts.result.ResolvedArtifactResult
+import org.gradle.maven.MavenModule
+import org.gradle.maven.MavenPomArtifact
+import org.gradle.process.ExecOperations
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
+}
+
+// A release is named by its version code, as its GitHub release river-pilot-android/<version code> is.
+// A build from a checkout has no release, so it says so.
+val releaseVersionCode: Int? =
+    providers.gradleProperty("riverPilot.android.version.code").orNull?.let { given ->
+        given.toIntOrNull() ?: error("riverPilot.android.version.code is not a version code: $given")
+    }
+
+// scripts/android-release.sh sets these. Without a keystore the release variant builds unsigned,
+// which is what the test job builds.
+val releaseKeystore: String? = providers.environmentVariable("RIVER_PILOT_ANDROID_KEYSTORE_PATH").orNull
+
+fun signingValue(name: String): String =
+    providers.environmentVariable(name).orNull ?: error("$name is not set; scripts/android-release.sh names what a release needs")
+
+android {
+    namespace = "ai.river.pilot"
+    compileSdk = 37
+
+    defaultConfig {
+        applicationId = "ai.river.pilot"
+        // 26 is the first release with java.time and java.util.Base64, which the kit uses.
+        minSdk = 26
+        targetSdk = 36
+        versionCode = releaseVersionCode ?: 1
+        versionName = releaseVersionCode?.toString() ?: "dev"
+
+        // The ABIs the app's native library is built for: 64-bit and 32-bit ARM phones, and x86_64
+        // for emulators and Chromebooks. Native code a library brings for any other is left out,
+        // so no phone installs an APK whose libraries it cannot load in full.
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+    }
+
+    testOptions.unitTests.isIncludeAndroidResources = true
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = signingValue("RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = signingValue("RIVER_PILOT_ANDROID_KEY_ALIAS")
+                keyPassword = signingValue("RIVER_PILOT_ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            isPseudoLocalesEnabled = true
+        }
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            signingConfig = signingConfigs.findByName("release")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
+    }
+
+    lint {
+        warningsAsErrors = true
+        abortOnError = true
+        // Dependency versions follow mobile/android's catalog; a newer release is not a defect here.
+        disable += setOf("GradleDependency", "NewerVersionAvailable", "AndroidGradlePluginVersion", "OldTargetApi")
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_11)
+        allWarningsAsErrors.set(true)
+    }
+}
+
+composeCompiler {
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose-stability.conf"))
+}
+
+dependencies {
+    implementation(project(":kit"))
+    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.lifecycle.process)
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons)
+    // The in-app QR scanner for pairing codes: ZXing (Apache-2.0), no Play services.
+    implementation(libs.zxing.android.embedded)
+    // JNA, the runtime of the Kotlin binding of River Pilot's native library, with its Android libraries
+    // (its AAR). It offers LGPL-2.1-or-later or Apache-2.0; it ships under Apache-2.0
+    // (scripts/third-party-notices.py, MAVEN_CHOICES).
+    implementation(libs.jna) { artifact { type = "aar" } }
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.compose.ui.test.junit4)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
+}
+
+tasks.withType<Test>().configureEach {
+    val fixtures = rootProject.file("../ios/Fixtures")
+    inputs.files(fixtures.resolve("relay_hosts.json"), fixtures.resolve("result_snapshot.json"))
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+    // Relative to the test JVM's working directory, the module's folder: a test task that sets
+    // another `workingDir` must pass an absolute path instead.
+    systemProperty("riverPilot.fixtures", fixtures.relativeTo(projectDir).path)
+}
+
+/**
+ * The licenses and notices of the libraries the release APK ships, which it
+ * carries as the asset THIRD-PARTY-NOTICES.txt and shows in Settings. This
+ * lists each library of the release runtime classpath with its AAR and jars,
+ * and the POMs of those libraries and of every parent they inherit from, and
+ * scripts/third-party-notices.py --app android writes the file from them. It resolves POMs while it runs, which the
+ * configuration cache does not allow.
+ */
+abstract class ThirdPartyNotices : DefaultTask() {
+    @get:Internal
+    lateinit var runtime: Configuration
+
+    @get:Internal
+    lateinit var resolver: DependencyHandler
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val script: RegularFileProperty
+
+    /** The Cargo.toml of the Rust library the build packages, whose crates the file opens with. */
+    @get:Optional
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val rustLibrary: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val output: DirectoryProperty
+
+    @get:Inject
+    abstract val exec: ExecOperations
+
+    init {
+        notCompatibleWithConfigurationCache("resolves the libraries' POMs while it runs")
+        // The classpath is not an input Gradle can compare cheaply; the file is written each time.
+        outputs.upToDateWhen { false }
+    }
+
+    private fun pom(group: String, module: String, version: String): File? =
+        resolver.createArtifactResolutionQuery()
+            .forModule(group, module, version)
+            .withArtifacts(MavenModule::class.java, MavenPomArtifact::class.java)
+            .execute()
+            .resolvedComponents
+            .flatMap { it.getArtifacts(MavenPomArtifact::class.java) }
+            .filterIsInstance<ResolvedArtifactResult>()
+            .firstOrNull()
+            ?.file
+
+    /** The parent a POM names, as group:module:version, if it names one. */
+    private fun parentOf(pom: File): String? {
+        val parent = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(pom)
+            .documentElement.getElementsByTagName("parent").item(0) ?: return null
+        val nodes = parent.childNodes
+        val fields = (0 until nodes.length).map { nodes.item(it) }.associate { it.nodeName to it.textContent.trim() }
+        val group = fields["groupId"] ?: return null
+        val module = fields["artifactId"] ?: return null
+        val version = fields["version"] ?: return null
+        return "$group:$module:$version"
+    }
+
+    /**
+     * The POM of each of `libraries`, given as group:module:version, and of every parent they
+     * inherit from, by coordinate. Each is resolved once, so a cycle of parents ends.
+     */
+    private fun poms(libraries: List<String>): Map<String, String> {
+        val found = sortedMapOf<String, String>()
+        val seen = mutableSetOf<String>()
+        val queue = ArrayDeque(libraries)
+        while (queue.isNotEmpty()) {
+            val coordinate = queue.removeFirst()
+            if (!seen.add(coordinate)) continue
+            val (group, module, version) = coordinate.split(":")
+            val file = pom(group, module, version) ?: continue
+            found[coordinate] = file.absolutePath
+            parentOf(file)?.let { queue.addLast(it) }
+        }
+        return found
+    }
+
+    @TaskAction
+    fun write() {
+        fun byLibrary(artifacts: Set<ResolvedArtifactResult>): Map<String, List<String>> =
+            artifacts
+                .mapNotNull { artifact -> (artifact.id.componentIdentifier as? ModuleComponentIdentifier)?.let { it to artifact.file } }
+                .groupBy({ it.first.displayName }, { it.second.absolutePath })
+        // Every library that puts something in the APK, as it was published: a jar or an AAR. A
+        // BOM puts in nothing.
+        val shipped = runtime.incoming.artifacts.artifacts
+        // And the jars an AAR's code is in (classes.jar and any in libs/), where license files are
+        // too: the archives the generator searches.
+        val jars = byLibrary(
+            runtime.incoming.artifactView {
+                attributes { attribute(Attribute.of("artifactType", String::class.java), "jar") }
+            }.artifacts.artifacts,
+        )
+        val published = byLibrary(shipped)
+        val ids = shipped.mapNotNull { it.id.componentIdentifier as? ModuleComponentIdentifier }
+            .distinctBy { it.displayName }
+            .sortedBy { it.displayName }
+        val libraries = ids.map { id ->
+            mapOf(
+                "group" to id.group,
+                "module" to id.module,
+                "version" to id.version,
+                "archives" to ((published[id.displayName] ?: emptyList()) + (jars[id.displayName] ?: emptyList())).distinct(),
+            )
+        }
+        val listing = File(temporaryDir, "libraries.json")
+        val everything = mapOf("libraries" to libraries, "poms" to poms(ids.map { "${it.group}:${it.module}:${it.version}" }))
+        listing.writeText(JsonOutput.prettyPrint(JsonOutput.toJson(everything)))
+        val rust = rustLibrary.orNull?.asFile?.let { listOf("--rust-library", it.absolutePath) }.orEmpty()
+        exec.exec {
+            commandLine(
+                listOf("python3", script.get().asFile.absolutePath, "--app", "android", "--libraries", listing.absolutePath) + rust +
+                    output.get().file("THIRD-PARTY-NOTICES.txt").asFile.absolutePath,
+            )
+        }
+    }
+}
+
+/**
+ * River Pilot's native library, the Rust crate `crate` (river-pilot-mobile-ffi: the Iroh connection, its
+ * hello and pairing), for each ABI the app ships, built with cargo-ndk. cargo-ndk aligns the
+ * 64-bit libraries for 16 KB pages; scripts/check-native-libs.py checks the APK. Needs cargo with
+ * the Android targets, cargo-ndk and an NDK (ANDROID_NDK_HOME); README.md says which.
+ */
+abstract class RustLibraries : DefaultTask() {
+    @get:Input
+    abstract val crate: Property<String>
+
+    @get:Input
+    abstract val abis: ListProperty<String>
+
+    /** The lowest API level, as `minSdk`. */
+    @get:Input
+    abstract val platform: Property<Int>
+
+    /** The cargo profile: `mobile-release` (fat LTO) for release builds, `release` for the rest. */
+    @get:Input
+    abstract val profile: Property<String>
+
+    /** The workspace's Rust sources and manifests, its lock file and its toolchain. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sources: ConfigurableFileCollection
+
+    @get:Internal
+    abstract val workspace: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val output: DirectoryProperty
+
+    @get:Inject
+    abstract val exec: ExecOperations
+
+    @TaskAction
+    fun build() {
+        val out = output.get().asFile
+        out.deleteRecursively()
+        exec.exec {
+            workingDir = workspace.get().asFile
+            // The symbols go: the APK carries the library as it runs. Panics still unwind, as the
+            // library's Android DNS setup needs.
+            environment("CARGO_PROFILE_${profile.get().uppercase().replace('-', '_')}_STRIP", "symbols")
+            commandLine(
+                listOf("cargo", "ndk") + abis.get().flatMap { listOf("-t", it) } +
+                    listOf("--platform", platform.get().toString(), "-o", out.absolutePath) +
+                    listOf("rustc", "--locked", "--profile", profile.get(), "-p", crate.get(), "--lib", "--crate-type", "cdylib"),
+            )
+        }
+        // Only the crate's own library: cargo-ndk also copies the shared libraries of dependencies
+        // that declare a cdylib (iroh and iroh-relay do), which nothing loads.
+        val library = "lib${crate.get().replace('-', '_')}.so"
+        out.walk().filter { it.isFile && it.name != library }.forEach { check(it.delete()) { "could not delete $it" } }
+    }
+}
+
+// The crate whose library the app packages, found by its name among the workspace's crates.
+val rustWorkspace = rootProject.layout.projectDirectory.dir("../..")
+val rustCrate = providers.gradleProperty("riverPilot.rustCrate").orElse("river-pilot-mobile-ffi").get()
+val rustManifest: File =
+    rustWorkspace.dir("crates").asFile.listFiles().orEmpty().map { it.resolve("Cargo.toml") }.firstOrNull { manifest ->
+        manifest.isFile && manifest.readLines().any { it.trim() == "name = \"$rustCrate\"" }
+    } ?: error("no crate named $rustCrate in the workspace")
+
+// `-PriverPilot.rustAbis=<abi>,…` builds the library for those ABIs only: CI builds each in a job of its
+// own. Every ABI the app ships, by default.
+val rustAbis: List<String> =
+    providers.gradleProperty("riverPilot.rustAbis").orNull?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }
+        ?: android.defaultConfig.ndk.abiFilters.sorted()
+
+// `-PriverPilot.rustLibrariesDir=<dir>` packages libraries built already (`<dir>/<abi>/lib….so`, as
+// those jobs make them) in both variants, building none.
+val prebuiltRustLibraries: String? = providers.gradleProperty("riverPilot.rustLibrariesDir").orNull
+
+/**
+ * The library for one kind of build: release builds take the workspace's `mobile-release` profile
+ * (fat LTO, one codegen unit: the smallest library, and the slowest to build); debug builds take
+ * `release`, which builds faster.
+ */
+fun rustLibrariesFor(
+    name: String,
+    cargoProfile: String,
+) =
+    tasks.register<RustLibraries>(name) {
+        crate.set(rustCrate)
+        abis.set(rustAbis)
+        platform.set(android.defaultConfig.minSdk ?: error("minSdk is not set"))
+        profile.set(cargoProfile)
+        sources.from(
+            rustWorkspace.files("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"),
+            rustWorkspace.dir("crates").asFileTree.matching { include("**/*.rs", "**/Cargo.toml", "**/uniffi.toml") },
+        )
+        workspace.set(rustWorkspace)
+        output.set(layout.buildDirectory.dir("generated/rust-libraries/$cargoProfile"))
+    }
+
+val rustLibrariesRelease = rustLibrariesFor("rustLibrariesRelease", "mobile-release")
+
+// `-PriverPilot.debugRustProfile=mobile-release` gives debug builds the release build's library, so a
+// build of both makes it once.
+val debugRustProfile = providers.gradleProperty("riverPilot.debugRustProfile").orElse("release").get()
+val rustLibrariesDebug =
+    if (debugRustProfile == "mobile-release") rustLibrariesRelease else rustLibrariesFor("rustLibrariesDebug", debugRustProfile)
+
+val thirdPartyNotices = tasks.register<ThirdPartyNotices>("thirdPartyNotices") {
+    runtime = configurations.getByName("releaseRuntimeClasspath")
+    resolver = dependencies
+    script.set(rootProject.layout.projectDirectory.file("../../scripts/third-party-notices.py"))
+    rustLibrary.set(rustManifest)
+    output.set(layout.buildDirectory.dir("generated/third-party-notices"))
+}
+
+androidComponents {
+    // Every variant carries the native library, for each ABI the app ships.
+    onVariants { variant ->
+        val jniLibs = variant.sources.jniLibs ?: return@onVariants
+        if (prebuiltRustLibraries != null) {
+            jniLibs.addStaticSourceDirectory(prebuiltRustLibraries)
+        } else {
+            val libraries = if (variant.buildType == "release") rustLibrariesRelease else rustLibrariesDebug
+            jniLibs.addGeneratedSourceDirectory(libraries, RustLibraries::output)
+        }
+    }
+    // Release builds carry the notices; a debug build from a checkout carries none, and says so.
+    onVariants(selector().withBuildType("release")) { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(thirdPartyNotices, ThirdPartyNotices::output)
+    }
+}

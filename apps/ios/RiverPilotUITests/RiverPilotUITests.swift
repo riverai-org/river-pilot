@@ -1,0 +1,679 @@
+import XCTest
+
+/// Tier 3: the app against `river-pilot-fake-host`, which serves it as a River Pilot
+/// daemon does, over TLS pinned by a pairing link. `scripts/ios-test.sh e2e`
+/// starts it on loopback ports it picks, passes its control URL in
+/// `RIVER_PILOT_E2E_CONTROL`, and runs on a new simulator, so the first test pairs
+/// through the pairing screen and the others find the app paired.
+final class RiverPilotUITests: XCTestCase {
+    static let ship = "11111111-1111-4111-8111-111111111111"
+    static let review = "22222222-2222-4222-8222-222222222222"
+    static let janitor = "33333333-3333-4333-8333-333333333333"
+
+    private var launched: XCUIApplication?
+    /// The launched app; a test that reaches this without setUp finishing is
+    /// a test-harness bug, reported as a failure rather than a trap.
+    var app: XCUIApplication {
+        if let launched { return launched }
+        XCTFail("setUp did not launch the app")
+        return MainActor.assumeIsolated { XCUIApplication() }
+    }
+    var control = URL(string: "http://127.0.0.1:0")!
+
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        let environment = ProcessInfo.processInfo.environment
+        guard let control = environment["RIVER_PILOT_E2E_CONTROL"].flatMap(URL.init(string:)) else {
+            throw XCTSkip("RIVER_PILOT_E2E_CONTROL is unset; run through scripts/ios-test.sh e2e")
+        }
+        self.control = control
+        try post("reset")
+        try post("connect")
+        let pairing = FakeHostPairing(control: control)
+        launched = try MainActor.assumeIsolated {
+            let app = XCUIApplication()
+            app.launch()
+            try pairing.pairIfAsked(app)
+            Self.showThreads(in: app)
+            return app
+        }
+    }
+
+    /// The app opens on Threads.
+    @MainActor
+    static func showThreads(in app: XCUIApplication) {
+        let tab = app.buttons["tab-threads"].firstMatch
+        XCTAssertTrue(tab.waitForExistence(timeout: 15), "the tab bar shows once the app is paired")
+        if !tab.isSelected { tab.tap() }
+    }
+
+    @MainActor
+    func showThreads() {
+        Self.showThreads(in: app)
+    }
+
+    override func tearDownWithError() throws {
+        let app = launched
+        launched = nil
+        MainActor.assumeIsolated { app?.terminate() }
+    }
+
+    @discardableResult
+    func post(_ path: String, body: Data? = nil) throws -> Data {
+        var request = URLRequest(url: control.appendingPathComponent(path))
+        request.httpMethod = "POST"
+        request.httpBody = body
+        return try send(request)
+    }
+
+    func calls() throws -> [[String: Any]] {
+        let data = try send(URLRequest(url: control.appendingPathComponent("calls")))
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+    }
+
+    private func send(_ request: URLRequest) throws -> Data {
+        let done = expectation(description: request.url!.path)
+        let box = ResultBox()
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            if let error {
+                box.set(.failure(error))
+            } else if let data, (response as? HTTPURLResponse)?.statusCode == 200 {
+                box.set(.success(data))
+            } else {
+                box.set(.failure(URLError(.badServerResponse)))
+            }
+            done.fulfill()
+        }.resume()
+        wait(for: [done], timeout: 5)
+        return try box.get()
+    }
+
+    func waitForCall(_ name: String, timeout: TimeInterval = 10, where predicate: ([String: Any]) -> Bool = { _ in true }) throws -> [String: Any] {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let call = try calls().first(where: { $0["call"] as? String == name && predicate($0) }) { return call }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        XCTFail("no matching \(name) call reached the fake host within \(timeout)s; calls: \(try calls().map { "\($0["call"] ?? "") \($0["args"] ?? "")" })")
+        throw XCTSkip("unreachable")
+    }
+
+    @MainActor
+    func openShip() {
+        showThreads()
+        let row = app.buttons["thread-\(Self.ship)"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10), "the fixture thread list loads")
+        row.tap()
+        XCTAssertTrue(app.textFields["composer"].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    /// "Prompt 2" is in the turns the fake host serves from
+    /// `crates/sync/fixtures` and in no transcript page.
+    @MainActor
+    func testAThreadShowsItsCachedTurnsWhenItsTranscriptCannotLoadAndAfterARelaunch() throws {
+        try post("fail/transcript_page")
+        openShip()
+        _ = try waitForCall("transcript_page")
+        XCTAssertTrue(
+            app.staticTexts["Prompt 2"].firstMatch.waitForExistence(timeout: 10),
+            "the thread shows the turns its host's cache holds while its transcript cannot load")
+
+        app.terminate()
+        try post("reset")
+        for call in ["transcript_page", "directory", "sync", "turns"] { try post("fail/\(call)") }
+        app.launch()
+        openShip()
+        _ = try waitForCall("transcript_page")
+        XCTAssertTrue(
+            app.staticTexts["Prompt 2"].firstMatch.waitForExistence(timeout: 10),
+            "after a relaunch the turns come from the cache file: the host answers no call that carries them")
+        XCTAssertFalse(try calls().contains { $0["call"] as? String == "turns" }, "a cache that holds a thread's turns asks for none")
+    }
+
+    /// The host refuses every socket while the app launches again, so the
+    /// second launch never connects.
+    @MainActor
+    func testALaunchWithNoConnectionListsTheLastSidebarAndOpensAThreadFromTheCache() throws {
+        _ = try waitForCall("snapshot")
+        try post("fail/transcript_page")
+        openShip()
+        XCTAssertTrue(app.staticTexts["Prompt 2"].firstMatch.waitForExistence(timeout: 10), "the cache holds the thread's turns")
+
+        app.terminate()
+        try post("disconnect")
+        app.launch()
+        showThreads()
+        let rows = [Self.ship, Self.review, Self.janitor].map { app.buttons["thread-\($0)"].firstMatch }
+        XCTAssertTrue(rows[2].waitForExistence(timeout: 5), "the list shows with no connection")
+        XCTAssertTrue(app.staticTexts["River Pilot"].firstMatch.exists, "the warp section header")
+        XCTAssertLessThan(rows[0].frame.minY, rows[1].frame.minY, "the desktop's order")
+        XCTAssertLessThan(rows[1].frame.minY, rows[2].frame.minY, "the desktop's order")
+        openShip()
+        XCTAssertTrue(
+            app.staticTexts["Prompt 2"].firstMatch.waitForExistence(timeout: 10), "a thread opened before opens from the cache")
+    }
+
+    @MainActor
+    func testConnectListsThreadsAndLoadsTheTranscript() throws {
+        XCTAssertTrue(app.buttons["thread-\(Self.ship)"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["River Pilot"].firstMatch.exists, "the warp section header")
+        _ = try waitForCall("snapshot")
+        openShip()
+        _ = try waitForCall("transcript_page")
+        XCTAssertTrue(app.staticTexts["Port the mobile web client to Swift."].firstMatch.waitForExistence(timeout: 5), "the transcript page renders")
+        XCTAssertTrue(app.staticTexts["Queued"].firstMatch.exists, "the queued message shows")
+    }
+
+    @MainActor
+    func testWorkOpensOnAnotherScreenAndReturningUsesTheCachedTranscript() throws {
+        openShip()
+        _ = try waitForCall("transcript_page")
+        let work = app.buttons["work-r1"].firstMatch
+        XCTAssertTrue(work.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["assistant-a1"].firstMatch.exists, "the reply shows in the conversation")
+        XCTAssertFalse(app.descendants(matching: .any)["work-detail-r1"].firstMatch.exists)
+        work.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["work-details"].firstMatch.waitForExistence(timeout: 5))
+        let reasoning = app.staticTexts.matching(identifier: "work-detail-r1")
+            .matching(NSPredicate(format: "label CONTAINS %@", "Reading relay.ts first.")).firstMatch
+        XCTAssertTrue(reasoning.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.descendants(matching: .any)["work-detail-a1"].firstMatch.exists, "the reply is not work")
+        let composer = app.textFields["composer"].firstMatch
+        XCTAssertTrue(!composer.exists || !composer.isHittable, "work details are not expanded inside the conversation")
+        app.buttons["Done"].firstMatch.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["work-detail-r1"].firstMatch.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["assistant-a1"].firstMatch.exists)
+        XCTAssertTrue(app.textFields["composer"].firstMatch.isHittable)
+        let pages = try calls().filter { $0["call"] as? String == "transcript_page" }
+        XCTAssertEqual(pages.count, 1)
+        try post("events/10")
+        XCTAssertTrue(app.descendants(matching: .any)["assistant-n1"].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    /// Hittable and below the navigation bar, which XCUITest counts as
+    /// hittable though a tap there lands on the bar.
+    @MainActor
+    func onScreen(_ element: XCUIElement) -> Bool {
+        element.exists && element.isHittable && element.frame.minY >= app.navigationBars.firstMatch.frame.maxY
+    }
+
+    /// Lets a swipe's coasting end, so a tap lands on a still view instead of stopping it.
+    func settle() {
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+    }
+
+    /// Serves the fixture thread as 400 replies with no snapshot items, and
+    /// drops the app's socket so the snapshot it takes on reconnecting drops
+    /// the fixture's.
+    @MainActor
+    func serveHistory() throws {
+        try post("history/400")
+        let snapshots = try calls().filter { $0["call"] as? String == "snapshot" }.count
+        try post("disconnect")
+        try post("connect")
+        let deadline = Date().addingTimeInterval(30)
+        while try calls().filter({ $0["call"] as? String == "snapshot" }).count <= snapshots, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        XCTAssertGreaterThan(try calls().filter { $0["call"] as? String == "snapshot" }.count, snapshots, "the app took the history snapshot")
+    }
+
+    /// Each "Load earlier" puts 40 older replies above; the reply on top of
+    /// the screen when it was tapped stays where it was, and the button is
+    /// reached again by scrolling up.
+    @MainActor
+    func testLoadEarlierKeepsTheTopReplyInPlace() throws {
+        try serveHistory()
+        openShip()
+        let transcript = app.scrollViews.firstMatch
+        let earlier = app.buttons["load-earlier"].firstMatch
+        for page in 1...5 {
+            for _ in 0..<60 where !onScreen(earlier) { transcript.swipeDown() }
+            settle()
+            XCTAssertTrue(onScreen(earlier), "page \(page): scrolling up reaches Load earlier")
+            let oldest = 400 - 40 * page + 1
+            let top = app.descendants(matching: .any)["assistant-h-\(oldest)"].firstMatch
+            XCTAssertTrue(top.waitForExistence(timeout: 5), "page \(page): the oldest loaded reply is on top")
+            let before = top.frame.minY
+            earlier.tap()
+            _ = try waitForCall("transcript_page") { ($0["args"] as? [String: Any])?["before"] as? Double == Double(oldest) }
+            let landed = app.descendants(matching: .any)["assistant-h-\(oldest - 40)"].firstMatch
+            let inserted = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !earlier.isHittable || !top.isHittable }, object: nil)
+            wait(for: [inserted], timeout: 5)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            XCTAssertTrue(top.isHittable, "page \(page): the reply that was on top is still on screen")
+            XCTAssertEqual(top.frame.minY, before, accuracy: 3, "page \(page): the reply that was on top did not move")
+            XCTAssertFalse(landed.exists && landed.isHittable, "page \(page): the view did not jump to the new top")
+        }
+    }
+
+    /// A busy thread of a heavy user's shape, scrolled up while replies
+    /// stream in, keeps the app answering: a main thread stuck in layout
+    /// fails the next query.
+    @MainActor
+    func testABusyThreadStaysResponsiveWhileScrolledUpAndStreaming() throws {
+        try post("replay")
+        openShip()
+        XCTAssertTrue(app.descendants(matching: .any)["assistant-r01696"].firstMatch.waitForExistence(timeout: 10), "the newest page shows")
+        try post("replay/60")
+        let transcript = app.scrollViews.firstMatch
+        let composer = app.textFields["composer"].firstMatch
+        for swipe in 1...3 {
+            transcript.swipeDown(velocity: .fast)
+            XCTAssertTrue(composer.exists, "swipe \(swipe) up: the app still answers")
+        }
+        XCTAssertTrue(app.descendants(matching: .any)["assistant-r01705"].firstMatch.waitForExistence(timeout: 20), "a streamed reply arrives")
+        transcript.swipeUp(velocity: .fast)
+        XCTAssertTrue(composer.exists, "after swiping back down: the app still answers")
+    }
+
+    /// A page that arrives after the user scrolled keeps the reply they
+    /// moved to in place, not the one on top when they tapped.
+    @MainActor
+    func testALateLoadEarlierKeepsTheReplyTheUserMovedTo() throws {
+        try serveHistory()
+        openShip()
+        let transcript = app.scrollViews.firstMatch
+        let earlier = app.buttons["load-earlier"].firstMatch
+        for _ in 0..<60 where !onScreen(earlier) { transcript.swipeDown() }
+        settle()
+        let tapped = app.descendants(matching: .any)["assistant-h-361"].firstMatch
+        XCTAssertTrue(tapped.waitForExistence(timeout: 5))
+        let tappedAt = tapped.frame.minY
+        try post("hold/transcript_page")
+        earlier.tap()
+        transcript.swipeUp()
+        transcript.swipeUp()
+        settle()
+        let replies = (361...400).map { app.descendants(matching: .any)["assistant-h-\($0)"].firstMatch }
+        let reading = try XCTUnwrap(
+            replies.first { $0.exists && $0.isHittable && $0.frame.minY >= transcript.frame.minY }, "a reply is on screen after the swipes")
+        let readingAt = reading.frame.minY
+        XCTAssertFalse(tapped.isHittable && abs(tapped.frame.minY - tappedAt) < 3, "the swipes moved the view")
+        _ = try waitForCall("transcript_page") { ($0["args"] as? [String: Any])?["before"] as? Double == 361 }
+        try post("release")
+        RunLoop.current.run(until: Date().addingTimeInterval(2))
+        XCTAssertTrue(reading.isHittable, "the reply the user moved to is still on screen")
+        XCTAssertEqual(reading.frame.minY, readingAt, accuracy: 3, "the reply the user moved to did not move")
+        let older = app.descendants(matching: .any)["assistant-h-360"].firstMatch
+        for _ in 0..<30 where !(older.exists && older.isHittable) { transcript.swipeDown(velocity: .slow) }
+        XCTAssertTrue(older.isHittable, "the late page was applied above")
+    }
+
+    @MainActor
+    func testSendShowsPendingThenEchoedMessage() throws {
+        openShip()
+        let composer = app.textFields["composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 5))
+        composer.tap()
+        composer.typeText("hello from the phone")
+        app.buttons["send"].firstMatch.tap()
+        let call = try waitForCall("command") { ($0["args"] as? [String: Any]).flatMap { ($0["action"] as? [String: Any])?["action"] as? String } == "send" }
+        let action = try XCTUnwrap((call["args"] as? [String: Any])?["action"] as? [String: Any])
+        XCTAssertEqual(action["prompt"] as? String, "hello from the phone")
+        XCTAssertEqual(action["id"] as? String, Self.ship)
+        XCTAssertTrue(app.staticTexts["hello from the phone"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Sending…"].firstMatch.waitForExistence(timeout: 2), "the host echoed the message")
+    }
+
+    /// The fixture host lists `commands`, so a send to it goes through the
+    /// outbox: it shows at once with the host away, survives a relaunch,
+    /// and reaches the host once it returns.
+    @MainActor
+    func testASendWithTheHostAwayShowsAtOnceAndIsDeliveredAfterARelaunch() throws {
+        openShip()
+        try post("disconnect")
+        let composer = app.textFields["composer"].firstMatch
+        composer.tap()
+        composer.typeText("sent while away")
+        let send = app.buttons["send"].firstMatch
+        let enabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == true"), object: send)
+        wait(for: [enabled], timeout: 12)
+        send.tap()
+        XCTAssertTrue(app.staticTexts["sent while away"].firstMatch.waitForExistence(timeout: 2), "the message shows at once")
+        XCTAssertFalse(app.staticTexts["Sending…"].firstMatch.exists, "waiting to send is a tooltip, not a note")
+        XCTAssertFalse(try calls().contains { $0["call"] as? String == "command" })
+
+        app.terminate()
+        try post("reset")
+        app.launch()
+        try post("connect")
+        let call = try waitForCall("command", timeout: 30)
+        let args = try XCTUnwrap(call["args"] as? [String: Any])
+        XCTAssertNotNil((args["command"] as? [String: Any])?["id"] as? String)
+        XCTAssertEqual((args["action"] as? [String: Any])?["prompt"] as? String, "sent while away")
+        openShip()
+        XCTAssertTrue(app.staticTexts["sent while away"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.staticTexts["Sending…"].firstMatch.waitForExistence(timeout: 2), "the host echoed the message")
+    }
+
+    @MainActor
+    func testStopSendsStopForARunningThread() throws {
+        openShip()
+        let stop = app.buttons["stop"].firstMatch
+        XCTAssertTrue(stop.waitForExistence(timeout: 5), "the fixture thread is running")
+        stop.tap()
+        let call = try waitForCall("act") { ($0["args"] as? [String: Any]).flatMap { ($0["action"] as? [String: Any])?["action"] as? String } == "stop" }
+        XCTAssertEqual(((call["args"] as? [String: Any])?["action"] as? [String: Any])?["id"] as? String, Self.ship)
+        try post("thread/\(Self.ship)/status/idle")
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 5), "Stop disappears once the host reports idle")
+    }
+
+    @MainActor
+    func testAnswerQuestion() throws {
+        let row = app.buttons["thread-\(Self.review)"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let option = app.buttons["option-Roots"].firstMatch
+        XCTAssertTrue(option.waitForExistence(timeout: 5))
+        option.tap()
+        app.buttons["answer"].firstMatch.tap()
+        let call = try waitForCall("answer_question")
+        let args = try XCTUnwrap(call["args"] as? [String: Any])
+        XCTAssertEqual(args["threadId"] as? String, Self.review)
+        let answers = try XCTUnwrap(args["answers"] as? [String: Any])
+        XCTAssertEqual((answers["q1"] as? [String: Any])?["selected"] as? [String], ["Roots"])
+    }
+
+    @MainActor
+    func testApprove() throws {
+        let row = app.buttons["thread-\(Self.janitor)"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let approve = app.buttons["approve"].firstMatch
+        XCTAssertTrue(approve.waitForExistence(timeout: 5))
+        // The card names the computer it would run on, though only one is paired.
+        let computer = app.staticTexts["approval-computer"].firstMatch
+        XCTAssertTrue(computer.waitForExistence(timeout: 5))
+        XCTAssertEqual(computer.label, "On Fixture Mac")
+        approve.tap()
+        let call = try waitForCall("act") { ($0["args"] as? [String: Any]).flatMap { ($0["action"] as? [String: Any])?["action"] as? String } == "approve" }
+        let action = try XCTUnwrap((call["args"] as? [String: Any])?["action"] as? [String: Any])
+        XCTAssertEqual(action["request"] as? String, "req-ap1")
+        XCTAssertEqual(action["allow"] as? Bool, true)
+    }
+
+    /// Allow and Deny need the computer that asked: they turn off while it is
+    /// away and back on once its snapshot is current again.
+    @MainActor
+    func testApprovalButtonsWaitForTheComputer() throws {
+        let row = app.buttons["thread-\(Self.janitor)"].firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        row.tap()
+        let approve = app.buttons["approve"].firstMatch
+        let deny = app.buttons["deny"].firstMatch
+        XCTAssertTrue(approve.waitForExistence(timeout: 5))
+        func enabled(_ value: Bool) -> [XCTNSPredicateExpectation] {
+            [approve, deny].map { XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == %@", NSNumber(value: value)), object: $0) }
+        }
+        wait(for: enabled(true), timeout: 5)
+        try post("disconnect")
+        wait(for: enabled(false), timeout: 12)
+        XCTAssertTrue(approve.exists, "the request stays on screen while the computer is away")
+        try post("reset")
+        try post("connect")
+        // The app tries again after its backoff, which reaches 10 seconds.
+        wait(for: enabled(true), timeout: 30)
+    }
+
+    @MainActor
+    func testSustainedHostOutageKeepsRowsAndUsesToolbarStatus() throws {
+        XCTAssertTrue(app.buttons["thread-\(Self.ship)"].firstMatch.waitForExistence(timeout: 10))
+        try post("disconnect")
+        let settings = app.buttons["settings"].firstMatch
+        let offline = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "Offline"), object: settings)
+        wait(for: [offline], timeout: 12)
+        XCTAssertTrue(app.buttons["thread-\(Self.ship)"].firstMatch.exists, "offline hosts keep their threads")
+        XCTAssertFalse(app.otherElements["banner-no-hosts"].exists, "connection status never inserts a banner")
+        try post("reset")
+        try post("connect")
+        // The app tries again after its backoff, which reaches 10 seconds.
+        let recovered = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "Settings"), object: settings)
+        wait(for: [recovered], timeout: 30)
+        _ = try waitForCall("snapshot", timeout: 30)
+    }
+
+    /// A name typed while Done's save is on its way is saved too, and Done
+    /// closes the sheet only once the Mac has it: closing over a save still
+    /// on its way would hide a refusal of it.
+    @MainActor
+    func testDoneClosesOnlyOnceTheMacHasANameTypedWhileItSaves() throws {
+        let warp = "a1b2c3d4-0001-4000-8000-000000000001"
+        let header = app.staticTexts["River Pilot"].firstMatch
+        XCTAssertTrue(header.waitForExistence(timeout: 10), "the warp section header")
+        _ = try waitForCall("snapshot")
+        header.press(forDuration: 1)
+        let field = app.textFields["warp-name-\(warp)"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5), "a long press on the header opens the arrange sheet")
+        field.tap()
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 12) + "Alpha")
+        try post("hold/act")
+        app.buttons["arrange-done"].firstMatch.tap()
+        func renamed(_ name: String) -> ([String: Any]) -> Bool {
+            { call in
+                let action = (call["args"] as? [String: Any])?["action"] as? [String: Any]
+                return action?["action"] as? String == "update_warp" && action?["warp"] as? String == warp && action?["name"] as? String == name
+            }
+        }
+        _ = try waitForCall("act", where: renamed("Alpha"))
+        // The fake host holds that save until the test releases it, so Done is still saving
+        // however long a look at the field takes: read the field's state once, with no wait
+        // whose clock could run out before a slow look finishes.
+        XCTAssertTrue(NSPredicate(format: "hasKeyboardFocus == true").evaluate(with: field), "the name keeps the keyboard while Done saves")
+        field.typeText(" Beta")
+        try post("release")
+        _ = try waitForCall("act", where: renamed("Alpha Beta"))
+        let sheet = app.descendants(matching: .any)["arrange-warps"].firstMatch
+        let leaves = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sheet)
+        XCTAssertEqual(XCTWaiter().wait(for: [leaves], timeout: 2), .timedOut, "Done keeps the sheet open while the newer name is on its way")
+        try post("release")
+        let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sheet)
+        XCTAssertEqual(XCTWaiter().wait(for: [closed], timeout: 10), .completed, "Done closes once the Mac has the newer name")
+    }
+
+    /// A name typed while Done waits for a move on its way is saved too, and
+    /// Done closes only once the Mac has it.
+    @MainActor
+    func testDoneClosesOnlyOnceTheMacHasANameTypedWhileAMoveIsOnItsWay() throws {
+        let field = try moveTheSecondWarpWithItsAnswerHeld()
+        app.buttons["arrange-done"].firstMatch.tap()
+        field.tap()
+        field.typeText(" Ops")
+        try post("release")
+        _ = try waitForCall("act") { call in
+            let action = (call["args"] as? [String: Any])?["action"] as? [String: Any]
+            return action?["action"] as? String == "update_warp" && action?["name"] as? String == "River Pilot Ops"
+        }
+        let sheet = app.descendants(matching: .any)["arrange-warps"].firstMatch
+        let leaves = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sheet)
+        XCTAssertEqual(XCTWaiter().wait(for: [leaves], timeout: 2), .timedOut, "Done keeps the sheet open while the name is on its way")
+        try post("release")
+        let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sheet)
+        XCTAssertEqual(XCTWaiter().wait(for: [closed], timeout: 10), .completed, "Done closes once the Mac has the name")
+    }
+
+    /// A rename sent by Return while Done waits for a move, and typed back
+    /// to the name the Mac has: Done waits for that rename too, and then
+    /// sends the name the field shows.
+    @MainActor
+    func testDoneWaitsForARenameSentByReturnEvenWhenTheNameIsTypedBack() throws {
+        let field = try moveTheSecondWarpWithItsAnswerHeld()
+        app.buttons["arrange-done"].firstMatch.tap()
+        field.tap()
+        field.typeText(" Ops\n")
+        func renamed(_ name: String) -> ([String: Any]) -> Bool {
+            { call in
+                let action = (call["args"] as? [String: Any])?["action"] as? [String: Any]
+                return action?["action"] as? String == "update_warp" && action?["name"] as? String == name
+            }
+        }
+        _ = try waitForCall("act", where: renamed("River Pilot Ops"))
+        field.tap()
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 4))
+        XCTAssertEqual(field.value as? String, "River Pilot", "the name is typed back")
+        // The move is answered; the rename is still on its way.
+        try post("release/1")
+        let sheet = app.descendants(matching: .any)["arrange-warps"].firstMatch
+        let leaves = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sheet)
+        XCTAssertEqual(XCTWaiter().wait(for: [leaves], timeout: 2), .timedOut, "Done keeps the sheet open while the rename is on its way")
+        try post("release")
+        _ = try waitForCall("act", where: renamed("River Pilot"))
+        try post("release")
+        let closed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sheet)
+        XCTAssertEqual(XCTWaiter().wait(for: [closed], timeout: 10), .completed, "Done closes once the Mac has the name the field shows")
+    }
+
+    /// Adds a second warp with a thread in it, as the desktop sends them,
+    /// opens the arrange sheet, holds the host's `act` answers, and moves
+    /// that warp above the first: the move is then on its way. Returns the
+    /// first warp's name field.
+    @MainActor
+    private func moveTheSecondWarpWithItsAnswerHeld() throws -> XCUIElement {
+        let riverPilot = "a1b2c3d4-0001-4000-8000-000000000001"
+        let infra = "a1b2c3d4-0002-4000-8000-000000000002"
+        XCTAssertTrue(app.staticTexts["River Pilot"].firstMatch.waitForExistence(timeout: 10), "the warp section header")
+        _ = try waitForCall("snapshot")
+        func event(_ name: String, _ payload: Any) throws {
+            try post("event", body: try JSONSerialization.data(withJSONObject: ["event": name, "payload": payload]))
+        }
+        try event("river-pilot-warps", [["id": riverPilot, "name": "River Pilot", "color": 3], ["id": infra, "name": "Infra", "color": 7]])
+        let row: [String: Any] = [
+            "id": "55555555-5555-4555-8555-555555555555", "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e", "title": "Rotate the deploy keys",
+            "placement": "active", "position": 3, "warp": infra, "parent": NSNull(), "status": "idle", "unread": false, "compacting": false,
+        ]
+        try event("river-pilot-event", ["kind": "sidebar", "threadId": "", "sidebar": [["id": row["id"]!, "thread": row]]])
+        XCTAssertTrue(app.staticTexts["Infra"].firstMatch.waitForExistence(timeout: 10), "the second warp's header")
+        app.staticTexts["River Pilot"].firstMatch.press(forDuration: 1)
+        let field = app.textFields["warp-name-\(riverPilot)"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5), "a long press on the header opens the arrange sheet")
+        XCTAssertTrue(app.textFields["warp-name-\(infra)"].firstMatch.exists, "the sheet lists both warps")
+        try post("hold/act")
+        let handles = app.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "Reorder"))
+        XCTAssertGreaterThanOrEqual(handles.count, 2, "each warp has a reorder handle: \(app.debugDescription)")
+        handles.element(boundBy: 1).press(forDuration: 0.6, thenDragTo: handles.element(boundBy: 0))
+        _ = try waitForCall("act") { ((($0["args"] as? [String: Any])?["action"] as? [String: Any])?["action"] as? String) == "move_warp" }
+        return field
+    }
+
+    @MainActor
+    func testTheAppOpensOnThreadsBesidePullRequestsAndSearch() throws {
+        XCTAssertTrue(app.buttons["thread-\(Self.ship)"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["tab-threads"].isSelected, "the app opens on Threads")
+        for tab in ["pullRequests", "search"] {
+            XCTAssertTrue(app.buttons["tab-\(tab)"].exists, "the \(tab) tab")
+        }
+        XCTAssertTrue(app.buttons["new-message"].exists, "New message beside the tab bar")
+        // The fixture host runs no Chief of Staff, so nothing is pinned above the list.
+        XCTAssertFalse(app.buttons["chief-card"].exists)
+    }
+
+    @MainActor
+    func testLiveEventsUpdateTheList() throws {
+        XCTAssertTrue(app.buttons["thread-\(Self.ship)"].firstMatch.waitForExistence(timeout: 10))
+        _ = try waitForCall("snapshot")
+        let janitor = app.buttons["thread-\(Self.janitor)"].firstMatch
+        let waiting = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "needs you"), object: janitor)
+        wait(for: [waiting], timeout: 5)
+        try post("thread/\(Self.janitor)/status/failed")
+        let failed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "failed"), object: janitor)
+        wait(for: [failed], timeout: 5)
+    }
+}
+
+final class ResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Data, any Error> = .failure(URLError(.unknown))
+    func set(_ value: Result<Data, any Error>) { lock.withLock { result = value } }
+    func get() throws -> Data { try lock.withLock { result }.get() }
+}
+
+/// Pairs the app with `river-pilot-fake-host` the way a user does: the link the
+/// host mints, with a fresh code and its certificate's pin, typed into the
+/// pairing screen.
+struct FakeHostPairing {
+    let control: URL
+
+    /// Pairs when the app shows the pairing screen, which it does on its
+    /// first launch on the run's fresh simulator; an app already paired
+    /// shows its tabs and is left alone.
+    @MainActor
+    func pairIfAsked(_ app: XCUIApplication) throws {
+        let field = app.descendants(matching: .any)["pairing-link"].firstMatch
+        // The app draws its own tab bar; the system's stays hidden.
+        let tabs = app.buttons["tab-threads"].firstMatch
+        let deadline = Date().addingTimeInterval(60)
+        while !field.exists, !tabs.exists, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        }
+        guard field.exists, !tabs.exists else {
+            if !tabs.exists { record(app, "neither-pairing-nor-tabs") }
+            XCTAssertTrue(tabs.exists, "the app shows its pairing screen or its tabs")
+            return
+        }
+        let link = try XCTUnwrap(
+            (JSONSerialization.jsonObject(with: try get("link")) as? [String: Any])?["link"] as? String,
+            "the fake host mints a pairing link")
+        guard focus(field) else {
+            record(app, "pairing-field-never-focused")
+            XCTFail("the pairing field never took keyboard focus")
+            return
+        }
+        field.typeText(link)
+        app.buttons["pairing-connect"].firstMatch.tap()
+        guard tabs.waitForExistence(timeout: 60) else {
+            record(app, "pairing-did-not-finish")
+            let said = ["pairing-error", "pairing-offline"].map { app.descendants(matching: .any)[$0].firstMatch }
+                .filter(\.exists).map(\.label)
+            XCTFail("the app did not pair with the fake host\(said.isEmpty ? "" : ": \(said.joined(separator: "; "))")")
+            return
+        }
+    }
+
+    /// Taps `field` until it has keyboard focus, as typing needs; whether
+    /// it got it. On a new simulator's first launch of the app, a tap on the
+    /// pairing screen can leave the field unfocused: typing then failed with
+    /// "Neither element nor any descendant has keyboard focus" in 1 of 20
+    /// perf runs, and 9 of 46 pairings needed a second tap.
+    @MainActor
+    private func focus(_ field: XCUIElement) -> Bool {
+        let focused = NSPredicate(format: "hasKeyboardFocus == true")
+        for tap in 1...5 {
+            field.tap()
+            let wait = XCTNSPredicateExpectation(predicate: focused, object: field)
+            if XCTWaiter().wait(for: [wait], timeout: 5) == .completed {
+                if tap > 1 { XCTContext.runActivity(named: "the pairing field took \(tap) taps to focus") { _ in } }
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Keeps a screenshot and the element tree of a pairing that went wrong.
+    @MainActor
+    private func record(_ app: XCUIApplication, _ name: String) {
+        XCTContext.runActivity(named: name) { activity in
+            for attachment in [XCTAttachment(screenshot: app.screenshot()), XCTAttachment(string: app.debugDescription)] {
+                attachment.name = name
+                attachment.lifetime = .keepAlways
+                activity.add(attachment)
+            }
+        }
+    }
+
+    private func get(_ path: String) throws -> Data {
+        let done = DispatchSemaphore(value: 0)
+        let box = ResultBox()
+        URLSession.shared.dataTask(with: URLRequest(url: control.appendingPathComponent(path))) { data, response, error in
+            if let error {
+                box.set(.failure(error))
+            } else if let data, (response as? HTTPURLResponse)?.statusCode == 200 {
+                box.set(.success(data))
+            } else {
+                box.set(.failure(URLError(.badServerResponse)))
+            }
+            done.signal()
+        }.resume()
+        guard done.wait(timeout: .now() + 10) == .success else { throw URLError(.timedOut) }
+        return try box.get()
+    }
+}

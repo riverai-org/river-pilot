@@ -1,0 +1,26 @@
+/* A user's theme is named by its file, and a name can be longer than a tile. */
+.theme-tile {
+  min-width: 0;
+}
+.theme-tile > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Settings › Appearance › Your own: the folder, then one quiet line per file with something to say. */
+.user-themes code {
+  overflow-wrap: anywhere;
+}
+.user-themes ul {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+.user-themes strong {
+  color: var(--text);
+  font-weight: 600;
+}

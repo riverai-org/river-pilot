@@ -1,0 +1,1710 @@
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{OptionalExtension, params};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::time::{Duration, Instant};
+use uuid::Uuid;
+
+use crate::{
+    app::Core,
+    delegation::{PeerKind, RequestState},
+    journal::JournalActor,
+    model::{Placement, Role, Status, Thread},
+    queue::{Delivery, QueueState},
+    store::{Store, rows},
+};
+
+const COLORS: u8 = 14;
+
+/// A named group of threads. Membership is `Thread::warp`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Warp {
+    pub id: String,
+    pub name: String,
+    pub color: u8,
+    #[serde(default, skip_serializing_if = "crate::style::WarpStyle::is_empty")]
+    pub style: crate::style::WarpStyle,
+    /// The host id of the shared daemon that owns this warp, for one copied
+    /// from a shared daemon linked one way: it holds only that host's
+    /// threads, and no personal warp is merged with it. Written into the
+    /// warp's body, as it replicates, and kept in `shared_warps` too, which
+    /// `Store::warps` reads first: a body written again without it (by an
+    /// older build or a peer) keeps its owner.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "sharedHost"
+    )]
+    pub shared_host: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WarpOp {
+    List,
+    Create {
+        name: String,
+    },
+    Dissolve {
+        /// Warp id or name. dissolve: the warp to remove; threads, parent relationships, files, and worktrees are preserved. assign: omit to take the thread out of its warp. spawn: the warp to spawn into; omit for this thread's warp. Another warp than this thread's needs relationship=top_level and a thread that acts for the user.
+        warp: String,
+    },
+    Assign {
+        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; null stops reporting to any thread.
+        thread: Option<String>,
+        /// Warp id or name. dissolve: the warp to remove; threads, parent relationships, files, and worktrees are preserved. assign: omit to take the thread out of its warp. spawn: the warp to spawn into; omit for this thread's warp. Another warp than this thread's needs relationship=top_level and a thread that acts for the user.
+        warp: Option<String>,
+        /// assign: true also moves the warp above every other thread in the thread's placement.
+        #[serde(default)]
+        top: bool,
+        /// spawn: the linked host to create the thread on, by name or id; omit for this thread's host. assign with top, and act with move_thread or move_warp: the host whose sidebar to reorder, by name; omit for this thread's host. Sidebar order belongs to each host, not to a thread's owner.
+        host: Option<String>,
+    },
+    Spawn {
+        /// The new thread's name in the sidebar; ≤40 characters, with task details in prompt.
+        #[serde(deserialize_with = "crate::tools::deserialize_title")]
+        title: String,
+        /// The new thread's first message: everything it needs, since it starts with no context.
+        prompt: String,
+        /// Warp id or name. dissolve: the warp to remove; threads, parent relationships, files, and worktrees are preserved. assign: omit to take the thread out of its warp. spawn: the warp to spawn into; omit for this thread's warp. Another warp than this thread's needs relationship=top_level and a thread that acts for the user.
+        warp: Option<String>,
+        /// spawn: create a warp with this name and spawn into it; relationship=top_level, and only for a thread that acts for the user.
+        new_warp: Option<String>,
+        /// spawn: working directory; omit to share this thread's worktree. With host, a folder on that host; omit for its default folder.
+        cwd: Option<String>,
+        /// spawn: the linked host to create the thread on, by name or id; omit for this thread's host. assign with top, and act with move_thread or move_warp: the host whose sidebar to reorder, by name; omit for this thread's host. Sidebar order belongs to each host, not to a thread's owner.
+        host: Option<String>,
+        /// spawn: a listed model ID or a unique nickname; a nickname matching several versions of one family resolves to the configured reviewer model when it is one of them, else to the latest. Omit for this thread's model, or for role=reviewer the configured reviewer model, gpt-6-astra by default.
+        model: Option<String>,
+        /// spawn: reasoning effort; omit for this thread's effort, or for role=reviewer the configured reviewer effort if one is set.
+        effort: Option<String>,
+        /// Tokens; one of the model's listed tiers (e.g. 1000000 for a 1m window); omit for the model's default.
+        context_window: Option<u64>,
+        /// child (default): a delegated child accepted with finish. top_level: an independent sibling in the warp; its result still returns to this request's caller.
+        #[serde(default)]
+        relationship: SpawnRelationship,
+        /// Keep the thread alive with a heartbeat tick every tick_minutes.
+        persistent: Option<SpawnPersistence>,
+        /// reviewer: recorded in the thread's first message as "Role: reviewer".
+        role: Option<SpawnRole>,
+    },
+    Finish {
+        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; null stops reporting to any thread.
+        thread: String,
+    },
+    Acknowledge {
+        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; null stops reporting to any thread.
+        thread: String,
+        /// acknowledge: the result reviewed, as the child's delivery id (shown by read_thread and warp wait while it awaits review). A result the child has since replaced is refused, so review the current one first.
+        delivery: String,
+    },
+    Act {
+        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; null stops reporting to any thread.
+        thread: String,
+        /// act: what the user could do on that thread, as {"action": name, ...fields}: resume (request), stop, kill_thread, kill_thread_and_tools, cancel_tool (call), send_queued/edit_queued/delete_queued (request), set_placement (placement), set_hold (hold), set_persistent (persistent), set_unread (unread), dismiss_alert, dismiss_error, retry_setup, dismiss_setup, recreate_worktree; and, only when you act for the user, build_plan (id, revision), approve, set_model, set_title, set_instructions, make_independent, set_reports_to (thread, or null to clear), dismiss_need, restore_need, move_thread (position among the placement's other threads; warp, omit to keep its warp) and move_warp (warp, the thread's warp; placement; before, a thread outside the warp, or null for last).
+        action: Value,
+        /// spawn: the linked host to create the thread on, by name or id; omit for this thread's host. assign with top, and act with move_thread or move_warp: the host whose sidebar to reorder, by name; omit for this thread's host. Sidebar order belongs to each host, not to a thread's owner.
+        host: Option<String>,
+    },
+    Report {
+        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; null stops reporting to any thread.
+        #[serde(default)]
+        thread: Option<String>,
+    },
+    Send {
+        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; null stops reporting to any thread.
+        thread: String,
+        /// send: the message.
+        text: String,
+        /// request starts work with an automatic result. message/blocker are reliable events. progress replaces pending progress for the same request.
+        #[serde(default)]
+        kind: SendKind,
+        /// Request ID for progress. Omit to use this thread's active request from the recipient.
+        request: Option<String>,
+    },
+    Wait {
+        /// wait: thread IDs in this thread's warp, or any non-retired threads when this thread acts for the user.
+        threads: Vec<String>,
+        /// wait: report the current state after this long. Default 30, max 360.
+        timeout_minutes: Option<u64>,
+    },
+}
+
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnRelationship {
+    #[default]
+    Child,
+    TopLevel,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+pub struct SpawnPersistence {
+    pub tick_minutes: u64,
+}
+
+#[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnRole {
+    Reviewer,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SendKind {
+    Request,
+    #[default]
+    Message,
+    Progress,
+    Blocker,
+}
+
+impl Store {
+    pub fn warps(&self) -> Result<Vec<Warp>> {
+        let mut query = self.conn.prepare(
+            "SELECT w.body, s.host_id FROM warps w LEFT JOIN shared_warps s ON s.warp_id = w.id ORDER BY w.rowid",
+        )?;
+        query
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .map(|row| {
+                let (body, shared_host) = row?;
+                owned_warp(&body, shared_host)
+            })
+            .collect()
+    }
+
+    pub fn warp(&self, id: &str) -> Result<Warp> {
+        let (body, shared_host): (String, Option<String>) = self
+            .conn
+            .query_row(
+                "SELECT w.body, s.host_id FROM warps w LEFT JOIN shared_warps s ON s.warp_id = w.id WHERE w.id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .with_context(|| format!("Warp not found: {id}"))?;
+        owned_warp(&body, shared_host)
+    }
+
+    /// The warp a tool argument names: its id, else its unique name, else its
+    /// unique name ignoring case.
+    pub fn resolve_warp(&self, id_or_name: &str) -> Result<Warp> {
+        let warps = self.warps()?;
+        if let Some(warp) = warps.iter().find(|warp| warp.id == id_or_name) {
+            return Ok(warp.clone());
+        }
+        let mut named: Vec<&Warp> = warps
+            .iter()
+            .filter(|warp| warp.name == id_or_name)
+            .collect();
+        if named.is_empty() {
+            let wanted = id_or_name.to_lowercase();
+            named = warps
+                .iter()
+                .filter(|warp| warp.name.to_lowercase() == wanted)
+                .collect();
+        }
+        match named.as_slice() {
+            [] => bail!("No warp has the id or name {id_or_name:?}"),
+            [warp] => Ok((*warp).clone()),
+            several => bail!(
+                "Several warps are named {id_or_name:?}; pass the warp id: {}",
+                several
+                    .iter()
+                    .map(|warp| format!("{} ({})", warp.name, warp.id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    pub(crate) fn save_warp(&self, warp: &Warp) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO warps VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            params![warp.id, serde_json::to_string(warp)?],
+        )?;
+        if let Some(host) = &warp.shared_host {
+            self.conn.execute(
+                "INSERT INTO shared_warps(warp_id, host_id) VALUES(?1,?2) ON CONFLICT(warp_id) DO UPDATE SET host_id=excluded.host_id",
+                params![warp.id, host],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn new_warp(&self, name: &str) -> Result<Warp> {
+        let used: HashSet<u8> = self.warps()?.iter().map(|w| w.color).collect();
+        Ok(Warp {
+            id: Uuid::new_v4().to_string(),
+            name: warp_name(name)?,
+            color: (0..COLORS)
+                .find(|color| !used.contains(color))
+                .unwrap_or((used.len() % usize::from(COLORS)) as u8),
+            style: crate::style::WarpStyle::default(),
+            shared_host: None,
+        })
+    }
+
+    /// Refuses a new warp name that a warp of this daemon's already has, in
+    /// any case. A shared daemon's warps are named on that daemon.
+    pub fn refuse_taken_warp_name(&self, name: &str) -> Result<()> {
+        let wanted = warp_name(name)?.to_lowercase();
+        if let Some(warp) = self
+            .warps()?
+            .into_iter()
+            .find(|warp| warp.shared_host.is_none() && warp.name.to_lowercase() == wanted)
+        {
+            bail!(
+                "A warp named {:?} already exists (id {}); assign threads to it or choose another name",
+                warp.name,
+                warp.id
+            );
+        }
+        Ok(())
+    }
+
+    pub fn create_warp(&mut self, name: &str) -> Result<Warp> {
+        let warp = self.new_warp(name)?;
+        self.save_warp(&warp)?;
+        Ok(warp)
+    }
+
+    pub fn update_warp(&mut self, id: &str, name: Option<&str>, color: Option<u8>) -> Result<Warp> {
+        let mut warp = self.warp(id)?;
+        if let Some(name) = name {
+            warp.name = warp_name(name)?;
+        }
+        if let Some(color) = color {
+            warp.color = color % COLORS;
+        }
+        self.save_warp(&warp)?;
+        Ok(warp)
+    }
+
+    /// Dissolves a warp. Its threads keep their places, unwarped. The journal
+    /// gets one `warp_dissolved` entry instead of a move per thread.
+    pub fn delete_warp(&mut self, id: &str) -> Result<Vec<Thread>> {
+        let warp = self.warps()?.into_iter().find(|warp| warp.id == id);
+        let mut members = self.members_of(&[id])?;
+        for member in &members {
+            crate::delegation::keeps_pin(member, member.placement, None)?;
+        }
+        let retired = members
+            .iter()
+            .filter(|t| t.placement == Placement::Retired)
+            .count();
+        let tx = self.conn.transaction()?;
+        if let Some(warp) = warp {
+            let data = json!({"warp":warp.id,"warpName":warp.name,"threads":members.len(),"retired":retired});
+            tx.execute(
+                "INSERT INTO journal(thread_id,kind,text,data) SELECT thread_id,'warp_dissolved','Warp dissolved',?1 FROM journal_actor WHERE singleton=1 AND (thread_id IS NULL OR thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1))",
+                [serde_json::to_string(&data)?],
+            )?;
+        }
+        dissolve(&tx, &[id], &mut members)?;
+        tx.commit()?;
+        Ok(members)
+    }
+
+    /// The ids of every warp this store has seen dissolved, here or on a
+    /// linked host.
+    pub fn dissolved_warps(&self) -> Result<Vec<String>> {
+        self.conn
+            .prepare("SELECT id FROM dissolved_warps ORDER BY rowid")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()
+            .context("reading dissolved warps")
+    }
+
+    /// Dissolves here the warps another host dissolved, and settles any
+    /// warp or membership that came back since its warp was dissolved: an
+    /// older build or a stale peer may have written one. No journal entry:
+    /// the host that dissolved a warp wrote it. Returns the threads that
+    /// left a warp, or `None` when nothing changed.
+    /// A shared daemon's warps are no personal host's to dissolve: they
+    /// are left alone.
+    pub fn forget_dissolved_warps(&mut self, ids: &[String]) -> Result<Option<Vec<Thread>>> {
+        let shared_ids = self.shared_warp_ids()?;
+        let known: Vec<String> = self
+            .dissolved_warps()?
+            .into_iter()
+            .filter(|id| !shared_ids.contains(id))
+            .collect();
+        let mut dissolved: Vec<&str> = known.iter().map(String::as_str).collect();
+        let learned: Vec<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !shared_ids.contains(*id) && !dissolved.contains(id))
+            .collect();
+        dissolved.extend(&learned);
+        let present = self
+            .warps()?
+            .iter()
+            .any(|warp| warp.shared_host.is_none() && dissolved.contains(&warp.id.as_str()));
+        let mut members = self.members_of(&dissolved)?;
+        if learned.is_empty() && !present && members.is_empty() {
+            return Ok(None);
+        }
+        let tx = self.conn.savepoint()?;
+        dissolve(&tx, &dissolved, &mut members)?;
+        tx.commit()?;
+        Ok(Some(members))
+    }
+
+    /// Makes the warps shared daemon `peer` owns personal warps again: the
+    /// user removed it and added it back as a personal host. The warps it
+    /// dissolved while shared are dissolved here like any other.
+    pub(crate) fn clear_shared_warps_for_peer(&self, peer: &str) -> Result<()> {
+        let ids: Vec<String> = self
+            .conn
+            .prepare("SELECT warp_id FROM shared_warps WHERE host_id=?1")?
+            .query_map([peer], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in &ids {
+            if let Ok(mut warp) = self.warp(id)
+                && warp.shared_host.as_deref() == Some(peer)
+            {
+                warp.shared_host = None;
+                self.conn.execute(
+                    "UPDATE warps SET body=?2 WHERE id=?1",
+                    params![warp.id, serde_json::to_string(&warp)?],
+                )?;
+            }
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO dissolved_warps(id) SELECT warp_id FROM shared_dissolved_warps WHERE host_id=?1",
+            [peer],
+        )?;
+        self.conn.execute(
+            "DELETE FROM shared_dissolved_warps WHERE host_id=?1",
+            [peer],
+        )?;
+        self.conn
+            .execute("DELETE FROM shared_warps WHERE host_id=?1", [peer])?;
+        Ok(())
+    }
+
+    /// Gives `peer`, a personal host that is now a shared daemon, the warps
+    /// here whose live threads are all its own: they are its warps, which
+    /// it named while it linked two ways. A warp dissolved here, or with a
+    /// thread of another host's, stays as it is.
+    pub(crate) fn reconcile_shared_warps_for_peer(&self, peer: &str) -> Result<()> {
+        if !self.remembered_observed(peer)? {
+            return Ok(());
+        }
+        let dissolved: HashSet<String> = self.dissolved_warps()?.into_iter().collect();
+        for mut warp in self.warps()? {
+            if warp.shared_host.is_some() || dissolved.contains(&warp.id) {
+                continue;
+            }
+            let hosts: Vec<String> = self
+                .conn
+                .prepare(
+                    "SELECT DISTINCT json_extract(body,'$.host') FROM threads \
+                     WHERE json_extract(body,'$.warp')=?1 \
+                     AND coalesce(json_extract(body,'$.deleted'), 0)=0",
+                )?
+                .query_map([&warp.id], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if hosts.len() == 1 && hosts[0] == peer {
+                warp.shared_host = Some(peer.to_owned());
+                self.save_warp(&warp)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a shared daemon owns warp `id` here.
+    pub(crate) fn is_shared_warp(&self, id: &str) -> Result<bool> {
+        Ok(self.shared_warp_owner(id)?.is_some())
+    }
+
+    /// The host id of the shared daemon that owns warp `id` here, if one
+    /// does (`shared_warps`), whether or not the warp is still here.
+    pub(crate) fn shared_warp_owner(&self, id: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT host_id FROM shared_warps WHERE warp_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Whether a shared daemon dissolved warp `id` (`shared_dissolved_warps`).
+    pub(crate) fn is_shared_dissolved_warp(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM shared_dissolved_warps WHERE warp_id=?1",
+                [id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Dissolves here the warps shared daemon `peer` says it dissolved,
+    /// among those it owns here: a warp it does not own is not its to
+    /// dissolve, whatever it names. Each is remembered as dissolved by it
+    /// (`shared_dissolved_warps`), so a stale copy never brings it back, and
+    /// its threads in one leave it. Returns those threads, or `None` when
+    /// nothing changed.
+    pub fn forget_dissolved_warps_for_shared(
+        &mut self,
+        peer: &str,
+        ids: &[String],
+    ) -> Result<Option<Vec<Thread>>> {
+        let owned: HashSet<String> = self
+            .conn
+            .prepare("SELECT warp_id FROM shared_warps WHERE host_id=?1")?
+            .query_map([peer], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let known: HashSet<String> = self
+            .conn
+            .prepare("SELECT warp_id FROM shared_dissolved_warps WHERE host_id=?1")?
+            .query_map([peer], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let targeted: Vec<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| owned.contains(*id))
+            .collect();
+        let learned = targeted.iter().any(|id| !known.contains(*id));
+        let present = self.warps()?.iter().any(|warp| {
+            warp.shared_host.as_deref() == Some(peer) && targeted.contains(&warp.id.as_str())
+        });
+        let mut members: Vec<Thread> = self
+            .threads()?
+            .into_iter()
+            .filter(|thread| {
+                thread.host == peer
+                    && thread
+                        .warp
+                        .as_deref()
+                        .is_some_and(|warp| targeted.contains(&warp))
+            })
+            .collect();
+        if !learned && !present && members.is_empty() {
+            return Ok(None);
+        }
+        let tx = self.conn.savepoint()?;
+        for id in &targeted {
+            tx.execute("DELETE FROM warps WHERE id=?1", [id])?;
+            tx.execute(
+                "INSERT OR IGNORE INTO shared_dissolved_warps(warp_id, host_id) VALUES(?1,?2)",
+                params![id, peer],
+            )?;
+        }
+        for thread in &mut members {
+            thread.warp = None;
+            tx.execute(
+                "UPDATE threads SET body=?2 WHERE id=?1",
+                params![thread.id, serde_json::to_string(thread)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Some(members))
+    }
+
+    fn shared_warp_ids(&self) -> Result<HashSet<String>> {
+        self.conn
+            .prepare("SELECT warp_id FROM shared_warps")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(Into::into)
+    }
+
+    /// Whether `id` names a dissolved warp.
+    pub fn warp_dissolved(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM dissolved_warps WHERE id=?1",
+                [id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    fn members_of(&self, warps: &[&str]) -> Result<Vec<Thread>> {
+        Ok(self
+            .threads()?
+            .into_iter()
+            .filter(|t| t.warp.as_deref().is_some_and(|warp| warps.contains(&warp)))
+            .collect())
+    }
+
+    /// Puts a thread's family after `warp`'s other threads in its placement,
+    /// or takes it out of its warp where it stands. A second run leaves it
+    /// where the first put it.
+    pub fn assign_warp(&mut self, id: &str, warp: Option<&str>) -> Result<Vec<Thread>> {
+        let thread = self.thread(id)?;
+        let family = self.family(id)?;
+        // Deleted threads hold no place: where a thread lands is counted
+        // among the threads the sidebar shows.
+        let others: Vec<Thread> = self
+            .threads()?
+            .into_iter()
+            .filter(|t| t.placement == thread.placement && !t.deleted && !family.contains(&t.id))
+            .collect();
+        let position = warp
+            .and_then(|warp| others.iter().rposition(|t| t.warp.as_deref() == Some(warp)))
+            .map(|last| last + 1)
+            .unwrap_or_else(|| {
+                others
+                    .iter()
+                    .filter(|t| t.position < thread.position)
+                    .count()
+            });
+        self.reorder(id, position, warp)
+    }
+
+    /// Counts a move of thread `id` a user made in `threads`, the rows the
+    /// move wrote: `hub_rev` here, and `rev` too where this daemon owns it.
+    pub fn count_move(&mut self, id: &str, mut threads: Vec<Thread>) -> Result<Vec<Thread>> {
+        if let Some(thread) = threads.iter_mut().find(|thread| thread.id == id) {
+            thread.hub_rev += 1;
+            if self.owns(thread) {
+                thread.rev += 1;
+            }
+            self.save_thread(thread)?;
+        }
+        Ok(threads)
+    }
+
+    pub fn reorder_warp(
+        &mut self,
+        warp: &str,
+        placement: Placement,
+        before: Option<&str>,
+    ) -> Result<Vec<Thread>> {
+        self.warp(warp)?;
+        let (members, mut rest): (Vec<_>, Vec<_>) = self
+            .threads()?
+            .into_iter()
+            .filter(|thread| thread.placement == placement && !thread.deleted)
+            .partition(|thread| thread.warp.as_deref() == Some(warp));
+        if members.is_empty() {
+            bail!("Warp {warp} has no threads in {placement:?}");
+        }
+        let position = if let Some(before) = before {
+            let target = rest
+                .iter()
+                .position(|thread| thread.id == before)
+                .with_context(|| {
+                    format!("Warp drop target {before} is not outside warp {warp} in {placement:?}")
+                })?;
+            let inside_family = rest[target]
+                .parent
+                .as_ref()
+                .is_some_and(|parent| rest.iter().any(|thread| &thread.id == parent));
+            if inside_family {
+                bail!("Cannot move a warp inside a delegated thread family");
+            }
+            rest[target]
+                .warp
+                .as_ref()
+                .and_then(|warp| {
+                    rest.iter()
+                        .position(|thread| thread.warp.as_ref() == Some(warp))
+                })
+                .unwrap_or(target)
+        } else {
+            rest.len()
+        };
+        rest.splice(position..position, members);
+        self.write_order(rest, Vec::new(), None)
+    }
+
+    /// Puts a thread in `warp`, then moves that warp above every other
+    /// thread in the thread's placement. Returns every thread either step
+    /// changed, including family members in other placements.
+    /// Both steps commit together or not at all (`Store::atomically`).
+    pub fn assign_warp_first(&mut self, id: &str, warp: &str) -> Result<Vec<Thread>> {
+        self.atomically("assign_warp_first", |store| {
+            let assigned = store.assign_warp(id, Some(warp))?;
+            let placement = store.thread(id)?.placement;
+            // The first thread the sidebar shows there: a deleted one holds
+            // no place.
+            let first = store.threads()?.into_iter().find(|thread| {
+                thread.placement == placement
+                    && !thread.deleted
+                    && thread.warp.as_deref() != Some(warp)
+            });
+            let Some(first) = first else {
+                return Ok(assigned);
+            };
+            let raised = store.reorder_warp(warp, placement, Some(&first.id))?;
+            let mut changed: Vec<Thread> = assigned
+                .into_iter()
+                .filter(|thread| !raised.iter().any(|raised| raised.id == thread.id))
+                .collect();
+            changed.extend(raised);
+            Ok(changed)
+        })
+    }
+
+    /// Renumbers one placement's threads, keeping each warp's threads together.
+    pub fn arrange(&mut self, placement: Placement) -> Result<Vec<Thread>> {
+        let list = self
+            .threads()?
+            .into_iter()
+            .filter(|t| t.placement == placement)
+            .collect();
+        self.write_order(list, Vec::new(), None)
+    }
+
+    /// Stores `list` as one placement's order. A warp's threads are pulled up
+    /// to its first thread in the list, so every warp is one contiguous run.
+    /// Returns the threads of `list` whose position changed.
+    pub(crate) fn write_order(
+        &mut self,
+        list: Vec<Thread>,
+        moved: Vec<Thread>,
+        vacated_warp: Option<&str>,
+    ) -> Result<Vec<Thread>> {
+        let mut ordered = Vec::with_capacity(list.len());
+        let mut placed = HashSet::new();
+        for (index, thread) in list.iter().enumerate() {
+            match &thread.warp {
+                None => ordered.push(thread.clone()),
+                Some(warp) if placed.insert(warp.clone()) => ordered.extend(
+                    list[index..]
+                        .iter()
+                        .filter(|t| t.warp.as_ref() == Some(warp))
+                        .cloned(),
+                ),
+                Some(_) => {}
+            }
+        }
+        let mut family_order = Vec::with_capacity(ordered.len());
+        let mut emitted = HashSet::new();
+        for thread in &ordered {
+            let mut root = thread;
+            let mut ancestors = HashSet::new();
+            while let Some(parent) = root
+                .parent
+                .as_deref()
+                .and_then(|id| ordered.iter().find(|thread| thread.id == id))
+            {
+                if !ancestors.insert(root.id.clone()) {
+                    bail!("Parent cycle in thread ordering");
+                }
+                root = parent;
+            }
+            append_family(root, &ordered, &mut emitted, &mut family_order);
+        }
+        let held: HashMap<String, (Thread, String)> = self
+            .threads()?
+            .into_iter()
+            .map(|thread| {
+                let body = serde_json::to_string(&thread)?;
+                Ok((thread.id.clone(), (thread, body)))
+            })
+            .collect::<Result<_>>()?;
+        // A savepoint, so that it nests in a caller's (`Store::atomically`).
+        let tx = self.conn.savepoint()?;
+        // A row is written only when it differs from the one held: every
+        // write is a change-log entry that each peer and window is sent.
+        let write = |thread: &Thread| -> Result<()> {
+            let body = serde_json::to_string(thread)?;
+            let old = held.get(&thread.id);
+            if let Some((old, _)) = old {
+                crate::delegation::keeps_pin(old, thread.placement, thread.warp.as_deref())?;
+            }
+            if old.map(|(_, body)| body) != Some(&body) {
+                tx.execute(
+                    "UPDATE threads SET body=?2 WHERE id=?1 AND json_extract(body,'$.deleted') IS NOT 1",
+                    params![thread.id, body],
+                )?;
+            }
+            Ok(())
+        };
+        for thread in &moved {
+            write(thread)?;
+        }
+        let mut reordered = Vec::new();
+        for (index, mut thread) in family_order.into_iter().enumerate() {
+            let position = index as i64;
+            let shifted = thread.position != position;
+            thread.position = position;
+            write(&thread)?;
+            if shifted {
+                reordered.push(thread);
+            }
+        }
+        // Empty here is not empty everywhere: a host linked through a peer
+        // may still have threads in it. So no tombstone; only a dissolve
+        // ends a warp on every host.
+        if let Some(warp) = vacated_warp {
+            tx.execute(
+                "DELETE FROM warps WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM threads WHERE json_extract(body,'$.warp')=?1)",
+                [warp],
+            )?;
+        }
+        tx.commit()?;
+        Ok(reordered)
+    }
+
+    /// The thread's turn ended or it is blocked on the user, and no queued
+    /// message is about to start another turn.
+    pub fn settled(&self, id: &str) -> Result<bool> {
+        let thread = self.thread(id)?;
+        if matches!(thread.status, Status::Running | Status::Delegating) {
+            return Ok(false);
+        }
+        if thread.status == Status::Idle && !thread.queue_paused && self.unresolved_work(id)? {
+            return Ok(false);
+        }
+        Ok(thread.status == Status::Waiting
+            || thread.queue_paused
+            || thread.placement == Placement::Retired
+            || !self
+                .queued(Some(id))?
+                .iter()
+                .any(|message| message.state != QueueState::Editing))
+    }
+
+    fn wait_report(&self, id: &str, since: &str) -> Result<Value> {
+        let thread = self.thread(id)?;
+        let milestones = rows(
+            &self.conn,
+            "SELECT body FROM milestones WHERE thread_id=?1 AND json_extract(body,'$.at')>=?2 ORDER BY rowid",
+            params![id, since],
+        )?;
+        Ok(json!({
+            "id": id,
+            "title": thread.title,
+            "status": thread.status,
+            "settled": self.settled(id)?,
+            "parent": thread.parent,
+            "delegation": thread.delegation,
+            "delivery": thread.delivery,
+            "milestones": milestones,
+        }))
+    }
+}
+
+fn append_family(
+    thread: &Thread,
+    threads: &[Thread],
+    emitted: &mut HashSet<String>,
+    ordered: &mut Vec<Thread>,
+) {
+    if !emitted.insert(thread.id.clone()) {
+        return;
+    }
+    ordered.push(thread.clone());
+    for child in threads
+        .iter()
+        .filter(|child| child.parent.as_deref() == Some(&thread.id))
+    {
+        append_family(child, threads, emitted, ordered);
+    }
+}
+
+/// A warp as `warps` stores it: its body, owned by the shared daemon
+/// `shared_host` names when `shared_warps` lists it, else by the one its
+/// body names, if any.
+fn owned_warp(body: &str, shared_host: Option<String>) -> Result<Warp> {
+    let mut warp: Warp = serde_json::from_str(body).context("decoding warp")?;
+    if shared_host.is_some() {
+        warp.shared_host = shared_host;
+    }
+    Ok(warp)
+}
+
+fn warp_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("Warp name must not be empty");
+    }
+    Ok(name.to_owned())
+}
+
+/// A thread the caller may message or wait on: one in its warp, or, for a
+/// caller the user marked as acting for them, any thread that is not
+/// retired. Never the caller itself.
+pub fn sibling(store: &Store, caller: &str, id: &str) -> Result<Thread> {
+    if id == caller {
+        bail!("A thread cannot wait on itself");
+    }
+    let own = store.thread(caller)?;
+    let thread = store.thread(id)?;
+    if own.delegate {
+        if thread.placement == Placement::Retired {
+            bail!("Thread {id} is retired");
+        }
+        return Ok(thread);
+    }
+    let warp = own.warp.context("This thread is not in a warp")?;
+    if thread.warp.as_deref() != Some(warp.as_str()) {
+        bail!("Thread {id} is not in this thread's warp");
+    }
+    Ok(thread)
+}
+
+/// The host that must run `op` because it acts on a thread owned there,
+/// with the input to send it: a spawn onto a named host, or a send,
+/// finish, or assign aimed at a replica. The host in a spawn is rewritten
+/// to the owner's id so the owner creates the thread itself.
+fn foreign_target(core: &Core, op: &WarpOp, mut input: Value) -> Result<Option<(String, Value)>> {
+    let own = core.state.host.clone();
+    Ok(match op {
+        WarpOp::Spawn {
+            host: Some(host), ..
+        } => {
+            if *host == own || host.trim().is_empty() {
+                return Ok(None);
+            }
+            let peer = linked_host(core, host)?;
+            input["host"] = json!(peer.host);
+            Some((peer.host.clone(), input))
+        }
+        WarpOp::Act { action, .. }
+            if action["action"]
+                .as_str()
+                .is_some_and(|name| DISPLAY_ACTIONS.contains(&name)) =>
+        {
+            None
+        }
+        WarpOp::Send {
+            thread,
+            kind: SendKind::Request,
+            ..
+        }
+        | WarpOp::Finish { thread }
+        | WarpOp::Acknowledge { thread, .. }
+        | WarpOp::Act { thread, .. } => match crate::peers::owner(core, thread) {
+            crate::peers::Owner::Peer(host) => Some((host, input)),
+            _ => None,
+        },
+        WarpOp::Assign {
+            thread: Some(thread),
+            ..
+        } => match crate::peers::owner(core, thread) {
+            crate::peers::Owner::Peer(host) => Some((host, input)),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+/// Puts `id` in `warp` on the thread's owner, which never sees `host`, then
+/// raises the warp in the sidebar of `host` alone. The raise goes as
+/// `MoveThread`, which a host that predates `SIDEBAR_ORDER` refuses.
+async fn assign_and_raise(
+    core: &Core,
+    caller: &str,
+    id: &str,
+    warp: Option<&str>,
+    host: &str,
+) -> Result<Value> {
+    let (own, warp) = {
+        let store = core.state.store.lock();
+        let warp = warp.map(|warp| store.resolve_warp(warp)).transpose()?;
+        (store.host.clone(), warp.map(|warp| warp.id))
+    };
+    let target = if host == own {
+        None
+    } else {
+        Some(linked_host(core, host)?).filter(|peer| peer.host != own)
+    };
+    let assigned = Box::pin(execute(
+        core,
+        caller,
+        json!({"op": "assign", "thread": id, "warp": warp}),
+    ))
+    .await?;
+    match target {
+        Some(peer) => {
+            peer.call(crate::session::Request::Act {
+                action: crate::action::Action::MoveThread {
+                    id: id.to_owned(),
+                    position: 0,
+                    warp,
+                },
+            })
+            .await
+            .with_context(|| format!("raising the warp in {}'s sidebar", peer.name))?;
+        }
+        None => {
+            let threads = core
+                .state
+                .store
+                .lock()
+                .with_journal_actor(JournalActor::Thread(caller.to_owned()), |store| {
+                    store.reorder(id, 0, warp.as_deref())
+                })?;
+            emit_threads(core, &threads)?;
+        }
+    }
+    Ok(assigned)
+}
+
+/// The linked host named `host`, by name or id.
+fn linked_host(core: &Core, host: &str) -> Result<std::sync::Arc<crate::peers::Peer>> {
+    let peers = &core.state.peers;
+    peers
+        .by_name(host)
+        .or_else(|| peers.get(host))
+        .with_context(|| {
+            format!(
+                "{}{host} is not linked to this daemon; add it in Settings → Hosts or wait for it to come back",
+                crate::link::LINK_ERROR
+            )
+        })
+}
+
+/// Actions that change a host's sidebar order. Only a thread acting for the
+/// user may run them. They run on the host `host` names, which need not own
+/// the thread, and go there as the action itself, so a host that predates
+/// `SIDEBAR_ORDER` refuses them rather than routing them on.
+const DISPLAY_ACTIONS: [&str; 2] = ["move_thread", "move_warp"];
+
+/// The workspace setup controls, which are workflow operations rather than
+/// `Action`s but are one click in the interface all the same.
+const SETUP_ACTIONS: [&str; 3] = ["retry_setup", "dismiss_setup", "recreate_worktree"];
+
+/// Workflow operations only a thread acting for the user may run on
+/// another thread: Build starts the owner on a reviewed plan as the user.
+const FOR_USER_WORKFLOW: [&str; 1] = ["build_plan"];
+
+/// Actions that speak for the user or grant authority stay with the user.
+const USER_ONLY_ACTIONS: [&str; 3] = ["publish_thread", "unpublish_thread", "set_delegate"];
+
+/// `caller` does on `target` what the user could do there with one click,
+/// by the authority `Store::authority_over` finds, and the target's work
+/// log says who did it.
+async fn act(
+    core: &Core,
+    caller: &str,
+    target: &str,
+    mut action: Value,
+    host: Option<&str>,
+) -> Result<Value> {
+    let name = action["action"]
+        .as_str()
+        .context("act needs action.action, the name of what to do")?
+        .to_owned();
+    if USER_ONLY_ACTIONS.contains(&name.as_str()) {
+        bail!(
+            "{name} stays with the user because it speaks for them or grants authority; ask the user to do it"
+        );
+    }
+    let (authority, caller_title) = {
+        let store = core.state.store.lock();
+        let thread = store.thread(target)?;
+        let authority = store.authority_over(caller, &thread)?.with_context(|| {
+            format!(
+                "Only a thread acting for the user, or {target}'s parent or captain, may {name} on {target}; {caller} is none of these"
+            )
+        })?;
+        (authority, store.thread(caller)?.title)
+    };
+    if (FOR_USER_WORKFLOW.contains(&name.as_str()) || DISPLAY_ACTIONS.contains(&name.as_str()))
+        && authority != crate::delegation::Authority::ActsForUser
+    {
+        bail!(
+            "A thread that is {target}'s {} may not {name}; only a thread acting for the user may",
+            authority.label()
+        );
+    }
+    let result =
+        if SETUP_ACTIONS.contains(&name.as_str()) || FOR_USER_WORKFLOW.contains(&name.as_str()) {
+            if let Some(fields) = action.as_object_mut() {
+                fields.remove("action");
+            }
+            Box::pin(crate::workflow::execute(core, target, &name, action, false)).await?
+        } else {
+            let thread = core.state.store.lock().thread(target)?;
+            match name.as_str() {
+                "move_thread" if action.get("warp").is_none() => {
+                    action["warp"] = json!(thread.warp);
+                }
+                "move_warp" if action["warp"].as_str() != thread.warp.as_deref() => {
+                    bail!(
+                        "move_warp moves {target}'s own warp; pass warp: {:?}",
+                        thread.warp
+                    );
+                }
+                _ => {}
+            }
+            if name != "move_warp" {
+                action["id"] = json!(target);
+            }
+            let parsed: crate::action::Action = serde_json::from_value(action)
+                .with_context(|| format!("Invalid {name} action for act"))?;
+            if name != "move_warp" && parsed.thread_id() != Some(target) {
+                bail!("{name} is not an action on one thread");
+            }
+            let own = core.state.host.clone();
+            let elsewhere = match host.filter(|_| DISPLAY_ACTIONS.contains(&name.as_str())) {
+                Some(host) if host != own && !host.is_empty() => {
+                    Some(linked_host(core, host)?).filter(|peer| peer.host != own)
+                }
+                _ => None,
+            };
+            if let Some(peer) = elsewhere {
+                peer.call(crate::session::Request::Act { action: parsed })
+                    .await
+                    .with_context(|| format!("{name} in {}'s sidebar", peer.name))?
+            } else {
+                Box::pin(crate::action::dispatch(
+                    core,
+                    crate::action::Actor::OnBehalf {
+                        agent: caller.to_owned(),
+                        authority,
+                    },
+                    parsed,
+                ))
+                .await?
+            }
+        };
+    core.state.store.lock().journal(
+        target,
+        "on_behalf",
+        &format!(
+            "{} by {caller_title} ({})",
+            name.replace('_', " "),
+            authority.label()
+        ),
+        json!({"actor": caller, "authority": authority, "action": name}),
+    )?;
+    let _ = core.emit("river-pilot-changed", target);
+    Ok(result)
+}
+
+fn summary(thread: &Thread) -> Value {
+    json!({
+        "id": thread.id,
+        "title": thread.title,
+        "status": thread.status,
+        "placement": thread.placement,
+        "cwd": thread.cwd,
+        "parent": thread.parent,
+        "delegation": thread.delegation,
+        "delivery": thread.delivery,
+        "role": thread.role,
+        "model": thread.model,
+        "contextWindow": thread.context_window,
+    })
+}
+
+/// Removes `warps` and records them as dissolved, so a linked host's copy
+/// of one is never taken back. Their threads keep their places, unwarped.
+fn dissolve(conn: &rusqlite::Connection, warps: &[&str], members: &mut [Thread]) -> Result<()> {
+    for warp in warps {
+        conn.execute("DELETE FROM warps WHERE id=?1", [warp])?;
+        conn.execute("INSERT OR IGNORE INTO dissolved_warps VALUES(?1)", [warp])?;
+    }
+    for thread in members {
+        thread.warp = None;
+        conn.execute(
+            "UPDATE threads SET body=?2 WHERE id=?1 AND json_extract(body,'$.deleted') IS NOT 1",
+            params![thread.id, serde_json::to_string(thread)?],
+        )?;
+    }
+    Ok(())
+}
+
+/// The event that carries every dissolved warp id to linked hosts, which
+/// dissolve their own copies. A host that predates it ignores it.
+pub const DISSOLVED_WARPS: &str = "river-pilot-dissolved-warps";
+
+pub fn emit_warps(core: &Core) -> Result<()> {
+    let (warps, dissolved) = {
+        let store = core.state.store.lock();
+        (store.warps()?, store.dissolved_warps()?)
+    };
+    core.emit("river-pilot-warps", &warps)?;
+    core.emit(DISSOLVED_WARPS, &dissolved)?;
+    Ok(())
+}
+
+pub fn emit_threads(core: &Core, threads: &[Thread]) -> Result<()> {
+    let _order = ANNOUNCE.lock();
+    let views = {
+        let store = core.state.store.lock();
+        let mut live = Vec::with_capacity(threads.len());
+        for thread in threads {
+            if let Some(stored) = store.find_thread(&thread.id)? {
+                live.push(stored);
+            }
+        }
+        store.views(&live)?
+    };
+    for thread in views {
+        core.emit(
+            "river-pilot-event",
+            json!({"kind":"thread","threadId":thread.id,"thread":thread}),
+        )?;
+    }
+    Ok(())
+}
+
+/// Orders thread announcements against deletions. `emit_threads` holds it
+/// from its existence check through its events, and a deletion holds it from
+/// the delete through its `threadDeleted`, so a thread read before it was
+/// deleted is never announced after that event. Hold it with no store lock
+/// and without calling `emit_threads`.
+pub(crate) static ANNOUNCE: crate::store_lock::TimedMutex<()> =
+    crate::store_lock::TimedMutex::new(());
+
+/// The `river-pilot-event` that replaces the UI's copy of `thread`.
+pub fn thread_event(store: &Store, thread: &Thread) -> Result<Value> {
+    Ok(json!({"kind":"thread","threadId":thread.id,"thread":store.view(thread)?}))
+}
+
+pub fn emit_thread(core: &Core, thread: &Thread) -> Result<()> {
+    if thread.placement != Placement::Retired {
+        return emit_threads(core, std::slice::from_ref(thread));
+    }
+    let threads = {
+        let state = &core.state;
+        let store = state.store.lock();
+        let family = store.family(&thread.id)?;
+        store
+            .threads()?
+            .into_iter()
+            .filter(|thread| family.contains(&thread.id))
+            .collect::<Vec<_>>()
+    };
+    emit_threads(core, &threads)
+}
+
+pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
+    let op: WarpOp = serde_json::from_value(input.clone()).context("Invalid warp request")?;
+    if let WarpOp::Assign {
+        thread,
+        warp,
+        top: true,
+        host: Some(host),
+    } = &op
+        && !host.is_empty()
+    {
+        let id = thread.as_deref().unwrap_or(caller);
+        return assign_and_raise(core, caller, id, warp.as_deref(), host).await;
+    }
+    if let Some((host, input)) = foreign_target(core, &op, input)? {
+        return crate::peers::forward(
+            core,
+            &host,
+            crate::session::Request::Warp {
+                caller: caller.to_owned(),
+                input,
+            },
+        )
+        .await;
+    }
+    let state = &core.state;
+    match op {
+        WarpOp::List => {
+            let reader_state = state.clone();
+            let caller_id = caller.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let store = reader_state.reader.lock();
+                let threads = store.threads()?;
+                let warps: Vec<Value> = store
+                    .warps()?
+                    .into_iter()
+                    .map(|warp| {
+                        let members: Vec<Value> = threads
+                            .iter()
+                            .filter(|t| t.warp.as_deref() == Some(warp.id.as_str()))
+                            .map(summary)
+                            .collect();
+                        let mut listed =
+                            json!({"id": warp.id, "name": warp.name, "threads": members});
+                        if !warp.style.is_empty() {
+                            listed["style"] = json!(warp.style);
+                        }
+                        listed
+                    })
+                    .collect();
+                let unwarped: Vec<Value> = threads
+                    .iter()
+                    .filter(|t| {
+                        t.warp.is_none() && t.parent.is_none() && t.placement != Placement::Retired
+                    })
+                    .map(summary)
+                    .collect();
+                Ok(json!({
+                    "thread": caller_id,
+                    "warp": store.thread(&caller_id)?.warp,
+                    "warps": warps,
+                    "unwarped": unwarped,
+                }))
+            })
+            .await
+            .context("Joining warp list")?
+        }
+        WarpOp::Create { name } => {
+            let warp = {
+                let mut store = state.store.lock();
+                store.refuse_taken_warp_name(&name)?;
+                store.create_warp(&name)?
+            };
+            emit_warps(core)?;
+            Ok(json!(warp))
+        }
+        WarpOp::Dissolve { warp } => {
+            let (warp, threads) = {
+                let mut store = state.store.lock();
+                let resolved = store.resolve_warp(&warp)?;
+                if resolved.shared_host.is_some() {
+                    bail!("Cannot dissolve a warp owned by a shared host from a personal thread");
+                }
+                let warp = resolved.id;
+                let threads = store
+                    .with_journal_actor(JournalActor::Thread(caller.to_owned()), |store| {
+                        store.delete_warp(&warp)
+                    })?;
+                (warp, threads)
+            };
+            emit_threads(core, &threads)?;
+            emit_warps(core)?;
+            Ok(json!({"dissolved":warp,"threads":threads.iter().map(summary).collect::<Vec<_>>()}))
+        }
+        WarpOp::Assign {
+            thread, warp, top, ..
+        } => {
+            let id = thread.unwrap_or_else(|| caller.to_owned());
+            let threads = {
+                let mut store = state.store.lock();
+                let warp = match warp {
+                    Some(warp) => Some(store.resolve_warp(&warp)?.id),
+                    None => None,
+                };
+                store.with_journal_actor(JournalActor::Thread(caller.to_owned()), |store| {
+                    match warp.as_deref() {
+                        Some(warp) if top => store.assign_warp_first(&id, warp),
+                        warp => store.assign_warp(&id, warp),
+                    }
+                })?
+            };
+            emit_warps(core)?;
+            emit_threads(core, &threads)?;
+            crate::delegation::flush_watches(core, Some(caller));
+            Ok(summary(&state.store.lock().thread(&id)?))
+        }
+        WarpOp::Spawn {
+            title,
+            prompt,
+            warp,
+            new_warp,
+            cwd,
+            host,
+            model,
+            effort,
+            context_window,
+            relationship,
+            persistent,
+            role,
+        } => {
+            let parent = state.store.lock().thread(caller)?;
+            crate::legacy::require_local(&parent, "Spawning a thread")?;
+            let parent_model = if parent.model.is_empty() {
+                state.config.lock().default_model.clone()
+            } else {
+                parent.model.clone()
+            };
+            let model = match (model, role) {
+                (Some(name), _) => {
+                    let config = state.config.lock().clone();
+                    state
+                        .catalog
+                        .resolve(&config, &name)
+                        .await?
+                        .with_context(|| format!("No listed model matches {name:?}"))?
+                }
+                (None, Some(SpawnRole::Reviewer)) => {
+                    let config = state.config.lock().clone();
+                    state.catalog.reviewer(&config).await?
+                }
+                (None, None) => parent_model,
+            };
+            state
+                .config
+                .lock()
+                .validate_context_window(&model, context_window)?;
+            let warp = match (warp, new_warp) {
+                (Some(_), Some(_)) => bail!("Pass warp or new_warp, not both"),
+                (None, None) => parent.warp.clone().context(
+                    "This thread is not in a warp: create one, assign this thread to it, then spawn",
+                )?,
+                (Some(named), None) => state.store.lock().resolve_warp(&named)?.id,
+                (None, Some(name)) => {
+                    if !parent.delegate {
+                        bail!("Only a thread that acts for the user can spawn into a new warp");
+                    }
+                    let warp = {
+                        let mut store = state.store.lock();
+                        store.refuse_taken_warp_name(&name)?;
+                        store.create_warp(&name)?
+                    };
+                    emit_warps(core)?;
+                    warp.id
+                }
+            };
+            // Checked before the child is made: a shared daemon's warp holds
+            // only that host's threads.
+            if state
+                .store
+                .lock()
+                .warp(&warp)
+                .is_ok_and(|warp| warp.shared_host.is_some())
+            {
+                bail!("Cannot spawn a thread into a warp owned by a shared host");
+            }
+            if parent.warp.as_deref() != Some(&warp) {
+                if !parent.delegate {
+                    bail!(
+                        "Only a thread that acts for the user can spawn into another warp; this thread does not act for the user"
+                    );
+                }
+                if relationship == SpawnRelationship::Child {
+                    bail!(
+                        "A delegated child must share its parent's warp; use relationship: top_level to spawn into another warp"
+                    );
+                }
+            }
+            let id = Uuid::new_v4().to_string();
+            // The child's counts before it exists, so a Stop on it at any
+            // point after it appears applies to its first request.
+            let epochs = crate::agent::Epochs::NEW;
+            let cwd = spawn_cwd(cwd, host.as_deref(), parent.cwd);
+            let effort = match (effort, role) {
+                (Some(effort), _) => effort,
+                (None, Some(SpawnRole::Reviewer)) => {
+                    let config = state.config.lock().clone();
+                    let effort = if config.review_effort.effort.is_empty() {
+                        parent.effort
+                    } else {
+                        config.review_effort.effort.clone()
+                    };
+                    state.catalog.reviewer_effort(&config, &model, effort).await
+                }
+                (None, None) => parent.effort,
+            };
+            Box::pin(crate::workflow::execute(
+                core,
+                &id,
+                "create",
+                json!({
+                    "title": title,
+                    "cwd": cwd,
+                    "model": model,
+                    "effort": effort,
+                    "contextWindow": context_window,
+                    "creator": caller,
+                }),
+                false,
+            ))
+            .await?;
+            let threads = {
+                let mut store = state.store.lock();
+                let mut changed_ids = std::collections::HashSet::new();
+                changed_ids.insert(id.clone());
+                let assigned =
+                    store.with_journal_actor(JournalActor::Thread(caller.to_owned()), |store| {
+                        store.atomically("spawn_into_warp", |store| {
+                            let assigned = store.assign_warp(&id, Some(&warp))?;
+                            if relationship == SpawnRelationship::Child {
+                                store.delegate(&id, caller)?;
+                            }
+                            Ok(assigned)
+                        })
+                    })?;
+                for thread in assigned {
+                    changed_ids.insert(thread.id);
+                }
+                if relationship == SpawnRelationship::Child {
+                    changed_ids.insert(caller.to_owned());
+                }
+                if let Some(persistent) = persistent {
+                    let mut thread = store.thread(&id)?;
+                    thread.persistent = Some(crate::model::Persistence {
+                        tick_secs: persistent.tick_minutes.max(1) * 60,
+                        failures: 0,
+                        last_failure: None,
+                    });
+                    store.save_thread(&thread)?;
+                }
+                if role == Some(SpawnRole::Reviewer) {
+                    let mut thread = store.thread(&id)?;
+                    thread.role = Some(Role::Reviewer {
+                        author: caller.to_owned(),
+                    });
+                    store.save_thread(&thread)?;
+                }
+                let mut changed = Vec::with_capacity(changed_ids.len());
+                for tid in changed_ids {
+                    if let Some(thread) = store.find_thread(&tid)? {
+                        changed.push(thread);
+                    }
+                }
+                changed
+            };
+            emit_threads(core, &threads)?;
+            crate::delegation::flush_watches(core, Some(caller));
+            #[cfg(test)]
+            crate::action::action_pause::at(caller, "spawned").await;
+            let mut prompt = match role {
+                Some(SpawnRole::Reviewer) => format!("Role: reviewer\n\n{prompt}"),
+                None => prompt,
+            };
+            crate::hosted_search::strip_markers(&mut prompt);
+            let (request, _) = crate::queue::submit(
+                core,
+                &id,
+                prompt,
+                Vec::new(),
+                Vec::new(),
+                Delivery::Queue,
+                crate::queue::RequestOrigin::Send {
+                    from: Some(caller.to_owned()),
+                    request: None,
+                },
+                epochs,
+            )?;
+            state.store.lock().record_spawn(caller, &id, &request)?;
+            let mut result = summary(&state.store.lock().thread(&id)?);
+            result["requestId"] = json!(request);
+            Ok(result)
+        }
+        WarpOp::Act {
+            thread,
+            action,
+            host,
+        } => act(core, caller, &thread, action, host.as_deref()).await,
+        WarpOp::Finish { thread } => {
+            let finished = state
+                .store
+                .lock()
+                .finish_delegation(&thread, Some(caller))?;
+            emit_thread(core, &finished)?;
+            crate::delegation::retired(core, &thread);
+            state.agent.wake_recipients(core, &thread)?;
+            Ok(summary(&finished))
+        }
+        WarpOp::Acknowledge { thread, delivery } => {
+            let acknowledged = state
+                .store
+                .lock()
+                .acknowledge_result(&thread, caller, &delivery)?;
+            emit_thread(core, &acknowledged)?;
+            let mut result = summary(&acknowledged);
+            result["acknowledgedDelivery"] = json!(delivery);
+            result["note"] = json!(
+                "The delegation continues: the child keeps its parent, placement, and persistence, and its next delivery awaits review again. Use finish when its work is done."
+            );
+            Ok(result)
+        }
+        WarpOp::Report { thread } => {
+            if let Some(target) = thread.as_deref() {
+                crate::peers::reject_shared_thread(
+                    core,
+                    target,
+                    "reporting to a thread on a shared host",
+                )?;
+            }
+            let own = state.store.lock().set_reports_to(caller, thread.clone())?;
+            emit_thread(core, &own)?;
+            Ok(match thread {
+                Some(thread) => json!({
+                    "thread": caller,
+                    "reportsTo": thread,
+                    "note": "notify_user from this thread now goes to that thread as a peer event instead of the user, unless the user marks this thread as acting for them or typed the message it answers.",
+                }),
+                None => json!({
+                    "thread": caller,
+                    "reportsTo": null,
+                    "note": "This thread reports to no thread; notify_user reaches the user again.",
+                }),
+            })
+        }
+        WarpOp::Send {
+            thread,
+            mut text,
+            kind,
+            request,
+        } => {
+            // The recipient's counts as the request is sent, before anything
+            // changes: a Stop after it applies to the request's delivery.
+            let epochs = state.agent.epochs(&thread);
+            if thread == caller {
+                bail!("A thread cannot message itself");
+            }
+            crate::hosted_search::strip_markers(&mut text);
+            {
+                let store = state.store.lock();
+                let target = store.thread(&thread)?;
+                crate::modules::allow_warp_send(&store, caller, &target)?;
+            }
+            if matches!(kind, SendKind::Request) {
+                let (request, _) = crate::queue::submit(
+                    core,
+                    &thread,
+                    text,
+                    Vec::new(),
+                    Vec::new(),
+                    Delivery::Steer,
+                    crate::queue::RequestOrigin::Send {
+                        from: Some(caller.to_owned()),
+                        request: None,
+                    },
+                    epochs,
+                )?;
+                return Ok(json!({"thread":thread,"delivery":"request","requestId":request}));
+            }
+            let kind = match kind {
+                SendKind::Progress => PeerKind::Progress,
+                SendKind::Blocker => PeerKind::Blocker,
+                _ => PeerKind::Message,
+            };
+            crate::peers::reject_shared_thread(core, &thread, "cross-host peer messaging")?;
+            crate::pr_report::prefetch(core, caller, &text).await;
+            let event = {
+                let mut store = state.store.lock();
+                let request = match request {
+                    Some(request) => Some(request),
+                    None => store.requests(caller, RequestState::Active)?.into_iter().rev().find(|request| matches!(&request.caller, crate::delegation::Caller::Thread { thread: recipient } if recipient == &thread)).map(|request| request.id),
+                };
+                store.post_peer(&thread, caller, request.as_deref(), kind, &text)?
+            };
+            crate::delegation::emit_peers(core, &thread, std::slice::from_ref(&event));
+            state.agent.wake_peer(core, &thread)?;
+            Ok(json!({"thread":thread,"delivery":"event","event":event.id}))
+        }
+        WarpOp::Wait {
+            threads,
+            timeout_minutes,
+        } => {
+            if threads.is_empty() {
+                bail!("Name at least one thread to wait for");
+            }
+            let since = {
+                let store = state.store.lock();
+                for id in &threads {
+                    sibling(&store, caller, id)?;
+                }
+                store.now()?
+            };
+            let deadline =
+                Instant::now() + Duration::from_secs(timeout_minutes.unwrap_or(30).min(360) * 60);
+            loop {
+                let settled = {
+                    let store = state.store.lock();
+                    threads
+                        .iter()
+                        .map(|id| store.settled(id))
+                        .collect::<Result<Vec<_>>>()?
+                };
+                if settled.into_iter().all(|done| done) || Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            let mut store = state.store.lock();
+            let report = threads
+                .iter()
+                .map(|id| store.wait_report(id, &since))
+                .collect::<Result<Vec<_>>>()?;
+            let (events, _) = store.take_peers(caller, Some(&threads))?;
+            drop(store);
+            crate::delegation::emit_peers(core, caller, &events);
+            Ok(json!({"threads": report, "events":events}))
+        }
+    }
+}
+
+fn spawn_cwd(cwd: Option<String>, host: Option<&str>, parent_cwd: String) -> String {
+    match (
+        cwd.filter(|dir| !dir.trim().is_empty()),
+        host.filter(|h| !h.trim().is_empty()),
+    ) {
+        (Some(cwd), _) => cwd,
+        (None, Some(_)) => String::new(),
+        (None, None) => parent_cwd,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_spawn_cwd_or_host_inherits_parent_workspace() {
+        let parent = "/work/repo".to_owned();
+        assert_eq!(spawn_cwd(None, None, parent.clone()), "/work/repo");
+        assert_eq!(
+            spawn_cwd(Some(String::new()), None, parent.clone()),
+            "/work/repo"
+        );
+        assert_eq!(
+            spawn_cwd(Some("   ".into()), None, parent.clone()),
+            "/work/repo"
+        );
+        assert_eq!(spawn_cwd(None, Some(""), parent.clone()), "/work/repo");
+        assert_eq!(spawn_cwd(None, Some("   "), parent.clone()), "/work/repo");
+        assert_eq!(
+            spawn_cwd(Some("  ".into()), Some("  "), parent.clone()),
+            "/work/repo"
+        );
+        // Non-empty remote host without cwd uses that host's default workspace (empty string).
+        assert_eq!(spawn_cwd(None, Some("remote-box"), parent.clone()), "");
+        // Explicit cwd wins.
+        assert_eq!(
+            spawn_cwd(Some("/work/other".into()), None, parent),
+            "/work/other"
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_target_ignores_blank_or_whitespace_host() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = crate::store::Store::open(root.path())?;
+        let state = std::sync::Arc::new(crate::app::State::new(
+            crate::app::Install {
+                root: root.path().into(),
+                resource_dir: root.path().into(),
+                system_config_dir: root.path().into(),
+                version: "test".into(),
+            },
+            store,
+            crate::config::Config::default(),
+            None,
+        )?);
+        struct Quiet;
+        impl crate::app::Events for Quiet {
+            fn emit(&self, _: &str, _: Value) -> Result<()> {
+                Ok(())
+            }
+        }
+        let core = Core::new(
+            state,
+            std::sync::Arc::new(Quiet),
+            std::sync::Arc::new(crate::app::NoopPlatform),
+        );
+        for blank in ["", "   "] {
+            let input = json!({
+                "op": "spawn",
+                "title": "t",
+                "prompt": "p",
+                "host": blank,
+            });
+            let op: WarpOp = serde_json::from_value(input.clone())?;
+            assert!(foreign_target(&core, &op, input)?.is_none(), "{blank:?}");
+        }
+        Ok(())
+    }
+}

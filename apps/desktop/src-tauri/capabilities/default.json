@@ -1,0 +1,16 @@
+{
+  "identifier": "default",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "core:webview:allow-set-webview-zoom",
+    "core:window:allow-set-theme",
+    "core:window:allow-set-effects",
+    "core:window:allow-start-dragging",
+    "clipboard-manager:allow-write-text",
+    "clipboard-manager:allow-write-html",
+    "dialog:allow-open",
+    "dialog:allow-confirm",
+    "opener:default"
+  ]
+}

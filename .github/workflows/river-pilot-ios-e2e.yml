@@ -1,0 +1,65 @@
+name: River Pilot iOS E2E
+
+on:
+  # Hosted macOS minutes are expensive: a release-* tag or a dispatch only.
+  push:
+    tags: ['release-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Whether this run saves the caches: a run on main, which a dispatch makes;
+  # other refs restore what it saved (scripts/test_cache_saves.py).
+  CACHE_SAVE: ${{ github.ref == 'refs/heads/main' }}
+
+concurrency:
+  group: river-pilot-ios-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+# Action pins are full-length commit SHAs.
+jobs:
+  e2e:
+    name: River Pilot iOS E2E (advisory)
+    runs-on: macos-26
+    # The conversation's eager stack makes the Load earlier tests about 4 minutes slower under XCUITest until its window is capped.
+    #
+    # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
+    # ends instead of holding a runner for hours.
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: apps/ios
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@59a558e8c538bf4a23bbffa19e5a278b703f2920 # 1.97.1
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - uses: ./.github/actions/river-pilot-ios-sync-binding
+
+      - name: XCUITest against river-pilot-fake-host over pinned TLS
+        env:
+          RIVER_PILOT_IOS_DERIVED_DATA: ${{ runner.temp }}/river-pilot-ios-e2e
+          RIVER_PILOT_IOS_RESULT_BUNDLE: ${{ runner.temp }}/river-pilot-ios-e2e.xcresult
+        run: scripts/ios-test.sh e2e
+
+      - name: Report test results
+        if: always()
+        run: |
+          if [[ -d "$RUNNER_TEMP/river-pilot-ios-e2e.xcresult" ]]; then
+            xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/river-pilot-ios-e2e.xcresult"
+          fi
+
+      - name: Upload the result bundle
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: river-pilot-ios-e2e-xcresult
+          path: ${{ runner.temp }}/river-pilot-ios-e2e.xcresult
+          if-no-files-found: ignore
+          retention-days: 7

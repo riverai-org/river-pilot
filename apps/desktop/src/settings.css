@@ -1,0 +1,1344 @@
+/*
+ * The Settings window (Settings.tsx, settingsSearch.tsx): the search and the
+ * pages on the left; on the right one page, and under it the file the
+ * settings are kept in and the one action that is not instant.
+ */
+.settings-window {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  width: 880px;
+  max-width: 92vw;
+  height: 660px;
+  max-height: 86vh;
+  padding: 0;
+  overflow: hidden;
+}
+
+/* The search, the pages, and under them the build and its updates. */
+.settings-side {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  min-height: 0;
+  padding: 18px 10px 14px;
+  border-right: 1px solid var(--border);
+  background: var(--panel);
+}
+.settings-side h2 {
+  margin: 0 0 10px;
+  padding: 0 10px;
+}
+.settings-search {
+  position: relative;
+  margin-bottom: 8px;
+}
+.modal .settings-search input {
+  margin: 0;
+  padding: 0 28px 0 9px;
+}
+.settings-search input::-webkit-search-cancel-button {
+  display: none;
+}
+.settings-search kbd,
+.settings-search button {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+}
+.settings-search kbd {
+  right: 8px;
+  margin: 0;
+  pointer-events: none;
+}
+.settings-search input:focus ~ kbd {
+  display: none;
+}
+.settings-search button {
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1;
+}
+.settings-search button:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+/* style.css lets every `nav` grow and scroll; this one is as tall as its list. */
+.settings-nav {
+  display: grid;
+  flex: none;
+  gap: 2px;
+  padding: 0;
+  overflow: visible;
+}
+.settings-nav > button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-weight: 400;
+  text-align: left;
+}
+.settings-nav > button:hover:not(:disabled) {
+  color: var(--text);
+}
+.settings-nav > button[aria-pressed='true'] {
+  background: var(--selected);
+  color: var(--text);
+  font-weight: 500;
+}
+.settings-nav .count {
+  margin-left: auto;
+  color: var(--subtle);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.settings-build {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  margin-top: auto;
+  padding: 0 10px;
+  color: var(--subtle);
+  font-size: 12px;
+}
+.settings-build .build-id {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: inherit;
+  font-weight: 400;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.settings-build .build-id:hover:not(:disabled) {
+  background: none;
+  color: var(--text);
+}
+
+/* One page: its name, its settings, and the foot. */
+.settings-main {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-width: 0;
+  min-height: 0;
+}
+.settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 14px 10px 24px;
+}
+.settings-head h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+.settings-body {
+  display: grid;
+  gap: 10px;
+  align-content: start;
+  overflow: auto;
+  padding: 2px 24px 24px;
+}
+.settings-page,
+.settings-group {
+  display: grid;
+  align-content: start;
+}
+.settings-page {
+  gap: 18px;
+}
+.settings-page:not([data-search-hidden]) ~ .settings-page {
+  margin-top: 8px;
+}
+.settings-group {
+  gap: 10px;
+}
+/* A group starts under a rule, except the first one showing. */
+.settings-page > .settings-group:not([data-search-hidden]) ~ .settings-group {
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+}
+/* A group inside a group keeps the flow it had. */
+.settings-group .settings-group {
+  display: block;
+}
+/* Above every display rule in Settings, labels' included. */
+.settings-body [data-search-hidden] {
+  display: none !important;
+}
+.settings-heading {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.settings-group .settings-group > .settings-heading {
+  margin: 12px 0 8px;
+}
+/* While searching, a heading is a way to its page. */
+.settings-heading button {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  white-space: normal;
+}
+.settings-heading button:hover:not(:disabled) {
+  background: transparent;
+  color: var(--text);
+}
+.settings-crumb {
+  color: var(--muted);
+}
+.settings-crumb-separator {
+  margin: 0 5px;
+}
+.settings-result-count {
+  font-size: 12px;
+}
+.settings-empty {
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+  padding-top: 100px;
+  text-align: center;
+}
+.settings-empty strong {
+  font-size: 13px;
+  font-weight: 550;
+}
+.settings-body .settings-empty p {
+  max-width: 340px;
+}
+
+/* A setting: its name, and its control under it. */
+.modal .settings-body label {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  font-size: 13px;
+  color: var(--text);
+}
+.modal .settings-body :where(input, select) {
+  margin: 0;
+}
+/*
+ * A short answer sits at the end of its question's row; a long one, a path
+ * or a key, goes under it.
+ */
+.modal .settings-body label:has(> select),
+.modal .settings-body label:has(> input[type='number']),
+.modal .settings-body label.check,
+.settings-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+  min-height: 28px;
+}
+.settings-body label > select {
+  width: auto;
+  min-width: 160px;
+  max-width: 320px;
+}
+.settings-body label > input[type='number'] {
+  width: 88px;
+}
+/* The switch comes after the words it answers. */
+.settings-body label.check input {
+  order: 1;
+}
+.settings-body label.key-row {
+  grid-template-columns: 1fr 180px;
+  align-items: center;
+  gap: 12px;
+}
+.settings-body p {
+  margin: 0;
+}
+/* What a setting does, in a line under it. */
+.settings-body p.muted {
+  max-width: 64ch;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.settings-body p.key-error {
+  color: var(--error);
+  overflow-wrap: anywhere;
+}
+.settings-body .web-search-key {
+  align-items: end;
+}
+.settings-body .web-search-key label {
+  flex: 1;
+}
+.settings-body .web-search-mask {
+  flex: 1;
+  letter-spacing: 2px;
+  color: var(--muted);
+}
+.search-mode-options {
+  display: grid;
+  gap: 6px;
+}
+.modal .settings-body label.search-mode-option {
+  grid-template-columns: auto 1fr;
+  align-items: start;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.modal .settings-body label.search-mode-option[aria-checked='true'] {
+  border-color: var(--accent);
+  background: var(--selected);
+}
+.settings-body label.search-mode-option input {
+  width: auto;
+  margin: 2px 0 0;
+}
+.search-mode-option > span {
+  display: grid;
+  gap: 2px;
+}
+.search-mode-option .muted {
+  font-size: 12px;
+}
+.editor-font-preview {
+  margin: 0;
+  padding: 8px 10px;
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow-wrap: anywhere;
+}
+
+/* The foot: the file on the left; on the right what is unsaved, and Save. */
+.settings-footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px 12px 24px;
+  border-top: 1px solid var(--border);
+}
+/* The quiet button's words, not its edge, line up with the settings above. */
+.settings-footer .subtle {
+  margin-left: -12px;
+}
+.settings-footer [role='status'] {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* Memory usage, in General. */
+.settings-body .memory-usage {
+  display: grid;
+  gap: 12px;
+  padding-top: 6px;
+}
+.settings-body .memory-usage-daemon {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+}
+.memory-bar {
+  display: flex;
+  height: 10px;
+  overflow: hidden;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.memory-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+}
+.memory-swatch {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 5px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+.memory-river-pilot-ram {
+  background: var(--accent);
+}
+.memory-river-pilot-swap {
+  background: color-mix(in srgb, var(--accent) 50%, transparent);
+}
+.memory-other {
+  background: color-mix(in srgb, var(--text) 30%, transparent);
+}
+/* Worktree cleanup, in the Worktrees pane. */
+.settings-body .worktree-cleanup {
+  display: grid;
+  gap: 8px;
+  padding-top: 6px;
+}
+.settings-body .worktree-cleanup-run {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+}
+.settings-body .worktree-cleanup-run button {
+  flex: none;
+}
+.settings-body .worktree-cleanup-report summary {
+  cursor: default;
+  font-size: 12px;
+  color: var(--muted);
+}
+.settings-body .worktree-cleanup-report ul {
+  display: grid;
+  gap: 8px;
+  max-height: 260px;
+  margin: 6px 0 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+  font-size: 12px;
+}
+.settings-body .worktree-cleanup-report li {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  column-gap: 8px;
+  row-gap: 1px;
+  align-items: baseline;
+}
+.worktree-cleanup-outcome {
+  color: var(--subtle);
+  font-size: 11px;
+  text-transform: capitalize;
+}
+.worktree-cleanup-report li[data-outcome='removed'] .worktree-cleanup-outcome {
+  color: var(--success);
+}
+.worktree-cleanup-report li[data-outcome='failed'] .worktree-cleanup-outcome {
+  color: var(--error);
+}
+.worktree-cleanup-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+}
+.worktree-cleanup-reason {
+  grid-column: 2;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+/* About: the third-party notices the build carries, in a box of their own. */
+.settings-body .third-party-notices {
+  max-height: min(60vh, 640px);
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--canvas);
+}
+.settings-body .third-party-notices pre {
+  margin: 0;
+  font: 11px/16px var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  /* Tens of thousands of lines: only the blocks near the visible part lay
+     out, and the rest keep the height they last had (BLOCK_LINES × 16px). */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 3200px;
+}
+
+/* A small word after a label: Experimental, Added. */
+.settings-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
+  vertical-align: 1px;
+}
+
+/* "Learn more", "Advanced": what few need, under a line that opens it. */
+.settings-body details.settings-more > summary,
+.add-provider details.settings-more > summary {
+  width: fit-content;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: default;
+}
+.settings-body details.settings-more > summary:hover,
+.add-provider details.settings-more > summary:hover {
+  color: var(--text);
+}
+.settings-body details.settings-more[open] > summary {
+  margin-bottom: 8px;
+}
+
+/* Providers: one row a provider, which opens on its settings. */
+.provider-intro {
+  min-height: 28px;
+}
+.provider-empty {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  padding: 16px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+}
+.provider-list {
+  display: grid;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.settings-group .settings-group.provider-row {
+  display: grid;
+}
+.provider-row + .provider-row {
+  border-top: 1px solid var(--border);
+}
+.provider-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-right: 12px;
+}
+.provider-details .error-details {
+  padding: 0;
+}
+.provider-line > button:not(.provider-summary) {
+  flex: none;
+}
+.modal .settings-body button.provider-summary {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--text);
+  font-weight: 400;
+  text-align: left;
+}
+.modal .settings-body button.provider-summary:hover {
+  background: none;
+}
+.provider-row:hover,
+.provider-row[data-open] {
+  background: color-mix(in srgb, var(--text) 3%, transparent);
+}
+.provider-title {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 1px;
+}
+.provider-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+.provider-status {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.provider-status:empty {
+  display: none;
+}
+.provider-status[data-tone='ok']::before,
+.provider-status[data-tone='warn']::before,
+.provider-status[data-tone='error']::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--success);
+  vertical-align: 1px;
+}
+.provider-status[data-tone='warn']::before {
+  background: var(--warning);
+}
+.provider-status[data-tone='error'] {
+  color: var(--error);
+}
+.provider-status[data-tone='error']::before {
+  background: var(--error);
+}
+.provider-chevron {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: var(--subtle);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.12s;
+}
+.provider-row[data-open] .provider-chevron {
+  transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .provider-chevron {
+    transition: none;
+  }
+}
+.settings-group .settings-group.provider-details {
+  display: grid;
+  gap: 12px;
+  padding: 2px 14px 14px 52px;
+}
+.provider-details section[aria-label$=' account'] {
+  display: grid;
+  gap: 8px;
+}
+.provider-limits-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.provider-limits-inline[data-tone='warn'] {
+  border-color: color-mix(in srgb, var(--warning) 40%, transparent);
+  background: var(--warning-bg);
+  color: var(--warning);
+}
+.provider-limits-inline[data-tone='exhausted'] {
+  border-color: color-mix(in srgb, var(--error) 40%, transparent);
+  background: var(--error-bg);
+  color: var(--error);
+}
+.provider-limits-inline-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+.provider-limits-inline[data-tone='warn'] .provider-limits-inline-dot {
+  background: var(--warning);
+}
+.provider-limits-inline[data-tone='exhausted'] .provider-limits-inline-dot {
+  background: var(--error);
+}
+.provider-limits-card {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+}
+.provider-limits-card[data-tone='warn'] {
+  border-color: color-mix(in srgb, var(--warning) 40%, var(--border));
+}
+.provider-limits-card[data-tone='exhausted'] {
+  border-color: color-mix(in srgb, var(--error) 45%, var(--border));
+}
+.provider-limits-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.provider-limits-card-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.modal .settings-body button.provider-limits-refresh {
+  padding: 2px 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.provider-advanced {
+  display: grid;
+  gap: 10px;
+}
+.provider-actions {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.provider-actions .danger {
+  margin-left: auto;
+}
+.provider-confirm {
+  display: grid;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
+  border-radius: 6px;
+  background: var(--error-bg);
+}
+.provider-confirm .row {
+  justify-content: flex-end;
+  gap: 8px;
+}
+.credential-shown {
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+  font-size: 13px;
+}
+/* A stored key shows as dots, which are no text: search and screen readers read "Stored". */
+.credential-mask::before {
+  content: '••••••••••••';
+  margin-right: 8px;
+  color: var(--subtle);
+  letter-spacing: 1px;
+}
+
+/* A provider's logo, in a tile of its own. */
+.provider-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--canvas);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+.provider-icon svg {
+  width: 17px;
+  height: 17px;
+  fill: currentColor;
+}
+.provider-icon svg.provider-icon-outline {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+}
+
+/* Add provider: a sheet over Settings that picks a preset, then connects it. */
+.modal.add-provider {
+  width: 520px;
+  max-width: calc(100vw - 48px);
+  max-height: min(640px, calc(100vh - 64px));
+  padding: 0;
+  overflow: hidden;
+  color: var(--text);
+}
+.add-provider::backdrop {
+  background: var(--overlay);
+}
+.add-provider-body {
+  display: flex;
+  flex-direction: column;
+  max-height: inherit;
+}
+.add-provider-body > *:not(.add-provider-list) {
+  flex: none;
+}
+.add-provider-body > :is(p, label, details, a, .error-details, form) {
+  margin: 0 20px 12px;
+}
+.add-provider-form {
+  display: grid;
+  gap: 12px;
+  padding: 0 20px 0;
+  overflow: auto;
+}
+.add-provider-form > .add-provider-head {
+  margin: 0 -20px;
+}
+.add-provider-form label,
+.add-provider-body > label {
+  display: grid;
+  gap: 5px;
+  margin: 0;
+  font-size: 13px;
+}
+.add-provider-form label.check {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+.add-provider-form label.check input {
+  order: 1;
+}
+.add-provider-form p {
+  margin: 0;
+  line-height: 1.45;
+}
+.add-provider-form p.muted,
+.add-provider-body > p.muted {
+  font-size: 12px;
+}
+.add-provider-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 14px 12px 20px;
+}
+.add-provider-head h2 {
+  flex: 1;
+  margin: 0;
+  font-size: 15px;
+}
+.modal .add-provider-head button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 18px;
+  font-weight: 400;
+}
+.modal .add-provider-head button:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+}
+.modal .add-provider-head .add-provider-back {
+  margin-left: -8px;
+}
+.add-provider-back svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.modal input.add-provider-search {
+  flex: none;
+  width: auto;
+  margin: 0 20px 8px;
+}
+.add-provider-note {
+  margin: 0 20px 8px;
+  font-size: 12px;
+}
+.add-provider-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 10px 12px;
+}
+.add-provider-section {
+  margin: 10px 10px 4px;
+  color: var(--subtle);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+.add-provider-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  cursor: default;
+}
+.add-provider-option[aria-selected='true'] {
+  background: var(--selected);
+}
+.add-provider-option-text {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+}
+.add-provider-option-name {
+  font-size: 13px;
+  font-weight: 500;
+}
+.add-provider-option-text .muted {
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: normal;
+}
+.add-provider-empty {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  padding: 12px 10px;
+}
+.add-provider-empty p {
+  margin: 0;
+  color: var(--muted);
+}
+.add-provider-link {
+  width: fit-content;
+  font-size: 12px;
+}
+.add-provider-advanced {
+  display: grid;
+  gap: 10px;
+  padding-top: 10px;
+}
+.add-provider-error {
+  color: var(--error);
+  font-size: 12px;
+}
+.add-provider .error-details {
+  padding: 0;
+}
+.add-provider .error-details details {
+  margin-top: 4px;
+}
+.add-provider .error-details p[role='alert'] {
+  margin: 0;
+  color: var(--error);
+  font-size: 12px;
+}
+.add-provider .error-details pre {
+  max-height: 120px;
+  overflow: auto;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.add-provider-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 4px -20px 0;
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--border);
+}
+.add-provider-body > .add-provider-foot {
+  margin: 4px 0 0;
+}
+.add-provider-checking {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+.add-provider-body > .add-provider-checking {
+  margin: 0 20px 12px;
+}
+.add-provider-spinner {
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid var(--border);
+  border-top-color: var(--muted);
+  border-radius: 50%;
+  animation: delivery-spin 0.8s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .add-provider-spinner {
+    animation: none;
+  }
+}
+.add-provider-done {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  margin: 4px 20px 20px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.add-provider-done strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+.add-provider-done p {
+  margin: 2px 0 0;
+  font-size: 12px;
+}
+
+/* Add host: a sheet over Settings that checks a host, then installs River Pilot there. */
+.modal.add-host {
+  width: 520px;
+  max-width: calc(100vw - 48px);
+  max-height: min(640px, calc(100vh - 64px));
+  padding: 0;
+  overflow: hidden;
+  color: var(--text);
+}
+.add-host::backdrop {
+  background: var(--overlay);
+}
+.add-host-body {
+  display: flex;
+  flex-direction: column;
+  max-height: inherit;
+  overflow: auto;
+}
+.add-host-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 14px 12px 20px;
+}
+.add-host-head h2 {
+  flex: 1;
+  margin: 0;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+.modal .add-host-head button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 18px;
+  font-weight: 400;
+}
+.modal .add-host-head button:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+}
+.add-host-body > p,
+.add-host-offer,
+.add-host-error {
+  margin: 0 20px 12px;
+}
+.add-host-body > p,
+.add-host-offer p {
+  font-size: 13px;
+  line-height: 1.45;
+}
+.add-host-offer p {
+  margin: 0 0 6px;
+}
+.add-host-body > p.muted,
+.add-host-offer p.muted {
+  font-size: 12px;
+}
+.add-host-done {
+  color: var(--success);
+}
+.add-host-error p[role='alert'] {
+  margin: 0 0 6px;
+  color: var(--error);
+  font-size: 13px;
+  font-weight: 500;
+}
+.add-host-error pre {
+  max-height: 140px;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--error) 8%, transparent);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.host-steps {
+  display: grid;
+  gap: 8px;
+  margin: 0 20px 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  list-style: none;
+}
+.host-step {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+.host-step-line {
+  display: grid;
+  grid-template-columns: 16px auto minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: 8px;
+}
+.host-step-mark {
+  display: grid;
+  place-items: center;
+  align-self: center;
+  color: var(--muted);
+}
+.host-step.done .host-step-mark {
+  color: var(--success);
+}
+.host-step.failed .host-step-mark,
+.host-step.failed .host-step-label {
+  color: var(--error);
+}
+.host-step.pending .host-step-label {
+  color: var(--subtle);
+}
+.host-step-number,
+.host-step-time {
+  color: var(--subtle);
+  font-variant-numeric: tabular-nums;
+}
+.host-step-label {
+  overflow-wrap: anywhere;
+}
+.host-step-detail,
+.host-step-transfer,
+.host-step-sign-in {
+  margin-left: 24px;
+}
+.host-step-detail {
+  overflow-wrap: anywhere;
+}
+.host-step-transfer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.host-step-transfer progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent);
+}
+.host-step-sign-in {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.host-step-sign-in strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+.add-host-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--border);
+}
+.add-host-working {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* About shows a dot while an update waits. */
+.settings-nav-dot {
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* About › River Pilot: the running build, which copies its id, and updates. */
+.modal .settings-body button.build-id {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.modal .settings-body button.build-id:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
+}
+
+/* Delete: what cannot be undone, at the end of Privacy, left-aligned. */
+.settings-danger {
+  gap: 8px;
+}
+
+/* Settings → Connections → Phones. */
+.modal .settings-body label.phone-choice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+.modal .settings-body .phone-choice input {
+  display: inline-block;
+  flex-shrink: 0;
+  width: auto;
+  margin: 0;
+}
+.phone-relays,
+.phone-listen {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.phone-relays legend,
+.phone-listen legend {
+  margin-bottom: 4px;
+  padding: 0;
+  font-weight: 550;
+}
+.phone-addresses {
+  margin: 0;
+  padding: 0 0 0 24px;
+  list-style: none;
+}
+.phone-notice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  background: var(--panel);
+}
+.phone-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.phone-list > li {
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.phone-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+/* A phone's name is kept as it gave it, however long; the row shortens it. */
+.phone-row-head strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.phone-row-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 8px;
+}
+.phone-rename {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.phone-rename input {
+  flex: 1;
+  min-width: 160px;
+}
+.phone-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 6px 0 0;
+  font-size: 12px;
+}
+.phone-facts dt {
+  color: var(--muted);
+}
+.phone-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.phone-approval {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+/* Untrusted phone strings: clamp the prompt so long names cannot push Deny and Allow off-screen. */
+.phone-ask,
+.phone-outcome {
+  max-width: 100%;
+  max-height: 8em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+/* The digits to compare: first in the prompt, the same size, whatever the name. */
+.phone-digits {
+  min-width: 9ch;
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: var(--mono, monospace);
+  font-size: 28px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.08em;
+  text-align: center;
+}
+.phone-id {
+  overflow-wrap: anywhere;
+}
+/* A code that may have been seen by someone else: said so it stands out. */
+.phone-outcome-leaked {
+  color: var(--warning);
+  font-weight: 550;
+}

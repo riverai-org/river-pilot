@@ -1,0 +1,17 @@
+/* The thread menu: its group headings, and the shortcut at the end of an item. */
+.thread-menu-heading {
+  padding: 6px 10px 2px;
+  color: var(--subtle);
+  font-size: 12px;
+  font-weight: 600;
+}
+.thread-menu button[data-shortcut] {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+.thread-menu button[data-shortcut]::after {
+  content: attr(data-shortcut);
+  color: var(--subtle);
+  font-size: 12px;
+}

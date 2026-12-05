@@ -1,0 +1,2591 @@
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use anyhow::{Context, Result};
+use parking_lot::Mutex;
+use river_pilot_core::app::Launch;
+use river_pilot_core::{
+    action::Action, keybindings, link::Link, log::Seq, notify::NotificationTarget, session::Request,
+};
+use serde_json::{Value, json};
+use tauri::{
+    Emitter, Manager,
+    menu::{
+        AboutMetadata, MenuBuilder, MenuItem, MenuItemBuilder, PredefinedMenuItem, Submenu,
+        SubmenuBuilder,
+    },
+};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tracing::{debug, error, info, warn};
+use tracing_subscriber::util::SubscriberInitExt;
+
+use crate::platform::{TauriEvents, TauriPlatform};
+
+/// The window's session with the daemon on this machine, which answers
+/// every request: for its own threads itself, for a peer's by forwarding.
+pub struct Hub(pub Arc<Link>);
+
+/// How long the desktop waits for the browser to finish a sign-in it relays
+/// to an attached daemon.
+///
+/// Kept under the no-artificial-limits rule (confirmed by the maintainer,
+/// 2026-11-24): a browser sign-in left unfinished expires after 10 minutes, so
+/// a stale one cannot complete later.
+const SIGN_IN_RELAY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// ChatGPT's sign-in relay, in a build with that sign-in
+/// (`RIVER_PILOT_PROVIDER_SIGNIN`).
+#[cfg(river_pilot_chatgpt_sign_in)]
+static CHATGPT_RELAY: std::sync::LazyLock<river_pilot_core::chatgpt::Relay> =
+    std::sync::LazyLock::new(river_pilot_core::chatgpt::Relay::default);
+
+/// The OAuth sign-ins this desktop relays, one per account.
+static SIGN_IN_RELAYS: std::sync::LazyLock<river_pilot_core::oauth::Relays> =
+    std::sync::LazyLock::new(river_pilot_core::oauth::Relays::default);
+
+struct StartupFailed;
+
+struct StartupWindow {
+    ready: Mutex<bool>,
+    loaded: Mutex<bool>,
+    started: std::time::Instant,
+    launch_path: Mutex<Option<PathBuf>>,
+    /// The backend's start, once it succeeded: a start that failed is tried
+    /// again at the next ask, as after a deletion of local history that held
+    /// the daemon up.
+    initialized: tokio::sync::OnceCell<u64>,
+}
+
+#[tauri::command]
+fn frontend_ready(app: tauri::AppHandle, dark: bool) -> Result<u64, String> {
+    let startup = app.state::<StartupWindow>();
+    *startup.loaded.lock() = false;
+    let mut ready = startup.ready.lock();
+    if *ready || app.try_state::<StartupFailed>().is_some() {
+        return Ok(startup.started.elapsed().as_millis() as u64);
+    }
+    let window = app
+        .get_webview_window("main")
+        .ok_or("Main window is missing")?;
+    let shade = if dark { 28 } else { 255 };
+    window
+        .set_background_color(Some(tauri::window::Color(shade, shade, shade, 255)))
+        .map_err(|error| format!("Setting startup window background: {error}"))?;
+    window
+        .show()
+        .map_err(|error| format!("Showing startup window: {error}"))?;
+    *ready = true;
+    debug!(
+        elapsed_ms = startup.started.elapsed().as_millis(),
+        "startup UI committed; window revealed"
+    );
+    drop(ready);
+    if !river_pilot_core::agent::hands_off() {
+        focus(&app);
+    }
+    Ok(startup.started.elapsed().as_millis() as u64)
+}
+
+#[tauri::command]
+fn startup_migration() -> Option<serde_json::Value> {
+    crate::hub::legacy_migration()
+}
+
+#[tauri::command]
+fn startup_daemon_starting() -> bool {
+    crate::hub::daemon_starting()
+}
+
+/// What the window's daemon, starting, waits for (`hub::daemon_waiting`).
+#[tauri::command]
+async fn daemon_waiting() -> Option<String> {
+    crate::hub::daemon_waiting().await
+}
+
+/// Starts this machine's daemon if none answers, as at launch.
+#[tauri::command]
+async fn ensure_daemon() -> Result<(), String> {
+    crate::hub::ensure()
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// The deletion of local history's record, and whether the daemon answers
+/// (`hub::history_state`).
+#[tauri::command]
+async fn history_state() -> Result<serde_json::Value, String> {
+    crate::hub::history_state()
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// Asks the daemon to go on with the deletion recorded.
+#[tauri::command]
+async fn history_retry() -> Result<(), String> {
+    crate::hub::history_retry()
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+fn frontend_loaded(app: tauri::AppHandle) {
+    let startup = app.state::<StartupWindow>();
+    *startup.loaded.lock() = true;
+    debug!(
+        elapsed_ms = startup.started.elapsed().as_millis(),
+        "startup interface loaded"
+    );
+}
+
+#[tauri::command]
+async fn initialize(app: tauri::AppHandle) -> Result<u64, String> {
+    let startup = app.state::<StartupWindow>();
+    startup
+        .initialized
+        .get_or_try_init(|| async {
+            let worker = app.clone();
+            let result = tokio::task::spawn_blocking(move || initialize_state(&worker))
+                .await
+                .context("Joining River Pilot initialization")
+                .and_then(|result| result)
+                .map_err(|error| format!("{error:#}"));
+            if let Err(error) = &result {
+                error!(%error, "River Pilot initialization failed; existing data was not reset");
+            }
+            result.map(|()| {
+                let elapsed = startup.started.elapsed().as_millis() as u64;
+                debug!(elapsed_ms = elapsed, "startup backend ready");
+                elapsed
+            })
+        })
+        .await
+        .copied()
+}
+
+#[cfg(feature = "desktop-test")]
+fn wait_for_test_gate() -> Result<()> {
+    if !river_pilot_core::agent::test_mode() {
+        return Ok(());
+    }
+    let Some(path) = std::env::var_os("RIVER_PILOT_TEST_STARTUP_GATE") else {
+        return Ok(());
+    };
+    let path = Path::new(&path);
+    let started = std::time::Instant::now();
+    loop {
+        match fs_err::metadata(path) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Reading startup fixture gate"),
+        }
+        anyhow::ensure!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "Startup fixture gate {} was not released within 60 seconds",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn initialize_state(app: &tauri::AppHandle) -> Result<()> {
+    let startup = app.state::<StartupWindow>();
+    #[cfg(feature = "desktop-test")]
+    wait_for_test_gate()?;
+    let daemon_mode = Arc::new(std::sync::atomic::AtomicU8::new(
+        crate::platform::MODE_UNKNOWN,
+    ));
+    let client = tauri::async_runtime::block_on(crate::hub::connect(
+        TauriEvents::new(app.clone(), daemon_mode.clone()),
+        TauriPlatform::new(app.clone(), daemon_mode),
+    ))?;
+    info!("attached to this machine's river-pilot-daemon");
+    app.manage(Hub(client));
+    app.manage(crate::update::Updates::default());
+    app.manage(crate::simulator::Simulators::default());
+    if let Some(path) = startup.launch_path.lock().take() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            open_launch_project(&app, &path).await;
+        });
+    }
+    crate::update::start(app);
+    Ok(())
+}
+
+fn startup_failed(app: &tauri::AppHandle, message: String) {
+    error!(%message, "River Pilot failed to initialize");
+    eprintln!("River Pilot failed to initialize: {message}");
+    if river_pilot_core::agent::hands_off() {
+        crate::hub::stop_owned_daemon();
+        crate::single_instance::destroy(app);
+        std::process::exit(1);
+    }
+    app.manage(StartupFailed);
+    let exit_app = app.clone();
+    app.dialog()
+        .message(format!("River Pilot could not start.\n\n{message}\n\nExisting data was not reset. Resolve this error before reopening River Pilot."))
+        .title("River Pilot could not start")
+        .kind(MessageDialogKind::Error)
+        .show(move |_| {
+            crate::hub::stop_owned_daemon();
+            crate::single_instance::destroy(&exit_app);
+            std::process::exit(1);
+        });
+}
+
+/// `RIVER_PILOT_DEV` for an app with `identifier`: set for the dev identity and
+/// cleared for every other, whatever the launching shell passed down.
+fn dev_env(identifier: &str) -> Option<&'static str> {
+    (identifier == river_pilot_core::config::dev_identifier()).then_some("1")
+}
+
+/// Whether this build shows the dev-only Debug surfaces, its Debug menu and
+/// `next_message_debug`: only a build that is not a signed release
+/// (`update::development_version`), so no release, of any channel, does.
+fn is_dev_build(app: &tauri::AppHandle) -> bool {
+    crate::update::development_version(&app.package_info().version.to_string())
+}
+
+/// The logger for this binary run as the daemon (`river-pilot daemon …`, which
+/// launchd runs on the Mac, and `river-pilot cli …`) or as the window.
+fn logger(daemon: bool) -> tracing::Dispatch {
+    if daemon {
+        return river_pilot_daemon::cli::logger();
+    }
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,river_pilot_lib=debug,river_pilot_harness=debug".into()),
+        )
+        // A failed log write is otherwise reported with `eprintln!`, which
+        // panics when stderr fails too (a full disk), killing whichever task
+        // logged: a link supervisor that dies that way never reconnects.
+        .log_internal_errors(false)
+        .finish()
+        .into()
+}
+
+/// Resolved side-by-side renamed-instance context for this process.
+struct ResolvedInstance {
+    instance: Option<river_pilot_core::instance::Instance>,
+    /// Auto-assigned `RIVER_PILOT_INSTANCE_HOME` for a renamed instance when no
+    /// explicit `RIVER_PILOT_HOME` / `RIVER_PILOT_DATA_DIR` / `RIVER_PILOT_CONFIG_DIR` /
+    /// `RIVER_PILOT_HUB_COMMAND` override was set.
+    auto_profile_home: Option<PathBuf>,
+    /// Isolated profile root for window-local storage (`root`) whenever this
+    /// process is a renamed instance and `HOME` is set, even when an explicit
+    /// `RIVER_PILOT_CONFIG_DIR` or `RIVER_PILOT_HUB_COMMAND` prevents exporting
+    /// `RIVER_PILOT_INSTANCE_HOME`.
+    window_profile_home: Option<PathBuf>,
+    /// True when the caller explicitly passed a profile/hub override, opting
+    /// out of single-instance handoff (preserving existing behavior).
+    explicit_profile_opt_out: bool,
+    /// Compiled product name from `tauri.conf.json` / `CARGO_PKG_NAME`.
+    default_product_name: String,
+}
+
+/// Detects whether this process runs from a renamed bundle/binary/AppImage and
+/// configures `RIVER_PILOT_INSTANCE_ID`, `RIVER_PILOT_INSTANCE_NAME`, and (when no explicit
+/// directory/hub override is set) `RIVER_PILOT_INSTANCE_HOME`.
+///
+/// # Safety
+/// Must be called on the main thread before any background threads are spawned.
+unsafe fn resolve_and_apply_instance(
+    product_name: Option<&str>,
+    bundle: Option<&Path>,
+    is_daemon_subcommand: bool,
+) -> ResolvedInstance {
+    let default_binary_stem = river_pilot_core::flavor::current()
+        .installer
+        .executable_name;
+    let default_product_name = product_name
+        .filter(|name| !name.is_empty())
+        .unwrap_or(river_pilot_core::flavor::current().installer.product_name)
+        .to_owned();
+    let bundle_default_name = bundle.and_then(|dir| {
+        river_pilot_installer::info_string(dir, "CFBundleName")
+            .ok()
+            .flatten()
+    });
+    let explicit_profile_opt_out = std::env::var_os("RIVER_PILOT_HOME").is_some()
+        || std::env::var_os("RIVER_PILOT_DATA_DIR").is_some()
+        || std::env::var_os("RIVER_PILOT_CONFIG_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("RIVER_PILOT_HUB_COMMAND").is_some_and(|v| !v.is_empty());
+    let explicit_dir_override = std::env::var_os("RIVER_PILOT_HOME").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("RIVER_PILOT_DATA_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("RIVER_PILOT_CONFIG_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("RIVER_PILOT_HUB_COMMAND").is_some_and(|v| !v.is_empty());
+
+    let detected = std::env::current_exe().ok().and_then(|exe| {
+        let argv0 = std::env::args_os().next();
+        let cwd = std::env::current_dir().ok();
+        let appimage = std::env::var_os("APPIMAGE");
+        let appdir = std::env::var_os("APPDIR");
+        river_pilot_core::instance::detect(&river_pilot_core::instance::DetectInput {
+            macos: cfg!(target_os = "macos"),
+            exe: &exe,
+            argv0: argv0.as_deref(),
+            cwd: cwd.as_deref(),
+            appimage: appimage.as_deref(),
+            appdir: appdir.as_deref(),
+            default_product_name: &default_product_name,
+            default_binary_stem,
+            bundle_default_name: bundle_default_name.as_deref(),
+            linux_bundle_dir: if cfg!(target_os = "macos") {
+                None
+            } else {
+                bundle
+            },
+        })
+    });
+
+    // When a symlinked renamed bundle spawns `<current_exe()> daemon ...`,
+    // `current_exe()` may resolve the symlink back to the default path, while
+    // the parent already passed `RIVER_PILOT_INSTANCE_*`. Keep those for daemon
+    // subcommands, and clear stale inherited instance vars for default GUI
+    // launches.
+    let instance = match detected {
+        Some(instance) => Some(instance),
+        None if is_daemon_subcommand => river_pilot_core::instance::current(),
+        None => None,
+    };
+
+    let mut auto_profile_home = None;
+    let mut window_profile_home = None;
+    match &instance {
+        Some(instance) => {
+            // SAFETY: caller guarantees single-threaded startup.
+            unsafe {
+                std::env::set_var(river_pilot_core::instance::INSTANCE_ID_ENV, &instance.id);
+                std::env::set_var(
+                    river_pilot_core::instance::INSTANCE_NAME_ENV,
+                    &instance.display_name,
+                );
+            }
+            if explicit_dir_override {
+                // SAFETY: caller guarantees single-threaded startup.
+                unsafe {
+                    std::env::remove_var(river_pilot_core::instance::INSTANCE_HOME_ENV);
+                }
+            }
+            let home = river_pilot_core::instance::home_dir();
+            if !home.as_os_str().is_empty() {
+                let xdg_data_home = std::env::var_os("XDG_DATA_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from);
+                let product_folder = river_pilot_core::flavor::current().installer.slug;
+                let profile_home = river_pilot_core::instance::instance_home(
+                    &home,
+                    xdg_data_home.as_deref(),
+                    product_folder,
+                    &instance.id,
+                );
+                window_profile_home = Some(profile_home.clone());
+                if !explicit_dir_override {
+                    // SAFETY: caller guarantees single-threaded startup.
+                    unsafe {
+                        std::env::set_var(
+                            river_pilot_core::instance::INSTANCE_HOME_ENV,
+                            &profile_home,
+                        );
+                    }
+                    auto_profile_home = Some(profile_home);
+                }
+            }
+        }
+        None => {
+            // SAFETY: caller guarantees single-threaded startup.
+            unsafe {
+                std::env::remove_var(river_pilot_core::instance::INSTANCE_ID_ENV);
+                std::env::remove_var(river_pilot_core::instance::INSTANCE_NAME_ENV);
+                std::env::remove_var(river_pilot_core::instance::INSTANCE_HOME_ENV);
+            }
+        }
+    }
+
+    ResolvedInstance {
+        instance,
+        auto_profile_home,
+        window_profile_home,
+        explicit_profile_opt_out,
+        default_product_name,
+    }
+}
+
+fn handle_second_instance(app: &tauri::AppHandle, argv: Vec<String>, cwd: String) {
+    if app.try_state::<StartupFailed>().is_some() {
+        return;
+    }
+    // The launch that found this window running already took only
+    // a folder, a file or a link to hand over (`launch`).
+    let (path, link) = match river_pilot_core::app::launch(
+        argv.get(1..).unwrap_or_default(),
+        Some(Path::new(&cwd)),
+    ) {
+        Launch::Window { project, link } => (project, link),
+        _ => (None, None),
+    };
+    // A link opened while River Pilot runs, as Linux hands it over: a new
+    // process with the link as its argument.
+    if let Some(link) = link {
+        crate::links::open(app, &link);
+        return;
+    }
+    let Some(path) = path else {
+        focus(app);
+        return;
+    };
+    if app.try_state::<Hub>().is_none() {
+        if let Some(startup) = app.try_state::<StartupWindow>() {
+            *startup.launch_path.lock() = Some(path);
+        }
+        focus(app);
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        open_launch_project(&app, &path).await;
+        focus(&app);
+    });
+}
+
+async fn shutdown_isolated_daemon(app: &tauri::AppHandle) {
+    if !crate::hub::owns_isolated_daemon() {
+        return;
+    }
+    if let Some(hub) = app.try_state::<Hub>() {
+        hub.0.stop();
+        hub.0.ended().await;
+    }
+    let _ = tokio::task::spawn_blocking(crate::hub::stop_owned_daemon).await;
+    crate::single_instance::destroy(app);
+}
+
+pub fn run_with_context<F>(make_context: F) -> std::process::ExitCode
+where
+    F: FnOnce() -> tauri::Context,
+{
+    // A tool command's own parent, or a binary whose tools run under one.
+    river_pilot_harness::tool_parent::run_or_enable();
+    if std::env::args().any(|arg| arg == "--river-pilot-launch-check") {
+        return std::process::ExitCode::SUCCESS;
+    }
+    let mut raw_args = std::env::args().skip(1);
+    if raw_args.next().as_deref() == Some("--capabilities") && raw_args.next().is_none() {
+        println!("{}", river_pilot_daemon::bg_verify_sweep::CAPABILITIES_JSON);
+        return std::process::ExitCode::SUCCESS;
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "desktop-test")]
+    if args.first().map(String::as_str) == Some("test-phone") {
+        rustls_provider::install_default();
+        return crate::test_phone::main(&args[1..]);
+    }
+    // Arguments are a subcommand, a folder or file, or a `river-pilot:` link;
+    // anything else is refused here, never handed to a running window.
+    let launch = river_pilot_core::app::launch(&args, std::env::current_dir().ok().as_deref());
+    #[cfg(windows)]
+    {
+        let should_attach = match &launch {
+            Launch::Help | Launch::Refused(_) => true,
+            Launch::Daemon(daemon_args) => !matches!(
+                daemon_args.first().map(String::as_str),
+                Some("run" | "link" | "attach" | "supervise")
+            ),
+            Launch::Window { .. } => false,
+        };
+        if should_attach {
+            use windows_sys::Win32::{
+                Foundation::INVALID_HANDLE_VALUE,
+                System::Console::{
+                    ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
+                    STD_OUTPUT_HANDLE,
+                },
+            };
+            // Only attach to a parent terminal console when stdout/stderr are
+            // not already redirected to valid pipe/file handles, and never for
+            // long-lived background daemon or JSON-RPC stdio commands.
+            let has_valid_handle = |kind: u32| -> bool {
+                // SAFETY: querying standard handle returns null / INVALID_HANDLE_VALUE or valid handle.
+                let h = unsafe { GetStdHandle(kind) };
+                !h.is_null() && h != INVALID_HANDLE_VALUE
+            };
+            if !(has_valid_handle(STD_OUTPUT_HANDLE) && has_valid_handle(STD_ERROR_HANDLE)) {
+                // SAFETY: safe Win32 call; fails harmlessly if there is no parent console.
+                unsafe {
+                    let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+                }
+            }
+        }
+    }
+    match &launch {
+        Launch::Help => {
+            print!("{}", river_pilot_core::app::USAGE);
+            return std::process::ExitCode::SUCCESS;
+        }
+        Launch::Refused(message) => {
+            eprintln!("river-pilot: {message}\n\n{}", river_pilot_core::app::USAGE);
+            return std::process::ExitCode::from(2);
+        }
+        Launch::Daemon(_) | Launch::Window { .. } => {}
+    }
+    let bundle = std::env::current_exe()
+        .ok()
+        .and_then(|executable| river_pilot_installer::bundle_of(&executable).ok());
+    let context = make_context();
+    // SAFETY: nothing has started a thread yet, so no other thread can read
+    // the environment while it changes.
+    let resolved = unsafe {
+        match dev_env(&context.config().identifier) {
+            Some(value) => std::env::set_var(river_pilot_core::config::DEV_BUILD, value),
+            None => std::env::remove_var(river_pilot_core::config::DEV_BUILD),
+        }
+        resolve_and_apply_instance(
+            context.config().product_name.as_deref(),
+            bundle.as_deref(),
+            matches!(launch, Launch::Daemon(_)),
+        )
+    };
+    crate::hub::set_auto_isolated_profile(resolved.auto_profile_home.is_some());
+    // `river-pilot cli …` becomes `river-pilot daemon cli …` itself, the process every
+    // scan for running windows passes over (the installer's before an
+    // update, the dev launchers'), rather than one that reads as a window.
+    #[cfg(unix)]
+    if args.first().map(String::as_str) == Some("cli")
+        && let Ok(executable) = std::env::current_exe()
+    {
+        use std::os::unix::process::CommandExt;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "exec: `river-pilot cli` replaces this process with `river-pilot daemon cli`, its own binary"
+        )]
+        let error = std::process::Command::new(executable)
+            .arg("daemon")
+            .args(&args)
+            .exec();
+        // Only a failed exec returns: the CLI runs here instead.
+        eprintln!(
+            "river-pilot: running `river-pilot daemon cli` in place of `river-pilot cli`: {error}"
+        );
+    }
+    if let Some(notice) = crate::retired_shared_profiles::retired_launch_notice(bundle.as_deref()) {
+        eprintln!("{notice}");
+        return std::process::ExitCode::FAILURE;
+    }
+    let started = std::time::Instant::now();
+    rustls_provider::install_default();
+    logger(matches!(launch, Launch::Daemon(_))).init();
+    if let Some(instance) = &resolved.instance {
+        if matches!(launch, Launch::Daemon(_)) {
+            debug!(
+                instance_name = %instance.display_name,
+                instance_id = %instance.id,
+                instance_home = ?std::env::var_os(river_pilot_core::instance::INSTANCE_HOME_ENV),
+                "running daemon subcommand for isolated renamed side-by-side instance"
+            );
+        } else {
+            info!(
+                instance_name = %instance.display_name,
+                instance_id = %instance.id,
+                instance_home = ?std::env::var_os(river_pilot_core::instance::INSTANCE_HOME_ENV),
+                "running as isolated renamed side-by-side instance"
+            );
+        }
+    }
+    let (launch_path, link) = match launch {
+        Launch::Daemon(args) => {
+            return match crate::daemon::main(&args) {
+                Ok(()) => crate::daemon::exit_code(),
+                Err(error) => {
+                    eprintln!("river-pilot daemon: {error:#}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+        Launch::Window { project, link } => (project, link),
+        Launch::Help | Launch::Refused(_) => unreachable!("answered above"),
+    };
+    // A link Linux launched River Pilot with waits for the window, as one that
+    // arrives while it loads.
+    if let Some(link) = link {
+        crate::links::remember(&link);
+    }
+    let builder = tauri::Builder::default()
+        .manage(crate::browser::Pages::default())
+        .manage(crate::page_preview::PagePreviews::default())
+        .register_asynchronous_uri_scheme_protocol(
+            crate::page_preview::scheme(),
+            crate::page_preview::protocol,
+        );
+    #[cfg(target_os = "macos")]
+    let builder = builder.activate_ignoring_other_apps(!river_pilot_core::agent::hands_off());
+    let builder = if resolved.explicit_profile_opt_out || river_pilot_core::agent::test_mode() {
+        builder
+    } else if let Some(profile_home) = resolved.auto_profile_home.clone() {
+        let socket = river_pilot_daemon::dirs::single_instance_socket(&profile_home);
+        let lock = profile_home.join("state/window.lock");
+        builder.plugin(crate::single_instance::init(
+            socket,
+            lock,
+            handle_second_instance,
+        ))
+    } else if resolved.instance.is_some() {
+        builder
+    } else {
+        builder.plugin(tauri_plugin_single_instance::init(handle_second_instance))
+    };
+    // The plugins are the window's: their scripts run in it, not in a browser tab's page.
+    let mut window_scripts = crate::browser::WindowScripts::default();
+    let builder = if river_pilot_core::agent::hands_off() {
+        builder
+    } else {
+        builder
+            .plugin(window_scripts.keep(tauri_plugin_clipboard_manager::init()))
+            .plugin(window_scripts.keep(tauri_plugin_dialog::init()))
+            .plugin(window_scripts.keep(tauri_plugin_opener::init()))
+            .plugin(window_scripts.keep(tauri_plugin_notification::init()))
+    };
+    #[cfg(feature = "desktop-test")]
+    let builder = builder
+        .plugin(tauri_plugin_wdio::init())
+        .plugin(tauri_plugin_wdio_webdriver::init());
+    let instance_for_setup = resolved.instance.clone();
+    let window_profile_home_for_setup = resolved.window_profile_home.clone();
+    let default_product_name_for_setup = resolved.default_product_name.clone();
+    let app = builder
+        .setup(move |app| {
+            app.manage(crate::update::record_launch());
+            crate::window_events::start(app.handle());
+            if instance_for_setup.is_some() {
+                let signal_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let Ok(mut stops) = river_pilot_harness::stop_signal::listen() else {
+                        return;
+                    };
+                    if stops.next().await.is_ok() {
+                        info!("received stop signal on renamed instance; shutting down isolated daemon");
+                        crate::simulator::quitting(&signal_app).await;
+                        shutdown_isolated_daemon(&signal_app).await;
+                        signal_app.exit(0);
+                    }
+                });
+            }
+            let result: Result<()> = (|| {
+            if std::env::var_os("RIVER_PILOT_CLI").is_none() {
+                river_pilot_harness::environment::enable_login_shell();
+            }
+            let root = match std::env::var_os("RIVER_PILOT_HOME") {
+                Some(path) if !path.is_empty() => PathBuf::from(path).join("data"),
+                _ => match std::env::var_os("RIVER_PILOT_DATA_DIR") {
+                    Some(path) if !path.is_empty() => PathBuf::from(path),
+                    _ => match std::env::var_os(river_pilot_core::instance::INSTANCE_HOME_ENV)
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| window_profile_home_for_setup.clone())
+                    {
+                        Some(path) => path.join("data"),
+                        None => match std::env::var_os("XDG_DATA_HOME") {
+                            Some(path) => PathBuf::from(path)
+                                .join(river_pilot_core::config::folder(river_pilot_core::config::dev_build())),
+                            None => app.path().app_data_dir()?,
+                        },
+                    },
+                },
+            };
+            fs_err::create_dir_all(&root)
+                .with_context(|| format!("Creating River Pilot data directory {}", root.display()))?;
+            let isolated_browser_dir = if instance_for_setup.is_some()
+                || std::env::var_os("RIVER_PILOT_HOME").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("RIVER_PILOT_DATA_DIR").is_some_and(|v| !v.is_empty())
+                || std::env::var_os(river_pilot_core::instance::INSTANCE_HOME_ENV)
+                    .is_some_and(|v| !v.is_empty())
+            {
+                Some(root.join("browser-webview"))
+            } else {
+                None
+            };
+            app.state::<crate::browser::Pages>().configure(
+                isolated_browser_dir,
+                instance_for_setup
+                    .as_ref()
+                    .map(|instance| instance.id.clone()),
+            );
+            let app_display_name = instance_for_setup
+                .as_ref()
+                .map(|instance| instance.display_name.as_str())
+                .unwrap_or(&default_product_name_for_setup);
+            menu(app, app_display_name)?;
+            let background = river_pilot_core::agent::hands_off();
+            let mut window = window_scripts.add(
+                tauri::WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?
+                    .focused(!background)
+                    .focusable(!background)
+                    .always_on_bottom(background)
+                    .data_directory(root.join("webview"))
+                    .on_navigation(crate::page_preview::allow_main_navigation),
+            );
+            if let Some(instance) = &instance_for_setup {
+                window = window.title(&instance.display_name);
+            }
+            app.manage(AppNotices::default());
+            #[cfg(target_os = "macos")]
+            let window = {
+                let store = match &instance_for_setup {
+                    Some(instance) => {
+                        let id = river_pilot_core::instance::webview_store_uuid(&instance.id);
+                        info!(
+                            instance = %instance.id,
+                            webview_store = %id,
+                            "using deterministic isolated WKWebsiteDataStore for renamed instance"
+                        );
+                        Some(id)
+                    }
+                    None => {
+                        let path = root.join("webview-id");
+                        crate::startup::webview_id(&path)
+                            .inspect_err(|error| {
+                                error!(error = %format!("{error:#}"), "webview storage unavailable; using temporary web storage");
+                                let (bad, reason) = river_pilot_core::errors::diagnose(&path);
+                                app_notice(
+                                    app.handle(),
+                                    "River Pilot could not keep this window's storage",
+                                    &format!(
+                                        "{} {reason}. River Pilot uses temporary storage instead, so the window forgets its layout and drafts when it closes. Fix or move it, then restart River Pilot; the details are in the log.",
+                                        bad.display()
+                                    ),
+                                );
+                            })
+                            .ok()
+                    }
+                };
+                let config = crate::startup::webview_configuration(store)?;
+                if let Err(error) = crate::page_preview::install_macos(&config, app.handle().clone())
+                {
+                    error!(error = %format!("{error:#}"), "HTML preview links and selection quote unavailable");
+                }
+                window.with_webview_configuration(config)
+            };
+            let compose = Arc::new(
+                river_pilot_core::compose::Compose::open(&root)
+                    .context("Opening the composer drafts and outbox")?,
+            );
+            app.manage(compose.clone());
+            crate::compose::start(app.handle(), compose);
+            app.manage(ReloadAsks::default());
+            app.manage(StartupWindow {
+                ready: Mutex::new(false),
+                loaded: Mutex::new(false),
+                started,
+                launch_path: Mutex::new(launch_path),
+                initialized: tokio::sync::OnceCell::new(),
+            });
+            let window = window.build()?;
+            #[cfg(target_os = "macos")]
+            crate::startup::swipe_between_pages(&window)?;
+            #[cfg(target_os = "macos")]
+            if let Err(error) = crate::startup::suppress_writing_tools_affordance(&window) {
+                error!(
+                    error = %format!("{error:#}"),
+                    "macOS Writing Tools affordance suppression unavailable"
+                );
+            }
+            #[cfg(target_os = "linux")]
+            if let Err(error) = crate::pinch::forward(&window) {
+                error!(error = %format!("{error:#}"), "touchpad pinches magnify the window");
+            }
+            #[cfg(target_os = "linux")]
+            if let Err(error) = crate::page_preview::install_linux(&window) {
+                error!(error = %format!("{error:#}"), "HTML preview links and selection quote unavailable");
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Err(error) = crate::frame_keys::forward(&window) {
+                error!(error = %format!("{error:#}"), "keys pressed in a preview go unheard");
+            }
+            #[cfg(target_os = "macos")]
+            crate::window_fit::install(&window)?;
+            #[cfg(target_os = "macos")]
+            if river_pilot_core::agent::test_mode() {
+                crate::startup::render_while_occluded(&window)?;
+                crate::startup::prevent_app_nap(c"River Pilot desktop test run", true);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = window;
+            let startup_window = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                let handle = startup_window.clone();
+                if let Err(error) = startup_window.run_on_main_thread(move || {
+                    let startup = handle.state::<StartupWindow>();
+                    if !*startup.ready.lock() && handle.try_state::<StartupFailed>().is_none() {
+                        startup_failed(&handle, "The interface did not finish loading within 15 seconds. Check the application logs for frontend or connection errors.".to_owned());
+                    }
+                }) {
+                    error!(%error, "checking startup window deadline");
+                }
+            });
+            Ok(())
+            })();
+            if let Err(error) = result {
+                startup_failed(app.handle(), format!("{error:#}"));
+            }
+            Ok(())
+        })
+        .invoke_handler({
+            let commands: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> =
+                Box::new(tauri::generate_handler![
+            snapshot,
+            rows,
+            views,
+            tail_from,
+            transcript_page,
+            suggest_next_message,
+            next_message_debug,
+            set_next_message_prefetch,
+            pull,
+            frontend_ready,
+            take_notification_target,
+            app_notices,
+            crate::links::take_link,
+            #[cfg(feature = "desktop-test")]
+            crate::links::test_open_link,
+            #[cfg(all(target_os = "linux", feature = "desktop-test"))]
+            crate::pinch::test_gdk_input,
+            frontend_loaded,
+            startup_migration,
+            startup_daemon_starting,
+            daemon_waiting,
+            ensure_daemon,
+            history_state,
+            history_retry,
+            initialize,
+            act,
+            workflow,
+            backend,
+            list_workspace_files,
+            read_document,
+            read_image,
+            preview_document,
+            classify_path,
+            file_remote_url,
+            path_hash,
+            cancel_path_hash,
+            open_external_file,
+            open_image_file,
+            write_document,
+            rename_document,
+            watch_document,
+            unwatch_document,
+            save_attachment,
+            open_attachment,
+            save_attachment_as,
+            copy_image,
+            save_file,
+            open_config,
+            attach_resumed,
+            attach_badge,
+            reload_heard,
+            reload_save_failed,
+            attach_sync_progress,
+            reconnect_now,
+            retired_shared_profiles,
+            set_menu_keys,
+            set_thread_menu,
+            crate::platform::installed_font_families,
+            crate::browser::browser_show,
+            crate::browser::browser_hide,
+            crate::browser::browser_snapshot,
+            crate::browser::browser_navigate,
+            crate::browser::browser_step,
+            crate::browser::browser_close,
+            crate::browser::browser_open_external,
+            crate::page_preview::page_preview_open,
+            crate::page_preview::page_preview_close,
+            crate::themes::user_themes,
+            crate::themes::open_themes_folder,
+            crate::dock_icon::set_dock_icon,
+            crate::licenses::third_party_notices,
+            crate::window_fit::window_fit,
+            crate::window_fit::set_edge_to_edge_full_screen,
+            crate::compose::compose_load,
+            crate::compose::compose_save_draft,
+            crate::compose::compose_send,
+            crate::compose::compose_answer,
+            crate::compose::compose_dismiss_answer,
+            crate::compose::compose_retry,
+            crate::compose::compose_dismiss,
+            crate::compose::compose_discard_draft,
+            crate::simulator::simulator_available,
+            crate::simulator::simulator_devices,
+            crate::simulator::simulator_boot,
+            crate::simulator::simulator_shutdown,
+            crate::simulator::simulator_detach,
+            crate::simulator::simulator_is_local_daemon,
+            crate::simulator::simulator_consent_state,
+            crate::simulator::simulator_set_consent,
+            crate::simulator::simulator_set_agent_enabled,
+            crate::simulator::simulator_set_isolation,
+            crate::simulator::simulator_set_device_shared,
+            crate::simulator::simulator_owners,
+            crate::simulator::simulator_release_thread,
+            crate::simulator::simulator_claim_thread,
+            crate::simulator::simulator_open,
+            crate::simulator::simulator_connect_input,
+            crate::simulator::simulator_close,
+            crate::simulator::simulator_input,
+            crate::simulator::simulator_rotate,
+            crate::simulator::simulator_fold,
+            crate::simulator::simulator_save_screenshot,
+            crate::compose::compose_clear,
+            crate::compose::compose_seal,
+            crate::compose::compose_unseal,
+            update_status,
+            launch_committed,
+            vendor_sign_ins,
+            extension_metadata,
+            #[cfg(river_pilot_chatgpt_sign_in)]
+            chatgpt_status,
+            #[cfg(river_pilot_chatgpt_sign_in)]
+            chatgpt_begin,
+            #[cfg(river_pilot_chatgpt_sign_in)]
+            chatgpt_cancel,
+            #[cfg(river_pilot_chatgpt_sign_in)]
+            chatgpt_sign_out,
+            #[cfg(river_pilot_chatgpt_sign_in)]
+            chatgpt_retry,
+            sign_in_status,
+            sign_in_begin,
+            sign_in_code_begin,
+            sign_in_code_finish,
+            sign_in_cancel,
+            sign_in_sign_out,
+            check_update,
+            go_back_update,
+            cancel_go_back,
+            set_update_channel,
+            install_update,
+            restart_drain,
+            restart_turns,
+            release_restart,
+            quit
+                ]);
+            // A browser tab's page is anyone's code. Tauri already refuses a remote origin
+            // every command no capability names for it; this refuses the page's window
+            // whatever address it shows, the dev server's and `tauri.localhost` included.
+            move |invoke| {
+                if crate::browser::is_page(invoke.message.webview().label()) {
+                    invoke
+                        .resolver
+                        .reject("a browser tab's page cannot call River Pilot");
+                    return true;
+                }
+                commands(invoke)
+            }
+        })
+        .on_window_event(|window, event| match event {
+            _ if window.app_handle().try_state::<StartupFailed>().is_some() => {},
+            // A browser tab's page is a window of its own, which is not the app's window.
+            _ if crate::browser::is_page(window.label()) => {},
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                // A hidden window must not keep the menu bar and Dock hidden.
+                #[cfg(target_os = "macos")]
+                if let Some(window) = window.app_handle().get_webview_window(window.label()) {
+                    crate::window_fit::leave_edge_to_edge(&window);
+                }
+                if let Err(err) = window.hide() {
+                    error!(%err,"hiding window");
+                }
+            }
+            #[cfg(target_os = "macos")]
+            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                if let Some(window) = window.app_handle().get_webview_window(window.label()) {
+                    crate::window_fit::fit_window_corners(&window);
+                }
+            }
+            tauri::WindowEvent::Focused(focused) => {
+                crate::window_events::focused(window.app_handle(), *focused);
+                if let Some(hub) = window.app_handle().try_state::<Hub>() {
+                    hub.0.focused(*focused);
+                }
+            }
+            _ => {}
+        })
+        .build(context);
+    let app = match app {
+        Ok(app) => app,
+        Err(error) => {
+            error!(%error, "River Pilot failed to initialize");
+            eprintln!("River Pilot failed to initialize: {error}");
+            std::process::exit(1);
+        }
+    };
+    // Before the launch finishes, so a click that launched River Pilot is seen.
+    // The plugin attributes a development build's alerts to Terminal, so
+    // only a bundled build opens their targets.
+    #[cfg(target_os = "macos")]
+    if !river_pilot_core::agent::hands_off()
+        && !tauri::is_dev()
+        && let Some(mtm) = objc2::MainThreadMarker::new()
+    {
+        let handle = app.handle().clone();
+        crate::notifications::install(mtm, move |target| {
+            open_notification(&handle, &target);
+        });
+    }
+    #[cfg(target_os = "macos")]
+    let app = {
+        let mut app = app;
+        if river_pilot_core::agent::hands_off() {
+            // WebKit activates on creation even when the window is not focusable.
+            app.set_activation_policy(tauri::ActivationPolicy::Prohibited);
+        }
+        app
+    };
+    app.run(|handle, event| {
+        if handle.try_state::<StartupFailed>().is_some() {
+            if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+                crate::hub::stop_owned_daemon();
+                crate::single_instance::destroy(handle);
+                std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = event {
+            focus(handle);
+        }
+        // A `river-pilot://` link, which macOS sends the running app (or the one it
+        // launched for the link) as an Apple Event.
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls } = &event {
+            for link in crate::links::river_pilot_links(urls.iter().map(tauri::Url::as_str)) {
+                crate::links::open(handle, link);
+            }
+        }
+        if matches!(event, tauri::RunEvent::Exit) {
+            if crate::hub::owns_isolated_daemon() {
+                if let Some(hub) = handle.try_state::<Hub>() {
+                    hub.0.stop();
+                }
+                crate::hub::stop_owned_daemon();
+            }
+            crate::single_instance::destroy(handle);
+            return;
+        }
+        let Some(hub) = handle.try_state::<Hub>() else {
+            return;
+        };
+        if matches!(event, tauri::RunEvent::Resumed) {
+            hub.0.reconnect_now();
+        }
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event
+            && code.is_none()
+            && *handle.state::<StartupWindow>().loaded.lock()
+        {
+            api.prevent_exit();
+            let _ = handle.emit("river-pilot-quit", ());
+        }
+    });
+    std::process::ExitCode::SUCCESS
+}
+
+/// Saved profiles left on disk by the retired separate shared-client window,
+/// so Settings → Connections → Hosts can guide users who had them.
+#[tauri::command]
+async fn retired_shared_profiles() -> Vec<crate::retired_shared_profiles::RetiredSharedProfile> {
+    tauri::async_runtime::spawn_blocking(crate::retired_shared_profiles::list)
+        .await
+        .unwrap_or_default()
+}
+
+async fn open_launch_project(app: &tauri::AppHandle, path: &Path) {
+    let result = app
+        .state::<Hub>()
+        .0
+        .request(Request::Backend {
+            method: "open_project".to_owned(),
+            params: json!({"path": path}),
+        })
+        .await;
+    if let Err(error) = result {
+        error!(path = %path.display(), error = %format!("{error:#}"), "opening the launch project");
+    }
+}
+
+pub(crate) fn focus(app: &tauri::AppHandle) {
+    if app.try_state::<StartupFailed>().is_some()
+        || !app
+            .try_state::<StartupWindow>()
+            .is_some_and(|startup| *startup.ready.lock())
+    {
+        return;
+    }
+    if river_pilot_core::agent::hands_off() {
+        error!("refusing to take focus: this instance runs hands-off (test or background)");
+        return;
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+/// What the last clicked notification is about, until the window takes it:
+/// a click can arrive before the window loads, or launch River Pilot.
+static CLICKED: Mutex<Option<NotificationTarget>> = Mutex::new(None);
+
+/// Shows the window and tells it a notification was clicked; the window
+/// takes the target with `take_notification_target` once it can open it.
+#[cfg(any(target_os = "macos", feature = "desktop-test"))]
+pub(crate) fn open_notification(app: &tauri::AppHandle, target: &str) {
+    if !remember_notification(target) {
+        return;
+    }
+    focus(app);
+    if let Err(error) = app.emit("river-pilot-open-notification", ()) {
+        error!(%error, "announcing a clicked notification");
+    }
+}
+
+/// Keeps a clicked notification's target for the window to take; false
+/// when it does not decode.
+#[cfg(any(target_os = "macos", feature = "desktop-test"))]
+pub(crate) fn remember_notification(target: &str) -> bool {
+    match serde_json::from_str(target) {
+        Ok(target) => {
+            *CLICKED.lock() = Some(target);
+            true
+        }
+        Err(error) => {
+            error!(%error, "decoding a notification target");
+            false
+        }
+    }
+}
+
+/// Needs-you cards the app itself raised, for the window to show until
+/// dismissed: what it reads when it loads (`app_notices`), and after that
+/// what it hears (`river-pilot-app-notice`).
+#[derive(Default)]
+pub(crate) struct AppNotices(Mutex<Vec<Value>>);
+
+/// Raises a Needs-you card the app holds: `text` says what to do, never the error.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn app_notice(app: &tauri::AppHandle, title: &str, text: &str) {
+    let notice = json!({ "title": title, "text": text });
+    if let Some(held) = app.try_state::<AppNotices>() {
+        held.0.lock().push(notice.clone());
+    }
+    if let Err(error) = app.emit("river-pilot-app-notice", notice) {
+        error!(
+            error = format!("{error:#}"),
+            "telling the window of a notice"
+        );
+    }
+}
+
+/// The cards the app raised before the window was listening.
+#[tauri::command]
+fn app_notices(held: tauri::State<'_, AppNotices>) -> Vec<Value> {
+    held.0.lock().clone()
+}
+
+#[tauri::command]
+fn take_notification_target() -> Option<NotificationTarget> {
+    CLICKED.lock().take()
+}
+
+/// Native menu items whose accelerators follow `keybindings.toml`.
+struct MenuKeys(Vec<(&'static str, MenuItem<tauri::Wry>)>);
+
+/// Takes the bindings `keybindings.toml` sets, for the menu's accelerators
+/// and for the keys pressed in a preview the window hears (`frame_keys`).
+#[tauri::command]
+fn set_menu_keys(
+    app: tauri::AppHandle,
+    bindings: BTreeMap<String, Vec<String>>,
+) -> Result<(), String> {
+    crate::frame_keys::bind(&bindings);
+    let Some(items) = app.try_state::<MenuKeys>() else {
+        return Ok(());
+    };
+    let errors: Vec<String> = items
+        .0
+        .iter()
+        .filter_map(|(action, item)| {
+            let accelerator = bindings.get(*action).and_then(|keys| {
+                keys.iter()
+                    .find_map(|chord| keybindings::accelerator(chord))
+            });
+            item.set_accelerator(accelerator.as_deref())
+                .err()
+                .map(|error| format!("Setting the {action} menu shortcut: {error:#}"))
+        })
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
+}
+
+/// The Thread menu of the menu bar, which the window fills for the thread on
+/// screen.
+struct ThreadMenu(Submenu<tauri::Wry>);
+
+/// One action of the Thread menu, as the window's thread menu lists it.
+#[derive(serde::Deserialize)]
+struct ThreadMenuItem {
+    id: String,
+    label: String,
+    enabled: bool,
+    group: String,
+}
+
+/// The id of a Thread menu item is this and the window's id for the action.
+const THREAD_ITEM: &str = "thread:";
+/// The id of a View or Go item is this and the shortcut action it runs.
+const KEY_ITEM: &str = "key:";
+/// The id of a Go item that opens a view is this and the view's action.
+const VIEW_ITEM: &str = "view:";
+/// The id of a dev-only Debug menu item is this and its debug action.
+const DEBUG_ITEM: &str = "debug:";
+
+/// Replaces the Thread menu's items with the actions the window lists for the
+/// thread on screen, a separator between groups. The menu is disabled while
+/// no thread is on screen.
+#[tauri::command]
+fn set_thread_menu(app: tauri::AppHandle, items: Vec<ThreadMenuItem>) -> Result<(), String> {
+    let Some(menu) = app.try_state::<ThreadMenu>() else {
+        return Ok(());
+    };
+    fill_thread_menu(&app, &menu.0, &items)
+        .map_err(|error| format!("Setting the Thread menu: {error:#}"))
+}
+
+fn fill_thread_menu(
+    app: &tauri::AppHandle,
+    menu: &Submenu<tauri::Wry>,
+    items: &[ThreadMenuItem],
+) -> Result<()> {
+    while menu.remove_at(0)?.is_some() {}
+    let mut group = None;
+    for item in items {
+        if group.is_some_and(|previous| previous != &item.group) {
+            menu.append(&PredefinedMenuItem::separator(app)?)?;
+        }
+        group = Some(&item.group);
+        menu.append(
+            &MenuItemBuilder::with_id(format!("{THREAD_ITEM}{}", item.id), &item.label)
+                .enabled(item.enabled)
+                .build(app)?,
+        )?;
+    }
+    menu.set_enabled(!items.is_empty())?;
+    Ok(())
+}
+
+fn menu(app: &tauri::App, app_display_name: &str) -> Result<()> {
+    let mut keyed = Vec::new();
+    let mut item = |id: &str, text: &str, action: &'static str| -> Result<MenuItem<tauri::Wry>> {
+        let mut builder = MenuItemBuilder::with_id(id, text);
+        if let Some(accelerator) = keybindings::ACTIONS[action]
+            .keys
+            .iter()
+            .find_map(|chord| keybindings::accelerator(chord))
+        {
+            builder = builder.accelerator(accelerator);
+        }
+        let item = builder.build(app)?;
+        keyed.push((action, item.clone()));
+        Ok(item)
+    };
+    let settings = item("settings", "Settings…", "settings")?;
+    let refresh_thread = item(
+        "refresh-thread",
+        "Refresh Thread and Connection",
+        "refresh_thread",
+    )?;
+    let refresh_all = item("refresh-all", "Refresh Everything", "refresh_all")?;
+    let stop_all = item("stop-all", "Stop All Threads…", "stop_all")?;
+    let open = item("open", "Open File…", "open_file")?;
+    let quick_open = item("quick-open", "Quick Open…", "quick_open")?;
+    let save = item("save", "Save", "save")?;
+    let close = item("close", "Close Tab", "close_tab")?;
+    app.manage(MenuKeys(keyed));
+    let updates = MenuItemBuilder::with_id("check-update", "Check for Updates…").build(app)?;
+    let resume_all = MenuItemBuilder::with_id("resume-all", "Resume Stopped Threads").build(app)?;
+    let reload_window = MenuItemBuilder::with_id("reload-window", "Reload Window").build(app)?;
+    let application = SubmenuBuilder::new(app, app_display_name)
+        .about(Some(AboutMetadata {
+            name: Some(app_display_name.to_owned()),
+            version: Some(crate::update::installed_build(app.handle())?),
+            ..Default::default()
+        }))
+        .separator()
+        .item(&settings)
+        .item(&updates)
+        .separator()
+        .item(&refresh_thread)
+        .item(&refresh_all)
+        .item(&reload_window)
+        .separator()
+        .item(&stop_all)
+        .item(&resume_all)
+        .separator()
+        .services()
+        .separator()
+        .hide()
+        .hide_others()
+        .show_all()
+        .separator()
+        .quit()
+        .build()?;
+    let new_thread = MenuItemBuilder::with_id("new-thread", "New Thread").build(app)?;
+    let new_thread_dialog =
+        MenuItemBuilder::with_id("new-thread-dialog", "New Thread with Options…").build(app)?;
+    let import_sessions =
+        MenuItemBuilder::with_id("import-sessions", "Import Sessions…").build(app)?;
+    let file = SubmenuBuilder::new(app, "File")
+        .item(&new_thread)
+        .item(&new_thread_dialog)
+        .item(&import_sessions)
+        .separator()
+        .item(&open)
+        .item(&quick_open)
+        .separator()
+        .item(&save)
+        .item(&close)
+        .build()?;
+    let edit = SubmenuBuilder::new(app, "Edit")
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .build()?;
+    // The window reads these shortcuts itself, so their items carry no
+    // accelerator: a key reaches one handler, as it did before the items.
+    let sends = |prefix: &str, action: &str, text: &str| {
+        debug_assert!(keybindings::ACTIONS.contains_key(action));
+        MenuItemBuilder::with_id(format!("{prefix}{action}"), text).build(app)
+    };
+    let key = |action, text| sends(KEY_ITEM, action, text);
+    let opens = |action, text| sends(VIEW_ITEM, action, text);
+    let view = SubmenuBuilder::new(app, "View")
+        .item(&key("toggle_sidebar", "Toggle Thread List")?)
+        .item(&key("toggle_record", "Toggle Record Pane")?)
+        .item(&key("toggle_mirror", "Mirror Layout")?)
+        .separator()
+        .item(&key("toggle_split", "Split View")?)
+        .item(&key("focus_left_pane", "Focus Left Pane")?)
+        .item(&key("focus_right_pane", "Focus Right Pane")?)
+        .item(&key("close_pane", "Close Focused Pane")?)
+        .item(&key("swap_panes", "Swap Sides")?)
+        .separator()
+        .item(&key("zoom_in", "Zoom In")?)
+        .item(&key("zoom_out", "Zoom Out")?)
+        .item(&key("zoom_reset", "Reset Zoom")?)
+        .build()?;
+    let thread = SubmenuBuilder::new(app, "Thread").enabled(false).build()?;
+    app.manage(ThreadMenu(thread.clone()));
+    let go = SubmenuBuilder::new(app, "Go")
+        .item(&key("navigate_back", "Back")?)
+        .item(&key("navigate_forward", "Forward")?)
+        .separator()
+        .item(&key("open_search", "Search Threads")?)
+        .item(&key("focus_composer", "Focus Composer")?)
+        .separator()
+        .item(&opens("open_needs", "Status Board")?)
+        .item(&opens("open_work_log", "Work Log")?)
+        .item(&opens("open_prs", "Pull Requests")?)
+        .item(&opens("open_plans", "Plans")?)
+        .item(&opens("open_daily", "Daily")?)
+        .item(&opens("open_analytics", "Analytics")?)
+        .item(&opens("open_simulator", "Simulator")?)
+        .item(&opens("open_memory", "Memory")?)
+        .separator()
+        .item(&opens("open_instructions", "Instructions")?)
+        .item(&opens("open_scratchpad", "Scratchpad")?)
+        .build()?;
+    let all_work = MenuItemBuilder::with_id("all-work", "All Work").build(app)?;
+    let window = SubmenuBuilder::new(app, "Window")
+        .item(&all_work)
+        .separator()
+        .minimize()
+        .maximize()
+        .build()?;
+    let dev_build = is_dev_build(app.handle());
+    let debug = if dev_build {
+        let next_message = MenuItemBuilder::with_id(
+            format!("{DEBUG_ITEM}next-message"),
+            "Next-Message Suggestions…",
+        )
+        .build(app)?;
+        let inline_status = MenuItemBuilder::with_id(
+            format!("{DEBUG_ITEM}toggle-inline-tab-status"),
+            "Toggle Inline Tab Status",
+        )
+        .build(app)?;
+        Some(
+            SubmenuBuilder::new(app, "Debug")
+                .item(&next_message)
+                .item(&inline_status)
+                .build()?,
+        )
+    } else {
+        None
+    };
+    // macOS puts its search of every menu item in the Help menu.
+    #[cfg(target_os = "macos")]
+    let help = SubmenuBuilder::new(app, "Help").build()?;
+    let mut builder =
+        MenuBuilder::new(app).items(&[&application, &file, &edit, &view, &thread, &go, &window]);
+    if let Some(debug) = &debug {
+        builder = builder.item(debug);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.item(&help);
+    }
+    app.set_menu(builder.build()?)?;
+    #[cfg(target_os = "macos")]
+    help.set_as_help_menu_for_nsapp()?;
+    app.on_menu_event(|app, event| match event.id().as_ref() {
+        "settings" => {
+            let _ = app.emit("river-pilot-open-settings", ());
+        }
+        "check-update" => {
+            let _ = app.emit("river-pilot-check-update", ());
+        }
+        action @ ("refresh-thread" | "refresh-all") => {
+            if let Err(error) = app.emit("river-pilot-refresh", action) {
+                error!(%error, action, "emitting refresh menu action");
+            }
+        }
+        "reload-window" => ask_window_to_reload(app),
+        action @ ("stop-all" | "resume-all") => {
+            if let Err(error) = app.emit("river-pilot-stop-all", action) {
+                error!(%error, action, "emitting stop-all menu action");
+            }
+        }
+        "all-work" => {
+            if let Err(error) = app.emit("river-pilot-all-work", ()) {
+                error!(%error, "emitting All Work menu action");
+            }
+        }
+        action @ ("new-thread" | "new-thread-dialog" | "import-sessions" | "open"
+        | "quick-open" | "save" | "close") => {
+            if let Err(error) = app.emit("river-pilot-file-action", action) {
+                error!(%error, action, "emitting File menu action");
+            }
+        }
+        id => {
+            let (event, payload) = if let Some(action) = id.strip_prefix(THREAD_ITEM) {
+                ("river-pilot-thread-action", action)
+            } else if let Some(action) = id.strip_prefix(KEY_ITEM) {
+                ("river-pilot-menu-action", action)
+            } else if let Some(action) = id.strip_prefix(VIEW_ITEM) {
+                ("river-pilot-file-action", action)
+            } else if let Some(action) = id.strip_prefix(DEBUG_ITEM) {
+                ("river-pilot-debug-action", action)
+            } else {
+                return;
+            };
+            if let Err(error) = app.emit(event, payload) {
+                error!(%error, event, payload, "emitting a menu action");
+            }
+        }
+    });
+    Ok(())
+}
+
+fn open_config_file() -> Result<()> {
+    let path = river_pilot_core::config::ensure_file()?;
+    tauri_plugin_opener::open_path(&path, None::<&str>)
+        .with_context(|| format!("opening {}", path.display()))
+}
+
+async fn handle(hub: &Hub, request: Request) -> Result<Value, String> {
+    hub.0
+        .request(request)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn snapshot(hub: tauri::State<'_, Hub>) -> Result<Value, String> {
+    let events = crate::hub::config_events();
+    let snapshot = handle(&hub, Request::Snapshot).await?;
+    crate::hub::follow_snapshot_config(&snapshot["config"], events);
+    Ok(snapshot)
+}
+
+/// The rows the interface holds, through the log's head.
+#[tauri::command]
+async fn rows(hub: tauri::State<'_, Hub>) -> Result<Value, String> {
+    handle(&hub, Request::Rows).await
+}
+
+/// What the interface derives with the daemon's logic: outstanding requests
+/// and the closable thread ids.
+#[tauri::command]
+async fn views(hub: tauri::State<'_, Hub>) -> Result<Value, String> {
+    handle(&hub, Request::Views).await
+}
+
+/// The interface holds rows through `after`; the log streams from there.
+#[tauri::command]
+fn tail_from(hub: tauri::State<'_, Hub>, after: i64, generation: String) {
+    hub.0.tail_from(Seq(after), generation);
+}
+
+#[tauri::command]
+async fn suggest_next_message(
+    hub: tauri::State<'_, Hub>,
+    thread_id: String,
+    reply_seq: i64,
+) -> Result<Option<String>, String> {
+    if !hub
+        .0
+        .supports(river_pilot_core::link::wire::SUGGEST_NEXT_MESSAGE)
+    {
+        return Ok(None);
+    }
+    // Let the owning host's eight-second inference budget expire first,
+    // including on a linked host: the window waits nine seconds. Confirmed by the maintainer, Nov 30, 2026.
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(9),
+        hub.0.request(Request::SuggestNextMessage {
+            thread_id,
+            reply_seq,
+        }),
+    )
+    .await;
+    Ok(result
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|value| value.as_str().map(str::to_owned)))
+}
+
+#[tauri::command]
+async fn next_message_debug(
+    app: tauri::AppHandle,
+    hub: tauri::State<'_, Hub>,
+    thread_id: Option<String>,
+    refresh: Option<bool>,
+) -> Result<Option<Value>, String> {
+    if !is_dev_build(&app)
+        || !hub
+            .0
+            .supports(river_pilot_core::link::wire::NEXT_MESSAGE_DEBUG)
+    {
+        return Ok(None);
+    }
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        hub.0.request(Request::NextMessageDebug {
+            thread_id,
+            refresh: refresh.unwrap_or(false),
+        }),
+    )
+    .await;
+    Ok(result.ok().and_then(Result::ok))
+}
+
+#[tauri::command]
+async fn set_next_message_prefetch(
+    hub: tauri::State<'_, Hub>,
+    enabled: bool,
+) -> Result<(), String> {
+    if !hub
+        .0
+        .supports(river_pilot_core::link::wire::NEXT_MESSAGE_PREFETCH)
+    {
+        return Ok(());
+    }
+    let _ = hub
+        .0
+        .request(Request::SetNextMessagePrefetch { enabled, seq: 0 })
+        .await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn transcript_page(
+    hub: tauri::State<'_, Hub>,
+    thread_id: String,
+    before: Option<i64>,
+) -> Result<Value, String> {
+    handle(&hub, Request::TranscriptPage { thread_id, before }).await
+}
+
+#[tauri::command]
+async fn pull(hub: tauri::State<'_, Hub>, call: String, args: Value) -> Result<Value, String> {
+    handle(
+        &hub,
+        Request::Pull {
+            call,
+            args,
+            bulk: false,
+        },
+    )
+    .await
+}
+
+/// Makes sure the session with the daemon is live (⌘R, `Reconnect now`):
+/// a live one is probed and kept, a dead one reconnects at once.
+#[tauri::command]
+fn reconnect_now(hub: tauri::State<'_, Hub>) {
+    hub.0.reconnect_now();
+}
+
+/// The interface's catch-up progress after a reconnect, shown in the
+/// status bar; `null` once it is in sync.
+#[tauri::command]
+fn attach_sync_progress(hub: tauri::State<'_, Hub>, progress: Option<Value>) {
+    hub.0.sync_progress(progress);
+}
+
+/// The vendor sign-ins this desktop has its own commands for
+/// (`RIVER_PILOT_PROVIDER_SIGNIN`), by the names that setting takes: the window
+/// offers one only where its host offers it too.
+#[tauri::command]
+fn vendor_sign_ins() -> Vec<&'static str> {
+    cfg!(river_pilot_chatgpt_sign_in)
+        .then_some("openai")
+        .into_iter()
+        .collect()
+}
+
+/// Active distribution flavor and registered pluggable extension module metadata.
+#[tauri::command]
+fn extension_metadata() -> river_pilot_core::modules::ExtensionMetadata {
+    river_pilot_core::modules::ui_metadata()
+}
+
+/// Asks the core holding this window's sign-ins (`sign_in_*`, `chatgpt_*`).
+async fn account_call(hub: &Hub, method: &str, params: Value) -> Result<Value, String> {
+    handle(
+        hub,
+        Request::Backend {
+            method: method.to_owned(),
+            params,
+        },
+    )
+    .await
+}
+
+/// Signs in the core's ChatGPT account. Attached, the daemon holds the
+/// sign-in and every token; this desktop opens the browser, receives its
+/// loopback callback, and passes the daemon only the one-time code.
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tauri::command]
+async fn chatgpt_status(hub: tauri::State<'_, Hub>) -> Result<Value, String> {
+    account_call(&hub, "chatgpt_status", json!({})).await
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tauri::command]
+async fn chatgpt_begin(app: tauri::AppHandle) -> Result<(), String> {
+    if river_pilot_core::agent::hands_off() {
+        return Err("Browser sign-in is unavailable in background mode.".to_owned());
+    }
+    let hub = app.state::<Hub>();
+    let url = account_call(&hub, "chatgpt_relay_begin", json!({})).await?;
+    let url = url
+        .as_str()
+        .ok_or("river-pilot-daemon returned no ChatGPT sign-in URL")?
+        .to_owned();
+    let delivery = app.clone();
+    let listening = CHATGPT_RELAY
+        .start(
+            &url,
+            SIGN_IN_RELAY_DEADLINE,
+            move |state, code| async move {
+                let hub = delivery.state::<Hub>();
+                let failure = match code {
+                    Ok(code) => account_call(
+                        &hub,
+                        "chatgpt_relay_finish",
+                        json!({"state": state, "code": code}),
+                    )
+                    .await
+                    .err(),
+                    Err(error) => Some(format!("{error:#}")),
+                };
+                if let Some(error) = failure {
+                    warn!(error, "relayed ChatGPT sign-in failed");
+                    let _ = account_call(
+                        &hub,
+                        "chatgpt_relay_fail",
+                        json!({"state": state, "error": error}),
+                    )
+                    .await;
+                }
+            },
+        )
+        .await;
+    if let Err(error) = listening {
+        let _ = account_call(&hub, "chatgpt_cancel", json!({})).await;
+        return Err(format!("{error:#}"));
+    }
+    if let Err(error) = river_pilot_core::link::serve::validate_open_url(&url) {
+        CHATGPT_RELAY.cancel().await;
+        let _ = account_call(&hub, "chatgpt_cancel", json!({})).await;
+        return Err(format!("Refused to open ChatGPT sign-in URL: {error:#}"));
+    }
+    if let Err(error) = tauri_plugin_opener::open_url(&url, None::<&str>) {
+        CHATGPT_RELAY.cancel().await;
+        let _ = account_call(&hub, "chatgpt_cancel", json!({})).await;
+        return Err(format!(
+            "Could not open the browser for ChatGPT sign-in: {error}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tauri::command]
+async fn chatgpt_cancel(hub: tauri::State<'_, Hub>) -> Result<(), String> {
+    CHATGPT_RELAY.cancel().await;
+    account_call(&hub, "chatgpt_cancel", json!({}))
+        .await
+        .map(|_| ())
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tauri::command]
+async fn chatgpt_sign_out(hub: tauri::State<'_, Hub>) -> Result<(), String> {
+    account_call(&hub, "chatgpt_sign_out", json!({}))
+        .await
+        .map(|_| ())
+}
+
+#[cfg(river_pilot_chatgpt_sign_in)]
+#[tauri::command]
+async fn chatgpt_retry(hub: tauri::State<'_, Hub>) -> Result<Value, String> {
+    account_call(&hub, "chatgpt_retry", json!({})).await
+}
+
+/// The status of the OAuth sign-in `account`, as the core holding it says.
+#[tauri::command]
+async fn sign_in_status(hub: tauri::State<'_, Hub>, account: String) -> Result<Value, String> {
+    account_call(&hub, "sign_in_status", json!({"account": account})).await
+}
+
+/// Signs in the OAuth account `account`. As for ChatGPT, the core holds the
+/// sign-in and every token; this desktop listens on a free loopback port,
+/// opens the browser, and passes the core only the code and issuer.
+#[tauri::command]
+async fn sign_in_begin(app: tauri::AppHandle, account: String) -> Result<(), String> {
+    if river_pilot_core::agent::hands_off() {
+        return Err("Browser sign-in is unavailable in background mode.".to_owned());
+    }
+    let hub = app.state::<Hub>();
+    let relay = SIGN_IN_RELAYS.get(&account);
+    let bound = relay
+        .bind("sign-in")
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let port = bound
+        .port()
+        .map_err(|error| format!("Could not listen for the sign-in: {error:#}"))?;
+    let url = account_call(
+        &hub,
+        "sign_in_relay_begin",
+        json!({"account": account, "port": port}),
+    )
+    .await?;
+    let url = url
+        .as_str()
+        .ok_or("river-pilot-daemon returned no sign-in URL")?
+        .to_owned();
+    // A host of another build may offer a vendor sign-in this desktop's
+    // build leaves out (`RIVER_PILOT_PROVIDER_SIGNIN`): it opens no such page.
+    if let Some(vendor) = river_pilot_core::oauth::left_out_url(&url) {
+        let _ = account_call(&hub, "sign_in_cancel", json!({"account": account})).await;
+        return Err(river_pilot_core::oauth::left_out_reason(vendor));
+    }
+    let delivery = app.clone();
+    let named = account.clone();
+    let listening = relay
+        .start(
+            bound,
+            &url,
+            SIGN_IN_RELAY_DEADLINE,
+            "Sign-in".to_owned(),
+            move |state, callback| async move {
+                let hub = delivery.state::<Hub>();
+                let failure = match callback {
+                    Ok(callback) => account_call(
+                        &hub,
+                        "sign_in_relay_finish",
+                        json!({"account": named, "state": state, "code": callback.code, "iss": callback.iss}),
+                    )
+                    .await
+                    .err(),
+                    Err(error) => Some(format!("{error:#}")),
+                };
+                if let Some(error) = failure {
+                    warn!(error, "relayed sign-in failed");
+                    let _ = account_call(
+                        &hub,
+                        "sign_in_relay_fail",
+                        json!({"account": named, "state": state, "error": error}),
+                    )
+                    .await;
+                }
+            },
+        )
+        .await;
+    let cancel = || account_call(&hub, "sign_in_cancel", json!({"account": account}));
+    if let Err(error) = listening {
+        let _ = cancel().await;
+        return Err(format!("{error:#}"));
+    }
+    if let Err(error) = river_pilot_core::link::serve::validate_open_url(&url) {
+        relay.cancel().await;
+        let _ = cancel().await;
+        return Err(format!("Refused to open sign-in URL: {error:#}"));
+    }
+    if let Err(error) = tauri_plugin_opener::open_url(&url, None::<&str>) {
+        relay.cancel().await;
+        let _ = cancel().await;
+        return Err(format!("Could not open the browser to sign in: {error}"));
+    }
+    Ok(())
+}
+
+/// Starts `account`'s sign-in with a code: the host's daemon returns the
+/// server's page, which shows the code to paste back (`sign_in_code_finish`).
+/// The page opens in this desktop's browser; any browser will do.
+#[tauri::command]
+async fn sign_in_code_begin(hub: tauri::State<'_, Hub>, account: String) -> Result<String, String> {
+    SIGN_IN_RELAYS.get(&account).cancel().await;
+    let url = account_call(&hub, "sign_in_code_begin", json!({"account": account})).await?;
+    let url = url
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "river-pilot-daemon returned no sign-in URL".to_owned())?;
+    // As for `sign_in_begin`: no page of a vendor sign-in this build leaves out.
+    if let Some(vendor) = river_pilot_core::oauth::left_out_url(&url) {
+        let _ = account_call(&hub, "sign_in_cancel", json!({"account": account})).await;
+        return Err(river_pilot_core::oauth::left_out_reason(vendor));
+    }
+    if let Err(error) = river_pilot_core::link::serve::validate_open_url(&url) {
+        let _ = account_call(&hub, "sign_in_cancel", json!({"account": account})).await;
+        return Err(format!("Refused sign-in URL: {error:#}"));
+    }
+    Ok(url)
+}
+
+#[tauri::command]
+async fn sign_in_code_finish(
+    hub: tauri::State<'_, Hub>,
+    account: String,
+    code: String,
+) -> Result<(), String> {
+    account_call(
+        &hub,
+        "sign_in_code_finish",
+        json!({"account": account, "code": code}),
+    )
+    .await
+    .map(|_| ())
+}
+
+#[tauri::command]
+async fn sign_in_cancel(hub: tauri::State<'_, Hub>, account: String) -> Result<(), String> {
+    SIGN_IN_RELAYS.get(&account).cancel().await;
+    account_call(&hub, "sign_in_cancel", json!({"account": account}))
+        .await
+        .map(|_| ())
+}
+
+#[tauri::command]
+async fn sign_in_sign_out(hub: tauri::State<'_, Hub>, account: String) -> Result<(), String> {
+    account_call(&hub, "sign_in_sign_out", json!({"account": account}))
+        .await
+        .map(|_| ())
+}
+
+#[tauri::command]
+fn launch_committed(app: tauri::AppHandle) -> bool {
+    crate::update::launch_committed(&app)
+}
+
+#[tauri::command]
+async fn update_status(app: tauri::AppHandle) -> Result<crate::update::Status, String> {
+    tokio::task::spawn_blocking(move || crate::update::loaded_status(&app))
+        .await
+        .context("Loading River Pilot update status")
+        .and_then(|result| result)
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn check_update(app: tauri::AppHandle) -> Result<crate::update::Status, String> {
+    crate::update::check(&app)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// Stages the channel's older build the user confirmed going back to
+/// (`update::go_back`).
+#[tauri::command]
+async fn go_back_update(
+    app: tauri::AppHandle,
+    build_id: String,
+) -> Result<crate::update::Status, String> {
+    crate::update::go_back(&app, &build_id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// Cancels the go-back the user confirmed (`update::cancel_go_back`).
+#[tauri::command]
+async fn cancel_go_back(app: tauri::AppHandle) -> Result<crate::update::Status, String> {
+    tokio::task::spawn_blocking(move || crate::update::cancel_go_back(&app))
+        .await
+        .context("Cancelling the go-back")
+        .and_then(|result| result)
+        .map_err(|error| format!("{error:#}"))
+}
+
+#[tauri::command]
+async fn set_update_channel(
+    app: tauri::AppHandle,
+    channel: crate::update::Channel,
+) -> Result<crate::update::Status, String> {
+    crate::update::select_channel(&app, channel).map_err(|error| format!("{error:#}"))
+}
+
+/// The restart sequence's draining step (`update::restart_drain`).
+#[tauri::command]
+async fn restart_drain(
+    app: tauri::AppHandle,
+    id: u64,
+    build_id: String,
+    channel: crate::update::Channel,
+) -> Result<u64, String> {
+    crate::update::restart_drain(&app, id, &build_id, channel)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// The restart sequence's waiting step (`update::restart_turns`).
+#[tauri::command]
+async fn restart_turns(app: tauri::AppHandle, id: u64) -> Result<u64, String> {
+    crate::update::restart_turns(&app, id)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// Leaves the restart sequence (`update::release_restart`).
+#[tauri::command]
+async fn release_restart(app: tauri::AppHandle, id: Option<u64>) {
+    crate::update::release_restart(&app, id).await;
+}
+
+/// Restarts into the reviewed build; with `sequence`, as the restart
+/// sequence's applying step (`update::install`).
+#[tauri::command]
+async fn install_update(
+    app: tauri::AppHandle,
+    build_id: String,
+    channel: crate::update::Channel,
+    sequence: Option<u64>,
+) -> Result<crate::update::InstallOutcome, String> {
+    crate::update::install(&app, &build_id, channel, sequence)
+        .await
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// The interface reloaded after a resync and re-sent its selection; the
+/// daemon may now take the window's focus.
+#[tauri::command]
+fn attach_resumed(app: tauri::AppHandle) {
+    app.state::<Hub>().0.resumed();
+}
+
+/// The window's Inbox count, for the dock badge: the questions and approvals
+/// waiting on the user. The window counts across every host it shows; the
+/// daemon's own badge frames are for a window of the daemon's host alone and
+/// are not applied here.
+#[tauri::command]
+fn attach_badge(app: tauri::AppHandle, count: Option<i64>) {
+    crate::platform::set_badge(&app, count);
+}
+
+#[tauri::command]
+fn open_config() -> Result<(), String> {
+    open_config_file().map_err(|e| format!("{e:#}"))
+}
+
+/// Runs `action`, once per `command` when the window named one.
+#[tauri::command]
+async fn act(
+    action: Action,
+    command: Option<river_pilot_core::receipts::Command>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(&hub, Request::Act { action }.once(command)).await
+}
+
+#[tauri::command]
+async fn workflow(
+    thread_id: String,
+    operation: String,
+    input: Option<Value>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(
+        &hub,
+        Request::Workflow {
+            thread_id,
+            operation,
+            input,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn backend(
+    method: String,
+    params: Value,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    if method == "attach" {
+        let mut state = hub.0.state();
+        if crate::hub::client_only()
+            && let Some(object) = state.as_object_mut()
+        {
+            object.insert("clientOnly".to_owned(), Value::Bool(true));
+        }
+        return Ok(state);
+    }
+    #[cfg(feature = "desktop-test")]
+    if method == "test_compose_gate" {
+        return Ok(crate::compose::fixture::set(&params));
+    }
+    #[cfg(feature = "desktop-test")]
+    if method == "test_notifications" {
+        return crate::notification_fixture::backend(&params).await;
+    }
+    handle(&hub, Request::Backend { method, params }).await
+}
+
+#[tauri::command]
+async fn list_workspace_files(
+    hub: tauri::State<'_, Hub>,
+    cwd: String,
+    host: Option<String>,
+) -> Result<Value, String> {
+    handle(&hub, Request::ListWorkspaceFiles { cwd, host }).await
+}
+
+#[tauri::command]
+async fn classify_path(
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(&hub, Request::ClassifyPath { path, cwd, host }).await
+}
+
+#[tauri::command]
+async fn file_remote_url(
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(&hub, Request::FileRemoteUrl { path, cwd, host }).await
+}
+
+#[tauri::command]
+async fn path_hash(
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    call: Option<String>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(
+        &hub,
+        Request::PathHash {
+            path,
+            cwd,
+            host,
+            call,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn cancel_path_hash(
+    call: String,
+    host: Option<String>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(&hub, Request::CancelPathHash { call, host }).await
+}
+
+#[tauri::command]
+async fn preview_document(
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(&hub, Request::PreviewDocument { path, cwd, host }).await
+}
+
+#[tauri::command]
+async fn open_external_file(
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<(), String> {
+    handle(
+        &hub,
+        Request::Backend {
+            method: "open_external".to_owned(),
+            params: json!({"path": path, "cwd": cwd, "host": host}),
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Opens an image a window shows in the system's app for it. The daemon
+/// checks that the file is an image before anything opens it.
+#[tauri::command]
+async fn open_image_file(
+    path: String,
+    cwd: String,
+    hub: tauri::State<'_, Hub>,
+) -> Result<(), String> {
+    handle(
+        &hub,
+        Request::Backend {
+            method: "open_image".to_owned(),
+            params: json!({"path": path, "cwd": cwd}),
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+#[tauri::command]
+async fn read_document(
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(&hub, Request::ReadDocument { path, cwd, host }).await
+}
+
+#[tauri::command]
+async fn read_image(
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(&hub, Request::ReadImage { path, cwd, host }).await
+}
+
+#[tauri::command]
+async fn write_document(
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    content: String,
+    hash: String,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(
+        &hub,
+        Request::WriteDocument {
+            path,
+            cwd,
+            host,
+            content,
+            hash,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn rename_document(
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    name: String,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(
+        &hub,
+        Request::RenameDocument {
+            path,
+            cwd,
+            host,
+            name,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn watch_document(
+    path: String,
+    cwd: String,
+    host: Option<String>,
+    token: String,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    handle(
+        &hub,
+        Request::WatchDocument {
+            path,
+            cwd,
+            host,
+            token,
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn unwatch_document(token: String, hub: tauri::State<'_, Hub>) -> Result<Value, String> {
+    handle(&hub, Request::UnwatchDocument { token }).await
+}
+
+#[tauri::command]
+async fn save_attachment(
+    request: tauri::ipc::Request<'_>,
+    hub: tauri::State<'_, Hub>,
+) -> Result<Value, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Attachment body must be raw bytes".to_owned());
+    };
+    let header = |key: &str| -> Result<String> {
+        let value = request
+            .headers()
+            .get(key)
+            .with_context(|| format!("Attachment request missing {key} header"))?
+            .to_str()
+            .with_context(|| format!("Attachment {key} header is not ASCII"))?;
+        serde_json::from_str(value)
+            .with_context(|| format!("Attachment {key} header is not a JSON string"))
+    };
+    let name = header("x-attachment-name").map_err(|error| format!("{error:#}"))?;
+    let media_type = header("x-attachment-type").map_err(|error| format!("{error:#}"))?;
+    let host = request
+        .headers()
+        .get("x-attachment-host")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| serde_json::from_str::<String>(value).ok())
+        .filter(|host| !host.is_empty());
+    handle(
+        &hub,
+        Request::SaveAttachment {
+            name,
+            media_type,
+            host,
+            bytes: Vec::new(),
+            bytes_base64: Some({
+                use base64::Engine;
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            }),
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+async fn open_attachment(hub: tauri::State<'_, Hub>, path: String) -> Result<(), String> {
+    let checked = handle(&hub, Request::OpenAttachment { path }).await?;
+    let path = checked["path"].as_str().ok_or("Attachment path missing")?;
+    tauri_plugin_opener::open_path(path, None::<&str>)
+        .context("Opening attached file")
+        .map_err(|error| format!("{error:#}"))
+}
+
+/// Puts an image a window shows on the clipboard. The body is its pixels as
+/// RGBA, which the window decodes from the image it shows, so every type it
+/// can show copies the same way.
+#[tauri::command]
+async fn copy_image(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    let tauri::ipc::InvokeBody::Raw(rgba) = request.body() else {
+        return Err("Image body must be raw RGBA bytes".to_owned());
+    };
+    let dimension = |key: &str| -> Result<u32, String> {
+        request
+            .headers()
+            .get(key)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse().ok())
+            .filter(|value| *value > 0)
+            .ok_or_else(|| format!("Image request has no valid {key} header"))
+    };
+    let (width, height) = (dimension("x-image-width")?, dimension("x-image-height")?);
+    if rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+        return Err(format!(
+            "Image body has {} bytes, not the {width}×{height} RGBA pixels its headers name",
+            rgba.len()
+        ));
+    }
+    let image = tauri::image::Image::new(rgba, width, height);
+    app.clipboard()
+        .write_image(&image)
+        .map_err(|error| format!("Copying the image to the clipboard: {error}"))
+}
+
+/// Asks where to save a file named `name`, starting in Downloads. `None`
+/// when the user cancels.
+async fn save_destination(app: &tauri::AppHandle, name: &str) -> Result<Option<PathBuf>, String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let mut dialog = app.dialog().file().set_file_name(name);
+    if let Ok(downloads) = app.path().download_dir() {
+        dialog = dialog.set_directory(downloads);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+    dialog.save_file(move |path| {
+        let _ = sender.send(path);
+    });
+    let Some(path) = receiver
+        .await
+        .map_err(|_| "The save dialog closed without an answer")?
+    else {
+        return Ok(None);
+    };
+    path.into_path()
+        .map(Some)
+        .map_err(|error| format!("The chosen destination is not a file path: {error}"))
+}
+
+/// Saves content a window shows (an image, a diagram, a table) where the
+/// user chooses in the save dialog. The body is the file's bytes and
+/// `x-file-name` the name the dialog suggests. Returns the saved path, or
+/// `null` when the user cancels.
+#[tauri::command]
+async fn save_file(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<Option<String>, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("File body must be raw bytes".to_owned());
+    };
+    let name = request
+        .headers()
+        .get("x-file-name")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| serde_json::from_str::<String>(value).ok())
+        .ok_or("File request has no x-file-name header")?;
+    let Some(path) = save_destination(&app, &name).await? else {
+        return Ok(None);
+    };
+    tokio::fs::write(&path, bytes)
+        .await
+        .map_err(|error| format!("Saving {}: {error}", path.display()))?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// Saves a copy of a message's attachment where the user chooses. The daemon
+/// checks that `path` is a saved attachment, as for opening it.
+#[tauri::command]
+async fn save_attachment_as(
+    app: tauri::AppHandle,
+    hub: tauri::State<'_, Hub>,
+    path: String,
+    name: String,
+) -> Result<Option<String>, String> {
+    let checked = handle(&hub, Request::OpenAttachment { path }).await?;
+    let source = checked["path"].as_str().ok_or("Attachment path missing")?;
+    let Some(destination) = save_destination(&app, &name).await? else {
+        return Ok(None);
+    };
+    tokio::fs::copy(source, &destination)
+        .await
+        .map_err(|error| format!("Saving {}: {error}", destination.display()))?;
+    Ok(Some(destination.display().to_string()))
+}
+
+#[tauri::command]
+async fn quit(app: tauri::AppHandle) {
+    // What this window's Simulator pane alone booted is shut down as the user quits.
+    crate::simulator::quitting(&app).await;
+    shutdown_isolated_daemon(&app).await;
+    app.exit(0);
+}
+
+/// How long River Pilot > Reload Window waits for the window to say it heard,
+/// before it offers to reload without saving.
+const RELOAD_ANSWER: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Each River Pilot > Reload Window, and how many of them the window has heard.
+#[derive(Default)]
+struct ReloadAsks {
+    asked: AtomicU64,
+    heard: AtomicU64,
+}
+
+impl ReloadAsks {
+    fn ask(&self) -> u64 {
+        self.asked.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn hear(&self) {
+        self.heard
+            .fetch_max(self.asked.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    fn answered(&self, ask: u64) -> bool {
+        self.heard.load(Ordering::SeqCst) >= ask
+    }
+}
+
+/// The window heard River Pilot > Reload Window and is saving its drafts before
+/// it reloads itself.
+#[tauri::command]
+fn reload_heard(app: tauri::AppHandle) {
+    if let Some(asks) = app.try_state::<ReloadAsks>() {
+        asks.hear();
+    }
+}
+
+/// The window heard River Pilot > Reload Window but could not save its drafts,
+/// so it stayed. The host asks whether to reload anyway, since after a
+/// render failure the window may have nowhere left to say so itself.
+#[tauri::command]
+fn reload_save_failed(app: tauri::AppHandle) {
+    offer_reload_discarding_drafts(
+        &app,
+        "River Pilot could not save your drafts, so it did not reload the window.",
+    );
+}
+
+/// Asks the window to save its drafts and reload, as quitting does. A
+/// window that does not answer has stopped running its code, so the host
+/// offers to reload it anyway, losing what was not yet saved.
+fn ask_window_to_reload(app: &tauri::AppHandle) {
+    let Some(asks) = app.try_state::<ReloadAsks>() else {
+        return;
+    };
+    let ask = asks.ask();
+    if let Err(error) = app.emit("river-pilot-reload", ()) {
+        error!(%error, "asking the window to reload");
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(RELOAD_ANSWER).await;
+        if !app.state::<ReloadAsks>().answered(ask) {
+            offer_reload_discarding_drafts(
+                &app,
+                "The window did not answer, so River Pilot could not save your drafts before reloading it.",
+            );
+        }
+    });
+}
+
+/// Asks, after `why`, whether to reload the window without saving drafts,
+/// and reloads it only if the user says so.
+fn offer_reload_discarding_drafts(app: &tauri::AppHandle, why: &str) {
+    let reload = app.clone();
+    app.dialog()
+        .message(format!(
+            "{why}\n\nReload anyway? Text typed since a draft was last saved will be lost."
+        ))
+        .title("Reload Window")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Reload Anyway".to_owned(),
+            "Cancel".to_owned(),
+        ))
+        .show(move |confirmed| {
+            if confirmed
+                && let Some(window) = reload.get_webview_window("main")
+                && let Err(error) = window.reload()
+            {
+                error!(%error, "reloading the window");
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReloadAsks, dev_env, logger};
+
+    #[test]
+    fn a_reload_is_answered_only_once_the_window_hears_it() {
+        let asks = ReloadAsks::default();
+        let first = asks.ask();
+        assert!(!asks.answered(first), "nothing heard yet");
+        asks.hear();
+        assert!(asks.answered(first));
+        let second = asks.ask();
+        assert!(
+            !asks.answered(second),
+            "hearing the first ask does not answer a later one"
+        );
+        asks.hear();
+        assert!(asks.answered(second));
+    }
+
+    #[test]
+    fn only_the_dev_identity_runs_against_the_dev_daemon() {
+        assert_eq!(dev_env(river_pilot_core::config::DEV_IDENTIFIER), Some("1"));
+        assert_eq!(
+            dev_env("ai.river.pilot"),
+            None,
+            "an installed or Bazel bundle clears a RIVER_PILOT_DEV its shell passed down"
+        );
+    }
+
+    #[test]
+    fn river_pilot_daemon_logs_river_pilot_core_as_the_linux_daemon_does() {
+        let logs_peer_sync = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            let daemon = matches!(
+                river_pilot_core::app::launch(&args, None),
+                river_pilot_core::app::Launch::Daemon(_)
+            );
+            tracing::dispatcher::with_default(
+                &logger(daemon),
+                || tracing::enabled!(target: "river_pilot_core::link::sync", tracing::Level::INFO),
+            )
+        };
+        assert!(
+            logs_peer_sync(&["daemon", "run"]),
+            "the Mac daemon logs `peer synced` and the other river_pilot_core info lines"
+        );
+        assert!(
+            logs_peer_sync(&["cli", "status"]),
+            "`river-pilot cli` logs as `river-pilot daemon cli` does"
+        );
+        assert!(
+            !logs_peer_sync(&[]),
+            "the window keeps its own filter, river_pilot_core at warn"
+        );
+    }
+}

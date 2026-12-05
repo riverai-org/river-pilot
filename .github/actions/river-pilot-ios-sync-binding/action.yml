@@ -1,0 +1,53 @@
+name: Build the River Pilot iOS sync binding
+description: >-
+  Puts in place what the RiverPilotSync Swift package is made of
+  (apps/ios/RiverPilotSync/Artifacts and Sources, built from the
+  river-pilot-mobile-ffi crate): restores them from the cache, or builds them with
+  scripts/build-sync.sh and saves them. Requires checkout on a macOS runner.
+runs:
+  using: composite
+  steps:
+    - name: Restore the built binding
+      id: binding
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          apps/ios/RiverPilotSync/Artifacts
+          apps/ios/RiverPilotSync/Sources
+        key: river-pilot-ios-sync-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('crates/sync/**', 'crates/mobile-ffi/**', 'crates/phone-client/**', 'crates/net/**', 'crates/relay-protocol/**', 'crates/sync-bindgen/**', 'apps/ios/scripts/build-sync.sh', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+
+    - uses: dtolnay/rust-toolchain@59a558e8c538bf4a23bbffa19e5a278b703f2920 # 1.97.1
+      if: steps.binding.outputs.cache-hit != 'true'
+
+    - name: Build the binding for macOS, iOS and the simulator
+      if: steps.binding.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: apps/ios
+      run: scripts/build-sync.sh
+
+    # Saved when the calling workflow's CACHE_SAVE says this run saves
+    # caches (scripts/test_cache_saves.py).
+    - name: Save the built binding
+      if: ${{ env.CACHE_SAVE == 'true' && steps.binding.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          apps/ios/RiverPilotSync/Artifacts
+          apps/ios/RiverPilotSync/Sources
+        key: ${{ steps.binding.outputs.cache-primary-key }}
+
+    - name: Show the binding
+      shell: bash
+      working-directory: apps/ios/RiverPilotSync
+      env:
+        CACHE_HIT: ${{ steps.binding.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        echo "restored from the cache: ${CACHE_HIT:-false}"
+        find Artifacts/RiverPilotMobileFFI.xcframework -name libriver_pilot_mobile_ffi.a -exec ls -l {} +
+        slices="$(find Artifacts/RiverPilotMobileFFI.xcframework -name libriver_pilot_mobile_ffi.a | wc -l | tr -d ' ')"
+        if [ "$slices" -ne 3 ]; then
+          echo "the xcframework holds $slices libraries; build-sync.sh makes one each for macOS, iOS and the simulator" >&2
+          exit 1
+        fi
+        wc -l Sources/RiverPilotSync/river_pilot_mobile_ffi.swift

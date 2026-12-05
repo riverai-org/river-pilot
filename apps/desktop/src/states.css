@@ -1,0 +1,40 @@
+/* The six state shapes and the sidebar row's meta. The shape says the state;
+   colour is the second cue. */
+.thread-indicator[data-tone='text'] {
+  color: var(--text);
+}
+.thread-indicator[data-tone='muted'] {
+  color: var(--muted);
+}
+.thread-indicator[data-tone='unread'] {
+  color: var(--unread);
+}
+.thread-indicator[data-tone='warning'] {
+  color: var(--warning);
+}
+.thread-indicator[data-tone='error'] {
+  color: var(--error);
+}
+@media (prefers-reduced-motion: reduce) {
+  /* The arc still reads as working when it stands still. */
+  .thread-spinner-arc {
+    stroke-dashoffset: 0;
+  }
+}
+.thread-meta {
+  order: 1;
+  flex-shrink: 0;
+  margin-right: 8px;
+  color: var(--subtle);
+  font-size: 12px;
+  line-height: 20px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* The meta gives its place to the row's actions whenever they show, so the
+   title keeps the width it had before the row said anything beside it. */
+.thread-row:hover .thread-meta,
+.thread-row.selected .thread-meta,
+.thread-row:focus-within .thread-meta {
+  display: none;
+}

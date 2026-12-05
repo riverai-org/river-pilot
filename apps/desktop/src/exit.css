@@ -1,0 +1,19 @@
+/* A command that exited non-zero says so beside its title. */
+.run-exit {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  background: var(--error-bg);
+  color: var(--error);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+/* The mark keeps its width, so in a narrow pane the programs and folder give way with the title. */
+.run-header:has(> .run-exit) > :is(.run-programs, .run-folder) {
+  flex-shrink: 1;
+  min-width: 0;
+}

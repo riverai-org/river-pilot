@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = [
+    "apps/desktop/src-tauri",
+    "crates/core",
+    "crates/daemon",
+    "crates/harness",
+    "crates/installer",
+    "crates/mobile-ffi",
+    "crates/net",
+    "crates/phone-client",
+    "crates/process",
+    "crates/relay-protocol",
+    "crates/rustls-provider",
+    "crates/sync",
+    "crates/sync-bindgen",
+]
+default-members = [
+    "apps/desktop/src-tauri",
+    "crates/core",
+    "crates/daemon",
+    "crates/harness",
+    "crates/installer",
+    "crates/mobile-ffi",
+    "crates/net",
+    "crates/phone-client",
+    "crates/process",
+    "crates/relay-protocol",
+    "crates/rustls-provider",
+    "crates/sync",
+]
+
+# Line tables keep panic and test backtraces useful (file:line) at a fraction
+# of the codegen and link cost of full debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+# Dependencies are never stepped through locally, so they carry no debuginfo.
+[profile.dev.package."*"]
+debug = false
+
+# A starting daemon hashes its own executable before it answers on its
+# control socket (`version_of`). Unoptimized, hashing a test binary of a few
+# hundred megabytes took seconds, and under load longer than a `status`
+# call waits; optimized, well under one. Release builds are optimized anyway.
+[profile.dev.package.sha2]
+opt-level = 3
+
+# Android emulator frames are RGB888 -> JPEG encoded on the CPU via `image`; unoptimized,
+# encoding a 900px frame takes hundreds of milliseconds in dev builds.
+[profile.dev.package.image]
+opt-level = 3
+
+# Release builds of the phones' library (iOS and Android) only: whole-program
+# LTO and one codegen unit make it about 29% smaller (17.55 to 12.47 MB on
+# arm64), at about two and a half minutes of linking per target. The daemon's
+# and the desktop's release builds are unchanged.
+[profile.mobile-release]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

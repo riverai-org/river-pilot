@@ -1,0 +1,677 @@
+use super::*;
+
+/// The build script's settings, compiled here so their checks (the
+/// sign-in gate's here, the telemetry endpoint's in
+/// `telemetry_export_tests`) can be tested.
+#[path = "../build_settings.rs"]
+#[expect(
+    dead_code,
+    reason = "only the checks are tested; the build script runs the rest"
+)]
+pub(crate) mod build_settings;
+
+#[test]
+fn every_preset_parses_and_names_valid_providers() {
+    let presets = presets();
+    assert_eq!(presets.len(), FILES.len());
+    let mut ids = std::collections::BTreeSet::new();
+    for preset in presets {
+        assert!(ids.insert(preset.id.as_str()), "{} twice", preset.id);
+        assert!(!preset.name.is_empty() && !preset.description.is_empty());
+        for provider in &preset.providers {
+            assert_eq!(provider.preset, preset.id);
+            provider.validate().unwrap();
+            match preset.connect {
+                Connect::Key => assert!(
+                    matches!(provider.credential, Credential::Env(_)),
+                    "{}: a key preset reads its key from the environment by default",
+                    preset.id
+                ),
+                Connect::SignIn => assert_eq!(provider.account(), Some(preset.sign_in.as_str())),
+                Connect::Local | Connect::Custom => {
+                    assert_eq!(provider.credential, Credential::None)
+                }
+            }
+        }
+    }
+    for wanted in ["openai", "anthropic", "google", "openrouter", "custom"] {
+        assert!(preset(wanted).is_some(), "{wanted}");
+    }
+    assert_eq!(preset("custom").unwrap().connect, Connect::Custom);
+    assert_eq!(preset("custom").unwrap().providers[0].api, Api::Chat);
+}
+
+#[test]
+fn hosted_signin_preset_parses_with_offer_and_oauth() {
+    let hosted_files: Vec<&str> = FILES
+        .iter()
+        .copied()
+        .filter_map(|(file, raw)| {
+            parse(file, raw)
+                .ok()
+                .filter(|p| p.first_run && p.connect == Connect::SignIn)
+                .map(|_| file)
+        })
+        .collect();
+    assert_eq!(
+        hosted_files.len(),
+        1,
+        "expected exactly one first-run hosted sign-in preset"
+    );
+    let file = hosted_files[0];
+    let hosted = preset(file).expect("hosted sign-in preset parses");
+    assert_eq!(hosted.connect, Connect::SignIn);
+    assert_eq!(hosted.sign_in, file);
+    assert!(hosted.offer.is_some());
+    assert!(hosted.oauth.is_some());
+}
+
+/// A preset can be offered as an experiment: clients get `experimental`,
+/// which Settings and `sign-in` show, only from a preset that says so.
+#[test]
+fn a_preset_says_it_is_experimental_only_when_it_is() {
+    let text = |experimental: &str| {
+        format!(
+            "id = \"lab\"\nname = \"Lab\"\ndescription = \"A lab's models.\"\nconnect = \"key\"\n{experimental}\nnotice = \"Billed per token from your lab credit.\"\n\n[[providers]]\nid = \"lab\"\napi = \"chat\"\nbaseUrl = \"https://api.lab.example/v1\"\ncredential = \"env:LAB_API_KEY\"\n"
+        )
+    };
+    let lab = parse("lab", &text("experimental = true")).unwrap();
+    assert!(lab.experimental);
+    let sent = serde_json::to_value(&lab).unwrap();
+    assert_eq!(sent["experimental"], true);
+    assert_eq!(sent["notice"], "Billed per token from your lab credit.");
+
+    let regular = parse("lab", &text("")).unwrap();
+    assert!(!regular.experimental);
+    assert!(
+        serde_json::to_value(&regular)
+            .unwrap()
+            .get("experimental")
+            .is_none()
+    );
+}
+
+fn ids(providers: &[Provider]) -> Vec<&str> {
+    providers
+        .iter()
+        .map(|provider| provider.id.as_str())
+        .collect()
+}
+
+/// Whether `provider` is set up where the environment sets `env` and the
+/// accounts `signed_in` are signed in.
+fn set_up_with<'a>(
+    env: &'a [&'a str],
+    signed_in: &'a [&'a str],
+) -> impl Fn(&Provider) -> bool + 'a {
+    move |provider| {
+        set_up(
+            provider,
+            |name| env.contains(&name),
+            |account| signed_in.contains(&account),
+        )
+    }
+}
+
+/// ChatGPT's id where the build has its preset.
+fn chatgpt() -> Option<&'static str> {
+    preset("chatgpt").map(|_| "chatgpt")
+}
+
+#[test]
+fn river_pilot_starts_with_the_default_presets_in_order() {
+    let every = defaults_where(|_| true);
+    let expected: Vec<&str> = chatgpt()
+        .into_iter()
+        .chain(["openai", "anthropic", "google"])
+        .collect();
+    assert_eq!(ids(&every), expected);
+    validate(&every).unwrap();
+    assert_eq!(
+        defaults(),
+        defaults_where(|provider| set_up(provider, env_set, |_| false))
+    );
+}
+
+#[test]
+fn river_pilot_starts_only_with_the_default_providers_that_are_set_up() {
+    let started = |env: &[&str], signed_in: &[&str]| {
+        defaults_where(set_up_with(env, signed_in))
+            .into_iter()
+            .map(|provider| provider.id)
+            .collect::<Vec<_>>()
+    };
+    // A fresh install with no key in its environment starts with none:
+    // nothing that still needs a key or a sign-in.
+    assert!(started(&[], &[]).is_empty());
+    assert_eq!(started(&["OPENAI_API_KEY"], &[]), ["openai"]);
+    assert_eq!(
+        started(&["GEMINI_API_KEY", "ANTHROPIC_API_KEY"], &[]),
+        ["anthropic", "google"]
+    );
+    // ChatGPT only once its account is signed in, in its place in the order,
+    // where the build has it.
+    assert_eq!(
+        started(&["OPENAI_API_KEY"], &["chatgpt"]),
+        chatgpt().into_iter().chain(["openai"]).collect::<Vec<_>>()
+    );
+    // Another account's sign-in sets up nothing here.
+    assert!(started(&[], &["claude"]).is_empty());
+    // An empty variable is no key.
+    let openai = &preset("openai").unwrap().providers[0];
+    assert!(!set_up(openai, |_| false, |_| true));
+    assert!(set_up(openai, |name| name == "OPENAI_API_KEY", |_| false));
+    for credential in [
+        Credential::None,
+        Credential::Token("k".into()),
+        Credential::File("/k".into()),
+    ] {
+        let given = Provider {
+            credential,
+            ..openai.clone()
+        };
+        assert!(set_up(&given, |_| false, |_| false));
+    }
+}
+
+#[test]
+fn env_set_needs_a_value() {
+    // The test process's own environment: PATH is set, an empty or absent
+    // variable is not.
+    assert!(env_set("PATH"));
+    assert!(!env_set("RIVER_PILOT_TEST_VARIABLE_THAT_IS_NEVER_SET"));
+}
+
+fn copy(id: &str) -> Provider {
+    preset(id).unwrap().providers[0].clone()
+}
+
+/// A preset's `chatCacheKey` reaches the requests of every provider it made,
+/// one saved before it was set too, and never the configuration Settings
+/// saves: an older build's dialect refuses a key it does not know, so a
+/// saved `chatCacheKey` would fail its whole configuration after a
+/// rollback.
+#[test]
+fn a_preset_s_chat_cache_key_reaches_its_providers_but_never_their_saved_config() {
+    for id in ["openrouter", "fireworks", "cerebras"] {
+        let template = copy(id);
+        assert!(preset(id).unwrap().chat_cache_key, "{id}");
+        assert!(template.dialect_for("m", None).chat_cache_key, "{id}");
+        // Settings saves the template as it is, here as TOML and as the
+        // JSON a client sends.
+        let saved = toml::to_string(&template).unwrap();
+        assert!(!saved.contains("chatCacheKey"), "{id}: {saved}");
+        let sent = serde_json::to_string(&template).unwrap();
+        assert!(!sent.contains("chatCacheKey"), "{id}: {sent}");
+        // What an older build saved, with no dialect at all, reads back
+        // with the key on.
+        let loaded: Provider = toml::from_str(&saved).unwrap();
+        assert!(loaded.dialect_for("m", None).chat_cache_key, "{id}");
+        let older: Provider = serde_json::from_value(serde_json::json!({
+            "id": id, "preset": id, "api": "chat",
+            "baseUrl": template.base_url, "credential": "none",
+        }))
+        .unwrap();
+        assert!(older.dialect_for("m", None).chat_cache_key, "{id}");
+    }
+    // A provider no keyed preset made sends none, and a configuration that
+    // names the flag in a dialect is refused, as it always was.
+    assert!(!copy("groq").dialect_for("m", None).chat_cache_key);
+    let mut custom = copy("custom");
+    custom.preset.clear();
+    assert!(!custom.dialect_for("m", None).chat_cache_key);
+    assert!(serde_json::from_value::<Dialect>(serde_json::json!({"chatCacheKey": true})).is_err());
+}
+
+/// A preset's `progress_keepalive_owners` reaches only matching owners (or
+/// providers restricted solely to those owners) and never appears in saved
+/// provider configuration, so rollbacks to older builds keep loading cleanly.
+#[test]
+fn progress_keepalive_owners_reach_only_matching_owners_and_never_saved_config() {
+    let keepalive_presets: Vec<&Preset> = presets()
+        .iter()
+        .filter(|preset| !preset.progress_keepalive_owners.is_empty())
+        .collect();
+    assert!(
+        !keepalive_presets.is_empty(),
+        "expected at least one preset with progressKeepaliveOwners"
+    );
+    for entry in keepalive_presets {
+        let provider = entry
+            .providers
+            .iter()
+            .find(|provider| provider.api == Api::Responses)
+            .expect("preset with progressKeepaliveOwners should have a Responses provider");
+        for owner in &entry.progress_keepalive_owners {
+            assert!(
+                provider.dialect_for("m", Some(owner)).progress_keepalives,
+                "{}: owner {owner} should enable progress_keepalives",
+                entry.id
+            );
+        }
+        assert!(
+            !provider
+                .dialect_for("m", Some("openai"))
+                .progress_keepalives,
+            "{}: non-listed owner must not enable progress_keepalives",
+            entry.id
+        );
+        assert!(
+            !provider.dialect_for("m", Some("meta")).progress_keepalives,
+            "{}: non-listed owner must not enable progress_keepalives",
+            entry.id
+        );
+        let saved = toml::to_string(provider).unwrap();
+        assert!(!saved.contains("progressKeepalive"), "{saved}");
+        let sent = serde_json::to_string(provider).unwrap();
+        assert!(!sent.contains("progressKeepalive"), "{sent}");
+    }
+    assert!(
+        !copy("openai")
+            .dialect_for("gpt-5", None)
+            .progress_keepalives
+    );
+    assert!(
+        serde_json::from_value::<Dialect>(serde_json::json!({"progressKeepalives": true})).is_err()
+    );
+}
+
+/// The thinking levels Google's thinking guide lists for each Gemini model
+/// (https://ai.google.dev/gemini-api/docs/thinking): Neon and Hydrogen think
+/// at `xhigh` too, the rest at most at `high`, and none above `xhigh`.
+pub(crate) const GEMINI_EFFORTS: [(&str, &[&str]); 5] = [
+    ("gemini-4-neon", &["low", "medium", "high", "xhigh"]),
+    ("gemini-4-hydrogen", &["low", "medium", "high", "xhigh"]),
+    ("gemini-4-carbon", &["low", "medium", "high"]),
+    ("gemini-4-argon", &["low", "medium", "high"]),
+    ("gemini-3.8-flash", &["low", "medium", "high"]),
+];
+
+/// Every preset's provider that serves Gemini, on the Interactions API:
+/// Google's own and the hosted gateway's.
+pub(crate) fn gemini_templates() -> Vec<&'static Provider> {
+    let templates: Vec<&Provider> = presets()
+        .iter()
+        .flat_map(|preset| &preset.providers)
+        .filter(|provider| provider.api == Api::Interactions)
+        .collect();
+    assert!(templates.len() >= 2, "Google's and the hosted gateway's");
+    templates
+}
+
+/// Each Gemini model takes the efforts its preset lists for it in place of
+/// its provider's, also on a provider saved before the preset listed them,
+/// and nothing of them reaches the configuration Settings saves: an older
+/// build refuses a provider key it does not know. A provider set to take no
+/// effort still takes none, and one no preset made takes its own dialect's.
+#[test]
+fn each_gemini_model_takes_the_efforts_google_lists_for_it() {
+    for template in gemini_templates() {
+        let what = &template.preset;
+        for owner in [None, Some("gemini")] {
+            for (model, efforts) in GEMINI_EFFORTS {
+                assert_eq!(
+                    template.dialect_for(model, owner).efforts,
+                    efforts,
+                    "{what} {model} {owner:?}"
+                );
+            }
+        }
+        // Settings saves the template as it is, here as TOML and as the
+        // JSON a client sends: no model's efforts in it.
+        let saved = toml::to_string(template).unwrap();
+        assert!(!saved.contains("modelEfforts"), "{what}: {saved}");
+        let sent = serde_json::to_string(template).unwrap();
+        assert!(!sent.contains("modelEfforts"), "{what}: {sent}");
+        // Read back, and as an older build saved it, it gives each model its
+        // own all the same.
+        let loaded: Provider = toml::from_str(&saved).unwrap();
+        let older: Provider = serde_json::from_value(serde_json::json!({
+            "id": template.id, "preset": template.preset, "api": "interactions",
+            "baseUrl": template.base_url, "credential": "none",
+            "dialect": {"efforts": ["low", "medium", "high"]},
+        }))
+        .unwrap();
+        for provider in [&loaded, &older] {
+            for (model, efforts) in GEMINI_EFFORTS {
+                assert_eq!(
+                    provider.dialect_for(model, None).efforts,
+                    efforts,
+                    "{what} {model}"
+                );
+            }
+        }
+        let mut none = template.clone();
+        none.dialect.efforts.clear();
+        assert!(
+            none.dialect_for("gemini-4-neon", None).efforts.is_empty(),
+            "{what}"
+        );
+        let mut custom = template.clone();
+        custom.preset.clear();
+        assert_eq!(
+            custom.dialect_for("gemini-4-neon", None).efforts,
+            template.dialect.efforts,
+            "{what}"
+        );
+    }
+    // Model efforts are a preset's, never a provider's own key.
+    let named = serde_json::json!({
+        "id": "google", "api": "interactions", "baseUrl": "https://example.com/v1beta",
+        "credential": "none", "modelEfforts": {"gemini-4-neon": ["xhigh"]},
+    });
+    assert!(serde_json::from_value::<Provider>(named).is_err());
+}
+
+fn hosted() -> Provider {
+    Provider::new(
+        "hosted",
+        Api::Responses,
+        "https://hosted.example/v1",
+        Credential::Session("hosted".into()),
+    )
+}
+
+#[test]
+fn a_config_naming_no_providers_settles_to_the_defaults_set_up_here() {
+    let mut providers = vec![hosted()];
+    settle(
+        &mut providers,
+        Source::Defaults,
+        set_up_with(&["ANTHROPIC_API_KEY"], &["chatgpt"]),
+    );
+    // A ChatGPT account signed in when River Pilot still started everyone with
+    // ChatGPT keeps it.
+    let expected: Vec<&str> = chatgpt().into_iter().chain(["anthropic"]).collect();
+    assert_eq!(ids(&providers), expected);
+    settle(&mut providers, Source::Defaults, set_up_with(&[], &[]));
+    assert!(providers.is_empty());
+    // Providers a caller gives, or the file saves, are kept as they are,
+    // set up or not: a saved row is the user's to remove.
+    for source in [Source::Given, Source::Saved] {
+        let mut kept = vec![copy("openai"), copy("anthropic"), copy("google"), hosted()];
+        settle(&mut kept, source, set_up_with(&[], &[]));
+        assert_eq!(ids(&kept), ["openai", "anthropic", "google", "hosted"]);
+    }
+}
+
+#[test]
+fn a_vendor_sign_in_is_compiled_in_only_where_the_build_names_it() {
+    assert_eq!(
+        preset("chatgpt").is_some(),
+        cfg!(river_pilot_chatgpt_sign_in)
+    );
+    assert!(preset("claude").is_none());
+    // Signing in to a hosted service of one's own stays in every build.
+    assert!(presets().iter().any(|preset| preset.first_run));
+    for preset in presets() {
+        assert!(
+            build_settings::preset_included(
+                if cfg!(river_pilot_chatgpt_sign_in) {
+                    "openai"
+                } else {
+                    ""
+                },
+                &preset.id
+            ),
+            "{}",
+            preset.id
+        );
+    }
+}
+
+#[test]
+fn provider_sign_in_names_only_known_sign_ins() {
+    use build_settings::{preset_included, provider_sign_in, signs_in};
+    assert_eq!(provider_sign_in("openai"), Ok(()));
+    for bad in [
+        "anthropic",
+        "openai,anthropic",
+        "anthropic, openai",
+        "chatgpt",
+        "openai,",
+        "openai;anthropic",
+        "OpenAI",
+        "openai,claude",
+    ] {
+        assert!(provider_sign_in(bad).is_err(), "{bad}");
+    }
+    assert!(signs_in("openai", "openai"));
+    assert!(!signs_in("", "openai"));
+    // A plain build compiles in no vendor sign-in preset, and every other.
+    for (value, chatgpt) in [("", false), ("openai", true)] {
+        assert_eq!(preset_included(value, "chatgpt"), chatgpt, "{value}");
+        assert!(preset_included(value, "openai"), "{value}");
+        assert!(preset_included(value, "anthropic"), "{value}");
+        assert!(preset_included(value, "custom"), "{value}");
+    }
+}
+
+#[test]
+fn references_split_only_at_a_configured_provider() {
+    let providers = vec![
+        Provider::new(
+            "openrouter",
+            Api::Chat,
+            "https://openrouter.example/v1",
+            Credential::None,
+        ),
+        Provider::new(
+            "local",
+            Api::Chat,
+            "http://127.0.0.1:1/v1",
+            Credential::None,
+        ),
+    ];
+    let (provider, model) = split(&providers, "openrouter/vendor/model-1").unwrap();
+    assert_eq!(
+        (provider.id.as_str(), model),
+        ("openrouter", "vendor/model-1")
+    );
+    assert!(split(&providers, "vendor/model-1").is_none());
+    assert!(split(&providers, "local/").is_none());
+    assert!(split(&providers, "plain-model").is_none());
+}
+
+#[test]
+fn listings_filter_by_owner_and_prefix() {
+    let source = ModelSource {
+        except_owned_by: vec!["vendor-b".into()],
+        ..ModelSource::default()
+    };
+    assert!(source.keeps("a", Some("vendor-a")));
+    assert!(source.keeps("a", None));
+    assert!(!source.keeps("b", Some("vendor-b")));
+    let source = ModelSource {
+        owned_by: vec!["vendor-b".into()],
+        prefixes: vec!["fam-".into()],
+        ..ModelSource::default()
+    };
+    assert!(source.keeps("fam-1", Some("vendor-b")));
+    assert!(!source.keeps("other-1", Some("vendor-b")));
+    assert!(!source.keeps("fam-1", None));
+    assert!(ModelSource::default().listed());
+    let fixed = ModelSource {
+        fixed: vec!["m".into()],
+        ..ModelSource::default()
+    };
+    assert!(!fixed.listed());
+}
+
+#[test]
+fn owner_dialects_and_scopes() {
+    let mut provider = Provider::new(
+        "relay",
+        Api::Responses,
+        "https://relay.example/v1",
+        Credential::None,
+    );
+    provider.owner_dialects.insert(
+        "weights".into(),
+        Dialect {
+            reasoning_text: true,
+            ..Dialect::default()
+        },
+    );
+    assert_eq!(provider.dialect_for("m", None).reasoning_scope, "relay");
+    assert_eq!(
+        provider.dialect_for("m", Some("vendor")).reasoning_scope,
+        "relay"
+    );
+    let owned = provider.dialect_for("m", Some("weights"));
+    assert!(owned.reasoning_text);
+    assert_eq!(owned.reasoning_scope, "relay:weights");
+    provider.dialect.reasoning_scope = "shared".into();
+    assert_eq!(provider.dialect_for("m", None).reasoning_scope, "shared");
+}
+
+#[test]
+fn invalid_providers_are_refused() {
+    let good = Provider::new(
+        "ok-1",
+        Api::Chat,
+        "https://example.com/v1",
+        Credential::None,
+    );
+    for (id, base_url) in [
+        ("Upper", "https://example.com/v1"),
+        ("has/slash", "https://example.com/v1"),
+        ("", "https://example.com/v1"),
+        ("-lead", "https://example.com/v1"),
+        ("ok", "ftp://example.com"),
+        ("ok", "not a url"),
+    ] {
+        let provider = Provider {
+            id: id.into(),
+            base_url: base_url.into(),
+            ..good.clone()
+        };
+        assert!(provider.validate().is_err(), "{id} {base_url}");
+    }
+    let mut reserved = good.clone();
+    reserved.dialect.reasoning_scope = "gemini".into();
+    assert!(reserved.validate().is_err());
+    let error = validate(&[good.clone(), good]).unwrap_err().to_string();
+    assert!(error.contains("more than once"), "{error}");
+}
+
+/// Every preset file, whatever this build compiles in, by file stem.
+fn preset_files() -> Vec<(String, String)> {
+    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("presets");
+    let mut files: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "toml")
+        })
+        .map(|path| {
+            let stem = path.file_stem().unwrap().to_str().unwrap().to_owned();
+            (stem, std::fs::read_to_string(&path).unwrap())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn every_preset_but_custom_has_its_mark_marked_with_its_licence() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let reuse = std::fs::read_to_string(root.join("REUSE.toml"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(
+        reuse.contains("path = \"crates/core/presets/*.toml\"\nprecedence = \"aggregate\""),
+        "REUSE.toml reads the snippets in every preset file"
+    );
+    for (file, text) in preset_files() {
+        let preset = parse(&file, &text).unwrap();
+        if preset.connect == Connect::Custom {
+            assert!(preset.icon.is_empty(), "{file}: Settings draws a server");
+            continue;
+        }
+        assert!(!preset.icon.is_empty(), "{file}: no icon");
+        // The icon line sits in a snippet that names its holder and its
+        // licence, whose text is in LICENSES/, and REUSE.toml reads the
+        // snippet: the file's annotation aggregates what the file says.
+        let lines: Vec<&str> = text.lines().collect();
+        let line = lines
+            .iter()
+            .position(|line| line.starts_with("icon = "))
+            .unwrap();
+        assert_eq!(lines.get(line + 1), Some(&"# SPDX-SnippetEnd"), "{file}");
+        let begin = lines[..line]
+            .iter()
+            .rposition(|line| *line == "# SPDX-SnippetBegin")
+            .unwrap_or_else(|| panic!("{file}: the icon is in no snippet"));
+        let snippet = &lines[begin + 1..line];
+        assert!(
+            snippet.iter().any(|line| line
+                .strip_prefix("# SPDX-SnippetCopyrightText: ")
+                .is_some_and(|holder| !holder.trim().is_empty())),
+            "{file}: the snippet names no holder"
+        );
+        let licence = snippet
+            .iter()
+            .find_map(|line| line.strip_prefix("# SPDX-License-Identifier: "))
+            .unwrap_or_else(|| panic!("{file}: the snippet names no licence"));
+        assert!(
+            ["CC0-1.0", "MIT", "LicenseRef-Provider-Mark"].contains(&licence),
+            "{file}: {licence}"
+        );
+        assert!(root.join(format!("LICENSES/{licence}.txt")).is_file());
+    }
+}
+
+#[test]
+fn an_icon_is_one_path_on_the_grid_and_nothing_else() {
+    for good in [
+        "",
+        "M0 0h24v24H0z",
+        "M.5.5l3 4 2-1Z",
+        // Implicit linetos after a moveto, and numbers run together.
+        "M1 1 2 2 3 1.5 1e1 1E+1l1-1-1-1z",
+        // An arc's flags run into its next number.
+        "M23.197 4.503A6 6 0 0015 2.307a5.973 5.973 0 00-2.995 4.933z",
+        "M12 2c-3.853-.035-7 3-7.036 6.781S8 16 12 16q2 0 3 1t1 1z",
+        // Commas between numbers, spaces anywhere, closepaths in a row.
+        " M1,1 L2 , 2 A6,6,0,0,1,15,2 Z z ",
+    ] {
+        path_data(good).unwrap_or_else(|error| panic!("{good:?}: {error:#}"));
+    }
+    for (bad, why) in [
+        ("L1 1", "starts with a moveto"),
+        ("1 1", "starts with a moveto"),
+        ("M1 1L3", "takes more numbers"),
+        ("M1 1L3Z", "takes more numbers"),
+        ("M1 1C1 2 3 4 5", "takes more numbers"),
+        ("M1 1Z 3 3", "takes no numbers"),
+        // A command named without a whole set of numbers.
+        ("M", "takes more numbers"),
+        ("MZ", "takes more numbers"),
+        ("ML1 1", "takes more numbers"),
+        ("M1 1L", "takes more numbers"),
+        ("M1 1A Z", "takes more numbers"),
+        ("M1 1C L3 3", "takes more numbers"),
+        // A comma anywhere but between two numbers.
+        (",M1 1", "comma stands only between two numbers"),
+        ("M1,,1", "comma stands only between two numbers"),
+        ("M1 1L2 2,", "comma stands only between two numbers"),
+        ("M1 1,L2 2", "comma stands only between two numbers"),
+        ("M,1 1", "comma stands only between two numbers"),
+        // A number too large to be one, wherever it stands.
+        ("M1 1C1e999 2 3 4 5 5", "out of range"),
+        ("M1 1X2 2", "no path command"),
+        ("M1 1L2 2\"/><script>", "number is wanted"),
+        ("M1 1L.", "number is wanted"),
+        ("M1 1L2e 2", "exponent is wanted"),
+        ("M1 1A6 6 0 2 0 5 5", "flags are 0 or 1"),
+        // A mark left on the grid its site draws it on.
+        ("M51 90h1v1z", "outside the 24×24 grid"),
+        ("M1 1l30 0", "outside the 24×24 grid"),
+        ("M1 1H-1", "outside the 24×24 grid"),
+    ] {
+        let error = format!("{:#}", path_data(bad).unwrap_err());
+        assert!(error.contains(why), "{bad:?}: {error}");
+    }
+}

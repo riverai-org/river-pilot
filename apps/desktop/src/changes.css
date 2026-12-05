@@ -1,0 +1,202 @@
+/* The thread's Changes tab: a file list beside each file's diff. */
+.changes {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  container-type: inline-size;
+  font-size: 12px;
+}
+.changes-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-height: 36px;
+  padding: 6px 12px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+.changes-summary code {
+  font-family: var(--mono);
+  color: var(--text);
+}
+.changes-added,
+.changes-removed,
+.changes-number,
+.changes-hunk,
+.changes-file-path,
+.changes-file-name {
+  font-family: var(--mono);
+}
+.changes-added {
+  color: var(--success);
+}
+.changes-removed {
+  color: var(--error);
+}
+.changes-stale {
+  margin-left: auto;
+  color: var(--subtle);
+}
+.changes-body {
+  display: grid;
+  grid-template-columns: minmax(160px, 240px) minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+}
+.changes-files {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px;
+  overflow-y: auto;
+  border-right: 1px solid var(--border);
+}
+.changes-files button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  flex: none;
+}
+.changes-files button:hover {
+  background: var(--hover);
+}
+.changes-files button[aria-current] {
+  background: var(--selected);
+}
+.changes-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.changes-file-name span {
+  color: var(--subtle);
+}
+.changes-diffs {
+  min-width: 0;
+  overflow-y: auto;
+}
+.changes-file + .changes-file {
+  border-top: 1px solid var(--border);
+}
+.changes-file-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 4px 12px;
+  border: 0;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+}
+.changes-file-header:hover {
+  background: var(--hover);
+}
+.changes-file-header svg {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.changes-file-path {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.changes-status {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.changes-note {
+  margin: 0;
+  padding: 10px 12px;
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+}
+.changes-diff {
+  overflow-x: auto;
+  border-top: 1px solid var(--border);
+}
+/* As wide as its longest line, so a changed line's tint reaches the end when scrolled. */
+.changes-lines {
+  width: max-content;
+  min-width: 100%;
+  font: 12px/20px var(--mono);
+}
+.changes-hunk {
+  padding: 2px 12px;
+  color: var(--subtle);
+  background: var(--sidebar);
+}
+.changes-line {
+  display: grid;
+  grid-template-columns: 40px 40px 18px minmax(0, 1fr);
+}
+.changes-number {
+  padding-right: 8px;
+  color: var(--subtle);
+  text-align: right;
+  user-select: none;
+}
+.changes-sign {
+  color: var(--subtle);
+  text-align: center;
+  user-select: none;
+}
+.changes-line code {
+  padding-right: 12px;
+  font: inherit;
+  color: var(--text);
+  white-space: pre;
+  tab-size: 4;
+}
+.changes-line[data-change='added'] {
+  background: var(--success-bg);
+}
+.changes-line[data-change='added'] .changes-sign {
+  color: var(--success);
+}
+.changes-line[data-change='removed'] {
+  background: var(--error-bg);
+}
+.changes-line[data-change='removed'] .changes-sign {
+  color: var(--error);
+}
+/* A narrow pane stacks the file list above the diffs. */
+@container (max-width: 520px) {
+  .changes-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .changes-files {
+    max-height: 132px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .changes-line {
+    grid-template-columns: 32px 32px 14px minmax(0, 1fr);
+  }
+}

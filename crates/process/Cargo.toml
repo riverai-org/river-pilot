@@ -1,0 +1,43 @@
+[package]
+name = "river-pilot-process"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Child processes that each lead a process group of their own, ended before they are reaped"
+
+[lib]
+name = "river_pilot_process"
+
+[features]
+# A test's hold on the registry of live groups (`hold_live_groups`), to show
+# what waits on it; never for a build that ships.
+test-hooks = []
+tokio = ["dep:tokio"]
+
+[dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"], optional = true }
+tracing = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "time"] }
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = "deny"

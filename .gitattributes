@@ -1,0 +1,3 @@
+# Keep upstream notice license files verbatim so pinned SHA-256 verification
+# passes on Windows checkouts with core.autocrlf=true.
+scripts/notices-upstream/* -text

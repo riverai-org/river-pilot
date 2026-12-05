@@ -1,0 +1,10 @@
+[package]
+name = "rustls-provider"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Selects the process-wide Rustls crypto provider for workspace binaries"
+
+[dependencies]
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

@@ -1,0 +1,42 @@
+[package]
+name = "river-pilot-net"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "River Pilot's Iroh endpoint: settings, admission, protocol routing and framing"
+
+[lib]
+name = "river_pilot_net"
+
+[features]
+# Hooks other crates' tests use, such as a shorter step deadline. Never
+# turned on by a build that ships.
+test-support = ["dep:rustls-pki-types"]
+
+[dependencies]
+anyhow = "1"
+futures-util = "0.3"
+iroh = { version = "=1.5.0", default-features = false, features = ["portmapper", "tls-aws-lc-rs", "unstable-net-report"] }
+parking_lot = "0.12"
+# Only for test-support's relay roots.
+rustls-pki-types = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+url = "2"
+
+[dev-dependencies]
+iroh = { version = "=1.5.0", default-features = false, features = ["portmapper", "test-utils", "tls-aws-lc-rs", "unstable-net-report"] }
+# The relay server the network-namespace tests run (`examples/test_relay.rs`).
+iroh-relay = { version = "=1.5.0", default-features = false, features = ["server"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "test-util", "time"] }
+toml = "1.1"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = "deny"

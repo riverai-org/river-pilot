@@ -1,0 +1,421 @@
+package ai.river.pilot.ui
+
+import ai.river.pilot.AppModel
+import ai.river.pilot.AppTab
+import ai.river.pilot.R
+import ai.river.pilot.kit.ConnectionNotice
+import ai.river.pilot.kit.ConnectionState
+import ai.river.pilot.kit.DashboardSearch
+import ai.river.pilot.kit.HostState
+import ai.river.pilot.kit.Placement
+import ai.river.pilot.kit.StopAllReport
+import ai.river.pilot.kit.ThreadMark
+import ai.river.pilot.kit.ThreadTriage
+import ai.river.pilot.kit.mark
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+private val rootControlSize = 34.dp
+private val rootControlPadding = (RiverPilotMetrics.touchTarget - rootControlSize) / 2
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RootScreen(model: AppModel) {
+    model.offeredLink?.let { link -> OfferedLinkDialog(model, link) }
+    // While another River Pilot is still paired, a link's progress and failure show here; Settings shows its own.
+    // Settings too: its pairing form may be closed while a link pairs.
+    if (model.connects) PairingProgressDialog(model)
+    if (!model.connects) {
+        PairingScreen(model)
+        return
+    }
+    val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    var placement by rememberSaveable { mutableStateOf(Placement.Active) }
+    val screens = rememberSaveableStateHolder()
+    val route = model.route
+    val tab = model.selectedTab
+
+    var composing by rememberSaveable { mutableStateOf(false) }
+    var questions by rememberSaveable { mutableStateOf(false) }
+    // Keep search index and fleet data warm across thread/settings pushes so Back has zero flash.
+    val fleet = remember(hosts) { ThreadTriage.fleet(hosts, includeBacklog = true) }
+    val waitingCount = remember(fleet) { fleet.count { it.mark == ThreadMark.Waiting } }
+    var cachedSearchIndex by remember { mutableStateOf<DashboardSearch?>(null) }
+
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(model, lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { model.dashboard.follow(model.store) }
+    }
+    LaunchedEffect(hosts.map { it.id }) {
+        if (hosts.isNotEmpty()) {
+            if (model.orderingHost.isEmpty()) hosts.minOfOrNull { it.id }?.let(model::chooseOrderingHost)
+        }
+    }
+
+    if (model.showSettings) {
+        BackHandler { model.showSettings = false }
+        SettingsScreen(model, onDone = { model.showSettings = false })
+        return
+    }
+    if (route != null) {
+        BackHandler(onBack = model::back)
+        val page = "thread/${route.host}/${route.thread}"
+        DisposableEffect(route) {
+            onDispose { if (!model.retains(route)) screens.removeState(page) }
+        }
+        screens.SaveableStateProvider(page) {
+            ThreadScreen(model, route, onBack = model::back, onSettings = { model.showSettings = true })
+        }
+        return
+    }
+    if (questions) {
+        BackHandler { questions = false }
+        Scaffold(topBar = {
+            TopAppBar(
+                expandedHeight = RiverPilotMetrics.topBarHeight,
+                title = { Text(stringResource(R.string.inbox_title), style = MaterialTheme.typography.titleMedium) },
+                navigationIcon = { IconButton(onClick = { questions = false }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.inbox_back)) } },
+            )
+        }) { padding ->
+            Box(Modifier.padding(padding).consumeWindowInsets(padding).imePadding()) {
+                screens.SaveableStateProvider("questions") { QuestionsScreen(model) }
+            }
+        }
+        return
+    }
+    val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val threads = tab == AppTab.Threads
+    val page = if (tab == AppTab.Threads) "tab/Threads/$placement/${model.orderingHost}" else "tab/${tab.name}"
+    var headerScrolled by remember(page) { mutableStateOf(false) }
+    val pageColor = RiverPilotPalette.page
+    val notices = remember { SnackbarHostState() }
+    Scaffold(containerColor = pageColor, contentColor = MaterialTheme.colorScheme.onSurface,
+        // Above the floating dock, which the page draws over its own content.
+        snackbarHost = { SnackbarHost(notices, Modifier.padding(bottom = if (keyboard) 0.dp else floatingDockClearance)) },
+        topBar = {
+            Box(
+                Modifier.fillMaxWidth().background(pageColor).windowInsetsPadding(TopAppBarDefaults.windowInsets)
+                    .heightIn(min = RiverPilotMetrics.topBarHeight)
+                    .padding(horizontal = RiverPilotMetrics.pageMargin - rootControlPadding),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (headerScrolled) {
+                    Text(
+                        when (tab) {
+                            AppTab.Threads -> if (placement == Placement.Backlog) "Backlog" else stringResource(R.string.tab_threads)
+                            AppTab.PullRequests -> stringResource(R.string.tab_pull_requests)
+                            AppTab.Search -> stringResource(R.string.tab_search)
+                        },
+                        modifier = Modifier.padding(horizontal = RiverPilotMetrics.touchTarget).semantics { heading() },
+                        style = MaterialTheme.typography.titleMedium, color = RiverPilotPalette.ink,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        ConnectionStatus(
+                            model, model.orderingHost.ifEmpty { null }, onSettings = { model.showSettings = true },
+                            showHost = true, compact = headerScrolled,
+                        )
+                    }
+                    if (threads) Box {
+                        SidebarOptions(model, placement, { placement = it }, { questions = true }, notices)
+                    }
+                }
+            }
+        },
+    ) { padding ->
+        Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
+            val bottomClearance = if (keyboard) 8.dp else floatingDockClearance
+            screens.SaveableStateProvider(page) {
+                when (tab) {
+                    AppTab.Threads -> ThreadListScreen(model, placement, fleet, waitingCount, bottomClearance) { headerScrolled = it }
+                    AppTab.PullRequests -> PullRequestsScreen(model, bottomClearance) { headerScrolled = it }
+                    AppTab.Search -> SearchScreen(model, fleet, bottomClearance, cachedSearchIndex, { cachedSearchIndex = it }) { headerScrolled = it }
+                }
+            }
+            if (!keyboard) FloatingDock(tab, waitingCount, model::select, { composing = true }, Modifier.align(Alignment.BottomCenter))
+        }
+    }
+    if (composing) NewMessageSheet(model) { composing = false }
+}
+
+/** Choose the sidebar, its placement, or the cross-computer inbox; or stop every thread of the computer shown, and bring them back. */
+@Composable
+private fun SidebarOptions(
+    model: AppModel,
+    placement: Placement,
+    onPlacement: (Placement) -> Unit,
+    onQuestions: () -> Unit,
+    notices: SnackbarHostState,
+) {
+    val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    val connection by model.store.connection.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    var open by remember { mutableStateOf(false) }
+    var stopHost by rememberSaveable { mutableStateOf<String?>(null) }
+    // Stop All acts on one computer and the hosts linked to it: the one whose sidebar is shown.
+    val shown = if (model.orderingHost.isEmpty()) hosts.minByOrNull { it.id } else hosts.firstOrNull { it.id == model.orderingHost }
+    val reachable = shown != null && shown.online && connection == ConnectionState.Open
+
+    val resources = LocalResources.current
+    fun report(action: suspend () -> String) {
+        scope.launch {
+            val message =
+                try {
+                    action()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    model.store.error.value = failure.message
+                    resources.getString(R.string.sidebar_unconfirmed, shown?.name ?: resources.getString(R.string.sidebar_mac), failure.message)
+                }
+            notices.showSnackbar(message)
+        }
+    }
+    IconButton(onClick = { open = true }, modifier = Modifier.testTag("sidebar-options")) {
+        Icon(
+            painterResource(R.drawable.ic_sidebar_filter), contentDescription = stringResource(R.string.sidebar_options),
+            modifier = Modifier.size(rootControlSize).background(RiverPilotPalette.card, CircleShape)
+                .border(0.5.dp, RiverPilotPalette.border, CircleShape).padding(9.dp),
+            tint = RiverPilotPalette.ink,
+        )
+    }
+    DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        DropdownMenuItem(text = { Text(stringResource(R.string.inbox_title), style = MaterialTheme.typography.titleMedium) }, onClick = { open = false; onQuestions() }, modifier = Modifier.testTag("needs-inbox"))
+        HorizontalDivider()
+        DropdownMenuItem(text = { Text(stringResource(R.string.sidebar_stop_threads)) }, enabled = reachable, onClick = { open = false; stopHost = shown?.id }, modifier = Modifier.testTag("stop-all"))
+        DropdownMenuItem(
+            text = { Text(stringResource(R.string.sidebar_resume_threads)) },
+            enabled = reachable,
+            modifier = Modifier.testTag("resume-all"),
+            onClick = {
+                open = false
+                val host = shown ?: return@DropdownMenuItem
+                report { StopAllReport.resumed(model.store.resumeAll(host.id)) }
+            },
+        )
+        HorizontalDivider()
+        val saved = model.orderingHost
+        val missing = saved.isNotEmpty() && hosts.none { it.id == saved }
+        if (hosts.size > 1 || missing) {
+            if (missing) Choice(stringResource(R.string.sidebar_saved), selected = true) { open = false }
+            for (host in hosts.sortedBy { it.id }) {
+                Choice(host.name, selected = host.id == saved) {
+                    model.chooseOrderingHost(host.id)
+                    open = false
+                }
+            }
+            HorizontalDivider()
+        }
+        for ((option, label) in listOf(Placement.Active to R.string.sidebar_active, Placement.Backlog to R.string.sidebar_backlog)) {
+            Choice(stringResource(label), selected = placement == option) {
+                onPlacement(option)
+                open = false
+            }
+        }
+    }
+    if (stopHost != null) {
+        val target = shown?.takeIf { it.id == stopHost && reachable }
+        if (target == null) {
+            LaunchedEffect(stopHost) { stopHost = null }
+        } else {
+            StopAllDialog(target, onDismiss = { stopHost = null }) {
+                stopHost = null
+                report { StopAllReport.stopped(model.store.stopAll(target.id)) }
+            }
+        }
+    }
+}
+
+/** Says what Stop All will do on `host` before it does it, as the desktop's confirmation does. */
+@Composable
+private fun StopAllDialog(
+    host: HostState,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    val running = host.snapshot?.threads.orEmpty().count { it.isRunning }
+    val queued = host.snapshot?.queued.orEmpty().size
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.sidebar_stop_confirm)) },
+        text = { Text(StopAllReport.confirmation(host.name, running, queued)) },
+        confirmButton = { TextButton(onClick = onConfirm, modifier = Modifier.testTag("stop-all-confirm")) { Text(stringResource(R.string.sidebar_stop), color = MaterialTheme.colorScheme.error) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
+    )
+}
+
+@Composable
+private fun Choice(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    DropdownMenuItem(
+        text = { Text(label) },
+        leadingIcon = { RadioButton(selected = selected, onClick = null) },
+        onClick = onClick,
+    )
+}
+
+/** The settings button; after a sustained outage it says so instead. */
+@Composable
+fun ConnectionStatus(
+    model: AppModel,
+    hostId: String?,
+    onSettings: () -> Unit,
+    showHost: Boolean = false,
+    compact: Boolean = false,
+) {
+    val connection by model.store.connection.collectAsStateWithLifecycle()
+    val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    val available =
+        connection == ConnectionState.Open &&
+            hosts.any { (hostId == null || it.id == hostId) && it.online && it.snapshot != null && it.error == null }
+    var notice by remember { mutableStateOf(ConnectionNotice()) }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(available) {
+        notice = notice.update(available, System.currentTimeMillis())
+        while (!available) {
+            now = System.currentTimeMillis()
+            delay(1_000)
+        }
+    }
+    val offline = notice.isVisible(now)
+    val host = hosts.firstOrNull { it.id == hostId } ?: hosts.firstOrNull().takeIf { hostId == null }
+    var showingOffline by rememberSaveable(hostId) { mutableStateOf(false) }
+    val hostName = host?.name ?: stringResource(R.string.app_name)
+    if (showHost) {
+        val state = stringResource(when {
+            offline -> R.string.connection_offline
+            available -> R.string.connection_connected
+            else -> R.string.connection_connecting
+        })
+        val settingsLabel = stringResource(if (offline) R.string.connection_settings else R.string.nav_settings)
+        val dot = when {
+            offline -> RiverPilotPalette.error
+            available -> RiverPilotPalette.success
+            else -> RiverPilotPalette.subtle
+        }
+        val touchTarget = if (compact) Modifier.size(RiverPilotMetrics.touchTarget) else Modifier.heightIn(min = RiverPilotMetrics.touchTarget)
+        TextButton(
+            onClick = { if (offline) showingOffline = true else onSettings() },
+            contentPadding = PaddingValues(horizontal = rootControlPadding),
+            modifier = touchTarget.testTag("settings").semantics {
+                contentDescription = hostName
+                stateDescription = state
+                onClick(label = settingsLabel, action = null)
+            },
+        ) {
+            Box(Modifier.size(rootControlSize).background(RiverPilotPalette.ink, CircleShape), contentAlignment = Alignment.Center) {
+                Icon(painterResource(R.drawable.ic_river_pilot_mark), null, Modifier.size(18.dp), tint = RiverPilotPalette.page)
+                Spacer(Modifier.align(Alignment.BottomEnd).offset(x = 1.dp, y = 1.dp)
+                    .size(13.dp).background(RiverPilotPalette.page, CircleShape).padding(2.dp).background(dot, CircleShape))
+            }
+            if (!compact) {
+                Spacer(Modifier.width(8.dp))
+                Text(hostName, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleSmall,
+                    color = RiverPilotPalette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.width(6.dp))
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp), tint = RiverPilotPalette.muted)
+            }
+        }
+    } else if (offline) {
+        TextButton(onClick = { showingOffline = true }, modifier = Modifier.testTag("settings")) {
+            Text(stringResource(R.string.connection_host_offline, hostName), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    } else {
+        IconButton(onClick = onSettings, modifier = Modifier.testTag("settings")) {
+            Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.nav_settings))
+        }
+    }
+    if (showingOffline) OfflineSheet(model, hostId, onDismiss = { showingOffline = false }, onSettings = {
+        showingOffline = false
+        onSettings()
+    })
+}
+
+@Composable
+internal fun rememberRootListState(onHeaderScrolled: (Boolean) -> Unit): LazyListState {
+    val state = rememberLazyListState()
+    val threshold = with(LocalDensity.current) { 96.dp.roundToPx() }
+    val scrolled by remember(state, threshold) {
+        derivedStateOf { state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > threshold }
+    }
+    LaunchedEffect(scrolled) { onHeaderScrolled(scrolled) }
+    return state
+}

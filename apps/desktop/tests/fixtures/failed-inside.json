@@ -1,0 +1,4 @@
+{
+  "parks": "act failed inside the daemon and may have run in part; treat it as a call that may have run before the link dropped",
+  "doesNotPark": "act failed inside the daemon; it may have run in part"
+}

@@ -1,0 +1,238 @@
+{
+  "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+  "id": 1,
+  "result": {
+    "activity": {},
+    "alerts": {
+      "33333333-3333-4333-8333-333333333333": 1
+    },
+    "capabilities": {
+      "attachments": true,
+      "commands": true,
+      "dashboard": true,
+      "items": true,
+      "modelSettings": true,
+      "models": true,
+      "needs": true,
+      "newThreads": true,
+      "questionBatches": true,
+      "questionDismiss": true,
+      "sidebarOrder": true,
+      "steers": true,
+      "sync": true,
+      "syncHead": true,
+      "turns": true,
+      "warpEdits": true
+    },
+    "inboxPending": {},
+    "items": [
+      {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "id": "t2",
+        "kind": "tool",
+        "seq": 6,
+        "state": "running",
+        "text": "",
+        "threadId": "11111111-1111-4111-8111-111111111111",
+        "tool": {
+          "arguments": {
+            "query": "Origin"
+          },
+          "name": "search"
+        }
+      },
+      {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "id": "q1",
+        "kind": "question",
+        "request": {
+          "id": "q1",
+          "question": true,
+          "questions": [
+            {
+              "id": "q1",
+              "multiple": false,
+              "options": [
+                "Roots",
+                "Leaf"
+              ],
+              "question": "Pin the roots or the leaf?"
+            }
+          ]
+        },
+        "seq": 9,
+        "state": "pending",
+        "text": "Pin the roots or the leaf?",
+        "threadId": "22222222-2222-4222-8222-222222222222"
+      },
+      {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "id": "ap1",
+        "kind": "approval",
+        "request": {
+          "id": "req-ap1",
+          "question": false
+        },
+        "seq": 12,
+        "state": "pending",
+        "text": "git worktree remove /Users/ada/code/webapp-old",
+        "threadId": "33333333-3333-4333-8333-333333333333"
+      },
+      {
+        "at": "2026-10-19T17:00:00.000Z",
+        "display": "reply",
+        "doneAt": "2026-10-19T17:00:00.000Z",
+        "id": "s1",
+        "kind": "system",
+        "seq": 14,
+        "state": "complete",
+        "text": "Worktree /tmp/x is dirty; left in place",
+        "threadId": "33333333-3333-4333-8333-333333333333"
+      }
+    ],
+    "outstandingRequests": [],
+    "queued": [
+      {
+        "attachments": [],
+        "id": "5d1a9c2e-0000-4000-8000-000000000001",
+        "message": {
+          "text": "Also add a settings screen.",
+          "type": "text"
+        },
+        "prompt": "Also add a settings screen.",
+        "skills": [],
+        "state": "queued",
+        "threadId": "11111111-1111-4111-8111-111111111111"
+      }
+    ],
+    "repoUrls": {
+      "11111111-1111-4111-8111-111111111111": "https://github.com/acme/app",
+      "22222222-2222-4222-8222-222222222222": "https://github.com/acme/app",
+      "33333333-3333-4333-8333-333333333333": "https://github.com/acme/app",
+      "44444444-4444-4444-8444-444444444444": "https://github.com/acme/app"
+    },
+    "sidebarThreads": [
+      {
+        "compacting": false,
+        "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+        "id": "11111111-1111-4111-8111-111111111111",
+        "parent": null,
+        "placement": "active",
+        "position": 0,
+        "status": "running",
+        "title": "River Pilot iOS: first-class native client",
+        "unread": false,
+        "warp": "a1b2c3d4-0001-4000-8000-000000000001"
+      },
+      {
+        "compacting": false,
+        "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+        "id": "22222222-2222-4222-8222-222222222222",
+        "parent": null,
+        "placement": "active",
+        "position": 1,
+        "status": "waiting",
+        "title": "Review relay pinning",
+        "unread": true,
+        "warp": "a1b2c3d4-0001-4000-8000-000000000001"
+      },
+      {
+        "compacting": false,
+        "host": "0f6a0d1e-6c1f-4f1e-9d58-2a9a8b1c2d3e",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "parent": null,
+        "placement": "active",
+        "position": 2,
+        "status": "waiting",
+        "title": "Janitor",
+        "unread": true,
+        "warp": null
+      }
+    ],
+    "threads": [
+      {
+        "compacting": false,
+        "contextWindow": null,
+        "cwd": "/Users/ada/code/webapp-ios",
+        "effort": "",
+        "id": "11111111-1111-4111-8111-111111111111",
+        "lastUsedAt": "2026-10-19T17:00:00.000Z",
+        "model": "",
+        "parent": null,
+        "placement": "active",
+        "position": 0,
+        "runningTools": [
+          "t2"
+        ],
+        "status": "running",
+        "title": "River Pilot iOS: first-class native client",
+        "unread": false,
+        "waitingOnTools": true,
+        "warp": "a1b2c3d4-0001-4000-8000-000000000001",
+        "window": 0
+      },
+      {
+        "compacting": false,
+        "contextWindow": null,
+        "cwd": "/Users/ada/code/webapp-ios",
+        "effort": "",
+        "id": "44444444-4444-4444-8444-444444444444",
+        "lastUsedAt": "2026-10-19T17:00:00.000Z",
+        "model": "",
+        "parent": null,
+        "placement": "retired",
+        "position": 0,
+        "status": "idle",
+        "title": "Old experiment",
+        "unread": false,
+        "warp": null,
+        "window": 0
+      },
+      {
+        "compacting": false,
+        "contextWindow": null,
+        "cwd": "/Users/ada/code/webapp-ios",
+        "effort": "",
+        "id": "22222222-2222-4222-8222-222222222222",
+        "lastUsedAt": "2026-10-19T17:00:00.000Z",
+        "model": "",
+        "parent": null,
+        "placement": "active",
+        "position": 1,
+        "status": "waiting",
+        "title": "Review relay pinning",
+        "unread": true,
+        "warp": "a1b2c3d4-0001-4000-8000-000000000001",
+        "window": 0
+      },
+      {
+        "compacting": false,
+        "contextWindow": null,
+        "cwd": "/Users/ada/code/webapp-ios",
+        "effort": "",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "lastUsedAt": "2026-10-19T17:00:00.000Z",
+        "model": "",
+        "parent": null,
+        "placement": "active",
+        "position": 2,
+        "status": "waiting",
+        "title": "Janitor",
+        "unread": true,
+        "warp": null,
+        "window": 0
+      }
+    ],
+    "warps": [
+      {
+        "color": 3,
+        "id": "a1b2c3d4-0001-4000-8000-000000000001",
+        "name": "River Pilot"
+      }
+    ]
+  },
+  "type": "result"
+}
