@@ -76,6 +76,17 @@ impl ChatClient {
         Ok(self)
     }
 
+    pub fn with_header_policy(mut self, policy: crate::responses::HeaderPolicy) -> Result<Self> {
+        policy.apply_to(&mut self.headers)?;
+        self.authorizer = self.authorizer.with_header_policy(policy);
+        Ok(self)
+    }
+
+    pub fn with_preflight(mut self, preflight: Option<crate::responses::Preflight>) -> Self {
+        self.authorizer = self.authorizer.with_preflight(preflight);
+        self
+    }
+
     pub fn with_dialect(mut self, dialect: Dialect) -> Self {
         self.dialect = dialect;
         self

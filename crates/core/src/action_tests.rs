@@ -733,6 +733,7 @@ fn tier(action: &Action) -> Tier {
         | Action::CloseThread { .. }
         | Action::DeleteThread { .. }
         | Action::SetDelegate { .. }
+        | Action::SetFlag { .. }
         | Action::SaveDraft { .. }
         | Action::Send { .. }
         | Action::StopAll { .. }
@@ -778,6 +779,7 @@ fn acting_on_another_thread_follows_one_table_of_authority() {
         json!({"action":"dismiss_need","id":"t","need":"n"}),
         json!({"action":"restore_need","id":"t","need":"n"}),
         json!({"action":"set_delegate","id":"t","delegate":true}),
+        json!({"action":"set_flag","id":"t","flag":"private","enabled":true}),
         json!({"action":"fork_thread","id":"t"}),
         json!({"action":"close_thread","id":"t"}),
         json!({"action":"delete_thread","id":"t"}),
@@ -2180,6 +2182,136 @@ async fn deleted_threads_hold_no_place_in_a_move() -> anyhow::Result<()> {
     assert!(
         retired.iter().position(|id| *id == one) < retired.iter().position(|id| *id == two),
         "{retired:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn flag_schema_version_protects_rollback_while_flagged_threads_exist() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let user_version = |store: &Store| -> anyhow::Result<i64> {
+        Ok(store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    };
+    assert_eq!(user_version(&store)?, 2);
+
+    let id = uuid::Uuid::new_v4().to_string();
+    store.create(&id, "Flagged", workspace(root.path()))?;
+    assert_eq!(user_version(&store)?, 2);
+
+    store.set_flag(&id, "private", true)?;
+    assert_eq!(
+        user_version(&store)?,
+        3,
+        "setting a thread flag must bump PRAGMA user_version to 3"
+    );
+
+    // Reopening with the current store accepts version 3 and keeps it at 3.
+    drop(store);
+    let mut store = Store::open(root.path())?;
+    assert_eq!(user_version(&store)?, 3);
+
+    // Clearing the flag drops user_version back to 2 for ordinary rollback.
+    store.set_flag(&id, "private", false)?;
+    assert_eq!(user_version(&store)?, 2);
+
+    // Re-flag, retire, and delete: stays version 3 until purged!
+    store.set_flag(&id, "private", true)?;
+    assert_eq!(user_version(&store)?, 3);
+    let mut thread = store.thread(&id)?;
+    thread.placement = Placement::Retired;
+    store.save_thread(&thread)?;
+    store.delete_thread(&id)?;
+    assert_eq!(
+        user_version(&store)?,
+        3,
+        "deleted-but-unpurged flagged thread must keep user_version at 3"
+    );
+
+    let (core, _) = collecting_core(root.path(), store);
+    assert!(crate::purge::purge(&core, &id, usize::MAX)?);
+    assert_eq!(
+        user_version(&core.state.store.lock())?,
+        2,
+        "purging the last flagged thread returns user_version to 2"
+    );
+
+    // Receiving a flagged replica from another host also bumps user_version to 3.
+    let remote_root = tempfile::tempdir()?;
+    let mut remote = Store::open(remote_root.path())?;
+    let replica_id = uuid::Uuid::new_v4().to_string();
+    remote.create(&replica_id, "Replica", workspace(remote_root.path()))?;
+    let replica = remote.set_flag(&replica_id, "private", true)?;
+    core.state.store.lock().replica_put_thread(&replica)?;
+    assert_eq!(user_version(&core.state.store.lock())?, 3);
+
+    // Failure injection: if PRAGMA user_version sync fails during save_thread or
+    // replica_put_thread, the thread write must roll back atomically so no flagged
+    // thread is ever committed at user_version=2.
+    {
+        let fail_root = tempfile::tempdir()?;
+        let mut fail_store = Store::open(fail_root.path())?;
+        let tid = uuid::Uuid::new_v4().to_string();
+        fail_store.create(&tid, "Atomic Fence", workspace(fail_root.path()))?;
+        assert_eq!(user_version(&fail_store)?, 2);
+
+        crate::store::fail_next_flag_schema_sync(true);
+        assert!(fail_store.set_flag(&tid, "private", true).is_err());
+        assert!(
+            fail_store.thread(&tid)?.flags.is_empty(),
+            "save_thread must roll back flag write when user_version sync fails"
+        );
+        assert_eq!(user_version(&fail_store)?, 2);
+
+        let remote_root = tempfile::tempdir()?;
+        let mut remote = Store::open(remote_root.path())?;
+        let rid = uuid::Uuid::new_v4().to_string();
+        remote.create(&rid, "Remote Flagged", workspace(remote_root.path()))?;
+        let flagged_replica = remote.set_flag(&rid, "private", true)?;
+
+        crate::store::fail_next_flag_schema_sync(true);
+        assert!(fail_store.replica_put_thread(&flagged_replica).is_err());
+        assert!(
+            fail_store.find_thread(&rid)?.is_none(),
+            "replica_write must roll back flagged replica when user_version sync fails"
+        );
+        assert_eq!(user_version(&fail_store)?, 2);
+    }
+
+    // Importing an unrecognized flagged manifest fails closed and leaves destination at v2.
+    let manifest = remote.manifest(&replica_id)?;
+    let dest_root = tempfile::tempdir()?;
+    let mut dest = Store::open(dest_root.path())?;
+    assert_eq!(user_version(&dest)?, 2);
+    assert!(
+        dest.import_thread(&manifest, &remote.host, "Other")
+            .is_err()
+    );
+    assert_eq!(user_version(&dest)?, 2);
+
+    let plan_details: Vec<String> = dest
+        .conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT EXISTS(
+                 SELECT 1 FROM threads
+                 WHERE json_type(body,'$.flags')='array'
+                   AND json_array_length(body,'$.flags')>0
+                   AND NOT (
+                       json_extract(body,'$.deleted')=1
+                       AND id IN (SELECT thread_id FROM purged_threads)
+                   )
+             )",
+        )?
+        .query_map([], |row| row.get::<_, String>(3))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert!(
+        plan_details
+            .iter()
+            .any(|detail| detail.contains("threads_flagged")),
+        "flag schema query must use the threads_flagged partial index, got: {plan_details:?}"
     );
     Ok(())
 }

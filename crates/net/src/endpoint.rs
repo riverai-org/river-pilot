@@ -283,6 +283,9 @@ struct Shared {
     closing: watch::Sender<Option<Close>>,
     /// Told once iroh has closed, so connections still running are ended.
     stop: Notify,
+    /// Set once iroh's endpoint stops taking connections though nothing
+    /// here closed it: see [`Endpoint::lost`].
+    lost: watch::Sender<bool>,
     step_deadline: Duration,
     /// Whether relays are configured, so a phone's dial may also arrive
     /// relayed.
@@ -893,6 +896,14 @@ impl Dialer {
         connection.set_receive_window(VarInt::MAX);
         Ok(connection)
     }
+
+    /// Ends iroh's endpoint under the [`Endpoint`] this dials from, as iroh
+    /// does by itself when its sockets fail: for a test of what follows
+    /// [`Endpoint::lost`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn end_underneath(&self) {
+        self.0.close().await;
+    }
 }
 
 /// The daemon's Iroh endpoint.
@@ -960,6 +971,7 @@ impl Endpoint {
             live: Mutex::default(),
             closing: watch::Sender::new(None),
             stop: Notify::new(),
+            lost: watch::Sender::new(false),
             step_deadline,
             relays: !matches!(settings.relays, Relays::None),
             unfinished: Mutex::default(),
@@ -1148,6 +1160,28 @@ impl Endpoint {
     /// Tells iroh the network changed, so it looks for paths again.
     pub async fn network_change(&self) {
         self.inner.network_change().await;
+    }
+
+    /// Resolves once iroh's endpoint has stopped taking connections though
+    /// nothing closed it; never for an endpoint that [`Endpoint::close`]
+    /// ends. iroh shuts its QUIC endpoint down for good once every
+    /// transport fails to receive, which an endpoint with no relay does
+    /// when its sockets do. On a change of the machine's network
+    /// interfaces iroh closes each socket and binds it again, and that bind
+    /// fails when the address is gone, or while anything else still holds
+    /// the socket, as a child process does between its fork and its exec.
+    /// The endpoint then keeps its id and may even hold its port again
+    /// after a later change, but no connection reaches it: the caller
+    /// starts another.
+    pub async fn lost(&self) {
+        let mut lost = self.shared.lost.subscribe();
+        // The sender lives in `shared`, which this endpoint holds.
+        let _ = lost.wait_for(|lost| *lost).await;
+    }
+
+    /// Whether [`Endpoint::lost`] has resolved.
+    pub fn is_lost(&self) -> bool {
+        *self.shared.lost.borrow()
     }
 
     /// Returns a cloneable handle for opening outbound connections from this
@@ -1460,7 +1494,12 @@ async fn accept(endpoint: iroh::Endpoint, shared: Arc<Shared>) {
             _ = closing.wait_for(Option::is_some) => break,
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
             incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else { break };
+                let Some(incoming) = incoming else {
+                    // Nothing here closed it, or the first arm would have
+                    // run: iroh's endpoint ended by itself.
+                    shared.lost.send_replace(true);
+                    break;
+                };
                 if let Some(admitting) = admit(&shared, incoming) {
                     connections.spawn(serve(shared.clone(), admitting));
                 }

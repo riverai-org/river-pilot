@@ -148,6 +148,7 @@ fn refused_by_a_daemon(call: &Value) {
 #[derive(Clone, Copy, PartialEq)]
 enum Peer {
     Multi,
+    MultiWithoutFlags,
     OneCall,
     /// From before `ping`: refuses it, and answers one call per connection.
     BeforePing,
@@ -200,10 +201,16 @@ fn serve(
                             Some(json!({"id": call["id"], "error": "malformed session call"}))
                         }
                         (true, _) => {
-                            let capabilities: &[&str] = if peer == Peer::Multi {
-                                &[MULTI_CALL, river_pilot_core::session::MODELS_ROUTED]
-                            } else {
-                                &[]
+                            let capabilities: &[&str] = match peer {
+                                Peer::Multi => &[
+                                    MULTI_CALL,
+                                    river_pilot_core::session::MODELS_ROUTED,
+                                    river_pilot_core::link::THREAD_FLAGS,
+                                ],
+                                Peer::MultiWithoutFlags => {
+                                    &[MULTI_CALL, river_pilot_core::session::MODELS_ROUTED]
+                                }
+                                Peer::OneCall | Peer::BeforePing => &[],
                             };
                             Some(json!({"id": call["id"], "ok": {"capabilities": capabilities}}))
                         }
@@ -220,7 +227,9 @@ fn serve(
                         }
                     };
                     let Some(reply) = reply else { break };
-                    if writeln!(stream, "{reply}").is_err() || peer != Peer::Multi {
+                    if writeln!(stream, "{reply}").is_err()
+                        || !matches!(peer, Peer::Multi | Peer::MultiWithoutFlags)
+                    {
                         break;
                     }
                 }
@@ -716,6 +725,7 @@ fn anywhere() -> Place {
         effort: None,
         worktree: false,
         branch: None,
+        flags: Vec::new(),
     }
 }
 
@@ -6623,5 +6633,156 @@ fn esc_at_a_question_takes_back_a_waiting_message_too() -> Result<()> {
     assert!(app.sending().is_none(), "the stopped work is not sent on");
     let shown = screen_of(&app, 160, 14)?;
     assert!(shown.contains("❯ [File #1] go on"), "{shown}");
+    Ok(())
+}
+
+#[test]
+fn thread_new_with_flag_rejects_pre_flags_daemon_before_create_or_send() -> Result<()> {
+    let (_dir, conn, calls) = fixture_with(Peer::MultiWithoutFlags, |_call| Some(json!({})))?;
+    let mut river_pilot = RiverPilot { conns: vec![conn] };
+    let mut place = anywhere();
+    place.flags = vec!["private".into()];
+    let command = ThreadCommand::New {
+        message: "top secret prompt".into(),
+        place,
+        key: Key { key: None },
+        wait: Wait {
+            wait: false,
+            timeout: 10,
+        },
+    };
+    let err = thread(&mut river_pilot, command, &Out { json: false }).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("does not support thread flags"),
+        "expected update error, got: {err:#}"
+    );
+    assert!(
+        calls.lock().is_empty(),
+        "must not send create or send to a pre-flags daemon: {:?}",
+        *calls.lock()
+    );
+    Ok(())
+}
+
+#[test]
+fn thread_new_with_flag_rejects_missing_flag_in_create_reply_before_send() -> Result<()> {
+    let (_dir, conn, calls) = fixture_with(Peer::Multi, |call| {
+        if call["operation"] == "create" {
+            Some(json!({"id": call["threadId"], "title": "t"}))
+        } else {
+            Some(json!({}))
+        }
+    })?;
+    let mut river_pilot = RiverPilot { conns: vec![conn] };
+    let mut place = anywhere();
+    place.flags = vec!["private".into()];
+    let command = ThreadCommand::New {
+        message: "top secret prompt".into(),
+        place,
+        key: Key { key: None },
+        wait: Wait {
+            wait: false,
+            timeout: 10,
+        },
+    };
+    let err = thread(&mut river_pilot, command, &Out { json: false }).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("without requested flag"),
+        "expected missing flag error, got: {err:#}"
+    );
+    let recorded = calls.lock();
+    assert_eq!(recorded.len(), 1, "only create should run: {recorded:?}");
+    assert_eq!(recorded[0]["operation"], "create");
+    assert!(
+        !recorded
+            .iter()
+            .any(|call| call["action"]["action"] == "send"),
+        "must never send sensitive prompt when requested flag is absent: {recorded:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn thread_new_with_flag_rejects_pre_flags_linked_host_before_create_or_send() -> Result<()> {
+    let (_dir, conn, calls) = fixture_with(Peer::Multi, |call| {
+        if call["method"] == "hosts" {
+            Some(json!({
+                "self": {"id": "local", "name": "local"},
+                "hosts": [{
+                    "id": "peer-old",
+                    "name": "old-vm",
+                    "daemon": {"capabilities": ["hosts"]}
+                }]
+            }))
+        } else {
+            Some(json!({}))
+        }
+    })?;
+    let mut river_pilot = RiverPilot { conns: vec![conn] };
+    let mut place = anywhere();
+    place.host = Some("old-vm".into());
+    place.flags = vec!["private".into()];
+    let command = ThreadCommand::New {
+        message: "top secret prompt".into(),
+        place,
+        key: Key { key: None },
+        wait: Wait {
+            wait: false,
+            timeout: 10,
+        },
+    };
+    let err = thread(&mut river_pilot, command, &Out { json: false }).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("does not support thread flags"),
+        "expected linked-host update error, got: {err:#}"
+    );
+    let recorded = calls.lock();
+    assert!(
+        !recorded.iter().any(|call| call["operation"] == "create"),
+        "must not send create to pre-flags linked host: {recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|call| call["action"]["action"] == "send"),
+        "must not send prompt to pre-flags linked host: {recorded:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn thread_new_with_flag_succeeds_when_daemon_confirms_flag() -> Result<()> {
+    let (_dir, conn, calls) = fixture_with(Peer::Multi, |call| {
+        if call["operation"] == "create" {
+            Some(json!({"id": call["threadId"], "title": "t", "flags": ["private"]}))
+        } else {
+            Some(json!({"requestId": "req-1"}))
+        }
+    })?;
+    let mut river_pilot = RiverPilot { conns: vec![conn] };
+    let mut place = anywhere();
+    place.flags = vec!["private".into()];
+    let command = ThreadCommand::New {
+        message: "top secret prompt".into(),
+        place,
+        key: Key { key: None },
+        wait: Wait {
+            wait: false,
+            timeout: 10,
+        },
+    };
+    let code = thread(&mut river_pilot, command, &Out { json: false })?;
+    assert_eq!(code, 0);
+    let recorded = calls.lock();
+    assert!(
+        recorded.iter().any(|call| call["operation"] == "create"),
+        "create sent"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|call| call["action"]["action"] == "send"),
+        "send runs once flag is confirmed"
+    );
     Ok(())
 }

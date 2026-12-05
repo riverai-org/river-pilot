@@ -1171,6 +1171,27 @@ async fn closing_the_endpoint_tells_every_connection_it_is_restarting() {
 }
 
 #[tokio::test]
+async fn an_endpoint_iroh_ends_by_itself_is_lost_and_one_closed_here_is_not() {
+    let ended = daemon(Mode::Hello).await;
+    assert!(
+        still_waiting(ended.endpoint.lost()).await,
+        "an endpoint that takes connections is not lost"
+    );
+    assert!(!ended.endpoint.is_lost());
+    ended.endpoint.dialer().end_underneath().await;
+    within(ended.endpoint.lost()).await;
+    assert!(ended.endpoint.is_lost());
+
+    let closed = daemon(Mode::Hello).await;
+    within(closed.endpoint.close(Close::restarting())).await;
+    assert!(
+        still_waiting(closed.endpoint.lost()).await,
+        "closing an endpoint does not lose it"
+    );
+    assert!(!closed.endpoint.is_lost());
+}
+
+#[tokio::test]
 async fn a_saved_port_is_kept_and_a_taken_one_is_an_error_not_a_new_port() {
     let first = within(Endpoint::bind(Options::new(
         loopback_settings(0),

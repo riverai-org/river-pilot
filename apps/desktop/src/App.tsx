@@ -78,6 +78,7 @@ import {
   sendsCommand,
   showingHost,
   saveDeferred,
+  pendingThreadFlags,
   settleWithoutHubRev,
   unconfirmedThreads,
 } from './state';
@@ -144,7 +145,15 @@ import { ImportDialog } from './ImportRecent';
 import { HostGlyph } from './HostGlyph';
 import { coalesceToFrame } from './nextFrame';
 import { ChiefHint } from './ChiefHint';
-import { DelegateMark, ThreadLabel, TitleWarp } from './ThreadLabel';
+import {
+  DELEGATE_TOOLTIP,
+  DelegateMark,
+  ThreadBadgeMarks,
+  ThreadFlagMarks,
+  ThreadLabel,
+  TitleWarp,
+} from './ThreadLabel';
+import type { ExtensionMetadata } from './extensions';
 import { SidebarTooltips, ThreadTooltip } from './ThreadTooltip';
 import { InstantTooltip } from './InstantTooltip';
 import { LinkHoverBar } from './LinkHoverBar';
@@ -209,6 +218,9 @@ import {
   holdsUnsent,
   submit,
   uploading,
+  beginFlagChange,
+  confirmFlagChange,
+  failFlagChange,
   uploadsSettled,
   withdrawSends,
 } from './outbox';
@@ -608,6 +620,7 @@ export function App() {
     startupTranscript.current = undefined;
   }, [initialized]);
   const [config, setConfig] = useState<Config>(defaultConfig);
+  const [extensionMetadata, setExtensionMetadata] = useState<ExtensionMetadata | null>(null);
   const pigeons = useRef(false);
   useEffect(() => {
     pigeons.current = config.pigeonPost;
@@ -1232,6 +1245,10 @@ export function App() {
   const [unconfirmed, setUnconfirmed] = useState<ReadonlySet<string>>(() => new Set());
   /** Created threads whose create answer a dropped link lost (`uncertainCreates`), for the Discard item. */
   const [lostCreates, setLostCreates] = useState<ReadonlySet<string>>(() => new Set());
+  /** Flags optimistically enabled on each thread while `set_flag` still waits for daemon confirmation. */
+  const [pendingFlags, setPendingFlags] = useState<ReadonlyMap<string, ReadonlySet<string>>>(
+    () => new Map(),
+  );
   const markUnconfirmed = useRef(() => {
     const lost = new Set(uncertainCreates.current.keys());
     const ids = unconfirmedThreads(pendingIntents.current.values(), Date.now() - UNCONFIRMED_MS);
@@ -1240,6 +1257,17 @@ export function App() {
       current.size === next.size && [...next].every((id) => current.has(id)) ? current : next;
     setUnconfirmed(unchanged(ids));
     setLostCreates(unchanged(lost));
+    const nextFlags = pendingThreadFlags(pendingIntents.current.values());
+    setPendingFlags((current) => {
+      if (current.size !== nextFlags.size) return nextFlags;
+      for (const [tid, flags] of nextFlags) {
+        const prev = current.get(tid);
+        if (!prev || prev.size !== flags.size || ![...flags].every((flag) => prev.has(flag))) {
+          return nextFlags;
+        }
+      }
+      return current;
+    });
   });
   useEffect(() => {
     const timer = setInterval(() => markUnconfirmed.current(), 1_000);
@@ -1320,8 +1348,17 @@ export function App() {
         if (exists === undefined) return;
         if (!exists) {
           pendingIntents.current.delete(intent.id);
+          if (intent.action.action === 'set_flag') {
+            failFlagChange(
+              intent.threadId,
+              intent.id,
+              intent.action.enabled,
+              new Error('Thread was not created'),
+            );
+          }
           intentQueue.current = intentQueue.current.filter((entry) => entry.id !== intent.id);
           persistQueue();
+          markUnconfirmed.current();
           continue;
         }
         intent.sentAt ??= Date.now();
@@ -1338,6 +1375,9 @@ export function App() {
             // The answer can beat the owner's row: the edit stays shown until
             // a row that includes it arrives.
             receiveAnswer(hostThreads.current, pendingIntents.current, intent, reply);
+            if (intent.action.action === 'set_flag') {
+              confirmFlagChange(intent.threadId, intent.id);
+            }
             if (isRepeated(reply)) showHost(threadId);
             markUnconfirmed.current();
           },
@@ -1365,6 +1405,9 @@ export function App() {
               return;
             }
             pendingIntents.current.delete(intent.id);
+            if (intent.action.action === 'set_flag') {
+              failFlagChange(intent.threadId, intent.id, intent.action.enabled, error);
+            }
             setState((current) =>
               refuse(current, hostThreads.current, pendingIntents.current, intent),
             );
@@ -1407,6 +1450,10 @@ export function App() {
         ),
       };
       pendingIntents.current.set(intent.id, intent);
+      if (action.action === 'set_flag') {
+        beginFlagChange(intent.threadId, intent.id);
+        markUnconfirmed.current();
+      }
       setState((current) => applyIntent(current, action));
       intentQueue.current.push(intent);
       persistQueue();
@@ -1420,7 +1467,11 @@ export function App() {
   useEffect(() => {
     if (!initialized) return;
     intentQueue.current = [...loadDeferred(localStorage, 'hub'), ...intentQueue.current];
-    for (const intent of intentQueue.current) pendingIntents.current.set(intent.id, intent);
+    for (const intent of intentQueue.current) {
+      pendingIntents.current.set(intent.id, intent);
+      if (intent.action.action === 'set_flag') beginFlagChange(intent.threadId, intent.id);
+    }
+    markUnconfirmed.current();
   }, [initialized]);
   const [windowFocused, setWindowFocused] = useState(() => document.hasFocus());
   useEffect(() => {
@@ -3050,6 +3101,15 @@ export function App() {
           setConfig(mergeConfig(payload));
         }),
       );
+      stops.push(
+        await listen<ExtensionMetadata>('river-pilot-extension-metadata', ({ payload }) => {
+          setExtensionMetadata(payload);
+        }),
+      );
+      void (async () => {
+        const meta = await invoke<ExtensionMetadata | undefined>('extension_metadata');
+        if (meta) setExtensionMetadata(meta);
+      })().catch(() => {});
       stops.push(await listen('river-pilot-open-settings', () => nativeOpenSettings()));
       stops.push(await listen('river-pilot-all-work', () => showDestination('history')));
       stops.push(
@@ -4614,13 +4674,18 @@ export function App() {
                         {!compact && (
                           <ThreadIndicator {...indicator} host={t.host} nativeTooltip={false} />
                         )}
-                        <ThreadLabel thread={t} warp={rowWarp}>
+                        <ThreadLabel
+                          thread={t}
+                          warp={rowWarp}
+                          pendingFlags={pendingFlags.get(t.id)}
+                        >
                           {renameField(t)}
                         </ThreadLabel>
                       </RowControl>
                       <ThreadTooltip
                         thread={t}
                         warp={rowWarp}
+                        pendingFlags={pendingFlags.get(t.id)}
                         indicator={!compact ? threadIndicatorState(indicator).label : undefined}
                         status={[status, !['idle', 'delegating'].includes(t.status) && summary]
                           .filter(Boolean)
@@ -4744,8 +4809,22 @@ export function App() {
       )}
       <TitleWarp warp={warpOf(thread)} />
       {thread?.delegate && (
-        <DelegateMark size={14} className="title-delegate" label="Acts for you" />
+        <DelegateMark
+          size={14}
+          className="title-delegate"
+          label="Acts for you"
+          tooltip={DELEGATE_TOOLTIP}
+          focusable
+        />
       )}
+      <ThreadFlagMarks
+        flags={thread?.flags}
+        pendingFlags={thread ? pendingFlags.get(thread.id) : undefined}
+        size={14}
+        className="title-flag-mark"
+        focusable
+      />
+      <ThreadBadgeMarks thread={thread} size={14} className="title-flag-mark" focusable />
       <h1>{thread?.title ?? ''}</h1>
     </div>
   );
@@ -5461,6 +5540,7 @@ export function App() {
             effort: config.defaultEffort,
           })}
           config={config}
+          extensionMetadata={extensionMetadata}
           close={() => setCreating(false)}
           created={(t) => {
             if (t.warp) setWarpCollapsed(t.warp, false);
@@ -5658,6 +5738,7 @@ export function App() {
           forking,
           copyingReference,
           referenceWaiting,
+          extensionMetadata,
           waits: windowWaits,
           closeMenu: () => setMenu(undefined),
           commit,

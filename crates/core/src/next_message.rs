@@ -99,6 +99,7 @@ pub(crate) enum SkipReason {
     UnfinishedNudge,
     ScheduledTurn,
     PublishedThread,
+    IsolatedThread,
     PeerOnly,
     RetiringOnIdle,
     MovedThread,
@@ -451,6 +452,9 @@ fn check_thread_eligible(
     }
     if thread.published.is_some() {
         return Err(SkipReason::PublishedThread);
+    }
+    if crate::modules::is_thread_isolated(thread) {
+        return Err(SkipReason::IsolatedThread);
     }
     if thread.peer_only {
         return Err(SkipReason::PeerOnly);
@@ -1896,6 +1900,7 @@ pub(crate) fn prefetch(core: &Core, id: &str) -> Option<tokio::task::JoinHandle<
                 SkipReason::NotActivePlacement
                 | SkipReason::ScheduledTurn
                 | SkipReason::PublishedThread
+                | SkipReason::IsolatedThread
                 | SkipReason::PeerOnly
                 | SkipReason::Retired,
             ) => return,

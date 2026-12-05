@@ -83,49 +83,132 @@ fn target(core: &Core, id: &str, host: &str) -> Result<Arc<Peer>> {
         ),
         None => bail!("{}Not connected to {}", link::LINK_ERROR, peer.name),
     }
+    require_peer_supports_flags(&peer, &thread.flags)?;
     Ok(peer)
+}
+
+pub(crate) fn require_peer_supports_flags(
+    peer: &Peer,
+    flags: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    if flags.is_empty() {
+        return Ok(());
+    }
+    if peer.capability(link::wire::THREAD_FLAGS) != Some(true) {
+        bail!(
+            "Update River Pilot on {}: its daemon cannot enforce this thread's flags",
+            peer.name
+        );
+    }
+    for flag in flags {
+        if peer.capability(&link::thread_flag_capability(flag)) != Some(true) {
+            bail!(
+                "Update River Pilot on {}: its daemon cannot enforce thread flag {flag:?}",
+                peer.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// All non-empty `Thread.flags` carried by `manifest`.
+pub(crate) fn manifest_flags(manifest: &Value) -> std::collections::BTreeSet<String> {
+    let mut flags = std::collections::BTreeSet::new();
+    for thread in [&manifest["details"]["thread"], &manifest["thread"]] {
+        if let Some(array) = thread["flags"].as_array() {
+            for entry in array {
+                if let Some(flag) = entry.as_str().filter(|flag| !flag.is_empty()) {
+                    flags.insert(flag.to_owned());
+                }
+            }
+        }
+    }
+    flags
+}
+
+/// Whether `manifest` carries any non-empty `Thread.flags`.
+pub(crate) fn manifest_has_flags(manifest: &Value) -> bool {
+    !manifest_flags(manifest).is_empty()
 }
 
 /// Sends `manifest` to `peer` to keep; its answer names the outcome and
 /// carries the thread it made or kept.
 async fn send(peer: &Peer, manifest: Value) -> Result<Value> {
     crate::remote_control::fits(&manifest)?;
+    let flags = manifest_flags(&manifest);
+    require_peer_supports_flags(peer, &flags)?;
+    let has_flags = !flags.is_empty();
     let request = if peer.session.data_lane() {
         Request::ImportThread {
             manifest,
             offer: None,
+            has_flags,
         }
     } else {
         let token = Uuid::new_v4().to_string();
-        OFFERS
-            .lock()
-            .insert(token.clone(), (peer.host.clone(), manifest));
+        OFFERS.lock().insert(
+            token.clone(),
+            Offer {
+                to: peer.host.clone(),
+                has_flags,
+                manifest,
+            },
+        );
         Request::ImportThread {
             manifest: Value::Null,
             offer: Some(token),
+            has_flags,
         }
     };
     let offer = match &request {
         Request::ImportThread { offer, .. } => offer.clone(),
         _ => None,
     };
-    let answer = peer.call(request).await;
+    let answer = peer.call_requiring_flags(request, flags).await;
     if let Some(token) = offer {
         OFFERS.lock().remove(&token);
     }
     answer.with_context(|| format!("{} did not take the thread", peer.name))
 }
 
+struct Offer {
+    to: String,
+    has_flags: bool,
+    manifest: Value,
+}
+
 /// Manifests offered to the host that dialed this daemon, by token, with
-/// that host's id; each is taken once (`offered`).
-static OFFERS: std::sync::LazyLock<parking_lot::Mutex<HashMap<String, (String, Value)>>> =
+/// that host's id and whether the manifest carries thread flags; each is
+/// taken once (`offered`).
+static OFFERS: std::sync::LazyLock<parking_lot::Mutex<HashMap<String, Offer>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// The manifest offered to `host` under `token`.
-pub fn offered(host: &str, token: &str) -> Result<Value> {
+pub fn offered(
+    host: &str,
+    token: &str,
+    caller_supports_flags: bool,
+    caller_supported_flags: &std::collections::BTreeSet<String>,
+) -> Result<Value> {
     let mut offers = OFFERS.lock();
     match offers.remove(token) {
-        Some((to, manifest)) if to == host => Ok(manifest),
+        Some(Offer {
+            to,
+            has_flags,
+            manifest,
+        }) if to == host => {
+            if has_flags {
+                let flags = manifest_flags(&manifest);
+                if !caller_supports_flags
+                    || !crate::link::peer_allows_flags(caller_supported_flags, &flags)
+                {
+                    bail!(
+                        "Update River Pilot on {host}: its daemon cannot enforce this thread's flags"
+                    );
+                }
+            }
+            Ok(manifest)
+        }
         Some(other) => {
             offers.insert(token.to_owned(), other);
             bail!("handoff offer {token} is for another host")
@@ -136,11 +219,11 @@ pub fn offered(host: &str, token: &str) -> Result<Value> {
 
 /// The manifest `host` offered under `token`, fetched over this daemon's
 /// own link to it, whose data connection carries it.
-pub async fn fetch_offer(core: &Core, host: &str, token: String) -> Result<Value> {
+pub async fn fetch_offer(core: &Core, host: &str, token: String, has_flags: bool) -> Result<Value> {
     let Some(peer) = core.state.peers.get(host) else {
         bail!("{}{host} is not linked to this daemon", link::LINK_ERROR);
     };
-    peer.call(Request::HandoffOffer { token }).await
+    peer.call(Request::HandoffOffer { token, has_flags }).await
 }
 
 /// The origin URL and branch of the workspace in `manifest`, read from the

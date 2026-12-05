@@ -1845,6 +1845,11 @@ async fn serve_link(
     inbound.parks = serve::parks(&hello.capabilities);
     inbound.require_simulator_probe =
         shared || serve::requires_simulator_probe(&hello.capabilities);
+    inbound.peer_supports_thread_flags = hello
+        .capabilities
+        .iter()
+        .any(|c| c == river_pilot_core::link::THREAD_FLAGS);
+    inbound.peer_supported_flags = river_pilot_core::link::supported_flags(&hello.capabilities);
     inbound.shared_client = one_way_peer || is_shared_client;
     inbound.fallback_event_prefix = serve::fallback_event_prefix(&hello.capabilities);
     inbound.delta_rev = hello
@@ -1960,7 +1965,10 @@ async fn serve_link(
             let view = core.clone();
             let selected =
                 move |thread: &str| view.state.view.lock().selected.as_deref() == Some(thread);
-            let feed = if peer.is_none() && hello.capabilities.iter().any(|c| c == tail::TAIL) {
+            let feed = if peer.is_none()
+                && !matches!(inbound.actor, Actor::Peer(_))
+                && hello.capabilities.iter().any(|c| c == tail::TAIL)
+            {
                 serve::Feed::Tail {
                     turns: hello.capabilities.iter().any(|c| c == tail::TURNS),
                 }

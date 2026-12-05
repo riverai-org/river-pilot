@@ -8,6 +8,11 @@ import { copyText } from './clipboard';
 import { ContextMenu } from './ContextMenu';
 import { ContextWindowMenu } from './ContextWindowMenu';
 import { deletable } from './DeleteDialog';
+import {
+  getExtensionThreadFlags,
+  hasExtensionCapability,
+  type ExtensionMetadata,
+} from './extensions';
 import { useOwnerSupports } from './HostChip';
 import { label as shortcutLabel } from './keys';
 import { attachMenuBar } from './menuBar';
@@ -45,6 +50,8 @@ export interface ThreadMenuState {
   copyingReference?: Thread;
   /** The copy of `copyingReference` still waits for its host to confirm it, so another copy may replace it. */
   referenceWaiting?: boolean;
+  /** Active daemon extension metadata used to gate extension-owned thread toggles. */
+  extensionMetadata?: ExtensionMetadata | null;
 }
 
 /** What the items do, as the window does it. */
@@ -434,13 +441,55 @@ export const THREAD_MENU: ThreadMenuItem[] = [
   },
 ];
 
+function extensionFlagMenuItems(): ThreadMenuAction[] {
+  return getExtensionThreadFlags().map((flag) => ({
+    id: `flag:${flag.id}`,
+    group: 'run',
+    label: ({ thread }) => (thread.flags?.includes(flag.id) ? flag.toggleOffLabel : flag.toggleOnLabel),
+    shown: ({ thread, extensionMetadata }) =>
+      !thread.published &&
+      (Boolean(thread.flags?.includes(flag.id)) ||
+        hasExtensionCapability(extensionMetadata, flag.requiredCapability)),
+    enabled: ({ thread }) =>
+      Boolean(thread.flags?.includes(flag.id)) ||
+      (!thread.publication && !thread.published && !busyStatus(thread.status)),
+    title: ({ thread }) => {
+      if (thread.flags?.includes(flag.id)) return undefined;
+      if (thread.publication) return `Unpublish this thread before setting ${flag.label.toLowerCase()}.`;
+      if (busyStatus(thread.status))
+        return `Stop or wait for the current turn to finish before setting ${flag.label.toLowerCase()}.`;
+      return undefined;
+    },
+    run: ({ thread, commit }) =>
+      commit({
+        action: 'set_flag',
+        id: thread.id,
+        flag: flag.id,
+        enabled: !thread.flags?.includes(flag.id),
+      }),
+  }));
+}
+
+function allThreadMenuItems(): ThreadMenuItem[] {
+  const extra = extensionFlagMenuItems();
+  if (!extra.length) return THREAD_MENU;
+  const delegateIndex = THREAD_MENU.findIndex((item) => item.id === 'delegate');
+  if (delegateIndex === -1) return [...THREAD_MENU, ...extra];
+  return [
+    ...THREAD_MENU.slice(0, delegateIndex + 1),
+    ...extra,
+    ...THREAD_MENU.slice(delegateIndex + 1),
+  ];
+}
+
 /** The items that show for `target`, grouped, without the groups that are empty. */
 export function threadMenuGroups(
   target: ThreadMenuTarget,
 ): { group: ThreadMenuGroup; items: ThreadMenuItem[] }[] {
+  const menu = allThreadMenuItems();
   return THREAD_MENU_GROUPS.map((group) => ({
     group,
-    items: THREAD_MENU.filter((item) => item.group === group && (item.shown?.(target) ?? true)),
+    items: menu.filter((item) => item.group === group && (item.shown?.(target) ?? true)),
   })).filter(({ items }) => items.length > 0);
 }
 
@@ -475,7 +524,7 @@ export function nativeThreadMenu(target: ThreadMenuTarget): NativeThreadItem[] {
 
 /** Runs `id` on `target` if it shows and is enabled there, as a click on it would. */
 export function runThreadAction(id: string, target: ThreadMenuTarget) {
-  const item = THREAD_MENU.find((item) => item.id === id);
+  const item = allThreadMenuItems().find((item) => item.id === id);
   if (
     !item ||
     'render' in item ||

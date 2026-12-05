@@ -115,6 +115,8 @@ export interface Thread {
   style?: ThreadStyle;
   /** The user marked this thread as acting for them. */
   delegate?: boolean;
+  /** Extension-owned boolean flags persisted with the thread. */
+  flags?: string[];
   /** The rules the user allowed for the rest of this thread; its calls under them do not ask. */
   allowed?: string[];
   /** The request the thread is working on. */
@@ -1699,6 +1701,7 @@ export type Action =
   | { action: 'finish_delegation'; id: string }
   | { action: 'make_independent'; id: string }
   | { action: 'set_delegate'; id: string; delegate: boolean }
+  | { action: 'set_flag'; id: string; flag: string; enabled: boolean }
   | { action: 'set_unread'; id: string; unread: boolean }
   | { action: 'dismiss_alert'; id: string; item: string }
   | { action: 'dismiss_error'; id: string; item: string }

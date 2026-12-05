@@ -4463,6 +4463,7 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
     let (_root, core) = core()?;
     let shared_policy = crate::session::CallPolicy {
         require_simulator_probe: true,
+        ..Default::default()
     };
 
     for method in [
@@ -4501,7 +4502,7 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
                 params: json!({}),
             },
             None,
-            shared_policy,
+            shared_policy.clone(),
             true,
         )
         .await
@@ -4518,7 +4519,7 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         Actor::User,
         Request::UsageState,
         None,
-        shared_policy,
+        shared_policy.clone(),
         true,
     )
     .await;
@@ -4557,7 +4558,7 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
                 },
             },
             None,
-            shared_policy,
+            shared_policy.clone(),
             true,
         )
         .await
@@ -4593,6 +4594,7 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         },
         Request::HandoffOffer {
             token: "tok".into(),
+            has_flags: false,
         },
         Request::UsageEvents {},
         Request::ScriptEvent {
@@ -4612,7 +4614,7 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
                 Actor::User,
                 req,
                 None,
-                shared_policy,
+                shared_policy.clone(),
                 true,
             )
             .await
@@ -4895,6 +4897,7 @@ async fn shared_client_windows_are_confined_to_owned_thread_workspaces() -> Resu
     let ws_cwd = workspace.path().display().to_string();
     let policy = crate::session::CallPolicy {
         require_simulator_probe: true,
+        ..Default::default()
     };
 
     // Allowed inside bound workspace.
@@ -4907,7 +4910,7 @@ async fn shared_client_windows_are_confined_to_owned_thread_workspaces() -> Resu
             host: None,
         },
         None,
-        policy,
+        policy.clone(),
         true,
     )
     .await?;
@@ -4925,7 +4928,7 @@ async fn shared_client_windows_are_confined_to_owned_thread_workspaces() -> Resu
             host: None,
         },
         None,
-        policy,
+        policy.clone(),
         true,
     )
     .await?;
@@ -4941,7 +4944,7 @@ async fn shared_client_windows_are_confined_to_owned_thread_workspaces() -> Resu
             host: None,
         },
         None,
-        policy,
+        policy.clone(),
         true,
     )
     .await?;
@@ -4983,7 +4986,7 @@ async fn shared_client_windows_are_confined_to_owned_thread_workspaces() -> Resu
                 Actor::User,
                 req,
                 None,
-                policy,
+                policy.clone(),
                 true,
             )
             .await
@@ -5354,6 +5357,7 @@ async fn peer_and_shared_client_read_image_allows_captures_attachments_and_manag
     let ws_cwd = workspace.path().display().to_string();
     let shared_policy = crate::session::CallPolicy {
         require_simulator_probe: true,
+        ..Default::default()
     };
     let peer = Actor::Peer("hub".into());
 
@@ -5394,7 +5398,7 @@ async fn peer_and_shared_client_read_image_allows_captures_attachments_and_manag
                         host: None,
                     },
                     None,
-                    shared_policy,
+                    shared_policy.clone(),
                     true,
                 )
                 .await
@@ -5600,7 +5604,7 @@ async fn peer_and_shared_client_read_image_allows_captures_attachments_and_manag
                 host: None,
             },
             None,
-            shared_policy,
+            shared_policy.clone(),
             true,
         )
         .await
@@ -5708,7 +5712,7 @@ async fn peer_and_shared_client_read_image_allows_captures_attachments_and_manag
                 Actor::User,
                 req,
                 None,
-                shared_policy,
+                shared_policy.clone(),
                 true,
             )
             .await
@@ -6381,5 +6385,2335 @@ async fn legacy_telemetry_and_usage_requests_are_ignored_without_error() -> Resu
     let reply = crate::action::dispatch(&core, Actor::User, set_usage).await?;
     assert_eq!(reply["usage"], json!(false));
     assert_eq!(reply["usageSaved"], json!(true));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pull_or_rpcs()
+-> Result<()> {
+    let (_root, core) = core()?;
+    let workspace = tempfile::tempdir()?;
+    let public_id = uuid::Uuid::new_v4().to_string();
+    let private_id = uuid::Uuid::new_v4().to_string();
+    let ws = |p: &std::path::Path| crate::model::Workspace {
+        cwd: p.display().to_string(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    };
+    let (generation, before_flag_seq, private_brief_id) = {
+        let mut store = core.state.store.lock();
+        store.create(&public_id, "Public Thread", ws(workspace.path()))?;
+        store.create(&private_id, "Secret Thread", ws(workspace.path()))?;
+        store.event(&json!({
+            "threadId": private_id,
+            "kind": "item",
+            "item": {
+                "id": "secret-item-1",
+                "threadId": private_id,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "TOP_SECRET_BODY"
+            }
+        }))?;
+        let brief = store.create_brief(
+            &private_id,
+            json!({
+                "title": "Secret Brief",
+                "summary": "Confidential",
+                "text": "TOP_SECRET_BRIEF_BODY"
+            }),
+        )?;
+        store.record_milestone(
+            &private_id,
+            &json!({
+                "revision": 0,
+                "title": "SECRET_PLANNED_MILESTONE",
+                "kind": "feature",
+                "state": "planned",
+                "evidence": ["secret-evidence"],
+                "area": "security"
+            }),
+        )?;
+        store.journal(
+            &private_id,
+            "merged",
+            "Merged private PR",
+            json!({"url": "https://github.com/org/repo/pull/999", "title": "SECRET_MERGED_PR", "threadId": private_id}),
+        )?;
+        store.ask(
+            &private_id,
+            json!({
+                "questions": [{
+                    "question": "SECRET_STATUS_QUESTION?",
+                    "blocked_on": "Need private decision",
+                    "context": "Confidential context"
+                }]
+            }),
+        )?;
+        let generation = crate::log::generation(&store.conn)?;
+        let seq = crate::log::head(&store.conn)?.0;
+        store.set_flag(&private_id, "private", true)?;
+        (generation, seq, brief["id"].as_str().unwrap().to_owned())
+    };
+    crate::projector::spawn(&core);
+    crate::projector::compared(&core).await?;
+
+    let old_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: false,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+    };
+    let oss_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+    };
+    let capable_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::from(["private".into()]),
+    };
+    let peer_actor = Actor::Peer("remote-peer".into());
+
+    for (label, policy) in [("old peer", &old_peer), ("oss peer", &oss_peer)] {
+        // 1. Snapshot withholds flagged thread and its items.
+        let snap = crate::session::handle_in_with_policy(
+            &core,
+            peer_actor.clone(),
+            Request::Snapshot,
+            None,
+            policy.clone(),
+        )
+        .await?;
+        let thread_ids: Vec<&str> = snap["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert!(
+            thread_ids.contains(&public_id.as_str()),
+            "{label} should see public thread"
+        );
+        assert!(
+            !thread_ids.contains(&private_id.as_str()),
+            "{label} Snapshot must withhold flagged thread"
+        );
+
+        // 2. SnapshotSince withholds flagged thread, decrements threadCount, and lists it in deleted to purge existing replicas.
+        let since = crate::session::handle_in_with_policy(
+            &core,
+            peer_actor.clone(),
+            Request::SnapshotSince {
+                generation: generation.clone(),
+                after: before_flag_seq,
+                refresh: vec![],
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        assert_eq!(
+            since["threadCount"],
+            json!(1),
+            "{label} threadCount excludes withheld thread"
+        );
+        let since_ids: Vec<&str> = since["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert!(!since_ids.contains(&private_id.as_str()));
+        let deleted_ids: Vec<&str> = since["deleted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            deleted_ids.contains(&private_id.as_str()),
+            "{label} SnapshotSince must include newly flagged thread in deleted for replica purge"
+        );
+
+        // 3. Direct RPCs refuse flagged thread.
+        assert!(
+            crate::session::handle_in_with_policy(
+                &core,
+                peer_actor.clone(),
+                Request::ItemsSince {
+                    thread_id: private_id.clone(),
+                    after_seq: 0,
+                    refresh: vec![],
+                    gone_after: None,
+                    confirm: vec![],
+                    limit_bytes: None,
+                    changed: false,
+                },
+                None,
+                policy.clone(),
+            )
+            .await
+            .is_err(),
+            "{label} ItemsSince must be refused for flagged thread"
+        );
+        assert!(
+            crate::session::handle_in_with_policy(
+                &core,
+                peer_actor.clone(),
+                Request::TranscriptPage {
+                    thread_id: private_id.clone(),
+                    before: None,
+                },
+                None,
+                policy.clone(),
+            )
+            .await
+            .is_err(),
+            "{label} TranscriptPage must be refused for flagged thread"
+        );
+        assert!(
+            crate::session::handle_in_with_policy(
+                &core,
+                peer_actor.clone(),
+                Request::Workflow {
+                    thread_id: private_id.clone(),
+                    operation: "details".into(),
+                    input: Some(json!({"id": private_id, "view": "records", "agentRead": true})),
+                },
+                None,
+                policy.clone(),
+            )
+            .await
+            .is_err(),
+            "{label} Workflow details must be refused for flagged thread"
+        );
+        assert!(
+            crate::session::handle_in_with_policy(
+                &core,
+                peer_actor.clone(),
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "plan".into(),
+                    input: Some(json!({"id": private_brief_id, "local": true})),
+                },
+                None,
+                policy.clone(),
+            )
+            .await
+            .is_err(),
+            "{label} Workflow plan must be refused for flagged thread brief"
+        );
+        let plans = crate::session::handle_in_with_policy(
+            &core,
+            peer_actor.clone(),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "plans".into(),
+                input: Some(json!({"local": true, "summaries": true})),
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        assert!(
+            !serde_json::to_string(&plans)?.contains(&private_brief_id),
+            "{label} Workflow plans must filter out flagged thread brief"
+        );
+
+        let activity = crate::session::handle_in_with_policy(
+            &core,
+            peer_actor.clone(),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "activity".into(),
+                input: Some(json!({
+                    "from": "2000-01-01T00:00:00Z",
+                    "to": "2099-01-01T00:00:00Z",
+                    "local": true,
+                })),
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        let activity_text = serde_json::to_string(&activity)?;
+        assert!(
+            !activity_text.contains("SECRET_PLANNED_MILESTONE")
+                && !activity_text.contains("SECRET_MERGED_PR")
+                && !activity_text.contains(&private_id),
+            "{label} Workflow activity must filter planned, merges, and threads for flagged thread: {activity_text}"
+        );
+
+        let status_activity = crate::session::handle_in_with_policy(
+            &core,
+            peer_actor.clone(),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "status_activity".into(),
+                input: Some(json!({"local": true})),
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        let status_text = serde_json::to_string(&status_activity)?;
+        assert!(
+            !status_text.contains("SECRET_STATUS_QUESTION")
+                && !status_text.contains("SECRET_MERGED_PR")
+                && !status_text.contains("https://github.com/org/repo/pull/999")
+                && !status_text.contains(&private_id),
+            "{label} Workflow status_activity must filter events, detached merged PR URLs, and stats for flagged thread: {status_text}"
+        );
+        assert_eq!(status_activity["stats"]["prsMergedToday"], json!(0));
+
+        // 4. Pull (`directory`, `turns`, `sync`) withholds/refuses/tombstones flagged thread.
+        let dir = crate::session::handle_in_with_policy(
+            &core,
+            peer_actor.clone(),
+            Request::Pull {
+                call: "directory".into(),
+                args: json!({}),
+                bulk: true,
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        assert!(
+            !serde_json::to_string(&dir)?.contains(&private_id),
+            "{label} Pull directory must withhold flagged thread"
+        );
+        assert!(
+            crate::session::handle_in_with_policy(
+                &core,
+                peer_actor.clone(),
+                Request::Pull {
+                    call: "turns".into(),
+                    args: json!({"threadId": private_id}),
+                    bulk: true,
+                },
+                None,
+                policy.clone(),
+            )
+            .await
+            .is_err(),
+            "{label} Pull turns must refuse flagged thread"
+        );
+        let sync_reply = crate::session::handle_in_with_policy(
+            &core,
+            peer_actor.clone(),
+            Request::Pull {
+                call: "sync".into(),
+                args: json!({"generation": generation, "after": before_flag_seq, "want": [private_id]}),
+                bulk: true,
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        for entry in sync_reply["entries"].as_array().into_iter().flatten() {
+            if entry["key"].as_str() == Some(private_id.as_str())
+                || entry["thread"].as_str() == Some(private_id.as_str())
+            {
+                assert!(
+                    entry["row"].is_null(),
+                    "{label} Pull sync must tombstone flagged thread rows, got {entry}"
+                );
+            }
+        }
+
+        // 5. Live event filter rewrites first flagged thread event to threadDeleted, suppresses repeats and items.
+        let mut filter = crate::link::serve::PeerFlagFilter::new(core.state.host.clone());
+        let thread_line: std::sync::Arc<str> =
+            serde_json::to_string(&crate::session::Frame::Event {
+                event: "river-pilot-event".into(),
+                payload: json!({
+                    "kind": "thread",
+                    "threadId": private_id,
+                    "thread": { "id": private_id, "flags": ["private"] }
+                }),
+                from: None,
+            })?
+            .into();
+        let rewritten = filter
+            .filter(
+                thread_line.clone(),
+                policy.peer_supports_thread_flags,
+                &policy.peer_supported_flags,
+            )
+            .expect("first flagged thread update should emit threadDeleted purge");
+        let parsed: Value = serde_json::from_str(&rewritten)?;
+        assert_eq!(parsed["payload"]["kind"], json!("threadDeleted"));
+        assert_eq!(parsed["payload"]["threadId"], json!(private_id));
+        assert!(parsed["payload"]["deleted"].is_null());
+        assert!(
+            filter
+                .filter(
+                    thread_line,
+                    policy.peer_supports_thread_flags,
+                    &policy.peer_supported_flags,
+                )
+                .is_none(),
+            "repeat thread updates must be suppressed"
+        );
+        let item_line: std::sync::Arc<str> =
+            serde_json::to_string(&crate::session::Frame::Event {
+                event: "river-pilot-event".into(),
+                payload: json!({
+                    "kind": "item",
+                    "threadId": private_id,
+                    "item": { "id": "i1", "text": "TOP_SECRET" }
+                }),
+                from: None,
+            })?
+            .into();
+        assert!(
+            filter
+                .filter(
+                    item_line,
+                    policy.peer_supports_thread_flags,
+                    &policy.peer_supported_flags,
+                )
+                .is_none(),
+            "items for flagged thread must be suppressed"
+        );
+    }
+
+    // 6. Capable peer that advertises THREAD_FLAGS + thread_flag:private still receives everything.
+    let cap_snap = crate::session::handle_in_with_policy(
+        &core,
+        peer_actor.clone(),
+        Request::Snapshot,
+        None,
+        capable_peer.clone(),
+    )
+    .await?;
+    let cap_ids: Vec<&str> = cap_snap["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["id"].as_str())
+        .collect();
+    assert!(cap_ids.contains(&private_id.as_str()));
+    let cap_items = crate::session::handle_in_with_policy(
+        &core,
+        peer_actor.clone(),
+        Request::ItemsSince {
+            thread_id: private_id.clone(),
+            after_seq: 0,
+            refresh: vec![],
+            gone_after: None,
+            confirm: vec![],
+            limit_bytes: None,
+            changed: false,
+        },
+        None,
+        capable_peer.clone(),
+    )
+    .await?;
+    assert!(serde_json::to_string(&cap_items)?.contains("TOP_SECRET_BODY"));
+    let cap_plan = crate::session::handle_in_with_policy(
+        &core,
+        peer_actor,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "plan".into(),
+            input: Some(json!({"id": private_brief_id, "local": true})),
+        },
+        None,
+        capable_peer,
+    )
+    .await?;
+    assert_eq!(cap_plan["text"], json!("TOP_SECRET_BRIEF_BODY"));
+
+    // 7. Relayed flagged replica: capable host B holding a replica of host A's private thread
+    // must still filter A's private thread out of merged `river-pilot-needs-human` broadcasts
+    // sent to an incapable peer C.
+    let (_root_b, core_b) = self::core()?;
+    let private_replica = core.state.store.lock().thread(&private_id)?;
+    core_b
+        .state
+        .store
+        .lock()
+        .replica_put_thread(&private_replica)?;
+    let mut relay_filter = crate::link::serve::PeerFlagFilter::new(core_b.state.host.clone());
+    let needs_line: std::sync::Arc<str> = serde_json::to_string(&crate::session::Frame::Event {
+        event: "river-pilot-needs-human".into(),
+        payload: json!([
+            {"id": "n-priv", "threadId": private_id, "title": "SECRET_RELAYED_NEED"},
+            {"id": "n-pub", "threadId": public_id, "title": "PUBLIC_NEED"}
+        ]),
+        from: None,
+    })?
+    .into();
+    let filtered_needs = relay_filter
+        .filter(
+            needs_line,
+            oss_peer.peer_supports_thread_flags,
+            &oss_peer.peer_supported_flags,
+        )
+        .expect("public need remains after stripping private replica need");
+    assert!(
+        !filtered_needs.contains("SECRET_RELAYED_NEED") && filtered_needs.contains("PUBLIC_NEED"),
+        "merged Needs-you broadcast from B must strip A's private replica for incapable peer C: {filtered_needs}"
+    );
+
+    // 8. Ordinary parent with a private child: an incompatible peer calling `read_thread`
+    // (`view: "state"` and `view: "records"`) on the ordinary parent must never receive
+    // the private child's `threadId`, queued prompts, or pending questions.
+    let private_child_id = {
+        let mut store = core.state.store.lock();
+        let child_id = uuid::Uuid::new_v4().to_string();
+        store.create(&child_id, "Private Child", ws(workspace.path()))?;
+        let mut child = store.thread(&child_id)?;
+        child.parent = Some(public_id.clone());
+        child.flags.insert("private".into());
+        store.save_thread(&child)?;
+        store.enqueue(
+            &child.id,
+            "SECRET_CHILD_QUEUED_PROMPT".into(),
+            vec![],
+            vec![],
+        )?;
+        store.ask(
+            &child.id,
+            json!({
+                "questions": [{
+                    "question": "SECRET_CHILD_PENDING_QUESTION?",
+                    "blocked_on": "Need private child answer",
+                    "context": "Confidential child context"
+                }]
+            }),
+        )?;
+        child.id
+    };
+    for view in ["state", "records"] {
+        let parent_view = crate::session::handle_in_with_policy(
+            &core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: public_id.clone(),
+                operation: "details".into(),
+                input: Some(json!({
+                    "id": public_id,
+                    "view": view,
+                    "agentRead": true,
+                    "restrictedRead": false
+                })),
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await?;
+        let rendered = serde_json::to_string(&parent_view)?;
+        assert!(
+            !rendered.contains(&private_child_id)
+                && !rendered.contains("SECRET_CHILD_QUEUED_PROMPT")
+                && !rendered.contains("SECRET_CHILD_PENDING_QUESTION"),
+            "incompatible peer read_thread(view={view}) on ordinary parent leaked private child: {rendered}"
+        );
+    }
+
+    // 9. Plan delegation from a flagged thread registers inherited flags in `FLAGGED_THREADS`
+    // before emitting queue events so `PeerFlagFilter` blocks the delegated queue prompt immediately.
+    const INHERIT_FLAG: &str = "session_test_inherit_flag";
+    struct InheritTestFlagModule;
+    impl crate::modules::ExtensionModule for InheritTestFlagModule {
+        fn id(&self) -> &'static str {
+            "test-inherit-flag-session"
+        }
+        fn supported_thread_flags(&self) -> Vec<&'static str> {
+            vec![INHERIT_FLAG]
+        }
+        fn inherited_thread_flags(
+            &self,
+            parent: &crate::model::Thread,
+        ) -> std::collections::BTreeSet<String> {
+            parent
+                .flags
+                .iter()
+                .filter(|f| f.as_str() == INHERIT_FLAG)
+                .cloned()
+                .collect()
+        }
+        fn allow_restricted_flags(
+            &self,
+            flags: &std::collections::BTreeSet<String>,
+        ) -> anyhow::Result<()> {
+            if flags.contains(INHERIT_FLAG) {
+                anyhow::bail!("Thread carrying {INHERIT_FLAG} is restricted");
+            }
+            Ok(())
+        }
+        fn readable_threads(
+            &self,
+            store: &crate::store::Store,
+            caller: &str,
+        ) -> anyhow::Result<Option<std::collections::HashSet<String>>> {
+            if caller != "00000000-0000-4000-8000-feedb1eef001" {
+                return Ok(None);
+            }
+            let allowed = store
+                .threads()?
+                .into_iter()
+                .filter(|t| !t.flags.contains(INHERIT_FLAG))
+                .map(|t| t.id)
+                .collect();
+            Ok(Some(allowed))
+        }
+    }
+    let _ = crate::modules::register(std::sync::Arc::new(InheritTestFlagModule));
+    let delegated = {
+        let mut store = core.state.store.lock();
+        let flag_parent_id = uuid::Uuid::new_v4().to_string();
+        store.create(&flag_parent_id, "Flagged Plan Lead", ws(workspace.path()))?;
+        store.set_flag(&flag_parent_id, INHERIT_FLAG, true)?;
+        let plan = store.create_plan(
+            &flag_parent_id,
+            json!({
+                "name": "Secret Plan",
+                "overview": "Confidential overview",
+                "plan": "Confidential body"
+            }),
+        )?;
+        let plan_id = plan["id"].as_str().unwrap().to_owned();
+        let rev = plan["revision"].as_u64().unwrap();
+        store.delegate_plan(
+            &flag_parent_id,
+            crate::plans::DelegatePlan {
+                plan: plan_id,
+                revision: rev,
+                prompt: "SECRET_DELEGATION_QUEUE_PROMPT".into(),
+                title: Some("Delegated Private Worker".into()),
+                relationship: crate::plans::DelegateRelationship::Child,
+                context_window: None,
+            },
+        )?
+    };
+    let delegated_id = delegated["thread"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        crate::store::cached_thread_flags(&core.state.host, &delegated_id),
+        Some(std::collections::BTreeSet::from([INHERIT_FLAG.into()])),
+        "delegate_plan must populate FLAGGED_THREADS before releasing store lock or emitting queue events"
+    );
+    let mut del_filter = crate::link::serve::PeerFlagFilter::new(core.state.host.clone());
+    let queue_line: std::sync::Arc<str> = serde_json::to_string(&crate::session::Frame::Event {
+        event: "river-pilot-event".into(),
+        payload: json!({
+            "kind": "queue",
+            "threadId": delegated_id,
+            "queued": [{"prompt": "SECRET_DELEGATION_QUEUE_PROMPT"}]
+        }),
+        from: None,
+    })?
+    .into();
+    assert!(
+        del_filter
+            .filter(
+                queue_line,
+                oss_peer.peer_supports_thread_flags,
+                &oss_peer.peer_supported_flags,
+            )
+            .is_none(),
+        "PeerFlagFilter must drop delegated private thread's queue event immediately without waiting for a later save_thread"
+    );
+
+    // 10. Workflow `state` (`local: true`) strips unwarped private threads (including excerpts
+    // and pending questions), alerts, warp counts, and nested `stats` across the entire reply.
+    let state_reply = crate::session::handle_in_with_policy(
+        &core,
+        Actor::Peer("remote-peer".into()),
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "state".into(),
+            input: Some(json!({"local": true})),
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await?;
+    let state_json = serde_json::to_string(&state_reply)?;
+    for forbidden in [
+        private_id.as_str(),
+        "Secret Thread",
+        "TOP_SECRET_BODY",
+        "SECRET_STATUS_QUESTION?",
+        "SECRET_MERGED_PR",
+        "https://github.com/org/repo/pull/999",
+        private_child_id.as_str(),
+        "SECRET_CHILD_PENDING_QUESTION?",
+    ] {
+        assert!(
+            !state_json.contains(forbidden),
+            "incompatible peer Workflow state(local:true) leaked `{forbidden}` in {state_json}"
+        );
+    }
+    assert!(
+        state_reply["unwarped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == json!(public_id)),
+        "public unwarped thread must remain in state.unwarped: {state_json}"
+    );
+    assert_eq!(
+        state_reply["stats"]["questionsPending"],
+        json!(0),
+        "private pending questions must not be counted in state.stats.questionsPending: {state_json}"
+    );
+    assert_eq!(
+        state_reply["stats"]["prsMergedToday"],
+        json!(0),
+        "private merges must not be counted in state.stats.prsMergedToday: {state_json}"
+    );
+
+    // 11. Concurrent privacy toggle overlapping delayed `Pull` (when initial `withheld` is empty!)
+    // and delayed `TranscriptPage`: both must revalidate after async suspension and withhold/refuse.
+    let (_race_root, race_core) = self::core()?;
+    crate::projector::spawn(&race_core);
+    let race_tid = uuid::Uuid::new_v4().to_string();
+    race_core
+        .state
+        .store
+        .lock()
+        .create(&race_tid, "Initially Public", ws(workspace.path()))?;
+    crate::projector::compared(&race_core).await?;
+
+    // 11a. Pull("directory") starts while 0 threads are flagged (`withheld_before` is empty);
+    // before the read executes, `race_tid` becomes private and appends a secret item.
+    {
+        let hook_core = race_core.clone();
+        let hook_tid = race_tid.clone();
+        crate::session::set_test_pre_read_hook(Box::new(move || {
+            Box::pin(async move {
+                {
+                    let mut store = hook_core.state.store.lock();
+                    store.set_flag(&hook_tid, "private", true).unwrap();
+                    store
+                        .event(&json!({
+                            "threadId": hook_tid,
+                            "kind": "item",
+                            "item": {
+                                "id": "race-secret-1",
+                                "threadId": hook_tid,
+                                "kind": "assistant",
+                                "state": "complete",
+                                "text": "RACE_DIRECTORY_SECRET"
+                            }
+                        }))
+                        .unwrap();
+                }
+                crate::projector::compared(&hook_core).await.unwrap();
+            })
+        }));
+        let pull_dir = crate::session::handle_in_with_policy(
+            &race_core,
+            Actor::Peer("remote-peer".into()),
+            Request::Pull {
+                call: "directory".into(),
+                args: json!({}),
+                bulk: false,
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await?;
+        let pull_dir_json = serde_json::to_string(&pull_dir)?;
+        assert!(
+            !pull_dir_json.contains(&race_tid) && !pull_dir_json.contains("RACE_DIRECTORY_SECRET"),
+            "delayed Pull(directory) overlapping privacy toggle must strip newly-private thread even when withheld_before was empty: {pull_dir_json}"
+        );
+    }
+
+    // 11b. TranscriptPage starts while thread is public (`require_peer_thread_allowed` precheck passes);
+    // before `reader.transcript_page` runs, the thread becomes private and adds a secret item.
+    let race_tid2 = uuid::Uuid::new_v4().to_string();
+    race_core
+        .state
+        .store
+        .lock()
+        .create(&race_tid2, "Initially Public 2", ws(workspace.path()))?;
+    {
+        let hook_core = race_core.clone();
+        let hook_tid = race_tid2.clone();
+        crate::session::set_test_pre_read_hook(Box::new(move || {
+            Box::pin(async move {
+                let mut store = hook_core.state.store.lock();
+                store.set_flag(&hook_tid, "private", true).unwrap();
+                store
+                    .event(&json!({
+                        "threadId": hook_tid,
+                        "kind": "item",
+                        "item": {
+                            "id": "race-secret-2",
+                            "threadId": hook_tid,
+                            "kind": "assistant",
+                            "state": "complete",
+                            "text": "RACE_TRANSCRIPT_SECRET"
+                        }
+                    }))
+                    .unwrap();
+            })
+        }));
+        let page_res = crate::session::handle_in_with_policy(
+            &race_core,
+            Actor::Peer("remote-peer".into()),
+            Request::TranscriptPage {
+                thread_id: race_tid2.clone(),
+                before: None,
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await;
+        assert!(
+            page_res.is_err(),
+            "delayed TranscriptPage overlapping privacy toggle must refuse newly-private thread, got {page_res:?}"
+        );
+    }
+
+    // 11c. Toggle between the flag query (`find_thread`) and the content query
+    // (`transcript_page` / `items_since`): because both run in one SQLite read
+    // transaction (`unchecked_transaction()`), the content query reads from the
+    // pre-toggle WAL snapshot and never exposes post-toggle private items, while
+    // the next call sees the committed flag and refuses.
+    let race_tid3 = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = race_core.state.store.lock();
+        store.create(&race_tid3, "Pre-Toggle Public", ws(workspace.path()))?;
+        store.event(&json!({
+            "threadId": race_tid3,
+            "kind": "item",
+            "item": {
+                "id": "public-before",
+                "threadId": race_tid3,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "PUBLIC_BEFORE_TOGGLE"
+            }
+        }))?;
+    }
+    {
+        let hook_core = race_core.clone();
+        let hook_tid = race_tid3.clone();
+        crate::session::set_test_mid_tx_hook(Box::new(move || {
+            let mut store = hook_core.state.store.lock();
+            store.set_flag(&hook_tid, "private", true).unwrap();
+            store
+                .event(&json!({
+                    "threadId": hook_tid,
+                    "kind": "item",
+                    "item": {
+                        "id": "mid-tx-secret-tp",
+                        "threadId": hook_tid,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": "MID_TX_TRANSCRIPT_SECRET"
+                    }
+                }))
+                .unwrap();
+        }));
+        let tp_snapshot = crate::session::handle_in_with_policy(
+            &race_core,
+            Actor::Peer("remote-peer".into()),
+            Request::TranscriptPage {
+                thread_id: race_tid3.clone(),
+                before: None,
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await?;
+        let tp_json = serde_json::to_string(&tp_snapshot)?;
+        assert!(
+            tp_json.contains("PUBLIC_BEFORE_TOGGLE")
+                && !tp_json.contains("MID_TX_TRANSCRIPT_SECRET"),
+            "TranscriptPage must read from the pinned pre-toggle SQLite snapshot when toggled mid-read: {tp_json}"
+        );
+        let tp_after = crate::session::handle_in_with_policy(
+            &race_core,
+            Actor::Peer("remote-peer".into()),
+            Request::TranscriptPage {
+                thread_id: race_tid3.clone(),
+                before: None,
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await;
+        assert!(
+            tp_after.is_err(),
+            "subsequent TranscriptPage after mid-tx toggle must refuse incompatible peer"
+        );
+    }
+
+    let race_tid4 = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = race_core.state.store.lock();
+        store.create(&race_tid4, "Pre-Toggle Public Items", ws(workspace.path()))?;
+        store.event(&json!({
+            "threadId": race_tid4,
+            "kind": "item",
+            "item": {
+                "id": "public-before-is",
+                "threadId": race_tid4,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "PUBLIC_ITEMS_BEFORE"
+            }
+        }))?;
+    }
+    {
+        let hook_core = race_core.clone();
+        let hook_tid = race_tid4.clone();
+        crate::session::set_test_mid_tx_hook(Box::new(move || {
+            let mut store = hook_core.state.store.lock();
+            store.set_flag(&hook_tid, "private", true).unwrap();
+            store
+                .event(&json!({
+                    "threadId": hook_tid,
+                    "kind": "item",
+                    "item": {
+                        "id": "mid-tx-secret-is",
+                        "threadId": hook_tid,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": "MID_TX_ITEMS_SINCE_SECRET"
+                    }
+                }))
+                .unwrap();
+        }));
+        let is_snapshot = crate::session::handle_in_with_policy(
+            &race_core,
+            Actor::Peer("remote-peer".into()),
+            Request::ItemsSince {
+                thread_id: race_tid4.clone(),
+                after_seq: 0,
+                refresh: vec![],
+                gone_after: None,
+                confirm: vec![],
+                limit_bytes: None,
+                changed: false,
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await?;
+        let is_json = serde_json::to_string(&is_snapshot)?;
+        assert!(
+            is_json.contains("PUBLIC_ITEMS_BEFORE")
+                && !is_json.contains("MID_TX_ITEMS_SINCE_SECRET"),
+            "ItemsSince must read from the pinned pre-toggle SQLite snapshot when toggled mid-read: {is_json}"
+        );
+        let is_after = crate::session::handle_in_with_policy(
+            &race_core,
+            Actor::Peer("remote-peer".into()),
+            Request::ItemsSince {
+                thread_id: race_tid4.clone(),
+                after_seq: 0,
+                refresh: vec![],
+                gone_after: None,
+                confirm: vec![],
+                limit_bytes: None,
+                changed: false,
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await;
+        assert!(
+            is_after.is_err(),
+            "subsequent ItemsSince after mid-tx toggle must refuse incompatible peer"
+        );
+    }
+
+    // 12. Atomic flagged creation (`create_in_with_flags`, `create_import_with_flags`, and
+    // workflow `"create"`): initial flags, rollback fence (`user_version = 3`), and
+    // `FLAGGED_THREADS` are committed in the very first SQLite write, and retrying `"create"`
+    // with flags against an unflagged existing ID fails closed.
+    let (_create_root, create_core) = self::core()?;
+    let atomic_tid = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = create_core.state.store.lock();
+        let created = store.create_in_with_flags(
+            &atomic_tid,
+            "Born Flagged",
+            ws(workspace.path()),
+            None,
+            std::collections::BTreeSet::from([INHERIT_FLAG.into()]),
+        )?;
+        assert!(created.flags.contains(INHERIT_FLAG));
+        let uv: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(
+            uv, 3,
+            "create_in_with_flags must set user_version=3 atomically"
+        );
+    }
+    assert_eq!(
+        crate::store::cached_thread_flags(&create_core.state.host, &atomic_tid),
+        Some(std::collections::BTreeSet::from([INHERIT_FLAG.into()]))
+    );
+    let unflagged_tid = uuid::Uuid::new_v4().to_string();
+    create_core.state.store.lock().create(
+        &unflagged_tid,
+        "Unflagged Existing",
+        ws(workspace.path()),
+    )?;
+    let retry_flagged = crate::workflow::execute(
+        &create_core,
+        &unflagged_tid,
+        "create",
+        json!({
+            "title": "Retry With Flag",
+            "cwd": workspace.path(),
+            "inheritedFlags": [INHERIT_FLAG]
+        }),
+        false,
+    )
+    .await;
+    assert!(
+        retry_flagged.is_err(),
+        "retrying workflow create with flags against an existing unflagged thread must fail closed"
+    );
+
+    // 13. Concurrent privacy toggle during workflow `details` (`agentRead: true`):
+    // - 13a. Incompatible peer across ALL response shapes (`records`, `state`, `transcript`,
+    //   and header `details` without `agentRead`): when toggled between precheck/authorization
+    //   and content queries, post-await revalidation rejects every response shape (`reply.thread.id`,
+    //   `reply.threadId`, and `thread_id`).
+    for view in ["records", "state", "transcript"] {
+        let details_tid = uuid::Uuid::new_v4().to_string();
+        race_core.state.store.lock().create(
+            &details_tid,
+            "Public Before Details Race",
+            ws(workspace.path()),
+        )?;
+        let hook_core = race_core.clone();
+        let hook_tid = details_tid.clone();
+        crate::records::set_test_records_mid_tx_hook(Box::new(move || {
+            let mut store = hook_core.state.store.lock();
+            store.set_flag(&hook_tid, INHERIT_FLAG, true).unwrap();
+            store
+                .event(&json!({
+                    "threadId": hook_tid,
+                    "kind": "item",
+                    "item": {
+                        "id": format!("details-race-{view}"),
+                        "threadId": hook_tid,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": "DETAILS_INCOMPATIBLE_RACE_SECRET"
+                    }
+                }))
+                .unwrap();
+        }));
+        let res = crate::session::handle_in_with_policy(
+            &race_core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "details".into(),
+                input: Some(json!({
+                    "id": details_tid,
+                    "view": view,
+                    "agentRead": true,
+                    "restrictedRead": false
+                })),
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "incompatible peer Workflow details(view={view}) must reject thread toggled mid-read, got {res:?}"
+        );
+    }
+
+    // - 13b. Restricted remote read (`restrictedRead: true` from a flag-capable peer, e.g. a
+    //   remote team conversation) across `records`, `state`, and `transcript`: when privacy is
+    //   enabled and sensitive content appended strictly between `allow_restricted_flags` and the
+    //   content queries, `read_thread_with_scope`'s SQLite read transaction (`_snapshot`) pins
+    //   the pre-toggle snapshot so zero post-toggle secrets leak and `threadFlags` matches that
+    //   snapshot, while the next restricted read sees the committed flag and refuses.
+    let capable_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::from([INHERIT_FLAG.into()]),
+    };
+    for view in ["records", "state", "transcript"] {
+        let restricted_tid = uuid::Uuid::new_v4().to_string();
+        {
+            let mut store = race_core.state.store.lock();
+            store.create(
+                &restricted_tid,
+                "Public Before Restricted Read",
+                ws(workspace.path()),
+            )?;
+            store.event(&json!({
+                "threadId": restricted_tid,
+                "kind": "item",
+                "item": {
+                    "id": format!("public-pre-{view}"),
+                    "threadId": restricted_tid,
+                    "kind": "assistant",
+                    "state": "complete",
+                    "text": "PUBLIC_RESTRICTED_BEFORE"
+                }
+            }))?;
+        }
+        let hook_core = race_core.clone();
+        let hook_tid = restricted_tid.clone();
+        crate::records::set_test_records_mid_tx_hook(Box::new(move || {
+            let mut store = hook_core.state.store.lock();
+            store.set_flag(&hook_tid, INHERIT_FLAG, true).unwrap();
+            store
+                .event(&json!({
+                    "threadId": hook_tid,
+                    "kind": "item",
+                    "item": {
+                        "id": format!("restricted-secret-{view}"),
+                        "threadId": hook_tid,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": "POST_TOGGLE_RESTRICTED_SECRET"
+                    }
+                }))
+                .unwrap();
+            store
+                .ask(
+                    &hook_tid,
+                    json!({
+                        "questions": [{
+                            "question": "POST_TOGGLE_RESTRICTED_QUESTION?",
+                            "blocked_on": "Confidential",
+                            "context": "Confidential"
+                        }]
+                    }),
+                )
+                .unwrap();
+        }));
+        let pre_snapshot = crate::session::handle_in_with_policy(
+            &race_core,
+            Actor::Peer("capable-peer".into()),
+            Request::Workflow {
+                thread_id: restricted_tid.clone(),
+                operation: "details".into(),
+                input: Some(json!({
+                    "id": restricted_tid,
+                    "view": view,
+                    "agentRead": true,
+                    "restrictedRead": true
+                })),
+            },
+            None,
+            capable_peer.clone(),
+        )
+        .await?;
+        let pre_json = serde_json::to_string(&pre_snapshot)?;
+        assert!(
+            !pre_json.contains("POST_TOGGLE_RESTRICTED_SECRET")
+                && !pre_json.contains("POST_TOGGLE_RESTRICTED_QUESTION"),
+            "restricted remote details(view={view}) must read from the pinned pre-toggle SQLite snapshot: {pre_json}"
+        );
+        if view == "transcript" {
+            assert_eq!(
+                pre_snapshot["threadFlags"],
+                json!([]),
+                "transcript threadFlags must match the pre-toggle snapshot"
+            );
+        }
+        let after_toggle = crate::session::handle_in_with_policy(
+            &race_core,
+            Actor::Peer("capable-peer".into()),
+            Request::Workflow {
+                thread_id: restricted_tid.clone(),
+                operation: "details".into(),
+                input: Some(json!({
+                    "id": restricted_tid,
+                    "view": view,
+                    "agentRead": true,
+                    "restrictedRead": true
+                })),
+            },
+            None,
+            capable_peer.clone(),
+        )
+        .await;
+        assert!(
+            after_toggle.is_err(),
+            "subsequent restricted remote details(view={view}) after toggle must refuse"
+        );
+    }
+
+    // 14. Backend `waiting` and `request_status` for an incompatible peer on a public parent
+    // that has BOTH an unfinished delegated private child (with a pending question + pending
+    // approval + outgoing request) AND an unfinished delegated public child (with a pending
+    // question): must strip all private child state and fall through to the public child.
+    let (parent_req_id, del_priv_child_id, del_pub_child_id) = {
+        let mut store = core.state.store.lock();
+        let req_id = uuid::Uuid::new_v4().to_string();
+        store.conn.execute(
+            "INSERT INTO requests(id, thread_id, body) VALUES(?1, ?2, ?3)",
+            rusqlite::params![
+                &req_id,
+                &public_id,
+                serde_json::to_string(&json!({
+                    "id": req_id,
+                    "threadId": public_id,
+                    "state": "running",
+                    "caller": {"kind": "human"}
+                }))?
+            ],
+        )?;
+        let priv_cid = uuid::Uuid::new_v4().to_string();
+        store.create(&priv_cid, "Delegated Private Child", ws(workspace.path()))?;
+        let mut priv_child = store.thread(&priv_cid)?;
+        priv_child.parent = Some(public_id.clone());
+        priv_child.delegation = Some(crate::model::Delegation::Working);
+        priv_child.flags.insert("private".into());
+        store.save_thread(&priv_child)?;
+        store.ask(
+            &priv_cid,
+            json!({
+                "questions": [{
+                    "question": "SECRET_DELEGATED_CHILD_QUESTION?",
+                    "blocked_on": "Private child blocker",
+                    "context": "Confidential delegated context"
+                }]
+            }),
+        )?;
+        store.event(&json!({
+            "threadId": priv_cid,
+            "kind": "item",
+            "item": {
+                "id": "secret-child-approval-1",
+                "threadId": priv_cid,
+                "kind": "approval",
+                "state": "pending",
+                "text": "SECRET_DELEGATED_CHILD_APPROVAL"
+            }
+        }))?;
+        let outgoing_priv_req = uuid::Uuid::new_v4().to_string();
+        store.conn.execute(
+            "INSERT INTO requests(id, thread_id, body) VALUES(?1, ?2, ?3)",
+            rusqlite::params![
+                &outgoing_priv_req,
+                &priv_cid,
+                serde_json::to_string(&json!({
+                    "id": outgoing_priv_req,
+                    "threadId": priv_cid,
+                    "state": "running",
+                    "caller": {"kind": "thread", "thread": public_id}
+                }))?
+            ],
+        )?;
+
+        let pub_cid = uuid::Uuid::new_v4().to_string();
+        store.create(&pub_cid, "Delegated Public Child", ws(workspace.path()))?;
+        let mut pub_child = store.thread(&pub_cid)?;
+        pub_child.parent = Some(public_id.clone());
+        pub_child.delegation = Some(crate::model::Delegation::Working);
+        store.save_thread(&pub_child)?;
+        store.ask(
+            &pub_cid,
+            json!({
+                "questions": [{
+                    "question": "PUBLIC_DELEGATED_CHILD_QUESTION?",
+                    "blocked_on": "Public child blocker",
+                    "context": "Public delegated context"
+                }]
+            }),
+        )?;
+        (req_id, priv_cid, pub_cid)
+    };
+
+    let waiting_reply = crate::session::handle_in_with_policy(
+        &core,
+        Actor::Peer("remote-peer".into()),
+        Request::Backend {
+            method: "waiting".into(),
+            params: json!({"threadId": public_id}),
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await?;
+    let waiting_json = serde_json::to_string(&waiting_reply)?;
+    assert!(
+        !waiting_json.contains(&del_priv_child_id)
+            && !waiting_json.contains("SECRET_DELEGATED_CHILD_QUESTION")
+            && !waiting_json.contains("SECRET_DELEGATED_CHILD_APPROVAL"),
+        "Backend waiting leaked private delegated child to incompatible peer: {waiting_json}"
+    );
+    assert!(
+        waiting_json.contains(&del_pub_child_id)
+            && waiting_json.contains("PUBLIC_DELEGATED_CHILD_QUESTION"),
+        "Backend waiting should preserve allowed public delegated child: {waiting_json}"
+    );
+
+    let req_status_reply = crate::session::handle_in_with_policy(
+        &core,
+        Actor::Peer("remote-peer".into()),
+        Request::Backend {
+            method: "request_status".into(),
+            params: json!({"threadId": public_id, "requestId": parent_req_id}),
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await?;
+    let req_status_json = serde_json::to_string(&req_status_reply)?;
+    assert!(
+        !req_status_json.contains(&del_priv_child_id)
+            && !req_status_json.contains("SECRET_DELEGATED_CHILD_QUESTION")
+            && !req_status_json.contains("SECRET_DELEGATED_CHILD_APPROVAL"),
+        "Backend request_status leaked private delegated child to incompatible peer: {req_status_json}"
+    );
+    assert!(
+        req_status_json.contains("PUBLIC_DELEGATED_CHILD_QUESTION"),
+        "Backend request_status should surface allowed public delegated child question: {req_status_json}"
+    );
+
+    // 15. Local brief listing (`briefs::read_for`) and prefix lookup read `readable_threads`
+    // and local brief contents from one SQLite snapshot: a concurrent toggle + sensitive brief
+    // write strictly between `readable_threads` and `plan_summaries` never leaks into the
+    // in-flight listing, and the next listing excludes the newly-flagged sibling.
+    let brief_caller_id = "00000000-0000-4000-8000-feedb1eef001";
+    let brief_pub_sibling = uuid::Uuid::new_v4().to_string();
+    let brief_race_sibling = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = race_core.state.store.lock();
+        store.create(brief_caller_id, "Scoped Brief Caller", ws(workspace.path()))?;
+        store.create(
+            &brief_pub_sibling,
+            "Public Brief Sibling",
+            ws(workspace.path()),
+        )?;
+        store.create(
+            &brief_race_sibling,
+            "Initially Public Sibling",
+            ws(workspace.path()),
+        )?;
+        store.create_brief(
+            &brief_pub_sibling,
+            json!({
+                "title": "PUBLIC_SIBLING_BRIEF",
+                "summary": "Public summary",
+                "text": "Public body"
+            }),
+        )?;
+    }
+    let race_brief_id = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
+    {
+        let hook_core = race_core.clone();
+        let hook_tid = brief_race_sibling.clone();
+        let out_id = race_brief_id.clone();
+        crate::briefs::set_test_briefs_mid_tx_hook(Box::new(move || {
+            let mut store = hook_core.state.store.lock();
+            store.set_flag(&hook_tid, INHERIT_FLAG, true).unwrap();
+            let brief = store
+                .create_brief(
+                    &hook_tid,
+                    json!({
+                        "title": "SENSITIVE_MID_TX_BRIEF_TITLE",
+                        "summary": "SENSITIVE_MID_TX_BRIEF_SUMMARY",
+                        "text": "SENSITIVE_MID_TX_BRIEF_BODY"
+                    }),
+                )
+                .unwrap();
+            *out_id.lock() = brief["id"].as_str().unwrap().to_owned();
+        }));
+        let in_flight_list =
+            crate::briefs::read_for(&race_core, Some(brief_caller_id), json!({})).await?;
+        let in_flight_json = serde_json::to_string(&in_flight_list)?;
+        assert!(
+            in_flight_json.contains("PUBLIC_SIBLING_BRIEF")
+                && !in_flight_json.contains("SENSITIVE_MID_TX_BRIEF_TITLE")
+                && !in_flight_json.contains("SENSITIVE_MID_TX_BRIEF_SUMMARY"),
+            "brief listing must read from the pinned pre-toggle SQLite snapshot: {in_flight_json}"
+        );
+    }
+    let after_list = crate::briefs::read_for(&race_core, Some(brief_caller_id), json!({})).await?;
+    let after_list_json = serde_json::to_string(&after_list)?;
+    assert!(
+        after_list_json.contains("PUBLIC_SIBLING_BRIEF")
+            && !after_list_json.contains("SENSITIVE_MID_TX_BRIEF_TITLE")
+            && !after_list_json.contains("SENSITIVE_MID_TX_BRIEF_SUMMARY"),
+        "subsequent brief listing after toggle must exclude newly-private sibling: {after_list_json}"
+    );
+    let prefix = race_brief_id.lock()[..8].to_owned();
+    let prefix_after =
+        crate::briefs::read_for(&race_core, Some(brief_caller_id), json!({"id": prefix})).await;
+    assert!(
+        prefix_after.is_err(),
+        "scoped brief prefix lookup must exclude newly-private sibling brief"
+    );
+
+    // 16. Three-host delayed flag replication (Owner A -> Capable Hub B -> Incompatible Peer C):
+    // Owner A creates a public thread, Hub B replicates it and warms its `peer_rows` turn cache,
+    // and then Owner A marks the thread private (`INHERIT_FLAG`) and appends sensitive content
+    // BEFORE Hub B receives the flag update. Incompatible Peer C requesting `Pull("turns")`,
+    // `TranscriptPage`, `ItemsSince`, or `Workflow("details")` through Hub B must be refused
+    // (neither relayed using B's capabilities nor served from B's cached replica).
+    struct CapableSessionToOwner {
+        owner: Core,
+        hub_host: String,
+        policy: crate::session::CallPolicy,
+    }
+    impl crate::peers::Session for CapableSessionToOwner {
+        fn request(
+            &self,
+            request: Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            let policy = self.policy.clone();
+            Box::pin(async move {
+                crate::session::handle_in_with_policy(
+                    &self.owner,
+                    Actor::Peer(self.hub_host.clone()),
+                    request,
+                    None,
+                    policy,
+                )
+                .await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "capabilities": [
+                        crate::link::PULL,
+                        crate::link::THREAD_FLAGS,
+                        crate::link::PEER_AGENT_READS
+                    ],
+                    "supportedFlags": [INHERIT_FLAG]
+                }
+            })
+        }
+    }
+
+    let (_owner_a_root, owner_a) = self::core()?;
+    let (_hub_b_root, hub_b) = self::core()?;
+    crate::projector::spawn(&hub_b);
+    let owner_a_host = owner_a.state.host.clone();
+    let hub_b_host = hub_b.state.host.clone();
+    let a_peer_on_b = std::sync::Arc::new(crate::peers::Peer::new(
+        owner_a_host.clone(),
+        "owner-a".into(),
+        std::sync::Arc::new(CapableSessionToOwner {
+            owner: owner_a.clone(),
+            hub_host: hub_b_host.clone(),
+            policy: capable_peer.clone(),
+        }),
+    ));
+    a_peer_on_b
+        .synced
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    hub_b.state.peers.register(a_peer_on_b)?;
+
+    let relay_tid = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store_a = owner_a.state.store.lock();
+        store_a.create(&relay_tid, "Owner A Thread", ws(workspace.path()))?;
+        store_a.event(&json!({
+            "threadId": relay_tid,
+            "kind": "item",
+            "item": {
+                "id": "a-initial-item",
+                "threadId": relay_tid,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "INITIAL_PUBLIC_A_TURN"
+            }
+        }))?;
+        let unflagged_replica = store_a.thread(&relay_tid)?;
+        hub_b
+            .state
+            .store
+            .lock()
+            .replica_put_thread(&unflagged_replica)?;
+        hub_b
+            .state
+            .replicas
+            .lock()
+            .insert(relay_tid.clone(), owner_a_host.clone());
+    }
+    crate::projector::spawn(&owner_a);
+    crate::projector::compared(&owner_a).await?;
+
+    // Warm Hub B's `peer_rows` local turn cache as Hub B's own User while the thread is still public.
+    let b_user_warm = handle(
+        &hub_b,
+        Actor::User,
+        Request::Pull {
+            call: "turns".into(),
+            args: json!({"threadId": relay_tid}),
+            bulk: false,
+        },
+    )
+    .await?;
+    assert!(
+        serde_json::to_string(&b_user_warm)?.contains("INITIAL_PUBLIC_A_TURN"),
+        "Hub B User should warm turns from Owner A while public"
+    );
+
+    // Owner A now marks the thread private (`INHERIT_FLAG`) and appends sensitive content
+    // BEFORE Hub B receives any replica flag update!
+    {
+        let mut store_a = owner_a.state.store.lock();
+        store_a.set_flag(&relay_tid, INHERIT_FLAG, true)?;
+        store_a.event(&json!({
+            "threadId": relay_tid,
+            "kind": "item",
+            "item": {
+                "id": "a-private-secret",
+                "threadId": relay_tid,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "RELAY_BYPASS_SECRET_TURN"
+            }
+        }))?;
+    }
+    crate::projector::compared(&owner_a).await?;
+    assert!(
+        hub_b
+            .state
+            .store
+            .lock()
+            .thread(&relay_tid)?
+            .flags
+            .is_empty(),
+        "Hub B still holds a stale unflagged replica"
+    );
+
+    // Incompatible Peer C asks Hub B for `Pull("turns")` (both single `threadId` and batch
+    // `threadIds`), `TranscriptPage`, `ItemsSince`, and `Workflow("details")` without `local:true`.
+    let c_turns_single = crate::session::handle_in_with_policy(
+        &hub_b,
+        Actor::Peer("incompatible-c".into()),
+        Request::Pull {
+            call: "turns".into(),
+            args: json!({"threadId": relay_tid}),
+            bulk: false,
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await;
+    assert!(
+        c_turns_single.is_err(),
+        "Hub B must refuse relaying Pull(turns) for non-owned thread to Peer C, got {c_turns_single:?}"
+    );
+    let c_turns_batch = crate::session::handle_in_with_policy(
+        &hub_b,
+        Actor::Peer("incompatible-c".into()),
+        Request::Pull {
+            call: "turns".into(),
+            args: json!({"threadIds": [relay_tid], "limitRows": 10}),
+            bulk: false,
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await?;
+    assert_eq!(
+        c_turns_batch["entries"],
+        json!([]),
+        "Hub B batch Pull(turns) must exclude non-owned threads for Peer C: {c_turns_batch}"
+    );
+    let c_tp = crate::session::handle_in_with_policy(
+        &hub_b,
+        Actor::Peer("incompatible-c".into()),
+        Request::TranscriptPage {
+            thread_id: relay_tid.clone(),
+            before: None,
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await;
+    assert!(
+        c_tp.is_err(),
+        "Hub B must refuse Peer C TranscriptPage for non-owned replica"
+    );
+    let c_items = crate::session::handle_in_with_policy(
+        &hub_b,
+        Actor::Peer("incompatible-c".into()),
+        Request::ItemsSince {
+            thread_id: relay_tid.clone(),
+            after_seq: 0,
+            refresh: vec![],
+            gone_after: None,
+            confirm: vec![],
+            limit_bytes: None,
+            changed: false,
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await;
+    assert!(
+        c_items.is_err(),
+        "Hub B must refuse Peer C ItemsSince for non-owned replica"
+    );
+    let c_details = crate::session::handle_in_with_policy(
+        &hub_b,
+        Actor::Peer("incompatible-c".into()),
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "details".into(),
+            input: Some(json!({
+                "id": relay_tid,
+                "view": "transcript",
+                "agentRead": true,
+                "restrictedRead": false
+            })),
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await;
+    assert!(
+        c_details.is_err(),
+        "Hub B must refuse relaying Workflow(details) for non-owned thread to Peer C"
+    );
+
+    // 17. Archive format fence: unflagged archives stay at `schemaVersion: 4` for backwards
+    // compatibility, whereas flagged archives export `schemaVersion: 5` so older `ac5ca101`
+    // binaries (`archive["schemaVersion"] != 4`) and unrecognized-flag OSS binaries fail closed
+    // instead of silently discarding `flags`.
+    let archive_pub_tid = uuid::Uuid::new_v4().to_string();
+    let archive_priv_tid = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = race_core.state.store.lock();
+        store.create(&archive_pub_tid, "Public Archive", ws(workspace.path()))?;
+        store.create(&archive_priv_tid, "Flagged Archive", ws(workspace.path()))?;
+        store.set_flag(&archive_priv_tid, INHERIT_FLAG, true)?;
+        store.archive_thread(&archive_pub_tid)?;
+        store.archive_thread(&archive_priv_tid)?;
+
+        let pub_manifest: Value = serde_json::from_str(&fs_err::read_to_string(
+            store.archive_dir(&archive_pub_tid).join("manifest.json"),
+        )?)?;
+        let priv_manifest: Value = serde_json::from_str(&fs_err::read_to_string(
+            store.archive_dir(&archive_priv_tid).join("manifest.json"),
+        )?)?;
+        assert_eq!(
+            pub_manifest["schemaVersion"],
+            json!(4),
+            "unflagged thread archives must retain schemaVersion 4"
+        );
+        assert_eq!(
+            priv_manifest["schemaVersion"],
+            json!(5),
+            "flagged thread archives must export schemaVersion 5 so older readers reject them"
+        );
+        // Older `ac5ca101` reader compatibility check (`archive["schemaVersion"] != 4`):
+        assert_ne!(
+            priv_manifest["schemaVersion"],
+            json!(4),
+            "ac5ca101 reader (`schemaVersion != 4`) rejects flagged archive before dropping flags"
+        );
+
+        let restore_dir = tempfile::tempdir()?;
+        let mut restore_store = crate::store::Store::open(restore_dir.path())?;
+        let restored_pub = restore_store.restore_archive(&store.archive_dir(&archive_pub_tid))?;
+        assert!(restored_pub.flags.is_empty());
+        let restored_priv = restore_store.restore_archive(&store.archive_dir(&archive_priv_tid))?;
+        assert!(
+            restored_priv.flags.contains(INHERIT_FLAG),
+            "capable reader must restore schemaVersion 5 archive with flags intact"
+        );
+        let uv: i64 = restore_store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(uv, 3, "restoring a flagged archive must arm rollback fence");
+
+        // An unrecognized flag in a schemaVersion 5 archive fails closed on OSS/incapable readers.
+        let mut oss_unknown_manifest = priv_manifest.clone();
+        oss_unknown_manifest["details"]["thread"]["id"] = json!(uuid::Uuid::new_v4().to_string());
+        oss_unknown_manifest["details"]["thread"]["flags"] = json!(["unrecognized_oss_flag"]);
+        let unknown_dir = tempfile::tempdir()?;
+        fs_err::write(
+            unknown_dir.path().join("manifest.json"),
+            serde_json::to_string(&oss_unknown_manifest)?,
+        )?;
+        assert!(
+            restore_store.restore_archive(unknown_dir.path()).is_err(),
+            "OSS reader without module support must reject schemaVersion 5 archive with unknown flags"
+        );
+    }
+
+    // 18. Incompatible-peer `Request::Warp` enforcement (targets, responses, and forwarding):
+    // An older `ac5ca101` / OSS parent holding stale replica metadata must not be able to run
+    // `warp act` (`set_hold`, returning full `Thread` with `instructions` + `scratchpad`),
+    // `warp send`, `warp finish`, or `warp dissolve` on a newly-private child, nor transitively
+    // relay `Request::Warp` through Hub B to Owner A; `warp list` must omit private members; and
+    // outbound forwarding from a local thread to an incompatible peer must fail closed.
+    let warp_parent_id = uuid::Uuid::new_v4().to_string();
+    let warp_priv_child_id = uuid::Uuid::new_v4().to_string();
+    let warp_pub_child_id = uuid::Uuid::new_v4().to_string();
+    let warp_group_id = {
+        let mut store = core.state.store.lock();
+        let w = store.create_warp("warp-policy-test")?;
+        let mut parent_row = store.thread(&public_id)?;
+        parent_row.id = warp_parent_id.clone();
+        parent_row.title = "Remote Older Parent".into();
+        parent_row.host = "remote-peer".into();
+        parent_row.warp = Some(w.id.clone());
+        parent_row.flags.clear();
+        store.replica_put_thread(&parent_row)?;
+
+        store.create(
+            &warp_priv_child_id,
+            "Newly Private Child",
+            ws(workspace.path()),
+        )?;
+        let mut priv_child = store.thread(&warp_priv_child_id)?;
+        priv_child.parent = Some(warp_parent_id.clone());
+        priv_child.warp = Some(w.id.clone());
+        priv_child.delegation = Some(crate::model::Delegation::Working);
+        priv_child.instructions = "TOP_SECRET_CHILD_INSTRUCTIONS".into();
+        priv_child.scratchpad = "TOP_SECRET_CHILD_SCRATCHPAD".into();
+        priv_child.flags.insert("private".into());
+        store.save_thread(&priv_child)?;
+
+        store.create(
+            &warp_pub_child_id,
+            "Allowed Public Child",
+            ws(workspace.path()),
+        )?;
+        let mut pub_child = store.thread(&warp_pub_child_id)?;
+        pub_child.parent = Some(warp_parent_id.clone());
+        pub_child.warp = Some(w.id.clone());
+        pub_child.delegation = Some(crate::model::Delegation::Working);
+        store.save_thread(&pub_child)?;
+        w.id
+    };
+
+    for blocked_warp_input in [
+        json!({
+            "op": "act",
+            "thread": warp_priv_child_id,
+            "action": {"action": "set_hold", "hold": "paused"}
+        }),
+        json!({
+            "op": "send",
+            "thread": warp_priv_child_id,
+            "kind": "request",
+            "text": "ping private child"
+        }),
+        json!({
+            "op": "finish",
+            "thread": warp_priv_child_id
+        }),
+        json!({
+            "op": "dissolve",
+            "warp": warp_group_id
+        }),
+    ] {
+        let res = crate::session::handle_in_with_policy(
+            &core,
+            Actor::Peer("remote-peer".into()),
+            Request::Warp {
+                caller: warp_parent_id.clone(),
+                input: blocked_warp_input.clone(),
+            },
+            None,
+            oss_peer.clone(),
+        )
+        .await;
+        assert!(
+            res.is_err(),
+            "incompatible peer Request::Warp must fail closed for {blocked_warp_input}, got {res:?}"
+        );
+    }
+
+    // Allowed public sibling still works for the older peer over `Request::Warp`.
+    let pub_hold = crate::session::handle_in_with_policy(
+        &core,
+        Actor::Peer("remote-peer".into()),
+        Request::Warp {
+            caller: warp_parent_id.clone(),
+            input: json!({
+                "op": "act",
+                "thread": warp_pub_child_id,
+                "action": {"action": "set_hold", "hold": "paused"}
+            }),
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await?;
+    assert_eq!(pub_hold["id"], json!(warp_pub_child_id));
+
+    // `WarpOp::List` strips private members for incompatible peers.
+    let warp_listed = crate::session::handle_in_with_policy(
+        &core,
+        Actor::Peer("remote-peer".into()),
+        Request::Warp {
+            caller: warp_parent_id.clone(),
+            input: json!({"op": "list"}),
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await?;
+    let warp_listed_json = serde_json::to_string(&warp_listed)?;
+    assert!(
+        !warp_listed_json.contains(&warp_priv_child_id)
+            && warp_listed_json.contains(&warp_pub_child_id),
+        "WarpOp::List must strip private members for incompatible peer: {warp_listed_json}"
+    );
+
+    // Transitive 3-host `Request::Warp` relay through Hub B to Owner A is refused even when
+    // Hub B's replica of `relay_tid` is stale and unflagged.
+    let c_warp_relay = crate::session::handle_in_with_policy(
+        &hub_b,
+        Actor::Peer("incompatible-c".into()),
+        Request::Warp {
+            caller: warp_parent_id.clone(),
+            input: json!({
+                "op": "act",
+                "thread": relay_tid,
+                "action": {"action": "set_hold", "hold": "paused"}
+            }),
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await;
+    assert!(
+        c_warp_relay.is_err(),
+        "Hub B must refuse transitive Request::Warp relay to Owner A, got {c_warp_relay:?}"
+    );
+
+    // Outbound `warps::execute` forwarding from a flagged caller to an incompatible peer fails closed.
+    struct IncompatiblePeerSession;
+    impl crate::peers::Session for IncompatiblePeerSession {
+        fn request(
+            &self,
+            _request: Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            Box::pin(async { anyhow::bail!("unexpected outbound frame to incompatible peer") })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected", "daemon": {"capabilities": []}})
+        }
+    }
+    let old_remote_host = "old-remote-host-id";
+    core.state
+        .peers
+        .register(std::sync::Arc::new(crate::peers::Peer::new(
+            old_remote_host.into(),
+            "old-remote".into(),
+            std::sync::Arc::new(IncompatiblePeerSession),
+        )))?;
+    let remote_child_tid = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = core.state.store.lock();
+        let mut rc = store.thread(&public_id)?;
+        rc.id = remote_child_tid.clone();
+        rc.title = "Remote Child".into();
+        rc.host = old_remote_host.into();
+        rc.parent = Some(private_id.clone());
+        rc.flags.clear();
+        store.replica_put_thread(&rc)?;
+    }
+    core.state
+        .replicas
+        .lock()
+        .insert(remote_child_tid.clone(), old_remote_host.into());
+    let outbound_act = crate::warps::execute(
+        &core,
+        &private_id,
+        json!({
+            "op": "act",
+            "thread": remote_child_tid,
+            "action": {"action": "set_hold", "hold": "paused"}
+        }),
+    )
+    .await;
+    assert!(
+        outbound_act.is_err(),
+        "outbound warps::execute from flagged caller to incompatible peer must fail closed: {outbound_act:?}"
+    );
+
+    // Outbound `warps::execute` `send(kind: "request")` where peer is initially capable during
+    // `foreign_target`'s preliminary check, then downgrades to an incompatible connection right
+    // before transport delivery: must carry `requiredFlags` / `required_flags` into the session
+    // and fail closed without delivering the private-derived request!
+    struct DowngradingBeforeSendSession {
+        downgraded: std::sync::atomic::AtomicBool,
+        observed_flags: std::sync::Arc<parking_lot::Mutex<std::collections::BTreeSet<String>>>,
+        delivered: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl crate::peers::Session for DowngradingBeforeSendSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            self.request_requiring_flags(request, std::collections::BTreeSet::new())
+        }
+        fn request_requiring_flags(
+            &self,
+            request: Request,
+            mut required_flags: std::collections::BTreeSet<String>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            for f in request.required_thread_flags() {
+                required_flags.insert(f.to_owned());
+            }
+            *self.observed_flags.lock() = required_flags.clone();
+            // Simulate control dropping and reconnecting to `261130-ac5ca101` (`capabilities: []`)
+            // right between the preliminary check and actual connection selection!
+            self.downgraded
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let delivered = self.delivered.clone();
+            Box::pin(async move {
+                if !required_flags.is_empty() {
+                    anyhow::bail!(
+                        "The daemon on downgrading-remote cannot enforce thread flag {:?}",
+                        required_flags.iter().next().unwrap()
+                    );
+                }
+                delivered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!({"ok": true}))
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            if self.downgraded.load(std::sync::atomic::Ordering::SeqCst) {
+                json!({"state": "connected", "daemon": {"capabilities": []}})
+            } else {
+                json!({
+                    "state": "connected",
+                    "daemon": {
+                        "capabilities": [
+                            crate::link::wire::THREAD_FLAGS,
+                            crate::link::thread_flag_capability("private")
+                        ]
+                    }
+                })
+            }
+        }
+    }
+
+    let downgrade_host = "downgrading-remote-host";
+    let observed_flags =
+        std::sync::Arc::new(parking_lot::Mutex::new(std::collections::BTreeSet::new()));
+    let downgrade_delivered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    core.state
+        .peers
+        .register(std::sync::Arc::new(crate::peers::Peer::new(
+            downgrade_host.into(),
+            "downgrading-remote".into(),
+            std::sync::Arc::new(DowngradingBeforeSendSession {
+                downgraded: std::sync::atomic::AtomicBool::new(false),
+                observed_flags: observed_flags.clone(),
+                delivered: downgrade_delivered.clone(),
+            }),
+        )))?;
+    let downgrade_target_tid = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = core.state.store.lock();
+        let mut dt = store.thread(&public_id)?;
+        dt.id = downgrade_target_tid.clone();
+        dt.title = "Downgrade Target".into();
+        dt.host = downgrade_host.into();
+        dt.flags.clear();
+        store.replica_put_thread(&dt)?;
+    }
+    core.state
+        .replicas
+        .lock()
+        .insert(downgrade_target_tid.clone(), downgrade_host.into());
+
+    let downgrade_send = crate::warps::execute(
+        &core,
+        &private_id,
+        json!({
+            "op": "send",
+            "thread": downgrade_target_tid,
+            "kind": "request",
+            "text": "PRIVATE_DERIVED_STEER_ON_DOWNGRADE"
+        }),
+    )
+    .await;
+    assert!(
+        downgrade_send.is_err(),
+        "mid-flight downgrade before sending Warp send(kind:request) must fail closed: {downgrade_send:?}"
+    );
+    assert!(
+        observed_flags.lock().contains("private"),
+        "forwarded Request::Warp must carry caller's private flag requirement into transport"
+    );
+    assert_eq!(
+        downgrade_delivered.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "zero frames delivered after connection downgrade"
+    );
+
+    // 19. Sidebar move responses (`MoveThread` and `MoveWarp`, via BOTH direct `Request::Act`
+    // and `Request::Warp` `op: "act"`) must strip private sibling threads (`instructions`,
+    // `scratchpad`, `title`) when moving a public thread or public warp past a private sibling.
+    let move_pub_tid = uuid::Uuid::new_v4().to_string();
+    let move_priv_sibling_tid = uuid::Uuid::new_v4().to_string();
+    let move_pub_warp_id = {
+        let mut store = race_core.state.store.lock();
+        let w = store.create_warp("public-move-warp")?;
+        let mut delegate_parent = store.thread(&race_tid)?;
+        delegate_parent.id = uuid::Uuid::new_v4().to_string();
+        delegate_parent.title = "Remote Delegate Mover".into();
+        delegate_parent.host = "mover-peer".into();
+        delegate_parent.delegate = true;
+        delegate_parent.flags.clear();
+        store.replica_put_thread(&delegate_parent)?;
+
+        store.create(
+            &move_priv_sibling_tid,
+            "Private Sidebar Sibling",
+            ws(workspace.path()),
+        )?;
+        let mut priv_sib = store.thread(&move_priv_sibling_tid)?;
+        priv_sib.instructions = "SIDEBAR_MOVE_SECRET_INSTRUCTIONS".into();
+        priv_sib.scratchpad = "SIDEBAR_MOVE_SECRET_SCRATCHPAD".into();
+        priv_sib.flags.insert(INHERIT_FLAG.into());
+        store.save_thread(&priv_sib)?;
+
+        store.create(&move_pub_tid, "Public Sidebar Mover", ws(workspace.path()))?;
+        store.assign_warp(&move_pub_tid, Some(&w.id))?;
+        (w.id, delegate_parent.id)
+    };
+
+    let direct_move_thread = crate::session::handle_in_with_policy(
+        &race_core,
+        Actor::Peer("mover-peer".into()),
+        Request::Act {
+            action: crate::action::Action::MoveThread {
+                id: move_pub_tid.clone(),
+                position: 0,
+                warp: Some(move_pub_warp_id.0.clone()),
+            },
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await?;
+    let direct_move_json = serde_json::to_string(&direct_move_thread)?;
+    assert!(
+        direct_move_json.contains(&move_pub_tid)
+            && !direct_move_json.contains(&move_priv_sibling_tid)
+            && !direct_move_json.contains("SIDEBAR_MOVE_SECRET_INSTRUCTIONS")
+            && !direct_move_json.contains("SIDEBAR_MOVE_SECRET_SCRATCHPAD"),
+        "direct Request::Act MoveThread leaked private sibling: {direct_move_json}"
+    );
+
+    let direct_move_warp = crate::session::handle_in_with_policy(
+        &race_core,
+        Actor::Peer("mover-peer".into()),
+        Request::Act {
+            action: crate::action::Action::MoveWarp {
+                warp: move_pub_warp_id.0.clone(),
+                placement: crate::model::Placement::Active,
+                before: None,
+            },
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await?;
+    let direct_move_warp_json = serde_json::to_string(&direct_move_warp)?;
+    assert!(
+        !direct_move_warp_json.contains(&move_priv_sibling_tid)
+            && !direct_move_warp_json.contains("SIDEBAR_MOVE_SECRET_INSTRUCTIONS")
+            && !direct_move_warp_json.contains("SIDEBAR_MOVE_SECRET_SCRATCHPAD"),
+        "direct Request::Act MoveWarp leaked private sibling: {direct_move_warp_json}"
+    );
+
+    let warp_move_thread = crate::session::handle_in_with_policy(
+        &race_core,
+        Actor::Peer("mover-peer".into()),
+        Request::Warp {
+            caller: move_pub_warp_id.1.clone(),
+            input: json!({
+                "op": "act",
+                "thread": move_pub_tid,
+                "action": {
+                    "action": "move_thread",
+                    "position": 0,
+                    "warp": move_pub_warp_id.0
+                }
+            }),
+        },
+        None,
+        oss_peer.clone(),
+    )
+    .await?;
+    let warp_move_json = serde_json::to_string(&warp_move_thread)?;
+    assert!(
+        warp_move_json.contains(&move_pub_tid)
+            && !warp_move_json.contains(&move_priv_sibling_tid)
+            && !warp_move_json.contains("SIDEBAR_MOVE_SECRET_INSTRUCTIONS")
+            && !warp_move_json.contains("SIDEBAR_MOVE_SECRET_SCRATCHPAD"),
+        "Request::Warp move_thread leaked private sibling: {warp_move_json}"
+    );
+
+    // 20. Existing older-peer watch subscription across a privacy toggle + persisted retries +
+    // connection capability changes + local restricted watcher isolation:
+    // An older `ac5ca101` peer subscribes to a public thread (and a second public sibling)
+    // before the first thread becomes private (`INHERIT_FLAG`) and emits a settled watch digest.
+    // `deliver_outbox` must withhold the private digest (even across retries, connection swaps,
+    // or later flag removal because `sourceFlags` was recorded at digest time) while still
+    // delivering the public sibling's digest; once the peer upgrades to support `INHERIT_FLAG`,
+    // `deliver_outbox` delivers cleanly without exposing internal `sourceFlags` on the wire.
+    struct RecordingWatchPeerSession {
+        supports_private: std::sync::atomic::AtomicBool,
+        received: std::sync::Arc<parking_lot::Mutex<Vec<Value>>>,
+    }
+    impl crate::peers::Session for RecordingWatchPeerSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            let received = self.received.clone();
+            Box::pin(async move {
+                if let Request::PeerEvent { id, body } = request {
+                    received.lock().push(body);
+                    return Ok(json!({"id": id, "event": "ack"}));
+                }
+                anyhow::bail!("unexpected request on watch peer")
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            if self
+                .supports_private
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                json!({
+                    "state": "connected",
+                    "daemon": {
+                        "capabilities": [
+                            crate::link::wire::THREAD_FLAGS,
+                            crate::link::thread_flag_capability(INHERIT_FLAG)
+                        ]
+                    }
+                })
+            } else {
+                json!({"state": "connected", "daemon": {"capabilities": []}})
+            }
+        }
+    }
+
+    let watch_peer_host = "older-watcher-host";
+    let received_events = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let watch_session = std::sync::Arc::new(RecordingWatchPeerSession {
+        supports_private: std::sync::atomic::AtomicBool::new(false),
+        received: received_events.clone(),
+    });
+    race_core
+        .state
+        .peers
+        .register(std::sync::Arc::new(crate::peers::Peer::new(
+            watch_peer_host.into(),
+            "older-watcher".into(),
+            watch_session.clone(),
+        )))?;
+
+    let watched_priv_tid = uuid::Uuid::new_v4().to_string();
+    let watched_pub_tid = uuid::Uuid::new_v4().to_string();
+    let remote_watcher_tid = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = race_core.state.store.lock();
+        let mut watcher_row = store.thread(&move_pub_tid)?;
+        watcher_row.id = remote_watcher_tid.clone();
+        watcher_row.title = "Older Remote Watcher".into();
+        watcher_row.host = watch_peer_host.into();
+        watcher_row.flags.clear();
+        store.replica_put_thread(&watcher_row)?;
+
+        store.create(
+            &watched_priv_tid,
+            "Initially Public Watched",
+            ws(workspace.path()),
+        )?;
+        store.create(
+            &watched_pub_tid,
+            "Always Public Watched",
+            ws(workspace.path()),
+        )?;
+
+        // Remote older peer subscribes while `watched_priv_tid` is still public, AND local
+        // restricted `brief_caller_id` also subscribes before the privacy toggle.
+        store.mirrored_watch(&json!({
+            "subscriber": remote_watcher_tid,
+            "scope": "thread",
+            "target": watched_priv_tid,
+            "subscribe": true
+        }))?;
+        store.mirrored_watch(&json!({
+            "subscriber": remote_watcher_tid,
+            "scope": "thread",
+            "target": watched_pub_tid,
+            "subscribe": true
+        }))?;
+        store.mirrored_watch(&json!({
+            "subscriber": brief_caller_id,
+            "scope": "thread",
+            "target": watched_priv_tid,
+            "subscribe": true
+        }))?;
+
+        // Now `watched_priv_tid` becomes private (`INHERIT_FLAG`), replies with sensitive text,
+        // and generates a settled watch digest (alongside `watched_pub_tid`).
+        store.set_flag(&watched_priv_tid, INHERIT_FLAG, true)?;
+        store.event(&json!({
+            "threadId": watched_priv_tid,
+            "kind": "item",
+            "item": {
+                "id": "priv-watch-reply-1",
+                "threadId": watched_priv_tid,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "WATCH_DIGEST_PRIVATE_REPLY_SECRET"
+            }
+        }))?;
+        store.event(&json!({
+            "threadId": watched_pub_tid,
+            "kind": "item",
+            "item": {
+                "id": "pub-watch-reply-1",
+                "threadId": watched_pub_tid,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "WATCH_DIGEST_PUBLIC_REPLY_OK"
+            }
+        }))?;
+        store.watch_digest(&watched_priv_tid, crate::delegation::Settled::Replied)?;
+        store.watch_digest(&watched_pub_tid, crate::delegation::Settled::Replied)?;
+
+        // Restricted local watcher (`brief_caller_id`) must NOT receive the private watch digest.
+        let (local_restricted_inbox, _) = store.take_peers(brief_caller_id, None)?;
+        assert!(
+            local_restricted_inbox.is_empty(),
+            "restricted local watcher must not receive private watch digest: {local_restricted_inbox:?}"
+        );
+    }
+
+    // Pass 1: connected to older `ac5ca101` peer -> delivers ONLY the public watch digest!
+    let delivered_pass1 = crate::peers::deliver_outbox(&race_core, watch_peer_host).await?;
+    assert_eq!(delivered_pass1, 1);
+    let pass1_json = serde_json::to_string(&*received_events.lock())?;
+    assert!(
+        pass1_json.contains("WATCH_DIGEST_PUBLIC_REPLY_OK")
+            && !pass1_json.contains("WATCH_DIGEST_PRIVATE_REPLY_SECRET")
+            && !pass1_json.contains(&watched_priv_tid),
+        "older peer received private watch digest on pass 1: {pass1_json}"
+    );
+
+    // Pass 2 (persisted retry + rollback fence after clearing the last thread flag):
+    // Because `sourceFlags` was persisted when the private digest was generated, clearing
+    // `INHERIT_FLAG` on `watched_priv_tid` must BOTH keep `deliver_outbox` from shipping the
+    // digest to an incompatible peer AND keep `PRAGMA user_version == 3` so rolling back to
+    // `261130-ac5ca101` (`user_version <= 2`) is refused while protected outbox state remains!
+    // First clear flags on the other threads in `race_core` so `watched_priv_tid` is the LAST
+    // flagged thread in `race_core`.
+    {
+        let mut store = race_core.state.store.lock();
+        for t in store.threads()? {
+            for flag in t.flags {
+                store.set_flag(&t.id, &flag, false)?;
+            }
+        }
+        store.conn.execute(
+            "UPDATE threads SET body = json_remove(body, '$.flags') WHERE json_extract(body, '$.deleted') = 1",
+            [],
+        )?;
+        crate::store::sync_flag_schema_version_conn(&store.conn)?;
+        let remaining_flagged: i64 = store.conn.query_row(
+            "SELECT count(*) FROM threads WHERE coalesce(json_array_length(json_extract(body,'$.flags')), 0) > 0",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(remaining_flagged, 0, "all thread flags cleared");
+        let uv_with_outbox: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(
+            uv_with_outbox, 3,
+            "rollback fence (user_version=3) must stay armed while sourceFlags peer_outbox rows remain"
+        );
+    }
+    let delivered_pass2 = crate::peers::deliver_outbox(&race_core, watch_peer_host).await?;
+    assert_eq!(
+        delivered_pass2, 0,
+        "persisted private-derived outbox row must stay withheld from incompatible peer"
+    );
+
+    // Pass 3 (connection capability upgrade -> downgrade -> upgrade, plus rollback fence lowered
+    // back to 2 once the last protected outbox row is delivered and acknowledged):
+    watch_session
+        .supports_private
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    watch_session
+        .supports_private
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        crate::peers::deliver_outbox(&race_core, watch_peer_host).await?,
+        0,
+        "downgraded connection must still withhold private-derived outbox row"
+    );
+    watch_session
+        .supports_private
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let delivered_pass3 = crate::peers::deliver_outbox(&race_core, watch_peer_host).await?;
+    assert_eq!(
+        delivered_pass3, 1,
+        "upgraded capable peer should receive the held watch digest"
+    );
+    let pass3_events = received_events.lock().clone();
+    let pass3_last = serde_json::to_string(pass3_events.last().unwrap())?;
+    assert!(
+        pass3_last.contains("WATCH_DIGEST_PRIVATE_REPLY_SECRET")
+            && pass3_last.contains("sourceFlags"),
+        "Request::PeerEvent must carry sourceFlags into transport for connection-level verification: {pass3_last}"
+    );
+    {
+        let uv_after_delivery: i64 =
+            race_core
+                .state
+                .store
+                .lock()
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(
+            uv_after_delivery, 2,
+            "rollback fence must lower to 2 once no flagged threads or protected peer_outbox rows remain"
+        );
+    }
+
     Ok(())
 }

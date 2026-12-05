@@ -330,6 +330,7 @@ pub(super) fn models_for(socket: &std::path::Path, thread: &str) -> Result<Vec<V
         effort: None,
         worktree: false,
         branch: None,
+        flags: Vec::new(),
     };
     let (updates, news) = mpsc::channel();
     let mut worker = Worker::new(

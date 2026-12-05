@@ -38,6 +38,8 @@ const FIELDS: &[&str] = &[
     "parent",
     "status",
     "compacting",
+    "flags",
+    "publication",
 ];
 
 /// The bytes of a title a directory row carries, so a row has a bound.

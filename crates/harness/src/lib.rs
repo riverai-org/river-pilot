@@ -61,7 +61,8 @@ pub use item::Item;
 pub use messages::MessagesClient;
 pub use policy::{Auto, Class, Policy};
 pub use responses::{
-    HttpClient, ModelEntry, ResponsesClient, RetryPolicy, RouteKind, Routing, Usage,
+    HeaderPolicy, HttpClient, ModelEntry, Preflight, ResponsesClient, RetryPolicy, RouteKind,
+    Routing, Usage,
 };
 pub use skills::Skill;
 pub use tools::{Approval, Effect, Host, Spec};

@@ -76,7 +76,8 @@ pub enum EndpointState {
         network: Option<Network>,
     },
     /// It could not start, as `error` says. It tries again when its
-    /// settings change.
+    /// settings change; one that was replacing an endpoint iroh ended also
+    /// tries again by itself ([`LOST_RETRY_FIRST`]).
     #[serde(rename_all = "camelCase")]
     Failed {
         port: u16,
@@ -1218,6 +1219,10 @@ pub(crate) fn resume(token: HaltToken) {
 pub(crate) async fn supervise(core: Core) {
     let mut wanted = CONTROL.wanted.subscribe();
     let mut halt = CONTROL.halt.subscribe();
+    // While replacing an endpoint iroh ended: the settings revision that
+    // endpoint ran at, and how long until the next start if one fails. A
+    // start at another revision is a change of settings, and has no timer.
+    let mut lost_retry: Option<(u64, Duration)> = None;
     loop {
         let wanted_now = wanted.borrow_and_update().clone();
         let halt_state = halt.borrow_and_update().clone();
@@ -1291,14 +1296,28 @@ pub(crate) async fn supervise(core: Core) {
                     },
                 );
                 drop(mark_down);
-                // No timer: it starts again once something changes.
+                // It starts again once something changes. Only a start that
+                // replaces an endpoint iroh ended also has a timer: what
+                // ended that one (its address gone for a moment, its port
+                // still held by a process being started) passes with no
+                // change here to wait for.
+                let retry = lost_retry
+                    .filter(|(lost_at, _)| *lost_at == rev)
+                    .map(|(_, wait)| wait);
+                // A change that leaves the revision as it was, as a host
+                // link's probe makes, starts it again at once and keeps the
+                // timer for the start after.
                 tokio::select! {
                     changed = wanted.changed() => if changed.is_err() { return },
                     changed = halt.changed() => if changed.is_err() { return },
+                    () = tokio::time::sleep(retry.unwrap_or_default()), if retry.is_some() => {
+                        lost_retry = retry.map(|waited| (rev, (waited * 2).min(LOST_RETRY_MAX)));
+                    }
                 }
                 continue;
             }
         };
+        lost_retry = None;
         // If halted or reconfigured while `start()` ran, shut down the
         // just-bound endpoint immediately without entering `serve()` or
         // exposing `Ready`.
@@ -1316,16 +1335,35 @@ pub(crate) async fn supervise(core: Core) {
             continue;
         }
         let effective = wanted_after_start.needs.unwrap_or(needs);
-        let close = serve(
-            &core,
-            &endpoint,
-            effective,
-            rev,
-            &mut wanted,
-            &mut halt,
-            started_generation,
-        )
-        .await;
+        let close = tokio::select! {
+            // A halt or a change of settings that comes with the loss keeps
+            // the close it asked for.
+            biased;
+            close = serve(
+                &core,
+                &endpoint,
+                effective,
+                rev,
+                &mut wanted,
+                &mut halt,
+                started_generation,
+            ) => close,
+            // Whatever `serve` was in the middle of, the next turn of this
+            // loop reads the settings and the halt as they are now.
+            () = endpoint.lost() => {
+                warn!(
+                    id = %endpoint.id().fmt_short(),
+                    port = endpoint.port(),
+                    "iroh ended the endpoint by itself; starting another"
+                );
+                Close::restarting()
+            }
+        };
+        // Also when `serve` ended first: what ended the endpoint may keep
+        // the next one from starting.
+        if endpoint.is_lost() {
+            lost_retry = Some((rev, LOST_RETRY_FIRST));
+        }
         // Immediately drop out of `Ready`, clear stale offer/reach, and drain
         // the outbound dialer + warm SSH pool BEFORE awaiting
         // `endpoint.shut(close).await`, so no caller observes a dying endpoint
@@ -1348,6 +1386,20 @@ pub(crate) async fn supervise(core: Core) {
         endpoint.shut(close).await;
         drop(mark_down);
     }
+}
+
+/// Ends iroh's endpoint under the one serving, as iroh does by itself when
+/// its sockets fail.
+#[cfg(test)]
+pub(crate) async fn end_underneath() -> Result<()> {
+    let dialer = CONTROL
+        .active
+        .lock()
+        .as_ref()
+        .and_then(|active| active.dialer.lock().clone())
+        .context("no endpoint is serving")?;
+    dialer.end_underneath().await;
+    Ok(())
 }
 
 /// Resets process-global endpoint control state and test hooks between
@@ -1664,6 +1716,13 @@ async fn handle_wanted_change(
     }
     Some(Close::restarting())
 }
+
+/// The first wait before starting again after a start failed while
+/// replacing an endpoint iroh ended ([`Endpoint::lost`]); each wait after it
+/// is twice as long, up to [`LOST_RETRY_MAX`], until one starts or the
+/// settings' revision changes.
+const LOST_RETRY_FIRST: Duration = Duration::from_millis(250);
+const LOST_RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Serves until the settings/protocols change, nothing needs the endpoint, or
 /// a halt arrives: returns what the endpoint closes with.

@@ -258,6 +258,7 @@ struct FallbackState {
 
 struct Pending {
     request: Request,
+    required_flags: std::collections::BTreeSet<String>,
     reply: oneshot::Sender<Result<Value>>,
     /// The daemon process it was last sent to, and when it was first sent.
     sent: Option<(String, std::time::Instant)>,
@@ -1145,7 +1146,18 @@ impl Link {
     /// Asks the daemon `request` on the connection its lane names, and
     /// waits for the daemon to settle it.
     pub async fn request(&self, request: Request) -> Result<Value> {
-        Ok(self.call(request, None, None).await?.0)
+        Ok(self
+            .call(request, std::collections::BTreeSet::new(), None, None)
+            .await?
+            .0)
+    }
+
+    pub async fn request_requiring_flags(
+        &self,
+        request: Request,
+        required_flags: std::collections::BTreeSet<String>,
+    ) -> Result<Value> {
+        Ok(self.call(request, required_flags, None, None).await?.0)
     }
 
     /// Asks the daemon `request` on the control connection, as `request`
@@ -1154,7 +1166,9 @@ impl Link {
     /// by the time it comes.
     pub async fn request_to_host(&self, request: Request) -> Result<(String, Value)> {
         let (tell, told) = oneshot::channel();
-        let (answer, _) = self.call(request, None, Some(tell)).await?;
+        let (answer, _) = self
+            .call(request, std::collections::BTreeSet::new(), None, Some(tell))
+            .await?;
         let host = told
             .await
             .map_err(|_| anyhow!(link_error(&format!("No daemon on {} answered", self.label))))?;
@@ -1170,7 +1184,10 @@ impl Link {
     /// later connection (`Unsent`); else its answer, from the daemon and
     /// connection it was written to, which it is never sent on again.
     pub async fn request_unless(&self, request: Request, held: Holds) -> Result<Option<Written>> {
-        match self.call(request, Some(held), None).await {
+        match self
+            .call(request, std::collections::BTreeSet::new(), Some(held), None)
+            .await
+        {
             Ok((answer, Some((host, connection)))) => Ok(Some(Written {
                 host,
                 connection,
@@ -1192,9 +1209,13 @@ impl Link {
     async fn call(
         &self,
         request: Request,
+        mut required_flags: std::collections::BTreeSet<String>,
         held: Option<Holds>,
         answered_by: Option<oneshot::Sender<String>>,
     ) -> Result<(Value, Option<(String, u64)>)> {
+        for flag in request.required_thread_flags() {
+            required_flags.insert(flag.to_owned());
+        }
         if self.is_remote_shared() && disallowed_on_shared(&request) {
             bail!(
                 "{} is a shared daemon; cross-host peer operations are disabled on shared links",
@@ -1235,7 +1256,7 @@ impl Link {
                 return Err(anyhow::Error::new(Unsent));
             }
             if writer.is_some()
-                && let Some(refused) = self.unsupported(&request, &self.control)
+                && let Some(refused) = self.unsupported(&request, &required_flags, &self.control)
             {
                 return Err(refused);
             }
@@ -1268,6 +1289,7 @@ impl Link {
                 id,
                 Pending {
                     request,
+                    required_flags,
                     reply,
                     sent,
                     to,
@@ -1283,7 +1305,7 @@ impl Link {
             let Some(writer) = self.data.writer.lock().clone() else {
                 bail!(link_error(&format!("Not connected to {}", self.label)));
             };
-            if let Some(refused) = self.unsupported(&request, &self.data) {
+            if let Some(refused) = self.unsupported(&request, &required_flags, &self.data) {
                 return Err(refused);
             }
             let line = encode(&Line::Msg(DataMsg::Call { id, request }));
@@ -1311,7 +1333,12 @@ impl Link {
     /// when it lacks the capability `request` needs. Each connection is
     /// checked against its own hello: control and data reconnect apart, and
     /// may reach different builds during an upgrade or rollback.
-    fn unsupported(&self, request: &Request, half: &Half) -> Option<anyhow::Error> {
+    fn unsupported(
+        &self,
+        request: &Request,
+        extra_flags: &std::collections::BTreeSet<String>,
+        half: &Half,
+    ) -> Option<anyhow::Error> {
         if self.is_remote_shared() && disallowed_on_shared(request) {
             warn!(
                 host = %self.label,
@@ -1345,6 +1372,42 @@ impl Link {
                 self.label
             ));
         }
+        let mut required_flags: std::collections::BTreeSet<&str> =
+            extra_flags.iter().map(String::as_str).collect();
+        required_flags.extend(request.required_thread_flags());
+        if !required_flags.is_empty() {
+            let caps = half.capabilities.lock();
+            if !caps.iter().any(|c| c == super::wire::THREAD_FLAGS) {
+                warn!(
+                    host = %self.label,
+                    call = request.name(),
+                    capability = super::wire::THREAD_FLAGS,
+                    "refusing a flagged call on a daemon that lacks thread_flags"
+                );
+                return Some(anyhow!(
+                    "The daemon on {} cannot run {}; update it with `river-pilot daemon install {}`",
+                    self.label,
+                    super::wire::THREAD_FLAGS,
+                    self.label
+                ));
+            }
+            for flag in required_flags {
+                let flag_cap = super::thread_flag_capability(flag);
+                if !caps.iter().any(|c| c == &flag_cap) {
+                    warn!(
+                        host = %self.label,
+                        call = request.name(),
+                        capability = %flag_cap,
+                        "refusing a flagged call on a daemon that lacks flag capability"
+                    );
+                    return Some(anyhow!(
+                        "The daemon on {} cannot enforce thread flag {flag:?}; update it with `river-pilot daemon install {}`",
+                        self.label,
+                        self.label
+                    ));
+                }
+            }
+        }
         let needed = request.requires()?;
         if half
             .capabilities
@@ -1365,16 +1428,30 @@ impl Link {
     /// `request` as the control connection's line for call `id`; `replay`
     /// marks one sent before on a connection that dropped.
     fn call_line(&self, id: CallId, request: &Request, replay: bool) -> String {
+        let mut wire_request = request.clone();
+        match &mut wire_request {
+            Request::PeerEvent { body, .. } => {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("sourceFlags");
+                }
+            }
+            Request::Warp { input, .. } => {
+                if let Some(obj) = input.as_object_mut() {
+                    obj.remove("requiredFlags");
+                }
+            }
+            _ => {}
+        }
         if self.legacy.load(Ordering::Relaxed) {
             serde_json::to_string(&Call {
                 id: id.0,
-                request: request.clone(),
+                request: wire_request,
             })
             .expect("a call serializes")
         } else {
             encode(&Line::Msg(ControlMsg::Call {
                 id,
-                request: request.clone(),
+                request: wire_request,
                 replay,
             }))
         }
@@ -2563,6 +2640,7 @@ impl Link {
             }
         });
         let receiver = self.clone();
+        let mut flag_filter = super::serve::PeerFlagFilter::new(self.side.host.clone());
         tokio::spawn(forward_events(
             events,
             out,
@@ -2571,14 +2649,18 @@ impl Link {
                 if receiver.is_remote_shared() || !wanted(&line, Audience::Peer) {
                     return None;
                 }
-                let line = super::serve::for_peer(line, || {
-                    receiver
-                        .control
-                        .capabilities
-                        .lock()
-                        .iter()
-                        .any(|capability| capability == super::FORK_COMPLETION)
-                })?;
+                let (fork_completion, peer_supports_flags, peer_supported_flags) = {
+                    let caps = receiver.control.capabilities.lock();
+                    (
+                        caps.iter()
+                            .any(|capability| capability == super::FORK_COMPLETION),
+                        caps.iter()
+                            .any(|capability| capability == super::THREAD_FLAGS),
+                        super::supported_flags(&caps),
+                    )
+                };
+                let line = super::serve::for_peer(line, || fork_completion)?;
+                let line = flag_filter.filter(line, peer_supports_flags, &peer_supported_flags)?;
                 // A personal peer takes none of a shared daemon's warps.
                 let line = super::serve::strip_shared_warps(line);
                 let encoded = super::serve::data_line_plain(&line)?;
@@ -2594,6 +2676,11 @@ impl Link {
                 Some(encoded)
             },
         ));
+    }
+
+    /// Capabilities advertised by the peer in its latest control hello.
+    pub fn peer_capabilities(&self) -> Vec<String> {
+        self.control.capabilities.lock().clone()
     }
 
     /// What this end says first on a connection. A daemon names its
@@ -2673,12 +2760,16 @@ impl Link {
         Self::unsend(&mut calls);
         let refused: Vec<CallId> = calls
             .iter()
-            .filter(|(_, pending)| self.unsupported(&pending.request, &self.control).is_some())
+            .filter(|(_, pending)| {
+                self.unsupported(&pending.request, &pending.required_flags, &self.control)
+                    .is_some()
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in refused {
             if let Some(pending) = calls.remove(&id)
-                && let Some(error) = self.unsupported(&pending.request, &self.control)
+                && let Some(error) =
+                    self.unsupported(&pending.request, &pending.required_flags, &self.control)
             {
                 let _ = pending.reply.send(Err(error));
             }
@@ -4390,6 +4481,7 @@ sleep 30
             CallId(100),
             Pending {
                 request: Request::Snapshot,
+                required_flags: Default::default(),
                 reply: ctl_tx,
                 sent: None,
                 to: None,
@@ -7161,6 +7253,205 @@ sleep 30
             "{error:#}"
         );
         assert!(sent_calls(&mut sent).is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsent_flagged_peer_event_across_reconnect_is_refused_on_incompatible_connection_and_stripped_on_capable()
+     {
+        // 1. Control drops before `PeerEvent` with `sourceFlags` is written (unsent in `calls`),
+        // then reconnects to an incompatible `ac5ca101`-style daemon (`hello(&[])`) or an OSS
+        // daemon (`hello(&[THREAD_FLAGS])` without `thread_flag:private`): must fail closed
+        // without sending a single byte on the replacement connection.
+        for bad_caps in [vec![], vec![crate::link::wire::THREAD_FLAGS]] {
+            let link = self::link();
+            let (initial_writer, _initial_sent) = writer();
+            link.control_opened(
+                initial_writer,
+                &hello(&[crate::link::wire::THREAD_FLAGS, "thread_flag:private"]),
+            );
+            link.disconnected(Role::Control, "dropped before send".into(), 1, false);
+            let link_clone = Arc::clone(&link);
+            let pending_call = tokio::spawn(async move {
+                link_clone
+                    .request(Request::PeerEvent {
+                        id: "outbox-1".into(),
+                        body: serde_json::json!({
+                            "op": "post_peer",
+                            "recipient": "00000000-0000-4000-8000-000000000001",
+                            "event": {"id": "ev-1", "from": "priv-src", "kind": "watch", "text": "TOP_SECRET_WATCH"},
+                            "sourceFlags": ["private"]
+                        }),
+                    })
+                    .await
+            });
+            while link.calls.lock().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let (replacement_writer, mut replacement_sent) = writer();
+            link.control_opened(replacement_writer, &hello(&bad_caps));
+            let err = pending_call
+                .await
+                .unwrap()
+                .expect_err("incompatible replacement connection must refuse flagged PeerEvent");
+            assert!(
+                format!("{err:#}").contains("cannot enforce thread flag")
+                    || format!("{err:#}").contains(crate::link::wire::THREAD_FLAGS),
+                "unexpected error: {err:#}"
+            );
+            let replacement_peer_events: Vec<String> =
+                std::iter::from_fn(|| replacement_sent.try_recv().ok())
+                    .filter(|line| line.contains("peer_event"))
+                    .collect();
+            assert!(
+                replacement_peer_events.is_empty(),
+                "zero peer_event frames may be written to incompatible replacement connection: {replacement_peer_events:?}"
+            );
+        }
+
+        // 2. Reconnecting to a capable connection sends the `PeerEvent` and strips `sourceFlags`
+        // from the wire frame.
+        let link = link();
+        let (initial_writer, _initial_sent) = writer();
+        link.control_opened(
+            initial_writer,
+            &hello(&[crate::link::wire::THREAD_FLAGS, "thread_flag:private"]),
+        );
+        link.disconnected(Role::Control, "dropped before send".into(), 1, false);
+        let link_clone = Arc::clone(&link);
+        let _pending = tokio::spawn(async move {
+            let _ = link_clone
+                .request(Request::PeerEvent {
+                    id: "outbox-2".into(),
+                    body: serde_json::json!({
+                        "op": "post_peer",
+                        "recipient": "00000000-0000-4000-8000-000000000001",
+                        "event": {"id": "ev-2", "from": "priv-src", "kind": "watch", "text": "CAPABLE_OK"},
+                        "sourceFlags": ["private"]
+                    }),
+                })
+                .await;
+        });
+        while link.calls.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let (capable_writer, mut capable_sent) = writer();
+        link.control_opened(
+            capable_writer,
+            &hello(&[crate::link::wire::THREAD_FLAGS, "thread_flag:private"]),
+        );
+        let calls: Vec<String> = std::iter::from_fn(|| capable_sent.try_recv().ok())
+            .filter(|line| line.contains("peer_event"))
+            .collect();
+        assert_eq!(calls.len(), 1);
+        let wire_json = &calls[0];
+        assert!(
+            wire_json.contains("CAPABLE_OK") && !wire_json.contains("sourceFlags"),
+            "capable connection wire frame must strip internal sourceFlags: {wire_json}"
+        );
+
+        // 3. Forwarded `Request::Warp` (`send(kind: "request")` with `requiredFlags`) and
+        // `request_requiring_flags` (`PeerAnswer` / `Act`) also refuse incompatible replacement
+        // connections across reconnects and strip `requiredFlags` on capable connections.
+        for bad_caps in [vec![], vec![crate::link::wire::THREAD_FLAGS]] {
+            let link = self::link();
+            let (initial_writer, _initial_sent) = writer();
+            link.control_opened(
+                initial_writer,
+                &hello(&[crate::link::wire::THREAD_FLAGS, "thread_flag:private"]),
+            );
+            link.disconnected(Role::Control, "dropped before warp send".into(), 1, false);
+            let link_warp = Arc::clone(&link);
+            let pending_warp = tokio::spawn(async move {
+                link_warp
+                    .request(Request::Warp {
+                        caller: "priv-caller".into(),
+                        input: serde_json::json!({
+                            "op": "send",
+                            "thread": "remote-target",
+                            "kind": "request",
+                            "text": "PRIVATE_WARP_STEER_SECRET",
+                            "requiredFlags": ["private"]
+                        }),
+                    })
+                    .await
+            });
+            let link_act = Arc::clone(&link);
+            let pending_act = tokio::spawn(async move {
+                link_act
+                    .request_requiring_flags(
+                        Request::Act {
+                            action: Action::SetHold {
+                                id: "remote-target".into(),
+                                hold: "paused".into(),
+                            },
+                        },
+                        std::collections::BTreeSet::from(["private".to_owned()]),
+                    )
+                    .await
+            });
+            while link.calls.lock().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            let (replacement_writer, mut replacement_sent) = writer();
+            link.control_opened(replacement_writer, &hello(&bad_caps));
+            assert!(
+                pending_warp.await.unwrap().is_err(),
+                "incompatible replacement connection must refuse flagged Request::Warp"
+            );
+            assert!(
+                pending_act.await.unwrap().is_err(),
+                "incompatible replacement connection must refuse request_requiring_flags"
+            );
+            let leaked: Vec<String> = std::iter::from_fn(|| replacement_sent.try_recv().ok())
+                .filter(|line| {
+                    line.contains("PRIVATE_WARP_STEER_SECRET") || line.contains("set_hold")
+                })
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "zero flagged Warp/Act frames may be written to incompatible replacement connection: {leaked:?}"
+            );
+        }
+
+        let link = self::link();
+        let (initial_writer, _initial_sent) = writer();
+        link.control_opened(
+            initial_writer,
+            &hello(&[crate::link::wire::THREAD_FLAGS, "thread_flag:private"]),
+        );
+        link.disconnected(Role::Control, "dropped before warp send".into(), 1, false);
+        let link_warp = Arc::clone(&link);
+        let _pending_warp = tokio::spawn(async move {
+            let _ = link_warp
+                .request(Request::Warp {
+                    caller: "priv-caller".into(),
+                    input: serde_json::json!({
+                        "op": "send",
+                        "thread": "remote-target",
+                        "kind": "request",
+                        "text": "CAPABLE_WARP_OK",
+                        "requiredFlags": ["private"]
+                    }),
+                })
+                .await;
+        });
+        while link.calls.lock().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let (capable_writer, mut capable_sent) = writer();
+        link.control_opened(
+            capable_writer,
+            &hello(&[crate::link::wire::THREAD_FLAGS, "thread_flag:private"]),
+        );
+        let warp_calls: Vec<String> = std::iter::from_fn(|| capable_sent.try_recv().ok())
+            .filter(|line| line.contains("CAPABLE_WARP_OK"))
+            .collect();
+        assert_eq!(warp_calls.len(), 1);
+        assert!(
+            !warp_calls[0].contains("requiredFlags"),
+            "capable connection wire frame must strip internal requiredFlags: {}",
+            warp_calls[0]
+        );
     }
 
     #[test]

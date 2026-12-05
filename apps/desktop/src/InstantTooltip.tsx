@@ -12,11 +12,12 @@ export function InstantTooltip() {
   const tooltip = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const element = tooltip.current!;
-    let hovered: HTMLElement | undefined;
-    let focused: HTMLElement | undefined;
-    let anchor: HTMLElement | undefined;
+    let hovered: Element | undefined;
+    let focused: Element | undefined;
+    let anchor: Element | undefined;
+    const tooltipText = (target: Element | undefined) => target?.getAttribute('data-tooltip') ?? '';
     // `aria-describedby` is an ID list; the tooltip adds and removes only its own ID.
-    const describe = (target: HTMLElement, described: boolean) => {
+    const describe = (target: Element, described: boolean) => {
       const ids = (target.getAttribute('aria-describedby') ?? '')
         .split(/\s+/)
         .filter((id) => id && id !== element.id);
@@ -27,11 +28,7 @@ export function InstantTooltip() {
     const update = () => {
       if (!hovered?.isConnected) hovered = undefined;
       if (!focused?.isConnected) focused = undefined;
-      const next = hovered?.dataset.tooltip
-        ? hovered
-        : focused?.dataset.tooltip
-          ? focused
-          : undefined;
+      const next = tooltipText(hovered) ? hovered : tooltipText(focused) ? focused : undefined;
       if (anchor && anchor !== next) describe(anchor, false);
       if (!next) {
         if (anchor) {
@@ -51,7 +48,8 @@ export function InstantTooltip() {
       }
       if (anchor !== next) describe(next, true);
       anchor = next;
-      if (element.textContent !== next.dataset.tooltip) element.textContent = next.dataset.tooltip!;
+      const text = tooltipText(next);
+      if (element.textContent !== text) element.textContent = text;
       placeAbove(element, next.getBoundingClientRect());
     };
     // While shown, the tooltip follows its element's text and position as the page re-renders,
@@ -59,7 +57,7 @@ export function InstantTooltip() {
     const observer = new MutationObserver(update);
     const target = (event: Event) =>
       event.target instanceof Element
-        ? (event.target.closest<HTMLElement>('[data-tooltip]') ?? undefined)
+        ? (event.target.closest('[data-tooltip]') ?? undefined)
         : undefined;
     const over = (event: MouseEvent) => {
       if (target(event) === hovered) return;

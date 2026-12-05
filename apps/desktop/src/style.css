@@ -575,11 +575,16 @@ nav {
   gap: 6px;
   line-height: 20px;
 }
-.thread-delegate {
+.thread-delegate,
+.thread-flag-mark {
   flex-shrink: 0;
   color: var(--muted);
   font-size: 10px;
   font-weight: 400;
+}
+.thread-flag-mark.flag-pending,
+.title-flag-mark.flag-pending {
+  opacity: 0.45;
 }
 .host-glyph {
   flex-shrink: 0;

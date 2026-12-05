@@ -189,6 +189,8 @@ pub trait SessionAuth: Send + Sync {
 pub struct Authorizer {
     endpoint: Endpoint,
     session: Option<Arc<dyn SessionAuth>>,
+    header_policy: crate::responses::HeaderPolicy,
+    preflight: Option<crate::responses::Preflight>,
 }
 
 /// The secret one attempt sends.
@@ -228,11 +230,27 @@ impl Authorizer {
         Ok(Self {
             endpoint,
             session: None,
+            header_policy: crate::responses::HeaderPolicy::default(),
+            preflight: None,
         })
     }
 
     pub fn with_session(mut self, session: Option<Arc<dyn SessionAuth>>) -> Self {
         self.session = session;
+        self
+    }
+
+    /// Attaches a response-header verification policy enforced on every raw
+    /// HTTP response before session refresh/retry or body consumption.
+    pub fn with_header_policy(mut self, policy: crate::responses::HeaderPolicy) -> Self {
+        self.header_policy = policy;
+        self
+    }
+
+    /// Attaches a pre-attempt guard evaluated right before every HTTP attempt
+    /// (including retries and session refreshes).
+    pub fn with_preflight(mut self, preflight: Option<crate::responses::Preflight>) -> Self {
+        self.preflight = preflight;
         self
     }
 
@@ -322,11 +340,15 @@ impl Authorizer {
         let mut secret = self.secret(None).await.map_err(terminal)?;
         let mut refreshed = false;
         loop {
+            if let Some(preflight) = &self.preflight {
+                preflight()?;
+            }
             let sent_at = SystemTime::now();
             let response = self.apply(build(), &secret).send().await.map_err(|error| {
                 let message = describe(&error);
                 RequestError::from_send(error, message, &self.endpoint.base_url)
             })?;
+            self.header_policy.verify_response(response.headers())?;
             if !refreshed
                 && let (Secret::Session(current), Some(session)) =
                     (&secret, self.session().ok().flatten())
@@ -361,11 +383,15 @@ impl Authorizer {
             .secret(None)
             .await
             .map_err(|error| RequestError::Terminal(format!("{error:#}")))?;
+        if let Some(preflight) = &self.preflight {
+            preflight()?;
+        }
         let sent_at = SystemTime::now();
         let response = self.apply(build(), &secret).send().await.map_err(|error| {
             let message = format!("request to {what} failed: {error}");
             RequestError::from_send(error, message, &self.endpoint.base_url)
         })?;
+        self.header_policy.verify_response(response.headers())?;
         Ok(SentResponse { response, sent_at })
     }
 

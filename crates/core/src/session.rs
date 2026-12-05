@@ -263,7 +263,8 @@ pub enum Request {
         answers: std::collections::BTreeMap<String, crate::questions::Answer>,
     },
     /// A thread's manifest from the peer that owns it, to keep here
-    /// (`crate::handoff`). Needs `link::wire::THREAD_HANDOFF`.
+    /// (`crate::handoff`). Needs `link::wire::THREAD_HANDOFF`, or
+    /// `link::wire::THREAD_FLAGS` when `has_flags` is true.
     ImportThread {
         #[serde(default)]
         manifest: Value,
@@ -271,10 +272,14 @@ pub enum Request {
         /// which this daemon fetches over its own link (`HandoffOffer`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offer: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_flags: bool,
     },
     /// The manifest this daemon offered the caller under `token`.
     HandoffOffer {
         token: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_flags: bool,
     },
     /// A script on this machine posting a peer event into a thread
     /// (`river-pilot daemon send`); only the local control socket may.
@@ -440,6 +445,7 @@ fn action_replay(action: &Action) -> Replay {
         | Action::SetReportsTo { .. }
         | Action::SetPersistent { .. }
         | Action::SetDelegate { .. }
+        | Action::SetFlag { .. }
         | Action::Resume { .. }
         | Action::EditQueued { .. }
         | Action::DeleteQueued { .. }
@@ -698,6 +704,12 @@ impl Request {
                 local_probe: None, ..
             } => Some(crate::simulator::lifecycle::LIFECYCLE_CAPABILITY),
             Request::HostRun { .. } | Request::HostRunStop { .. } => Some(crate::link::HOST_RUN),
+            Request::ImportThread {
+                has_flags: true, ..
+            }
+            | Request::HandoffOffer {
+                has_flags: true, ..
+            } => Some(crate::link::wire::THREAD_FLAGS),
             Request::ImportThread { .. }
             | Request::HandoffOffer { .. }
             | Request::Act {
@@ -770,7 +782,80 @@ impl Request {
             {
                 Some(crate::link::PEER_AGENT_READS)
             }
+            Request::Act {
+                action: crate::action::Action::SetFlag { .. },
+            } => Some(crate::link::THREAD_FLAGS),
+            Request::Workflow {
+                operation,
+                input: Some(input),
+                ..
+            } if matches!(operation.as_str(), "create" | "import")
+                && input["flags"]
+                    .as_array()
+                    .is_some_and(|flags| !flags.is_empty()) =>
+            {
+                Some(crate::link::THREAD_FLAGS)
+            }
+            Request::Warp { input, .. }
+                if input["inheritedFlags"]
+                    .as_array()
+                    .is_some_and(|flags| !flags.is_empty())
+                    || input["requiredFlags"]
+                        .as_array()
+                        .is_some_and(|flags| !flags.is_empty()) =>
+            {
+                Some(crate::link::THREAD_FLAGS)
+            }
+            Request::PeerEvent { body, .. }
+                if body["sourceFlags"]
+                    .as_array()
+                    .is_some_and(|flags| !flags.is_empty()) =>
+            {
+                Some(crate::link::THREAD_FLAGS)
+            }
             _ => None,
+        }
+    }
+
+    /// Individual thread flags the far daemon must advertise
+    /// (`thread_flag:<flag>`) before the transport writes or replays this call
+    /// on a connection.
+    pub fn required_thread_flags(&self) -> Vec<&str> {
+        match self {
+            Request::Command { run, .. } => run.required_thread_flags(),
+            Request::PeerEvent { body, .. } => body["sourceFlags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect(),
+            Request::Act {
+                action:
+                    crate::action::Action::SetFlag {
+                        flag,
+                        enabled: true,
+                        ..
+                    },
+            } => vec![flag.as_str()],
+            Request::Workflow {
+                operation,
+                input: Some(input),
+                ..
+            } if matches!(operation.as_str(), "create" | "import") => input["flags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(input["inheritedFlags"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
+                .collect(),
+            Request::Warp { input, .. } => input["inheritedFlags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(input["requiredFlags"].as_array().into_iter().flatten())
+                .filter_map(Value::as_str)
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -1244,7 +1329,12 @@ pub fn pong(host: &str, version: &str, sent_at: String) -> Value {
         // desktop uses a newer form only when it is listed. `calls`: the
         // control socket answers several call lines on one connection.
         // `models_routed`: `models` is answered by the host the call names.
-        "capabilities": ["attachment_base64", MULTI_CALL, MODELS_ROUTED],
+        "capabilities": [
+            "attachment_base64",
+            MULTI_CALL,
+            MODELS_ROUTED,
+            crate::link::THREAD_FLAGS,
+        ],
     })
 }
 
@@ -1302,13 +1392,646 @@ pub(crate) fn refuse_undeclared(kind: &str, name: &str, refusal: String) -> anyh
 }
 
 /// Per-connection session policy derived from a link handshake.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CallPolicy {
     /// Whether `Request::SimulatorLifecycle` requires a verified `local_probe`
     /// on this connection (`true` for `SHARED_CLIENT`, `CONSENT_CAPABILITY`,
     /// or shared-daemon sessions; `false` only for a Part-2 local window
     /// without either capability on a non-shared daemon).
     pub require_simulator_probe: bool,
+    /// Whether the peer on this connection advertised `link::THREAD_FLAGS`.
+    pub peer_supports_thread_flags: bool,
+    /// Specific thread flags the peer on this connection advertised support for.
+    pub peer_supported_flags: std::collections::BTreeSet<String>,
+}
+
+impl CallPolicy {
+    /// Whether `actor` on this connection may receive data from a thread
+    /// carrying `flags`. Local connections share this binary's modules; peer
+    /// connections must negotiate `THREAD_FLAGS` and every flag on the thread.
+    pub fn allows_thread_flags(
+        &self,
+        actor: &Actor,
+        flags: &std::collections::BTreeSet<String>,
+    ) -> bool {
+        if flags.is_empty() || !matches!(actor, Actor::Peer(_)) {
+            return true;
+        }
+        self.peer_supports_thread_flags
+            && crate::link::peer_allows_flags(&self.peer_supported_flags, flags)
+    }
+
+    pub fn require_thread_flags(
+        &self,
+        actor: &Actor,
+        flags: &std::collections::BTreeSet<String>,
+    ) -> Result<()> {
+        if self.allows_thread_flags(actor, flags) {
+            return Ok(());
+        }
+        bail!("Peer does not support all flags on this thread")
+    }
+}
+
+fn peer_withheld_threads(
+    store: &crate::store::Store,
+    actor: &Actor,
+    policy: &CallPolicy,
+) -> Result<(std::collections::HashSet<String>, usize)> {
+    if !matches!(actor, Actor::Peer(_)) {
+        return Ok((std::collections::HashSet::new(), 0));
+    }
+    let mut withheld = std::collections::HashSet::new();
+    let mut owned_count = 0usize;
+    for (id, host, flags) in store.flagged_threads()? {
+        if !policy.allows_thread_flags(actor, &flags) {
+            if host == store.host {
+                owned_count += 1;
+            }
+            withheld.insert(id);
+        }
+    }
+    Ok((withheld, owned_count))
+}
+
+fn require_peer_thread_allowed(
+    core: &Core,
+    actor: &Actor,
+    policy: &CallPolicy,
+    thread_id: &str,
+) -> Result<()> {
+    if !matches!(actor, Actor::Peer(_)) || thread_id.is_empty() {
+        return Ok(());
+    }
+    let reader = core.state.reader.lock();
+    if let Some(thread) = reader.find_thread(thread_id)? {
+        policy.require_thread_flags(actor, &thread.flags)?;
+    }
+    Ok(())
+}
+
+fn filter_value_by_withheld_threads(
+    value: &mut Value,
+    withheld: &std::collections::HashSet<String>,
+) {
+    if withheld.is_empty() {
+        return;
+    }
+    let thread_url_ok = |entry: &Value| {
+        entry["url"]
+            .as_str()
+            .and_then(|url| url.strip_prefix("thread:"))
+            .is_none_or(|id| !withheld.contains(id))
+    };
+    for key in [
+        "plans",
+        "delegatedPlans",
+        "outcomes",
+        "planned",
+        "prs",
+        "needsHuman",
+        "resolvedNeeds",
+        "humanDecisions",
+        "pendingQuestions",
+    ] {
+        if let Some(array) = value[key].as_array_mut() {
+            array.retain(|entry| {
+                entry["threadId"]
+                    .as_str()
+                    .is_none_or(|id| !withheld.contains(id))
+                    && entry["via"]
+                        .as_str()
+                        .is_none_or(|id| !withheld.contains(id))
+                    && thread_url_ok(entry)
+            });
+        }
+    }
+    if let Some(completed) = value["completedNeeds"].as_array_mut() {
+        completed.retain(|entry| {
+            let decl = &entry["declaration"];
+            decl["threadId"]
+                .as_str()
+                .is_none_or(|id| !withheld.contains(id))
+                && thread_url_ok(decl)
+        });
+    }
+    if let Some(merges) = value["merges"].as_array_mut() {
+        merges.retain(|entry| {
+            entry["threadId"]
+                .as_str()
+                .is_none_or(|id| !withheld.contains(id))
+                && entry["via"]
+                    .as_str()
+                    .is_none_or(|id| !withheld.contains(id))
+        });
+    }
+    for key in ["threads", "unwarped", "children"] {
+        if let Some(array) = value[key].as_array_mut() {
+            array.retain(|entry| {
+                entry["id"]
+                    .as_str()
+                    .or_else(|| entry["threadId"].as_str())
+                    .is_none_or(|id| !withheld.contains(id))
+            });
+            if key == "children" {
+                for child in array.iter_mut() {
+                    filter_value_by_withheld_threads(child, withheld);
+                }
+            }
+        }
+    }
+    if let Some(alerts) = value["alerts"].as_object_mut() {
+        alerts.retain(|tid, _| !withheld.contains(tid));
+    }
+    let warp_counts: Option<std::collections::HashMap<String, [u64; 4]>> =
+        value["threads"].as_array().map(|threads| {
+            let mut counts: std::collections::HashMap<String, [u64; 4]> =
+                std::collections::HashMap::new();
+            for thread in threads {
+                if thread["placement"].as_str() == Some("retired") {
+                    continue;
+                }
+                if let Some(warp_id) = thread["warp"].as_str() {
+                    let entry = counts.entry(warp_id.to_owned()).or_default();
+                    let has_question =
+                        !thread["question"].is_null() || thread["blockedOnQuestion"] == true;
+                    let idx = match thread["status"].as_str() {
+                        Some("running" | "delegating") => 0,
+                        Some("waiting") => 1,
+                        Some("idle") if has_question => 1,
+                        Some("failed" | "disconnected" | "killed") => 3,
+                        _ => 2,
+                    };
+                    entry[idx] += 1;
+                }
+            }
+            counts
+        });
+    if let (Some(counts), Some(warps)) = (warp_counts, value["warps"].as_array_mut()) {
+        for warp in warps.iter_mut() {
+            if let Some(wid) = warp["id"].as_str() {
+                let [running, waiting, idle, failed] = counts.get(wid).copied().unwrap_or_default();
+                warp["counts"] = json!({
+                    "running": running,
+                    "waiting": waiting,
+                    "idle": idle,
+                    "failed": failed,
+                });
+            }
+        }
+    }
+    for key in ["requests", "outgoingRequests", "outstandingRequests"] {
+        if let Some(array) = value[key].as_array_mut() {
+            array.retain(|entry| {
+                entry["threadId"]
+                    .as_str()
+                    .is_none_or(|id| !withheld.contains(id))
+                    && entry["callerId"]
+                        .as_str()
+                        .is_none_or(|id| !withheld.contains(id))
+                    && entry["caller"]["thread"]
+                        .as_str()
+                        .is_none_or(|id| !withheld.contains(id))
+            });
+        }
+    }
+    for key in ["queued", "pendingAnswers"] {
+        if let Some(array) = value[key].as_array_mut() {
+            array.retain(|entry| {
+                entry["from"]
+                    .as_str()
+                    .is_none_or(|id| !withheld.contains(id))
+            });
+        }
+    }
+    if let Some(inbox) = value["peerInbox"].as_array_mut() {
+        inbox.retain(|entry| {
+            entry["from"]
+                .as_str()
+                .is_none_or(|id| !withheld.contains(id))
+                && entry["event"]["from"]
+                    .as_str()
+                    .is_none_or(|id| !withheld.contains(id))
+        });
+    }
+}
+
+fn filter_status_activity_by_withheld_threads(
+    core: &Core,
+    reply: &mut Value,
+    withheld: &std::collections::HashSet<String>,
+) -> Result<()> {
+    if withheld.is_empty() {
+        return Ok(());
+    }
+    let (
+        withheld_pr_urls,
+        withheld_idle,
+        withheld_failed,
+        withheld_questions,
+        withheld_spawned,
+        active_warps,
+    ) = {
+        let reader = core.state.reader.lock();
+        let ids_json = serde_json::to_string(withheld)?;
+        let mut stmt = reader.conn.prepare(
+            "SELECT json_extract(body,'$.url') FROM prs
+             WHERE thread_id IN (SELECT value FROM json_each(?1))
+                OR json_extract(body,'$.via') IN (SELECT value FROM json_each(?1))
+             UNION
+             SELECT coalesce(json_extract(data,'$.url'), 'journal:' || id) FROM journal
+             WHERE kind='merged'
+               AND (
+                   thread_id IN (SELECT value FROM json_each(?1))
+                   OR json_extract(data,'$.threadId') IN (SELECT value FROM json_each(?1))
+                   OR json_extract(data,'$.via') IN (SELECT value FROM json_each(?1))
+               )",
+        )?;
+        let urls: std::collections::HashSet<String> = stmt
+            .query_map([&ids_json], |row| row.get::<_, Option<String>>(0))?
+            .filter_map(|row| row.ok().flatten())
+            .collect();
+        let withheld_questions: u64 = reader.conn.query_row(
+            "SELECT count(*) FROM items INDEXED BY items_pending_questions
+             JOIN threads ON threads.id = items.thread_id
+             WHERE items.thread_id IN (SELECT value FROM json_each(?1))
+               AND json_extract(items.body,'$.kind')='question'
+               AND json_extract(items.body,'$.state')='pending'
+               AND json_extract(threads.body,'$.placement')!='retired'",
+            [&ids_json],
+            |row| row.get::<_, i64>(0).map(|n| n.max(0) as u64),
+        )?;
+        let blocking_withheld: std::collections::HashSet<String> = {
+            let mut qstmt = reader.conn.prepare(
+                "SELECT DISTINCT items.thread_id FROM items INDEXED BY items_pending_questions
+                 JOIN threads ON threads.id = items.thread_id
+                 WHERE items.thread_id IN (SELECT value FROM json_each(?1))
+                   AND json_extract(items.body,'$.kind')='question'
+                   AND json_extract(items.body,'$.state')='pending'
+                   AND json_extract(items.body,'$.request.blocking') IS NOT 0
+                   AND NOT EXISTS(SELECT 1 FROM dismissed_needs WHERE kind='decision' AND version=items.id)
+                   AND json_extract(threads.body,'$.placement')!='retired'",
+            )?;
+            qstmt
+                .query_map([&ids_json], |row| row.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .collect()
+        };
+        let mut idle = 0u64;
+        let mut failed = 0u64;
+        {
+            let mut tstmt = reader.conn.prepare(
+                "SELECT id, json_extract(body,'$.status') FROM threads
+                 WHERE id IN (SELECT value FROM json_each(?1))
+                   AND json_extract(body,'$.placement')!='retired'",
+            )?;
+            for row in tstmt.query_map([&ids_json], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })? {
+                let (tid, status) = row?;
+                if blocking_withheld.contains(&tid) {
+                    continue;
+                }
+                match status.as_deref() {
+                    Some("running" | "delegating" | "waiting") => {}
+                    Some("failed" | "disconnected" | "killed") => failed += 1,
+                    _ => idle += 1,
+                }
+            }
+        }
+        let today = crate::status_board::local_day()?;
+        let withheld_spawned: u64 = reader.conn.query_row(
+            "SELECT count(*) FROM journal
+             WHERE julianday(at)>=julianday(?2) AND julianday(at)<julianday(?3)
+               AND kind IN ('spawn','plan_delegated')
+               AND (
+                   thread_id IN (SELECT value FROM json_each(?1))
+                   OR json_extract(data,'$.threadId') IN (SELECT value FROM json_each(?1))
+                   OR json_extract(data,'$.childId') IN (SELECT value FROM json_each(?1))
+               )",
+            rusqlite::params![&ids_json, today.from, today.to],
+            |row| row.get::<_, i64>(0).map(|n| n.max(0) as u64),
+        )?;
+        let active_warps: std::collections::BTreeSet<String> = {
+            let mut wstmt = reader.conn.prepare(
+                "SELECT DISTINCT json_extract(body,'$.warp') FROM threads
+                 WHERE json_extract(body,'$.placement')!='retired'
+                   AND json_extract(body,'$.warp') IS NOT NULL
+                   AND id NOT IN (SELECT value FROM json_each(?1))",
+            )?;
+            wstmt
+                .query_map([&ids_json], |r| r.get::<_, String>(0))?
+                .filter_map(Result::ok)
+                .collect()
+        };
+        (
+            urls,
+            idle,
+            failed,
+            withheld_questions,
+            withheld_spawned,
+            active_warps,
+        )
+    };
+    if let Some(events) = reply["events"].as_array_mut() {
+        events.retain(|event| {
+            if event["recordThreadId"]
+                .as_str()
+                .is_some_and(|id| withheld.contains(id))
+                || event["actorThread"]
+                    .as_str()
+                    .is_some_and(|id| withheld.contains(id))
+            {
+                return false;
+            }
+            if let Some(parts) = event["parts"].as_array()
+                && parts.iter().any(|part| {
+                    part["kind"] == "thread"
+                        && (part["threadId"]
+                            .as_str()
+                            .is_some_and(|id| withheld.contains(id))
+                            || part["id"].as_str().is_some_and(|id| withheld.contains(id)))
+                })
+            {
+                return false;
+            }
+            true
+        });
+    }
+    if let Some(stats) = reply.get_mut("stats").filter(|stats| stats.is_object()) {
+        let mut removed_waiting = 0u64;
+        let mut removed_running = 0u64;
+        let mut next_prs_summary: Option<Value> = None;
+        let mut next_merged_today: Option<usize> = None;
+        if let Some(details) = stats.get_mut("details").filter(|d| d.is_object()) {
+            if let Some(waiting) = details["waiting"].as_array_mut() {
+                let before = waiting.len();
+                waiting.retain(|entry| {
+                    entry["threadId"]
+                        .as_str()
+                        .or_else(|| entry["id"].as_str())
+                        .is_none_or(|id| !withheld.contains(id))
+                });
+                removed_waiting = (before - waiting.len()) as u64;
+            }
+            if let Some(running) = details["running"].as_array_mut() {
+                let before = running.len();
+                running.retain(|entry| {
+                    entry["threadId"]
+                        .as_str()
+                        .or_else(|| entry["id"].as_str())
+                        .is_none_or(|id| !withheld.contains(id))
+                });
+                removed_running = (before - running.len()) as u64;
+            }
+            if let Some(prs) = details["prs"].as_array_mut() {
+                prs.retain(|pr| {
+                    pr["threadId"]
+                        .as_str()
+                        .is_none_or(|id| !withheld.contains(id))
+                        && pr["owner"]["id"]
+                            .as_str()
+                            .is_none_or(|id| !withheld.contains(id))
+                        && pr["via"].as_str().is_none_or(|id| !withheld.contains(id))
+                });
+            }
+            if !withheld_pr_urls.is_empty() {
+                if let Some(merged_today) = details["mergedToday"].as_array_mut() {
+                    merged_today.retain(|entry| {
+                        entry
+                            .as_str()
+                            .is_none_or(|url| !withheld_pr_urls.contains(url))
+                    });
+                }
+                if let Some(settled) = details["settled"].as_array_mut() {
+                    settled.retain(|entry| {
+                        entry[0]
+                            .as_str()
+                            .is_none_or(|url| !withheld_pr_urls.contains(url))
+                    });
+                }
+            }
+            if let Some(prs) = details["prs"].as_array() {
+                let count = |key: &str| prs.iter().filter(|pr| pr[key] == true).count();
+                next_prs_summary = Some(json!({
+                    "open": prs.len(),
+                    "green": count("green"),
+                    "awaitingApproval": count("awaitingApproval"),
+                    "rateLimited": count("rateLimited"),
+                }));
+            }
+            if let Some(warps_arr) = details["warps"].as_array_mut() {
+                warps_arr.retain(|w| w.as_str().is_none_or(|id| active_warps.contains(id)));
+            }
+            if let Some(merged_today) = details["mergedToday"].as_array() {
+                next_merged_today = Some(merged_today.len());
+            }
+        }
+        if removed_waiting > 0
+            && let Some(count) = stats["threads"]["waiting"].as_u64()
+        {
+            stats["threads"]["waiting"] = json!(count.saturating_sub(removed_waiting));
+        }
+        if removed_running > 0
+            && let Some(count) = stats["threads"]["running"].as_u64()
+        {
+            stats["threads"]["running"] = json!(count.saturating_sub(removed_running));
+        }
+        if withheld_idle > 0
+            && let Some(count) = stats["threads"]["idle"].as_u64()
+        {
+            stats["threads"]["idle"] = json!(count.saturating_sub(withheld_idle));
+        }
+        if withheld_failed > 0
+            && let Some(count) = stats["threads"]["failed"].as_u64()
+        {
+            stats["threads"]["failed"] = json!(count.saturating_sub(withheld_failed));
+        }
+        if withheld_questions > 0
+            && let Some(count) = stats["questionsPending"].as_u64()
+        {
+            stats["questionsPending"] = json!(count.saturating_sub(withheld_questions));
+        }
+        if withheld_spawned > 0
+            && let Some(count) = stats["workersSpawnedToday"].as_u64()
+        {
+            stats["workersSpawnedToday"] = json!(count.saturating_sub(withheld_spawned));
+        }
+        if stats.get("warpsActive").is_some() {
+            stats["warpsActive"] = json!(active_warps.len());
+        }
+        if let Some(summary) = next_prs_summary {
+            stats["prs"] = summary;
+        }
+        if let Some(merged) = next_merged_today {
+            stats["prsMergedToday"] = json!(merged);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+type PreReadHook = Box<dyn FnOnce() -> futures_util::future::BoxFuture<'static, ()> + Send>;
+
+#[cfg(test)]
+static TEST_PRE_READ_HOOK: parking_lot::Mutex<Option<PreReadHook>> = parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_pre_read_hook(hook: PreReadHook) {
+    *TEST_PRE_READ_HOOK.lock() = Some(hook);
+}
+
+#[cfg(test)]
+async fn run_test_pre_read_hook() {
+    let hook = TEST_PRE_READ_HOOK.lock().take();
+    if let Some(hook) = hook {
+        hook().await;
+    }
+}
+
+#[cfg(test)]
+static TEST_MID_TX_HOOK: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_mid_tx_hook(hook: Box<dyn FnOnce() + Send>) {
+    *TEST_MID_TX_HOOK.lock() = Some(hook);
+}
+
+#[cfg(test)]
+fn run_test_mid_tx_hook() {
+    let hook = TEST_MID_TX_HOOK.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+async fn pull_for_session(
+    core: &Core,
+    actor: &Actor,
+    policy: &CallPolicy,
+    call: &str,
+    mut args: Value,
+) -> Result<Value> {
+    if !matches!(actor, Actor::Peer(_)) {
+        return crate::peer_rows::answer(core, call, args).await;
+    }
+    let flag_seq_before = crate::store::current_flag_enable_seq();
+    let requested_turns_tid = (call == "turns")
+        .then(|| args["threadId"].as_str().map(str::to_owned))
+        .flatten();
+    let (withheld_before, owned_turn_filter) = {
+        let reader = core.state.reader.lock();
+        let _snapshot = reader
+            .conn
+            .is_autocommit()
+            .then(|| reader.conn.unchecked_transaction())
+            .transpose()?;
+        let (withheld, _) = peer_withheld_threads(&reader, actor, policy)?;
+        if call == "turns"
+            && let Some(ref thread_id) = requested_turns_tid
+        {
+            let Some(thread) = reader.find_thread(thread_id)? else {
+                bail!("Peer turns reads are only served by the owning host for {thread_id}");
+            };
+            ensure!(
+                reader.owns(&thread),
+                "Peer turns reads are only served by the owning host for {thread_id}"
+            );
+            if withheld.contains(thread_id) {
+                bail!("Peer does not support all flags on thread {thread_id}");
+            }
+        }
+        let owned_filter: Option<std::collections::HashSet<String>> =
+            (call == "turns" && args["threadIds"].is_array()).then(|| {
+                reader
+                    .threads()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| reader.owns(t) && !withheld.contains(&t.id))
+                    .map(|t| t.id)
+                    .collect()
+            });
+        (withheld, owned_filter)
+    };
+    if let Some(ref allowed_owned) = owned_turn_filter
+        && let Some(thread_ids) = args["threadIds"].as_array_mut()
+    {
+        thread_ids.retain(|id| id.as_str().is_some_and(|tid| allowed_owned.contains(tid)));
+    }
+    if !withheld_before.is_empty()
+        && call == "sync"
+        && let Some(want) = args["want"].as_array_mut()
+    {
+        want.retain(|id| id.as_str().is_none_or(|id| !withheld_before.contains(id)));
+    }
+    #[cfg(test)]
+    run_test_pre_read_hook().await;
+    // Serve only this host's own `directory`, `sync`, and `turns` rows to peers;
+    // never relay or serve cached `peer_turns` for a third-party host.
+    let mut reply = crate::sync::answer(core, call, args).await?;
+    let (mut withheld, _) = {
+        let reader = core.state.reader.lock();
+        peer_withheld_threads(&reader, actor, policy)?
+    };
+    withheld.extend(withheld_before);
+    withheld.extend(crate::store::threads_flagged_since(
+        &core.state.host,
+        flag_seq_before,
+        |flags| policy.require_thread_flags(actor, flags).is_err(),
+    ));
+    if let Some(ref thread_id) = requested_turns_tid
+        && withheld.contains(thread_id)
+    {
+        bail!("Peer does not support all flags on thread {thread_id}");
+    }
+    if let Some(rest) = reply["rest"].as_array_mut()
+        && !withheld.is_empty()
+    {
+        rest.retain(|id| id.as_str().is_none_or(|id| !withheld.contains(id)));
+    }
+    if let Some(entries) = reply["entries"].as_array_mut() {
+        let entry_thread_id = |entry: &Value| -> Option<String> {
+            if let Some(thread) = entry["thread"].as_str() {
+                return Some(thread.to_owned());
+            }
+            if entry["tbl"].as_str() == Some(crate::projector::TABLE) {
+                return entry["key"].as_str().map(str::to_owned);
+            }
+            entry["key"]
+                .as_str()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|parsed| parsed[0].as_str().map(str::to_owned))
+        };
+        let entry_row_unsupported = |entry: &Value| -> bool {
+            let Some(flags_arr) = entry["row"]["body"]["flags"]
+                .as_array()
+                .or_else(|| entry["row"]["flags"].as_array())
+            else {
+                return false;
+            };
+            let flags: std::collections::BTreeSet<String> = flags_arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            !flags.is_empty() && policy.require_thread_flags(actor, &flags).is_err()
+        };
+        let should_withhold = |entry: &Value| -> bool {
+            entry_row_unsupported(entry)
+                || (!withheld.is_empty()
+                    && entry_thread_id(entry).is_some_and(|id| withheld.contains(&id)))
+        };
+        if call == "sync" {
+            for entry in entries.iter_mut() {
+                if should_withhold(entry) {
+                    entry["row"] = Value::Null;
+                }
+            }
+        } else {
+            entries.retain(|entry| !should_withhold(entry));
+        }
+    }
+    Ok(reply)
 }
 
 /// Non-admin UI and model preference keys a remote `SHARED_CLIENT` window may
@@ -1697,9 +2420,13 @@ pub(crate) async fn handle_in_with_session_policy(
         if let Request::Act { action } = &request {
             crate::action::authorize(&actor, action)?;
         }
-        let thread = match &request {
-            Request::Act { action } => action.thread_id().map(str::to_owned),
-            _ => None,
+        let flag_seq_before = crate::store::current_flag_enable_seq();
+        let (thread, tracked_ids) = match &request {
+            Request::Act { action } => (
+                action.thread_id().map(str::to_owned),
+                precheck_peer_act(core, &actor, &policy, action)?,
+            ),
+            _ => (None, Vec::new()),
         };
         let named = crate::receipts::Named::of(&request)?;
         let run = Box::pin(handle_in_with_session_policy(
@@ -1707,14 +2434,26 @@ pub(crate) async fn handle_in_with_session_policy(
             actor.clone(),
             request,
             watches,
-            policy,
+            policy.clone(),
             shared_client,
         ));
-        let answer = crate::receipts::run(core, &actor, &command.id, named, run).await?;
+        let mut answer = crate::receipts::run(core, &actor, &command.id, named, run).await?;
+        if matches!(actor, Actor::Peer(_)) {
+            sanitize_peer_thread_reply(
+                core,
+                &actor,
+                &policy,
+                flag_seq_before,
+                &tracked_ids,
+                answer[crate::receipts::REPEATED] != true,
+                &mut answer,
+            )?;
+        }
         // A repeat carries no row, so it names the thread's revision now,
         // which includes what the command wrote.
         return match thread {
             Some(id) if answer[crate::receipts::REPEATED] == true => {
+                require_peer_thread_allowed(core, &actor, &policy, &id)?;
                 let rev = core
                     .state
                     .store
@@ -1727,17 +2466,27 @@ pub(crate) async fn handle_in_with_session_policy(
         };
     }
     match request {
-        Request::Snapshot => snapshot(core, &actor).await,
+        Request::Snapshot => snapshot(core, &actor, &policy).await,
         Request::SuggestNextMessage {
             thread_id,
             reply_seq,
-        } => Ok(json!(
-            Box::pin(crate::next_message::suggest(core, &thread_id, reply_seq)).await
-        )),
-        Request::NextMessageDebug { thread_id, refresh } => Ok(Box::pin(
-            crate::next_message::debug_info(core, thread_id.as_deref(), refresh),
-        )
-        .await),
+        } => {
+            require_peer_thread_allowed(core, &actor, &policy, &thread_id)?;
+            Ok(json!(
+                Box::pin(crate::next_message::suggest(core, &thread_id, reply_seq)).await
+            ))
+        }
+        Request::NextMessageDebug { thread_id, refresh } => {
+            if let Some(thread_id) = thread_id.as_deref() {
+                require_peer_thread_allowed(core, &actor, &policy, thread_id)?;
+            }
+            Ok(Box::pin(crate::next_message::debug_info(
+                core,
+                thread_id.as_deref(),
+                refresh,
+            ))
+            .await)
+        }
         Request::SetNextMessagePrefetch { enabled, seq } => {
             match &actor {
                 Actor::User => crate::next_message::broadcast_prefetch(core, enabled).await,
@@ -1754,12 +2503,25 @@ pub(crate) async fn handle_in_with_session_policy(
             generation,
             after,
             refresh,
-        } => snapshot_since(core, generation, after, refresh).await,
-        Request::Pull { call, args, .. } => crate::peer_rows::answer(core, &call, args).await,
-        Request::Rows => crate::link::tail::rows(core).await,
-        Request::Views => crate::link::tail::views(core).await,
+        } => snapshot_since(core, &actor, &policy, generation, after, refresh).await,
+        Request::Pull { call, args, .. } => {
+            pull_for_session(core, &actor, &policy, &call, args).await
+        }
+        Request::Rows => {
+            if matches!(actor, Actor::Peer(_)) {
+                bail!("rows is only for local app clients");
+            }
+            crate::link::tail::rows(core).await
+        }
+        Request::Views => {
+            if matches!(actor, Actor::Peer(_)) {
+                bail!("views is only for local app clients");
+            }
+            crate::link::tail::views(core).await
+        }
         Request::TranscriptPage { thread_id, before } => {
-            transcript_page(core, thread_id, before).await
+            require_peer_thread_allowed(core, &actor, &policy, &thread_id)?;
+            transcript_page_for_session(core, &actor, &policy, thread_id, before).await
         }
         Request::ItemsSince {
             thread_id,
@@ -1771,20 +2533,36 @@ pub(crate) async fn handle_in_with_session_policy(
             changed,
         } => {
             let core = core.clone();
+            let actor = actor.clone();
+            let policy = policy.clone();
             tokio::task::spawn_blocking(move || {
                 let emit_seq = core
                     .state
                     .emit_seq
                     .load(std::sync::atomic::Ordering::Acquire);
                 let reader = core.state.reader.lock();
-                if reader.find_thread(&thread_id)?.is_none() {
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                let Some(thread) = reader.find_thread(&thread_id)? else {
                     return Ok(json!({
                         "threadId": thread_id,
                         "missing": true,
                         "items": [],
                         "emitSeq": emit_seq,
                     }));
+                };
+                if matches!(actor, Actor::Peer(_)) {
+                    ensure!(
+                        reader.owns(&thread),
+                        "Peer item catch-up is only served by the owning host for {thread_id}"
+                    );
                 }
+                policy.require_thread_flags(&actor, &thread.flags)?;
+                #[cfg(test)]
+                run_test_mid_tx_hook();
                 let mut answer = if let Some(limit) = limit_bytes {
                     reader.items_page(&thread_id, after_seq, limit.clamp(1, ITEMS_PAGE_MAX))?
                 } else {
@@ -1803,23 +2581,175 @@ pub(crate) async fn handle_in_with_session_policy(
             .await
             .context("Joining the items catch-up")?
         }
-        Request::Act { action } => Box::pin(dispatch(core, actor, action)).await,
+        Request::Act { action } => {
+            let flag_seq_before = crate::store::current_flag_enable_seq();
+            let tracked_ids = precheck_peer_act(core, &actor, &policy, &action)?;
+            let mut reply = Box::pin(dispatch(core, actor.clone(), action)).await?;
+            if matches!(actor, Actor::Peer(_)) {
+                sanitize_peer_thread_reply(
+                    core,
+                    &actor,
+                    &policy,
+                    flag_seq_before,
+                    &tracked_ids,
+                    true,
+                    &mut reply,
+                )?;
+            }
+            Ok(reply)
+        }
         Request::Command { .. } => anyhow::bail!("a command names an action, not a command"),
         Request::Workflow {
             thread_id,
             operation,
             input,
         } => {
-            let input = input.unwrap_or_else(|| json!({}));
+            let mut input = input.unwrap_or_else(|| json!({}));
             let peer_agent_read = (operation == "details" && input["agentRead"] == true)
                 || (matches!(operation.as_str(), "state" | "activity") && input["local"] == true);
             if peer_agent_read && (shared_client || !matches!(actor, Actor::Peer(_))) {
                 bail!("peer agent reads require a trusted linked peer connection");
             }
-            Box::pin(crate::workflow::execute(
+            if matches!(actor, Actor::Peer(_)) {
+                if operation == "read_brief" {
+                    bail!("Peers query local plans directly rather than relaying read_brief");
+                }
+                if matches!(
+                    operation.as_str(),
+                    "details" | "read_thread" | "plan" | "plans" | "state" | "activity"
+                ) && let Some(obj) = input.as_object_mut()
+                {
+                    obj.insert("local".into(), json!(true));
+                }
+            }
+            let flag_seq_before = crate::store::current_flag_enable_seq();
+            let input_id = input["id"].as_str().map(str::to_owned);
+            let input_thread = input["thread"].as_str().map(str::to_owned);
+            if matches!(actor, Actor::Peer(_)) {
+                require_peer_thread_allowed(core, &actor, &policy, &thread_id)?;
+                if let Some(ref tid) = input_thread {
+                    require_peer_thread_allowed(core, &actor, &policy, tid)?;
+                }
+                if let Some(ref id_arg) = input_id {
+                    if matches!(operation.as_str(), "plan" | "read_brief") {
+                        let reader = core.state.reader.lock();
+                        if let Ok(plan) = reader.plan(id_arg)
+                            && let Some(owner_tid) = plan["threadId"].as_str()
+                            && let Some(owner_thread) = reader.find_thread(owner_tid)?
+                        {
+                            policy.require_thread_flags(&actor, &owner_thread.flags)?;
+                        }
+                    } else {
+                        require_peer_thread_allowed(core, &actor, &policy, id_arg)?;
+                    }
+                }
+            }
+            let mut reply = Box::pin(crate::workflow::execute(
                 core, &thread_id, &operation, input, false,
             ))
-            .await
+            .await?;
+            if matches!(actor, Actor::Peer(_)) {
+                let flags_unsupported = |val: &Value| -> bool {
+                    let Some(arr) = val.as_array() else {
+                        return false;
+                    };
+                    let flags: std::collections::BTreeSet<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    !flags.is_empty() && policy.require_thread_flags(&actor, &flags).is_err()
+                };
+                if flags_unsupported(&reply["thread"]["flags"])
+                    || flags_unsupported(&reply["threadFlags"])
+                    || flags_unsupported(&reply["flags"])
+                {
+                    bail!("Peer does not support all flags on target thread");
+                }
+                let (mut withheld, _) = {
+                    let reader = core.state.reader.lock();
+                    peer_withheld_threads(&reader, &actor, &policy)?
+                };
+                withheld.extend(crate::store::threads_flagged_since(
+                    &core.state.host,
+                    flag_seq_before,
+                    |flags| policy.require_thread_flags(&actor, flags).is_err(),
+                ));
+                if !withheld.is_empty() {
+                    if !thread_id.is_empty() && withheld.contains(&thread_id) {
+                        bail!("Peer does not support all flags on thread {thread_id}");
+                    }
+                    if let Some(ref tid) = input_thread
+                        && withheld.contains(tid)
+                    {
+                        bail!("Peer does not support all flags on thread {tid}");
+                    }
+                    let check_root = |reply: &Value| -> Result<()> {
+                        for candidate in [
+                            reply["thread"]["id"].as_str(),
+                            reply["threadId"].as_str(),
+                            reply["thread"].as_str(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            if withheld.contains(candidate) {
+                                bail!("Peer does not support all flags on thread {candidate}");
+                            }
+                        }
+                        Ok(())
+                    };
+                    match operation.as_str() {
+                        "plan" => {
+                            check_root(&reply)?;
+                            if let Some(ref id_arg) = input_id
+                                && let Ok(plan) = core.state.reader.lock().plan(id_arg)
+                                && let Some(owner_tid) = plan["threadId"].as_str()
+                                && withheld.contains(owner_tid)
+                            {
+                                bail!("Peer does not support all flags on thread {owner_tid}");
+                            }
+                        }
+                        "read_brief" => {
+                            check_root(&reply)?;
+                            if let Some(briefs) = reply["briefs"].as_array_mut() {
+                                briefs.retain(|brief| {
+                                    brief["threadId"]
+                                        .as_str()
+                                        .is_none_or(|id| !withheld.contains(id))
+                                });
+                            }
+                        }
+                        "details" | "read_thread" => {
+                            check_root(&reply)?;
+                            if let Some(ref id_arg) = input_id
+                                && withheld.contains(id_arg)
+                            {
+                                bail!("Peer does not support all flags on thread {id_arg}");
+                            }
+                            filter_value_by_withheld_threads(&mut reply, &withheld);
+                        }
+                        "state" => {
+                            filter_value_by_withheld_threads(&mut reply, &withheld);
+                            filter_status_activity_by_withheld_threads(
+                                core, &mut reply, &withheld,
+                            )?;
+                        }
+                        "plans" | "activity" | "pr_index" => {
+                            filter_value_by_withheld_threads(&mut reply, &withheld);
+                        }
+                        "status_activity" => {
+                            filter_status_activity_by_withheld_threads(
+                                core, &mut reply, &withheld,
+                            )?;
+                        }
+                        _ => {
+                            check_root(&reply)?;
+                            filter_value_by_withheld_threads(&mut reply, &withheld);
+                        }
+                    }
+                }
+            }
+            Ok(reply)
         }
         Request::LinkedSignIn { op } => {
             let Actor::Peer(host) = &actor else {
@@ -1828,7 +2758,77 @@ pub(crate) async fn handle_in_with_session_policy(
             crate::linked_sign_in::answer(core, host, *op).await
         }
         Request::Backend { method, params } => {
-            backend_for_session(core, &actor, shared_client, &method, params).await
+            let flag_seq_before = crate::store::current_flag_enable_seq();
+            let target_tid = params["threadId"].as_str().map(str::to_owned);
+            if matches!(actor, Actor::Peer(_))
+                && let Some(ref thread_id) = target_tid
+            {
+                require_peer_thread_allowed(core, &actor, &policy, thread_id)?;
+            }
+            let mut reply =
+                backend_for_session(core, &actor, &policy, shared_client, &method, params).await?;
+            if matches!(actor, Actor::Peer(_)) {
+                let (mut withheld, _) = {
+                    let reader = core.state.reader.lock();
+                    peer_withheld_threads(&reader, &actor, &policy)?
+                };
+                withheld.extend(crate::store::threads_flagged_since(
+                    &core.state.host,
+                    flag_seq_before,
+                    |flags| policy.require_thread_flags(&actor, flags).is_err(),
+                ));
+                if !withheld.is_empty() {
+                    if let Some(ref tid) = target_tid
+                        && withheld.contains(tid)
+                    {
+                        bail!("Peer does not support all flags on thread {tid}");
+                    }
+                    if method == "search_threads"
+                        && let Some(groups) = reply["groups"].as_array_mut()
+                    {
+                        let before = groups.len();
+                        groups.retain(|group| {
+                            group["threadId"]
+                                .as_str()
+                                .is_none_or(|id| !withheld.contains(id))
+                        });
+                        if groups.len() != before {
+                            let total_hits: u64 = groups
+                                .iter()
+                                .filter_map(|group| group["count"].as_u64())
+                                .sum();
+                            reply["totalThreads"] = json!(groups.len());
+                            reply["totalHits"] = json!(total_hits);
+                        }
+                    } else if matches!(method.as_str(), "waiting" | "request_status") {
+                        if reply["question"]["threadId"]
+                            .as_str()
+                            .is_some_and(|id| withheld.contains(id))
+                        {
+                            reply["question"] = Value::Null;
+                        }
+                        if reply["approval"]["threadId"]
+                            .as_str()
+                            .is_some_and(|id| withheld.contains(id))
+                        {
+                            reply["approval"] = Value::Null;
+                        }
+                        if let Some(threads) = reply["threads"].as_array_mut() {
+                            threads.retain(|entry| {
+                                entry.as_str().is_none_or(|id| !withheld.contains(id))
+                            });
+                        }
+                        if let Some(requests) = reply["requests"].as_array_mut() {
+                            requests.retain(|req| {
+                                req["thread"]
+                                    .as_str()
+                                    .is_none_or(|id| !withheld.contains(id))
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(reply)
         }
         Request::ListWorkspaceFiles { cwd, .. } => {
             let cwd = match confine_peer_workspace_dir(core, &actor, shared_client, &cwd).await? {
@@ -2001,13 +3001,16 @@ pub(crate) async fn handle_in_with_session_policy(
             if !matches!(actor, Actor::Peer(_)) {
                 bail!("peer_event is only for a linked daemon");
             }
-            crate::peers::receive_outbox(core, &id, &body).await
+            crate::peers::receive_outbox_with_policy(core, &actor, &policy, &id, &body).await
         }
         Request::Warp { caller, input } => {
             if !matches!(actor, Actor::Peer(_)) {
                 bail!("warp over a session is only for a linked daemon");
             }
-            Box::pin(crate::warps::execute(core, &caller, input)).await
+            Box::pin(crate::warps::execute_for_peer(
+                core, &actor, &policy, &caller, input,
+            ))
+            .await
         }
         Request::PeerAnswer {
             caller,
@@ -2021,6 +3024,23 @@ pub(crate) async fn handle_in_with_session_policy(
             // The thread's Stop and Kill counts as the answer arrives, as
             // a local answer samples them as its tool call starts.
             let epochs = core.state.agent.epochs(&thread_id);
+            {
+                let reader = core.state.reader.lock();
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                let target = reader.thread(&thread_id)?;
+                ensure!(
+                    reader.owns(&target),
+                    "Thread {thread_id} is not owned by this host"
+                );
+                policy.require_thread_flags(&actor, &target.flags)?;
+                if let Some(caller_row) = reader.find_thread(&caller)? {
+                    policy.require_thread_flags(&actor, &caller_row.flags)?;
+                }
+            }
             // A linked daemon answers only as a thread it runs itself.
             match core.state.store.lock().find_thread(&caller)? {
                 Some(source) if source.host == *host => {}
@@ -2035,21 +3055,35 @@ pub(crate) async fn handle_in_with_session_policy(
             crate::queue::answer_question(core, &thread_id, &id, answers, Some(&caller), epochs)?;
             Ok(json!({"thread": thread_id, "id": id, "answeredBy": caller, "status": "answered"}))
         }
-        Request::ImportThread { manifest, offer } => {
+        Request::ImportThread {
+            manifest,
+            offer,
+            has_flags,
+        } => {
             let Actor::Peer(host) = &actor else {
                 bail!("import_thread is only for a linked daemon");
             };
             let manifest = match offer {
-                Some(token) => Box::pin(crate::handoff::fetch_offer(core, host, token)).await?,
+                Some(token) => {
+                    Box::pin(crate::handoff::fetch_offer(core, host, token, has_flags)).await?
+                }
                 None => manifest,
             };
+            if !has_flags && crate::handoff::manifest_has_flags(&manifest) {
+                bail!("import_thread manifest carries thread flags without declaring has_flags");
+            }
             Box::pin(crate::handoff::import(core, host, manifest)).await
         }
-        Request::HandoffOffer { token } => {
+        Request::HandoffOffer { token, .. } => {
             let Actor::Peer(host) = &actor else {
                 bail!("handoff_offer is only for a linked daemon");
             };
-            crate::handoff::offered(host, &token)
+            crate::handoff::offered(
+                host,
+                &token,
+                policy.peer_supports_thread_flags,
+                &policy.peer_supported_flags,
+            )
         }
         Request::ScriptEvent {
             thread_id,
@@ -2528,25 +3562,59 @@ pub const SINCE_REFRESH: usize = 2048;
 
 async fn snapshot_since(
     core: &Core,
+    requester: &Actor,
+    policy: &CallPolicy,
     generation: String,
     after: i64,
     refresh: Vec<String>,
 ) -> Result<Value> {
     let core = core.clone();
+    let requester = requester.clone();
+    let policy = policy.clone();
     tokio::task::spawn_blocking(move || -> Result<Value> {
         let state = &core.state;
         crate::needs_human::reconcile(&core)?;
         let emit_seq = state.emit_seq.load(std::sync::atomic::Ordering::Acquire);
         let reader = state.reader.lock();
+        let _snapshot = reader
+            .conn
+            .is_autocommit()
+            .then(|| reader.conn.unchecked_transaction())
+            .transpose()?;
         if refresh.len() > SINCE_REFRESH {
             return Ok(json!({"rebase": true}));
         }
-        let Some(since) =
+        let Some(mut since) =
             reader.threads_since(&generation, after, &refresh, SINCE_SEQS, SINCE_BYTES)?
         else {
             return Ok(json!({"rebase": true}));
         };
-        let open_items: Vec<Value> = {
+        let (withheld, withheld_owned_count) =
+            peer_withheld_threads(&reader, &requester, &policy)?;
+        if !withheld.is_empty() {
+            since.count = since.count.saturating_sub(withheld_owned_count as i64);
+            let mut newly_withheld = Vec::new();
+            since.threads.retain(|thread| {
+                if withheld.contains(&thread.id) {
+                    newly_withheld.push(thread.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for id in newly_withheld {
+                if !since.deleted.contains(&id) {
+                    since.deleted.push(id);
+                }
+            }
+            for id in &refresh {
+                if withheld.contains(id) && !since.deleted.contains(id) {
+                    since.deleted.push(id.clone());
+                }
+            }
+            since.item_changed.retain(|id| !withheld.contains(id));
+        }
+        let mut open_items: Vec<Value> = {
             let mut stmt = reader.conn.prepare(
                 "SELECT json_set(o.body, '$.seq', o.seq) FROM (
                     SELECT thread_id, body, seq FROM items WHERE json_extract(body,'$.kind')='system' AND json_extract(body,'$.state')!='resolved'
@@ -2565,7 +3633,38 @@ async fn snapshot_since(
                 .map(|row| Ok(serde_json::from_str(&row?)?))
                 .collect::<Result<Vec<Value>>>()?
         };
-        let needs = json!(reader.listed_needs(None)?);
+        if !withheld.is_empty() {
+            open_items.retain(|item| {
+                item["threadId"]
+                    .as_str()
+                    .is_none_or(|id| !withheld.contains(id))
+            });
+        }
+        let mut needs = crate::peers::merged_needs(&core, json!(reader.listed_needs(None)?));
+        let mut queued = reader.queued(None)?;
+        let mut inbox_pending = reader.inbox_counts()?;
+        let mut outstanding = reader.outstanding_requests()?;
+        let mut repo_urls = reader.repo_urls()?;
+        if !withheld.is_empty() {
+            queued.retain(|message| !withheld.contains(&message.thread_id));
+            inbox_pending.retain(|id, _| !withheld.contains(id));
+            outstanding.retain(|request| {
+                request["threadId"]
+                    .as_str()
+                    .is_none_or(|id| !withheld.contains(id))
+                    && request["callerId"]
+                        .as_str()
+                        .is_none_or(|id| !withheld.contains(id))
+            });
+            repo_urls.retain(|id, _| !withheld.contains(id));
+            if let Some(entries) = needs.as_array_mut() {
+                entries.retain(|entry| {
+                    entry["threadId"]
+                        .as_str()
+                        .is_none_or(|id| !withheld.contains(id))
+                });
+            }
+        }
         Ok(json!({
             "partial": true,
             "threadCount": since.count,
@@ -2574,13 +3673,13 @@ async fn snapshot_since(
             "others": since.others,
             "itemChangedThreads": since.item_changed,
             "openItems": open_items,
-            "queued": reader.queued(None)?,
-            "inboxPending": reader.inbox_counts()?,
-            "outstandingRequests": reader.outstanding_requests()?,
-            "needsHuman": crate::peers::merged_needs(&core, needs),
+            "queued": queued,
+            "inboxPending": inbox_pending,
+            "outstandingRequests": outstanding,
+            "needsHuman": needs,
             // Only a hub's catch-up asks for this (`link::SNAPSHOT_SINCE`); a
             // peer takes the threads this daemon owns.
-            "repoUrls": reader.repo_urls()?,
+            "repoUrls": repo_urls,
             "warps": reader
                 .warps()?
                 .into_iter()
@@ -2596,15 +3695,21 @@ async fn snapshot_since(
     .context("joining a snapshot since a cursor")?
 }
 
-async fn snapshot(core: &Core, requester: &Actor) -> Result<Value> {
+async fn snapshot(core: &Core, requester: &Actor, policy: &CallPolicy) -> Result<Value> {
     let core = core.clone();
     let requester = requester.clone();
+    let policy = policy.clone();
     tokio::task::spawn_blocking(move || -> Result<Value> {
         let state = &core.state;
         let started = std::time::Instant::now();
         crate::needs_human::reconcile(&core)?;
         let emit_seq = state.emit_seq.load(std::sync::atomic::Ordering::Acquire);
         let reader = state.reader.lock();
+        let _snapshot = reader
+            .conn
+            .is_autocommit()
+            .then(|| reader.conn.unchecked_transaction())
+            .transpose()?;
         // Read before the rows, so a cursor made from it is never past them.
         let through = crate::log::head(&reader.conn)?;
         let mut snapshot = reader.startup_snapshot()?;
@@ -2613,6 +3718,7 @@ async fn snapshot(core: &Core, requester: &Actor) -> Result<Value> {
         if let Some(threads) = snapshot["threads"].as_array_mut() {
             threads.retain(|thread| thread["host"] != "");
         }
+        let (withheld, _) = peer_withheld_threads(&reader, &requester, &policy)?;
         let needs = json!(reader.listed_needs(None)?);
         snapshot["needsHuman"] = crate::peers::merged_needs(&core, needs);
         // A peer takes the threads this daemon owns, as `repo_urls::publish` sends it.
@@ -2633,11 +3739,48 @@ async fn snapshot(core: &Core, requester: &Actor) -> Result<Value> {
         snapshot["dissolvedWarps"] = json!(reader.dissolved_warps()?);
         snapshot["welcome"] = reader.welcome()?;
         if matches!(requester, Actor::Peer(_)) {
-            let (generation, seqs) = reader.retired_change_seqs()?;
+            let (generation, mut seqs) = reader.retired_change_seqs()?;
+            if !withheld.is_empty() {
+                seqs.retain(|id, _| !withheld.contains(id));
+            }
             snapshot["changeGeneration"] = json!(generation);
             snapshot["changeThrough"] = json!(through.0);
             snapshot["retiredChangeSeq"] = json!(seqs);
         }
+        if !withheld.is_empty() {
+            if let Some(threads) = snapshot["threads"].as_array_mut() {
+                threads.retain(|thread| {
+                    thread["id"]
+                        .as_str()
+                        .is_none_or(|id| !withheld.contains(id))
+                });
+            }
+            for key in ["items", "queued", "needsHuman"] {
+                if let Some(entries) = snapshot[key].as_array_mut() {
+                    entries.retain(|entry| {
+                        entry["threadId"]
+                            .as_str()
+                            .is_none_or(|id| !withheld.contains(id))
+                    });
+                }
+            }
+            if let Some(requests) = snapshot["outstandingRequests"].as_array_mut() {
+                requests.retain(|request| {
+                    request["threadId"]
+                        .as_str()
+                        .is_none_or(|id| !withheld.contains(id))
+                        && request["callerId"]
+                            .as_str()
+                            .is_none_or(|id| !withheld.contains(id))
+                });
+            }
+            for key in ["alerts", "inboxPending", "repoUrls"] {
+                if let Some(map) = snapshot[key].as_object_mut() {
+                    map.retain(|id, _| !withheld.contains(id));
+                }
+            }
+        }
+        drop(_snapshot);
         drop(reader);
         snapshot["view"] = serde_json::to_value(&*state.view.lock())?;
         snapshot["config"] = state.config.lock().for_clients()?;
@@ -2698,9 +3841,33 @@ async fn snapshot(core: &Core, requester: &Actor) -> Result<Value> {
 }
 
 pub async fn transcript_page(core: &Core, thread_id: String, before: Option<i64>) -> Result<Value> {
-    crate::replica::complete_before_read(core, &thread_id).await?;
+    transcript_page_for_session(
+        core,
+        &Actor::User,
+        &CallPolicy::default(),
+        thread_id,
+        before,
+    )
+    .await
+}
+
+async fn transcript_page_for_session(
+    core: &Core,
+    actor: &Actor,
+    policy: &CallPolicy,
+    thread_id: String,
+    before: Option<i64>,
+) -> Result<Value> {
+    if !matches!(actor, Actor::Peer(_)) {
+        crate::replica::complete_before_read(core, &thread_id).await?;
+    }
+    #[cfg(test)]
+    run_test_pre_read_hook().await;
     let stale = match crate::peers::owner(core, &thread_id) {
         crate::peers::Owner::Peer(host) => {
+            if matches!(actor, Actor::Peer(_)) {
+                bail!("Peer transcript reads are only served by the owning host for {thread_id}");
+            }
             let peer = core.state.peers.get(&host);
             let synced = peer
                 .as_ref()
@@ -2716,13 +3883,35 @@ pub async fn transcript_page(core: &Core, thread_id: String, before: Option<i64>
     };
     let queued = std::time::Instant::now();
     let core = core.clone();
+    let actor = actor.clone();
+    let policy = policy.clone();
     tokio::task::spawn_blocking(move || {
         let queue_ms = queued.elapsed().as_secs_f64() * 1000.0;
         let waiting = std::time::Instant::now();
         let store = core.state.reader.lock();
         let lock_ms = waiting.elapsed().as_secs_f64() * 1000.0;
+        let _snapshot = store
+            .conn
+            .is_autocommit()
+            .then(|| store.conn.unchecked_transaction())
+            .transpose()?;
+        if matches!(actor, Actor::Peer(_)) {
+            let Some(thread) = store.find_thread(&thread_id)? else {
+                bail!("Thread not found: {thread_id}");
+            };
+            ensure!(
+                store.owns(&thread),
+                "Peer transcript reads are only served by the owning host for {thread_id}"
+            );
+            policy.require_thread_flags(&actor, &thread.flags)?;
+        } else {
+            let _ = store.find_thread(&thread_id)?;
+        }
+        #[cfg(test)]
+        run_test_mid_tx_hook();
         let started = std::time::Instant::now();
         let page = store.transcript_page(&thread_id, before);
+        drop(_snapshot);
         drop(store);
         debug!(
             thread_id,
@@ -2785,6 +3974,7 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     // Works the folder out from the environment; touches no file.
     ("worktree_directory", Replay::Safe),
     ("process_memory", Replay::Safe),
+    ("extension_metadata", Replay::Safe),
     // Reads the last sweep's report file, if there is one.
     ("worktree_cleanup_report", Replay::Safe),
     ("worktree_cleanup_run", Replay::Unsafe),
@@ -2910,6 +4100,7 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
     ),
     ("worktree_directory", &[]),
     ("process_memory", &["host"]),
+    ("extension_metadata", &[]),
     ("worktree_cleanup_report", &[]),
     ("worktree_cleanup_run", &[]),
     ("chatgpt_status", &[]),
@@ -3087,6 +4278,168 @@ pub(crate) fn reject_rpc_host_command(command: &[String]) -> Result<()> {
 /// refused here before anything else (`refuse_undeclared`); then only
 /// `Actor::User` (or `Actor::Peer(_)` for methods in `PEER_BACKEND_ALLOWLIST`)
 /// may proceed.
+pub(crate) fn precheck_peer_act(
+    core: &Core,
+    actor: &Actor,
+    policy: &CallPolicy,
+    action: &crate::action::Action,
+) -> Result<Vec<String>> {
+    if !matches!(actor, Actor::Peer(_)) {
+        return Ok(Vec::new());
+    }
+    let mut tracked_ids = Vec::new();
+    let reader = core.state.reader.lock();
+    let _snapshot = reader
+        .conn
+        .is_autocommit()
+        .then(|| reader.conn.unchecked_transaction())
+        .transpose()?;
+    if let Some(tid) = action.thread_id() {
+        if let Some(target) = reader.find_thread(tid)? {
+            policy.require_thread_flags(actor, &target.flags)?;
+        }
+        tracked_ids.push(tid.to_owned());
+    }
+    match action {
+        crate::action::Action::CreateWarp { threads, .. } => {
+            for tid in threads {
+                if let Some(target) = reader.find_thread(tid)? {
+                    policy.require_thread_flags(actor, &target.flags)?;
+                }
+                tracked_ids.push(tid.clone());
+            }
+        }
+        crate::action::Action::DeleteWarp { warp }
+        | crate::action::Action::MoveWarp { warp, .. } => {
+            if let Ok(resolved) = reader.resolve_warp(warp) {
+                for member in reader.members_of(&[resolved.id.as_str()])? {
+                    policy.require_thread_flags(actor, &member.flags)?;
+                    tracked_ids.push(member.id);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(tracked_ids)
+}
+
+pub(crate) fn sanitize_peer_thread_reply(
+    core: &Core,
+    actor: &Actor,
+    policy: &CallPolicy,
+    flag_seq_before: u64,
+    tracked_ids: &[String],
+    check_root_id: bool,
+    reply: &mut Value,
+) -> Result<HashSet<String>> {
+    let (mut withheld, non_owned) = {
+        let reader = core.state.reader.lock();
+        let threads = reader.threads()?;
+        let mut withheld = HashSet::new();
+        let mut non_owned = HashSet::new();
+        for t in threads {
+            if !reader.owns(&t) {
+                non_owned.insert(t.id.clone());
+            }
+            if policy.require_thread_flags(actor, &t.flags).is_err() {
+                withheld.insert(t.id);
+            }
+        }
+        (withheld, non_owned)
+    };
+    withheld.extend(crate::store::threads_flagged_since(
+        &core.state.host,
+        flag_seq_before,
+        |flags| policy.require_thread_flags(actor, flags).is_err(),
+    ));
+
+    let flags_unsupported = |val: &Value| -> bool {
+        for field in [&val["flags"], &val["thread"]["flags"], &val["threadFlags"]] {
+            let Some(arr) = field.as_array() else {
+                continue;
+            };
+            let flags: BTreeSet<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if !flags.is_empty() && policy.require_thread_flags(actor, &flags).is_err() {
+                return true;
+            }
+        }
+        false
+    };
+    let entry_allowed = |entry: &Value| -> bool {
+        if flags_unsupported(entry) {
+            return false;
+        }
+        for id in [
+            entry["id"].as_str(),
+            entry["threadId"].as_str(),
+            entry["thread"].as_str(),
+            entry["thread"]["id"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if withheld.contains(id) {
+                return false;
+            }
+        }
+        true
+    };
+
+    for tid in tracked_ids {
+        if withheld.contains(tid) {
+            bail!("Peer does not support all flags on thread {tid}");
+        }
+    }
+
+    match reply {
+        Value::Array(arr) => {
+            arr.retain(entry_allowed);
+        }
+        Value::Object(_) => {
+            if flags_unsupported(reply) {
+                bail!("Peer does not support all flags on target thread");
+            }
+            if check_root_id
+                && (reply.get("status").is_some()
+                    || reply.get("placement").is_some()
+                    || reply.get("cwd").is_some())
+                && let Some(id) = reply["id"].as_str()
+                && withheld.contains(id)
+            {
+                bail!("Peer does not support all flags on thread {id}");
+            }
+            if let Some(id) = reply["thread"]
+                .as_str()
+                .or_else(|| reply["thread"]["id"].as_str())
+                && withheld.contains(id)
+            {
+                bail!("Peer does not support all flags on thread {id}");
+            }
+            for key in ["threads", "unwarped", "moved", "reordered", "members"] {
+                if let Some(arr) = reply.get_mut(key).and_then(Value::as_array_mut) {
+                    arr.retain(entry_allowed);
+                }
+            }
+            if let Some(warps) = reply.get_mut("warps").and_then(Value::as_array_mut) {
+                for warp in warps {
+                    if let Some(arr) = warp.get_mut("threads").and_then(Value::as_array_mut) {
+                        arr.retain(entry_allowed);
+                    }
+                }
+            }
+            if let Some(events) = reply.get_mut("events").and_then(Value::as_array_mut) {
+                events.retain(|ev| ev["from"].as_str().is_none_or(|id| !withheld.contains(id)));
+            }
+        }
+        _ => {}
+    }
+
+    Ok(non_owned)
+}
+
 #[cfg(test)]
 pub(crate) async fn backend(
     core: &Core,
@@ -3094,12 +4447,13 @@ pub(crate) async fn backend(
     method: &str,
     params: Value,
 ) -> Result<Value> {
-    backend_for_session(core, actor, false, method, params).await
+    backend_for_session(core, actor, &CallPolicy::default(), false, method, params).await
 }
 
 async fn backend_for_session(
     core: &Core,
     actor: &Actor,
+    policy: &CallPolicy,
     shared_client: bool,
     method: &str,
     params: Value,
@@ -3127,7 +4481,7 @@ async fn backend_for_session(
         )
         .await;
     }
-    backend_method(core, actor, shared_client, method, params).await
+    backend_method(core, actor, policy, shared_client, method, params).await
 }
 
 /// The arms of `backend`, past its gate and its checks of who may call:
@@ -3135,6 +4489,7 @@ async fn backend_for_session(
 async fn backend_method(
     core: &Core,
     actor: &Actor,
+    policy: &CallPolicy,
     shared_client: bool,
     method: &str,
     params: Value,
@@ -3340,6 +4695,7 @@ async fn backend_method(
             crate::worktree_cleanup::run_now(core)?;
             Ok(json!({}))
         }
+        "extension_metadata" => Ok(serde_json::to_value(crate::modules::ui_metadata())?),
         #[cfg(river_pilot_chatgpt_sign_in)]
         "chatgpt_status" => Ok(serde_json::to_value(state.chatgpt.status())?),
         #[cfg(river_pilot_chatgpt_sign_in)]
@@ -3607,13 +4963,20 @@ async fn backend_method(
             let request = params["requestId"]
                 .as_str()
                 .context("request_status takes requestId")?;
-            state.reader.lock().request_status(thread, request)
+            state
+                .reader
+                .lock()
+                .request_status_filtered(thread, request, |t| {
+                    policy.require_thread_flags(actor, &t.flags).is_ok()
+                })
         }
         "waiting" => {
             let thread = params["threadId"]
                 .as_str()
                 .context("waiting takes threadId")?;
-            state.reader.lock().waiting(thread)
+            state.reader.lock().waiting_filtered(thread, |t| {
+                policy.require_thread_flags(actor, &t.flags).is_ok()
+            })
         }
         "request_outcomes" => {
             let thread = params["threadId"]
@@ -3641,9 +5004,17 @@ async fn backend_method(
                 )
                 .await;
             }
-            Ok(Value::Object(
-                state.reader.lock().request_outcomes(&thread, &ids)?,
-            ))
+            let reader = state.reader.lock();
+            let _snapshot = reader
+                .conn
+                .is_autocommit()
+                .then(|| reader.conn.unchecked_transaction())
+                .transpose()?;
+            if matches!(actor, Actor::Peer(_)) {
+                let target = reader.thread(&thread)?;
+                policy.require_thread_flags(actor, &target.flags)?;
+            }
+            Ok(Value::Object(reader.request_outcomes(&thread, &ids)?))
         }
         "search_threads" => {
             if let Some(host) = params["host"].as_str() {
@@ -3687,7 +5058,15 @@ async fn backend_method(
                 .as_str()
                 .context("A thread is required")?;
             let reader = state.reader.lock();
-            reader.thread(thread_id)?;
+            let _snapshot = reader
+                .conn
+                .is_autocommit()
+                .then(|| reader.conn.unchecked_transaction())
+                .transpose()?;
+            let target = reader.thread(thread_id)?;
+            if matches!(actor, Actor::Peer(_)) {
+                policy.require_thread_flags(actor, &target.flags)?;
+            }
             Ok(json!({"count": reader.history(thread_id)?.active.len()}))
         }
         // Reached only if the gate let an undeclared name through (`replay_tests`).

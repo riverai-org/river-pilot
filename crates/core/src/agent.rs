@@ -1269,8 +1269,11 @@ impl Agent {
         };
         config.validate_context_window(&model, thread.context_window)?;
         let window = config.window(&model, thread.context_window.unwrap_or(thread.window));
-        let client: Arc<dyn ResponsesClient> =
-            Arc::new(crate::providers::RoutedClient::new(core.clone()).with_window(window));
+        let client: Arc<dyn ResponsesClient> = Arc::new(
+            crate::providers::RoutedClient::new(core.clone())
+                .with_window(window)
+                .with_thread(thread.id.clone()),
+        );
         let published = thread.published.is_some();
         let memory_agent = crate::memory_agent::is_agent(thread);
         let session_profile = stored.session_profile;

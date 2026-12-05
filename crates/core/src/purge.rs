@@ -213,10 +213,24 @@ pub fn purge(core: &Core, id: &str, budget: usize) -> Result<bool> {
         remove_dir(&directory)?;
     }
     crate::modules::on_thread_purged(&core.state.root, id)?;
-    core.state.store.lock().conn.execute(
-        "INSERT OR IGNORE INTO purged_threads(thread_id) VALUES(?1)",
-        [id],
-    )?;
+    {
+        let store = core.state.store.lock();
+        crate::store::atomically_conn(&store.conn, "purge_mark", |conn| {
+            conn.execute(
+                "DELETE FROM peer_outbox
+                 WHERE json_extract(body,'$.event.from')=?1
+                    OR json_extract(body,'$.recipient')=?1
+                    OR json_extract(body,'$.subscriber')=?1",
+                [id],
+            )?;
+            conn.execute(
+                "INSERT OR IGNORE INTO purged_threads(thread_id) VALUES(?1)",
+                [id],
+            )?;
+            crate::store::sync_flag_schema_version_conn(conn)
+        })?;
+        crate::store::clear_flagged_thread(&store.host, id);
+    }
     info!(
         thread = %id,
         batches,

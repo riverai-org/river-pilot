@@ -61,30 +61,8 @@ fn is_quitting(app: &tauri::AppHandle) -> bool {
         .is_some_and(|quitting| quitting.0.load(Ordering::Acquire))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CloseAction {
-    /// Already tearing down; ignore duplicate close requests.
-    Ignore,
-    /// Hide the window and keep the app running in the Dock (macOS).
-    Hide,
-    /// Ask the window to save drafts and invoke `quit`.
-    PromptQuit,
-    /// Frontend quit listener is not ready yet; tear down and exit directly.
-    ExitNow,
-}
-
-fn close_action(is_macos: bool, quitting: bool, ready: bool) -> CloseAction {
-    if quitting {
-        return CloseAction::Ignore;
-    }
-    if is_macos {
-        return CloseAction::Hide;
-    }
-    if ready {
-        CloseAction::PromptQuit
-    } else {
-        CloseAction::ExitNow
-    }
+fn should_hide_on_close(quitting: bool) -> bool {
+    !quitting
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1073,44 +1051,18 @@ where
             // A browser tab's page is a window of its own, which is not the app's window.
             _ if crate::browser::is_page(window.label()) => {},
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                let app = window.app_handle();
-                let ready = app
-                    .try_state::<StartupWindow>()
-                    .is_some_and(|startup| *startup.ready.lock());
-                match close_action(cfg!(target_os = "macos"), is_quitting(app), ready) {
-                    CloseAction::Ignore => {
-                        api.prevent_close();
-                    }
-                    CloseAction::Hide => {
-                        api.prevent_close();
-                        // A hidden window must not keep the menu bar and Dock hidden.
-                        #[cfg(target_os = "macos")]
-                        if let Some(window) = app.get_webview_window(window.label()) {
-                            crate::window_fit::leave_edge_to_edge(&window);
-                        }
-                        if let Err(err) = window.hide() {
-                            error!(%err, "hiding window");
-                        }
-                    }
-                    CloseAction::PromptQuit => {
-                        api.prevent_close();
-                        if let Err(error) = app.emit("river-pilot-quit", ()) {
-                            error!(%error, "emitting quit on window close; exiting directly");
-                            let exit_app = app.clone();
-                            tauri::async_runtime::spawn(async move {
-                                shutdown_isolated_daemon(&exit_app).await;
-                                exit_cleanly(&exit_app, 0).await;
-                            });
-                        }
-                    }
-                    CloseAction::ExitNow => {
-                        api.prevent_close();
-                        let exit_app = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            shutdown_isolated_daemon(&exit_app).await;
-                            exit_cleanly(&exit_app, 0).await;
-                        });
-                    }
+                api.prevent_close();
+                if !should_hide_on_close(is_quitting(window.app_handle())) {
+                    return;
+                }
+                crate::browser::set_main_hidden(window.app_handle(), true);
+                // A hidden window must not keep the menu bar and Dock hidden.
+                #[cfg(target_os = "macos")]
+                if let Some(window) = window.app_handle().get_webview_window(window.label()) {
+                    crate::window_fit::leave_edge_to_edge(&window);
+                }
+                if let Err(err) = window.hide() {
+                    error!(%err, "hiding window");
                 }
             }
             #[cfg(target_os = "macos")]
@@ -1120,6 +1072,9 @@ where
                 }
             }
             tauri::WindowEvent::Focused(focused) => {
+                if *focused {
+                    crate::browser::set_main_hidden(window.app_handle(), false);
+                }
                 crate::window_events::focused(window.app_handle(), *focused);
                 if let Some(hub) = window.app_handle().try_state::<Hub>() {
                     hub.0.focused(*focused);
@@ -1254,6 +1209,7 @@ pub(crate) fn focus(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.set_focus();
+        crate::browser::set_main_hidden(app, false);
     }
 }
 
@@ -1789,8 +1745,20 @@ fn vendor_sign_ins() -> Vec<&'static str> {
 
 /// Active distribution flavor and registered pluggable extension module metadata.
 #[tauri::command]
-fn extension_metadata() -> river_pilot_core::modules::ExtensionMetadata {
-    river_pilot_core::modules::ui_metadata()
+async fn extension_metadata(hub: tauri::State<'_, Hub>) -> Result<Value, String> {
+    match handle(
+        &hub,
+        Request::Backend {
+            method: "extension_metadata".to_owned(),
+            params: json!({}),
+        },
+    )
+    .await
+    {
+        Ok(value) => Ok(value),
+        Err(_) => serde_json::to_value(river_pilot_core::modules::ui_metadata())
+            .map_err(|err| err.to_string()),
+    }
 }
 
 /// Asks the core holding this window's sign-ins (`sign_in_*`, `chatgpt_*`).
@@ -2719,18 +2687,12 @@ fn offer_reload_discarding_drafts(app: &tauri::AppHandle, why: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CloseAction, ExitDecision, ReloadAsks, close_action, dev_env, exit_decision, logger,
-    };
+    use super::{ExitDecision, ReloadAsks, dev_env, exit_decision, logger, should_hide_on_close};
 
     #[test]
-    fn close_requested_hides_on_macos_and_quits_elsewhere() {
-        assert_eq!(close_action(true, false, true), CloseAction::Hide);
-        assert_eq!(close_action(true, false, false), CloseAction::Hide);
-        assert_eq!(close_action(false, false, true), CloseAction::PromptQuit);
-        assert_eq!(close_action(false, false, false), CloseAction::ExitNow);
-        assert_eq!(close_action(false, true, true), CloseAction::Ignore);
-        assert_eq!(close_action(true, true, true), CloseAction::Ignore);
+    fn close_requested_hides_unless_quitting() {
+        assert!(should_hide_on_close(false));
+        assert!(!should_hide_on_close(true));
     }
 
     #[test]

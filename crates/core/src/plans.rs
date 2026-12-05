@@ -178,6 +178,7 @@ impl Store {
         // who is bound to a worktree it fenced.
         crate::worktree_cleanup::admit(&workspace.cwd)?;
         let mut thread = self.new_thread(&id, &title, &workspace)?;
+        thread.flags = crate::modules::inherited_thread_flags(&source);
         thread.model = source.model.clone();
         thread.effort = source.effort.clone();
         thread.context_window = input.context_window;
@@ -320,7 +321,9 @@ impl Store {
             "INSERT INTO requests VALUES(?1,?2,?3)",
             params![request.id, id, serde_json::to_string(&request)?],
         )?;
+        crate::store::sync_flag_schema_version_for_change(&tx, false, !thread.flags.is_empty())?;
         tx.commit()?;
+        crate::store::record_flagged_thread(&self.host, &thread.id, &thread.flags);
         Ok(json!({"thread":thread,"plan":plan,"requestId":request.id}))
     }
 

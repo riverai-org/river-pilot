@@ -3738,10 +3738,14 @@ pub fn participation(
     if !setting.enabled || leaves_this_machine(thread) || forked_from_published {
         return Participation::NONE;
     }
-    chosen.unwrap_or(Participation {
+    let mut part = chosen.unwrap_or(Participation {
         consume: setting.defaults.consume,
         capture: setting.defaults.capture,
-    })
+    });
+    if crate::modules::is_thread_isolated(thread) {
+        part.capture = false;
+    }
+    part
 }
 
 /// Whether other people read `thread`'s history: a teammate's conversation

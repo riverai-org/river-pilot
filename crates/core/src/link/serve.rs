@@ -498,6 +498,11 @@ impl Calls {
         self.capabilities.lock().iter().any(|c| c == capability)
     }
 
+    /// Thread flags the peer's latest hello advertised support for.
+    pub fn supported_flags(&self) -> std::collections::BTreeSet<String> {
+        crate::link::supported_flags(&self.capabilities.lock())
+    }
+
     /// Records the `INSTANCE` the peer named in its latest hello.
     pub fn set_instance(&self, instance: &str) {
         *self.instance.lock() = instance.to_owned();
@@ -837,6 +842,10 @@ pub struct Inbound {
     /// Whether an incoming peer advertised `link::WINDOWS_PATHS` in its hello
     /// (populated for both bidirectional peers and `one_way_peer` shared links).
     pub peer_supports_windows_paths: bool,
+    /// Whether the peer on this connection advertised `link::THREAD_FLAGS`.
+    pub peer_supports_thread_flags: bool,
+    /// Specific thread flags the peer advertised support for in its hello.
+    pub peer_supported_flags: std::collections::BTreeSet<String>,
     /// Per-session direct frames (e.g. shared-mode `open_url` bound to a sole
     /// isolated `SHARED_CLIENT` session so no broadcast subscriber can receive it).
     pub direct_frames: Mutex<Option<mpsc::UnboundedReceiver<Arc<str>>>>,
@@ -863,6 +872,8 @@ impl Inbound {
             delta_rev: false,
             delta_tool: false,
             peer_supports_windows_paths: true,
+            peer_supports_thread_flags: false,
+            peer_supported_flags: std::collections::BTreeSet::new(),
             direct_frames: Mutex::new(None),
             fallback_event_prefix: None,
             closing: None,
@@ -875,6 +886,8 @@ impl Inbound {
     /// before it is served.
     pub fn peer(host: &str, calls: Arc<Calls>) -> Self {
         let peer_supports_windows_paths = calls.can(crate::link::WINDOWS_PATHS);
+        let peer_supports_thread_flags = calls.can(crate::link::THREAD_FLAGS);
+        let peer_supported_flags = calls.supported_flags();
         Self {
             actor: Actor::Peer(host.to_owned()),
             audience: Audience::Peer,
@@ -888,6 +901,8 @@ impl Inbound {
             delta_rev: false,
             delta_tool: false,
             peer_supports_windows_paths,
+            peer_supports_thread_flags,
+            peer_supported_flags,
             direct_frames: Mutex::new(None),
             fallback_event_prefix: None,
         }
@@ -1316,6 +1331,8 @@ where
                         let parks = inbound.parks;
                         let policy = session::CallPolicy {
                             require_simulator_probe: inbound.require_simulator_probe,
+                            peer_supports_thread_flags: inbound.peer_supports_thread_flags,
+                            peer_supported_flags: inbound.peer_supported_flags.clone(),
                         };
                         let shared_client = inbound.shared_client;
                         match clients.claim(key.clone(), request.name(), parks, &out) {
@@ -1562,8 +1579,12 @@ where
             let selected = move |thread: &str| selected(thread) || shown.shows(&client, thread);
             let mut encoder = Encoder::new(inbound.delta_rev, inbound.delta_tool);
             let audience = inbound.audience;
+            let is_peer = audience == Audience::Peer || matches!(inbound.actor, Actor::Peer(_));
+            let peer_supports_flags = inbound.peer_supports_thread_flags;
+            let peer_supported_flags = inbound.peer_supported_flags.clone();
             let calls = inbound.calls.clone();
             let core = core.clone();
+            let mut flag_filter = PeerFlagFilter::new(core.state.host.clone());
             tokio::spawn(async move {
                 forward_events(events, frames, selected, move |line| {
                     if !wanted(&line, audience)
@@ -1576,6 +1597,11 @@ where
                             .as_ref()
                             .is_none_or(|calls| calls.can(crate::link::FORK_COMPLETION))
                     })?;
+                    let line = if is_peer {
+                        flag_filter.filter(line, peer_supports_flags, &peer_supported_flags)?
+                    } else {
+                        line
+                    };
                     let line = if audience == Audience::Peer {
                         strip_shared_warps(line)
                     } else {
@@ -1656,6 +1682,8 @@ where
                         let parks = inbound.parks;
                         let policy = session::CallPolicy {
                             require_simulator_probe: inbound.require_simulator_probe,
+                            peer_supports_thread_flags: inbound.peer_supports_thread_flags,
+                            peer_supported_flags: inbound.peer_supported_flags.clone(),
                         };
                         let shared_client = inbound.shared_client;
                         let runtime = core.runtime();
@@ -1851,7 +1879,7 @@ fn lane_kind(line: &str) -> String {
 /// A reply at least this long is logged with what was asked.
 const LARGE_REPLY: usize = 1024 * 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AnswerPolicy {
     parks: bool,
     policy: session::CallPolicy,
@@ -2505,6 +2533,180 @@ impl Outbox {
         self.epochs.clear();
         self.queue.push_back(Queued::Line(resync_line()));
         self.catching_up_until = Some(Instant::now() + CATCH_UP);
+    }
+}
+
+/// Stateful per-connection filter that withholds broadcast frames belonging to
+/// threads carrying flags unsupported by a peer connection, and emits a
+/// non-tombstone `threadDeleted` event once when a thread transitions to an
+/// unsupported flag so previously replicated copies are purged immediately.
+pub struct PeerFlagFilter {
+    host: String,
+    emitted_delete: std::collections::HashSet<String>,
+}
+
+impl PeerFlagFilter {
+    pub fn new(host: String) -> Self {
+        Self {
+            host,
+            emitted_delete: std::collections::HashSet::new(),
+        }
+    }
+
+    pub fn filter(
+        &mut self,
+        line: Arc<str>,
+        peer_supports_flags: bool,
+        peer_supported_flags: &std::collections::BTreeSet<String>,
+    ) -> Option<Arc<str>> {
+        if !crate::store::host_has_flagged_threads(&self.host) && !line.contains(r#""flags":"#) {
+            return Some(line);
+        }
+        let Ok(frame) = serde_json::from_str::<Frame>(&line) else {
+            return Some(line);
+        };
+        let allowed_flags = |flags: &std::collections::BTreeSet<String>| {
+            flags.is_empty()
+                || (peer_supports_flags
+                    && crate::link::peer_allows_flags(peer_supported_flags, flags))
+        };
+        let thread_allowed = |thread_id: &str, embedded_flags: Option<&Value>| {
+            if let Some(flags_val) = embedded_flags
+                && let Some(arr) = flags_val.as_array()
+            {
+                let flags: std::collections::BTreeSet<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                if !allowed_flags(&flags) {
+                    return false;
+                }
+            }
+            if let Some(cached) = crate::store::cached_thread_flags(&self.host, thread_id)
+                && !allowed_flags(&cached)
+            {
+                return false;
+            }
+            true
+        };
+        match frame {
+            Frame::Platform(PlatformFrame::Notification {
+                target: Some(ref target),
+                ..
+            }) => {
+                if !thread_allowed(&target.thread_id, None) {
+                    return None;
+                }
+                Some(line)
+            }
+            Frame::Platform(_) => Some(line),
+            Frame::Event {
+                event,
+                mut payload,
+                from,
+            } => match event.as_str() {
+                "river-pilot-event" => {
+                    let Some(thread_id) = payload["threadId"].as_str().map(str::to_owned) else {
+                        return Some(line);
+                    };
+                    let embedded_flags =
+                        payload.get("thread").and_then(|thread| thread.get("flags"));
+                    if !thread_allowed(&thread_id, embedded_flags) {
+                        let is_thread_update = payload["kind"] == "thread"
+                            || payload
+                                .get("thread")
+                                .is_some_and(|thread| !thread.is_null());
+                        if is_thread_update && self.emitted_delete.insert(thread_id.clone()) {
+                            let purge = Frame::Event {
+                                event,
+                                payload: serde_json::json!({
+                                    "kind": "threadDeleted",
+                                    "threadId": thread_id,
+                                }),
+                                from,
+                            };
+                            return serde_json::to_string(&purge).ok().map(Into::into);
+                        }
+                        return None;
+                    }
+                    if payload["kind"] == "thread"
+                        || payload
+                            .get("thread")
+                            .is_some_and(|thread| !thread.is_null())
+                    {
+                        self.emitted_delete.remove(&thread_id);
+                    }
+                    if let Some(outstanding) = payload["outstandingRequests"].as_array_mut() {
+                        let before = outstanding.len();
+                        outstanding.retain(|req| {
+                            req["threadId"]
+                                .as_str()
+                                .is_none_or(|id| thread_allowed(id, None))
+                                && req["callerId"]
+                                    .as_str()
+                                    .is_none_or(|id| thread_allowed(id, None))
+                        });
+                        if outstanding.len() != before {
+                            let rewritten = Frame::Event {
+                                event,
+                                payload,
+                                from,
+                            };
+                            return serde_json::to_string(&rewritten).ok().map(Into::into);
+                        }
+                    }
+                    Some(line)
+                }
+                "river-pilot-needs-human" => {
+                    let Some(entries) = payload.as_array_mut() else {
+                        return Some(line);
+                    };
+                    let before = entries.len();
+                    entries.retain(|entry| {
+                        entry["threadId"]
+                            .as_str()
+                            .is_none_or(|id| thread_allowed(id, None))
+                    });
+                    if entries.len() == before {
+                        return Some(line);
+                    }
+                    serde_json::to_string(&Frame::Event {
+                        event,
+                        payload,
+                        from,
+                    })
+                    .ok()
+                    .map(Into::into)
+                }
+                "river-pilot-repo-urls" | "river-pilot-activity" => {
+                    let Some(map) = payload.as_object_mut() else {
+                        return Some(line);
+                    };
+                    let before = map.len();
+                    map.retain(|id, _| thread_allowed(id, None));
+                    if map.len() == before {
+                        return Some(line);
+                    }
+                    serde_json::to_string(&Frame::Event {
+                        event,
+                        payload,
+                        from,
+                    })
+                    .ok()
+                    .map(Into::into)
+                }
+                "river-pilot-open-document" => {
+                    if let Some(thread_id) = payload.as_str()
+                        && !thread_allowed(thread_id, None)
+                    {
+                        return None;
+                    }
+                    Some(line)
+                }
+                _ => Some(line),
+            },
+            Frame::Call(_) | Frame::Reply { .. } => Some(line),
+        }
     }
 }
 

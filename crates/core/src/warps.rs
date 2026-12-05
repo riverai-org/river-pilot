@@ -534,7 +534,7 @@ impl Store {
             .is_some())
     }
 
-    fn members_of(&self, warps: &[&str]) -> Result<Vec<Thread>> {
+    pub(crate) fn members_of(&self, warps: &[&str]) -> Result<Vec<Thread>> {
         Ok(self
             .threads()?
             .into_iter()
@@ -852,11 +852,30 @@ pub fn sibling(store: &Store, caller: &str, id: &str) -> Result<Thread> {
     Ok(thread)
 }
 
+pub(crate) fn union_local_flags(
+    store: &Store,
+    ids: &[&str],
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut flags = std::collections::BTreeSet::new();
+    for id in ids {
+        if let Some(thread) = store.find_thread(id)? {
+            flags.extend(thread.flags.iter().cloned());
+            flags.extend(crate::modules::inherited_thread_flags(&thread));
+        }
+    }
+    Ok(flags)
+}
+
 /// The host that must run `op` because it acts on a thread owned there,
 /// with the input to send it: a spawn onto a named host, or a send,
 /// finish, or assign aimed at a replica. The host in a spawn is rewritten
 /// to the owner's id so the owner creates the thread itself.
-fn foreign_target(core: &Core, op: &WarpOp, mut input: Value) -> Result<Option<(String, Value)>> {
+fn foreign_target(
+    core: &Core,
+    caller: &str,
+    op: &WarpOp,
+    mut input: Value,
+) -> Result<Option<(String, Value)>> {
     let own = core.state.host.clone();
     Ok(match op {
         WarpOp::Spawn {
@@ -866,6 +885,26 @@ fn foreign_target(core: &Core, op: &WarpOp, mut input: Value) -> Result<Option<(
                 return Ok(None);
             }
             let peer = linked_host(core, host)?;
+            let (caller_flags, inherited_set) = {
+                let store = core.state.store.lock();
+                match store.find_thread(caller)? {
+                    Some(parent) => {
+                        let inherited = crate::modules::inherited_thread_flags(&parent);
+                        let mut required = parent.flags.clone();
+                        required.extend(inherited.iter().cloned());
+                        (required, inherited)
+                    }
+                    None => Default::default(),
+                }
+            };
+            crate::handoff::require_peer_supports_flags(&peer, &caller_flags)?;
+            if !caller_flags.is_empty() {
+                input["requiredFlags"] = json!(caller_flags);
+            }
+            if !inherited_set.is_empty() {
+                let inherited: Vec<String> = inherited_set.into_iter().collect();
+                input["inheritedFlags"] = json!(inherited);
+            }
             input["host"] = json!(peer.host);
             Some((peer.host.clone(), input))
         }
@@ -884,14 +923,36 @@ fn foreign_target(core: &Core, op: &WarpOp, mut input: Value) -> Result<Option<(
         | WarpOp::Finish { thread }
         | WarpOp::Acknowledge { thread, .. }
         | WarpOp::Act { thread, .. } => match crate::peers::owner(core, thread) {
-            crate::peers::Owner::Peer(host) => Some((host, input)),
+            crate::peers::Owner::Peer(host) => {
+                let required = {
+                    let store = core.state.store.lock();
+                    union_local_flags(&store, &[caller, thread.as_str()])?
+                };
+                if !required.is_empty() {
+                    let peer = linked_host(core, &host)?;
+                    crate::handoff::require_peer_supports_flags(&peer, &required)?;
+                    input["requiredFlags"] = json!(required);
+                }
+                Some((host, input))
+            }
             _ => None,
         },
         WarpOp::Assign {
             thread: Some(thread),
             ..
         } => match crate::peers::owner(core, thread) {
-            crate::peers::Owner::Peer(host) => Some((host, input)),
+            crate::peers::Owner::Peer(host) => {
+                let required = {
+                    let store = core.state.store.lock();
+                    union_local_flags(&store, &[caller, thread.as_str()])?
+                };
+                if !required.is_empty() {
+                    let peer = linked_host(core, &host)?;
+                    crate::handoff::require_peer_supports_flags(&peer, &required)?;
+                    input["requiredFlags"] = json!(required);
+                }
+                Some((host, input))
+            }
             _ => None,
         },
         _ => None,
@@ -918,6 +979,16 @@ async fn assign_and_raise(
     } else {
         Some(linked_host(core, host)?).filter(|peer| peer.host != own)
     };
+    let raise_required = if let Some(ref peer) = target {
+        let required = {
+            let store = core.state.store.lock();
+            union_local_flags(&store, &[caller, id])?
+        };
+        crate::handoff::require_peer_supports_flags(peer, &required)?;
+        required
+    } else {
+        std::collections::BTreeSet::new()
+    };
     let assigned = Box::pin(execute(
         core,
         caller,
@@ -926,13 +997,16 @@ async fn assign_and_raise(
     .await?;
     match target {
         Some(peer) => {
-            peer.call(crate::session::Request::Act {
-                action: crate::action::Action::MoveThread {
-                    id: id.to_owned(),
-                    position: 0,
-                    warp,
+            peer.call_requiring_flags(
+                crate::session::Request::Act {
+                    action: crate::action::Action::MoveThread {
+                        id: id.to_owned(),
+                        position: 0,
+                        warp,
+                    },
                 },
-            })
+                raise_required,
+            )
             .await
             .with_context(|| format!("raising the warp in {}'s sidebar", peer.name))?;
         }
@@ -1054,7 +1128,12 @@ async fn act(
                 _ => None,
             };
             if let Some(peer) = elsewhere {
-                peer.call(crate::session::Request::Act { action: parsed })
+                let required = {
+                    let store = core.state.store.lock();
+                    union_local_flags(&store, &[caller, target])?
+                };
+                crate::handoff::require_peer_supports_flags(&peer, &required)?;
+                peer.call_requiring_flags(crate::session::Request::Act { action: parsed }, required)
                     .await
                     .with_context(|| format!("{name} in {}'s sidebar", peer.name))?
             } else {
@@ -1181,6 +1260,202 @@ pub fn emit_thread(core: &Core, thread: &Thread) -> Result<()> {
     emit_threads(core, &threads)
 }
 
+pub async fn execute_for_peer(
+    core: &Core,
+    actor: &crate::action::Actor,
+    policy: &crate::session::CallPolicy,
+    caller: &str,
+    input: Value,
+) -> Result<Value> {
+    let op: WarpOp = serde_json::from_value(input.clone()).context("Invalid warp request")?;
+    let own_host = core.state.host.clone();
+    // Never forward a peer's `Request::Warp` transitively to a third host.
+    match &op {
+        WarpOp::Assign {
+            top: true,
+            host: Some(host),
+            ..
+        } if !host.trim().is_empty() && *host != own_host => {
+            bail!(
+                "{} may not forward warp assign to another linked host ({host})",
+                actor.describe()
+            );
+        }
+        WarpOp::Spawn {
+            host: Some(host), ..
+        } if !host.trim().is_empty() && *host != own_host => {
+            bail!(
+                "{} may not forward warp spawn to another linked host ({host})",
+                actor.describe()
+            );
+        }
+        WarpOp::Act {
+            action,
+            host: Some(host),
+            ..
+        } if !host.trim().is_empty()
+            && *host != own_host
+            && action["action"]
+                .as_str()
+                .is_some_and(|name| DISPLAY_ACTIONS.contains(&name)) =>
+        {
+            bail!(
+                "{} may not forward warp act to another linked host ({host})",
+                actor.describe()
+            );
+        }
+        _ => {}
+    }
+
+    let flag_seq_before = crate::store::current_flag_enable_seq();
+    let mut tracked_ids: Vec<String> = vec![caller.to_owned()];
+    {
+        let reader = core.state.reader.lock();
+        let _snapshot = reader
+            .conn
+            .is_autocommit()
+            .then(|| reader.conn.unchecked_transaction())
+            .transpose()?;
+        if let Some(caller_thread) = reader.find_thread(caller)? {
+            policy.require_thread_flags(actor, &caller_thread.flags)?;
+        }
+        for field in [&input["inheritedFlags"], &input["requiredFlags"]] {
+            if let Some(arr) = field.as_array() {
+                let flags: std::collections::BTreeSet<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                policy.require_thread_flags(actor, &flags)?;
+            }
+        }
+        match &op {
+            WarpOp::List | WarpOp::Create { .. } | WarpOp::Spawn { .. } => {}
+            WarpOp::Dissolve { warp } => {
+                let resolved = reader.resolve_warp(warp)?;
+                for member in reader.members_of(&[resolved.id.as_str()])? {
+                    policy.require_thread_flags(actor, &member.flags)?;
+                    tracked_ids.push(member.id);
+                }
+            }
+            WarpOp::Assign { thread, .. } => {
+                let id = thread.as_deref().unwrap_or(caller);
+                let target = reader.thread(id)?;
+                anyhow::ensure!(
+                    reader.owns(&target),
+                    "Thread {id} is not owned by this host"
+                );
+                policy.require_thread_flags(actor, &target.flags)?;
+                tracked_ids.push(id.to_owned());
+                for fam_id in reader.family(id)? {
+                    if let Some(member) = reader.find_thread(&fam_id)? {
+                        policy.require_thread_flags(actor, &member.flags)?;
+                    }
+                    tracked_ids.push(fam_id);
+                }
+            }
+            WarpOp::Act { thread, action, .. } => {
+                let target = reader.thread(thread)?;
+                let act_name = action["action"].as_str().unwrap_or_default();
+                if !DISPLAY_ACTIONS.contains(&act_name) {
+                    anyhow::ensure!(
+                        reader.owns(&target),
+                        "Thread {thread} is not owned by this host"
+                    );
+                }
+                policy.require_thread_flags(actor, &target.flags)?;
+                tracked_ids.push(thread.clone());
+                if act_name == "move_warp"
+                    && let Some(wid) = action["warp"].as_str()
+                {
+                    for member in reader.members_of(&[wid])? {
+                        policy.require_thread_flags(actor, &member.flags)?;
+                        tracked_ids.push(member.id);
+                    }
+                }
+            }
+            WarpOp::Finish { thread }
+            | WarpOp::Acknowledge { thread, .. }
+            | WarpOp::Send { thread, .. } => {
+                let target = reader.thread(thread)?;
+                anyhow::ensure!(
+                    reader.owns(&target),
+                    "Thread {thread} is not owned by this host"
+                );
+                policy.require_thread_flags(actor, &target.flags)?;
+                tracked_ids.push(thread.clone());
+            }
+            WarpOp::Report { thread } => {
+                let own = reader.thread(caller)?;
+                anyhow::ensure!(
+                    reader.owns(&own),
+                    "Thread {caller} is not owned by this host"
+                );
+                policy.require_thread_flags(actor, &own.flags)?;
+                if let Some(target_id) = thread.as_deref() {
+                    if let Some(target) = reader.find_thread(target_id)? {
+                        policy.require_thread_flags(actor, &target.flags)?;
+                    }
+                    tracked_ids.push(target_id.to_owned());
+                }
+            }
+            WarpOp::Wait { threads, .. } => {
+                for id in threads {
+                    let target = reader.thread(id)?;
+                    anyhow::ensure!(
+                        reader.owns(&target),
+                        "Thread {id} is not owned by this host"
+                    );
+                    policy.require_thread_flags(actor, &target.flags)?;
+                    tracked_ids.push(id.clone());
+                }
+            }
+        }
+    }
+
+    let is_list = matches!(op, WarpOp::List);
+    let check_root_id = matches!(
+        op,
+        WarpOp::Assign { .. }
+            | WarpOp::Spawn { .. }
+            | WarpOp::Act { .. }
+            | WarpOp::Finish { .. }
+            | WarpOp::Acknowledge { .. }
+    );
+    let mut reply = Box::pin(execute(core, caller, input)).await?;
+    let non_owned = crate::session::sanitize_peer_thread_reply(
+        core,
+        actor,
+        policy,
+        flag_seq_before,
+        &tracked_ids,
+        check_root_id,
+        &mut reply,
+    )?;
+
+    if is_list {
+        if let Some(unwarped) = reply["unwarped"].as_array_mut() {
+            unwarped.retain(|entry| {
+                entry["id"]
+                    .as_str()
+                    .is_none_or(|id| !non_owned.contains(id))
+            });
+        }
+        if let Some(warps) = reply["warps"].as_array_mut() {
+            for warp in warps {
+                if let Some(members) = warp["threads"].as_array_mut() {
+                    members.retain(|entry| {
+                        entry["id"]
+                            .as_str()
+                            .is_none_or(|id| !non_owned.contains(id))
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(reply)
+}
+
 pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
     let op: WarpOp = serde_json::from_value(input.clone()).context("Invalid warp request")?;
     if let WarpOp::Assign {
@@ -1194,7 +1469,7 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
         let id = thread.as_deref().unwrap_or(caller);
         return assign_and_raise(core, caller, id, warp.as_deref(), host).await;
     }
-    if let Some((host, input)) = foreign_target(core, &op, input)? {
+    if let Some((host, input)) = foreign_target(core, caller, &op, input.clone())? {
         return crate::peers::forward(
             core,
             &host,
@@ -1205,6 +1480,7 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
         )
         .await;
     }
+    let forwarded_inherited_flags = input.get("inheritedFlags").cloned();
     let state = &core.state;
     match op {
         WarpOp::List => {
@@ -1395,18 +1671,22 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
                 }
                 (None, None) => parent.effort,
             };
+            let mut create_input = json!({
+                "title": title,
+                "cwd": cwd,
+                "model": model,
+                "effort": effort,
+                "contextWindow": context_window,
+                "creator": caller,
+            });
+            if let Some(inherited) = forwarded_inherited_flags {
+                create_input["inheritedFlags"] = inherited;
+            }
             Box::pin(crate::workflow::execute(
                 core,
                 &id,
                 "create",
-                json!({
-                    "title": title,
-                    "cwd": cwd,
-                    "model": model,
-                    "effort": effort,
-                    "contextWindow": context_window,
-                    "creator": caller,
-                }),
+                create_input,
                 false,
             ))
             .await?;
@@ -1703,7 +1983,10 @@ mod tests {
                 "host": blank,
             });
             let op: WarpOp = serde_json::from_value(input.clone())?;
-            assert!(foreign_target(&core, &op, input)?.is_none(), "{blank:?}");
+            assert!(
+                foreign_target(&core, "caller", &op, input)?.is_none(),
+                "{blank:?}"
+            );
         }
         Ok(())
     }

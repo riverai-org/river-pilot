@@ -97,6 +97,9 @@
     "set_delegate": [
       "action.id"
     ],
+    "set_flag": [
+      "action.id"
+    ],
     "set_hold": [
       "action.id"
     ],

@@ -40,6 +40,18 @@ fn migration_recovery_marker(paths: &Paths) -> PathBuf {
 }
 
 fn migration_progress_candidates(paths: &Paths) -> Vec<PathBuf> {
+    migration_progress_candidates_with_env(
+        paths,
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+    )
+}
+
+fn migration_progress_candidates_with_env(
+    paths: &Paths,
+    env_home: Option<&OsStr>,
+    xdg_state_home: Option<&OsStr>,
+) -> Vec<PathBuf> {
     let slug = crate::flavor::current().slug;
     let mut candidates = Vec::new();
     if let Some(parent) = paths.root.parent() {
@@ -53,10 +65,9 @@ fn migration_progress_candidates(paths: &Paths) -> Vec<PathBuf> {
     if !candidates.contains(&canonical) {
         candidates.push(canonical);
     }
-    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+    if let Some(xdg) = xdg_state_home.filter(|v| !v.is_empty()) {
         let xdg_dir = PathBuf::from(xdg);
-        let env_home_matches =
-            std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == paths.home.as_path());
+        let env_home_matches = env_home.is_some_and(|h| Path::new(h) == paths.home.as_path());
         if env_home_matches || xdg_dir.starts_with(&paths.home) {
             let xdg_path = xdg_dir.join(slug).join(MIGRATION_PROGRESS_FILE);
             if !candidates.contains(&xdg_path) {
@@ -79,16 +90,35 @@ fn progress_file_needs_recovery(path: &Path) -> bool {
         .is_some_and(|phase| phase == NEEDS_RECOVERY_PHASE)
 }
 
-fn migration_recovery_pending(paths: &Paths) -> bool {
-    let marker_present = match fs_err::symlink_metadata(migration_recovery_marker(paths)) {
+fn migration_recovery_blockers(paths: &Paths) -> Vec<PathBuf> {
+    let mut blockers = Vec::new();
+    let marker = migration_recovery_marker(paths);
+    let marker_present = match fs_err::symlink_metadata(&marker) {
         Ok(_) => true,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(_) => true,
     };
-    marker_present
-        || migration_progress_candidates(paths)
-            .iter()
-            .any(|path| progress_file_needs_recovery(path))
+    if marker_present {
+        blockers.push(marker);
+    }
+    for path in migration_progress_candidates(paths) {
+        if progress_file_needs_recovery(&path) {
+            blockers.push(path);
+        }
+    }
+    blockers
+}
+
+fn format_recovery_blockers(blockers: &[PathBuf]) -> String {
+    blockers
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn migration_recovery_pending(paths: &Paths) -> bool {
+    !migration_recovery_blockers(paths).is_empty()
 }
 /// How long an upgrade waits for a moment no agent turn runs on the daemon
 /// before it restarts the daemon under them anyway, once `COOLDOWN` allows.
@@ -284,17 +314,15 @@ struct HeldDrain(river_pilot_process::Owned);
 
 pub fn install(paths: &Paths, host: &dyn Host, channel: Channel) -> Result<Build> {
     let locked = Locked::require(paths, LOCK_WAIT)?;
-    if migration_recovery_pending(paths) {
-        let marker = migration_recovery_marker(paths);
+    let blockers = migration_recovery_blockers(paths);
+    if !blockers.is_empty() {
+        let paths_list = format_recovery_blockers(&blockers);
         warn!(
-            marker = %marker.display(),
+            blockers = %paths_list,
             reason = PAUSED_MIGRATION_RECOVERY,
             "skipping river-pilot-daemon install while migration recovery is pending"
         );
-        bail!(
-            "{PAUSED_MIGRATION_RECOVERY}; remove {} once recovery is complete",
-            marker.display()
-        );
+        bail!("{PAUSED_MIGRATION_RECOVERY}; remove {paths_list} once recovery is complete");
     }
     let mut state = locked.load()?;
     state.channel = Some(channel);
@@ -375,9 +403,11 @@ fn heal_once(paths: &Paths, host: &dyn Host, deadline: Instant, units: Units) ->
         info!("another installer operation is running");
         return Ok(Healed::Done);
     };
-    if migration_recovery_pending(paths) {
+    let blockers = migration_recovery_blockers(paths);
+    if !blockers.is_empty() {
+        let paths_list = format_recovery_blockers(&blockers);
         warn!(
-            marker = %migration_recovery_marker(paths).display(),
+            blockers = %paths_list,
             reason = PAUSED_MIGRATION_RECOVERY,
             "skipping river-pilot-daemon heal while migration recovery is pending"
         );
@@ -487,17 +517,15 @@ pub fn stage(
     signature: &str,
 ) -> Result<Staged> {
     let locked = Locked::require(paths, LOCK_WAIT)?;
-    if migration_recovery_pending(paths) {
-        let marker = migration_recovery_marker(paths);
+    let blockers = migration_recovery_blockers(paths);
+    if !blockers.is_empty() {
+        let paths_list = format_recovery_blockers(&blockers);
         warn!(
-            marker = %marker.display(),
+            blockers = %paths_list,
             reason = PAUSED_MIGRATION_RECOVERY,
             "skipping river-pilot-daemon stage while migration recovery is pending"
         );
-        bail!(
-            "{PAUSED_MIGRATION_RECOVERY}; remove {} once recovery is complete",
-            marker.display()
-        );
+        bail!("{PAUSED_MIGRATION_RECOVERY}; remove {paths_list} once recovery is complete");
     }
     let state = &mut locked.load()?;
     let verify = || host.verify(archive, signature);
@@ -1204,18 +1232,16 @@ fn update(
     force: bool,
     progress: &mut dyn FnMut(u64),
 ) -> Result<()> {
-    if migration_recovery_pending(paths) {
-        let marker = migration_recovery_marker(paths);
+    let blockers = migration_recovery_blockers(paths);
+    if !blockers.is_empty() {
+        let paths_list = format_recovery_blockers(&blockers);
         warn!(
-            marker = %marker.display(),
+            blockers = %paths_list,
             reason = PAUSED_MIGRATION_RECOVERY,
             "skipping river-pilot-daemon update while migration recovery is pending"
         );
         if force {
-            bail!(
-                "{PAUSED_MIGRATION_RECOVERY}; remove {} once recovery is complete",
-                marker.display()
-            );
+            bail!("{PAUSED_MIGRATION_RECOVERY}; remove {paths_list} once recovery is complete");
         }
         return Ok(());
     }
@@ -2134,7 +2160,7 @@ mod tests {
 
     #[test]
     fn migration_recovery_marker_pauses_heal_stage_update_and_reports_status() {
-        let (_root, paths, fake) = setup("261002-bbbbbbbb", RUNS);
+        let (root, paths, fake) = setup("261002-bbbbbbbb", RUNS);
         install(&paths, &fake, Channel::Release).unwrap();
         let initial_status = status(&paths, &fake).unwrap();
         assert_eq!(initial_status["paused"], false);
@@ -2214,7 +2240,16 @@ mod tests {
         );
         let stage_status_err =
             stage(&paths, &fake, &build("261003-cccccccc"), &[], "sig").unwrap_err();
-        assert!(format!("{stage_status_err:#}").contains(PAUSED_MIGRATION_RECOVERY));
+        let stage_status_msg = format!("{stage_status_err:#}");
+        assert!(stage_status_msg.contains(PAUSED_MIGRATION_RECOVERY));
+        assert!(
+            stage_status_msg.contains(&progress.display().to_string()),
+            "error must name active migration-progress.json blocker: {stage_status_msg}"
+        );
+        assert!(
+            !stage_status_msg.contains(MIGRATION_RECOVERY_MARKER),
+            "error must not point at nonexistent marker when only progress file blocks: {stage_status_msg}"
+        );
 
         // Non-recovery progress phase does not keep heal paused once marker is gone.
         fs_err::write(
@@ -2225,10 +2260,28 @@ mod tests {
         let non_recovery_status = status(&paths, &fake).unwrap();
         assert_eq!(non_recovery_status["paused"], false);
 
-        // Canonical `$HOME/.local/state/<slug>/migration-progress.json` with
-        // `needs_recovery` also pauses heal independently of `paths.root.parent()`.
+        // Unreadable `migration-progress.json` (e.g., obstructed by a directory) fails closed.
         fs_err::remove_file(&progress).unwrap();
-        let canonical_progress = paths
+        fs_err::create_dir_all(&progress).unwrap();
+        assert_eq!(status(&paths, &fake).unwrap()["paused"], true);
+        let unreadable_err =
+            stage(&paths, &fake, &build("261003-cccccccc"), &[], "sig").unwrap_err();
+        assert!(format!("{unreadable_err:#}").contains(&progress.display().to_string()));
+        fs_err::remove_dir(&progress).unwrap();
+
+        // Canonical `$HOME/.local/state/<slug>/migration-progress.json` pauses heal
+        // independently when `paths.root.parent()` sits elsewhere (e.g., custom XDG state dir).
+        let mut custom_paths = paths.clone();
+        custom_paths.root = root.path().join("custom-xdg-state/installer");
+        fs_err::create_dir_all(&custom_paths.root).unwrap();
+        assert_ne!(
+            custom_paths.root.parent().unwrap(),
+            paths
+                .home
+                .join(".local/state")
+                .join(crate::flavor::current().slug)
+        );
+        let canonical_progress = custom_paths
             .home
             .join(".local/state")
             .join(crate::flavor::current().slug)
@@ -2239,11 +2292,55 @@ mod tests {
             r#"{"version":1,"phase":"needs_recovery","detail":"canonical state dir"}"#,
         )
         .unwrap();
-        assert_eq!(status(&paths, &fake).unwrap()["paused"], true);
-        heal(&paths, &fake).unwrap();
+        assert_eq!(status(&custom_paths, &fake).unwrap()["paused"], true);
+        let canonical_err =
+            stage(&custom_paths, &fake, &build("261003-cccccccc"), &[], "sig").unwrap_err();
+        assert!(format!("{canonical_err:#}").contains(&canonical_progress.display().to_string()));
+        heal(&custom_paths, &fake).unwrap();
         assert_eq!(
             (fake.fetches.get(), fake.ensures.get(), fake.restarts.get()),
             (1, 1, 1)
+        );
+
+        // Scoped `XDG_STATE_HOME`: included when inside `paths.home` or matching `HOME`,
+        // ignored when pointing at an unrelated host directory.
+        let scoped_xdg = custom_paths.home.join("xdg-state");
+        let outside_xdg = root.path().join("outside-xdg-state");
+        let scoped_candidates = migration_progress_candidates_with_env(
+            &custom_paths,
+            Some(OsStr::new("/unrelated-home")),
+            Some(scoped_xdg.as_os_str()),
+        );
+        assert!(
+            scoped_candidates.contains(
+                &scoped_xdg
+                    .join(crate::flavor::current().slug)
+                    .join(MIGRATION_PROGRESS_FILE)
+            )
+        );
+        let outside_candidates = migration_progress_candidates_with_env(
+            &custom_paths,
+            Some(OsStr::new("/unrelated-home")),
+            Some(outside_xdg.as_os_str()),
+        );
+        assert!(
+            !outside_candidates.contains(
+                &outside_xdg
+                    .join(crate::flavor::current().slug)
+                    .join(MIGRATION_PROGRESS_FILE)
+            )
+        );
+        let env_home_candidates = migration_progress_candidates_with_env(
+            &custom_paths,
+            Some(custom_paths.home.as_os_str()),
+            Some(outside_xdg.as_os_str()),
+        );
+        assert!(
+            env_home_candidates.contains(
+                &outside_xdg
+                    .join(crate::flavor::current().slug)
+                    .join(MIGRATION_PROGRESS_FILE)
+            )
         );
 
         // Both marker and `needs_recovery` status cleared after recovery -> heal resumes!

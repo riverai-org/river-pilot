@@ -902,6 +902,145 @@ async fn a_daemon_stopping_tells_phones_to_come_back_at_once() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_endpoint_iroh_ended_is_replaced_and_its_phone_comes_back() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let live = live().await?;
+    let ada = Arc::new(Phone::new()?);
+    live.register(&ada, "Ada's iPhone")?;
+    let (_wss, welcome) = live.old(&ada).await?;
+    let address = offered(&welcome)?;
+    let ada_app = app(&ada)?;
+    let (session, _) = welcomed(&ada_app, address.clone()).await?;
+    let EndpointState::Ready { id, port, .. } = crate::phone_endpoint::state() else {
+        bail!("the endpoint is not ready");
+    };
+
+    // The replacement's start says the lost endpoint was noticed: until
+    // then the state still reads ready.
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let go = Arc::new(tokio::sync::Notify::new());
+    *crate::phone_endpoint::START_GATE.lock() = Some((reached.clone(), go.clone()));
+    crate::phone_endpoint::end_underneath().await?;
+    ended(&session).await?;
+    timeout(WAIT, reached.notified())
+        .await
+        .context("no replacement was started")?;
+    assert_eq!(crate::phone_endpoint::state(), EndpointState::Starting);
+    go.notify_one();
+    // The same key on the same port: the phone dials what it dialled before.
+    wait_until(|| {
+        matches!(
+            crate::phone_endpoint::state(),
+            EndpointState::Ready { id: ref now, port: at, .. } if *now == id && at == port
+        )
+    })
+    .await?;
+    let (session, _) = welcomed(&ada_app, address).await?;
+    let answer = answered_on_iroh(&session, live.call(1)).await?;
+    assert!(answer["result"]["threads"].is_array(), "{answer}");
+    assert!(live.row(&ada)?.is_some(), "nobody is unpaired");
+    ada_app.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_that_cannot_bind_its_port_is_tried_again_until_it_can() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let live = live().await?;
+    let EndpointState::Ready { id, port, .. } = crate::phone_endpoint::state() else {
+        bail!("the endpoint is not ready");
+    };
+    // Hold the replacement's start until its port is taken: the lost
+    // endpoint has let go of it by then.
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let go = Arc::new(tokio::sync::Notify::new());
+    *crate::phone_endpoint::START_GATE.lock() = Some((reached.clone(), go.clone()));
+    crate::phone_endpoint::end_underneath().await?;
+    timeout(WAIT, reached.notified())
+        .await
+        .context("no replacement was started")?;
+    let taken = std::net::UdpSocket::bind(("127.0.0.1", port))?;
+    go.notify_one();
+    wait_until(|| {
+        matches!(
+            crate::phone_endpoint::state(),
+            EndpointState::Failed {
+                port_in_use: true,
+                ..
+            }
+        )
+    })
+    .await?;
+
+    drop(taken);
+    wait_until(|| {
+        matches!(
+            crate::phone_endpoint::state(),
+            EndpointState::Ready { id: ref now, port: at, .. } if *now == id && at == port
+        )
+    })
+    .await?;
+    drop(live);
+    Ok(())
+}
+
+/// A host link's probe tells the supervisor its needs changed and leaves
+/// the settings' revision as it was: the start it causes fails like the one
+/// before, and the next is still tried on the timer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_while_a_replacement_cannot_bind_leaves_it_tried_again() -> Result<()> {
+    let _guard = crate::phones::lock_for_test().await;
+    let live = live().await?;
+    let EndpointState::Ready { id, port, .. } = crate::phone_endpoint::state() else {
+        bail!("the endpoint is not ready");
+    };
+    let failed_on_its_port = || {
+        matches!(
+            crate::phone_endpoint::state(),
+            EndpointState::Failed {
+                port_in_use: true,
+                ..
+            }
+        )
+    };
+    let hold_next_start = || {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let go = Arc::new(tokio::sync::Notify::new());
+        *crate::phone_endpoint::START_GATE.lock() = Some((reached.clone(), go.clone()));
+        (reached, go)
+    };
+    let (reached, go) = hold_next_start();
+    crate::phone_endpoint::end_underneath().await?;
+    timeout(WAIT, reached.notified())
+        .await
+        .context("no replacement was started")?;
+    let taken = std::net::UdpSocket::bind(("127.0.0.1", port))?;
+    go.notify_one();
+    wait_until(failed_on_its_port).await?;
+
+    // The probe's lease comes and goes while the supervisor waits to try
+    // again; the start that follows it still finds the port taken.
+    let (reached, go) = hold_next_start();
+    drop(crate::phone_endpoint::acquire_probe_lease(&live.core));
+    timeout(WAIT, reached.notified())
+        .await
+        .context("nothing was started after the probe")?;
+    go.notify_one();
+    wait_until(failed_on_its_port).await?;
+
+    drop(taken);
+    wait_until(|| {
+        matches!(
+            crate::phone_endpoint::state(),
+            EndpointState::Ready { id: ref now, port: at, .. } if *now == id && at == port
+        )
+    })
+    .await?;
+    drop(live);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_new_lookup_reaches_connected_phones_before_the_endpoint_restarts() -> Result<()> {
     let _guard = crate::phones::lock_for_test().await;
     let live = live().await?;

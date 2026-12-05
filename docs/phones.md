@@ -65,6 +65,19 @@ with iroh's reason), and iroh's check of the network, whether UDP reaches
 the internet over IPv4 and IPv6 and the public addresses it saw. Router port
 mapping isn't shown: iroh 1.5 doesn't report it.
 
+An endpoint that iroh ends by itself is replaced. When the machine's network
+interfaces change, such as a container's coming or going, iroh closes each
+UDP socket and binds it again. That bind fails if the address is gone for a
+moment, or while anything else still holds the old socket, as a process the
+daemon is starting does for an instant. With a relay the endpoint carries on
+through it until a later bind works. With relays set to `none` it has
+nothing left to receive on, and iroh shuts it down and never brings it back.
+The daemon notices, logs it, and starts another with the same key on the
+same port; phones dial again and find it. If the port or the address is not
+free yet, Settings says so and the daemon tries again after 250 ms, then at
+twice the wait each time up to 30 seconds, until the endpoint starts or the
+settings change. No other failed start is retried on a timer.
+
 Changing the relays or lookup tells every connected phone the new ones
 first, then restarts the endpoint; phones come back at once. Turning phones
 off closes every phone's connection with 4004, ends any pairing waiting for

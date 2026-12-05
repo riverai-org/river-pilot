@@ -136,6 +136,23 @@ tasks.withType<Test>().configureEach {
 }
 
 /**
+ * cargo for the tasks here, as kit/build.gradle.kts has it. Android Studio on macOS starts Gradle
+ * without the shell's PATH, so without the folder rustup installs cargo in: `path` is PATH with
+ * that folder after the rest, and `executable` is cargo by its full path, since the JVM looks a
+ * command up on its own PATH, not on the one it gives the process.
+ */
+object Cargo {
+    // Read for each build: a Gradle daemon outlives the environment it started in.
+    val path: String
+        get() =
+            listOfNotNull(System.getenv("PATH"), File(System.getenv("CARGO_HOME") ?: "${System.getProperty("user.home")}/.cargo", "bin").path)
+                .joinToString(File.pathSeparator)
+
+    val executable: String
+        get() = path.split(File.pathSeparator).map { File(it, "cargo") }.firstOrNull { it.isFile && it.canExecute() }?.path ?: "cargo"
+}
+
+/**
  * The licenses and notices of the libraries the release APK ships, which it
  * carries as the asset THIRD-PARTY-NOTICES.txt and shows in Settings. This
  * lists each library of the release runtime classpath with its AAR and jars,
@@ -247,6 +264,8 @@ abstract class ThirdPartyNotices : DefaultTask() {
         listing.writeText(JsonOutput.prettyPrint(JsonOutput.toJson(everything)))
         val rust = rustLibrary.orNull?.asFile?.let { listOf("--rust-library", it.absolutePath) }.orEmpty()
         exec.exec {
+            // The script runs cargo for the Rust library's crates.
+            environment("PATH", Cargo.path)
             commandLine(
                 listOf("python3", script.get().asFile.absolutePath, "--app", "android", "--libraries", listing.absolutePath) + rust +
                     output.get().file("THIRD-PARTY-NOTICES.txt").asFile.absolutePath,
@@ -296,11 +315,12 @@ abstract class RustLibraries : DefaultTask() {
         out.deleteRecursively()
         exec.exec {
             workingDir = workspace.get().asFile
+            environment("PATH", Cargo.path)
             // The symbols go: the APK carries the library as it runs. Panics still unwind, as the
             // library's Android DNS setup needs.
             environment("CARGO_PROFILE_${profile.get().uppercase().replace('-', '_')}_STRIP", "symbols")
             commandLine(
-                listOf("cargo", "ndk") + abis.get().flatMap { listOf("-t", it) } +
+                listOf(Cargo.executable, "ndk") + abis.get().flatMap { listOf("-t", it) } +
                     listOf("--platform", platform.get().toString(), "-o", out.absolutePath) +
                     listOf("rustc", "--locked", "--profile", profile.get(), "-p", crate.get(), "--lib", "--crate-type", "cdylib"),
             )

@@ -13,8 +13,8 @@ use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use parking_lot::{Mutex, RwLock};
 use river_pilot_harness::{
-    ChatClient, HttpClient, InteractionsClient, MessagesClient, ResponsesClient, RetryPolicy,
-    SessionAuth, SharedBackoff,
+    ChatClient, HeaderPolicy, HttpClient, InteractionsClient, MessagesClient, Preflight,
+    ResponsesClient, RetryPolicy, SessionAuth, SharedBackoff,
     dialect::Dialect,
     responses::{
         CLIENT_REQUIRED, Completion, EventSink, ModelEntry, Request, RequestError,
@@ -2113,6 +2113,7 @@ impl Route {
 pub struct RoutedClient {
     core: Core,
     window: u64,
+    thread_id: Option<String>,
     notify: bool,
     cached: Mutex<Option<CachedClient>>,
 }
@@ -2121,6 +2122,8 @@ struct CachedClient {
     route: Route,
     retry: RetryPolicy,
     settings: WindowOverride,
+    header_policy: HeaderPolicy,
+    thread_flags: std::collections::BTreeSet<String>,
     raw_session: Option<Arc<dyn SessionAuth>>,
     scope_key: String,
     epoch: u64,
@@ -2141,6 +2144,7 @@ struct ResolvedClient {
     client: Arc<dyn ResponsesClient>,
     route: Route,
     settings: WindowOverride,
+    has_policy: bool,
     backoff: Arc<SharedBackoff>,
     scope_key: String,
     epoch: u64,
@@ -2158,6 +2162,7 @@ impl RoutedClient {
         Self {
             core,
             window: 0,
+            thread_id: None,
             notify: true,
             cached: Mutex::new(None),
         }
@@ -2165,6 +2170,14 @@ impl RoutedClient {
 
     pub fn with_window(mut self, window: u64) -> Self {
         self.window = window;
+        self
+    }
+
+    /// Associates this client with a thread so extension request/response
+    /// header policies are re-evaluated against the thread's current state on
+    /// every model call.
+    pub fn with_thread(mut self, thread_id: impl Into<String>) -> Self {
+        self.thread_id = Some(thread_id.into());
         self
     }
 
@@ -2234,6 +2247,57 @@ impl RoutedClient {
         if let Some(id) = settings.model_id.as_deref() {
             route.dialect = route.provider.dialect_for(id, route.owned_by.as_deref());
         }
+        let (header_policy, thread_flags, preflight) =
+            if let Some(thread_id) = self.thread_id.as_deref() {
+                let thread = state.store.lock().find_thread(thread_id)?.ok_or_else(|| {
+                    RequestError::Terminal(format!(
+                        "Thread {thread_id} no longer exists; refusing model request."
+                    ))
+                })?;
+                crate::modules::require_recognized_flags(&thread.flags)?;
+                let policy =
+                    crate::modules::model_request_policy(&self.core, &thread, &route.provider)?;
+                if let Some(base_url) = policy.base_url {
+                    route.provider.base_url = base_url;
+                }
+                let expected_flags = thread.flags.clone();
+                let core = self.core.clone();
+                let tid = thread_id.to_owned();
+                let guard_flags = expected_flags.clone();
+                let preflight: Preflight = Arc::new(move || {
+                    let current_flags = core
+                        .state
+                        .store
+                        .lock()
+                        .find_thread(&tid)
+                        .map_err(|err| {
+                            RequestError::Terminal(format!(
+                                "Failed to verify thread flags before retry: {err:#}"
+                            ))
+                        })?
+                        .ok_or_else(|| {
+                            RequestError::Terminal(
+                                "Thread no longer exists; cancelling in-flight retry.".to_owned(),
+                            )
+                        })?
+                        .flags;
+                    if current_flags != guard_flags {
+                        return Err(RequestError::Terminal(
+                            "Thread flags changed while request was in flight; cancelling retry."
+                                .to_owned(),
+                        ));
+                    }
+                    Ok(())
+                });
+                (policy.headers, expected_flags, Some(preflight))
+            } else {
+                (
+                    HeaderPolicy::default(),
+                    std::collections::BTreeSet::new(),
+                    None,
+                )
+            };
+        let has_policy = !header_policy.is_empty();
         let retry = RetryPolicy {
             unreachable_window: config.harness.connect_retry_window(),
             ..RetryPolicy::default()
@@ -2246,6 +2310,8 @@ impl RoutedClient {
                 && entry.route == route
                 && entry.retry == retry
                 && entry.settings == settings
+                && entry.header_policy == header_policy
+                && entry.thread_flags == thread_flags
                 && same_session(&entry.raw_session, &raw_session)
                 && entry.scope_key == scope_key
                 && entry.epoch == epoch
@@ -2256,6 +2322,7 @@ impl RoutedClient {
                     client: entry.client.clone(),
                     route,
                     settings,
+                    has_policy,
                     backoff,
                     scope_key,
                     epoch,
@@ -2263,11 +2330,13 @@ impl RoutedClient {
             }
         }
         let session = scoped_session(state, &route.provider, &scope_key, epoch);
-        let client = wire_client_with(
+        let client = wire_client_with_policy(
             &route.provider,
             route.dialect.clone(),
             retry.clone(),
             settings.header.as_deref(),
+            header_policy.clone(),
+            preflight,
             session,
             Some(backoff.clone()),
             Some(provider_name.clone()),
@@ -2279,6 +2348,8 @@ impl RoutedClient {
                     route: route.clone(),
                     retry,
                     settings: settings.clone(),
+                    header_policy,
+                    thread_flags,
                     raw_session,
                     scope_key: scope_key.clone(),
                     epoch,
@@ -2292,6 +2363,7 @@ impl RoutedClient {
             client,
             route,
             settings,
+            has_policy,
             backoff,
             scope_key,
             epoch,
@@ -2327,6 +2399,21 @@ impl ResponsesClient for RoutedClient {
     ) -> BoxFuture<'a, Result<Completion>> {
         Box::pin(async move {
             let route = route(&self.core.state, &request.model).await?;
+            if let Some(thread_id) = self.thread_id.as_deref() {
+                let thread = self
+                    .core
+                    .state
+                    .store
+                    .lock()
+                    .find_thread(thread_id)?
+                    .ok_or_else(|| {
+                        RequestError::Terminal(format!(
+                            "Thread {thread_id} no longer exists; refusing model request."
+                        ))
+                    })?;
+                crate::modules::require_recognized_flags(&thread.flags)?;
+                crate::modules::model_request_policy(&self.core, &thread, &route.provider)?;
+            }
             let accounts = &self.core.state.catalog.accounts;
             accounts.try_recover(&route.provider, false).await;
             if let Err(error) = accounts.require_ready(&route.provider) {
@@ -2351,6 +2438,7 @@ impl ResponsesClient for RoutedClient {
                 client,
                 route,
                 settings,
+                has_policy,
                 backoff,
                 scope_key,
                 epoch,
@@ -2377,6 +2465,15 @@ impl ResponsesClient for RoutedClient {
                 }
             };
             let (result, ()) = tokio::join!(client.stream(&request, inner_tx), forward);
+            if has_policy
+                && let Err(error) = &result
+                && matches!(
+                    error.downcast_ref::<RequestError>(),
+                    Some(RequestError::Terminal(_))
+                )
+            {
+                crate::modules::on_model_request_policy_failure(&self.core, &route.provider);
+            }
             let provider = self.group_name(&route.provider);
             match &result {
                 Ok(_) => {
@@ -2507,14 +2604,27 @@ pub(crate) fn wire_client(
     header: Option<&str>,
     session: Option<Arc<dyn SessionAuth>>,
 ) -> Result<Arc<dyn ResponsesClient>> {
-    wire_client_with(provider, dialect, retry, header, session, None, None)
+    wire_client_with_policy(
+        provider,
+        dialect,
+        retry,
+        header,
+        HeaderPolicy::default(),
+        None,
+        session,
+        None,
+        None,
+    )
 }
 
-fn wire_client_with(
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn wire_client_with_policy(
     provider: &Provider,
     dialect: Dialect,
     retry: RetryPolicy,
     header: Option<&str>,
+    header_policy: HeaderPolicy,
+    preflight: Option<Preflight>,
     session: Option<Arc<dyn SessionAuth>>,
     backoff: Option<Arc<SharedBackoff>>,
     provider_name: Option<String>,
@@ -2524,6 +2634,8 @@ fn wire_client_with(
         Api::Responses => Arc::new(
             HttpClient::new(endpoint, retry)?
                 .with_header(header)?
+                .with_header_policy(header_policy)?
+                .with_preflight(preflight)
                 .with_dialect(dialect)
                 .with_session(session)
                 .with_backoff(backoff)
@@ -2532,6 +2644,8 @@ fn wire_client_with(
         Api::Messages => Arc::new(
             MessagesClient::new(endpoint, retry)?
                 .with_header(header)?
+                .with_header_policy(header_policy)?
+                .with_preflight(preflight)
                 .with_dialect(dialect)?
                 .with_session(session)
                 .with_backoff(backoff)
@@ -2540,6 +2654,8 @@ fn wire_client_with(
         Api::Interactions => Arc::new(
             InteractionsClient::new(endpoint, retry)?
                 .with_header(header)?
+                .with_header_policy(header_policy)?
+                .with_preflight(preflight)
                 .with_dialect(dialect)
                 .with_session(session)
                 .with_backoff(backoff)
@@ -2548,6 +2664,8 @@ fn wire_client_with(
         Api::Chat => Arc::new(
             ChatClient::new(endpoint, retry)?
                 .with_header(header)?
+                .with_header_policy(header_policy)?
+                .with_preflight(preflight)
                 .with_dialect(dialect)
                 .with_session(session)
                 .with_backoff(backoff)

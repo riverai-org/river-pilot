@@ -30,6 +30,13 @@ use crate::{
 pub trait Session: Send + Sync {
     fn request(&self, request: Request)
     -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>>;
+    fn request_requiring_flags(
+        &self,
+        request: Request,
+        _required_flags: BTreeSet<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+        self.request(request)
+    }
     fn connected(&self) -> bool;
     /// The link's state as `link::State` serializes it.
     fn state(&self) -> Value;
@@ -131,6 +138,14 @@ impl Session for Link {
         request: Request,
     ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
         Box::pin(Link::request(self, request))
+    }
+
+    fn request_requiring_flags(
+        &self,
+        request: Request,
+        required_flags: BTreeSet<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+        Box::pin(Link::request_requiring_flags(self, request, required_flags))
     }
 
     fn connected(&self) -> bool {
@@ -504,13 +519,33 @@ impl Peer {
 
     /// Asks the peer with a bounded wait; transcript catch-up allows time for bulk transfer.
     pub async fn call(&self, request: Request) -> Result<Value> {
+        self.call_requiring_flags(request, BTreeSet::new()).await
+    }
+
+    pub async fn call_requiring_flags(
+        &self,
+        request: Request,
+        required_flags: BTreeSet<String>,
+    ) -> Result<Value> {
         if !self.session.connected() {
             bail!("{}{} is offline", link::LINK_ERROR, self.name);
         }
+        if !required_flags.is_empty() {
+            crate::handoff::require_peer_supports_flags(self, &required_flags)?;
+        }
         let Some(timeout) = request.peer_timeout() else {
-            return self.session.request(request).await;
+            return self
+                .session
+                .request_requiring_flags(request, required_flags)
+                .await;
         };
-        match tokio::time::timeout(timeout, self.session.request(request)).await {
+        match tokio::time::timeout(
+            timeout,
+            self.session
+                .request_requiring_flags(request, required_flags),
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => bail!(
                 "{}{} did not answer within {}s",
@@ -1064,7 +1099,58 @@ pub async fn forward(core: &Core, host: &str, request: Request) -> Result<Value>
             action: crate::action::Action::ForkToHost { .. }
         }
     );
-    let mut answer = peer.call(request).await?;
+    let mut required_flags: BTreeSet<String> = request
+        .required_thread_flags()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    {
+        let store = core.state.store.lock();
+        let mut ids: Vec<String> = Vec::new();
+        match &request {
+            Request::Warp { caller, input } => {
+                ids.push(caller.clone());
+                if let Some(t) = input["thread"].as_str() {
+                    ids.push(t.to_owned());
+                }
+            }
+            Request::PeerAnswer {
+                caller, thread_id, ..
+            } => {
+                ids.push(caller.clone());
+                ids.push(thread_id.clone());
+            }
+            Request::Act { action } => {
+                if let Some(tid) = action.thread_id() {
+                    ids.push(tid.to_owned());
+                }
+                if let crate::action::Action::CreateWarp { threads, .. } = action {
+                    ids.extend(threads.iter().cloned());
+                }
+            }
+            Request::Workflow {
+                thread_id, input, ..
+            } => {
+                if !thread_id.is_empty() {
+                    ids.push(thread_id.clone());
+                }
+                if let Some(inp) = input {
+                    if let Some(id) = inp["id"].as_str() {
+                        ids.push(id.to_owned());
+                    }
+                    if let Some(t) = inp["thread"].as_str() {
+                        ids.push(t.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !ids.is_empty() {
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            required_flags.extend(crate::warps::union_local_flags(&store, &refs)?);
+        }
+    }
+    let mut answer = peer.call_requiring_flags(request, required_flags).await?;
     if handed {
         return crate::handoff::hold(core, &answer);
     }
@@ -1645,6 +1731,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::COMMAND_SET_PLACEMENT,
     link::PULL,
     link::wire::THREAD_HANDOFF,
+    link::wire::THREAD_FLAGS,
     link::HOST_RUN,
     link::DATA_CALLS,
     link::KEEP_AWAKE_STATE,
@@ -1677,6 +1764,11 @@ pub fn dial_capabilities() -> Vec<String> {
         .copied()
         .chain(crate::next_message::debug_served().then_some(crate::link::wire::NEXT_MESSAGE_DEBUG))
         .map(str::to_owned)
+        .chain(
+            crate::modules::supported_thread_flags()
+                .into_iter()
+                .map(|flag| crate::link::thread_flag_capability(&flag)),
+        )
         .collect()
 }
 
@@ -1877,16 +1969,28 @@ fn dial_with_shared(
     let handler: link::Handler = Arc::new(move |from, request| {
         let core = handler_core.clone();
         let watches = handler_sink.watches.clone();
+        let caps = handler_sink
+            .client
+            .lock()
+            .as_ref()
+            .map(|client| client.peer_capabilities())
+            .unwrap_or_default();
+        let policy = crate::session::CallPolicy {
+            require_simulator_probe: false,
+            peer_supports_thread_flags: caps.iter().any(|cap| cap == crate::link::THREAD_FLAGS),
+            peer_supported_flags: crate::link::supported_flags(&caps),
+        };
         // Called as the call's line is read (`link::answer`): registered now,
         // the hash is found by the cancel behind it on the same connection.
         let hashing = crate::files::register_hash(watches.id(), &request);
         Box::pin(async move {
             let _hashing = hashing;
-            crate::session::handle_in(
+            crate::session::handle_in_with_policy(
                 &core,
                 crate::action::Actor::Peer(from),
                 request,
                 Some(&watches),
+                policy,
             )
             .await
         })
@@ -2737,6 +2841,31 @@ fn settle_shared_outbox(core: &Core, host: &str) -> Result<usize> {
     Ok(settled)
 }
 
+fn outbox_required_flags(
+    store: &crate::store::Store,
+    body: &Value,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut flags: std::collections::BTreeSet<String> = body["sourceFlags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    for id in [
+        body["event"]["from"].as_str(),
+        body["recipient"].as_str(),
+        body["subscriber"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for flag in crate::delegation::flags_of_row(&store.conn, id)? {
+            flags.insert(flag);
+        }
+    }
+    Ok(flags)
+}
+
 /// Ships every queued outbox row for `host` and deletes each the owner
 /// acknowledged. Rows the owner refuses stay for the next pass.
 pub async fn deliver_outbox(core: &Core, host: &str) -> Result<usize> {
@@ -2752,12 +2881,29 @@ pub async fn deliver_outbox(core: &Core, host: &str) -> Result<usize> {
     let pending = core.state.store.lock().peer_outbox_pending(host)?;
     let mut delivered = 0;
     let mut moving = HashSet::new();
-    for (id, body) in pending {
+    for (id, mut body) in pending {
         if body["recipient"]
             .as_str()
             .is_some_and(|recipient| moving.contains(recipient))
         {
             continue;
+        }
+        let required_flags = {
+            let store = core.state.store.lock();
+            outbox_required_flags(&store, &body)?
+        };
+        if !required_flags.is_empty() {
+            if crate::handoff::require_peer_supports_flags(&peer, &required_flags).is_err() {
+                // Withhold private-derived outbox payloads from peers that do not
+                // enforce the source/recipient flags; keep the row so unrelated
+                // public rows still deliver and a later upgraded connection can take it.
+                continue;
+            }
+            // Carry the unioned `required_flags` into `Request::PeerEvent` so the
+            // transport (`Client::unsupported`) also verifies the actual connection
+            // selected at write time and across any mid-flight reconnect; `call_line`
+            // strips `sourceFlags` when serializing onto the wire.
+            body["sourceFlags"] = json!(required_flags);
         }
         let route = (body["op"] == "post_peer").then(|| {
             let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
@@ -2800,6 +2946,11 @@ pub async fn deliver_outbox(core: &Core, host: &str) -> Result<usize> {
             Err(error) => {
                 let text = format!("{error:#}");
                 warn!(%host, %id, error = %text, "a peer did not take an outbox event; keeping it");
+                if text.contains("cannot enforce thread flag")
+                    || text.contains(link::wire::THREAD_FLAGS)
+                {
+                    continue;
+                }
                 if text.contains(link::LINK_ERROR) || text.contains(link::REPLAY_UNKNOWN) {
                     break;
                 }
@@ -2821,6 +2972,23 @@ pub async fn deliver_outbox(core: &Core, host: &str) -> Result<usize> {
 /// Applies one outbox row a peer shipped. The event ids inside are unique
 /// in the inbox, so a redelivery adds nothing and is acknowledged again.
 pub async fn receive_outbox(core: &Core, id: &str, body: &Value) -> Result<Value> {
+    receive_outbox_with_policy(
+        core,
+        &crate::action::Actor::User,
+        &crate::session::CallPolicy::default(),
+        id,
+        body,
+    )
+    .await
+}
+
+pub(crate) async fn receive_outbox_with_policy(
+    core: &Core,
+    actor: &crate::action::Actor,
+    policy: &crate::session::CallPolicy,
+    id: &str,
+    body: &Value,
+) -> Result<Value> {
     match body["op"].as_str().unwrap_or_default() {
         "post_peer" => {
             let recipient = body["recipient"]
@@ -2836,6 +3004,13 @@ pub async fn receive_outbox(core: &Core, id: &str, body: &Value) -> Result<Value
                         "thread {recipient} is not owned here; it lives on {}",
                         thread.host
                     );
+                }
+                policy.require_thread_flags(actor, &thread.flags)?;
+                let sender_flags = crate::delegation::flags_of_row(&store.conn, &event.from)?;
+                if !sender_flags.is_empty() {
+                    let sender_set: std::collections::BTreeSet<String> =
+                        sender_flags.into_iter().collect();
+                    policy.require_thread_flags(actor, &sender_set)?;
                 }
                 match store.insert_peer_event(recipient, &event.from.clone(), &event) {
                     Err(error) if error.is::<crate::store::Deleted>() => {

@@ -1,5 +1,6 @@
 import { useEffect, useRef, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { grantLines } from './Approval';
+import { activeThreadBadges, activeThreadFlags, pendingThreadFlagTooltip } from './extensions';
 import { hostName, hostOf, hostOffline, useHosts } from './hosts';
 import { warpAccent } from './warpStyle';
 import type { Thread, ThreadActivity, Warp } from './types';
@@ -64,7 +65,7 @@ export function useThreadTooltips(container: RefObject<HTMLElement | null>, enab
       warmUntil = 0;
     };
     const trigger = (target: EventTarget | null) =>
-      target instanceof Element
+      target instanceof Element && !target.closest('[data-tooltip]')
         ? target.closest<HTMLElement>(
             '.thread-select[aria-describedby], .thread-host[aria-describedby], .status-link-thread[aria-describedby], .pr-status-token[aria-describedby], .thread-wait-chip[aria-describedby]',
           )
@@ -150,6 +151,7 @@ interface ThreadTooltipDetailsProps {
   details?: string[];
   warp?: Warp | null;
   edits?: ThreadActivity;
+  pendingFlags?: ReadonlySet<string>;
 }
 
 export function ThreadTooltip(
@@ -177,6 +179,7 @@ function ThreadTooltipDetails({
   details = [],
   warp,
   edits,
+  pendingFlags,
 }: ThreadTooltipDetailsProps) {
   const hosts = useHosts();
   const link = hostOf(thread, hosts);
@@ -193,6 +196,10 @@ function ThreadTooltipDetails({
     indicator?.toLocaleLowerCase() !== status.toLocaleLowerCase() && indicator,
     hostLine,
     thread.delegate && 'Acts for you',
+    ...activeThreadFlags(thread.flags).map((flag) =>
+      pendingFlags?.has(flag.id) ? pendingThreadFlagTooltip(flag) : flag.tooltip,
+    ),
+    ...activeThreadBadges(thread).map((badge) => badge.tooltip),
     ...grantLines(thread.allowed),
     thread.hold && `Hold: ${thread.hold}`,
     thread.movedTo &&

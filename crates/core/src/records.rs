@@ -51,8 +51,39 @@ pub(crate) fn is_id_prefix(id: &str) -> bool {
     id.len() >= 8 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
+#[cfg(test)]
+static TEST_RECORDS_MID_TX_HOOK: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    parking_lot::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_records_mid_tx_hook(hook: Box<dyn FnOnce() + Send>) {
+    *TEST_RECORDS_MID_TX_HOOK.lock() = Some(hook);
+}
+
+#[cfg(test)]
+fn run_test_records_mid_tx_hook() {
+    let hook = TEST_RECORDS_MID_TX_HOOK.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 impl Store {
     pub fn read_thread(&self, caller: &str, input: ReadThread) -> Result<Value> {
+        self.read_thread_with_scope(caller, false, input)
+    }
+
+    pub(crate) fn read_thread_with_scope(
+        &self,
+        caller: &str,
+        restricted_remote: bool,
+        input: ReadThread,
+    ) -> Result<Value> {
+        let _snapshot = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         let id = input.id.as_deref().unwrap_or(caller);
         if self.deleted(id)? {
             return Err(crate::store::Deleted(id.to_owned()).into());
@@ -61,28 +92,108 @@ impl Store {
         if input.before.is_some() && !matches!(view, ThreadView::Transcript) {
             bail!("before is only supported with view=transcript");
         }
+        let target_thread = self.thread(id)?;
+        if !caller.is_empty() {
+            crate::modules::allow_thread_read(self, caller, id)?;
+        } else if restricted_remote {
+            crate::modules::allow_restricted_flags(&target_thread.flags)?;
+        }
+        #[cfg(test)]
+        run_test_records_mid_tx_hook();
+        let scoped = !caller.is_empty() || restricted_remote;
+        let can_read = |target: &str| -> bool {
+            if !caller.is_empty() {
+                crate::modules::allow_thread_read(self, caller, target).is_ok()
+            } else if restricted_remote {
+                self.find_thread(target)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| {
+                        crate::modules::allow_restricted_flags(&thread.flags).is_ok()
+                    })
+            } else {
+                true
+            }
+        };
+        let decision_ok = |entry: &Value| {
+            entry["threadId"].as_str().is_none_or(&can_read)
+                && entry["url"]
+                    .as_str()
+                    .and_then(|url| url.strip_prefix("thread:"))
+                    .is_none_or(&can_read)
+        };
         let mut result = match view {
-            ThreadView::Records => self.recorded(id, PeerEvents::Outstanding)?,
-            ThreadView::Transcript => self.transcript_page(id, input.before)?,
+            ThreadView::Records => {
+                let mut details = self.recorded(id, PeerEvents::Outstanding)?;
+                if scoped {
+                    if let Some(plans) = details["delegatedPlans"].as_array_mut() {
+                        plans.retain(|plan| plan["threadId"].as_str().is_none_or(&can_read));
+                    }
+                    if let Some(requests) = details["requests"].as_array_mut() {
+                        requests
+                            .retain(|row| row["caller"]["thread"].as_str().is_none_or(&can_read));
+                    }
+                    if let Some(queued) = details["queued"].as_array_mut() {
+                        queued.retain(|row| row["from"].as_str().is_none_or(&can_read));
+                    }
+                    if let Some(inbox) = details["peerInbox"].as_array_mut() {
+                        inbox.retain(|entry| entry["event"]["from"].as_str().is_none_or(&can_read));
+                    }
+                    if let Some(decisions) = details["humanDecisions"].as_array_mut() {
+                        decisions.retain(&decision_ok);
+                    }
+                    if let Some(completed) = details["completedNeeds"].as_array_mut() {
+                        completed.retain(|entry| decision_ok(&entry["declaration"]));
+                    }
+                }
+                details
+            }
+            ThreadView::Transcript => {
+                let mut page = self.transcript_page(id, input.before)?;
+                if caller.is_empty() {
+                    page["threadFlags"] = json!(target_thread.flags);
+                }
+                page
+            }
             ThreadView::State => {
-                let threads = self.threads()?;
-                let mut state = self.thread_state(id, &threads)?;
+                let caller_opt = (!caller.is_empty()).then_some(caller);
+                let threads: Vec<Thread> = self
+                    .threads()?
+                    .into_iter()
+                    .filter(|thread| can_read(&thread.id))
+                    .collect();
+                let mut state =
+                    self.thread_state_for(id, &threads, caller_opt, restricted_remote)?;
                 let children: Vec<Value> = threads
                     .iter()
                     .filter(|thread| thread.parent.as_deref() == Some(id))
-                    .map(|thread| self.thread_state(&thread.id, &threads))
+                    .map(|thread| {
+                        self.thread_state_for(&thread.id, &threads, caller_opt, restricted_remote)
+                    })
                     .collect::<Result<_>>()?;
                 state["children"] = json!(children);
-                state["outgoingRequests"] = json!(rows(
+                let outgoing: Vec<Value> = rows(
                     &self.conn,
                     "SELECT CASE WHEN json_extract(body,'$.threadId') IS NULL THEN json_set(body,'$.threadId',thread_id) ELSE body END FROM requests WHERE json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.caller.thread')=?1 AND json_extract(body,'$.state')!='completed' ORDER BY rowid",
                     [id],
-                )?);
+                )?
+                .into_iter()
+                .filter(|row| row["threadId"].as_str().is_none_or(&can_read))
+                .collect();
+                state["outgoingRequests"] = json!(outgoing);
                 state
             }
         };
-        result["needsHuman"] = json!(self.listed_needs(Some(id))?);
-        result["resolvedNeeds"] = json!(self.listed_resolutions(Some(id))?);
+        let mut needs = self.listed_needs(Some(id))?;
+        let mut resolved = self.listed_resolutions(Some(id))?;
+        if scoped {
+            needs.retain(|need| {
+                can_read(&need.thread_id) && need.url.strip_prefix("thread:").is_none_or(&can_read)
+            });
+            resolved.retain(&decision_ok);
+        }
+        result["needsHuman"] = json!(needs);
+        result["resolvedNeeds"] = json!(resolved);
         if id != caller
             && let Some(thread) = result["thread"].as_object_mut()
         {
@@ -92,9 +203,45 @@ impl Store {
         Ok(result)
     }
 
-    pub(crate) fn thread_state(&self, id: &str, threads: &[Thread]) -> Result<Value> {
+    pub(crate) fn thread_state_for(
+        &self,
+        id: &str,
+        threads: &[Thread],
+        caller: Option<&str>,
+        restricted_remote: bool,
+    ) -> Result<Value> {
         let thread = self.thread(id)?;
         let question = self.pending_question(id)?;
+        let mut requests = rows(
+            &self.conn,
+            "SELECT body FROM requests WHERE thread_id=?1 AND json_extract(body,'$.state')!='completed' ORDER BY rowid",
+            [id],
+        )?;
+        let mut peer_inbox = rows(
+            &self.conn,
+            "SELECT body FROM peer_inbox WHERE recipient=?1 AND consumed=0 ORDER BY seq",
+            [id],
+        )?;
+        let mut queued = self.queued(Some(id))?;
+        let mut pending_answers = self.pending_answers(id)?;
+        if caller.is_some() || restricted_remote {
+            let can_read = |target: &str| {
+                if let Some(caller) = caller {
+                    crate::modules::allow_thread_read(self, caller, target).is_ok()
+                } else {
+                    self.find_thread(target)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|thread| {
+                            crate::modules::allow_restricted_flags(&thread.flags).is_ok()
+                        })
+                }
+            };
+            requests.retain(|row| row["caller"]["thread"].as_str().is_none_or(&can_read));
+            peer_inbox.retain(|entry| entry["from"].as_str().is_none_or(&can_read));
+            queued.retain(|row| row.from.as_deref().is_none_or(&can_read));
+            pending_answers.retain(|row| row.from.as_deref().is_none_or(&can_read));
+        }
         Ok(json!({
             "threadId": id,
             "title": thread.title,
@@ -103,13 +250,14 @@ impl Store {
             "placement": thread.placement,
             "parent": thread.parent,
             "warp": thread.warp,
+            "flags": thread.flags,
             "delegation": thread.delegation,
             "delivery": thread.delivery,
             "requestId": thread.request_id,
             "queuePaused": thread.queue_paused,
             "blockedOnQuestion": question.is_some(),
             "pendingQuestion": question,
-            "queued": self.queued(Some(id))?,
+            "queued": queued,
             "runningTools": thread.running_tools,
             "waitingOnTools": thread.waiting_on_tools,
             "compacting": thread.compacting,
@@ -117,10 +265,10 @@ impl Store {
             "sleep": thread.sleep,
             "reminder": thread.reminder,
             "retry": thread.retry,
-            "unresolvedWork": self.unresolved_work_in(id, threads)?,
-            "requests": rows(&self.conn, "SELECT body FROM requests WHERE thread_id=?1 AND json_extract(body,'$.state')!='completed' ORDER BY rowid", [id])?,
-            "peerInbox": rows(&self.conn, "SELECT body FROM peer_inbox WHERE recipient=?1 AND consumed=0 ORDER BY seq", [id])?,
-            "pendingAnswers": self.pending_answers(id)?,
+            "unresolvedWork": self.unresolved_work_for(id, threads, caller, restricted_remote)?,
+            "requests": requests,
+            "peerInbox": peer_inbox,
+            "pendingAnswers": pending_answers,
         }))
     }
 
@@ -1643,6 +1791,7 @@ impl Store {
         let archive: Value = serde_json::from_str(&fs_err::read_to_string(&manifest_path)?)
             .with_context(|| format!("decoding {}", manifest_path.display()))?;
         let thread = archived_thread(&archive)?;
+        crate::modules::require_recognized_flags(&thread.flags)?;
         self.writable(&thread.id)?;
         if self.thread(&thread.id).is_ok() {
             bail!("This thread already exists; restore into a separate data directory");
@@ -1665,6 +1814,8 @@ impl Store {
         from_host: &str,
         from_name: &str,
     ) -> Result<(Import, crate::model::Thread)> {
+        let incoming = archived_thread(archive)?;
+        crate::modules::require_recognized_flags(&incoming.flags)?;
         self.atomically("import_thread", |store| {
             store.import_thread_unatomic(archive, from_host, from_name)
         })
@@ -2158,7 +2309,9 @@ impl Store {
                 json!({"kind":"status","threadId":thread.id,"status":"idle"}).to_string()
             ],
         )?;
+        crate::store::sync_flag_schema_version_for_change(&tx, false, !thread.flags.is_empty())?;
         tx.commit()?;
+        crate::store::record_flagged_thread(&self.host, &thread.id, &thread.flags);
         Ok(thread)
     }
 
@@ -2378,12 +2531,14 @@ impl Store {
                     "text": "Memories were injected into this thread's model calls", "data": {},
                 }));
         }
-        let warp = match self.thread(id)?.warp {
+        let thread_row = self.thread(id)?;
+        let schema_version = if thread_row.flags.is_empty() { 4 } else { 5 };
+        let warp = match thread_row.warp {
             Some(warp) => json!(self.warp(&warp).ok()),
             None => Value::Null,
         };
         Ok(
-            json!({"schemaVersion":4,"archivedAt":self.now()?,"details":details,"warp":warp,"transcript":Value::Null,"history":history,"fullHistory":full_history,
+            json!({"schemaVersion":schema_version,"archivedAt":self.now()?,"details":details,"warp":warp,"transcript":Value::Null,"history":history,"fullHistory":full_history,
             "dismissedNeeds":self.archived_need_dismissals(id)?,
             "activity":rows(&self.conn,"SELECT json_object('at',at,'body',json(body)) FROM events WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('edit','command') ORDER BY seq",[id])?,
             "artifactRevisions":rows(&self.conn,"SELECT body FROM artifact_revisions WHERE id IN (SELECT id FROM artifacts WHERE thread_id=?1) ORDER BY id,revision",[id])?,
@@ -2439,6 +2594,14 @@ impl Store {
         )?;
         fingerprint.push('|');
         fingerprint.push_str(&serde_json::to_string(&self.archived_need_dismissals(id)?)?);
+        let has_flags: bool = self.conn.query_row(
+            "SELECT coalesce(json_array_length(json_extract(body,'$.flags')), 0) > 0 FROM threads WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        if has_flags {
+            fingerprint.push_str("|archiveSchema=5");
+        }
         Ok(hex::encode(Sha256::digest(fingerprint.as_bytes())))
     }
 
@@ -3383,11 +3546,16 @@ pub enum Import {
 }
 
 fn archived_thread(archive: &Value) -> Result<crate::model::Thread> {
-    if archive["schemaVersion"] != 4 {
-        bail!("Unsupported archive schema; expected version 4");
+    let schema_version = archive["schemaVersion"].as_u64();
+    if !matches!(schema_version, Some(4 | 5)) {
+        bail!("Unsupported archive schema; expected version 4 or 5");
     }
     let thread: crate::model::Thread = serde_json::from_value(archive["details"]["thread"].clone())
         .context("decoding archived thread")?;
+    if schema_version == Some(4) && !thread.flags.is_empty() {
+        bail!("Flagged thread archives require schemaVersion 5");
+    }
+    crate::modules::require_recognized_flags(&thread.flags)?;
     Uuid::parse_str(&thread.id).context("archived thread id")?;
     if crate::fork::copying(&thread) {
         bail!(
@@ -3433,7 +3601,7 @@ fn forked_manifest(archive: &Value, id: &str) -> Result<Value> {
         })
         .collect();
     Ok(json!({
-        "schemaVersion": 4,
+        "schemaVersion": archive["schemaVersion"],
         "archivedAt": archive["archivedAt"],
         "details": {
             "thread": archive["details"]["thread"],
@@ -3452,65 +3620,86 @@ fn forked_manifest(archive: &Value, id: &str) -> Result<Value> {
 }
 
 pub(crate) fn delete_thread_rows(conn: &rusqlite::Connection, id: &str) -> Result<()> {
-    // A store from before completions, restored before its schema is
-    // brought up, has no such table yet and nothing in it to delete.
-    let has_completions: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='completed_needs')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_completions {
-        conn.execute(
-            "DELETE FROM completed_needs WHERE id IN (SELECT id FROM human_decisions WHERE thread_id=?1)",
-            [id],
+    crate::store::atomically_conn(conn, "delete_thread_rows", |conn| {
+        // A store from before completions, restored before its schema is
+        // brought up, has no such table yet and nothing in it to delete.
+        let has_completions: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='completed_needs')",
+            [],
+            |row| row.get(0),
         )?;
-    }
-    // Likewise where a memory agent's dreams had read to.
-    let has_dream_read: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_dream_read')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_dream_read {
-        conn.execute("DELETE FROM memory_dream_read WHERE thread_id=?1", [id])?;
-    }
-    for sql in [
-        "DELETE FROM artifact_revisions WHERE id IN (SELECT id FROM artifacts WHERE thread_id=?1)",
-        "DELETE FROM milestone_revisions WHERE id IN (SELECT id FROM milestones WHERE thread_id=?1)",
-        "DELETE FROM artifacts WHERE thread_id=?1",
-        "DELETE FROM milestones WHERE thread_id=?1",
-        "DELETE FROM prs WHERE thread_id=?1",
-        "DELETE FROM human_decisions WHERE thread_id=?1",
-        "DELETE FROM queued_messages WHERE thread_id=?1",
-        "DELETE FROM requests WHERE thread_id=?1",
-        "DELETE FROM peer_inbox WHERE recipient=?1",
-        "DELETE FROM items WHERE thread_id=?1",
-        "DELETE FROM events WHERE thread_id=?1",
-        "DELETE FROM journal WHERE thread_id=?1",
-        "DELETE FROM workspaces WHERE thread_id=?1",
-        "DELETE FROM threads WHERE id=?1",
-    ] {
-        conn.execute(sql, [id])?;
-    }
-    let has_thread_stats: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_stats')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_thread_stats {
-        conn.execute("DELETE FROM thread_edit_files WHERE thread_id=?1", [id])?;
-        conn.execute("DELETE FROM thread_skills WHERE thread_id=?1", [id])?;
-        conn.execute("DELETE FROM thread_stats WHERE thread_id=?1", [id])?;
-    }
-    let has_thread_latest_items: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_latest_items')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_thread_latest_items {
-        conn.execute("DELETE FROM thread_latest_items WHERE thread_id=?1", [id])?;
-    }
-    Ok(())
+        if has_completions {
+            conn.execute(
+                "DELETE FROM completed_needs WHERE id IN (SELECT id FROM human_decisions WHERE thread_id=?1)",
+                [id],
+            )?;
+        }
+        // Likewise where a memory agent's dreams had read to.
+        let has_dream_read: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_dream_read')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_dream_read {
+            conn.execute("DELETE FROM memory_dream_read WHERE thread_id=?1", [id])?;
+        }
+        let was_flagged = crate::store::row_has_flags(conn, id)?;
+        let owner_host: Option<String> = conn
+            .query_row(
+                "SELECT json_extract(body,'$.host') FROM threads WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let local_host: Option<String> = conn
+            .query_row("SELECT host FROM log_self LIMIT 1", [], |row| row.get(0))
+            .optional()?;
+        for sql in [
+            "DELETE FROM artifact_revisions WHERE id IN (SELECT id FROM artifacts WHERE thread_id=?1)",
+            "DELETE FROM milestone_revisions WHERE id IN (SELECT id FROM milestones WHERE thread_id=?1)",
+            "DELETE FROM artifacts WHERE thread_id=?1",
+            "DELETE FROM milestones WHERE thread_id=?1",
+            "DELETE FROM prs WHERE thread_id=?1",
+            "DELETE FROM human_decisions WHERE thread_id=?1",
+            "DELETE FROM queued_messages WHERE thread_id=?1",
+            "DELETE FROM requests WHERE thread_id=?1",
+            "DELETE FROM peer_inbox WHERE recipient=?1",
+            "DELETE FROM items WHERE thread_id=?1",
+            "DELETE FROM events WHERE thread_id=?1",
+            "DELETE FROM journal WHERE thread_id=?1",
+            "DELETE FROM workspaces WHERE thread_id=?1",
+            "DELETE FROM threads WHERE id=?1",
+        ] {
+            conn.execute(sql, [id])?;
+        }
+        let has_thread_stats: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_stats')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_thread_stats {
+            conn.execute("DELETE FROM thread_edit_files WHERE thread_id=?1", [id])?;
+            conn.execute("DELETE FROM thread_skills WHERE thread_id=?1", [id])?;
+            conn.execute("DELETE FROM thread_stats WHERE thread_id=?1", [id])?;
+        }
+        let has_thread_latest_items: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_latest_items')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_thread_latest_items {
+            conn.execute("DELETE FROM thread_latest_items WHERE thread_id=?1", [id])?;
+        }
+        crate::store::sync_flag_schema_version_for_change(conn, was_flagged, false)?;
+        if let Some(host) = owner_host {
+            crate::store::clear_flagged_thread(&host, id);
+        }
+        if let Some(host) = local_host {
+            crate::store::clear_flagged_thread(&host, id);
+        }
+        Ok(())
+    })
 }
 
 const ARCHIVE_NEED_OWNERS: &str = "WITH owned_needs(kind,id) AS (

@@ -82,9 +82,11 @@ impl Store {
             params![source, boundary],
             |row| row.get(0),
         )?;
+        let inherited_flags = crate::modules::inherited_thread_flags(&thread);
         thread.id = Uuid::new_v4().to_string();
         thread.title = format!("{} (fork)", thread.title);
         fresh_identity(&mut thread);
+        thread.flags.extend(inherited_flags);
         thread.placement = Placement::Active;
         thread.hold.clear();
         thread.draft.clear();
@@ -349,7 +351,9 @@ impl Store {
                 )?;
             }
         }
+        crate::store::sync_flag_schema_version_for_change(&tx, false, !thread.flags.is_empty())?;
         tx.commit()?;
+        crate::store::record_flagged_thread(&self.host, &thread.id, &thread.flags);
         Ok(started.elapsed())
     }
 

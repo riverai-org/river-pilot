@@ -1570,6 +1570,70 @@ pub fn quota_code(code: &str) -> bool {
     )
 }
 
+/// Pre-attempt guard evaluated immediately before every HTTP attempt (including
+/// retries and auth refreshes). Returning an error aborts the call without
+/// sending the request.
+pub type Preflight = Arc<dyn Fn() -> std::result::Result<(), RequestError> + Send + Sync>;
+
+/// Extra outbound request headers and required response headers verified
+/// immediately upon receiving HTTP response headers, before reading any
+/// response body or stream event.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeaderPolicy {
+    pub request_headers: Vec<(String, String)>,
+    pub required_response_headers: Vec<(String, String)>,
+    pub failure_message: String,
+}
+
+impl HeaderPolicy {
+    pub fn is_empty(&self) -> bool {
+        self.request_headers.is_empty() && self.required_response_headers.is_empty()
+    }
+
+    pub fn apply_to(&self, headers: &mut reqwest::header::HeaderMap) -> Result<()> {
+        for (name, value) in &self.request_headers {
+            let header_name = reqwest::header::HeaderName::from_bytes(name.trim().as_bytes())
+                .with_context(|| format!("invalid request header name {name:?}"))?;
+            let header_value = reqwest::header::HeaderValue::from_str(value.trim())
+                .with_context(|| format!("invalid request header value for {name:?}"))?;
+            headers.insert(header_name, header_value);
+        }
+        Ok(())
+    }
+
+    pub fn verify_response(
+        &self,
+        headers: &reqwest::header::HeaderMap,
+    ) -> std::result::Result<(), RequestError> {
+        for (name, expected) in &self.required_response_headers {
+            let expected = expected.trim();
+            let mut saw = false;
+            for value in headers.get_all(name.as_str()) {
+                saw = true;
+                let matched = value
+                    .to_str()
+                    .ok()
+                    .is_some_and(|raw| raw.trim().eq_ignore_ascii_case(expected));
+                if !matched {
+                    return Err(RequestError::Terminal(self.failure_text(name, expected)));
+                }
+            }
+            if !saw {
+                return Err(RequestError::Terminal(self.failure_text(name, expected)));
+            }
+        }
+        Ok(())
+    }
+
+    fn failure_text(&self, name: &str, expected: &str) -> String {
+        if !self.failure_message.is_empty() {
+            self.failure_message.clone()
+        } else {
+            format!("response missing required header {name}: {expected}")
+        }
+    }
+}
+
 pub struct HttpClient {
     authorizer: Authorizer,
     dialect: Dialect,
@@ -1624,6 +1688,17 @@ impl HttpClient {
             self.headers.insert(name, value);
         }
         Ok(self)
+    }
+
+    pub fn with_header_policy(mut self, policy: HeaderPolicy) -> Result<Self> {
+        policy.apply_to(&mut self.headers)?;
+        self.authorizer = self.authorizer.with_header_policy(policy);
+        Ok(self)
+    }
+
+    pub fn with_preflight(mut self, preflight: Option<Preflight>) -> Self {
+        self.authorizer = self.authorizer.with_preflight(preflight);
+        self
     }
 
     pub fn with_dialect(mut self, dialect: Dialect) -> Self {
@@ -4023,5 +4098,250 @@ mod tests {
         assert_eq!(retry_after(&headers), Some(Duration::ZERO));
         headers.insert(RETRY_AFTER, HeaderValue::from_static("not-a-delay"));
         assert_eq!(retry_after(&headers), None);
+    }
+
+    #[tokio::test]
+    async fn header_policy_fails_closed_without_retry_before_consuming_stream() {
+        async fn serve_once(
+            response_headers: &'static str,
+            body: &'static str,
+        ) -> (Endpoint, Arc<AtomicUsize>, Arc<parking_lot::Mutex<String>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let captured = Arc::new(parking_lot::Mutex::new(String::new()));
+            let calls_clone = calls.clone();
+            let captured_clone = captured.clone();
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    calls_clone.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    *captured_clone.lock() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n{response_headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+            (
+                Endpoint {
+                    base_url: format!("http://{addr}/v1"),
+                    auth: crate::AuthScheme::Bearer,
+                    credential: crate::Credential::None,
+                },
+                calls,
+                captured,
+            )
+        }
+
+        let policy = HeaderPolicy {
+            request_headers: vec![("x-test-no-trace".into(), "1".into())],
+            required_response_headers: vec![("x-test-trace".into(), "off".into())],
+            failure_message: "missing confirmation header".into(),
+        };
+        let responses_sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n";
+        let messages_sse = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let interactions_sse = "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"i1\",\"status\":\"in_progress\"}}\n\ndata: {\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}\n\ndata: {\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"ok\"}}\n\ndata: {\"event_type\":\"step.stop\",\"index\":0}\n\ndata: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"i1\",\"status\":\"completed\",\"usage\":{}}}\n\n";
+        let chat_sse = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+        let retry = RetryPolicy {
+            attempts: 4,
+            base_delay: Duration::ZERO,
+            ..RetryPolicy::default()
+        };
+
+        // Missing header fails closed on attempt 1 with zero stream events across all 4 clients.
+        for (kind, sse) in [
+            ("responses", responses_sse),
+            ("messages", messages_sse),
+            ("interactions", interactions_sse),
+            ("chat", chat_sse),
+        ] {
+            let (endpoint, calls, captured) = serve_once("", sse).await;
+            let client: Arc<dyn ResponsesClient> = match kind {
+                "responses" => Arc::new(
+                    HttpClient::new(endpoint, retry.clone())
+                        .unwrap()
+                        .with_header_policy(policy.clone())
+                        .unwrap(),
+                ),
+                "messages" => Arc::new(
+                    crate::MessagesClient::new(endpoint, retry.clone())
+                        .unwrap()
+                        .with_header_policy(policy.clone())
+                        .unwrap(),
+                ),
+                "interactions" => Arc::new(
+                    crate::InteractionsClient::new(endpoint, retry.clone())
+                        .unwrap()
+                        .with_header_policy(policy.clone())
+                        .unwrap(),
+                ),
+                _ => Arc::new(
+                    crate::ChatClient::new(endpoint, retry.clone())
+                        .unwrap()
+                        .with_header_policy(policy.clone())
+                        .unwrap(),
+                ),
+            };
+            let (sink, mut events) = mpsc::channel(16);
+            let error = client.stream(&request(), sink).await.unwrap_err();
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "{kind} must not retry after missing required response header"
+            );
+            assert!(
+                captured
+                    .lock()
+                    .to_ascii_lowercase()
+                    .contains("x-test-no-trace: 1"),
+                "{kind} must attach request header: {}",
+                captured.lock()
+            );
+            assert!(
+                matches!(
+                    error.downcast_ref::<RequestError>(),
+                    Some(RequestError::Terminal(msg)) if msg == "missing confirmation header"
+                ),
+                "{kind} expected terminal policy error, got: {error:#}"
+            );
+            while let Ok(event) = events.try_recv() {
+                assert!(
+                    matches!(
+                        event,
+                        StreamEvent::Retry {
+                            retry: None,
+                            discard: true
+                        }
+                    ),
+                    "{kind} must not emit stream or retry events before failing closed: {event:?}"
+                );
+            }
+        }
+
+        // Echoed header (case-insensitive, trimmed) succeeds across all 4 clients.
+        for (kind, sse) in [
+            ("responses", responses_sse),
+            ("messages", messages_sse),
+            ("interactions", interactions_sse),
+            ("chat", chat_sse),
+        ] {
+            let (endpoint, calls, _) = serve_once("X-Test-Trace:  OFF \r\n", sse).await;
+            let client: Arc<dyn ResponsesClient> = match kind {
+                "responses" => Arc::new(
+                    HttpClient::new(endpoint, retry.clone())
+                        .unwrap()
+                        .with_header_policy(policy.clone())
+                        .unwrap(),
+                ),
+                "messages" => Arc::new(
+                    crate::MessagesClient::new(endpoint, retry.clone())
+                        .unwrap()
+                        .with_header_policy(policy.clone())
+                        .unwrap(),
+                ),
+                "interactions" => Arc::new(
+                    crate::InteractionsClient::new(endpoint, retry.clone())
+                        .unwrap()
+                        .with_header_policy(policy.clone())
+                        .unwrap(),
+                ),
+                _ => Arc::new(
+                    crate::ChatClient::new(endpoint, retry.clone())
+                        .unwrap()
+                        .with_header_policy(policy.clone())
+                        .unwrap(),
+                ),
+            };
+            let (sink, mut events) = mpsc::channel(16);
+            let req = request();
+            let (result, ()) = tokio::join!(client.stream(&req, sink), async {
+                while events.recv().await.is_some() {}
+            });
+            result.unwrap_or_else(|err| panic!("{kind} should succeed when echoed: {err:#}"));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+
+        // Session-auth 401 missing the required echo header must fail closed BEFORE
+        // refreshing credentials or sending a second attempt.
+        struct MockSession {
+            refreshes: Arc<AtomicUsize>,
+        }
+        impl SessionAuth for MockSession {
+            fn credentials<'a>(
+                &'a self,
+                rejected: Option<&'a str>,
+            ) -> crate::tools::BoxFuture<'a, Result<crate::SessionCredentials>> {
+                if rejected.is_some() {
+                    self.refreshes.fetch_add(1, Ordering::SeqCst);
+                }
+                Box::pin(async {
+                    Ok(crate::SessionCredentials {
+                        access_token: "tok-1".into(),
+                        headers: Vec::new(),
+                    })
+                })
+            }
+
+            fn rejected(
+                &self,
+                status: reqwest::StatusCode,
+                _headers: &reqwest::header::HeaderMap,
+            ) -> bool {
+                status == reqwest::StatusCode::UNAUTHORIZED
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let auth_calls = Arc::new(AtomicUsize::new(0));
+        let auth_calls_clone = auth_calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                auth_calls_clone.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let reply =
+                    "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let session: Arc<dyn SessionAuth> = Arc::new(MockSession {
+            refreshes: refreshes.clone(),
+        });
+        let client = HttpClient::new(
+            Endpoint {
+                base_url: format!("http://{addr}/v1"),
+                auth: crate::AuthScheme::Bearer,
+                credential: crate::Credential::Session("test".into()),
+            },
+            retry,
+        )
+        .unwrap()
+        .with_session(Some(session))
+        .with_header_policy(policy)
+        .unwrap();
+        let (sink, _events) = mpsc::channel(16);
+        let err = client.stream(&request(), sink).await.unwrap_err();
+        assert_eq!(
+            auth_calls.load(Ordering::SeqCst),
+            1,
+            "missing echo on 401 must fail closed before session refresh retry"
+        );
+        assert_eq!(
+            refreshes.load(Ordering::SeqCst),
+            0,
+            "session refresh must not run when echo header is missing"
+        );
+        assert!(matches!(
+            err.downcast_ref::<RequestError>(),
+            Some(RequestError::Terminal(msg)) if msg == "missing confirmation header"
+        ));
     }
 }

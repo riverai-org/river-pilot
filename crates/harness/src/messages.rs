@@ -815,6 +815,17 @@ impl MessagesClient {
         Ok(self)
     }
 
+    pub fn with_header_policy(mut self, policy: crate::responses::HeaderPolicy) -> Result<Self> {
+        policy.apply_to(&mut self.headers)?;
+        self.authorizer = self.authorizer.with_header_policy(policy);
+        Ok(self)
+    }
+
+    pub fn with_preflight(mut self, preflight: Option<crate::responses::Preflight>) -> Self {
+        self.authorizer = self.authorizer.with_preflight(preflight);
+        self
+    }
+
     /// The provider's dialect; its `betas` join the `anthropic-beta` header.
     pub fn with_dialect(mut self, dialect: Dialect) -> Result<Self> {
         if !dialect.betas.is_empty() {

@@ -73,8 +73,9 @@ async fn generate(core: &Core, thread_id: &str, prompt: &str) -> Result<String> 
             thread.model
         }
     };
-    let client: Arc<dyn ResponsesClient> =
-        Arc::new(crate::providers::RoutedClient::new(core.clone()));
+    let client: Arc<dyn ResponsesClient> = Arc::new(
+        crate::providers::RoutedClient::new(core.clone()).with_thread(thread_id.to_owned()),
+    );
     let mut cut = prompt.len().min(PROMPT_LIMIT);
     while cut > 0 && !prompt.is_char_boundary(cut) {
         cut -= 1;

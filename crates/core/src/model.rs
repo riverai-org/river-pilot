@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -147,6 +147,9 @@ pub struct Thread {
     /// they quote. Only the user sets it (`Action::SetDelegate`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegate: bool,
+    /// Extension-owned boolean flags persisted with the thread.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub flags: BTreeSet<String>,
     /// The rules this thread's calls pass without asking. The user adds one
     /// by allowing a pending approval for the thread (`Action::Approve`)
     /// and takes it back with `Action::RevokeGrant`; nothing else writes

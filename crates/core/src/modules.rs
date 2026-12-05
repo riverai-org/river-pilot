@@ -13,14 +13,14 @@
 //! - non-sensitive UI metadata.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     path::Path,
     sync::{Arc, OnceLock},
 };
 
 use anyhow::{Result, bail};
 use parking_lot::RwLock;
-use river_pilot_harness::{Spec, tools::BoxFuture};
+use river_pilot_harness::{HeaderPolicy, Spec, tools::BoxFuture};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -30,6 +30,7 @@ use crate::{
     flavor::{AppFlavor, FlavorSummary},
     model::{Status, Thread},
     notify::Priority,
+    provider::Provider,
     store::Store,
 };
 
@@ -86,6 +87,14 @@ pub struct UserAlert<'a> {
     pub status: Status,
     pub message: Option<&'a str>,
     pub priority: Priority,
+}
+
+/// Optional per-request overrides applied to a model call made on behalf of a
+/// thread routed through a provider.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelRequestPolicy {
+    pub base_url: Option<String>,
+    pub headers: HeaderPolicy,
 }
 
 /// Non-sensitive metadata about a registered module, exposed to desktop clients.
@@ -203,6 +212,12 @@ pub trait ExtensionModule: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Optional check for whether a thread carrying `flags` may be read by a
+    /// restricted caller (such as a scoped conversation across a linked host).
+    fn allow_restricted_flags(&self, _flags: &BTreeSet<String>) -> Result<()> {
+        Ok(())
+    }
+
     /// Optional access check before a thread sends a warp message to `target`.
     fn allow_warp_send(&self, _store: &Store, _sender: &str, _target: &Thread) -> Result<()> {
         Ok(())
@@ -247,6 +262,60 @@ pub trait ExtensionModule: Send + Sync + 'static {
     fn on_thread_purged(&self, _root: &Path, _thread_id: &str) -> Result<()> {
         Ok(())
     }
+
+    /// Thread flag names this module owns and can enforce on this host.
+    fn supported_thread_flags(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
+    /// Whether this module owns and can enforce `flag` on this host,
+    /// independent of transient live readiness. Used to reject inherited or
+    /// imported threads carrying flags this build cannot enforce.
+    fn recognizes_thread_flag(&self, flag: &str) -> bool {
+        self.supported_thread_flags().contains(&flag)
+    }
+
+    /// Validates setting or clearing an extension-owned flag on `thread`
+    /// (`None` when creating a new thread). Returns `Ok(true)` when this
+    /// module owns `flag` and permits the change, `Ok(false)` when this module
+    /// does not recognize `flag`, or `Err` to refuse with a clear reason.
+    fn validate_thread_flag(
+        &self,
+        _core: &Core,
+        _thread: Option<&Thread>,
+        _flag: &str,
+        _enabled: bool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Flags a thread spawned, delegated, or forked from `parent` must inherit.
+    fn inherited_thread_flags(&self, _parent: &Thread) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    /// Whether `thread` must be isolated from background memory dreams and
+    /// composer next-message previews.
+    fn is_thread_isolated(&self, _thread: &Thread) -> bool {
+        false
+    }
+
+    /// Optional extra request/response policy (base URL override and header
+    /// requirements) applied to every model call made on behalf of `thread`
+    /// routed through `provider`.
+    fn model_request_policy(
+        &self,
+        _core: &Core,
+        _thread: &Thread,
+        _provider: &Provider,
+    ) -> Result<Option<ModelRequestPolicy>> {
+        Ok(None)
+    }
+
+    /// Called when a model call with an active [`ModelRequestPolicy`] fails
+    /// with a terminal request error, so modules can invalidate cached
+    /// provider capability state immediately.
+    fn on_model_request_policy_failure(&self, _core: &Core, _provider: &Provider) {}
 }
 
 #[derive(Default)]
@@ -438,6 +507,13 @@ pub(crate) fn readable_threads(store: &Store, caller: &str) -> Result<Option<Has
     Ok(restricted)
 }
 
+pub(crate) fn allow_restricted_flags(flags: &BTreeSet<String>) -> Result<()> {
+    for module in registered_modules() {
+        module.allow_restricted_flags(flags)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn allow_warp_send(store: &Store, sender: &str, target: &Thread) -> Result<()> {
     for module in registered_modules() {
         module.allow_warp_send(store, sender, target)?;
@@ -494,6 +570,100 @@ pub(crate) fn on_thread_purged(root: &Path, thread_id: &str) -> Result<()> {
         module.on_thread_purged(root, thread_id)?;
     }
     Ok(())
+}
+
+/// All thread flags recognized and enforceable by registered modules in this binary.
+pub fn supported_thread_flags() -> BTreeSet<String> {
+    let mut flags = BTreeSet::new();
+    for module in registered_modules() {
+        for flag in module.supported_thread_flags() {
+            flags.insert(flag.to_owned());
+        }
+    }
+    flags
+}
+
+pub fn require_recognized_flags(flags: &BTreeSet<String>) -> Result<()> {
+    for flag in flags {
+        let known = registered_modules()
+            .into_iter()
+            .any(|module| module.recognizes_thread_flag(flag));
+        if !known {
+            bail!(
+                "This host does not support thread flag {flag:?} and cannot safely accept or run this thread"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_thread_flag(
+    core: &Core,
+    thread: Option<&Thread>,
+    flag: &str,
+    enabled: bool,
+) -> Result<()> {
+    let mut claimed = false;
+    for module in registered_modules() {
+        if module.validate_thread_flag(core, thread, flag, enabled)? {
+            claimed = true;
+        }
+    }
+    if !claimed {
+        bail!("Unknown thread flag {flag:?}");
+    }
+    Ok(())
+}
+
+pub(crate) fn inherited_thread_flags(parent: &Thread) -> BTreeSet<String> {
+    let mut inherited = BTreeSet::new();
+    for module in registered_modules() {
+        inherited.extend(module.inherited_thread_flags(parent));
+    }
+    inherited
+}
+
+pub(crate) fn is_thread_isolated(thread: &Thread) -> bool {
+    registered_modules()
+        .into_iter()
+        .any(|module| module.is_thread_isolated(thread))
+}
+
+pub(crate) fn model_request_policy(
+    core: &Core,
+    thread: &Thread,
+    provider: &Provider,
+) -> Result<ModelRequestPolicy> {
+    let mut merged = ModelRequestPolicy::default();
+    let mut messages = Vec::new();
+    for module in registered_modules() {
+        if let Some(policy) = module.model_request_policy(core, thread, provider)? {
+            if let Some(base_url) = policy.base_url {
+                merged.base_url = Some(base_url);
+            }
+            merged
+                .headers
+                .request_headers
+                .extend(policy.headers.request_headers);
+            merged
+                .headers
+                .required_response_headers
+                .extend(policy.headers.required_response_headers);
+            if !policy.headers.failure_message.is_empty() {
+                messages.push(policy.headers.failure_message);
+            }
+        }
+    }
+    if !messages.is_empty() {
+        merged.headers.failure_message = messages.join("; ");
+    }
+    Ok(merged)
+}
+
+pub(crate) fn on_model_request_policy_failure(core: &Core, provider: &Provider) {
+    for module in registered_modules() {
+        module.on_model_request_policy_failure(core, provider);
+    }
 }
 
 #[cfg(test)]

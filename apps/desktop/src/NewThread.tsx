@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { act, workflow } from './api';
+import {
+  getExtensionThreadFlags,
+  hasExtensionCapability,
+  type ExtensionMetadata,
+} from './extensions';
 import { defaultHost, hostChoices, hostOffline, useHosts } from './hosts';
 import { onBackdropClick, useEscape } from './hooks';
 import { ImportSessions } from './ImportSessions';
@@ -63,6 +68,7 @@ export function NewThread({
   effort,
   config,
   initialHost,
+  extensionMetadata,
 }: {
   close(): void;
   created(thread: Thread): void;
@@ -77,6 +83,7 @@ export function NewThread({
   model: string;
   effort: string;
   config: Config;
+  extensionMetadata?: ExtensionMetadata | null;
 }) {
   const hosts = useHosts();
   const choices = hostChoices(hosts);
@@ -266,6 +273,10 @@ export function NewThread({
           threads.some((t) => t.cwd === cwd && t.warp === w.id),
       );
   const [joinWarp, setJoinWarp] = useState(false);
+  const availableFlags = getExtensionThreadFlags().filter((flag) =>
+    hasExtensionCapability(extensionMetadata, flag.requiredCapability),
+  );
+  const [selectedFlags, setSelectedFlags] = useState<string[]>([]);
   async function create(threadId: string, input: object) {
     setSaving(true);
     setError('');
@@ -301,6 +312,7 @@ export function NewThread({
           model,
           effort,
           contextWindow,
+          flags: selectedFlags.length ? selectedFlags : undefined,
         }),
       );
     } catch (e) {
@@ -335,6 +347,7 @@ export function NewThread({
             model,
             effort,
             contextWindow,
+            flags: selectedFlags.length ? selectedFlags : undefined,
           });
         }}
       >
@@ -497,6 +510,29 @@ export function NewThread({
             Join warp “{sharedWarp.name}”
           </label>
         )}
+        {availableFlags.map((flag) => {
+          const checked = selectedFlags.includes(flag.id);
+          return (
+            <label key={flag.id} className="join-warp">
+              <input
+                type="checkbox"
+                aria-label={flag.newThreadLabel}
+                checked={checked}
+                disabled={saving}
+                onChange={(e) => {
+                  setSelectedFlags((current) =>
+                    e.target.checked
+                      ? current.includes(flag.id)
+                        ? current
+                        : [...current, flag.id]
+                      : current.filter((id) => id !== flag.id),
+                  );
+                }}
+              />
+              {flag.newThreadLabel}
+            </label>
+          );
+        })}
         {candidates.length > 0 && (
           <ImportSessions
             key={project?.root}

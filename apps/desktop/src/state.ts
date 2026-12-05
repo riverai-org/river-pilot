@@ -395,6 +395,32 @@ export function unconfirmedThreads(pending: Iterable<Intent>, due: number): Set<
   return threads;
 }
 
+/**
+ * Unconfirmed `set_flag(..., enabled: true)` flags per thread: flags applied
+ * optimistically ahead of the daemon's confirmation (`intent.rev === undefined`).
+ */
+export function pendingThreadFlags(pending: Iterable<Intent>): Map<string, Set<string>> {
+  const sorted = [...pending]
+    .filter((intent) => intent.action.action === 'set_flag' && intent.rev === undefined)
+    .sort((a, b) => a.at - b.at);
+  const byThread = new Map<string, Set<string>>();
+  for (const intent of sorted) {
+    if (intent.action.action !== 'set_flag') continue;
+    let flags = byThread.get(intent.threadId);
+    if (intent.action.enabled) {
+      if (!flags) {
+        flags = new Set();
+        byThread.set(intent.threadId, flags);
+      }
+      flags.add(intent.action.flag);
+    } else if (flags) {
+      flags.delete(intent.action.flag);
+      if (flags.size === 0) byThread.delete(intent.threadId);
+    }
+  }
+  return byThread;
+}
+
 /** `state` once the host refused `intent`: the host's row with the edits still pending over it. */
 export function refuse(
   state: Snapshot,
@@ -434,6 +460,7 @@ export type LocalAction = Extract<
       | 'move_thread'
       | 'set_persistent'
       | 'set_delegate'
+      | 'set_flag'
       | 'set_instructions'
       | 'open_document'
       | 'dismiss_alert'
@@ -453,6 +480,7 @@ export function isLocalAction(action: Action): action is LocalAction {
     case 'move_thread':
     case 'set_persistent':
     case 'set_delegate':
+    case 'set_flag':
     case 'set_instructions':
     case 'open_document':
     case 'dismiss_alert':
@@ -523,6 +551,16 @@ export function applyIntent(state: Snapshot, action: LocalAction): Snapshot {
       return patch((thread) =>
         thread.delegate === action.delegate ? thread : { ...thread, delegate: action.delegate },
       );
+    case 'set_flag':
+      return patch((thread) => {
+        const current = thread.flags ?? [];
+        const has = current.includes(action.flag);
+        if (has === action.enabled) return thread;
+        const next = action.enabled
+          ? [...current, action.flag].sort()
+          : current.filter((flag) => flag !== action.flag);
+        return { ...thread, flags: next.length ? next : undefined };
+      });
     case 'set_instructions':
       return patch((thread) =>
         thread.instructions === action.instructions
@@ -647,6 +685,8 @@ function touchedFields(action: Action): (keyof Thread)[] {
       return ['persistent'];
     case 'set_delegate':
       return ['delegate'];
+    case 'set_flag':
+      return ['flags'];
     case 'set_instructions':
       return ['instructions'];
     case 'open_document':
@@ -690,6 +730,7 @@ export function refusalNote(action: Action, error: unknown): string {
     move_thread: 'move',
     set_persistent: 'persistence change',
     set_delegate: 'delegation change',
+    set_flag: 'flag change',
     set_instructions: 'instructions change',
     open_document: 'document change',
     dismiss_alert: 'dismissal',

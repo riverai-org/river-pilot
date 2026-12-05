@@ -663,6 +663,8 @@ pub async fn execute(
             // live state, and transcript are always authoritative even while
             // replication catches up. Never forward to untrusted shared hosts.
             if agent && let crate::peers::Owner::Peer(host) = crate::peers::owner(core, &target) {
+                let restricted_caller =
+                    crate::modules::readable_threads(&state.reader.lock(), &caller)?.is_some();
                 let peer = state.peers.get(&host);
                 let online = peer.as_ref().is_some_and(|peer| peer.session.connected());
                 if let Some(peer) = peer.as_ref()
@@ -670,6 +672,7 @@ pub async fn execute(
                     && online
                     && peer.runs(crate::link::PEER_AGENT_READS)
                 {
+                    let peer_supports_flags = peer.runs(crate::link::THREAD_FLAGS);
                     let remote_req = crate::session::Request::Workflow {
                         thread_id: target.clone(),
                         operation: "details".to_owned(),
@@ -678,6 +681,7 @@ pub async fn execute(
                             "view": request.view,
                             "before": request.before,
                             "agentRead": true,
+                            "restrictedRead": restricted_caller,
                         })),
                     };
                     match tokio::time::timeout(crate::peer_reads::READ_BOUND, peer.call(remote_req))
@@ -701,6 +705,7 @@ pub async fn execute(
                                 let is_state = matches!(view, crate::records::ThreadView::State);
                                 let merge_core = core.clone();
                                 let merge_tid = target.clone();
+                                let merge_caller = caller.clone();
                                 if let Ok(Ok((
                                     local_prs,
                                     local_journal,
@@ -733,6 +738,22 @@ pub async fn execute(
                                     let (children, outgoing, owned_ids, owned_req_ids) = if is_state
                                     {
                                         let threads = reader.threads()?;
+                                        let can_read = |tid: &str| {
+                                            merge_caller.is_empty()
+                                                || crate::modules::allow_thread_read(
+                                                    &reader,
+                                                    &merge_caller,
+                                                    tid,
+                                                )
+                                                .is_ok()
+                                        };
+                                        let visible: Vec<crate::model::Thread> = threads
+                                            .iter()
+                                            .filter(|thread| can_read(&thread.id))
+                                            .cloned()
+                                            .collect();
+                                        let caller_opt =
+                                            (!merge_caller.is_empty()).then_some(merge_caller.as_str());
                                         let mut children = Vec::new();
                                         let mut owned_ids = std::collections::HashSet::new();
                                         for thread in &threads {
@@ -740,10 +761,14 @@ pub async fn execute(
                                                 owned_ids.insert(thread.id.clone());
                                                 if thread.parent.as_deref()
                                                     == Some(merge_tid.as_str())
+                                                    && can_read(&thread.id)
                                                 {
-                                                    children.push(
-                                                        reader.thread_state(&thread.id, &threads)?,
-                                                    );
+                                                    children.push(reader.thread_state_for(
+                                                        &thread.id,
+                                                        &visible,
+                                                        caller_opt,
+                                                        false,
+                                                    )?);
                                                 }
                                             }
                                         }
@@ -754,7 +779,7 @@ pub async fn execute(
                                         // and completed) so stale remote stubs lacking `threadId`
                                         // (from older peers or pre-fix rows) are also dropped.
                                         let mut stmt = reader.conn.prepare(
-                                            "SELECT r.id, r.body, json_extract(r.body,'$.state')!='completed' FROM requests r JOIN threads t ON t.id=r.thread_id WHERE json_extract(r.body,'$.caller.kind')='thread' AND json_extract(r.body,'$.caller.thread')=?1 AND json_extract(t.body,'$.host')=?2 ORDER BY r.rowid",
+                                            "SELECT r.id, r.thread_id, r.body, json_extract(r.body,'$.state')!='completed' FROM requests r JOIN threads t ON t.id=r.thread_id WHERE json_extract(r.body,'$.caller.kind')='thread' AND json_extract(r.body,'$.caller.thread')=?1 AND json_extract(t.body,'$.host')=?2 ORDER BY r.rowid",
                                         )?;
                                         let mut outgoing = Vec::new();
                                         let mut owned_req_ids = std::collections::HashSet::new();
@@ -764,13 +789,15 @@ pub async fn execute(
                                                 Ok((
                                                     row.get::<_, String>(0)?,
                                                     row.get::<_, String>(1)?,
-                                                    row.get::<_, bool>(2)?,
+                                                    row.get::<_, String>(2)?,
+                                                    row.get::<_, bool>(3)?,
                                                 ))
                                             },
                                         )? {
-                                            let (req_id, body, active) = row?;
+                                            let (req_id, callee_id, body, active) = row?;
                                             owned_req_ids.insert(req_id);
                                             if active
+                                                && can_read(&callee_id)
                                                 && let Ok(v) = serde_json::from_str::<Value>(&body)
                                             {
                                                 outgoing.push(v);
@@ -1024,6 +1051,14 @@ pub async fn execute(
                                         remote_reply["resolvedNeeds"] = json!(resolved);
                                     }
                                 }
+                                filter_remote_read_reply(
+                                    &state.reader.lock(),
+                                    &caller,
+                                    &target,
+                                    view,
+                                    peer_supports_flags,
+                                    &mut remote_reply,
+                                )?;
                                 return Ok(remote_reply);
                             }
                         }
@@ -1043,6 +1078,11 @@ pub async fn execute(
                         Err(_) => {}
                     }
                 }
+                if restricted_caller {
+                    bail!(
+                        "Cannot read remote thread {target} while its owner {host} is unreachable or cannot verify thread privacy"
+                    );
+                }
                 if online {
                     let _ = crate::replica::complete_before_read(core, &target).await;
                 }
@@ -1050,11 +1090,13 @@ pub async fn execute(
                 let reconcile_core = core.clone();
                 tokio::task::spawn_blocking(move || {
                     crate::needs_human::reconcile(&reconcile_core)?;
-                    reconcile_core
-                        .state
-                        .reader
-                        .lock()
-                        .read_thread(&caller, request)
+                    let reader = reconcile_core.state.reader.lock();
+                    let _snapshot = reader
+                        .conn
+                        .is_autocommit()
+                        .then(|| reader.conn.unchecked_transaction())
+                        .transpose()?;
+                    reader.read_thread(&caller, request)
                 })
                 .await
                 .context("Joining read_thread")?
@@ -1072,18 +1114,24 @@ pub async fn execute(
                     crate::replica::complete_before_read(core, &target).await?;
                 }
                 let require_owned = !agent;
+                let restricted_remote = !agent && input["restrictedRead"] == true;
                 let check_target = target.clone();
                 let run_core = core.clone();
                 tokio::task::spawn_blocking(move || {
                     crate::needs_human::reconcile(&run_core)?;
                     let reader = run_core.state.reader.lock();
+                    let _snapshot = reader
+                        .conn
+                        .is_autocommit()
+                        .then(|| reader.conn.unchecked_transaction())
+                        .transpose()?;
                     if require_owned {
                         let thread = reader.thread(&check_target)?;
                         if !reader.owns(&thread) {
                             bail!("thread {check_target} is not owned by this daemon");
                         }
                     }
-                    reader.read_thread(&caller, request)
+                    reader.read_thread_with_scope(&caller, restricted_remote, request)
                 })
                 .await
                 .context("Joining read_thread")??
@@ -1259,7 +1307,13 @@ pub async fn execute(
                 let run_core = core.clone();
                 return tokio::task::spawn_blocking(move || {
                     crate::needs_human::reconcile(&run_core)?;
-                    run_core.state.reader.lock().sidebar_scoped(query, true)
+                    let reader = run_core.state.reader.lock();
+                    let _snapshot = reader
+                        .conn
+                        .is_autocommit()
+                        .then(|| reader.conn.unchecked_transaction())
+                        .transpose()?;
+                    reader.sidebar_scoped(query, true)
                 })
                 .await
                 .context("Joining local state read")?;
@@ -1308,6 +1362,11 @@ pub async fn execute(
             let local_state = state.clone();
             let local_task = tokio::task::spawn_blocking(move || {
                 let reader = local_state.reader.lock();
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
                 let crate::state::ScopedSidebar {
                     sidebar,
                     scoped_ids,
@@ -1744,9 +1803,29 @@ pub async fn execute(
             let source: river_pilot_harness::import::Source =
                 serde_json::from_value(input["source"].clone()).context("import source")?;
             let path = required(&input, "path")?;
+            let explicit_flags: Vec<String> = match input.get("flags") {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(str::to_owned)
+                            .context("Thread flags must be strings")
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                Some(Value::Null) | None => Vec::new(),
+                Some(_) => bail!("Thread flags must be an array of strings"),
+            };
+            for flag in &explicit_flags {
+                crate::modules::validate_thread_flag(core, None, flag, true)?;
+            }
+            let initial_flags: std::collections::BTreeSet<String> =
+                explicit_flags.into_iter().collect();
             // A repeat of an import that landed, whose answer was lost: the thread it made. One
             // that stopped partway (the daemon went down mid-import) is cleared and made again.
             if let Some(thread) = state.store.lock().imported_thread(id, path)? {
+                if !initial_flags.is_subset(&thread.flags) {
+                    bail!("Existing imported thread {id} is missing requested flags");
+                }
                 return Ok(json!(thread));
             }
             state.store.lock().discard_unfinished_import(id, path)?;
@@ -1771,10 +1850,14 @@ pub async fn execute(
             // item through the normal event path.
             let mut imported_images = Vec::new();
             // The thread with the proof, should this stop partway, that it is this import's to clear.
-            state
-                .store
-                .lock()
-                .create_import(id, title, workspace, json!(source), path)?;
+            state.store.lock().create_import_with_flags(
+                id,
+                title,
+                workspace,
+                json!(source),
+                path,
+                initial_flags,
+            )?;
             let written = (|| -> Result<Value> {
                 let thread = state.store.lock().patch(settings)?;
                 let mut store = state.store.lock();
@@ -1979,15 +2062,55 @@ pub async fn execute(
             .context("Exporting document as Markdown")??;
             json!(path)
         }
-        "plan" if input["local"] == true => state.reader.lock().plan(required(&input, "id")?)?,
+        "plan" if input["local"] == true => {
+            let reader = state.reader.lock();
+            let _snapshot = reader
+                .conn
+                .is_autocommit()
+                .then(|| reader.conn.unchecked_transaction())
+                .transpose()?;
+            let plan = reader.plan(required(&input, "id")?)?;
+            if input["restrictedRead"] == true && !plan.is_null() {
+                let Some(thread_id) = plan["threadId"].as_str() else {
+                    bail!("Artifact is missing its owning thread");
+                };
+                let Some(thread) = reader.find_thread(thread_id)? else {
+                    bail!("Artifact's owning thread {thread_id} is unavailable");
+                };
+                crate::modules::allow_restricted_flags(&thread.flags)?;
+            }
+            plan
+        }
         "plan" => {
             crate::peer_reads::plan(core, required(&input, "id")?, crate::peer_reads::READ_BOUND)
                 .await?
         }
         "plans" if input["local"] == true && input["summaries"] == true => {
-            state.reader.lock().plan_summaries()?
+            let reader = state.reader.lock();
+            let _snapshot = reader
+                .conn
+                .is_autocommit()
+                .then(|| reader.conn.unchecked_transaction())
+                .transpose()?;
+            let mut index = reader.plan_summaries()?;
+            if input["restrictedRead"] == true {
+                filter_restricted_plan_index(&reader, &mut index)?;
+            }
+            index
         }
-        "plans" if input["local"] == true => state.reader.lock().plans()?,
+        "plans" if input["local"] == true => {
+            let reader = state.reader.lock();
+            let _snapshot = reader
+                .conn
+                .is_autocommit()
+                .then(|| reader.conn.unchecked_transaction())
+                .transpose()?;
+            let mut index = reader.plans()?;
+            if input["restrictedRead"] == true {
+                filter_restricted_plan_index(&reader, &mut index)?;
+            }
+            index
+        }
         "plans" => {
             let summaries = input["summaries"] == true;
             let mut plans =
@@ -2001,6 +2124,11 @@ pub async fn execute(
         }
         "pr_index" => {
             let reader = state.reader.lock();
+            let _snapshot = reader
+                .conn
+                .is_autocommit()
+                .then(|| reader.conn.unchecked_transaction())
+                .transpose()?;
             let index = if input["openOnly"] == true {
                 reader.open_pr_index()?
             } else {
@@ -2186,6 +2314,11 @@ pub async fn execute(
                 let reader_state = state.clone();
                 return tokio::task::spawn_blocking(move || {
                     let store = reader_state.reader.lock();
+                    let _snapshot = store
+                        .conn
+                        .is_autocommit()
+                        .then(|| store.conn.unchecked_transaction())
+                        .transpose()?;
                     let mut report = store.activity_scoped(&from, &to, true)?;
                     let ids: Vec<&str> = report["threads"]
                         .as_array()
@@ -2235,6 +2368,11 @@ pub async fn execute(
             let to_local = to.clone();
             let local_task = tokio::task::spawn_blocking(move || {
                 let store = local_state.reader.lock();
+                let _snapshot = store
+                    .conn
+                    .is_autocommit()
+                    .then(|| store.conn.unchecked_transaction())
+                    .transpose()?;
                 let report = store.activity(&from_local, &to_local)?;
                 let mut last_seq = std::collections::HashMap::new();
                 let mut complete = std::collections::HashSet::new();
@@ -2670,7 +2808,43 @@ pub async fn execute(
         }
         "create" => {
             Uuid::parse_str(id).context("invalid new thread ID")?;
+            let explicit_flags: Vec<String> = match input.get("flags") {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(str::to_owned)
+                            .context("Thread flags must be strings")
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                Some(Value::Null) | None => Vec::new(),
+                Some(_) => bail!("Thread flags must be an array of strings"),
+            };
+            for flag in &explicit_flags {
+                crate::modules::validate_thread_flag(core, None, flag, true)?;
+            }
+            let mut initial_flags: std::collections::BTreeSet<String> =
+                explicit_flags.into_iter().collect();
+            if let Some(Value::Array(items)) = input.get("inheritedFlags") {
+                let mut inherited = std::collections::BTreeSet::new();
+                for item in items {
+                    let flag = item
+                        .as_str()
+                        .context("Inherited thread flags must be strings")?;
+                    inherited.insert(flag.to_owned());
+                }
+                crate::modules::require_recognized_flags(&inherited)?;
+                initial_flags.extend(inherited);
+            }
+            if let Some(creator) = input["creator"].as_str()
+                && let Some(parent) = state.store.lock().find_thread(creator)?
+            {
+                initial_flags.extend(crate::modules::inherited_thread_flags(&parent));
+            }
             if let Ok(thread) = state.store.lock().thread(id) {
+                if !initial_flags.is_subset(&thread.flags) {
+                    bail!("Existing thread {id} is missing requested flags");
+                }
                 return Ok(json!(thread));
             }
             let title = required(&input, "title")?;
@@ -2738,7 +2912,12 @@ pub async fn execute(
             // River Pilot starts does not (`Thread::user_model_at`).
             let human = actor == JournalActor::Human;
             let (mut thread, moved) = state.store.lock().with_journal_actor(actor, |store| {
-                store.create_in(id, title, workspace, warp)?;
+                if let Some(creator) = input["creator"].as_str()
+                    && let Some(parent) = store.find_thread(creator)?
+                {
+                    initial_flags.extend(crate::modules::inherited_thread_flags(&parent));
+                }
+                store.create_in_with_flags(id, title, workspace, warp, initial_flags)?;
                 if human {
                     settings["userModelAt"] = json!(store.now()?);
                 }
@@ -3455,6 +3634,205 @@ pub(crate) fn spawn_setup(core: Core, id: String) -> Result<()> {
             debug!(thread = %id, "workspace setup no longer owns binding");
         }
     });
+    Ok(())
+}
+
+fn flags_from_value(value: &Value) -> std::collections::BTreeSet<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|flag| flag.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn filter_remote_read_reply(
+    store: &crate::store::Store,
+    caller: &str,
+    target: &str,
+    view: crate::records::ThreadView,
+    peer_supports_flags: bool,
+    reply: &mut Value,
+) -> Result<()> {
+    if caller.is_empty() {
+        return Ok(());
+    }
+    let readable = crate::modules::readable_threads(store, caller)?;
+    let restricted = readable.is_some();
+    if restricted {
+        crate::modules::allow_thread_read(store, caller, target)?;
+        let authoritative_flags = match view {
+            crate::records::ThreadView::Records => {
+                if peer_supports_flags && !reply["thread"].is_object() {
+                    bail!("Remote thread records reply omitted authoritative thread metadata");
+                }
+                flags_from_value(&reply["thread"]["flags"])
+            }
+            crate::records::ThreadView::State => {
+                if peer_supports_flags && !reply["flags"].is_array() {
+                    bail!("Remote thread state reply omitted authoritative thread flags");
+                }
+                flags_from_value(&reply["flags"])
+            }
+            crate::records::ThreadView::Transcript => {
+                if peer_supports_flags && !reply["threadFlags"].is_array() {
+                    bail!("Remote thread transcript reply omitted authoritative thread flags");
+                }
+                flags_from_value(&reply["threadFlags"])
+            }
+        };
+        crate::modules::allow_restricted_flags(&authoritative_flags)?;
+    }
+    if let Some(obj) = reply.as_object_mut() {
+        obj.remove("threadFlags");
+    }
+    let can_read = |tid: &str| {
+        readable
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(tid))
+            && (store.find_thread(tid).ok().flatten().is_none()
+                || crate::modules::allow_thread_read(store, caller, tid).is_ok())
+    };
+    let field_ok = |id: Option<&str>| match id {
+        Some(id) => can_read(id),
+        None => !restricted,
+    };
+    let decision_ok = |entry: &Value| {
+        field_ok(entry["threadId"].as_str())
+            && entry["url"]
+                .as_str()
+                .and_then(|url| url.strip_prefix("thread:"))
+                .is_none_or(&can_read)
+    };
+    match view {
+        crate::records::ThreadView::State => {
+            let mut filtered = false;
+            if let Some(children) = reply["children"].as_array_mut() {
+                let before = children.len();
+                children.retain(|child| {
+                    if !field_ok(child["threadId"].as_str()) {
+                        return false;
+                    }
+                    if restricted {
+                        if peer_supports_flags && !child["flags"].is_array() {
+                            return false;
+                        }
+                        let flags = flags_from_value(&child["flags"]);
+                        if crate::modules::allow_restricted_flags(&flags).is_err() {
+                            return false;
+                        }
+                    }
+                    true
+                });
+                filtered |= children.len() != before;
+                for child in children.iter_mut() {
+                    if let Some(inbox) = child["peerInbox"].as_array_mut() {
+                        inbox.retain(|entry| entry["from"].as_str().is_none_or(&can_read));
+                    }
+                    if let Some(requests) = child["requests"].as_array_mut() {
+                        requests
+                            .retain(|row| row["caller"]["thread"].as_str().is_none_or(&can_read));
+                    }
+                    if let Some(queued) = child["queued"].as_array_mut() {
+                        queued.retain(|row| row["from"].as_str().is_none_or(&can_read));
+                    }
+                    if let Some(answers) = child["pendingAnswers"].as_array_mut() {
+                        answers.retain(|row| row["from"].as_str().is_none_or(&can_read));
+                    }
+                }
+            }
+            if let Some(outgoing) = reply["outgoingRequests"].as_array_mut() {
+                let before = outgoing.len();
+                outgoing.retain(|row| field_ok(row["threadId"].as_str()));
+                filtered |= outgoing.len() != before;
+            }
+            if let Some(inbox) = reply["peerInbox"].as_array_mut() {
+                inbox.retain(|entry| entry["from"].as_str().is_none_or(&can_read));
+            }
+            if let Some(requests) = reply["requests"].as_array_mut() {
+                requests.retain(|row| row["caller"]["thread"].as_str().is_none_or(&can_read));
+            }
+            if let Some(queued) = reply["queued"].as_array_mut() {
+                queued.retain(|row| row["from"].as_str().is_none_or(&can_read));
+            }
+            if let Some(answers) = reply["pendingAnswers"].as_array_mut() {
+                answers.retain(|row| row["from"].as_str().is_none_or(&can_read));
+            }
+            if filtered || restricted {
+                let has_outgoing = reply["outgoingRequests"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty());
+                let has_active_child = reply["children"].as_array().is_some_and(|children| {
+                    children.iter().any(|child| {
+                        matches!(
+                            child["delegation"].as_str(),
+                            Some("working" | "result_ready")
+                        )
+                    })
+                });
+                reply["unresolvedWork"] = json!(has_outgoing || has_active_child);
+            }
+        }
+        crate::records::ThreadView::Records => {
+            if let Some(plans) = reply["delegatedPlans"].as_array_mut() {
+                plans.retain(|plan| field_ok(plan["threadId"].as_str()));
+            }
+            if let Some(inbox) = reply["peerInbox"].as_array_mut() {
+                inbox.retain(|entry| entry["event"]["from"].as_str().is_none_or(&can_read));
+            }
+            if let Some(requests) = reply["requests"].as_array_mut() {
+                requests.retain(|row| row["caller"]["thread"].as_str().is_none_or(&can_read));
+            }
+            if let Some(queued) = reply["queued"].as_array_mut() {
+                queued.retain(|row| row["from"].as_str().is_none_or(&can_read));
+            }
+            if let Some(decisions) = reply["humanDecisions"].as_array_mut() {
+                decisions.retain(&decision_ok);
+            }
+            if let Some(completed) = reply["completedNeeds"].as_array_mut() {
+                completed.retain(|entry| decision_ok(&entry["declaration"]));
+            }
+        }
+        crate::records::ThreadView::Transcript => {}
+    }
+    if let Some(needs) = reply["needsHuman"].as_array_mut() {
+        needs.retain(&decision_ok);
+    }
+    if let Some(resolved) = reply["resolvedNeeds"].as_array_mut() {
+        resolved.retain(&decision_ok);
+    }
+    Ok(())
+}
+
+pub(crate) fn filter_restricted_plan_index(
+    reader: &crate::store::Store,
+    index: &mut Value,
+) -> Result<()> {
+    let mut blocked = std::collections::HashSet::new();
+    for (id, _, flags) in reader.flagged_threads()? {
+        if crate::modules::allow_restricted_flags(&flags).is_err() {
+            blocked.insert(id);
+        }
+    }
+    let thread_allowed = |thread_id: Option<&str>| -> bool {
+        let Some(thread_id) = thread_id else {
+            return false;
+        };
+        if blocked.contains(thread_id) {
+            return false;
+        }
+        reader
+            .find_thread(thread_id)
+            .ok()
+            .flatten()
+            .is_some_and(|thread| crate::modules::allow_restricted_flags(&thread.flags).is_ok())
+    };
+    if let Some(plans) = index["plans"].as_array_mut() {
+        plans.retain(|artifact| thread_allowed(artifact["threadId"].as_str()));
+    }
+    if let Some(threads) = index["threads"].as_array_mut() {
+        threads.retain(|thread| thread_allowed(thread["id"].as_str()));
+    }
     Ok(())
 }
 

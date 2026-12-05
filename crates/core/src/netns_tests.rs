@@ -937,6 +937,45 @@ fn two_nats_hole_punch_to_a_direct_path() -> Result<()> {
     })
 }
 
+/// The address a computer with no relay listens on goes and comes back, as
+/// a VPN's does when it restarts. iroh cannot bind its socket again there
+/// and, with no other transport left, ends its endpoint for good. The
+/// daemon says it cannot listen, and once the address is back it serves
+/// again with the same key on the same port. (With a relay iroh keeps its
+/// endpoint, on the relay alone, and binds the socket again by itself.)
+#[test]
+#[ignore = "nightly: network namespaces"]
+fn a_computer_whose_address_went_and_came_back_serves_again() -> Result<()> {
+    in_namespaces(
+        "netns_tests::a_computer_whose_address_went_and_came_back_serves_again",
+        || {
+            let net = Net::build(Nat::Easy, EASY_PHONE)?;
+            let connections = net.connections(json!({"listen": [COMPUTER], "relays": "none"}));
+            let world = World::start(Some(connections), None)?;
+            let serving = |state: &EndpointState| match state {
+                EndpointState::Ready { id, port, .. } => Some((id.clone(), *port)),
+                _ => None,
+            };
+            let before = world
+                .endpoint_until("ready", move |state| serving(state).is_some())
+                .map(|state| serving(&state))?;
+
+            let address = format!("{COMPUTER}/24");
+            run(&["ip", "-n", "daemon", "addr", "del", &address, "dev", "eth0"])?;
+            world.endpoint_until("to say it cannot listen", |state| {
+                matches!(state, EndpointState::Failed { .. })
+            })?;
+
+            run(&["ip", "-n", "daemon", "addr", "add", &address, "dev", "eth0"])?;
+            let after = world
+                .endpoint_until("ready again", move |state| serving(state).is_some())
+                .map(|state| serving(&state))?;
+            ensure!(after == before, "it came back as {after:?}, not {before:?}");
+            Ok(())
+        },
+    )
+}
+
 /// A phone behind a symmetric NAT: hole punching cannot get through, so the
 /// phone stays on the relay, and its calls are answered there.
 #[test]

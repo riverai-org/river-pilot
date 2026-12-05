@@ -156,7 +156,12 @@ Rust toolchain with the Android targets
 `cargo install cargo-ndk --version 4.1.2 --locked`, and NDK r27d
 (`sdkmanager "ndk;27.3.13750724"`, or `ANDROID_NDK_HOME`). cargo-ndk aligns
 the 64-bit libraries for 16 KB pages, and the tasks package only the crate's own
-library. Release builds take the workspace's `mobile-release` cargo profile (fat
+library. Android Studio on macOS starts Gradle without your shell's `PATH`, so
+the tasks that run cargo, these and the kit's, also look for it in
+`$CARGO_HOME/bin`, or in `~/.cargo/bin` when `CARGO_HOME` is unset. Without
+`ANDROID_NDK_HOME`, cargo-ndk takes the newest NDK of the SDK at `ANDROID_HOME`,
+or at `~/Library/Android/sdk`. Release builds take the workspace's
+`mobile-release` cargo profile (fat
 LTO, one codegen unit: arm64's library is 12.5 MB rather than 17.6 MB, and takes
 about three minutes per ABI on four cores); debug builds take `release`, which
 builds faster, unless `-PriverPilot.debugRustProfile=mobile-release`.

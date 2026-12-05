@@ -20,6 +20,23 @@ kotlin {
 }
 
 /**
+ * cargo for the tasks here, as app/build.gradle.kts has it. Android Studio on macOS starts Gradle
+ * without the shell's PATH, so without the folder rustup installs cargo in: `path` is PATH with
+ * that folder after the rest, and `executable` is cargo by its full path, since the JVM looks a
+ * command up on its own PATH, not on the one it gives the process.
+ */
+object Cargo {
+    // Read for each build: a Gradle daemon outlives the environment it started in.
+    val path: String
+        get() =
+            listOfNotNull(System.getenv("PATH"), File(System.getenv("CARGO_HOME") ?: "${System.getProperty("user.home")}/.cargo", "bin").path)
+                .joinToString(File.pathSeparator)
+
+    val executable: String
+        get() = path.split(File.pathSeparator).map { File(it, "cargo") }.firstOrNull { it.isFile && it.canExecute() }?.path ?: "cargo"
+}
+
+/**
  * River Pilot's native library (the Rust crate river-pilot-mobile-ffi) built for this computer, with its
  * `jvm-host` feature, which binds `MobileCore`'s hook as the Android build does. The kit's tests
  * load it; the Kotlin binding is generated from it. Needs cargo.
@@ -48,12 +65,13 @@ abstract class HostLibrary : DefaultTask() {
         val target = cargoTarget.get().asFile
         exec.exec {
             workingDir = workspace.get().asFile
+            environment("PATH", Cargo.path)
             environment("CARGO_TARGET_DIR", target.absolutePath)
             // For tests only: no debug info or incremental state, which made this folder many GB.
             environment("CARGO_PROFILE_DEV_DEBUG", "false")
             environment("CARGO_INCREMENTAL", "0")
             // The shared library alone: not the static one iOS links.
-            commandLine("cargo", "rustc", "--locked", "-p", "river-pilot-mobile-ffi", "--lib", "--crate-type", "cdylib", "--features", "jvm-host")
+            commandLine(Cargo.executable, "rustc", "--locked", "-p", "river-pilot-mobile-ffi", "--lib", "--crate-type", "cdylib", "--features", "jvm-host")
         }
         val out = output.get().asFile
         out.deleteRecursively()
@@ -88,11 +106,12 @@ abstract class KotlinBinding : DefaultTask() {
         val built = library.get().asFile.listFiles().orEmpty().single()
         exec.exec {
             workingDir = workspace.get().asFile
+            environment("PATH", Cargo.path)
             environment("CARGO_TARGET_DIR", cargoTarget.get().asFile.absolutePath)
             environment("CARGO_PROFILE_DEV_DEBUG", "false")
             environment("CARGO_INCREMENTAL", "0")
             commandLine(
-                "cargo", "run", "--locked", "--quiet", "-p", "river-pilot-sync-bindgen", "--",
+                Cargo.executable, "run", "--locked", "--quiet", "-p", "river-pilot-sync-bindgen", "--",
                 "generate", "--library", built.absolutePath, "--language", "kotlin", "--no-format", "--out-dir", out.absolutePath,
             )
         }

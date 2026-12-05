@@ -10,7 +10,7 @@ use crate::{
     config::Config,
     model::{SetupState, Status, Workspace},
     peers::Peer,
-    session::{Request, handle_in},
+    session::{CallPolicy, Request, handle_in, handle_in_with_policy},
     store::{Store, rows},
 };
 
@@ -451,6 +451,7 @@ async fn an_import_is_refused_from_anything_but_a_linked_daemon() -> Result<()> 
         Request::ImportThread {
             manifest: json!({}),
             offer: None,
+            has_flags: false,
         },
         None,
     )
@@ -1506,5 +1507,343 @@ async fn an_import_waits_while_worktree_cleanup_is_choosing_names() -> Result<()
     drop(naming);
     let fork = fork.await??;
     crate::action::await_setup(&b, fork["id"].as_str().unwrap()).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn handoff_enforces_thread_flags_on_actual_transfer_and_offer_fetch() -> Result<()> {
+    // 1. Wire capability requirements for ImportThread and HandoffOffer.
+    assert_eq!(
+        Request::ImportThread {
+            manifest: Value::Null,
+            offer: None,
+            has_flags: false,
+        }
+        .requires(),
+        Some(crate::link::wire::THREAD_HANDOFF)
+    );
+    assert_eq!(
+        Request::ImportThread {
+            manifest: Value::Null,
+            offer: None,
+            has_flags: true,
+        }
+        .requires(),
+        Some(crate::link::wire::THREAD_FLAGS)
+    );
+    assert_eq!(
+        Request::HandoffOffer {
+            token: "tok".into(),
+            has_flags: false,
+        }
+        .requires(),
+        Some(crate::link::wire::THREAD_HANDOFF)
+    );
+    assert_eq!(
+        Request::HandoffOffer {
+            token: "tok".into(),
+            has_flags: true,
+        }
+        .requires(),
+        Some(crate::link::wire::THREAD_FLAGS)
+    );
+
+    let (a_root, b_root) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let (a, b) = (core(a_root.path())?, core(b_root.path())?);
+    let id = source(&a)?;
+    a.state.store.lock().set_flag(&id, "private", true)?;
+    let flagged_manifest = a.state.store.lock().manifest(&id)?;
+
+    // 2. Direct ImportThread with has_flags: false carrying flags is refused by the receiver.
+    let spoofed_err = handle_in(
+        &b,
+        Actor::Peer(host(&a)),
+        Request::ImportThread {
+            manifest: flagged_manifest.clone(),
+            offer: None,
+            has_flags: false,
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{spoofed_err:#}").contains("has_flags"),
+        "expected has_flags mismatch error, got: {spoofed_err:#}"
+    );
+    assert!(owned(&b)?.is_empty());
+
+    // 3. Direct data lane: control reports THREAD_FLAGS, data connection lacks it.
+    struct SplitLaneLink {
+        from: String,
+        target: crate::app::WeakCore,
+    }
+    impl crate::peers::Session for SplitLaneLink {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            Box::pin(async move {
+                let data_caps = [
+                    crate::session::HOSTS_CAPABILITY,
+                    crate::link::wire::THREAD_HANDOFF,
+                ];
+                if let Some(needed) = request.requires()
+                    && !data_caps.contains(&needed)
+                {
+                    anyhow::bail!("Update River Pilot on b: data lane lacks {needed}");
+                }
+                let peer = self.target.upgrade().context("peer gone")?;
+                handle_in(&peer, Actor::Peer(self.from.clone()), request, None).await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "capabilities": [
+                        crate::session::HOSTS_CAPABILITY,
+                        crate::link::wire::THREAD_HANDOFF,
+                        crate::link::wire::THREAD_FLAGS,
+                        crate::link::thread_flag_capability("private"),
+                    ]
+                }
+            })
+        }
+        fn data_lane(&self) -> bool {
+            true
+        }
+    }
+    let split_session: Arc<dyn crate::peers::Session> = Arc::new(SplitLaneLink {
+        from: host(&a),
+        target: b.downgrade(),
+    });
+    a.state.peers.register(Arc::new(Peer::new(
+        host(&b),
+        "b".into(),
+        split_session.clone(),
+    )))?;
+    let split_err = fork_to(&a, &id, None, &b).await.unwrap_err();
+    assert!(
+        format!("{split_err:#}").contains(crate::link::wire::THREAD_FLAGS),
+        "split data lane without THREAD_FLAGS must reject ImportThread: {split_err:#}"
+    );
+    assert!(owned(&b)?.is_empty());
+    a.state.peers.unregister(&host(&b), &split_session);
+
+    // 4. Offer + HandoffOffer leg: when b dialed a (a has dialed=false), a sends an offer
+    // and b fetches via HandoffOffer. If b's HandoffOffer connection lacks THREAD_FLAGS
+    // (even if b omits has_flags on the wire), a refuses to hand out the flagged manifest.
+    // Intercept offer token from a -> b so we can test HandoffOffer with downgraded CallPolicy.
+    struct OfferDowngradeLink {
+        offerer: crate::app::WeakCore,
+        target_host: String,
+    }
+    impl crate::peers::Session for OfferDowngradeLink {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            Box::pin(async move {
+                let Request::ImportThread {
+                    offer: Some(token),
+                    has_flags: true,
+                    ..
+                } = request
+                else {
+                    anyhow::bail!("expected flagged ImportThread offer");
+                };
+                let offerer = self.offerer.upgrade().context("offerer gone")?;
+                // Downgraded peer tries to fetch the offer with has_flags: false and
+                // peer_supports_thread_flags: false on the HandoffOffer connection.
+                handle_in_with_policy(
+                    &offerer,
+                    Actor::Peer(self.target_host.clone()),
+                    Request::HandoffOffer {
+                        token,
+                        has_flags: false,
+                    },
+                    None,
+                    CallPolicy {
+                        require_simulator_probe: false,
+                        peer_supports_thread_flags: false,
+                        peer_supported_flags: std::collections::BTreeSet::new(),
+                    },
+                )
+                .await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "capabilities": [
+                        crate::session::HOSTS_CAPABILITY,
+                        crate::link::wire::THREAD_HANDOFF,
+                        crate::link::wire::THREAD_FLAGS,
+                        crate::link::thread_flag_capability("private"),
+                    ]
+                }
+            })
+        }
+        fn data_lane(&self) -> bool {
+            false
+        }
+    }
+    let downgrade_session: Arc<dyn crate::peers::Session> = Arc::new(OfferDowngradeLink {
+        offerer: a.downgrade(),
+        target_host: host(&b),
+    });
+    a.state.peers.register(Arc::new(Peer::new(
+        host(&b),
+        "b".into(),
+        downgrade_session.clone(),
+    )))?;
+    let offer_downgrade_err = fork_to(&a, &id, None, &b).await.unwrap_err();
+    assert!(
+        format!("{offer_downgrade_err:#}").contains("Update River Pilot"),
+        "downgraded HandoffOffer connection must be refused: {offer_downgrade_err:#}"
+    );
+    assert!(owned(&b)?.is_empty());
+    a.state.peers.unregister(&host(&b), &downgrade_session);
+
+    // 5. Offer + HandoffOffer hands out the flagged manifest when the fetching connection
+    // advertises THREAD_FLAGS, and fetch_offer requires THREAD_FLAGS on its outbound data lane.
+    struct OfferVerifiedLink {
+        offerer: crate::app::WeakCore,
+        target_host: String,
+    }
+    impl crate::peers::Session for OfferVerifiedLink {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            Box::pin(async move {
+                let Request::ImportThread {
+                    offer: Some(token),
+                    has_flags: true,
+                    ..
+                } = request
+                else {
+                    anyhow::bail!("expected flagged ImportThread offer");
+                };
+                let offerer = self.offerer.upgrade().context("offerer gone")?;
+                let fetched = handle_in_with_policy(
+                    &offerer,
+                    Actor::Peer(self.target_host.clone()),
+                    Request::HandoffOffer {
+                        token,
+                        has_flags: true,
+                    },
+                    None,
+                    CallPolicy {
+                        require_simulator_probe: false,
+                        peer_supports_thread_flags: true,
+                        peer_supported_flags: std::collections::BTreeSet::from(["private".into()]),
+                    },
+                )
+                .await?;
+                assert!(
+                    crate::handoff::manifest_has_flags(&fetched),
+                    "capable HandoffOffer connection must receive flagged manifest"
+                );
+                let mut thread = fetched["details"]["thread"].clone();
+                thread["host"] = json!(self.target_host);
+                Ok(json!({
+                    "outcome": "created",
+                    "thread": thread,
+                }))
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "capabilities": [
+                        crate::session::HOSTS_CAPABILITY,
+                        crate::link::wire::THREAD_HANDOFF,
+                        crate::link::wire::THREAD_FLAGS,
+                        crate::link::thread_flag_capability("private"),
+                    ]
+                }
+            })
+        }
+        fn data_lane(&self) -> bool {
+            false
+        }
+    }
+    let verified_session: Arc<dyn crate::peers::Session> = Arc::new(OfferVerifiedLink {
+        offerer: a.downgrade(),
+        target_host: host(&b),
+    });
+    a.state.peers.register(Arc::new(Peer::new(
+        host(&b),
+        "b".into(),
+        verified_session.clone(),
+    )))?;
+    let handed = fork_to(&a, &id, None, &b).await?;
+    assert_eq!(handed["flags"], json!(["private"]));
+    a.state.peers.unregister(&host(&b), &verified_session);
+
+    // 6. Direct data lane to an OSS peer advertising generic THREAD_FLAGS without
+    // `thread_flag:private` is refused BEFORE sending ImportThread.
+    let direct_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct OssDirectLink {
+        sent: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl crate::peers::Session for OssDirectLink {
+        fn request(
+            &self,
+            _request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            self.sent.store(true, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { anyhow::bail!("must never send manifest to OSS peer") })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "capabilities": [
+                        crate::session::HOSTS_CAPABILITY,
+                        crate::link::wire::THREAD_HANDOFF,
+                        crate::link::wire::THREAD_FLAGS,
+                    ]
+                }
+            })
+        }
+        fn data_lane(&self) -> bool {
+            true
+        }
+    }
+    let oss_session: Arc<dyn crate::peers::Session> = Arc::new(OssDirectLink {
+        sent: direct_sent.clone(),
+    });
+    a.state.peers.register(Arc::new(Peer::new(
+        host(&b),
+        "oss-b".into(),
+        oss_session.clone(),
+    )))?;
+    let oss_err = fork_to(&a, &id, None, &b).await.unwrap_err();
+    assert!(
+        format!("{oss_err:#}").contains("private"),
+        "OSS peer lacking thread_flag:private must be refused on direct handoff: {oss_err:#}"
+    );
+    assert!(
+        !direct_sent.load(std::sync::atomic::Ordering::SeqCst),
+        "private manifest must never be transmitted over ImportThread to an OSS peer"
+    );
+    a.state.peers.unregister(&host(&b), &oss_session);
     Ok(())
 }

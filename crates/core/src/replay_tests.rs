@@ -112,11 +112,12 @@ const NOW_SAFE: [&str; 7] = [
 
 /// Backend methods added since every method declared its replay, which no
 /// earlier daemon answered; each only reads, so each is safe.
-const ADDED_SAFE: [&str; 4] = [
+const ADDED_SAFE: [&str; 5] = [
     "waiting",
     "host_iroh_status",
     "host_iroh_probe",
     "provider_offer",
+    "extension_metadata",
 ];
 
 /// The variant names serde knows for an enum tagged by `tag`, from the
@@ -171,6 +172,7 @@ fn actions() -> Vec<Action> {
         json!({"action": "set_reports_to", "id": "t", "thread": "c"}),
         json!({"action": "set_persistent", "id": "t", "persistent": null}),
         json!({"action": "set_delegate", "id": "t", "delegate": true}),
+        json!({"action": "set_flag", "id": "t", "flag": "f", "enabled": true}),
         json!({"action": "save_draft", "id": "t", "draft": "x", "scroll": null}),
         json!({"action": "send", "id": "t", "prompt": "hi", "skills": [], "attachments": []}),
         json!({"action": "send", "id": "t", "request": "r", "prompt": "hi", "skills": [], "attachments": []}),
@@ -329,8 +331,12 @@ fn requests() -> Vec<Request> {
         Request::ImportThread {
             manifest: Value::Null,
             offer: None,
+            has_flags: false,
         },
-        Request::HandoffOffer { token: "o".into() },
+        Request::HandoffOffer {
+            token: "o".into(),
+            has_flags: false,
+        },
         Request::ScriptEvent {
             thread_id: "t".into(),
             label: None,

@@ -279,6 +279,14 @@ enum ThreadCommand {
         thread: String,
         title: String,
     },
+    /// Sets or clears an extension-owned boolean flag on a thread.
+    Flag {
+        thread: String,
+        flag: String,
+        /// Clear the flag instead of setting it.
+        #[arg(long)]
+        off: bool,
+    },
 }
 
 /// Where and how a new thread starts.
@@ -302,6 +310,9 @@ struct Place {
     worktree: bool,
     #[arg(long, requires = "worktree")]
     branch: Option<String>,
+    /// Extension-owned boolean flag to set on the new thread (repeatable).
+    #[arg(long = "flag")]
+    flags: Vec<String>,
 }
 
 impl Place {
@@ -325,14 +336,25 @@ impl Place {
                 input[field] = json!(value);
             }
         }
+        if !self.flags.is_empty() {
+            input["flags"] = json!(self.flags);
+        }
         let conn = match &self.host {
             Some(host) => river_pilot.host(host, &mut input),
             None => river_pilot.first(),
         };
+        if !self.flags.is_empty() && !conn.can(river_pilot_core::link::THREAD_FLAGS)? {
+            bail!(Unavailable(format!(
+                "{} runs a River Pilot that does not support thread flags; update it",
+                conn.target.name
+            )));
+        }
         // A thread on a linked host starts in the folder the link names
         // for it, as one the window starts there does, when the command
         // names none: that host has no default folder of its own to take.
-        if let (None, Some(host)) = (&self.cwd, input["host"].as_str()) {
+        if let Some(host) = input["host"].as_str().map(str::to_owned)
+            && (self.cwd.is_none() || !self.flags.is_empty())
+        {
             let hosts = conn.hosts()?;
             let listed = |under: &Value| under.as_array().cloned().unwrap_or_default();
             let peers = listed(&hosts["hosts"]);
@@ -340,29 +362,65 @@ impl Place {
             let chosen = peers
                 .iter()
                 .find(|linked| linked["id"] == host || linked["name"] == host);
-            let name = chosen.map_or(json!(host), |linked| linked["name"].clone());
-            // The settings name a folder for the host this daemon links
-            // to, by that host's name. The folder is the chosen host's
-            // only when the chosen host is that link: not a host that
-            // linked itself to this daemon under the same name, which
-            // shows in place of a link not made yet, and not one of two
-            // hosts of one name, which cannot be told apart there. Such a
-            // host starts the thread in its own default folder.
-            let outgoing = chosen.is_some_and(|linked| linked["inbound"] != true);
-            let one =
-                |named: &[Value]| named.iter().filter(|linked| linked["name"] == name).count() == 1;
-            let settings = listed(&hosts["config"]["hosts"]);
-            let workspace = settings
-                .iter()
-                .find(|linked| linked["name"] == name)
-                .filter(|_| outgoing && one(&peers) && one(&settings))
-                .map(|linked| linked["workspace"].clone())
-                .filter(|workspace| workspace.as_str().is_some_and(|folder| !folder.is_empty()));
-            if let Some(workspace) = workspace {
-                input["cwd"] = workspace;
+            if !self.flags.is_empty()
+                && let Some(caps) =
+                    chosen.and_then(|linked| linked["daemon"]["capabilities"].as_array())
+                && !caps
+                    .iter()
+                    .any(|cap| cap == river_pilot_core::link::THREAD_FLAGS)
+            {
+                let name = chosen
+                    .and_then(|linked| linked["name"].as_str())
+                    .unwrap_or(&host);
+                bail!(Unavailable(format!(
+                    "{name} runs a River Pilot that does not support thread flags; update it"
+                )));
+            }
+            if self.cwd.is_none() {
+                let name = chosen.map_or(json!(host), |linked| linked["name"].clone());
+                // The settings name a folder for the host this daemon links
+                // to, by that host's name. The folder is the chosen host's
+                // only when the chosen host is that link: not a host that
+                // linked itself to this daemon under the same name, which
+                // shows in place of a link not made yet, and not one of two
+                // hosts of one name, which cannot be told apart there. Such a
+                // host starts the thread in its own default folder.
+                let outgoing = chosen.is_some_and(|linked| linked["inbound"] != true);
+                let one = |named: &[Value]| {
+                    named.iter().filter(|linked| linked["name"] == name).count() == 1
+                };
+                let settings = listed(&hosts["config"]["hosts"]);
+                let workspace = settings
+                    .iter()
+                    .find(|linked| linked["name"] == name)
+                    .filter(|_| outgoing && one(&peers) && one(&settings))
+                    .map(|linked| linked["workspace"].clone())
+                    .filter(|workspace| {
+                        workspace.as_str().is_some_and(|folder| !folder.is_empty())
+                    });
+                if let Some(workspace) = workspace {
+                    input["cwd"] = workspace;
+                }
             }
         }
-        conn.workflow(thread, "create", input)?;
+        let created = conn.workflow(thread, "create", input)?;
+        if !self.flags.is_empty() {
+            let actual: std::collections::HashSet<&str> = created["flags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            for flag in &self.flags {
+                let flag = flag.trim();
+                if flag.is_empty() || !actual.contains(flag) {
+                    bail!(
+                        "{} created thread {thread} without requested flag {flag:?}; refusing to send the message",
+                        conn.target.name
+                    );
+                }
+            }
+        }
         Ok(conn)
     }
 }
@@ -1005,6 +1063,13 @@ fn thread(river_pilot: &mut RiverPilot, command: ThreadCommand, out: &Out) -> Re
                 .thread(&thread)?
                 .act(json!({"action": "set_title", "id": thread, "title": title}))?;
             out.done("Renamed")
+        }
+        ThreadCommand::Flag { thread, flag, off } => {
+            let enabled = !off;
+            river_pilot.thread(&thread)?.act(
+                json!({"action": "set_flag", "id": thread, "flag": flag, "enabled": enabled}),
+            )?;
+            out.done(if enabled { "Flag set" } else { "Flag cleared" })
         }
     }
 }

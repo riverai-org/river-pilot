@@ -308,6 +308,10 @@ pub(crate) fn readable(
         !source.memory_agent,
         "the memory agent's own transcript is filing talk, not a source"
     );
+    ensure!(
+        !crate::modules::is_thread_isolated(source),
+        "that thread is isolated and may not be read for memory"
+    );
     let participation = crate::memory::participation(
         setting,
         source,
@@ -642,6 +646,7 @@ impl Pending {
 /// One analysis to run.
 #[derive(Clone, Debug)]
 pub(crate) struct Call {
+    pub thread: String,
     pub model: String,
     pub instructions: &'static str,
     pub input: String,
@@ -885,6 +890,7 @@ where
     findings.asked = true;
     let shown: BTreeSet<&str> = held.iter().map(|note| note.id.as_str()).collect();
     let call = Call {
+        thread: slice.thread.clone(),
         model: model.to_owned(),
         instructions: ANALYST,
         input: input(slice, &held, learn),
@@ -980,7 +986,7 @@ where
 /// with no tools, so nothing a transcript says can act.
 pub(crate) async fn ask_model(core: &Core, call: Call) -> Result<Reply> {
     use river_pilot_harness::{ResponsesClient, responses::Request};
-    let client = crate::providers::RoutedClient::new(core.clone());
+    let client = crate::providers::RoutedClient::new(core.clone()).with_thread(call.thread);
     let request = Request {
         model: call.model,
         instructions: call.instructions.to_owned(),

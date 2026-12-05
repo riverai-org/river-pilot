@@ -368,6 +368,43 @@ pub const WINDOWS_PATHS: &str = "windows_paths";
 /// `fork_to_host` on its own threads.
 pub const THREAD_HANDOFF: &str = "thread_handoff";
 
+/// A daemon capability: it persists, validates, and enforces extension-owned
+/// `Thread.flags` on `set_flag`, `create`, `import`, remote `warp spawn`, and
+/// `fork_to_host`.
+pub const THREAD_FLAGS: &str = "thread_flags";
+
+/// Capability prefix naming one extension-owned thread flag this daemon
+/// recognizes and can enforce (for example `"thread_flag:private"`). Only
+/// honored when paired with `THREAD_FLAGS`.
+pub const THREAD_FLAG_CAPABILITY_PREFIX: &str = "thread_flag:";
+
+/// Capability token advertising support for thread flag `flag`.
+pub fn thread_flag_capability(flag: &str) -> String {
+    format!("{THREAD_FLAG_CAPABILITY_PREFIX}{flag}")
+}
+
+/// Thread flags a peer can enforce, decoded from its `Hello.capabilities`.
+/// Returns an empty set whenever `THREAD_FLAGS` is absent.
+pub fn supported_flags(capabilities: &[String]) -> std::collections::BTreeSet<String> {
+    if !capabilities.iter().any(|cap| cap == THREAD_FLAGS) {
+        return std::collections::BTreeSet::new();
+    }
+    capabilities
+        .iter()
+        .filter_map(|cap| cap.strip_prefix(THREAD_FLAG_CAPABILITY_PREFIX))
+        .filter(|flag| !flag.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a peer supporting `supported` can safely receive a thread carrying `flags`.
+pub fn peer_allows_flags(
+    supported: &std::collections::BTreeSet<String>,
+    flags: &std::collections::BTreeSet<String>,
+) -> bool {
+    flags.iter().all(|flag| supported.contains(flag))
+}
+
 /// A daemon capability: it runs `host_run` and `host_run_stop`, a command
 /// whose input and output stay in memory, for its own user and for the
 /// hosts linked to it directly (`river-pilot-daemon cli exec`, `host_exec`).

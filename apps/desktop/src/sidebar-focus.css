@@ -342,7 +342,8 @@
   display: contents;
 }
 /* The same mark beside the window's title while that thread is open. */
-.title-thread .title-delegate {
+.title-thread .title-delegate,
+.title-thread .title-flag-mark {
   flex: none;
   color: var(--muted);
 }

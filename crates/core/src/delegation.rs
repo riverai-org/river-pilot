@@ -169,7 +169,24 @@ impl Store {
     /// settled and the reply that settled it, and what holds it for the
     /// user (a question, a pending approval, a paused queue).
     pub fn request_status(&self, owner: &str, request: &str) -> Result<Value> {
+        self.request_status_filtered(owner, request, |_| true)
+    }
+
+    pub(crate) fn request_status_filtered(
+        &self,
+        owner: &str,
+        request: &str,
+        mut allow: impl FnMut(&Thread) -> bool,
+    ) -> Result<Value> {
+        let _snapshot = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         let thread = self.thread(owner)?;
+        if !allow(&thread) {
+            bail!("Peer does not support all flags on thread {owner}");
+        }
         let body = rows(
             &self.conn,
             "SELECT body FROM requests WHERE thread_id=?1 AND id=?2",
@@ -188,7 +205,10 @@ impl Store {
         };
         let (question, approval) = match body["state"] == "completed" {
             true => (None, None),
-            false => self.held_in_work(owner)?,
+            false => {
+                let (working, _) = self.working_for_filtered(owner, &mut allow)?;
+                self.held_in_work_list(&working)?
+            }
         };
         Ok(json!({
             "state": body["state"],
@@ -220,10 +240,26 @@ impl Store {
     /// report. They are those among the store's newest `RECENT_REQUESTS`
     /// requests, so the call reads a bounded part of the table.
     pub fn waiting(&self, owner: &str) -> Result<Value> {
-        self.thread(owner)?;
-        let (question, approval) = self.held_in_work(owner)?;
-        let threads = self.working_for(owner)?;
-        let requests = rows(
+        self.waiting_filtered(owner, |_| true)
+    }
+
+    pub(crate) fn waiting_filtered(
+        &self,
+        owner: &str,
+        mut allow: impl FnMut(&Thread) -> bool,
+    ) -> Result<Value> {
+        let _snapshot = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
+        let owner_thread = self.thread(owner)?;
+        if !allow(&owner_thread) {
+            bail!("Peer does not support all flags on thread {owner}");
+        }
+        let (threads, allowed_ids) = self.working_for_filtered(owner, &mut allow)?;
+        let (question, approval) = self.held_in_work_list(&threads)?;
+        let mut requests = rows(
             &self.conn,
             &format!(
                 "SELECT json_object('id', id, 'thread', thread_id, 'state', json_extract(body,'$.state'), 'outcome', json_extract(body,'$.outcome'))
@@ -234,20 +270,23 @@ impl Store {
             ),
             [owner],
         )?;
+        requests.retain(|req| {
+            req["thread"]
+                .as_str()
+                .is_some_and(|tid| allowed_ids.contains(tid))
+        });
         Ok(
             json!({"question": question, "approval": approval, "threads": threads, "requests": requests}),
         )
     }
 
-    /// The first pending question or approval in `owner` or in work it
-    /// delegated, which names its own thread.
-    fn held_in_work(&self, owner: &str) -> Result<(Option<Item>, Option<Value>)> {
-        for id in self.working_for(owner)? {
-            let question = self.pending_question(&id)?;
+    fn held_in_work_list(&self, working: &[String]) -> Result<(Option<Item>, Option<Value>)> {
+        for id in working {
+            let question = self.pending_question(id)?;
             let approval = rows(
                 &self.conn,
                 "SELECT body FROM items INDEXED BY items_pending_approvals WHERE thread_id=?1 AND json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending' LIMIT 1",
-                [&id],
+                [id],
             )?
             .pop();
             if question.is_some() || approval.is_some() {
@@ -257,11 +296,20 @@ impl Store {
         Ok((None, None))
     }
 
-    /// `owner` and, transitively, every thread doing work it delegated: its
-    /// unfinished delegated children and the callees of its open requests
+    /// `owner` and, transitively, every allowed thread doing work it delegated:
+    /// its unfinished delegated children and the callees of its open requests
     /// that this store holds.
-    fn working_for(&self, owner: &str) -> Result<Vec<String>> {
+    fn working_for_filtered(
+        &self,
+        owner: &str,
+        mut allow: impl FnMut(&Thread) -> bool,
+    ) -> Result<(Vec<String>, std::collections::HashSet<String>)> {
         let threads = self.threads()?;
+        let allowed_ids: std::collections::HashSet<String> = threads
+            .iter()
+            .filter(|thread| allow(thread))
+            .map(|thread| thread.id.clone())
+            .collect();
         let mut found = vec![owner.to_owned()];
         let mut next = 0;
         while let Some(id) = found.get(next).cloned() {
@@ -282,12 +330,12 @@ impl Store {
                     .map(|thread| thread.id.clone()),
             );
             for callee in callees {
-                if threads.iter().any(|thread| thread.id == callee) && !found.contains(&callee) {
+                if allowed_ids.contains(&callee) && !found.contains(&callee) {
                     found.push(callee);
                 }
             }
         }
-        Ok(found)
+        Ok((found, allowed_ids))
     }
 
     pub fn requests(&self, owner: &str, state: RequestState) -> Result<Vec<WorkRequest>> {
@@ -482,6 +530,7 @@ impl Store {
             insert_peer(&tx, &self.host, from, &notice)?;
         }
         tx.execute("DELETE FROM peer_outbox WHERE id=?1", [row])?;
+        crate::store::sync_flag_schema_version_if_fenced(&tx)?;
         tx.commit()?;
         Ok(Some(takes.ok().map(|()| notice)))
     }
@@ -685,13 +734,54 @@ impl Store {
     }
 
     pub(crate) fn unresolved_work_in(&self, owner: &str, threads: &[Thread]) -> Result<bool> {
+        self.unresolved_work_for(owner, threads, None, false)
+    }
+
+    pub(crate) fn unresolved_work_for(
+        &self,
+        owner: &str,
+        threads: &[Thread],
+        caller: Option<&str>,
+        restricted_remote: bool,
+    ) -> Result<bool> {
+        let can_read = |target: &str| {
+            if let Some(caller) = caller {
+                crate::modules::allow_thread_read(self, caller, target).is_ok()
+            } else if restricted_remote {
+                self.find_thread(target)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|thread| {
+                        crate::modules::allow_restricted_flags(&thread.flags).is_ok()
+                    })
+            } else {
+                true
+            }
+        };
         let children = threads.iter().any(|thread| {
             thread.parent.as_deref() == Some(owner)
                 && thread.delegated()
                 && thread.delegation != Some(Delegation::Finished)
+                && can_read(&thread.id)
         });
+        if children {
+            return Ok(true);
+        }
         // COMPAT(cached requests): a remote callee's cached rows count here; removed with outgoing_requests.
-        Ok(children || self.conn.query_row("SELECT EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.caller.thread')=?1 AND json_extract(body,'$.state')!='completed')",[owner],|row|row.get::<_,bool>(0))?)
+        if caller.is_none() && !restricted_remote {
+            return Ok(self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.caller.thread')=?1 AND json_extract(body,'$.state')!='completed')",
+                [owner],
+                |row| row.get::<_, bool>(0),
+            )?);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT coalesce(json_extract(body,'$.threadId'), thread_id) FROM requests WHERE json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.caller.thread')=?1 AND json_extract(body,'$.state')!='completed'",
+        )?;
+        let callees = stmt
+            .query_map([owner], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(callees.iter().any(|callee| can_read(callee)))
     }
 
     pub fn delegate(&mut self, child: &str, parent: &str) -> Result<Thread> {
@@ -877,11 +967,22 @@ impl Store {
     }
 
     pub fn save_thread(&self, thread: &Thread) -> Result<()> {
-        self.writable(&thread.id)?;
-        self.conn.execute(
-            "UPDATE threads SET body=?2 WHERE id=?1",
-            params![thread.id, serde_json::to_string(thread)?],
-        )?;
+        let body = serde_json::to_string(thread)?;
+        let now_flagged = !thread.flags.is_empty();
+        crate::store::atomically_conn(&self.conn, "save_thread", |conn| {
+            self.writable(&thread.id)?;
+            let was_flagged = if now_flagged {
+                false
+            } else {
+                crate::store::row_has_flags(conn, &thread.id)?
+            };
+            conn.execute(
+                "UPDATE threads SET body=?2 WHERE id=?1",
+                params![thread.id, body],
+            )?;
+            crate::store::sync_flag_schema_version_for_change(conn, was_flagged, now_flagged)
+        })?;
+        crate::store::record_flagged_thread(&self.host, &thread.id, &thread.flags);
         Ok(())
     }
 
@@ -1780,6 +1881,25 @@ pub(crate) fn moving(conn: &rusqlite::Connection, recipient: &str) -> Result<boo
         .unwrap_or(false))
 }
 
+pub(crate) fn flags_of_row(conn: &rusqlite::Connection, id: &str) -> Result<Vec<String>> {
+    if id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(body,'$.flags') FROM threads WHERE id=?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let parsed: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    Ok(parsed)
+}
+
 /// Delivers `event` to `recipient`'s inbox. A recipient another host owns
 /// gets it through that host's outbox instead, which inserts it there as
 /// its own; the event id keeps a repeated delivery from adding anything.
@@ -1816,14 +1936,18 @@ pub(crate) fn insert_peer(
                 params![owner, recipient, event.from],
             )?;
         }
+        let source_flags = flags_of_row(tx, &event.from)?;
+        let mut payload = json!({"op": "post_peer", "recipient": recipient, "event": event});
+        if !source_flags.is_empty() {
+            payload["sourceFlags"] = json!(source_flags);
+        }
         tx.execute(
             "INSERT INTO peer_outbox(id,to_host,body) VALUES(?1,?2,?3)",
-            params![
-                Uuid::new_v4().to_string(),
-                owner,
-                json!({"op": "post_peer", "recipient": recipient, "event": event}).to_string()
-            ],
+            params![Uuid::new_v4().to_string(), owner, payload.to_string()],
         )?;
+        if !source_flags.is_empty() {
+            crate::store::ensure_flag_schema_version_conn(tx, 3)?;
+        }
         return Ok(());
     }
     let inserted = tx.execute(
@@ -2248,10 +2372,22 @@ impl Store {
             ),
             None => format!("Watched thread \"{}\" ({id}{warp}) {label}.", thread.title),
         };
+        let allowed_watchers: Vec<String> = watchers
+            .into_iter()
+            .filter(|subscriber| {
+                crate::modules::readable_threads(self, subscriber)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|allowed| allowed.contains(id))
+            })
+            .collect();
+        if allowed_watchers.is_empty() {
+            return Ok(Vec::new());
+        }
         let at = self.now()?;
-        let mut digests = Vec::with_capacity(watchers.len());
+        let mut digests = Vec::with_capacity(allowed_watchers.len());
         let tx = self.conn.transaction()?;
-        for subscriber in watchers {
+        for subscriber in allowed_watchers {
             let event = PeerEvent {
                 id: Uuid::new_v4().to_string(),
                 from: id.to_owned(),
@@ -2362,6 +2498,32 @@ impl Store {
             },
             json!({"delegate": delegate}),
         )?;
+        Ok(thread)
+    }
+
+    /// Sets or clears an extension-owned boolean flag on `id`.
+    pub fn set_flag(&mut self, id: &str, flag: &str, enabled: bool) -> Result<Thread> {
+        let mut thread = self.thread(id)?;
+        let changed = if enabled {
+            thread.flags.insert(flag.to_owned())
+        } else {
+            thread.flags.remove(flag)
+        };
+        if changed && self.owns(&thread) {
+            thread.rev += 1;
+        }
+        self.save_thread(&thread)?;
+        if changed {
+            self.journal(
+                id,
+                "settings",
+                &format!(
+                    "flag {flag}: {}",
+                    if enabled { "enabled" } else { "disabled" }
+                ),
+                json!({"flag": flag, "enabled": enabled}),
+            )?;
+        }
         Ok(thread)
     }
 }
@@ -2553,13 +2715,21 @@ impl Store {
     }
 
     fn send_watch(&mut self, host: &str, watch: &Value, subscribe: bool) -> Result<()> {
+        let subscriber = watch["subscriber"].as_str().unwrap_or_default();
         if subscribe {
-            self.writable(watch["subscriber"].as_str().unwrap_or_default())?;
+            self.writable(subscriber)?;
         }
         let mut op = watch.clone();
         op["op"] = json!("watch");
         op["subscribe"] = json!(subscribe);
+        let sub_flags = flags_of_row(&self.conn, subscriber)?;
+        if !sub_flags.is_empty() {
+            op["sourceFlags"] = json!(sub_flags);
+        }
         self.peer_outbox_push(host, &op)?;
+        if !sub_flags.is_empty() {
+            crate::store::ensure_flag_schema_version_conn(&self.conn, 3)?;
+        }
         if subscribe {
             self.conn.execute(
                 "INSERT OR IGNORE INTO watch_sent VALUES(?1,?2,?3,?4)",

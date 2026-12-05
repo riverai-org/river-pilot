@@ -535,6 +535,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS thread_sleep_deadline ON threads(json_extract(body,'$.sleep.until')) WHERE json_extract(body,'$.sleep.pending')=0 AND json_extract(body,'$.status')='idle';
             CREATE INDEX IF NOT EXISTS threads_deleted ON threads(id) WHERE json_extract(body,'$.deleted')=1;
             CREATE INDEX IF NOT EXISTS threads_unread ON threads(id) WHERE json_extract(body,'$.unread')=1 AND json_extract(body,'$.placement')!='retired';
+            CREATE INDEX IF NOT EXISTS threads_flagged ON threads(id) WHERE json_type(body,'$.flags')='array' AND json_array_length(body,'$.flags')>0;
             CREATE TABLE IF NOT EXISTS purged_threads(thread_id TEXT PRIMARY KEY);
             CREATE INDEX IF NOT EXISTS workspaces_thread ON workspaces(thread_id);
             CREATE INDEX IF NOT EXISTS artifacts_thread ON artifacts(thread_id);
@@ -628,6 +629,12 @@ impl Store {
         store
             .migrate_startup_indexes()
             .context("Migrating thread timestamps and startup indexes")?;
+        store
+            .sync_flag_schema_version()
+            .context("Syncing thread flag schema version")?;
+        store
+            .reload_flagged_threads_cache()
+            .context("Loading flagged thread cache")?;
         watch.lap("startup indexes");
         store.conn.execute(
             "UPDATE threads SET body=json_set(body,'$.host',CASE WHEN json_extract(body,'$.movedTo.pending')=1 THEN ?1 ELSE coalesce(nullif(json_extract(body,'$.movedTo.host'),''),?1) END) WHERE coalesce(json_extract(body,'$.host'),'')=''",
@@ -928,7 +935,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(());
             }
-            2 => return Ok(()),
+            2 | 3 => return Ok(()),
             _ => bail!(
                 "Unsupported thread database version {version}; this River Pilot is older than the store"
             ),
@@ -975,6 +982,57 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn sync_flag_schema_version(&self) -> Result<()> {
+        sync_flag_schema_version_conn(&self.conn)
+    }
+
+    pub(crate) fn reload_flagged_threads_cache(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, body FROM threads
+             WHERE json_type(body,'$.flags')='array'
+               AND json_array_length(body,'$.flags')>0",
+        )?;
+        let flagged: Vec<(String, std::collections::BTreeSet<String>)> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .filter_map(|row| match row {
+                Ok((id, body)) => match serde_json::from_str::<Thread>(&body) {
+                    Ok(thread) if !thread.flags.is_empty() => Some(Ok((id, thread.flags))),
+                    Ok(_) => None,
+                    Err(error) => Some(Err(anyhow::Error::from(error))),
+                },
+                Err(error) => Some(Err(anyhow::Error::from(error))),
+            })
+            .collect::<Result<_>>()?;
+        replace_host_flagged_threads(&self.host, flagged);
+        Ok(())
+    }
+
+    /// Returns `(id, host, flags)` for every thread carrying non-empty `flags`,
+    /// queried through the `threads_flagged` partial index.
+    pub(crate) fn flagged_threads(
+        &self,
+    ) -> Result<Vec<(String, String, std::collections::BTreeSet<String>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, body FROM threads
+             WHERE json_type(body,'$.flags')='array'
+               AND json_array_length(body,'$.flags')>0",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut found = Vec::new();
+        for row in rows {
+            let (id, body) = row?;
+            let thread: Thread = serde_json::from_str(&body)?;
+            if !thread.flags.is_empty() {
+                found.push((id, thread.host, thread.flags));
+            }
+        }
+        Ok(found)
     }
 
     pub fn archive_reader(&self) -> Result<Self> {
@@ -1332,11 +1390,14 @@ impl Store {
             return Ok(false);
         }
         let tx = self.conn.transaction()?;
+        let was_flagged = row_has_flags(&tx, id)?;
         for table in ["items", "events", "journal", "workspaces"] {
             tx.execute(&format!("DELETE FROM {table} WHERE thread_id=?1"), [id])?;
         }
         tx.execute("DELETE FROM threads WHERE id=?1", [id])?;
+        sync_flag_schema_version_for_change(&tx, was_flagged, false)?;
         tx.commit()?;
+        clear_flagged_thread(&self.host, id);
         if self.viewing.as_deref() == Some(id) {
             self.viewing = None;
         }
@@ -1620,9 +1681,13 @@ impl Store {
     /// (`SETTLED`). A hub that fetched one whole at that seq, in that
     /// generation, still holds every row of it.
     pub fn retired_change_seqs(&self) -> Result<(String, HashMap<String, i64>)> {
-        let snapshot = self.conn.unchecked_transaction()?;
-        let generation = crate::log::generation(&snapshot)?;
-        let mut statement = snapshot.prepare(&format!(
+        let _snapshot = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
+        let generation = crate::log::generation(&self.conn)?;
+        let mut statement = self.conn.prepare(&format!(
             "SELECT t.id, (SELECT max(seq) FROM log WHERE log.thread_id=t.id) FROM threads t WHERE json_extract(t.body,'$.host')=?1 AND json_extract(t.body,'$.placement')='retired' AND {SETTLED}"
         ))?;
         let seqs = statement
@@ -1664,13 +1729,17 @@ impl Store {
         confirm: &[String],
         changed: bool,
     ) -> Result<Value> {
-        let snapshot = self.conn.unchecked_transaction()?;
+        let _snapshot = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         self.thread(id)?;
-        let through = crate::log::head(&snapshot)?.0;
+        let through = crate::log::head(&self.conn)?.0;
         let mut gone = None;
         if let Some((generation, after)) = gone_after
             && confirm.len() <= GONE
-            && crate::log::holds(&snapshot, generation, *after, through)?
+            && crate::log::holds(&self.conn, generation, *after, through)?
             && through - after <= GONE_BEHIND
         {
             let deleted = rows(
@@ -1712,7 +1781,7 @@ impl Store {
             "items": items,
             "upTo": up_to.unwrap_or(0),
             "goneThrough": through,
-            "changeGeneration": crate::log::generation(&snapshot)?,
+            "changeGeneration": crate::log::generation(&self.conn)?,
         });
         if changed {
             answer["changed"] = json!(true);
@@ -1728,16 +1797,19 @@ impl Store {
             }
         }
         if after_seq == 0 && refresh.is_empty() {
-            let change_seq: Option<i64> = snapshot.query_row(
-                &format!(
-                    "SELECT (SELECT max(seq) FROM log WHERE log.thread_id=t.id) FROM threads t WHERE t.id=?1 AND {SETTLED}"
-                ),
-                [id],
-                |row| row.get(0),
-            ).optional()?.flatten();
+            let change_seq: Option<i64> = self
+                .conn
+                .query_row(
+                    &format!(
+                        "SELECT (SELECT max(seq) FROM log WHERE log.thread_id=t.id) FROM threads t WHERE t.id=?1 AND {SETTLED}"
+                    ),
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
             answer["changeSeq"] = json!(change_seq);
         }
-        drop(snapshot);
         Ok(answer)
     }
 
@@ -1747,9 +1819,13 @@ impl Store {
     /// are read at different points: `goneThrough` of the first is the
     /// cursor `items_since` with `changed` brings them to one point from.
     pub fn items_page(&self, id: &str, after_seq: i64, limit: usize) -> Result<Value> {
-        let snapshot = self.conn.unchecked_transaction()?;
+        let _snapshot = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
         self.thread(id)?;
-        let through = crate::log::head(&snapshot)?.0;
+        let through = crate::log::head(&self.conn)?.0;
         let up_to: Option<i64> = self
             .conn
             .query_row("SELECT max(seq) FROM events", [], |row| row.get(0))
@@ -1775,7 +1851,7 @@ impl Store {
             "more": more,
             "upTo": up_to.unwrap_or(0),
             "goneThrough": through,
-            "changeGeneration": crate::log::generation(&snapshot)?,
+            "changeGeneration": crate::log::generation(&self.conn)?,
         }))
     }
 
@@ -2006,6 +2082,7 @@ impl Store {
             publication: None,
             published: None,
             delegate: false,
+            flags: std::collections::BTreeSet::new(),
             allowed: Vec::new(),
             persistent: None,
             nudge: None,
@@ -2039,7 +2116,24 @@ impl Store {
         workspace: Workspace,
         warp: Option<&str>,
     ) -> Result<Thread> {
-        self.create_marked(id, title, workspace, warp, None)
+        self.create_in_with_flags(
+            id,
+            title,
+            workspace,
+            warp,
+            std::collections::BTreeSet::new(),
+        )
+    }
+
+    pub fn create_in_with_flags(
+        &mut self,
+        id: &str,
+        title: &str,
+        workspace: Workspace,
+        warp: Option<&str>,
+        flags: std::collections::BTreeSet<String>,
+    ) -> Result<Thread> {
+        self.create_marked(id, title, workspace, warp, flags, None)
     }
 
     /// Creates the thread an import of the session at `path` fills, with its
@@ -2053,12 +2147,32 @@ impl Store {
         source: Value,
         path: &str,
     ) -> Result<Thread> {
+        self.create_import_with_flags(
+            id,
+            title,
+            workspace,
+            source,
+            path,
+            std::collections::BTreeSet::new(),
+        )
+    }
+
+    pub fn create_import_with_flags(
+        &mut self,
+        id: &str,
+        title: &str,
+        workspace: Workspace,
+        source: Value,
+        path: &str,
+        flags: std::collections::BTreeSet<String>,
+    ) -> Result<Thread> {
         let marker = json!({"source": source, "path": path});
         self.create_marked(
             id,
             title,
             workspace,
             None,
+            flags,
             Some((
                 "import_started",
                 &format!("Importing session {path}"),
@@ -2074,10 +2188,12 @@ impl Store {
         title: &str,
         mut workspace: Workspace,
         warp: Option<&str>,
+        flags: std::collections::BTreeSet<String>,
         marker: Option<(&str, &str, Value)>,
     ) -> Result<Thread> {
         crate::worktree_cleanup::admit(&workspace.cwd)?;
         let mut thread = self.new_thread(id, title, &workspace)?;
+        thread.flags = flags;
         if let Some(warp) = warp {
             self.warp(warp)?;
             thread.warp = Some(warp.to_owned());
@@ -2101,6 +2217,7 @@ impl Store {
             "INSERT INTO threads VALUES(?1,?2)",
             params![id, serde_json::to_string(&thread)?],
         )?;
+        sync_flag_schema_version_for_change(&tx, false, !thread.flags.is_empty())?;
         tx.execute(
             "INSERT INTO workspaces(thread_id,body) VALUES(?1,?2)",
             params![id, serde_json::to_string(&workspace)?],
@@ -2116,6 +2233,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        record_flagged_thread(&self.host, &thread.id, &thread.flags);
         Ok(thread)
     }
 
@@ -2235,10 +2353,13 @@ impl Store {
         thread.draft.clear();
         thread.document.clear();
         thread.scratchpad.clear();
-        self.conn.execute(
-            "UPDATE threads SET body=?2 WHERE id=?1",
-            params![id, serde_json::to_string(&thread)?],
-        )?;
+        let body = serde_json::to_string(&thread)?;
+        let flagged = !thread.flags.is_empty();
+        atomically_conn(&self.conn, "mark_deleted", |conn| {
+            conn.execute("UPDATE threads SET body=?2 WHERE id=?1", params![id, body])?;
+            sync_flag_schema_version_for_change(conn, flagged, flagged)
+        })?;
+        record_flagged_thread(&self.host, &thread.id, &thread.flags);
         Ok(thread)
     }
 
@@ -2551,7 +2672,9 @@ impl Store {
                 }
             }
         }
+        sync_flag_schema_version_for_change(&tx, !old.flags.is_empty(), !thread.flags.is_empty())?;
         tx.commit()?;
+        record_flagged_thread(&self.host, &thread.id, &thread.flags);
         if thread.placement == Placement::Retired && old.placement != Placement::Retired {
             for retired in std::iter::once(&thread).chain(&children) {
                 if self
@@ -2738,11 +2861,14 @@ impl Store {
             recipients.dedup();
             recipients
         };
+        let was_flagged = row_has_flags(&tx, id)?;
         for table in ["events", "journal", "workspaces"] {
             tx.execute(&format!("DELETE FROM {table} WHERE thread_id=?1"), [id])?;
         }
         tx.execute("DELETE FROM threads WHERE id=?1", [id])?;
+        sync_flag_schema_version_for_change(&tx, was_flagged, false)?;
         tx.commit()?;
+        clear_flagged_thread(&self.host, id);
         if self.viewing.as_deref() == Some(id) {
             self.viewing = None;
         }
@@ -3652,6 +3778,244 @@ impl Store {
             |row| row.get(0),
         )?)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_FLAG_SCHEMA_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_flag_schema_sync(fail: bool) {
+    FAIL_FLAG_SCHEMA_SYNC.with(|flag| flag.set(fail));
+}
+
+pub(crate) fn atomically_conn<T>(
+    conn: &rusqlite::Connection,
+    name: &str,
+    write: impl FnOnce(&rusqlite::Connection) -> Result<T>,
+) -> Result<T> {
+    let outer = conn.is_autocommit();
+    if outer {
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+    } else {
+        conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+    }
+    match write(conn) {
+        Ok(value) => {
+            if outer {
+                conn.execute_batch("COMMIT")?;
+            } else {
+                conn.execute_batch(&format!("RELEASE SAVEPOINT {name}"))?;
+            }
+            Ok(value)
+        }
+        Err(error) => {
+            if outer {
+                let _ = conn.execute_batch("ROLLBACK");
+            } else {
+                let _ = conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
+                ));
+            }
+            Err(error)
+        }
+    }
+}
+
+type FlaggedThreadsMap = HashMap<(String, String), std::collections::BTreeSet<String>>;
+
+static FLAGGED_THREADS: std::sync::LazyLock<parking_lot::RwLock<FlaggedThreadsMap>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn replace_host_flagged_threads(
+    host: &str,
+    entries: Vec<(String, std::collections::BTreeSet<String>)>,
+) {
+    let mut map = FLAGGED_THREADS.write();
+    map.retain(|(entry_host, _), _| entry_host != host);
+    for (id, flags) in entries {
+        if !flags.is_empty() {
+            map.insert((host.to_owned(), id), flags);
+        }
+    }
+}
+
+static FLAG_ENABLE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+type FlagEnableEntry = (u64, String, String, std::collections::BTreeSet<String>);
+static FLAG_ENABLE_LOG: std::sync::LazyLock<
+    parking_lot::RwLock<std::collections::VecDeque<FlagEnableEntry>>,
+> = std::sync::LazyLock::new(|| parking_lot::RwLock::new(std::collections::VecDeque::new()));
+
+pub(crate) fn current_flag_enable_seq() -> u64 {
+    FLAG_ENABLE_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn threads_flagged_since(
+    host: &str,
+    since_seq: u64,
+    mut is_unsupported: impl FnMut(&std::collections::BTreeSet<String>) -> bool,
+) -> std::collections::HashSet<String> {
+    let log = FLAG_ENABLE_LOG.read();
+    log.iter()
+        .filter(|(seq, entry_host, _, flags)| {
+            *seq > since_seq && entry_host == host && is_unsupported(flags)
+        })
+        .map(|(_, _, tid, _)| tid.clone())
+        .collect()
+}
+
+pub(crate) fn record_flagged_thread(
+    host: &str,
+    thread_id: &str,
+    flags: &std::collections::BTreeSet<String>,
+) {
+    let mut map = FLAGGED_THREADS.write();
+    if flags.is_empty() {
+        map.remove(&(host.to_owned(), thread_id.to_owned()));
+    } else {
+        map.insert((host.to_owned(), thread_id.to_owned()), flags.clone());
+        let seq = FLAG_ENABLE_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let mut log = FLAG_ENABLE_LOG.write();
+        if log.len() >= 4096 {
+            log.pop_front();
+        }
+        log.push_back((seq, host.to_owned(), thread_id.to_owned(), flags.clone()));
+    }
+}
+
+pub(crate) fn clear_flagged_thread(host: &str, thread_id: &str) {
+    FLAGGED_THREADS
+        .write()
+        .remove(&(host.to_owned(), thread_id.to_owned()));
+}
+
+pub(crate) fn host_has_flagged_threads(host: &str) -> bool {
+    FLAGGED_THREADS
+        .read()
+        .keys()
+        .any(|(entry_host, _)| entry_host == host)
+}
+
+pub(crate) fn cached_thread_flags(
+    host: &str,
+    thread_id: &str,
+) -> Option<std::collections::BTreeSet<String>> {
+    FLAGGED_THREADS
+        .read()
+        .get(&(host.to_owned(), thread_id.to_owned()))
+        .cloned()
+}
+
+pub(crate) fn row_has_flags(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT json_type(body,'$.flags')='array' AND json_array_length(body,'$.flags')>0 FROM threads WHERE id=?1",
+        )?
+        .query_row([id], |row| row.get::<_, Option<bool>>(0))
+        .optional()?
+        .flatten()
+        .unwrap_or(false))
+}
+
+pub(crate) fn ensure_flag_schema_version_conn(
+    conn: &rusqlite::Connection,
+    target: i64,
+) -> Result<()> {
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if current != target {
+        #[cfg(test)]
+        if FAIL_FLAG_SCHEMA_SYNC.with(|flag| flag.replace(false)) {
+            bail!("injected flag schema version sync failure");
+        }
+        conn.execute_batch(&format!("PRAGMA user_version={target};"))?;
+    }
+    Ok(())
+}
+
+/// Fast-path schema version maintenance for a single thread write/delete:
+/// avoids any table or index scan when a thread neither had nor gains flags,
+/// bumps directly to 3 when a flagged thread is written, and queries the
+/// `threads_flagged` partial index only when a previously flagged thread drops
+/// its flags or is deleted/purged.
+pub(crate) fn sync_flag_schema_version_for_change(
+    conn: &rusqlite::Connection,
+    was_flagged: bool,
+    now_flagged: bool,
+) -> Result<()> {
+    if now_flagged {
+        return ensure_flag_schema_version_conn(conn, 3);
+    }
+    if was_flagged {
+        return sync_flag_schema_version_conn(conn);
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_flag_schema_version_if_fenced(conn: &rusqlite::Connection) -> Result<()> {
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if current >= 3 {
+        return sync_flag_schema_version_conn(conn);
+    }
+    Ok(())
+}
+
+/// Sets `PRAGMA user_version` to 3 while any non-purged thread carries
+/// non-empty `flags` or any queued `peer_outbox` row carries protected
+/// `sourceFlags`, so pre-flags builds refuse to open the store and ship
+/// private-derived payloads; returns to 2 once none remain.
+pub(crate) fn sync_flag_schema_version_conn(conn: &rusqlite::Connection) -> Result<()> {
+    let has_purged: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='purged_threads')",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_flagged: bool = if has_purged {
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM threads
+                WHERE json_type(body,'$.flags')='array'
+                  AND json_array_length(body,'$.flags')>0
+                  AND NOT (
+                      json_extract(body,'$.deleted')=1
+                      AND id IN (SELECT thread_id FROM purged_threads)
+                  )
+            )",
+            [],
+            |row| row.get(0),
+        )?
+    } else {
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM threads
+                WHERE json_type(body,'$.flags')='array'
+                  AND json_array_length(body,'$.flags')>0
+            )",
+            [],
+            |row| row.get(0),
+        )?
+    };
+    let has_outbox_table: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_outbox')",
+        [],
+        |row| row.get(0),
+    )?;
+    let has_flagged_outbox: bool = has_outbox_table
+        && conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM peer_outbox
+                WHERE json_type(body,'$.sourceFlags')='array'
+                  AND json_array_length(body,'$.sourceFlags')>0
+            )",
+            [],
+            |row| row.get(0),
+        )?;
+    let target: i64 = if has_flagged || has_flagged_outbox {
+        3
+    } else {
+        2
+    };
+    ensure_flag_schema_version_conn(conn, target)
 }
 
 /// A UUID derived from `key` by digest: the same key, the same id, in the

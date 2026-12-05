@@ -230,6 +230,13 @@ pub enum Action {
         id: String,
         delegate: bool,
     },
+    /// Sets or clears an extension-owned boolean flag on a thread.
+    SetFlag {
+        #[schemars(transform = thread_ref)]
+        id: String,
+        flag: String,
+        enabled: bool,
+    },
     SaveDraft {
         #[schemars(transform = thread_ref)]
         id: String,
@@ -594,6 +601,7 @@ impl Action {
             | Self::SetReportsTo { id, .. }
             | Self::SetPersistent { id, .. }
             | Self::SetDelegate { id, .. }
+            | Self::SetFlag { id, .. }
             | Self::SaveDraft { id, .. }
             | Self::Send { id, .. }
             | Self::Resume { id, .. }
@@ -718,6 +726,7 @@ pub fn permitted(actor: &Actor, action: &Action) -> bool {
             | Action::SetReportsTo { .. }
             | Action::SetPersistent { .. }
             | Action::SetDelegate { .. }
+            | Action::SetFlag { .. }
             | Action::SaveDraft { .. }
             | Action::SetView { .. }
             | Action::SetConfig { .. }
@@ -1195,6 +1204,30 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                 bail!("Only the user can mark a thread as acting for them");
             }
             let thread = state.store.lock().set_delegate(&id, delegate)?;
+            crate::warps::emit_thread(core, &thread)?;
+            json!(thread)
+        }
+        Action::SetFlag { id, flag, enabled } => {
+            if !matches!(actor, Actor::User | Actor::Peer(_)) {
+                bail!("Only the user can change thread flags");
+            }
+            let thread = {
+                let mut store = state.store.lock();
+                let existing = store.thread(&id)?;
+                if enabled
+                    && !existing.flags.contains(&flag)
+                    && (existing.active_turn
+                        || existing.compacting
+                        || existing.retry.is_some()
+                        || matches!(existing.status, Status::Running))
+                {
+                    bail!(
+                        "Stop or wait for the current turn to finish before enabling thread flags"
+                    );
+                }
+                crate::modules::validate_thread_flag(core, Some(&existing), &flag, enabled)?;
+                store.set_flag(&id, &flag, enabled)?
+            };
             crate::warps::emit_thread(core, &thread)?;
             json!(thread)
         }

@@ -519,6 +519,7 @@ impl Store {
                     debug!(thread = %thread.id, "a fork's history copied; its transcript is read again");
                     self.replica_clear_complete(&thread.id)?;
                 }
+                let was_flagged = !local.flags.is_empty();
                 if !thread.deleted {
                     thread.draft = local.draft;
                     thread.scroll_anchor = local.scroll_anchor;
@@ -526,24 +527,30 @@ impl Store {
                 thread.scroll = local.scroll;
                 thread.position = local.position;
                 thread.hub_rev = local.hub_rev;
-                self.replica_write(&thread)?;
+                self.replica_write(&thread, was_flagged)?;
                 thread
             }
             None => {
                 thread.position = self.next_position()?;
                 thread.hub_rev = 0;
-                self.replica_write(&thread)?;
+                self.replica_write(&thread, false)?;
                 thread
             }
         };
         Ok((shown_here(&stored, sent)?, true))
     }
 
-    fn replica_write(&mut self, thread: &Thread) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO threads VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
-            params![thread.id, serde_json::to_string(thread)?],
-        )?;
+    fn replica_write(&mut self, thread: &Thread, was_flagged: bool) -> Result<()> {
+        let body = serde_json::to_string(thread)?;
+        let now_flagged = !thread.flags.is_empty();
+        crate::store::atomically_conn(&self.conn, "replica_write", |conn| {
+            conn.execute(
+                "INSERT INTO threads VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+                params![thread.id, body],
+            )?;
+            crate::store::sync_flag_schema_version_for_change(conn, was_flagged, now_flagged)
+        })?;
+        crate::store::record_flagged_thread(&self.host, &thread.id, &thread.flags);
         self.replicas
             .lock()
             .insert(thread.id.clone(), thread.host.clone());
@@ -1257,6 +1264,7 @@ impl Store {
     pub fn peer_outbox_delete(&mut self, id: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM peer_outbox WHERE id=?1", [id])?;
+        crate::store::sync_flag_schema_version_if_fenced(&self.conn)?;
         Ok(())
     }
 

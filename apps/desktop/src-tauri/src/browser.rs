@@ -14,7 +14,11 @@
 //! meanwhile. `Pages` holds what the window last asked of each tab, so a page
 //! that has just been made is shown only if that is still wanted.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use parking_lot::Mutex;
 
@@ -99,6 +103,10 @@ pub struct Pages {
     /// Renamed side-by-side instance ID used to derive an isolated macOS
     /// `WKWebsiteDataStore` identifier for browser tabs.
     instance_id: Mutex<Option<String>>,
+    /// Whether the main window is currently hidden (for example via Close `×`).
+    /// While true, browser tab pages are kept hidden so no remote page floats
+    /// without the app window.
+    main_hidden: AtomicBool,
 }
 
 impl Pages {
@@ -138,6 +146,28 @@ impl Pages {
         self.asked.lock().get(id).map(|page| page.wanted)
     }
 
+    /// What tab `id`'s page should do right now: while the main window is
+    /// hidden, no page is shown on screen so a browser tab never floats on its
+    /// own without the app window.
+    fn effective_wanted(&self, id: &str) -> Option<Wanted> {
+        match self.wanted(id)? {
+            Wanted::Shown(_) if self.main_hidden.load(Ordering::Acquire) => Some(Wanted::Hidden),
+            wanted => Some(wanted),
+        }
+    }
+
+    /// Tabs whose last window request is `Wanted::Shown(frame)`.
+    fn shown_tabs(&self) -> Vec<(String, Frame)> {
+        self.asked
+            .lock()
+            .iter()
+            .filter_map(|(id, page)| match page.wanted {
+                Wanted::Shown(frame) => Some((id.clone(), frame)),
+                Wanted::Hidden | Wanted::Closed => None,
+            })
+            .collect()
+    }
+
     fn remember_url(&self, id: &str, url: Url) {
         if url.as_str() != BLANK {
             self.urls.lock().insert(id.to_owned(), url);
@@ -167,7 +197,7 @@ async fn settle(app: &AppHandle, id: &str, url: Option<&str>) -> Result<(), Stri
     let pages = app.state::<Pages>();
     let _settling = pages.settling.lock().await;
     let page = tab(app, id)?;
-    match (pages.wanted(id), page, url) {
+    match (pages.effective_wanted(id), page, url) {
         (Some(Wanted::Shown(frame)), Some(page), _) => {
             place(app, &page, frame)?;
             show(app, &page)
@@ -176,7 +206,7 @@ async fn settle(app: &AppHandle, id: &str, url: Option<&str>) -> Result<(), Stri
             let page = make(app, id, url).await?;
             // Making a page takes a while, and the window may have asked again meanwhile:
             // what it wants now decides, not what it wanted when the making began.
-            match pages.wanted(id) {
+            match pages.effective_wanted(id) {
                 Some(Wanted::Shown(frame)) => {
                     place(app, &page, frame)?;
                     show(app, &page)
@@ -234,6 +264,54 @@ fn allowed(url: &Url) -> bool {
 /// Whether the window labelled `label` is a browser tab's page.
 pub fn is_page(label: &str) -> bool {
     label.starts_with("browser-")
+}
+
+/// Keeps browser tab page windows aligned with main-window visibility.
+///
+/// When the main window hides (for example on Close `×`), every browser page
+/// window is hidden immediately so no remote web page remains on screen
+/// without the app chrome. When the main window is shown again, any tab still
+/// wanted on screen is placed and re-shown.
+pub fn set_main_hidden(app: &AppHandle, hidden: bool) {
+    let Some(pages) = app.try_state::<Pages>() else {
+        return;
+    };
+    let changed = pages.main_hidden.swap(hidden, Ordering::AcqRel) != hidden;
+    if hidden {
+        for (window_label, page) in app.webview_windows() {
+            if is_page(&window_label)
+                && let Err(error) = page.hide()
+            {
+                tracing::error!(%error, label = %window_label, "hiding browser page window");
+            }
+        }
+    }
+    if !changed && !hidden {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let pages = app.state::<Pages>();
+        let _settling = pages.settling.lock().await;
+        if pages.main_hidden.load(Ordering::Acquire) {
+            for (window_label, page) in app.webview_windows() {
+                if is_page(&window_label)
+                    && let Err(error) = page.hide()
+                {
+                    tracing::error!(%error, label = %window_label, "hiding browser page window");
+                }
+            }
+        } else {
+            for (id, frame) in pages.shown_tabs() {
+                let Ok(Some(page)) = tab(&app, &id) else {
+                    continue;
+                };
+                if let Err(error) = place(&app, &page, frame).and_then(|()| show(&app, &page)) {
+                    tracing::error!(%error, id, "restoring browser page window");
+                }
+            }
+        }
+    });
 }
 
 fn tab(app: &AppHandle, id: &str) -> Result<Option<WebviewWindow>, String> {
@@ -845,6 +923,29 @@ mod tests {
         width: 400.0,
         height: 300.0,
     };
+
+    #[test]
+    fn hidden_main_window_suppresses_page_show_until_restored() {
+        let pages = Pages::default();
+        pages.want("open", 1, Wanted::Shown(FRAME));
+        pages.want("background", 1, Wanted::Hidden);
+        pages.want("closed", 1, Wanted::Closed);
+
+        assert_eq!(pages.effective_wanted("open"), Some(Wanted::Shown(FRAME)));
+        assert_eq!(pages.effective_wanted("background"), Some(Wanted::Hidden));
+        assert_eq!(pages.effective_wanted("closed"), Some(Wanted::Closed));
+
+        pages.main_hidden.store(true, super::Ordering::Release);
+        assert_eq!(pages.effective_wanted("open"), Some(Wanted::Hidden));
+        assert_eq!(pages.effective_wanted("background"), Some(Wanted::Hidden));
+        assert_eq!(pages.effective_wanted("closed"), Some(Wanted::Closed));
+        assert_eq!(pages.shown_tabs(), vec![("open".to_owned(), FRAME)]);
+
+        pages.main_hidden.store(false, super::Ordering::Release);
+        assert_eq!(pages.effective_wanted("open"), Some(Wanted::Shown(FRAME)));
+        assert_eq!(pages.effective_wanted("background"), Some(Wanted::Hidden));
+        assert_eq!(pages.effective_wanted("closed"), Some(Wanted::Closed));
+    }
 
     #[test]
     fn a_page_made_after_its_tab_was_left_or_closed_is_not_shown() {

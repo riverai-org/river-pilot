@@ -567,18 +567,26 @@ const followUps = new Map<string, Promise<void>>();
  * entered meanwhile is sent instead of dropped.
  */
 export function oneSendAtATime(threadId: string, send: () => Promise<void>): Promise<void> {
+  // Capture any in-flight `set_flag` dependency immediately when Send is pressed,
+  // before pre-send awaits (uploads, model availability), so an enabling toggle
+  // that fails during those waits aborts this send instead of leaking unprotected.
+  const pendingEntry = pendingFlagChanges.get(threadId);
+  const flagGate = pendingEntry && pendingEntry.intents.size > 0 ? flagsSettled(threadId) : null;
+  flagGate?.catch(() => {});
   const current = submitting.get(threadId);
   if (current) {
     const waiting = followUps.get(threadId);
     if (waiting) return waiting;
     const next = current.then((sent) => {
       followUps.delete(threadId);
-      if (sent) return oneSendAtATime(threadId, send);
+      if (!sent) return;
+      if (!flagGate) return oneSendAtATime(threadId, send);
+      return flagGate.then(() => oneSendAtATime(threadId, send));
     });
     followUps.set(threadId, next);
     return next;
   }
-  const running = send();
+  const running = flagGate ? flagGate.then(() => send()) : send();
   const settled = running.then(
     () => true,
     () => false,
@@ -641,6 +649,97 @@ export const uploading = (threadId: string) => uploads.has(threadId);
 export const submissionSettled = (threadId: string): Promise<unknown> =>
   followUps.get(threadId)?.catch(() => {}) ?? submitting.get(threadId) ?? Promise.resolve();
 
+/** A pending `set_flag` intent for this thread was refused before the message could send. */
+export class FlagChangeFailed extends Error {
+  constructor(
+    readonly threadId: string,
+    cause?: unknown,
+  ) {
+    super(
+      `Message not sent because a pending thread flag change failed: ${String(cause ?? 'unknown error')}`,
+      { cause },
+    );
+    this.name = 'FlagChangeFailed';
+  }
+}
+
+interface FlagBarrier {
+  intents: Set<string>;
+  waiters: Set<{ settle: (error?: FlagChangeFailed) => void }>;
+}
+
+const pendingFlagChanges = new Map<string, FlagBarrier>();
+
+/** Holds outgoing sends on `threadId` until the `set_flag` intent `intentId` settles. */
+export function beginFlagChange(threadId: string, intentId: string) {
+  let entry = pendingFlagChanges.get(threadId);
+  if (!entry) {
+    entry = { intents: new Set(), waiters: new Set() };
+    pendingFlagChanges.set(threadId, entry);
+  }
+  entry.intents.add(intentId);
+}
+
+/** Releases `intentId`; resolves waiting sends once no `set_flag` intents remain for `threadId`. */
+export function confirmFlagChange(threadId: string, intentId: string) {
+  const entry = pendingFlagChanges.get(threadId);
+  if (!entry) return;
+  entry.intents.delete(intentId);
+  if (entry.intents.size > 0) return;
+  pendingFlagChanges.delete(threadId);
+  const waiters = [...entry.waiters];
+  entry.waiters.clear();
+  for (const waiter of waiters) waiter.settle();
+}
+
+/** Rejects waiting sends when enabling a flag failed so prompts never send unprotected. */
+export function failFlagChange(
+  threadId: string,
+  intentId: string,
+  enabled: boolean,
+  cause: unknown,
+) {
+  const entry = pendingFlagChanges.get(threadId);
+  if (!entry) return;
+  entry.intents.delete(intentId);
+  if (enabled) {
+    const error = new FlagChangeFailed(threadId, cause);
+    const waiters = [...entry.waiters];
+    entry.waiters.clear();
+    if (entry.intents.size === 0) pendingFlagChanges.delete(threadId);
+    for (const waiter of waiters) waiter.settle(error);
+    return;
+  }
+  if (entry.intents.size === 0) {
+    pendingFlagChanges.delete(threadId);
+    const waiters = [...entry.waiters];
+    entry.waiters.clear();
+    for (const waiter of waiters) waiter.settle();
+  }
+}
+
+/** Waits until every in-flight `set_flag` intent on `threadId` confirms on the daemon. */
+export function flagsSettled(threadId: string, signal?: AbortSignal): Promise<void> {
+  const entry = pendingFlagChanges.get(threadId);
+  if (!entry || entry.intents.size === 0) return Promise.resolve();
+  if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  return new Promise<void>((resolve, reject) => {
+    const waiter = {
+      settle: (error?: FlagChangeFailed) => {
+        signal?.removeEventListener('abort', onAbort);
+        if (error) reject(error);
+        else resolve();
+      },
+    };
+    const onAbort = () => {
+      entry.waiters.delete(waiter);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    entry.waiters.add(waiter);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function submit(submission: Submission, clearedRev: number | null) {
   const { id, threadId, prompt, attachments, delivery, page } = submission;
   const at = new Date().toISOString();
@@ -668,8 +767,10 @@ export async function submit(submission: Submission, clearedRev: number | null) 
   unsent.set(threadId, owners);
   try {
     // The outbox asks the thread's host for the thread: a thread this window
-    // is creating sends once its host has confirmed it (`provisional.ts`).
+    // is creating sends once its host has confirmed it (`provisional.ts`),
+    // and waits for any pending `set_flag` intent to confirm before sending.
     await confirmed(threadId, owner.signal);
+    await flagsSettled(threadId, owner.signal);
     await hostInvoke('compose_send', { message: submission, clearedRev });
   } catch (error) {
     local.delete(id);

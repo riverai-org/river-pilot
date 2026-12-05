@@ -1585,6 +1585,7 @@ async fn simulator_lifecycle_without_probe_refused_on_shared_daemon_and_consent_
         let _lifecycle = lifecycle::install(&core.state.root, fake.clone());
         let policy = CallPolicy {
             require_simulator_probe: true,
+            ..Default::default()
         };
         let reply = handle_in_with_policy(&core, Actor::User, legacy_boot(), None, policy).await?;
         assert_eq!(reply, json!({ "supported": false }));
@@ -1598,6 +1599,7 @@ async fn simulator_lifecycle_without_probe_refused_on_shared_daemon_and_consent_
             None,
             CallPolicy {
                 require_simulator_probe: false,
+                ..Default::default()
             },
         )
         .await?;

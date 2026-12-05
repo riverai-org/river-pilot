@@ -119,11 +119,28 @@ pub(crate) async fn plan_from_host(
     id: &str,
     bound: Duration,
 ) -> Result<Value> {
+    plan_from_host_scoped(core, host, id, bound, false).await
+}
+
+pub(crate) async fn plan_from_host_scoped(
+    core: &Core,
+    host: &str,
+    id: &str,
+    bound: Duration,
+    restricted: bool,
+) -> Result<Value> {
     let Some(peer) = core.state.peers.get(host) else {
         bail!("{}", unreachable(&short(host), "not linked to this daemon"));
     };
     let mut failures = Vec::new();
-    for answer in ask(vec![peer], "plan", json!({"id": id, "local": true}), bound).await {
+    for answer in ask(
+        vec![peer],
+        "plan",
+        json!({"id": id, "local": true, "restrictedRead": restricted}),
+        bound,
+    )
+    .await
+    {
         match answer.value {
             Ok(plan) if owned_by(core, &plan, &answer.host) => return Ok(plan),
             Ok(_) => {}
@@ -143,6 +160,16 @@ pub(crate) async fn plan_from_peers(
     bound: Duration,
     hosts: Option<&HashSet<String>>,
 ) -> Result<Value> {
+    plan_from_peers_scoped(core, id, bound, hosts, false).await
+}
+
+pub(crate) async fn plan_from_peers_scoped(
+    core: &Core,
+    id: &str,
+    bound: Duration,
+    hosts: Option<&HashSet<String>>,
+    restricted: bool,
+) -> Result<Value> {
     let peers: Vec<Arc<Peer>> = core
         .state
         .peers
@@ -155,7 +182,14 @@ pub(crate) async fn plan_from_peers(
         .filter(|host| hosts.is_none_or(|allowed| allowed.contains(host)))
         .map(|host| unreachable(&short(&host), "not linked to this daemon"))
         .collect();
-    for answer in ask(peers, "plan", json!({"id": id, "local": true}), bound).await {
+    for answer in ask(
+        peers,
+        "plan",
+        json!({"id": id, "local": true, "restrictedRead": restricted}),
+        bound,
+    )
+    .await
+    {
         match answer.value {
             Ok(plan) if owned_by(core, &plan, &answer.host) => return Ok(plan),
             Ok(_) => {}
@@ -184,12 +218,45 @@ pub(crate) async fn plans_scoped(
     summaries: bool,
     hosts: Option<&HashSet<String>>,
 ) -> Result<ScopedPlans> {
-    let own = core.state.host.clone();
-    let mut index = if summaries {
-        core.state.reader.lock().plan_summaries()?
-    } else {
-        core.state.reader.lock().plans()?
+    plans_scoped_with_privacy(core, bound, summaries, hosts, false).await
+}
+
+pub(crate) async fn plans_scoped_with_privacy(
+    core: &Core,
+    bound: Duration,
+    summaries: bool,
+    hosts: Option<&HashSet<String>>,
+    restricted: bool,
+) -> Result<ScopedPlans> {
+    let index = {
+        let reader = core.state.reader.lock();
+        let _snapshot = reader
+            .conn
+            .is_autocommit()
+            .then(|| reader.conn.unchecked_transaction())
+            .transpose()?;
+        let mut index = if summaries {
+            reader.plan_summaries()?
+        } else {
+            reader.plans()?
+        };
+        if restricted {
+            crate::workflow::filter_restricted_plan_index(&reader, &mut index)?;
+        }
+        index
     };
+    plans_scoped_from_local(core, index, bound, summaries, hosts, restricted).await
+}
+
+pub(crate) async fn plans_scoped_from_local(
+    core: &Core,
+    mut index: Value,
+    bound: Duration,
+    summaries: bool,
+    hosts: Option<&HashSet<String>>,
+    restricted: bool,
+) -> Result<ScopedPlans> {
+    let own = core.state.host.clone();
     let mut plans = owned_plans(&index, &own);
     let mut peer_threads = Vec::new();
     let mut unreachable_hosts: Vec<Value> = unlinked(core)
@@ -208,7 +275,7 @@ pub(crate) async fn plans_scoped(
     for answer in ask(
         peers,
         "plans",
-        json!({"local": true, "summaries": summaries}),
+        json!({"local": true, "summaries": summaries, "restrictedRead": restricted}),
         bound,
     )
     .await
