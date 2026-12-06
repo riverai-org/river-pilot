@@ -1,4 +1,7 @@
-#![cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#![cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+    allow(dead_code)
+)]
 //! Keys pressed while the keyboard is in an HTML file's preview. The page
 //! shows in a frame that may run no scripts (`HtmlPreview.tsx`), and WebKit
 //! runs no event listener on a node of such a frame, not even one the window
@@ -24,7 +27,10 @@
 //! chain to the view holding it, wry's, whose `keyDown:` River Pilot replaces
 //! with one that hears it first.
 
-use std::sync::LazyLock;
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use parking_lot::RwLock;
 use serde::Serialize;
@@ -52,6 +58,12 @@ pub struct FrameKey {
     shift_key: bool,
     alt_key: bool,
     repeat: bool,
+    /// Set on Windows when `AcceleratorKeyPressed` marked the native event
+    /// handled (`SetHandled(true)`) to suppress WebView2's built-in browser
+    /// accelerator (such as `Ctrl+R` reload or `Ctrl+P` print), so the window
+    /// dispatches the event once regardless of whether a preview iframe holds focus.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    handled: bool,
 }
 
 /// The modifiers a chord holds, as `keys.ts` reads them.
@@ -130,6 +142,218 @@ static CHORDS: LazyLock<RwLock<Vec<Modifiers>>> = LazyLock::new(|| {
     )
 });
 
+/// On Linux and Windows, where there is no native OS menu bar to intercept
+/// accelerators while a preview frame has focus, also forward chords matching
+/// any menu-scoped action (plus Ctrl+Q for Quit).
+#[cfg(any(not(target_os = "macos"), test))]
+fn menu_chords(
+    bindings: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+) -> Vec<Modifiers> {
+    let mut chords = vec![Modifiers {
+        control: true,
+        ..Modifiers::default()
+    }];
+    for (name, action) in river_pilot_core::keybindings::ACTIONS.iter() {
+        if action.scope != river_pilot_core::keybindings::Scope::Menu {
+            continue;
+        }
+        let configured = bindings
+            .and_then(|map| map.get(name))
+            .unwrap_or(&action.keys);
+        for chord in configured {
+            if chord.is_empty() {
+                continue;
+            }
+            let modifiers = Modifiers::of_chord(chord);
+            if !chords.contains(&modifiers) {
+                chords.push(modifiers);
+            }
+        }
+    }
+    chords
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+static MENU_CHORDS: LazyLock<RwLock<Vec<Modifiers>>> =
+    LazyLock::new(|| RwLock::new(menu_chords(None)));
+
+/// A complete keybinding chord (modifiers + key name) for native Windows
+/// `AcceleratorKeyPressed` interception of displaced menu shortcuts.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MenuChord {
+    modifiers: Modifiers,
+    key: String,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl MenuChord {
+    fn parse(chord: &str) -> Option<Self> {
+        let lower = chord.to_lowercase();
+        let key = if lower == "+" || lower.ends_with("++") {
+            "+"
+        } else {
+            lower.rsplit_once('+').map_or(lower.as_str(), |(_, k)| k)
+        };
+        let key = if key == " " { "space" } else { key.trim() };
+        if key.is_empty() {
+            return None;
+        }
+        Some(Self {
+            modifiers: Modifiers::of_chord(chord),
+            key: key.to_owned(),
+        })
+    }
+
+    fn matches(&self, held: Modifiers, key: &str, code: &str) -> bool {
+        if self.modifiers.on(false) != held.on(false) {
+            return false;
+        }
+        // Only intercept accelerator chords (non-Shift modifier or function key)
+        // so normal text entry is never swallowed.
+        let is_function_key = key.starts_with('F')
+            && key.len() >= 2
+            && key[1..].bytes().all(|byte| byte.is_ascii_digit());
+        if !(held.control || held.alt || held.command || is_function_key) {
+            return false;
+        }
+        let actual = if held.alt
+            && code.len() == 4
+            && code.starts_with("Key")
+            && code.as_bytes()[3].is_ascii_uppercase()
+        {
+            code[3..].to_ascii_lowercase()
+        } else if key == " " {
+            "space".to_owned()
+        } else {
+            key.to_lowercase()
+        };
+        if actual == self.key {
+            return true;
+        }
+        if self.modifiers.shift
+            && let Some(paired) = us_shift_pair(&self.key)
+            && actual == paired
+        {
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn us_shift_pair(key: &str) -> Option<&'static str> {
+    match key {
+        "`" => Some("~"),
+        "~" => Some("`"),
+        "1" => Some("!"),
+        "!" => Some("1"),
+        "2" => Some("@"),
+        "@" => Some("2"),
+        "3" => Some("#"),
+        "#" => Some("3"),
+        "4" => Some("$"),
+        "$" => Some("4"),
+        "5" => Some("%"),
+        "%" => Some("5"),
+        "6" => Some("^"),
+        "^" => Some("6"),
+        "7" => Some("&"),
+        "&" => Some("7"),
+        "8" => Some("*"),
+        "*" => Some("8"),
+        "9" => Some("("),
+        "(" => Some("9"),
+        "0" => Some(")"),
+        ")" => Some("0"),
+        "-" => Some("_"),
+        "_" => Some("-"),
+        "=" => Some("+"),
+        "+" => Some("="),
+        "[" => Some("{"),
+        "{" => Some("["),
+        "]" => Some("}"),
+        "}" => Some("]"),
+        "\\" => Some("|"),
+        "|" => Some("\\"),
+        ";" => Some(":"),
+        ":" => Some(";"),
+        "'" => Some("\""),
+        "\"" => Some("'"),
+        "," => Some("<"),
+        "<" => Some(","),
+        "." => Some(">"),
+        ">" => Some("."),
+        "/" => Some("?"),
+        "?" => Some("/"),
+        _ => None,
+    }
+}
+
+/// Complete chords for all displaced menu-scoped actions plus `Ctrl+Q` on Windows.
+#[cfg(any(target_os = "windows", test))]
+fn menu_action_chords(
+    bindings: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+) -> Vec<MenuChord> {
+    let mut chords = Vec::new();
+    if let Some(quit) = MenuChord::parse("ctrl+q") {
+        chords.push(quit);
+    }
+    for (name, action) in river_pilot_core::keybindings::ACTIONS.iter() {
+        if action.scope != river_pilot_core::keybindings::Scope::Menu {
+            continue;
+        }
+        let configured = bindings
+            .and_then(|map| map.get(name))
+            .unwrap_or(&action.keys);
+        for raw in configured {
+            if let Some(parsed) = MenuChord::parse(raw)
+                && !chords.contains(&parsed)
+            {
+                chords.push(parsed);
+            }
+        }
+    }
+    chords
+}
+
+#[cfg(any(target_os = "windows", test))]
+static MENU_ACTION_CHORDS: LazyLock<RwLock<Vec<MenuChord>>> =
+    LazyLock::new(|| RwLock::new(menu_action_chords(None)));
+
+/// Whether the window has an active `river-pilot-frame-key` listener ready to
+/// receive natively intercepted Windows menu chords. Stays `false` during
+/// startup and startup failure (and after reload/unmount) so `bootstrap.ts`'s
+/// DOM `Ctrl+Q` handler receives ordinary `keydown` events instead of having
+/// `SetHandled(true)` swallow them.
+static LISTENER_READY: AtomicBool = AtomicBool::new(false);
+
+/// Updates whether the window's `river-pilot-frame-key` listener is attached.
+pub fn set_listener_ready(ready: bool) {
+    LISTENER_READY.store(ready, Ordering::Release);
+}
+
+#[cfg(target_os = "windows")]
+fn is_listener_ready() -> bool {
+    LISTENER_READY.load(Ordering::Acquire)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn should_intercept_menu_chord(
+    listener_ready: bool,
+    chords: &[MenuChord],
+    held: Modifiers,
+    key: &str,
+    code: &str,
+) -> bool {
+    listener_ready && matches_menu_chord(chords, held, key, code)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn matches_menu_chord(chords: &[MenuChord], held: Modifiers, key: &str, code: &str) -> bool {
+    chords.iter().any(|chord| chord.matches(held, key, code))
+}
+
 /// Takes the bindings in force, as `keybindings.toml` sets them: every
 /// action's chords, by action.
 pub fn bind(bindings: &std::collections::BTreeMap<String, Vec<String>>) {
@@ -141,10 +365,28 @@ pub fn bind(bindings: &std::collections::BTreeMap<String, Vec<String>>) {
             .collect()
     });
     *CHORDS.write() = chords;
+    #[cfg(any(not(target_os = "macos"), test))]
+    {
+        *MENU_CHORDS.write() = menu_chords(Some(bindings));
+    }
+    #[cfg(any(target_os = "windows", test))]
+    {
+        *MENU_ACTION_CHORDS.write() = menu_action_chords(Some(bindings));
+    }
 }
 
 impl FrameKey {
     fn new(key: String, code: &'static str, held: Modifiers, repeat: bool) -> FrameKey {
+        Self::with_handled(key, code, held, repeat, false)
+    }
+
+    fn with_handled(
+        key: String,
+        code: &'static str,
+        held: Modifiers,
+        repeat: bool,
+        handled: bool,
+    ) -> FrameKey {
         FrameKey {
             key,
             code,
@@ -153,6 +395,7 @@ impl FrameKey {
             shift_key: held.shift,
             alt_key: held.alt,
             repeat,
+            handled,
         }
     }
 }
@@ -161,12 +404,23 @@ impl FrameKey {
 /// `metaKey`), when it could be one of the bound chords, with the
 /// `KeyboardEvent.key` and `code` that `named` reads only then: most
 /// presses go no further than their modifiers.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn wanted(
     held: Modifiers,
     repeat: bool,
     named: impl FnOnce() -> Option<(String, &'static str)>,
 ) -> Option<FrameKey> {
-    if !held.in_any(&CHORDS.read(), cfg!(target_os = "macos")) {
+    let matched = held.in_any(&CHORDS.read(), cfg!(target_os = "macos")) || {
+        #[cfg(not(target_os = "macos"))]
+        {
+            held.in_any(&MENU_CHORDS.read(), false)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            false
+        }
+    };
+    if !matched {
         return None;
     }
     let (key, code) = named()?;
@@ -303,6 +557,357 @@ fn appkit_key(characters: &str) -> Option<String> {
         _ => return Some(first.to_string()),
     };
     Some(name.to_owned())
+}
+
+/// The `code` of a PC/AT Set 1 hardware scan code (as reported in WebView2's
+/// `PhysicalKeyStatus.ScanCode`): its physical letter or digit key on a US
+/// keyboard regardless of active layout (e.g. AZERTY/QWERTZ), else empty.
+#[cfg_attr(
+    not(any(target_os = "windows", test)),
+    expect(dead_code, reason = "only Windows reports PC/AT scan codes")
+)]
+fn scancode_code(scan_code: u32, extended: bool) -> &'static str {
+    if extended {
+        return "";
+    }
+    const ROWS: [(u32, &str); 3] = [(0x10, "qwertyuiop"), (0x1E, "asdfghjkl"), (0x2C, "zxcvbnm")];
+    for (first, row) in ROWS {
+        if let Some(letter) = scan_code
+            .checked_sub(first)
+            .and_then(|index| row.as_bytes().get(index as usize))
+        {
+            return LETTERS[usize::from(letter - b'a')];
+        }
+    }
+    match scan_code {
+        // 1 to 9, then 0.
+        0x02..=0x0A => DIGITS[(scan_code - 1) as usize],
+        0x0B => DIGITS[0],
+        _ => "",
+    }
+}
+
+/// Named non-character keys and pure modifiers for a Win32 virtual key (`VK_*`).
+/// Returns `Some(None)` for pure modifier keys (which never fire chords),
+/// `Some(Some(name))` for named/navigation/function keys, and `None` for
+/// layout-dependent printable keys that should go through `ToUnicodeEx`.
+#[cfg_attr(
+    not(any(target_os = "windows", test)),
+    expect(dead_code, reason = "only Windows reports Win32 virtual-key codes")
+)]
+fn vk_named_key(vk: u32) -> Option<Option<String>> {
+    let named = match vk {
+        // Pure modifier keys never trigger chords on their own.
+        0x10..=0x12 | 0x5B..=0x5C | 0xA0..=0xA5 => return Some(None),
+        0x08 => "Backspace",
+        0x09 => "Tab",
+        0x0D => "Enter",
+        0x1B => "Escape",
+        0x20 => " ",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "ArrowLeft",
+        0x26 => "ArrowUp",
+        0x27 => "ArrowRight",
+        0x28 => "ArrowDown",
+        0x2E => "Delete",
+        0x70..=0x87 => return Some(Some(format!("F{}", vk - 0x70 + 1))),
+        _ => return None,
+    };
+    Some(Some(named.to_owned()))
+}
+
+/// Fallback US-layout `KeyboardEvent.key` mapping for a Win32 virtual key
+/// (`VK_*`) when `ToUnicodeEx` yields no character.
+#[cfg_attr(
+    not(any(target_os = "windows", test)),
+    expect(dead_code, reason = "only Windows reports Win32 virtual-key codes")
+)]
+fn vk_key(vk: u32, shift: bool) -> Option<String> {
+    if let Some(named) = vk_named_key(vk) {
+        return named;
+    }
+    let named = match vk {
+        0x41..=0x5A => {
+            let base = if shift { b'A' } else { b'a' };
+            return Some(char::from(base + (vk - 0x41) as u8).to_string());
+        }
+        0x30..=0x39 => {
+            const SHIFTED_DIGITS: [char; 10] = [')', '!', '@', '#', '$', '%', '^', '&', '*', '('];
+            let index = (vk - 0x30) as usize;
+            let ch = if shift {
+                SHIFTED_DIGITS[index]
+            } else {
+                char::from(b'0' + index as u8)
+            };
+            return Some(ch.to_string());
+        }
+        0x60..=0x69 => return Some(char::from(b'0' + (vk - 0x60) as u8).to_string()),
+        0x6A => "*",
+        0x6B => "+",
+        0x6D => "-",
+        0x6E => ".",
+        0x6F => "/",
+        0xBA => {
+            if shift {
+                ":"
+            } else {
+                ";"
+            }
+        }
+        0xBB => {
+            if shift {
+                "+"
+            } else {
+                "="
+            }
+        }
+        0xBC => {
+            if shift {
+                "<"
+            } else {
+                ","
+            }
+        }
+        0xBD => {
+            if shift {
+                "_"
+            } else {
+                "-"
+            }
+        }
+        0xBE => {
+            if shift {
+                ">"
+            } else {
+                "."
+            }
+        }
+        0xBF => {
+            if shift {
+                "?"
+            } else {
+                "/"
+            }
+        }
+        0xC0 => {
+            if shift {
+                "~"
+            } else {
+                "`"
+            }
+        }
+        0xDB => {
+            if shift {
+                "{"
+            } else {
+                "["
+            }
+        }
+        0xDC => {
+            if shift {
+                "|"
+            } else {
+                "\\"
+            }
+        }
+        0xDD => {
+            if shift {
+                "}"
+            } else {
+                "]"
+            }
+        }
+        0xDE => {
+            if shift {
+                "\""
+            } else {
+                "'"
+            }
+        }
+        _ => return None,
+    };
+    Some(named.to_owned())
+}
+
+/// Resolves a Win32 virtual key + scan code to a layout-aware DOM
+/// `KeyboardEvent.key` via `ToUnicodeEx` (using `wFlags = 0x4` so pending
+/// dead-key state is never mutated), falling back to `vk_key` if `ToUnicodeEx`
+/// returns no printable character.
+#[cfg(target_os = "windows")]
+fn windows_key_in_layout(
+    vk: u32,
+    scan_code: u32,
+    shift: bool,
+    caps_lock: bool,
+    alt_gr: bool,
+    layout: windows_sys::Win32::UI::Input::KeyboardAndMouse::HKL,
+) -> Option<String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        ToUnicodeEx, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_SHIFT,
+    };
+
+    if let Some(named) = vk_named_key(vk) {
+        return named;
+    }
+
+    // Build a synthetic modifier state containing Shift, CapsLock, and AltGr
+    // (never plain Ctrl, which would make `ToUnicodeEx` produce ASCII control
+    // bytes instead of the layout's printable character).
+    let mut state = [0u8; 256];
+    if shift {
+        state[usize::from(VK_SHIFT)] = 0x80;
+    }
+    if caps_lock {
+        state[usize::from(VK_CAPITAL)] = 0x01;
+    }
+    if alt_gr {
+        state[usize::from(VK_CONTROL)] = 0x80;
+        state[usize::from(VK_MENU)] = 0x80;
+    }
+
+    // Bit 2 (`0x4`, Windows 10 1607+) tells `ToUnicodeEx` not to change
+    // keyboard state, preserving any pending dead key.
+    const DO_NOT_CHANGE_KEYBOARD_STATE: u32 = 0x4;
+    let mut buf = [0u16; 8];
+    // SAFETY: `state` is 256 bytes and `buf` holds `buf.len()` UTF-16 code units.
+    let written = unsafe {
+        ToUnicodeEx(
+            vk,
+            scan_code,
+            state.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            DO_NOT_CHANGE_KEYBOARD_STATE,
+            layout,
+        )
+    };
+    if written < 0 {
+        return Some("Dead".to_owned());
+    }
+    if written > 0
+        && let Ok(text) = String::from_utf16(&buf[..written as usize])
+        && !text.is_empty()
+        && !text.chars().all(char::is_control)
+    {
+        return Some(text);
+    }
+    vk_key(vk, shift)
+}
+
+/// Hears accelerator key presses in the main WebView2 window on Windows so
+/// displaced menu shortcuts (`Ctrl+,`, `Ctrl+R`, `Ctrl+Shift+R`, `Ctrl+Shift+.`,
+/// `Ctrl+O`, `Ctrl+P`, `Ctrl+S`, `Ctrl+W`, `Ctrl+Q`, plus custom remappings)
+/// are consumed natively (`SetHandled(true)`) before WebView2's built-in
+/// browser reload/print/save accelerators can fire, and `quote_selection` still
+/// reaches focused sandboxed HTML preview iframes.
+#[cfg(target_os = "windows")]
+pub fn forward(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use tauri::Manager;
+    use webview2_com::{
+        AcceleratorKeyPressedEventHandler,
+        Microsoft::Web::WebView2::Win32::{
+            COREWEBVIEW2_KEY_EVENT_KIND, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+            COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN, COREWEBVIEW2_PHYSICAL_KEY_STATUS,
+        },
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyState, GetKeyboardLayout, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_RMENU,
+        VK_RWIN, VK_SHIFT,
+    };
+
+    let app = window.app_handle().clone();
+    window
+        .with_webview(move |webview| {
+            let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                let mut vk = 0u32;
+                let mut status = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
+                // SAFETY: `args` is the live COM event argument passed by WebView2.
+                unsafe {
+                    args.KeyEventKind(&mut kind)?;
+                    if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+                        && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                    {
+                        return Ok(());
+                    }
+                    args.VirtualKey(&mut vk)?;
+                    args.PhysicalKeyStatus(&mut status)?;
+                }
+                let down = |key: u16| {
+                    // SAFETY: `GetKeyState` queries the current thread's message-queue key state.
+                    unsafe { GetKeyState(i32::from(key)) < 0 }
+                };
+                let toggled = |key: u16| {
+                    // SAFETY: `GetKeyState` low bit reports toggle state (Caps Lock).
+                    unsafe { (GetKeyState(i32::from(key)) & 1) != 0 }
+                };
+                let held = Modifiers {
+                    command: down(VK_LWIN) || down(VK_RWIN),
+                    control: down(VK_CONTROL),
+                    shift: down(VK_SHIFT),
+                    alt: down(VK_MENU),
+                };
+                let matches_menu_mods = held.in_any(&MENU_CHORDS.read(), false);
+                let matches_quote_mods = held.in_any(&CHORDS.read(), false);
+                if !matches_menu_mods && !matches_quote_mods {
+                    return Ok(());
+                }
+                let code = scancode_code(status.ScanCode, status.IsExtendedKey.as_bool());
+                let alt_gr = held.control && down(VK_RMENU);
+                // SAFETY: `GetKeyboardLayout(0)` returns the current UI thread's active HKL.
+                let layout = unsafe { GetKeyboardLayout(0) };
+                let Some(key) = windows_key_in_layout(
+                    vk,
+                    status.ScanCode,
+                    held.shift,
+                    toggled(VK_CAPITAL),
+                    alt_gr,
+                    layout,
+                ) else {
+                    return Ok(());
+                };
+                let repeat = status.WasKeyDown.as_bool();
+                if matches_menu_mods
+                    && should_intercept_menu_chord(
+                        is_listener_ready(),
+                        &MENU_ACTION_CHORDS.read(),
+                        held,
+                        &key,
+                        code,
+                    )
+                {
+                    // Suppress WebView2's built-in browser accelerator (e.g. Ctrl+R
+                    // reload or Ctrl+P print) and deliver the chord once via `EVENT`.
+                    // SAFETY: `args` is the live COM event argument passed by WebView2.
+                    unsafe {
+                        args.SetHandled(true)?;
+                    }
+                    tell(&app, FrameKey::with_handled(key, code, held, repeat, true));
+                    return Ok(());
+                }
+                if matches_quote_mods {
+                    tell(&app, FrameKey::new(key, code, held, repeat));
+                }
+                Ok(())
+            }));
+            let mut token = 0i64;
+            // SAFETY: `with_webview` runs on the main UI thread where `controller()` is live.
+            if let Err(error) = unsafe {
+                webview
+                    .controller()
+                    .add_AcceleratorKeyPressed(&handler, &mut token)
+            } {
+                error!(%error, "registering WebView2 AcceleratorKeyPressed hook");
+            }
+        })
+        .context("Reaching the main webview to hear keys pressed in a preview")
 }
 
 /// Hears the key presses the page leaves unhandled in the main window's web
@@ -856,6 +1461,227 @@ pub(crate) mod tests {
         bindings.insert(ACTION.to_owned(), Vec::new());
         bind(&bindings);
         assert!(CHORDS.read().is_empty(), "an unbound action takes no keys");
+    }
+
+    #[test]
+    fn custom_header_menu_chords_include_menu_actions_and_respect_remapping() {
+        let defaults = menu_chords(None);
+        // Ctrl (Settings, Refresh, Close Tab, Quit) and Ctrl+Shift (Refresh All, Stop All).
+        assert!(held(false, true, false, false).in_any(&defaults, false));
+        assert!(held(false, true, true, false).in_any(&defaults, false));
+        assert!(!held(false, false, false, true).in_any(&defaults, false));
+
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert("settings".to_owned(), vec!["alt+,".to_owned()]);
+        let updated = menu_chords(Some(&custom));
+        assert!(held(false, false, false, true).in_any(&updated, false));
+    }
+
+    #[test]
+    fn win32_scancodes_and_menu_chords_preserve_physical_and_shifted_semantics() {
+        // PC/AT Set 1 scan codes map physical key positions regardless of layout (e.g. AZERTY).
+        assert_eq!(scancode_code(0x10, false), "KeyQ");
+        assert_eq!(scancode_code(0x12, false), "KeyE");
+        assert_eq!(scancode_code(0x1E, false), "KeyA");
+        assert_eq!(scancode_code(0x32, false), "KeyM");
+        assert_eq!(scancode_code(0x02, false), "Digit1");
+        assert_eq!(scancode_code(0x0B, false), "Digit0");
+        assert_eq!(
+            scancode_code(0x10, true),
+            "",
+            "extended keys have no letter code"
+        );
+        assert_eq!(
+            scancode_code(0x33, false),
+            "",
+            "comma has no letter/digit code"
+        );
+
+        let mut letters: Vec<_> = (0x01..=0x39)
+            .map(|scan| scancode_code(scan, false))
+            .filter(|code| code.starts_with("Key"))
+            .collect();
+        letters.sort_unstable();
+        assert_eq!(letters, LETTERS, "every physical letter once");
+
+        assert_eq!(vk_key(0x51, false).as_deref(), Some("q"));
+        assert_eq!(vk_key(0x51, true).as_deref(), Some("Q"));
+        assert_eq!(vk_key(0xBC, false).as_deref(), Some(","));
+        assert_eq!(vk_key(0xBE, false).as_deref(), Some("."));
+        assert_eq!(vk_key(0xBE, true).as_deref(), Some(">"));
+        assert_eq!(vk_key(0x1B, false).as_deref(), Some("Escape"));
+        assert_eq!(vk_key(0x74, false).as_deref(), Some("F5"));
+        assert_eq!(vk_key(0x11, false), None, "pure Control modifier");
+        assert_eq!(vk_key(0x10, true), None, "pure Shift modifier");
+
+        // Exact menu-chord matching intercepts Ctrl+R, Ctrl+Shift+R, Ctrl+,, Ctrl+Shift+.,
+        // Ctrl+Q, Ctrl+P, Ctrl+S, Ctrl+O, Ctrl+W, and leaves editing/non-menu shortcuts alone.
+        let defaults = menu_action_chords(None);
+        assert!(matches_menu_chord(
+            &defaults,
+            held(false, true, false, false),
+            "r",
+            "KeyR"
+        ));
+        assert!(matches_menu_chord(
+            &defaults,
+            held(false, true, true, false),
+            "R",
+            "KeyR"
+        ));
+        assert!(matches_menu_chord(
+            &defaults,
+            held(false, true, false, false),
+            ",",
+            ""
+        ));
+        assert!(matches_menu_chord(
+            &defaults,
+            held(false, true, true, false),
+            ">",
+            ""
+        ));
+        assert!(matches_menu_chord(
+            &defaults,
+            held(false, true, true, false),
+            ".",
+            ""
+        ));
+        assert!(matches_menu_chord(
+            &defaults,
+            held(false, true, false, false),
+            "q",
+            "KeyQ"
+        ));
+        assert!(matches_menu_chord(
+            &defaults,
+            held(false, true, false, false),
+            "p",
+            "KeyP"
+        ));
+        assert!(matches_menu_chord(
+            &defaults,
+            held(false, true, false, false),
+            "s",
+            "KeyS"
+        ));
+        assert!(!matches_menu_chord(
+            &defaults,
+            held(false, true, false, false),
+            "c",
+            "KeyC"
+        ));
+        assert!(!matches_menu_chord(
+            &defaults,
+            held(false, true, false, false),
+            "v",
+            "KeyV"
+        ));
+        assert!(!matches_menu_chord(
+            &defaults,
+            held(false, true, false, false),
+            "e",
+            "KeyE"
+        ));
+        assert!(!matches_menu_chord(
+            &defaults,
+            held(false, false, false, false),
+            "r",
+            "KeyR"
+        ));
+
+        // Alt remappings match via physical scan-code `Key*` even when Alt modifies `key`.
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert("settings".to_owned(), vec!["alt+q".to_owned()]);
+        let updated = menu_action_chords(Some(&custom));
+        assert!(matches_menu_chord(
+            &updated,
+            held(false, false, false, true),
+            "œ",
+            "KeyQ"
+        ));
+
+        // Before `attachFrameKeys` signals readiness (startup / startup failure / reload),
+        // native interception stays off so `bootstrap.ts`'s DOM `Ctrl+Q` handler receives the key.
+        assert!(!should_intercept_menu_chord(
+            false,
+            &defaults,
+            held(false, true, false, false),
+            "q",
+            "KeyQ"
+        ));
+        assert!(should_intercept_menu_chord(
+            true,
+            &defaults,
+            held(false, true, false, false),
+            "q",
+            "KeyQ"
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_to_unicode_ex_respects_keyboard_layout_and_shift() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetKeyboardLayoutList, LoadKeyboardLayoutW, UnloadKeyboardLayout,
+        };
+
+        let mut existing = [std::ptr::null_mut(); 32];
+        // SAFETY: `existing` holds 32 HKL slots.
+        let count = unsafe { GetKeyboardLayoutList(existing.len() as i32, existing.as_mut_ptr()) };
+        let existing = &existing[..count.max(0) as usize];
+
+        let load = |klid: &str| {
+            let wide: Vec<u16> = klid.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: null-terminated UTF-16 KLID string; KLF_NOTELLSHELL (0x80) avoids shell flicker.
+            unsafe { LoadKeyboardLayoutW(wide.as_ptr(), 0x80) }
+        };
+
+        // US English (00000409): VK_OEM_PERIOD (0xBE) unshifted -> '.', shifted -> '>'.
+        let us = load("00000409");
+        assert!(!us.is_null());
+        assert_eq!(
+            windows_key_in_layout(0xBE, 0x34, false, false, false, us).as_deref(),
+            Some(".")
+        );
+        assert_eq!(
+            windows_key_in_layout(0xBE, 0x34, true, false, false, us).as_deref(),
+            Some(">")
+        );
+        if !existing.contains(&us) {
+            // SAFETY: unloading a layout this test loaded.
+            unsafe {
+                UnloadKeyboardLayout(us);
+            }
+        }
+
+        // German (00000407): VK_OEM_4 (0xDB, scan 0x0C) unshifted -> 'ß', shifted -> '?'.
+        let de = load("00000407");
+        assert!(!de.is_null());
+        assert_eq!(
+            windows_key_in_layout(0xDB, 0x0C, false, false, false, de).as_deref(),
+            Some("ß")
+        );
+        assert_eq!(
+            windows_key_in_layout(0xDB, 0x0C, true, false, false, de).as_deref(),
+            Some("?")
+        );
+        // German dead key '^' (VK_OEM_5 0xDC, scan 0x29) reports "Dead" without mutating state.
+        assert_eq!(
+            windows_key_in_layout(0xDC, 0x29, false, false, false, de).as_deref(),
+            Some("Dead")
+        );
+        // Subsequent translation still produces plain 'a' (proving dead-key state was preserved).
+        assert_eq!(
+            windows_key_in_layout(0x41, 0x1E, false, false, false, de).as_deref(),
+            Some("a")
+        );
+        if !existing.contains(&de) {
+            // SAFETY: unloading a layout this test loaded.
+            unsafe {
+                UnloadKeyboardLayout(de);
+            }
+        }
     }
 
     #[test]

@@ -87,6 +87,7 @@ export const THREAD_REFERENCES: Readonly<Record<string, ThreadReferences>> = {
       // A create is how the host hears of its own `threadId`; the thread it
       // is made from must be one the host has.
       create: ['input.creator', 'input.fromThread', 'input.projectOf'],
+      set_brief_states: ['threadId', 'input.updates[].threadId'],
     },
   },
   backend: {

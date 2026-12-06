@@ -443,3 +443,79 @@ it('claims nothing about the data when it fails after following a deletion', asy
   );
   expect(alert()).toContain('Existing data has not been reset.');
 });
+
+it.each([
+  ['Linux x86_64', 'linux'],
+  ['Win32', 'windows'],
+] as const)(
+  'provides Quit, Retry, and Ctrl+Q on frameless startup failure and releases Ctrl+Q after mount (%s)',
+  async (platform, platformFlag) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('navigator', { platform });
+    const win = window as unknown as Record<string, unknown>;
+    win.__TAURI_INTERNALS__ = {};
+    document.body.innerHTML =
+      '<div id="root"><div class="startup-shell"><p id="startup-message" role="status">Opening saved threads…</p></div></div>';
+    try {
+      // 1. Failure path: top-right Quit button, Retry/Quit action buttons, and Ctrl+Q all work.
+      vi.mocked(invoke).mockImplementation(async (command) => {
+        if (command === 'initialize') throw new Error('daemon failed');
+        return 50;
+      });
+      const mount = vi.fn();
+      await bootstrap(async () => mount);
+      expect(mount).not.toHaveBeenCalled();
+      expect('customHeader' in document.documentElement.dataset).toBe(true);
+      expect(platformFlag in document.documentElement.dataset).toBe(true);
+
+      const close = document.querySelector<HTMLButtonElement>('.startup-close')!;
+      expect(close).not.toBeNull();
+      close.click();
+      expect(invoke).toHaveBeenCalledWith('quit');
+
+      vi.mocked(invoke).mockClear();
+      const actionButtons = [
+        ...document.querySelectorAll<HTMLButtonElement>('.startup-actions button'),
+      ];
+      expect(actionButtons.map((button) => button.textContent)).toEqual(['Retry', 'Quit']);
+      actionButtons[1].click();
+      expect(invoke).toHaveBeenCalledWith('quit');
+
+      vi.mocked(invoke).mockClear();
+      const ctrlQ = new KeyboardEvent('keydown', {
+        key: 'q',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(ctrlQ);
+      expect(ctrlQ.defaultPrevented).toBe(true);
+      expect(invoke).toHaveBeenCalledWith('quit');
+
+      // 2. Successful mount hands Ctrl+Q off to App (startup listener is cleaned up).
+      vi.mocked(invoke).mockReset().mockResolvedValue(50);
+      document.body.innerHTML =
+        '<div id="root"><div class="startup-shell"><p id="startup-message" role="status">Opening…</p></div></div>';
+      const mountOk = vi.fn();
+      await bootstrap(async () => mountOk);
+      expect(mountOk).toHaveBeenCalledOnce();
+
+      vi.mocked(invoke).mockClear();
+      const afterMountCtrlQ = new KeyboardEvent('keydown', {
+        key: 'q',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(afterMountCtrlQ);
+      expect(afterMountCtrlQ.defaultPrevented).toBe(false);
+      expect(invoke).not.toHaveBeenCalledWith('quit');
+      expect(document.querySelector('.startup-actions')).toBeNull();
+    } finally {
+      delete win.__TAURI_INTERNALS__;
+      delete document.documentElement.dataset.customHeader;
+      delete document.documentElement.dataset.linux;
+      delete document.documentElement.dataset.windows;
+    }
+  },
+);

@@ -12,7 +12,7 @@ import {
   type ReactNode,
 } from 'react';
 import { listen } from '@tauri-apps/api/event';
-import { open } from '@tauri-apps/plugin-dialog';
+import { openFileDialog } from './fileDialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { act, backend } from './api';
 import { copyText } from './clipboard';
@@ -33,6 +33,7 @@ import {
   type Place,
 } from './dailyOutline';
 import { DailyWriter, unsavedDaily, type OpenDaily } from './dailyWriter';
+import { pathReference } from './attachmentPreviews';
 import { HtmlPreview } from './HtmlPreview';
 import { ImagePreview } from './ImagePreview';
 import { Markdown } from './Markdown';
@@ -915,7 +916,7 @@ function Subpage({
                 role="menuitem"
                 onClick={() => {
                   close();
-                  void open({ multiple: false, title: 'Attach file' }).then((path) => {
+                  void openFileDialog({ multiple: false, title: 'Attach file' }).then((path) => {
                     if (path) run({ op: 'attach', page: id, path });
                   }, fail);
                 }}
@@ -1108,7 +1109,7 @@ export function FileView({ file }: { file: DailyFile }) {
         {file.kind !== 'link' && <span className="muted">{formatSize(file.size)}</span>}
       </figcaption>
       {file.kind === 'image' && file.path && (
-        <ImagePreview src={file.path} alt={file.name} host={null} />
+        <ImagePreview src={pathReference(file.path)} alt={file.name} name={file.name} host={null} />
       )}
       {expanded && (
         <div

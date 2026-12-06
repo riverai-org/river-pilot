@@ -94,6 +94,7 @@ class DistributionTests(unittest.TestCase):
             "codesign",
             "spctl",
             "hdiutil",
+            "SetFile",
             "sleep",
             "pnpm",
             "minisign",
@@ -128,7 +129,10 @@ class DistributionTests(unittest.TestCase):
         self.write_plist(BUILD_ID, version=VERSION + ".main", app=self.built_main)
         self.script_root = self.root / "checkout"
         (self.script_root / "scripts").mkdir(parents=True)
-        (self.script_root / "apps" / "desktop").mkdir(parents=True)
+        icons = self.script_root / "apps" / "desktop" / "src-tauri" / "icons"
+        icons.mkdir(parents=True)
+        (icons / "icon.icns").write_bytes(b"icns")
+        shutil.copytree(SCRIPTS / "dmg", self.script_root / "scripts" / "dmg")
         shutil.copyfile(
             SCRIPTS / "release.sh", self.script_root / "scripts" / "release.sh"
         )
@@ -430,13 +434,22 @@ class DistributionTests(unittest.TestCase):
         state = self.state()
         names = {asset["name"] for asset in state["releases"][TAG]["assets"]}
         assert {"River-Pilot.dmg", "River-Pilot-macOS.zip"} <= names
-        # Drag-to-install: the app beside a link to /Applications.
+        # Drag-to-install: the app beside a link to /Applications, in a laid
+        # out window with a background and the app's icon on the volume.
         assert state["image"] == {
             "volume": "River Pilot",
-            "entries": ["Applications", "River Pilot.app"],
+            "entries": [
+                ".DS_Store",
+                ".VolumeIcon.icns",
+                ".background",
+                "Applications",
+                "River Pilot.app",
+            ],
             "applications": "/Applications",
             "app_build": BUILD_ID,
         }
+        assert state["volume_icon"] is True
+        assert "mounted" not in state, "the writable image is detached"
         calls = state["calls"]
         staple_app = next(
             i for i, call in enumerate(calls)

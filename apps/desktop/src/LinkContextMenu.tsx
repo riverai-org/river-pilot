@@ -2,7 +2,7 @@ import { useContext, useEffect, useState, type RefObject } from 'react';
 import { ActionMenu, type MenuAction } from './ActionMenu';
 import { getUrlScheme } from './extensions';
 import { formatFileLocation, type FileLocation } from './fileReference';
-import { KeyConfig } from './keys';
+import { isWindows, KeyConfig } from './keys';
 import {
   copyLinkPath,
   copyLinkReference,
@@ -18,7 +18,7 @@ import {
 } from './linkActions';
 import { report } from './report';
 import { mentionToken } from './threadMentions';
-import { supportsInternalBrowser } from './workspace';
+import { isLocalAbsolutePath, supportsInternalBrowser } from './workspace';
 
 export type LinkMenuTarget =
   | { kind: 'web'; url: string; text?: string; threadId?: string; isHttp: boolean }
@@ -190,9 +190,9 @@ export function LinkContextMenu({
         target.fileKind !== 'missing' &&
         Boolean(
           target.resolvedPath ||
-          target.rawPath.startsWith('/') ||
+          isLocalAbsolutePath(target.rawPath) ||
           isHomePath ||
-          target.cwd.startsWith('/'),
+          isLocalAbsolutePath(target.cwd),
         );
       actions.push({
         label: 'Copy path',
@@ -219,7 +219,7 @@ export function LinkContextMenu({
       }
       if (canRevealInFinder) {
         actions.push({
-          label: 'Reveal in Finder',
+          label: isWindows() ? 'Reveal in File Explorer' : 'Reveal in Finder',
           run: () => void revealLinkInFinder(displayPath, target.cwd).catch(reportFailure),
         });
       }

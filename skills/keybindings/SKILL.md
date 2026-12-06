@@ -22,7 +22,7 @@ unbinds the action. A chord is modifiers and a key joined by `+`: `mod`
 (Command on macOS, Control elsewhere), `shift`, `alt`, then one character or
 one of `enter`, `tab`, `escape`, `backspace`, `delete`, `space`, `arrowup`,
 `arrowdown`, `arrowleft`, `arrowright`, `home`, `end`, `pageup`, `pagedown`,
-`f1`–`f12`. Only `select_thread` takes `{n}`, meaning the digits 1–9.
+`f1`–`f12`. Only `select_thread` and `go_to_tab` take `{n}`, meaning the digits 1–9.
 
 An `app` or `menu` action works everywhere, so its chords may not be used by
 any other action; a `menu` action takes a single chord. `message`, `plan`, and
@@ -39,6 +39,7 @@ what changed, and point them to Settings → Keyboard for anything rejected.
 - `new_thread_dialog` (app): New thread with options. Default `mod+shift+n`.
 - `open_search` (app): Search threads. Default `mod+shift+f`.
 - `select_thread` (app): Select thread by number (1–9). Default `mod+{n}`.
+- `go_to_tab` (app): Go to tab 1–9. Default unbound.
 - `move_thread_up` (app): Move thread up. Default `mod+shift+arrowup`.
 - `move_thread_down` (app): Move thread down. Default `mod+shift+arrowdown`.
 - `navigate_back` (app): Go back. Default `mod+[`.
@@ -56,6 +57,7 @@ what changed, and point them to Settings → Keyboard for anything rejected.
 - `open_work_log` (app): Open Work Log. Default unbound.
 - `open_instructions` (app): Open Instructions. Default unbound.
 - `open_plans` (app): Open Plans. Default unbound.
+- `open_briefs` (app): Open Briefs. Default unbound.
 - `open_needs` (app): Open Status board. Default unbound.
 - `open_prs` (app): Open PRs. Default unbound.
 - `open_daily` (app): Open Daily. Default unbound.

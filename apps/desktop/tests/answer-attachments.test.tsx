@@ -745,3 +745,15 @@ it('lets go of an unsent answer once its question is resolved, with no card on s
   });
   expect(localStorage.getItem('river-pilot:question:thread:q:pictures')).toBeNull();
 });
+
+it('accepts pasted pictures whose File.type is empty or a legacy Windows MIME alias', async () => {
+  vi.mocked(saveAttachment).mockImplementation((file) => Promise.resolve(saved(file.name)));
+  await act(async () => root.render(card(question())));
+  await paste([
+    new File(['webp'], 'clip.webp', { type: '' }),
+    new File(['png'], 'legacy.png', { type: 'image/x-png' }),
+  ]);
+  await landed();
+  expect(names()).toEqual(['clip.webp', 'legacy.png']);
+  expect(container.querySelector('.question-attach-declined')).toBeNull();
+});

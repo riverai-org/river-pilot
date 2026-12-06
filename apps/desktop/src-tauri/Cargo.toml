@@ -37,7 +37,7 @@ schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-tauri = { version = "~2.12", features = [] }
+tauri = { version = "~2.12", features = ["image-png", "tray-icon"] }
 tauri-plugin-clipboard-manager = "~2.4"
 tauri-plugin-dialog = "~2.8"
 tauri-plugin-notification = "2"
@@ -53,8 +53,18 @@ uuid = { version = "1", features = ["v4"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # The versions tauri's web view is built on, so `with_webview` hands over
 # these crates' own types (`pinch.rs`).
+futures-util = "0.3"
 gtk = "0.18"
+# Unifies `tray-icon` onto the D-Bus `StatusNotifierItem` (`ksni`) backend on
+# Linux instead of `tauri`'s default `libappindicator`, enabling left-click
+# activation, tooltips, and graceful startup without `libayatana-appindicator3`.
+tray-icon = { version = "0.25", default-features = false, features = ["ksni"] }
+url = "2"
 webkit2gtk = { version = "2.0", features = ["v2_22"] }
+# Uses `zbus`'s default `async-io` backend to match `tray-icon` (`ksni`),
+# `notify-rust`, and `tauri-plugin-single-instance` without switching the
+# shared `zbus` instance onto Tokio.
+zbus = "5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
@@ -91,12 +101,15 @@ libc = "0.2"
 rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 [build-dependencies]

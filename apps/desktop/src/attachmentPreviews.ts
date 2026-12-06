@@ -3,8 +3,52 @@ import type { Attachment } from './types';
 /** The media types an attachment shows as a picture: those the host's `read_image` reads. */
 const PICTURES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/svg+xml']);
 
+const LEGACY_IMAGE_TYPES = new Map<string, string>([
+  ['image/x-png', 'image/png'],
+  ['image/pjpeg', 'image/jpeg'],
+  ['image/jpg', 'image/jpeg'],
+]);
+
+const EXTENSION_TYPES = new Map<string, string>([
+  ['png', 'image/png'],
+  ['jpg', 'image/jpeg'],
+  ['jpeg', 'image/jpeg'],
+  ['gif', 'image/gif'],
+  ['webp', 'image/webp'],
+  ['svg', 'image/svg+xml'],
+  ['pdf', 'application/pdf'],
+  ['json', 'application/json'],
+  ['csv', 'text/csv'],
+  ['txt', 'text/plain'],
+  ['md', 'text/markdown'],
+  ['log', 'text/plain'],
+]);
+
 export function isPicture(mediaType: string): boolean {
   return PICTURES.has(mediaType.toLowerCase());
+}
+
+/** The media type a file path's extension says it holds. */
+export function mediaTypeOf(path: string): string {
+  const extension = /\.([^./\\]+)$/.exec(path)?.[1].toLowerCase();
+  return (extension ? EXTENSION_TYPES.get(extension) : undefined) ?? 'application/octet-stream';
+}
+
+/**
+ * Canonical media type for a dropped, pasted, or picked file. Windows WebView2
+ * can report an empty `File.type` (for extensions missing from HKCR, such as
+ * `.webp`) or legacy aliases (`image/x-png`, `image/pjpeg`); normalize those
+ * and fall back to the filename's extension.
+ */
+export function attachmentMediaType(file: Pick<File, 'name' | 'type'>): string {
+  const raw = file.type.trim().toLowerCase();
+  if (raw && raw !== 'application/octet-stream') {
+    return LEGACY_IMAGE_TYPES.get(raw) ?? raw;
+  }
+  const byExtension = mediaTypeOf(file.name);
+  return byExtension !== 'application/octet-stream'
+    ? byExtension
+    : raw || 'application/octet-stream';
 }
 
 /** What kind of file an attachment is, in a few letters for its card: its extension, if it has one. */
@@ -58,11 +102,15 @@ export function dropPreview(path: string) {
 }
 
 /** The picture in `file`, as a data: URL. */
-export function readPreview(file: Blob): Promise<string> {
+export function readPreview(file: Blob, mediaType?: string): Promise<string> {
+  const source =
+    mediaType && file.type.toLowerCase() !== mediaType.toLowerCase()
+      ? file.slice(0, file.size, mediaType)
+      : file;
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result as string);
     reader.onerror = () => reject(reader.error ?? new Error('Reading the picture failed'));
-    reader.readAsDataURL(file);
+    reader.readAsDataURL(source);
   });
 }

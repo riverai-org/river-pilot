@@ -520,7 +520,7 @@ fn image(path: &Path) -> Result<ImageDocument> {
 
 /// The type of the image `bytes` begins, if it is one a preview shows. The
 /// first `IMAGE_HEAD` bytes of a file decide it.
-fn image_type(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn image_type(bytes: &[u8]) -> Option<&'static str> {
     image_mime(bytes).or_else(|| svg_document(bytes).then_some("image/svg+xml"))
 }
 
@@ -1940,6 +1940,45 @@ mod scan_tests {
         stop.store(true, Ordering::Relaxed);
         flipper.join().expect("flipper thread panicked");
         assert!(crate::peers::DIAL_CAPABILITIES.contains(&crate::link::CANONICAL_DOCUMENT_PATHS));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_image_handles_absolute_forward_slash_and_relative_paths() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let sub = root.path().join("sub");
+        fs_err::create_dir_all(&sub)?;
+        let file = sub.join("shot.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\npayload";
+        fs_err::write(&file, png_bytes)?;
+
+        let expected =
+            river_pilot_installer::ipc::strip_windows_verbatim(std::fs::canonicalize(&file)?);
+        let expected_str = expected.to_str().context("canonical path")?;
+        let cwd = root.path().to_str().context("root path")?;
+        let forward = expected_str.replace('\\', "/");
+        let relative = if cfg!(windows) {
+            r"sub\shot.png"
+        } else {
+            "sub/shot.png"
+        };
+
+        for (requested, request_cwd) in [
+            (expected_str, ""),
+            (expected_str, cwd),
+            (forward.as_str(), ""),
+            (forward.as_str(), cwd),
+            (relative, cwd),
+        ] {
+            let image = read_image(requested.to_owned(), request_cwd.to_owned()).await?;
+            assert_eq!(image.path, expected_str);
+            assert!(!image.path.starts_with(r"\\?\"));
+            let encoded = image
+                .url
+                .strip_prefix("data:image/png;base64,")
+                .context("PNG data URL")?;
+            assert_eq!(STANDARD.decode(encoded)?, png_bytes);
+        }
         Ok(())
     }
 }

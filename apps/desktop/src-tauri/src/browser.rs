@@ -77,9 +77,32 @@ enum Wanted {
     Closed,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingUrl {
+    /// Initial or updated URL from `browser_show`. Replaced by newer
+    /// `browser_show` calls until superseded by an accepted `browser_navigate`.
+    FromShow(Url),
+    /// Authoritative URL accepted by a deferred `browser_navigate`; preserved
+    /// across queued `browser_show` frame updates until the tab is closed.
+    FromNavigate(Url),
+}
+
+impl PendingUrl {
+    fn url(&self) -> &Url {
+        match self {
+            Self::FromShow(url) | Self::FromNavigate(url) => url,
+        }
+    }
+}
+
 struct Page {
     turn: u64,
     wanted: Wanted,
+    /// Validated URL from the latest `browser_show` (or deferred
+    /// `browser_navigate`) for this tab, kept so a tab whose initial creation
+    /// was suppressed while the main window was hidden is created when the
+    /// main window is shown again.
+    requested_url: Option<PendingUrl>,
 }
 
 /// What the window last asked of each browser tab. The window numbers what it asks (`turn`),
@@ -134,11 +157,69 @@ impl Pages {
     /// something later.
     fn want(&self, id: &str, turn: u64, wanted: Wanted) {
         let mut asked = self.asked.lock();
-        let page = asked.entry(id.to_owned()).or_insert(Page { turn, wanted });
+        let page = asked.entry(id.to_owned()).or_insert(Page {
+            turn,
+            wanted,
+            requested_url: None,
+        });
         if turn >= page.turn {
             page.turn = turn;
             page.wanted = wanted;
+            if wanted == Wanted::Closed {
+                page.requested_url = None;
+            }
         }
+    }
+
+    /// Records that the window wants tab `id` shown at `frame` with validated
+    /// `url` as of `turn`, unless it has asked something later. Updates a
+    /// `FromShow` URL on newer turns, while preserving an accepted deferred
+    /// `FromNavigate` URL across queued frame updates until the tab is closed.
+    fn want_shown(&self, id: &str, turn: u64, frame: Frame, url: Url) {
+        let mut asked = self.asked.lock();
+        let page = asked.entry(id.to_owned()).or_insert_with(|| Page {
+            turn,
+            wanted: Wanted::Shown(frame),
+            requested_url: Some(PendingUrl::FromShow(url.clone())),
+        });
+        if turn >= page.turn {
+            page.turn = turn;
+            page.wanted = Wanted::Shown(frame);
+            if !matches!(page.requested_url, Some(PendingUrl::FromNavigate(_))) {
+                page.requested_url = Some(PendingUrl::FromShow(url));
+            }
+        }
+    }
+
+    /// Updates the pending URL for a tab whose page has not been created yet
+    /// (whether the main window is still hidden or has just reopened ahead of
+    /// the restore task). Returns `false` if the tab is not currently wanted on
+    /// screen.
+    fn update_pending_url(&self, id: &str, url: Url) -> bool {
+        let mut asked = self.asked.lock();
+        let Some(page) = asked.get_mut(id) else {
+            return false;
+        };
+        if !matches!(page.wanted, Wanted::Shown(_)) {
+            return false;
+        }
+        page.requested_url = Some(PendingUrl::FromNavigate(url));
+        true
+    }
+
+    /// The authoritative URL for creating tab `id`'s page if it has none yet.
+    fn requested_url(&self, id: &str) -> Option<Url> {
+        self.asked
+            .lock()
+            .get(id)
+            .and_then(|page| page.requested_url.as_ref().map(|u| u.url().clone()))
+    }
+
+    /// Whether tab `id` is wanted on screen and has a URL ready for page creation.
+    fn has_pending_creation(&self, id: &str) -> bool {
+        self.asked.lock().get(id).is_some_and(|page| {
+            matches!(page.wanted, Wanted::Shown(_)) && page.requested_url.is_some()
+        })
     }
 
     /// What the window wants of tab `id` now.
@@ -156,13 +237,13 @@ impl Pages {
         }
     }
 
-    /// Tabs whose last window request is `Wanted::Shown(frame)`.
-    fn shown_tabs(&self) -> Vec<(String, Frame)> {
+    /// Tabs whose last window request is `Wanted::Shown(_)`.
+    fn tabs_to_restore(&self) -> Vec<String> {
         self.asked
             .lock()
             .iter()
             .filter_map(|(id, page)| match page.wanted {
-                Wanted::Shown(frame) => Some((id.clone(), frame)),
+                Wanted::Shown(_) => Some(id.clone()),
                 Wanted::Hidden | Wanted::Closed => None,
             })
             .collect()
@@ -190,44 +271,183 @@ impl Pages {
     }
 }
 
-/// Brings tab `id`'s page to what the window wants of it now, making it at `url` if it is
-/// wanted on screen and a show brought its address. Every ask ends here, in turn, so the
-/// page is left as the last ask has it however long a page took to make.
-async fn settle(app: &AppHandle, id: &str, url: Option<&str>) -> Result<(), String> {
+/// Platform operations on browser tab page windows, abstracted only so async
+/// settle/restore/navigate/step ordering can be tested deterministically.
+trait PageOps {
+    fn has_page(&self, id: &str) -> Result<bool, String>;
+    async fn create(&self, id: &str, url: Url) -> Result<(), String>;
+    fn place_and_show(&self, id: &str, frame: Frame) -> Result<(), String>;
+    fn hide(&self, id: &str) -> Result<(), String>;
+    fn destroy(&self, id: &str) -> Result<(), String>;
+    fn navigate(&self, id: &str, url: Url) -> Result<(), String>;
+    async fn reload(&self, id: &str, fallback: Option<Url>) -> Result<(), String>;
+    fn go(&self, id: &str, steps: i32) -> Result<(), String>;
+}
+
+struct TauriPageOps<'a>(&'a AppHandle);
+
+impl PageOps for TauriPageOps<'_> {
+    fn has_page(&self, id: &str) -> Result<bool, String> {
+        Ok(tab(self.0, id)?.is_some())
+    }
+
+    async fn create(&self, id: &str, url: Url) -> Result<(), String> {
+        let _ = make(self.0, id, url).await?;
+        Ok(())
+    }
+
+    fn place_and_show(&self, id: &str, frame: Frame) -> Result<(), String> {
+        let Some(page) = tab(self.0, id)? else {
+            return Err("that browser tab has no page".to_owned());
+        };
+        place(self.0, &page, frame)?;
+        show(self.0, &page)
+    }
+
+    fn hide(&self, id: &str) -> Result<(), String> {
+        let Some(page) = tab(self.0, id)? else {
+            return Ok(());
+        };
+        page.hide().map_err(|error| error.to_string())
+    }
+
+    fn destroy(&self, id: &str) -> Result<(), String> {
+        let Some(page) = tab(self.0, id)? else {
+            return Ok(());
+        };
+        page.destroy().map_err(|error| error.to_string())
+    }
+
+    fn navigate(&self, id: &str, url: Url) -> Result<(), String> {
+        let webview = tab(self.0, id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
+        webview.navigate(url).map_err(|error| error.to_string())
+    }
+
+    async fn reload(&self, id: &str, fallback: Option<Url>) -> Result<(), String> {
+        let webview = tab(self.0, id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
+        // When an initial provisional load fails, WKWebView.URL stays nil and
+        // `reload()` is a no-op; retry the last requested address instead.
+        if current_url(&webview).await.is_none()
+            && let Some(url) = fallback
+        {
+            return webview.navigate(url).map_err(|error| error.to_string());
+        }
+        webview.reload().map_err(|error| error.to_string())
+    }
+
+    fn go(&self, id: &str, steps: i32) -> Result<(), String> {
+        let webview = tab(self.0, id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
+        webview
+            .eval(format!("history.go({steps})"))
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// Brings tab `id`'s page to what the window wants of it now, making it at its
+/// authoritative requested URL if it is wanted on screen and has no page yet.
+/// Every ask ends here, in turn, so the page is left as the last ask has it
+/// however long a page took to make.
+async fn settle(app: &AppHandle, id: &str) -> Result<(), String> {
     let pages = app.state::<Pages>();
     let _settling = pages.settling.lock().await;
-    let page = tab(app, id)?;
-    match (pages.effective_wanted(id), page, url) {
-        (Some(Wanted::Shown(frame)), Some(page), _) => {
-            place(app, &page, frame)?;
-            show(app, &page)
-        }
-        (Some(Wanted::Shown(_)), None, Some(url)) => {
-            let page = make(app, id, url).await?;
+    settle_locked(&TauriPageOps(app), &pages, id).await
+}
+
+/// Inner `settle` called with `pages.settling` already held.
+async fn settle_locked(ops: &impl PageOps, pages: &Pages, id: &str) -> Result<(), String> {
+    let has_page = ops.has_page(id)?;
+    match (
+        pages.effective_wanted(id),
+        has_page,
+        pages.requested_url(id),
+    ) {
+        (Some(Wanted::Shown(frame)), true, _) => ops.place_and_show(id, frame),
+        (Some(Wanted::Shown(_)), false, Some(url)) => {
+            ops.create(id, url).await?;
             // Making a page takes a while, and the window may have asked again meanwhile:
             // what it wants now decides, not what it wanted when the making began.
             match pages.effective_wanted(id) {
-                Some(Wanted::Shown(frame)) => {
-                    place(app, &page, frame)?;
-                    show(app, &page)
-                }
+                Some(Wanted::Shown(frame)) => ops.place_and_show(id, frame),
                 Some(Wanted::Closed) => {
                     pages.forget_if_closed(id);
-                    page.destroy().map_err(|error| error.to_string())
+                    ops.destroy(id)
                 }
-                Some(Wanted::Hidden) | None => Ok(()),
+                Some(Wanted::Hidden) | None => ops.hide(id),
             }
         }
-        (Some(Wanted::Hidden), Some(page), _) => page.hide().map_err(|error| error.to_string()),
-        (Some(Wanted::Closed), Some(page), _) => {
+        (Some(Wanted::Hidden), true, _) => ops.hide(id),
+        (Some(Wanted::Closed), true, _) => {
             pages.forget_if_closed(id);
-            page.destroy().map_err(|error| error.to_string())
+            ops.destroy(id)
         }
-        (Some(Wanted::Closed), None, _) => {
+        (Some(Wanted::Closed), false, _) => {
             pages.forget_if_closed(id);
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+async fn show_with(
+    ops: &impl PageOps,
+    pages: &Pages,
+    id: &str,
+    turn: u64,
+    url: &str,
+    frame: Frame,
+) -> Result<(), String> {
+    let url = page(url)?;
+    pages.want_shown(id, turn, frame, url);
+    let _settling = pages.settling.lock().await;
+    settle_locked(ops, pages, id).await
+}
+
+async fn navigate_locked(
+    ops: &impl PageOps,
+    pages: &Pages,
+    id: &str,
+    url: Url,
+) -> Result<(), String> {
+    if ops.has_page(id)? {
+        pages.remember_url(id, url.clone());
+        return ops.navigate(id, url);
+    }
+    if pages.update_pending_url(id, url.clone()) {
+        pages.remember_url(id, url);
+        if !pages.main_hidden.load(Ordering::Acquire) {
+            return settle_locked(ops, pages, id).await;
+        }
+        return Ok(());
+    }
+    Err("that browser tab has no page".to_owned())
+}
+
+async fn step_locked(
+    ops: &impl PageOps,
+    pages: &Pages,
+    id: &str,
+    steps: i32,
+) -> Result<(), String> {
+    if !ops.has_page(id)? {
+        if pages.has_pending_creation(id) {
+            if !pages.main_hidden.load(Ordering::Acquire) {
+                settle_locked(ops, pages, id).await?;
+                if steps == 0 {
+                    return Ok(());
+                }
+            } else if steps == 0 {
+                return Ok(());
+            } else {
+                return Err("that browser tab has no page".to_owned());
+            }
+        } else {
+            return Err("that browser tab has no page".to_owned());
+        }
+    }
+    if steps == 0 {
+        ops.reload(id, pages.last_url(id)).await
+    } else {
+        ops.go(id, steps)
     }
 }
 
@@ -302,11 +522,12 @@ pub fn set_main_hidden(app: &AppHandle, hidden: bool) {
                 }
             }
         } else {
-            for (id, frame) in pages.shown_tabs() {
-                let Ok(Some(page)) = tab(&app, &id) else {
-                    continue;
-                };
-                if let Err(error) = place(&app, &page, frame).and_then(|()| show(&app, &page)) {
+            let ops = TauriPageOps(&app);
+            for id in pages.tabs_to_restore() {
+                if pages.main_hidden.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Err(error) = settle_locked(&ops, &pages, &id).await {
                     tracing::error!(%error, id, "restoring browser page window");
                 }
             }
@@ -415,8 +636,7 @@ pub async fn browser_show(
     frame: Frame,
 ) -> Result<Option<Seen>, String> {
     let pages = app.state::<Pages>();
-    pages.want(&id, turn, Wanted::Shown(frame));
-    settle(&app, &id, Some(&url)).await?;
+    show_with(&TauriPageOps(&app), &pages, &id, turn, &url, frame).await?;
     // The page may have gone elsewhere while its tab was out of the window, where no one
     // heard: the window is told where the page is now.
     let seen = match tab(&app, &id)? {
@@ -430,7 +650,7 @@ pub async fn browser_show(
 }
 
 /// Makes tab `id`'s page at `url`, off screen.
-async fn make(app: &AppHandle, id: &str, url: &str) -> Result<WebviewWindow, String> {
+async fn make(app: &AppHandle, id: &str, url: Url) -> Result<WebviewWindow, String> {
     let id = id.to_owned();
     let events = app.clone();
     let titles = app.clone();
@@ -440,7 +660,6 @@ async fn make(app: &AppHandle, id: &str, url: &str) -> Result<WebviewWindow, Str
     let tab_label = label(&id)?;
     let opened_label = tab_label.clone();
     let opened_id = id.clone();
-    let url = page(url)?;
     let parent = main(app)?;
     let pages = app.state::<Pages>();
     pages.remember_url(&id, url.clone());
@@ -517,6 +736,13 @@ async fn make(app: &AppHandle, id: &str, url: &str) -> Result<WebviewWindow, Str
     #[cfg(not(target_os = "macos"))]
     let builder = builder.data_store_identifier(store_id);
     let page = builder.build().map_err(|error| error.to_string())?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::file_dialog::install_linux_file_chooser(&page) {
+        tracing::error!(
+            error = %format!("{error:#}"),
+            "Linux portal file chooser unavailable for browser tab"
+        );
+    }
     #[cfg(target_os = "macos")]
     if let Err(error) = crate::startup::suppress_writing_tools_affordance(&page) {
         tracing::error!(
@@ -707,43 +933,32 @@ mod macos {
 #[tauri::command]
 pub async fn browser_hide(app: AppHandle, id: String, turn: u64) -> Result<(), String> {
     app.state::<Pages>().want(&id, turn, Wanted::Hidden);
-    settle(&app, &id, None).await
+    settle(&app, &id).await
 }
 
 /// Sends tab `id` to `url`.
 #[tauri::command]
 pub async fn browser_navigate(app: AppHandle, id: String, url: String) -> Result<(), String> {
-    let webview = tab(&app, &id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
     let url = page(&url)?;
-    app.state::<Pages>().remember_url(&id, url.clone());
-    webview.navigate(url).map_err(|error| error.to_string())
+    let pages = app.state::<Pages>();
+    let _settling = pages.settling.lock().await;
+    navigate_locked(&TauriPageOps(&app), &pages, &id, url).await
 }
 
 /// Moves tab `id` through its history: back for a negative `steps`, forward for a positive, and
 /// a reload for none.
 #[tauri::command]
 pub async fn browser_step(app: AppHandle, id: String, steps: i32) -> Result<(), String> {
-    let webview = tab(&app, &id)?.ok_or_else(|| "that browser tab has no page".to_owned())?;
-    if steps == 0 {
-        // When an initial provisional load fails, WKWebView.URL stays nil and
-        // `reload()` is a no-op; retry the last requested address instead.
-        if current_url(&webview).await.is_none()
-            && let Some(url) = app.state::<Pages>().last_url(&id)
-        {
-            return webview.navigate(url).map_err(|error| error.to_string());
-        }
-        webview.reload()
-    } else {
-        webview.eval(format!("history.go({steps})"))
-    }
-    .map_err(|error| error.to_string())
+    let pages = app.state::<Pages>();
+    let _settling = pages.settling.lock().await;
+    step_locked(&TauriPageOps(&app), &pages, &id, steps).await
 }
 
 /// Closes tab `id`'s page. A page still being made is closed as soon as it is.
 #[tauri::command]
 pub async fn browser_close(app: AppHandle, id: String, turn: u64) -> Result<(), String> {
     app.state::<Pages>().want(&id, turn, Wanted::Closed);
-    settle(&app, &id, None).await
+    settle(&app, &id).await
 }
 
 /// Opens `url` in the default browser instead of a browser tab, where the user chose it
@@ -924,10 +1139,135 @@ mod tests {
         height: 300.0,
     };
 
+    #[derive(Default)]
+    struct FakePage {
+        url: String,
+        visible: bool,
+        frame: Option<Frame>,
+        reloads: usize,
+        history_steps: Vec<i32>,
+    }
+
+    #[derive(Default)]
+    struct FakePageOps {
+        pages: super::Mutex<std::collections::HashMap<String, FakePage>>,
+        events: super::Mutex<Vec<String>>,
+        /// Optional gate to suspend `create` until a test releases it, allowing
+        /// hide/close interleaving mid-creation.
+        create_gate: Option<(
+            std::sync::Arc<tokio::sync::Notify>,
+            std::sync::Arc<tokio::sync::Notify>,
+        )>,
+    }
+
+    impl FakePageOps {
+        fn with_create_gate() -> (
+            Self,
+            std::sync::Arc<tokio::sync::Notify>,
+            std::sync::Arc<tokio::sync::Notify>,
+        ) {
+            let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+            let release = std::sync::Arc::new(tokio::sync::Notify::new());
+            let ops = Self {
+                create_gate: Some((entered.clone(), release.clone())),
+                ..Self::default()
+            };
+            (ops, entered, release)
+        }
+
+        fn snapshot(&self, id: &str) -> Option<(String, bool, Option<Frame>, usize)> {
+            self.pages
+                .lock()
+                .get(id)
+                .map(|p| (p.url.clone(), p.visible, p.frame, p.reloads))
+        }
+    }
+
+    impl super::PageOps for FakePageOps {
+        fn has_page(&self, id: &str) -> Result<bool, String> {
+            Ok(self.pages.lock().contains_key(id))
+        }
+
+        async fn create(&self, id: &str, url: super::Url) -> Result<(), String> {
+            if let Some((entered, release)) = &self.create_gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            let url = url.to_string();
+            self.pages.lock().insert(
+                id.to_owned(),
+                FakePage {
+                    url: url.clone(),
+                    visible: false,
+                    frame: None,
+                    reloads: 0,
+                    history_steps: Vec::new(),
+                },
+            );
+            self.events.lock().push(format!("create:{id}:{url}"));
+            Ok(())
+        }
+
+        fn place_and_show(&self, id: &str, frame: Frame) -> Result<(), String> {
+            let mut map = self.pages.lock();
+            let entry = map
+                .get_mut(id)
+                .ok_or_else(|| "that browser tab has no page".to_owned())?;
+            entry.frame = Some(frame);
+            entry.visible = true;
+            self.events.lock().push(format!("show:{id}"));
+            Ok(())
+        }
+
+        fn hide(&self, id: &str) -> Result<(), String> {
+            if let Some(entry) = self.pages.lock().get_mut(id) {
+                entry.visible = false;
+            }
+            self.events.lock().push(format!("hide:{id}"));
+            Ok(())
+        }
+
+        fn destroy(&self, id: &str) -> Result<(), String> {
+            self.pages.lock().remove(id);
+            self.events.lock().push(format!("destroy:{id}"));
+            Ok(())
+        }
+
+        fn navigate(&self, id: &str, url: super::Url) -> Result<(), String> {
+            let mut map = self.pages.lock();
+            let entry = map
+                .get_mut(id)
+                .ok_or_else(|| "that browser tab has no page".to_owned())?;
+            entry.url = url.to_string();
+            self.events.lock().push(format!("navigate:{id}:{url}"));
+            Ok(())
+        }
+
+        async fn reload(&self, id: &str, _fallback: Option<super::Url>) -> Result<(), String> {
+            let mut map = self.pages.lock();
+            let entry = map
+                .get_mut(id)
+                .ok_or_else(|| "that browser tab has no page".to_owned())?;
+            entry.reloads += 1;
+            self.events.lock().push(format!("reload:{id}"));
+            Ok(())
+        }
+
+        fn go(&self, id: &str, steps: i32) -> Result<(), String> {
+            let mut map = self.pages.lock();
+            let entry = map
+                .get_mut(id)
+                .ok_or_else(|| "that browser tab has no page".to_owned())?;
+            entry.history_steps.push(steps);
+            self.events.lock().push(format!("go:{id}:{steps}"));
+            Ok(())
+        }
+    }
+
     #[test]
     fn hidden_main_window_suppresses_page_show_until_restored() {
         let pages = Pages::default();
-        pages.want("open", 1, Wanted::Shown(FRAME));
+        pages.want_shown("open", 1, FRAME, page("https://open.example/").unwrap());
         pages.want("background", 1, Wanted::Hidden);
         pages.want("closed", 1, Wanted::Closed);
 
@@ -939,12 +1279,238 @@ mod tests {
         assert_eq!(pages.effective_wanted("open"), Some(Wanted::Hidden));
         assert_eq!(pages.effective_wanted("background"), Some(Wanted::Hidden));
         assert_eq!(pages.effective_wanted("closed"), Some(Wanted::Closed));
-        assert_eq!(pages.shown_tabs(), vec![("open".to_owned(), FRAME)]);
+        assert_eq!(pages.tabs_to_restore(), vec!["open".to_owned()]);
 
         pages.main_hidden.store(false, super::Ordering::Release);
         assert_eq!(pages.effective_wanted("open"), Some(Wanted::Shown(FRAME)));
         assert_eq!(pages.effective_wanted("background"), Some(Wanted::Hidden));
         assert_eq!(pages.effective_wanted("closed"), Some(Wanted::Closed));
+    }
+
+    #[tokio::test]
+    async fn invalid_initial_show_does_not_poison_corrected_show() {
+        let pages = Pages::default();
+        let ops = FakePageOps::default();
+
+        // Invalid initial show fails without caching the invalid address.
+        assert!(
+            super::show_with(&ops, &pages, "tab-1", 1, "https://", FRAME)
+                .await
+                .is_err()
+        );
+        assert!(ops.snapshot("tab-1").is_none());
+
+        // Subsequent corrected show creates and displays the page.
+        super::show_with(&ops, &pages, "tab-1", 2, "https://fixed.example/", FRAME)
+            .await
+            .unwrap();
+        assert_eq!(
+            ops.snapshot("tab-1"),
+            Some(("https://fixed.example/".to_owned(), true, Some(FRAME), 0))
+        );
+
+        // Same recovery works when main window is hidden during the bad show.
+        pages.main_hidden.store(true, super::Ordering::Release);
+        assert!(
+            super::show_with(&ops, &pages, "tab-2", 1, "file:///etc/passwd", FRAME)
+                .await
+                .is_err()
+        );
+        super::show_with(&ops, &pages, "tab-2", 2, "https://later.example/", FRAME)
+            .await
+            .unwrap();
+        assert!(ops.snapshot("tab-2").is_none());
+        pages.main_hidden.store(false, super::Ordering::Release);
+        for id in pages.tabs_to_restore() {
+            super::settle_locked(&ops, &pages, &id).await.unwrap();
+        }
+        assert_eq!(
+            ops.snapshot("tab-2"),
+            Some(("https://later.example/".to_owned(), true, Some(FRAME), 0))
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_browser_show_after_reopen_uses_deferred_navigate_url() {
+        let pages = Pages::default();
+        let ops = FakePageOps::default();
+        pages.main_hidden.store(true, super::Ordering::Release);
+
+        // Initial browser_show(A) arrives while hidden -> no page created.
+        super::show_with(&ops, &pages, "tab-1", 1, "https://a.example/", FRAME)
+            .await
+            .unwrap();
+        assert!(ops.snapshot("tab-1").is_none());
+
+        // Deferred browser_navigate(B) succeeds while still hidden.
+        super::navigate_locked(&ops, &pages, "tab-1", page("https://b.example/").unwrap())
+            .await
+            .unwrap();
+        assert!(ops.snapshot("tab-1").is_none());
+
+        // Main window reopens; a queued frame update carrying stale A reaches
+        // settle before the restore task runs. Page must be created at B.
+        pages.main_hidden.store(false, super::Ordering::Release);
+        let moved = Frame { x: 24.0, ..FRAME };
+        super::show_with(&ops, &pages, "tab-1", 2, "https://a.example/", moved)
+            .await
+            .unwrap();
+        assert_eq!(
+            ops.snapshot("tab-1"),
+            Some(("https://b.example/".to_owned(), true, Some(moved), 0))
+        );
+
+        // Subsequent restore pass finds the existing page and keeps B.
+        for id in pages.tabs_to_restore() {
+            super::settle_locked(&ops, &pages, &id).await.unwrap();
+        }
+        assert_eq!(
+            ops.snapshot("tab-1"),
+            Some(("https://b.example/".to_owned(), true, Some(moved), 0))
+        );
+    }
+
+    #[tokio::test]
+    async fn navigate_acquiring_settling_before_restore_creates_page_at_new_url() {
+        let pages = Pages::default();
+        let ops = FakePageOps::default();
+        pages.main_hidden.store(true, super::Ordering::Release);
+
+        super::show_with(&ops, &pages, "tab-1", 1, "https://a.example/", FRAME)
+            .await
+            .unwrap();
+        assert!(ops.snapshot("tab-1").is_none());
+
+        // Main window flips visible, and browser_navigate(B) acquires `settling`
+        // BEFORE the spawned restore task runs.
+        pages.main_hidden.store(false, super::Ordering::Release);
+        super::navigate_locked(&ops, &pages, "tab-1", page("https://b.example/").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            ops.snapshot("tab-1"),
+            Some(("https://b.example/".to_owned(), true, Some(FRAME), 0))
+        );
+
+        // Restore task runs afterward and preserves B without recreating.
+        for id in pages.tabs_to_restore() {
+            super::settle_locked(&ops, &pages, &id).await.unwrap();
+        }
+        assert_eq!(
+            ops.snapshot("tab-1"),
+            Some(("https://b.example/".to_owned(), true, Some(FRAME), 0))
+        );
+        assert_eq!(
+            *ops.events.lock(),
+            vec![
+                "create:tab-1:https://b.example/".to_owned(),
+                "show:tab-1".to_owned(),
+                "show:tab-1".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn step_reload_acquiring_settling_before_restore_creates_deferred_page() {
+        let pages = Pages::default();
+        let ops = FakePageOps::default();
+        pages.main_hidden.store(true, super::Ordering::Release);
+
+        super::show_with(&ops, &pages, "tab-1", 1, "https://a.example/", FRAME)
+            .await
+            .unwrap();
+        assert!(ops.snapshot("tab-1").is_none());
+
+        // Reload while still hidden is accepted without creating a page.
+        super::step_locked(&ops, &pages, "tab-1", 0).await.unwrap();
+        assert!(ops.snapshot("tab-1").is_none());
+
+        // Main window flips visible, and browser_step(0) acquires `settling`
+        // BEFORE the restore task runs -> creates and displays the deferred page.
+        pages.main_hidden.store(false, super::Ordering::Release);
+        super::step_locked(&ops, &pages, "tab-1", 0).await.unwrap();
+        assert_eq!(
+            ops.snapshot("tab-1"),
+            Some(("https://a.example/".to_owned(), true, Some(FRAME), 0))
+        );
+    }
+
+    #[tokio::test]
+    async fn hiding_or_closing_mid_creation_keeps_newly_built_page_off_screen() {
+        let pages = std::sync::Arc::new(Pages::default());
+        let (ops, entered, release) = FakePageOps::with_create_gate();
+        let ops = std::sync::Arc::new(ops);
+
+        // Case 1: main window hides while `create` is in flight -> page is hidden, never shown.
+        pages.want_shown("hide-me", 1, FRAME, page("https://a.example/").unwrap());
+        let p1 = pages.clone();
+        let o1 = ops.clone();
+        let task = tokio::spawn(async move {
+            let _settling = p1.settling.lock().await;
+            super::settle_locked(o1.as_ref(), &p1, "hide-me").await
+        });
+        entered.notified().await;
+        pages.main_hidden.store(true, super::Ordering::Release);
+        release.notify_one();
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            ops.snapshot("hide-me"),
+            Some(("https://a.example/".to_owned(), false, None, 0))
+        );
+
+        // Case 2: tab closes while `create` is in flight -> page is destroyed immediately.
+        pages.main_hidden.store(false, super::Ordering::Release);
+        pages.want_shown("close-me", 1, FRAME, page("https://b.example/").unwrap());
+        let p2 = pages.clone();
+        let o2 = ops.clone();
+        let task = tokio::spawn(async move {
+            let _settling = p2.settling.lock().await;
+            super::settle_locked(o2.as_ref(), &p2, "close-me").await
+        });
+        entered.notified().await;
+        pages.want("close-me", 2, Wanted::Closed);
+        release.notify_one();
+        task.await.unwrap().unwrap();
+        assert!(ops.snapshot("close-me").is_none());
+    }
+
+    #[tokio::test]
+    async fn closing_or_hiding_deferred_tab_while_main_hidden_cancels_restore() {
+        let pages = Pages::default();
+        let ops = FakePageOps::default();
+        pages.main_hidden.store(true, super::Ordering::Release);
+
+        super::show_with(
+            &ops,
+            &pages,
+            "closing",
+            1,
+            "https://closing.example/",
+            FRAME,
+        )
+        .await
+        .unwrap();
+        super::show_with(&ops, &pages, "hiding", 1, "https://hiding.example/", FRAME)
+            .await
+            .unwrap();
+        pages.want("closing", 2, Wanted::Closed);
+        pages.want("hiding", 2, Wanted::Hidden);
+        // Out-of-order stale show must not resurrect the closed tab.
+        super::show_with(&ops, &pages, "closing", 1, "https://stale.example/", FRAME)
+            .await
+            .unwrap();
+
+        assert!(pages.tabs_to_restore().is_empty());
+        assert!(
+            super::navigate_locked(&ops, &pages, "closing", page("https://x.example/").unwrap())
+                .await
+                .is_err()
+        );
+        assert!(
+            super::navigate_locked(&ops, &pages, "hiding", page("https://y.example/").unwrap())
+                .await
+                .is_err()
+        );
     }
 
     #[test]

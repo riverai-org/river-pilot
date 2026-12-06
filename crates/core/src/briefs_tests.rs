@@ -716,3 +716,661 @@ fn brief_state_changes_invalidate_thread_archive_and_survive_restore() -> Result
     assert_eq!(restored_brief["archived"], true);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn brief_state_updates_succeed_for_retired_killed_and_published_conversation_threads()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let (retired_tid, killed_tid, published_tid) = {
+        let mut store = core.state.store.lock();
+        let retired = thread(&mut store, "Retired author")?;
+        let mut t = store.thread(&retired)?;
+        t.placement = crate::model::Placement::Retired;
+        store.save_thread(&t)?;
+
+        let killed = thread(&mut store, "Killed author")?;
+        let mut t = store.thread(&killed)?;
+        t.status = crate::model::Status::Killed;
+        t.stopped_by_user = true;
+        store.save_thread(&t)?;
+
+        let published = thread(&mut store, "Team conversation")?;
+        let mut t = store.thread(&published)?;
+        t.published = Some(crate::model::Published {
+            agent: "helper".into(),
+            conversation: "conv-1".into(),
+            caller: crate::model::Caller {
+                login: "teammate@example.com".into(),
+                host: "peer-caller-host".into(),
+                host_name: "teammate-laptop".into(),
+            },
+        });
+        store.save_thread(&t)?;
+        (retired, killed, published)
+    };
+
+    let (b_retired, b_killed, b_published, plan_id) = {
+        let mut store = core.state.store.lock();
+        let b1 = store.create_brief(
+            &retired_tid,
+            json!({"title":"Retired brief","summary":"Done","text":"# Body"}),
+        )?;
+        let b2 = store.create_brief(
+            &killed_tid,
+            json!({"title":"Killed brief","summary":"Stopped","text":"# Body"}),
+        )?;
+        let b3 = store.create_brief(
+            &published_tid,
+            json!({"title":"Conversation brief","summary":"Shared","text":"# Body"}),
+        )?;
+        let plan = store.create_plan(
+            &retired_tid,
+            json!({"name":"Not a brief","overview":"Overview","plan":"Steps"}),
+        )?;
+        (
+            b1["id"].as_str().unwrap().to_owned(),
+            b2["id"].as_str().unwrap().to_owned(),
+            b3["id"].as_str().unwrap().to_owned(),
+            plan["id"].as_str().unwrap().to_owned(),
+        )
+    };
+
+    // Single set_brief_state succeeds on retired, killed, and published conversation threads.
+    for (tid, bid) in [
+        (&retired_tid, &b_retired),
+        (&killed_tid, &b_killed),
+        (&published_tid, &b_published),
+    ] {
+        let updated = handle_in(
+            &core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: tid.clone(),
+                operation: "set_brief_state".into(),
+                input: Some(json!({"id": bid, "unread": false, "archived": true})),
+            },
+            None,
+        )
+        .await?;
+        assert_eq!(updated["unread"], false, "thread={tid}");
+        assert_eq!(updated["archived"], true, "thread={tid}");
+    }
+
+    // Batch set_brief_states unarchives and marks unread across all three thread states while
+    // isolating a non-brief plan in `failed` without aborting the valid briefs.
+    let batch = handle_in(
+        &core,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "set_brief_states".into(),
+            input: Some(json!({
+                "updates": [
+                    {"id": b_retired, "threadId": retired_tid, "unread": true, "archived": false},
+                    {"id": b_killed, "threadId": killed_tid, "unread": true, "archived": false},
+                    {"id": b_published, "threadId": published_tid, "unread": true, "archived": false},
+                    {"id": plan_id, "threadId": retired_tid, "archived": true},
+                ]
+            })),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(batch["updated"].as_array().unwrap().len(), 3, "{batch:#}");
+    assert_eq!(batch["unsupported"].as_array().unwrap().len(), 0);
+    let failed = batch["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["id"], plan_id);
+    assert!(failed[0]["error"].as_str().unwrap().contains("not a brief"));
+
+    for bid in [&b_retired, &b_killed, &b_published] {
+        let saved = core.state.reader.lock().plan(bid)?;
+        assert_eq!(saved["unread"], true);
+        assert_eq!(saved["archived"], false);
+    }
+
+    // Agents cannot call set_brief_states.
+    {
+        let mut store = core.state.store.lock();
+        let active = thread(&mut store, "Agent caller")?;
+        activate_turn(&mut store, &active)?;
+        drop(store);
+        let err = execute(
+            &core,
+            &active,
+            "set_brief_states",
+            json!({"updates": [{"id": b_retired, "archived": true}]}),
+            true,
+        )
+        .await
+        .expect_err("agents must not call set_brief_states");
+        assert!(err.to_string().contains("not an agent tool"), "{err:#}");
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_set_brief_states_across_160_briefs_and_mixed_version_peers() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ForwardSession {
+        owner: Core,
+        hub: String,
+    }
+    impl crate::peers::Session for ForwardSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            Box::pin(async move {
+                handle_in(&self.owner, Actor::Peer(self.hub.clone()), request, None).await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({})
+        }
+    }
+
+    struct PreBatchSession {
+        owner: Core,
+        hub: String,
+    }
+    impl crate::peers::Session for PreBatchSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            Box::pin(async move {
+                if let Request::Workflow { ref operation, .. } = request
+                    && operation == "set_brief_states"
+                {
+                    anyhow::bail!("Unknown River Pilot operation: set_brief_states");
+                }
+                handle_in(&self.owner, Actor::Peer(self.hub.clone()), request, None).await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({})
+        }
+    }
+
+    struct LegacyPreRenameSession {
+        calls: Arc<AtomicUsize>,
+    }
+    impl crate::peers::Session for LegacyPreRenameSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            let calls = self.calls.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let op = match request {
+                    Request::Workflow { operation, .. } => operation,
+                    other => other.name().to_owned(),
+                };
+                anyhow::bail!("Unknown LegacyDaemon operation: {op}")
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({})
+        }
+    }
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_a_root = tempfile::tempdir()?;
+    let peer_b_root = tempfile::tempdir()?;
+    let hub = core(hub_root.path())?;
+    let peer_a = core(peer_a_root.path())?;
+    let peer_b = core(peer_b_root.path())?;
+
+    let hub_host = hub.state.store.lock().host.clone();
+    let peer_a_host = peer_a.state.store.lock().host.clone();
+    let peer_b_host = peer_b.state.store.lock().host.clone();
+    let peer_c_host = "legacy-peer-host-id".to_owned();
+
+    // Hub: 60 local briefs across 2 threads (one active, one retired).
+    let mut updates = Vec::new();
+    let mut local_ids = Vec::new();
+    {
+        let mut store = hub.state.store.lock();
+        let t_active = thread(&mut store, "Devbox Chief")?;
+        let t_retired = thread(&mut store, "Old bench")?;
+        let mut retired = store.thread(&t_retired)?;
+        retired.placement = crate::model::Placement::Retired;
+        store.save_thread(&retired)?;
+        for i in 0..60 {
+            let owner = if i % 2 == 0 { &t_active } else { &t_retired };
+            let b = store.create_brief(
+                owner,
+                json!({"title": format!("Local {i}"), "summary": "S", "text": "T"}),
+            )?;
+            let id = b["id"].as_str().unwrap().to_owned();
+            local_ids.push(id.clone());
+            updates.push(json!({"id": id, "threadId": owner, "unread": false, "archived": true}));
+        }
+    }
+
+    // Peer A (upgraded River Pilot): 50 briefs across 2 threads (1 replicated, 1 unreplicated!).
+    let mut peer_a_ids = Vec::new();
+    let unreplicated_brief_id;
+    let unreplicated_tid;
+    {
+        let mut store = peer_a.state.store.lock();
+        let t_replicated = thread(&mut store, "Formal captain")?;
+        unreplicated_tid = thread(&mut store, "Unreplicated formal worker")?;
+        let replicated_row = store.thread(&t_replicated)?;
+        hub.state.store.lock().replica_put_thread(&replicated_row)?;
+        for i in 0..50 {
+            let owner = if i < 40 {
+                &t_replicated
+            } else {
+                &unreplicated_tid
+            };
+            let b = store.create_brief(
+                owner,
+                json!({"title": format!("PeerA {i}"), "summary": "S", "text": "T"}),
+            )?;
+            let id = b["id"].as_str().unwrap().to_owned();
+            peer_a_ids.push(id.clone());
+            // Include `host` as returned by `peer_reads::plans` for unreplicated threads.
+            updates.push(json!({
+                "id": id,
+                "threadId": owner,
+                "host": peer_a_host,
+                "unread": false,
+                "archived": true,
+            }));
+        }
+        unreplicated_brief_id = peer_a_ids[45].clone();
+    }
+
+    // Peer B (pre-batch River Pilot): 20 briefs.
+    let mut peer_b_ids = Vec::new();
+    {
+        let mut store = peer_b.state.store.lock();
+        let tid = thread(&mut store, "Pre-batch worker")?;
+        let row = store.thread(&tid)?;
+        hub.state.store.lock().replica_put_thread(&row)?;
+        for i in 0..20 {
+            let b = store.create_brief(
+                &tid,
+                json!({"title": format!("PeerB {i}"), "summary": "S", "text": "T"}),
+            )?;
+            let id = b["id"].as_str().unwrap().to_owned();
+            peer_b_ids.push(id.clone());
+            updates.push(json!({
+                "id": id,
+                "threadId": tid,
+                "host": peer_b_host,
+                "unread": false,
+                "archived": true,
+            }));
+        }
+    }
+
+    // Peer C (legacy pre-rename daemon): 30 briefs.
+    let peer_c_calls = Arc::new(AtomicUsize::new(0));
+    let mut peer_c_ids = Vec::new();
+    for i in 0..30 {
+        let id = format!("legacy-brief-{i}");
+        peer_c_ids.push(id.clone());
+        updates.push(json!({
+            "id": id,
+            "threadId": "legacy-thread",
+            "host": peer_c_host,
+            "unread": false,
+            "archived": true,
+        }));
+    }
+
+    hub.state.peers.register(Arc::new(Peer::new(
+        peer_a_host.clone(),
+        "eda-upgraded".into(),
+        Arc::new(ForwardSession {
+            owner: peer_a.clone(),
+            hub: hub_host.clone(),
+        }),
+    )))?;
+    hub.state.peers.register(Arc::new(Peer::new(
+        peer_b_host.clone(),
+        "vm-prebatch".into(),
+        Arc::new(PreBatchSession {
+            owner: peer_b.clone(),
+            hub: hub_host.clone(),
+        }),
+    )))?;
+    hub.state.peers.register(Arc::new(Peer::new(
+        peer_c_host.clone(),
+        "eda-legacy".into(),
+        Arc::new(LegacyPreRenameSession {
+            calls: peer_c_calls.clone(),
+        }),
+    )))?;
+
+    // Verify `peer_reads::plans` attaches `host` on remote summaries, even for unreplicated threads.
+    let listed = crate::peer_reads::plans(&hub, crate::peer_reads::READ_BOUND, true).await?;
+    let unreplicated_summary = listed["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == unreplicated_brief_id)
+        .expect("unreplicated peer brief is listed");
+    assert_eq!(unreplicated_summary["host"], peer_a_host);
+    // Reset call counter after `plans` so we strictly count `set_brief_states` RPCs to Peer C.
+    peer_c_calls.store(0, Ordering::SeqCst);
+
+    // One bulk `set_brief_states` across all 160 briefs.
+    let reply = handle_in(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "set_brief_states".into(),
+            input: Some(json!({ "updates": updates })),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(reply["updated"].as_array().unwrap().len(), 130, "{reply:#}");
+    assert_eq!(
+        reply["unsupported"].as_array().unwrap().len(),
+        30,
+        "{reply:#}"
+    );
+    assert_eq!(reply["failed"].as_array().unwrap().len(), 0, "{reply:#}");
+
+    // Legacy peer got 1 batch probe + 1 single probe = 2 RPCs total, NOT 30!
+    assert_eq!(peer_c_calls.load(Ordering::SeqCst), 2);
+
+    // Every local, Peer A (including unreplicated!), and Peer B brief persisted in SQLite.
+    for id in &local_ids {
+        let saved = hub.state.reader.lock().plan(id)?;
+        assert_eq!(saved["unread"], false);
+        assert_eq!(saved["archived"], true);
+    }
+    for id in &peer_a_ids {
+        let saved = peer_a.state.reader.lock().plan(id)?;
+        assert_eq!(saved["unread"], false);
+        assert_eq!(saved["archived"], true);
+    }
+    for id in &peer_b_ids {
+        let saved = peer_b.state.reader.lock().plan(id)?;
+        assert_eq!(saved["unread"], false);
+        assert_eq!(saved["archived"], true);
+    }
+
+    // Single `set_brief_state` with `host` also routes cleanly for an unreplicated peer thread!
+    let single = handle_in(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: unreplicated_tid,
+            operation: "set_brief_state".into(),
+            input: Some(json!({
+                "id": unreplicated_brief_id,
+                "host": peer_a_host,
+                "unread": true,
+                "archived": false,
+            })),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(single["unread"], true);
+    assert_eq!(single["archived"], false);
+
+    // Pre-batch peer update with omitted `threadId` resolves its thread from the local
+    // replica artifact so `call_single_on_peer` still supplies the real thread ID.
+    {
+        let peer_b_brief = peer_b.state.reader.lock().plan(&peer_b_ids[0])?;
+        let peer_b_tid = peer_b_brief["threadId"].as_str().unwrap().to_owned();
+        let store = hub.state.store.lock();
+        insert_artifact(&store, &peer_b_ids[0], &peer_b_tid, "brief", "Replica")?;
+    }
+    let omitted_tid_reply = handle_in(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "set_brief_states".into(),
+            input: Some(json!({
+                "updates": [{"id": peer_b_ids[0], "unread": true, "archived": false}]
+            })),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(
+        omitted_tid_reply["updated"].as_array().unwrap().len(),
+        1,
+        "{omitted_tid_reply:#}"
+    );
+    let refreshed_b0 = peer_b.state.reader.lock().plan(&peer_b_ids[0])?;
+    assert_eq!(refreshed_b0["unread"], true);
+    assert_eq!(refreshed_b0["archived"], false);
+
+    // Explicit-host update with omitted `threadId` and NO local replica artifact also
+    // resolves its owning thread on pre-batch Peer B before falling back to `set_brief_state`.
+    let explicit_host_omitted_tid = handle_in(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "set_brief_states".into(),
+            input: Some(json!({
+                "updates": [{
+                    "id": peer_b_ids[1],
+                    "host": peer_b_host,
+                    "unread": true,
+                    "archived": false,
+                }]
+            })),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(
+        explicit_host_omitted_tid["updated"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "{explicit_host_omitted_tid:#}"
+    );
+    let refreshed_b1 = peer_b.state.reader.lock().plan(&peer_b_ids[1])?;
+    assert_eq!(refreshed_b1["unread"], true);
+    assert_eq!(refreshed_b1["archived"], false);
+
+    hub.state.agent.shutdown();
+    peer_a.state.agent.shutdown();
+    peer_b.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_client_set_brief_states_never_forwards_to_linked_peers() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSession {
+        calls: Arc<AtomicUsize>,
+    }
+    impl crate::peers::Session for CountingSession {
+        fn request(
+            &self,
+            _request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            let calls = self.calls.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({"updated": [], "unsupported": [], "failed": []}))
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({})
+        }
+    }
+
+    let hub_root = tempfile::tempdir()?;
+    let hub = core(hub_root.path())?;
+    let (local_tid, local_brief_id) = {
+        let mut store = hub.state.store.lock();
+        let tid = thread(&mut store, "Local shared thread")?;
+        let b = store.create_brief(
+            &tid,
+            json!({"title": "Local brief", "summary": "S", "text": "T"}),
+        )?;
+        (tid, b["id"].as_str().unwrap().to_owned())
+    };
+    let peer_calls = Arc::new(AtomicUsize::new(0));
+    let peer_host = "linked-peer-host".to_owned();
+    hub.state.peers.register(Arc::new(Peer::new(
+        peer_host.clone(),
+        "remote-peer".into(),
+        Arc::new(CountingSession {
+            calls: peer_calls.clone(),
+        }),
+    )))?;
+
+    // A shared-daemon client (`shared_client = true`) runs `set_brief_states` locally only:
+    // local briefs update, remote-host briefs fail locally, and the linked peer is never called.
+    let reply = crate::session::handle_in_with_session_policy(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "set_brief_states".into(),
+            input: Some(json!({
+                "updates": [
+                    {"id": local_brief_id, "threadId": local_tid, "archived": true},
+                    {"id": "remote-brief-1", "threadId": "remote-thread-1", "host": peer_host, "archived": true},
+                ]
+            })),
+        },
+        None,
+        crate::session::CallPolicy::default(),
+        true,
+    )
+    .await?;
+
+    assert_eq!(peer_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(reply["updated"].as_array().unwrap().len(), 1, "{reply:#}");
+    assert_eq!(reply["updated"][0]["id"], local_brief_id);
+    assert_eq!(reply["failed"].as_array().unwrap().len(), 1, "{reply:#}");
+    assert_eq!(reply["failed"][0]["id"], "remote-brief-1");
+    assert_eq!(
+        hub.state.reader.lock().plan(&local_brief_id)?["archived"],
+        true
+    );
+
+    hub.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_set_brief_states_enforces_thread_flags_and_never_mutates_replicas() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let (private_tid, private_brief_id) = {
+        let mut store = core.state.store.lock();
+        let tid = thread(&mut store, "Private thread")?;
+        let mut t = store.thread(&tid)?;
+        t.flags.insert("private".into());
+        store.save_thread(&t)?;
+        let b = store.create_brief(
+            &tid,
+            json!({"title":"Private brief","summary":"Secret","text":"# Body"}),
+        )?;
+        (tid, b["id"].as_str().unwrap().to_owned())
+    };
+
+    // Peer lacking `private` flag capability is refused.
+    let refused = crate::session::handle_in_with_policy(
+        &core,
+        Actor::Peer("other-host".into()),
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "set_brief_states".into(),
+            input: Some(json!({
+                "updates": [{"id": private_brief_id, "threadId": private_tid, "archived": true}]
+            })),
+        },
+        None,
+        crate::session::CallPolicy {
+            require_simulator_probe: false,
+            peer_supports_thread_flags: false,
+            peer_supported_flags: std::collections::BTreeSet::new(),
+        },
+    )
+    .await
+    .expect_err("peer without private flag must not mutate private brief");
+    assert!(
+        format!("{refused:#}").contains("flag"),
+        "expected flag refusal, got: {refused:#}"
+    );
+
+    // Peer supporting `private` flag succeeds.
+    let ok = crate::session::handle_in_with_policy(
+        &core,
+        Actor::Peer("other-host".into()),
+        Request::Workflow {
+            thread_id: String::new(),
+            operation: "set_brief_states".into(),
+            input: Some(json!({
+                "updates": [{"id": private_brief_id, "threadId": private_tid, "archived": true}]
+            })),
+        },
+        None,
+        crate::session::CallPolicy {
+            require_simulator_probe: false,
+            peer_supports_thread_flags: true,
+            peer_supported_flags: std::collections::BTreeSet::from(["private".into()]),
+        },
+    )
+    .await?;
+    assert_eq!(ok["updated"].as_array().unwrap().len(), 1);
+
+    // Local `Store::set_brief_states` refuses to mutate a non-owned replica row.
+    {
+        let mut store = core.state.store.lock();
+        let replica_tid = "00000000-0000-4000-8000-00000000aaaa";
+        let mut remote = store.new_thread(replica_tid, "Remote replica", &workspace())?;
+        remote.host = "remote-owner-host".into();
+        store.replica_put_thread(&remote)?;
+        let replica_brief = "00000000-0000-4000-8000-00000000bbbb";
+        insert_artifact(&store, replica_brief, replica_tid, "brief", "Replica")?;
+        let outcome = store.set_brief_states(&[crate::briefs::BriefStateUpdate {
+            id: replica_brief.into(),
+            thread_id: Some(replica_tid.into()),
+            host: None,
+            unread: None,
+            archived: Some(true),
+        }])?;
+        assert!(outcome.updated.is_empty());
+        assert_eq!(outcome.failed.len(), 1);
+        assert!(
+            outcome.failed[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("belongs to host")
+        );
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}

@@ -19,7 +19,12 @@ import {
 import { ThreadReference } from './ThreadReference';
 import { RIVER_PILOT_SENDER } from './report';
 import type { Item } from './types';
-import { OPEN_MACHINE_FILE, workspacePath, type MachineFileRequest } from './workspace';
+import {
+  isLocalAbsolutePath,
+  OPEN_MACHINE_FILE,
+  workspacePath,
+  type MachineFileRequest,
+} from './workspace';
 
 interface PeerProps {
   cwd?: string;
@@ -121,9 +126,12 @@ function PeerText({ row, cwd, openDocument }: Omit<PeerProps, 'fail' | 'fork'> &
           const ref = fileReference(path);
           if (!ref) return;
           const resolved =
-            ref.path.startsWith('/') || ref.path === '~' || ref.path.startsWith('~/')
+            isLocalAbsolutePath(ref.path) ||
+            ref.path === '~' ||
+            ref.path.startsWith('~/') ||
+            ref.path.startsWith('~\\')
               ? ref.path
-              : `${writerCwd.replace(/\/+$/, '')}/${ref.path.replace(/^\.\//, '')}`;
+              : `${writerCwd.replace(/[\\/]+$/, '')}/${ref.path.replace(/^\.[\\/]/, '')}`;
           window.dispatchEvent(
             new CustomEvent(OPEN_MACHINE_FILE, {
               detail: {

@@ -70,9 +70,14 @@ export type DeliveredEvent =
    * changes nothing of it. `sending`: the messages this window is still
    * sending, whose listed form it keeps for their delivery.
    */
-  | { kind: 'listed'; sends: readonly PendingSend[]; sending: ReadonlySet<string> }
+  | {
+      kind: 'listed';
+      sends: readonly PendingSend[];
+      sending: ReadonlySet<string>;
+      unloaded?: ReadonlySet<string>;
+    }
   /** Messages a queue lists, for a view that has no form for them (`acknowledgeListed`). */
-  | { kind: 'listedIds'; ids: readonly string[] }
+  | { kind: 'listedIds'; ids: readonly string[]; unloaded?: ReadonlySet<string> }
   /** Messages whose transcript item the window has. */
   | { kind: 'received'; ids: readonly string[] }
   /** Messages the user took off a queue. */
@@ -128,8 +133,12 @@ export function reduceDelivered(state: DeliveredState, event: DeliveredEvent): D
         const entry = (messages ?? state.messages).get(id);
         if (entry) {
           messages ??= new Map(state.messages);
-          // An older owner says nothing but its queue: the listing settles it.
-          if (modeOf(state, send.item.threadId) === 'legacy') messages.delete(id);
+          // An older owner says nothing but its queue: the listing settles it once the transcript's first page has loaded.
+          if (
+            modeOf(state, send.item.threadId) === 'legacy' &&
+            !event.unloaded?.has(send.item.threadId)
+          )
+            messages.delete(id);
           else messages.set(id, { ...entry, send: { ...send, state: 'delivered' } });
         } else if (event.sending.has(id)) {
           listedBefore ??= new Map(state.listedBefore);
@@ -146,7 +155,11 @@ export function reduceDelivered(state: DeliveredState, event: DeliveredEvent): D
     case 'listedIds': {
       const legacy = event.ids.filter((id) => {
         const entry = state.messages.get(id);
-        return entry && modeOf(state, entry.send.item.threadId) === 'legacy';
+        return (
+          entry &&
+          modeOf(state, entry.send.item.threadId) === 'legacy' &&
+          !event.unloaded?.has(entry.send.item.threadId)
+        );
       });
       return legacy.length ? { ...state, messages: without(state.messages, legacy) } : state;
     }

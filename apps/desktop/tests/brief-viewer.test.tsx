@@ -5,8 +5,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { workflow } from '../src/api';
 import { findWarpCaptain } from '../src/BriefBar';
 import { resetBriefStateForTest } from '../src/briefState';
+import { parseMarkdownTree } from '../src/markdownTree';
 import { createNavigation, NavigationContext } from '../src/navigation';
-import { patchBriefSummary } from '../src/planStore';
+import { patchBriefSummary, resetPlanStoreForTest } from '../src/planStore';
+import { rowsStore } from '../src/rows';
 import { useInsertRequests } from '../src/QuoteSelection';
 import { RecordPane } from '../src/RecordPane';
 import { defaultConfig, type Artifact, type Thread, type Warp } from '../src/types';
@@ -14,6 +16,13 @@ import { emptyWorkspace, openTab } from '../src/workspace';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => vi.fn()) }));
+vi.mock('../src/markdownParser', () => ({
+  cachedDocumentMarkdown: () => undefined,
+  parseDocumentMarkdown: vi.fn(async (text: string, active: () => boolean) => {
+    if (!active()) return;
+    return parseMarkdownTree(text);
+  }),
+}));
 vi.mock('../src/compose', () => ({
   useLaunchCommitted: () => true,
   launchCommitted: () => Promise.resolve(),
@@ -113,7 +122,9 @@ beforeEach(() => {
     },
   );
   localStorage.clear();
+  vi.mocked(workflow).mockClear();
   resetBriefStateForTest();
+  resetPlanStoreForTest();
   patchBriefSummary(brief1.id, { unread: true, archived: false });
   patchBriefSummary(brief2.id, { unread: false, archived: false });
   patchBriefSummary(brief3.id, { unread: true, archived: false });
@@ -816,4 +827,416 @@ it('keeps one synchronized draft when the same brief is open in both inline Brie
   } finally {
     actionsHost.remove();
   }
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((accept, fail) => {
+    resolve = accept;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+function briefSummaryOf(brief: Artifact) {
+  return {
+    id: brief.id,
+    threadId: brief.threadId,
+    kind: 'brief' as const,
+    title: brief.title,
+    summary: brief.summary,
+    revision: brief.revision,
+    at: brief.at,
+    unread: brief.unread,
+    archived: brief.archived,
+  };
+}
+
+it('seeds tab label and persistent BriefBar immediately on frame 1 while cold brief body loads, and never shows "Loading plan…"', async () => {
+  const pendingPlans = new Map<string, ReturnType<typeof deferred<Artifact | null>>>();
+  vi.mocked(workflow).mockImplementation((_threadId, operation, input) => {
+    const id = (input as { id?: string } | undefined)?.id;
+    if (operation === 'plans') {
+      return Promise.resolve({ plans: [brief1, brief2, brief3].map(briefSummaryOf) });
+    }
+    if (operation === 'plan' && id) {
+      const gate = deferred<Artifact | null>();
+      pendingPlans.set(id, gate);
+      return gate.promise;
+    }
+    if (operation === 'set_brief_state') return Promise.resolve({});
+    return new Promise(() => {});
+  });
+
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({ tabs: [{ id: 'briefs', kind: 'briefs' }], active: 'briefs', document: '' }),
+  );
+
+  await act(async () =>
+    root.render(
+      <RecordPane
+        save={vi.fn()}
+        finish={vi.fn()}
+        actionsTarget={document.body as HTMLDivElement}
+        config={defaultConfig}
+        warps={[warp]}
+        threads={[chief, worker]}
+        reveal={() => {}}
+        thread={chief}
+        openPalette={() => {}}
+        fail={() => {}}
+        select={() => {}}
+        dates={{ from: '', to: '' }}
+        setDates={() => {}}
+      />,
+    ),
+  );
+
+  // Open cold brief1 while its `plan` IPC fetch is held pending.
+  await act(async () => container.querySelector<HTMLElement>('.file-list-entry')!.click());
+
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Morning brief');
+  const bar = container.querySelector('.brief-bar')!;
+  expect(bar).not.toBeNull();
+  expect(bar.querySelector('button[aria-label="Back to briefs"]')).not.toBeNull();
+  expect(bar.querySelector('.brief-bar-title')?.textContent).toBe('Morning brief');
+  expect(bar.querySelector('.brief-bar-position')?.textContent).toBe('1 / 3');
+  expect(bar.querySelector('.warp-tag')?.textContent).toBe('Devbox Infrastructure');
+  expect(bar.querySelector('.brief-bar-owner')?.textContent).toContain('Kernel Bench');
+  expect(
+    bar.querySelector<HTMLButtonElement>('button[aria-label="Previous brief"]')!.disabled,
+  ).toBe(true);
+  expect(bar.querySelector<HTMLButtonElement>('button[aria-label="Next brief"]')!.disabled).toBe(
+    false,
+  );
+  expect(container.textContent).toContain('Loading brief…');
+  expect(container.textContent).not.toContain('Loading plan…');
+  // Unread brief must NOT be marked read while its body is still loading.
+  expect(workflow).not.toHaveBeenCalledWith('worker', 'set_brief_state', {
+    id: brief1.id,
+    unread: false,
+  });
+
+  // Resolving the cold fetch keeps the exact same `.brief-bar` DOM node mounted
+  // and only then marks the unread brief as read.
+  await act(async () => pendingPlans.get(brief1.id)!.resolve({ ...brief1 }));
+  expect(container.querySelector('.brief-bar')).toBe(bar);
+  expect(container.textContent).not.toContain('Loading brief…');
+  expect(container.textContent).not.toContain('Loading plan…');
+  expect(workflow).toHaveBeenCalledWith('worker', 'set_brief_state', {
+    id: brief1.id,
+    unread: false,
+  });
+});
+
+it('rapid cycling A -> B -> C while B is pending keeps BriefBar mounted, never marks unseen B read, and ignores stale B resolution over C', async () => {
+  const unreadBrief2: Artifact = { ...brief2, unread: true };
+  const gates = new Map<string, ReturnType<typeof deferred<Artifact | null>>>();
+  vi.mocked(workflow).mockImplementation((_threadId, operation, input) => {
+    const id = (input as { id?: string } | undefined)?.id;
+    if (operation === 'plans') {
+      return Promise.resolve({ plans: [brief1, unreadBrief2, brief3].map(briefSummaryOf) });
+    }
+    if (operation === 'plan' && id) {
+      if (id === brief1.id) return Promise.resolve({ ...brief1 });
+      const gate = gates.get(id) ?? deferred<Artifact | null>();
+      gates.set(id, gate);
+      return gate.promise;
+    }
+    if (operation === 'set_brief_state') return Promise.resolve({});
+    return new Promise(() => {});
+  });
+
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({ tabs: [{ id: 'briefs', kind: 'briefs' }], active: 'briefs', document: '' }),
+  );
+
+  await act(async () =>
+    root.render(
+      <RecordPane
+        save={vi.fn()}
+        finish={vi.fn()}
+        actionsTarget={document.body as HTMLDivElement}
+        config={defaultConfig}
+        warps={[warp]}
+        threads={[chief, worker]}
+        reveal={() => {}}
+        thread={chief}
+        openPalette={() => {}}
+        fail={() => {}}
+        select={() => {}}
+        dates={{ from: '', to: '' }}
+        setDates={() => {}}
+      />,
+    ),
+  );
+
+  // Open A (brief1, resolves immediately) and capture the persistent BriefBar element.
+  await act(async () => container.querySelector<HTMLElement>('.file-list-entry')!.click());
+  const barNode = container.querySelector('.brief-bar')!;
+  expect(barNode.querySelector('.brief-bar-title')?.textContent).toBe('Morning brief');
+
+  // Step A -> B while B is held pending.
+  await act(async () =>
+    barNode.querySelector<HTMLButtonElement>('button[aria-label="Next brief"]')!.click(),
+  );
+  expect(container.querySelector('.brief-bar')).toBe(barNode);
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Earlier brief');
+  expect(barNode.querySelector('.brief-bar-title')?.textContent).toBe('Earlier brief');
+  expect(barNode.querySelector('.brief-bar-position')?.textContent).toBe('2 / 3');
+  expect(container.textContent).toContain('Loading brief…');
+  expect(container.textContent).not.toContain('Loading plan…');
+
+  // Step B -> C via keyboard `]` while B is STILL pending.
+  await act(async () => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
+  });
+  expect(container.querySelector('.brief-bar')).toBe(barNode);
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Oldest active brief');
+  expect(barNode.querySelector('.brief-bar-title')?.textContent).toBe('Oldest active brief');
+  expect(barNode.querySelector('.brief-bar-position')?.textContent).toBe('3 / 3');
+
+  // Resolve C first, then resolve stale B out of order: C must remain active and intact.
+  await act(async () => gates.get(brief3.id)!.resolve({ ...brief3 }));
+  expect(container.querySelector('.plan-preview')?.textContent).toContain('Oldest');
+
+  await act(async () => gates.get(brief2.id)!.resolve({ ...unreadBrief2 }));
+  expect(container.querySelector('.brief-bar')).toBe(barNode);
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Oldest active brief');
+  expect(barNode.querySelector('.brief-bar-title')?.textContent).toBe('Oldest active brief');
+  expect(barNode.querySelector('.brief-bar-position')?.textContent).toBe('3 / 3');
+  expect(container.querySelector('.plan-preview')?.textContent).toContain('Oldest');
+  expect(container.querySelector('.plan-preview')?.textContent).not.toContain('Earlier');
+  // Unseen brief B was cycled past while loading, so it must NOT have been marked read.
+  expect(workflow).not.toHaveBeenCalledWith(unreadBrief2.threadId, 'set_brief_state', {
+    id: unreadBrief2.id,
+    unread: false,
+  });
+
+  // Stepping back to B hits the cache warmed by B's late response with zero loading state
+  // and now marks B read since its body is rendered and visible.
+  await act(async () =>
+    barNode.querySelector<HTMLButtonElement>('button[aria-label="Previous brief"]')!.click(),
+  );
+  expect(container.querySelector('.brief-bar')).toBe(barNode);
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Earlier brief');
+  expect(container.textContent).not.toContain('Loading brief…');
+  expect(container.querySelector('.plan-preview')?.textContent).toContain('Earlier');
+  expect(workflow).toHaveBeenCalledWith(unreadBrief2.threadId, 'set_brief_state', {
+    id: unreadBrief2.id,
+    unread: false,
+  });
+});
+
+it('proactively prefetches adjacent cold briefs so stepping Next renders full body immediately with zero loading state', async () => {
+  const brief4: Artifact = {
+    id: 'brief-4',
+    threadId: 'chief',
+    kind: 'brief',
+    title: 'Fourth brief',
+    summary: 'Followup',
+    text: '# Fourth body',
+    revision: 1,
+    at: '2026-12-04T15:05:00Z',
+    unread: false,
+    archived: false,
+  };
+  const planCalls: string[] = [];
+  const gates = new Map<string, ReturnType<typeof deferred<Artifact | null>>>();
+  vi.mocked(workflow).mockImplementation((_threadId, operation, input) => {
+    const id = (input as { id?: string } | undefined)?.id;
+    if (operation === 'plans') {
+      return Promise.resolve({ plans: [brief1, brief2, brief3, brief4].map(briefSummaryOf) });
+    }
+    if (operation === 'plan' && id) {
+      planCalls.push(id);
+      const gate = deferred<Artifact | null>();
+      gates.set(id, gate);
+      return gate.promise;
+    }
+    if (operation === 'set_brief_state') return Promise.resolve({});
+    return new Promise(() => {});
+  });
+
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({
+      tabs: [{ id: 'briefs', kind: 'briefs', briefId: brief1.id, briefThreadId: brief1.threadId }],
+      active: 'briefs',
+      document: '',
+    }),
+  );
+
+  await act(async () =>
+    root.render(
+      <RecordPane
+        save={vi.fn()}
+        finish={vi.fn()}
+        actionsTarget={document.body as HTMLDivElement}
+        config={defaultConfig}
+        warps={[warp]}
+        threads={[chief, worker]}
+        reveal={() => {}}
+        thread={chief}
+        openPalette={() => {}}
+        fail={() => {}}
+        select={() => {}}
+        dates={{ from: '', to: '' }}
+        setDates={() => {}}
+      />,
+    ),
+  );
+
+  // While user-selected brief1 is pending, background prefetch yields priority to brief1.
+  expect(planCalls).toEqual([brief1.id]);
+
+  // Once brief1 finishes, proactive prefetch starts for adjacent cold briefs (brief2, brief3).
+  await act(async () => gates.get(brief1.id)!.resolve({ ...brief1 }));
+  expect(planCalls).toContain(brief2.id);
+  expect(planCalls).toContain(brief3.id);
+
+  // Warm brief2 in the background, then step Next: full body renders at once with no loading state
+  // and no duplicate IPC request for brief2.
+  const brief2CallsBefore = planCalls.filter((id) => id === brief2.id).length;
+  await act(async () => gates.get(brief2.id)!.resolve({ ...brief2 }));
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('button[aria-label="Next brief"]')!.click(),
+  );
+  expect(container.textContent).not.toContain('Loading brief…');
+  expect(container.querySelector('.plan-preview')?.textContent).toContain('Earlier');
+  expect(planCalls.filter((id) => id === brief2.id)).toHaveLength(brief2CallsBefore);
+});
+
+it('refreshes a newer brief revision in the background without flashing a loading state over cached content', async () => {
+  let indexRevision = 2;
+  let indexTitle = brief1.title;
+  const rev3Gate = deferred<Artifact | null>();
+  vi.mocked(workflow).mockImplementation((_threadId, operation, input) => {
+    const id = (input as { id?: string } | undefined)?.id;
+    if (operation === 'plans') {
+      return Promise.resolve({
+        plans: [
+          { ...briefSummaryOf(brief1), revision: indexRevision, title: indexTitle },
+          briefSummaryOf(brief2),
+        ],
+      });
+    }
+    if (operation === 'plan' && id === brief1.id) {
+      if (indexRevision === 2) {
+        return Promise.resolve({ ...brief1, revision: 2, text: '# Morning\n\nRevision two body' });
+      }
+      return rev3Gate.promise;
+    }
+    if (operation === 'plan' && id === brief2.id) return Promise.resolve({ ...brief2 });
+    if (operation === 'set_brief_state') return Promise.resolve({});
+    return new Promise(() => {});
+  });
+
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({
+      tabs: [{ id: 'briefs', kind: 'briefs', briefId: brief1.id, briefThreadId: brief1.threadId }],
+      active: 'briefs',
+      document: '',
+    }),
+  );
+
+  await act(async () =>
+    root.render(
+      <RecordPane
+        save={vi.fn()}
+        finish={vi.fn()}
+        actionsTarget={document.body as HTMLDivElement}
+        config={defaultConfig}
+        warps={[warp]}
+        threads={[chief, worker]}
+        reveal={() => {}}
+        thread={chief}
+        openPalette={() => {}}
+        fail={() => {}}
+        select={() => {}}
+        dates={{ from: '', to: '' }}
+        setDates={() => {}}
+      />,
+    ),
+  );
+
+  expect(container.querySelector('.plan-preview')?.textContent).toContain('Revision two body');
+
+  // Bump revision in the index and notify via rowsStore; hold the rev-3 body fetch pending.
+  indexRevision = 3;
+  indexTitle = 'Morning brief v3';
+  await act(async () => {
+    rowsStore.apply({
+      entries: [
+        { tbl: 'artifacts', key: brief1.id, thread: brief1.threadId, seq: 9001, row: { body: {} } },
+      ],
+      through: 9001,
+    });
+  });
+
+  // Cached rev-2 body remains visible with zero loading flash while rev-3 loads in background.
+  expect(container.textContent).not.toContain('Loading brief…');
+  expect(container.textContent).not.toContain('Loading plan…');
+  expect(container.querySelector('.plan-preview')?.textContent).toContain('Revision two body');
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Morning brief v3');
+  expect(container.querySelector('.brief-bar-title')?.textContent).toBe('Morning brief v3');
+
+  // Once rev-3 resolves, the preview updates seamlessly in place.
+  await act(async () =>
+    rev3Gate.resolve({
+      ...brief1,
+      revision: 3,
+      title: 'Morning brief v3',
+      text: '# Morning\n\nRevision three body',
+    }),
+  );
+  expect(container.querySelector('.plan-preview')?.textContent).toContain('Revision three body');
+});
+
+it('keeps a stable BriefBar shell and brief-specific loading copy when opening a cold brief:<id> link before the index loads', async () => {
+  vi.mocked(workflow).mockImplementation(() => new Promise(() => {}));
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({
+      tabs: [
+        {
+          id: 'plan:unindexed-brief',
+          kind: 'plan',
+          artifactId: 'unindexed-brief',
+          threadId: chief.id,
+          artifactKind: 'brief',
+        },
+      ],
+      active: 'plan:unindexed-brief',
+      document: '',
+    }),
+  );
+
+  await act(async () =>
+    root.render(
+      <RecordPane
+        save={vi.fn()}
+        finish={vi.fn()}
+        actionsTarget={document.body as HTMLDivElement}
+        config={defaultConfig}
+        warps={[warp]}
+        threads={[chief, worker]}
+        reveal={() => {}}
+        thread={chief}
+        openPalette={() => {}}
+        fail={() => {}}
+        select={() => {}}
+        dates={{ from: '', to: '' }}
+        setDates={() => {}}
+      />,
+    ),
+  );
+
+  expect(container.querySelector('.brief-bar button[aria-label="Go to Briefs"]')).not.toBeNull();
+  expect(container.textContent).toContain('Loading brief…');
+  expect(container.textContent).not.toContain('Loading plan…');
 });

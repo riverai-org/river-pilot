@@ -30,6 +30,7 @@ import {
 import { attachNavigationInputs, type NavigationDirection } from './navigationInputs';
 import { attachUiZoom } from './uiZoom';
 import { replayTouchpadPinches } from './touchpadPinch';
+import { replayLinuxFileDrops } from './linuxFileDrop';
 import { attachFrameKeys } from './frameKeys';
 import { attachPagePreviews, onPreviewHistory } from './pagePreview';
 import { revokeThreadPageGrants } from './pageBridge';
@@ -167,6 +168,7 @@ import {
   hostIdOf,
   hostName,
   hostWorkspace,
+  isLocal,
   loadHosts,
   runsOn,
   selfHostId,
@@ -202,7 +204,17 @@ import {
   appNotice,
   type AppRaised,
 } from './NoticeCards';
-import { KEY_ACTIONS, KeyConfig, chords, imeKey, label, openPlace, resolve } from './keys';
+import {
+  KEY_ACTIONS,
+  KeyConfig,
+  chords,
+  hasCustomHeader,
+  imeKey,
+  isDisplacedMenuShortcut,
+  label,
+  openPlace,
+  resolve,
+} from './keys';
 import { ThreadChat, flushDrafts } from './ThreadChat';
 import {
   cachedComposerDraft,
@@ -215,6 +227,7 @@ import {
 import {
   REQUEST_OUTCOMES,
   followOutcomes,
+  followTranscripts,
   holdsUnsent,
   submit,
   uploading,
@@ -322,6 +335,9 @@ import { showToast, Toast } from './Toast';
 import { Settings } from './Settings';
 import type { SettingTarget } from './settingsIndex';
 import { AppliedThemeMode } from './AppliedThemeMode';
+import { CustomMenuBar } from './CustomMenuBar';
+import { WindowControls, useWindowMaximized } from './WindowControls';
+import { WindowResizeEdges } from './WindowResizeEdges';
 import { useDetails } from './ThreadHeader';
 import { NewThread } from './NewThread';
 import { NewThreadBar, startThreadWith } from './NewThreadBar';
@@ -539,6 +555,7 @@ export function App() {
       hostInvoke<TranscriptPage>('transcript_page', { threadId, before }),
     ),
   );
+  useLayoutEffect(() => followTranscripts(transcripts), [transcripts]);
   const [warps, setWarps] = useState<Warp[]>([]);
   const [closable, setClosable] = useState<ReadonlySet<string>>(() => new Set());
   const [focus, setFocus] = useState<SidebarFocus>(savedFocus);
@@ -916,7 +933,8 @@ export function App() {
     setSurface('chat');
     setChatFront(true);
     const current = navigation.getState().current.location;
-    if (current.document) navigation.navigate({ ...current, document: undefined });
+    if (current.destination || current.document)
+      navigation.navigate({ ...current, destination: undefined, document: undefined });
   }, [navigation, setSurface]);
   const rightVisible = rightColumn || sheet === 'workspace' || chatCovered;
   /** How many tabs the open thread's pane has. */
@@ -1113,8 +1131,13 @@ export function App() {
   useEffect(() => attachUiZoom(zoomAction, fail), [fail]);
   // A touchpad pinch on Linux, which the host takes from WebKitGTK (`pinch.rs`).
   useEffect(() => replayTouchpadPinches(), []);
+  // Local file drops on Linux, which WebKitGTK strips from DOM drag events (`file_drop.rs`).
+  useEffect(() => replayLinuxFileDrops(), []);
   // A key pressed in an HTML preview, which the host hears for the page (`frame_keys.rs`).
-  useEffect(() => attachFrameKeys(), []);
+  const forwardFrameKey = useEffectEvent((event: KeyboardEvent) =>
+    isDisplacedMenuShortcut(config, event),
+  );
+  useEffect(() => attachFrameKeys(forwardFrameKey), []);
   // Trusted link clicks and selection updates from isolated `river-pilot-page:` preview frames.
   useEffect(() => attachPagePreviews(), []);
   const keyErrors = config.keybindings?.errors.join('\n') ?? '';
@@ -3682,6 +3705,21 @@ export function App() {
   }, [cycleBlocked, thread]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
+      // On Linux and Windows without a native OS menu bar, handle Ctrl+Q through the guarded quit flow.
+      if (
+        hasCustomHeader() &&
+        !e.defaultPrevented &&
+        !imeKey(e) &&
+        e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 'q'
+      ) {
+        e.preventDefault();
+        void quit().catch(fail);
+        return;
+      }
       const hit = resolve(config, e);
       if (
         !hit ||
@@ -3958,6 +3996,14 @@ export function App() {
           // The menu bar's item, or the palette, as its key.
           openPlace(e, confirmingStopAll.current, () => void stopAll().catch(fail));
           break;
+        case 'refresh_thread':
+          take();
+          refreshThread();
+          break;
+        case 'refresh_all':
+          take();
+          refreshAll();
+          break;
         case 'focus_composer': {
           const composer = focusedComposer();
           if (!composer) {
@@ -4042,6 +4088,9 @@ export function App() {
     creating,
     importing,
     stopAll,
+    refreshThread,
+    refreshAll,
+    quit,
     thread,
     move,
     fail,
@@ -4782,6 +4831,19 @@ export function App() {
     menu && !menu.warp && !menu.pair ? state.threads.find((t) => t.id === menu.id) : undefined;
   const menuWarp = menu?.warp ? warps.find((w) => w.id === menu.id) : undefined;
   const mirror = config.layout.mirror;
+  const customHeader = hasCustomHeader();
+  const windowMaximized = useWindowMaximized(customHeader, fail);
+  const menuNewThread = useCallback(() => newThread(() => undefined), [newThread]);
+  const menuNewThreadDialog = useCallback(() => setCreating({}), []);
+  const menuImportSessions = useCallback(() => setImporting(true), []);
+  const menuStopAll = useCallback(() => void stopAll().catch(fail), [stopAll, fail]);
+  const menuResumeAll = useCallback(() => void resumeAll().catch(fail), [resumeAll, fail]);
+  const menuOpenSettings = useCallback((target: SettingTarget) => setSettings(target), []);
+  const menuQuit = useCallback(() => void quit().catch(fail), [quit, fail]);
+  const menuOpenAllWork = useCallback(() => showDestination('history'), [showDestination]);
+  const { check: checkForUpdates } = updates;
+  const menuCheckUpdates = useCallback(() => void checkForUpdates(), [checkForUpdates]);
+  const menuOpenNextMessageDebug = useCallback(() => setDebugPanel(true), []);
   // Edge to edge, the title sits left of the camera instead of under it.
   // Named ahead of a thread's title unless the setting turns it off.
   const namesWarp = config.titleBar?.warpName ?? true;
@@ -4890,6 +4952,7 @@ export function App() {
       data-right={rightVisible ? 'shown' : 'hidden'}
       data-pane={takeover && !activity ? 'takeover' : 'beside'}
       data-full-screen={fullScreen}
+      data-maximized={customHeader && windowMaximized ? 'true' : undefined}
       style={
         {
           gridTemplateColumns: columns(widths),
@@ -4937,6 +5000,32 @@ export function App() {
               </button>
             );
           })}
+          {customHeader && (
+            <CustomMenuBar
+              config={config}
+              hasThread={!!thread}
+              canOpenFile={!!thread && isLocal(thread)}
+              canSplit={!!thread && !activity && thread.placement !== 'retired'}
+              inSplit={!!split && !activity}
+              canNavigateBack={settingUp ? setupHasBack : navigationState.back.length > 0}
+              canNavigateForward={!settingUp && navigationState.forward.length > 0}
+              devDebug={devDebug}
+              newThread={menuNewThread}
+              newThreadDialog={menuNewThreadDialog}
+              importSessions={menuImportSessions}
+              stopAll={menuStopAll}
+              resumeAll={menuResumeAll}
+              openSettings={menuOpenSettings}
+              quit={menuQuit}
+              refreshThread={refreshThread}
+              refreshAll={refreshAll}
+              openAllWork={menuOpenAllWork}
+              checkUpdates={menuCheckUpdates}
+              openNextMessageDebug={menuOpenNextMessageDebug}
+              toggleInlineTabStatus={toggleInlineTabStatus}
+              fail={fail}
+            />
+          )}
           {fullScreen === 'edge' && title}
         </div>
         {fullScreen !== 'edge' && title}
@@ -4946,6 +5035,12 @@ export function App() {
           <AppliedThemeMode fail={fail} />
           {mirror && hiddenInbox}
           {mirror ? listButton('right') : paneButton('right')}
+          {customHeader && (
+            <>
+              <span className="custom-chrome-divider" aria-hidden="true" />
+              <WindowControls maximized={windowMaximized} fail={fail} />
+            </>
+          )}
         </div>
       </header>
       <aside className="sidebar">
@@ -5826,6 +5921,10 @@ export function App() {
           </button>
         </ContextMenu>
       )}
+      <WindowResizeEdges
+        active={customHeader && !windowMaximized && fullScreen === 'none'}
+        fail={fail}
+      />
     </div>
   );
   return (

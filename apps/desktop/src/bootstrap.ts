@@ -29,6 +29,68 @@ function showMigration(message: HTMLElement, progress: Migration) {
   message.classList.add('startup-migration');
 }
 
+let activeStartupKeys: (() => void) | undefined;
+
+function installStartupCustomChrome() {
+  activeStartupKeys?.();
+  const shell = document.querySelector<HTMLElement>('.startup-shell');
+  if (shell && !shell.querySelector('.startup-close')) {
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'startup-close';
+    close.setAttribute('aria-label', 'Quit');
+    close.title = 'Quit (Ctrl+Q)';
+    close.dataset.tauriDragRegion = 'false';
+    close.textContent = '×';
+    close.addEventListener('click', () => {
+      void invoke('quit');
+    });
+    shell.append(close);
+  }
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (
+      !event.defaultPrevented &&
+      event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 'q'
+    ) {
+      event.preventDefault();
+      void invoke('quit');
+    }
+  };
+  window.addEventListener('keydown', onKeyDown);
+  const release = () => {
+    window.removeEventListener('keydown', onKeyDown);
+    if (activeStartupKeys === release) activeStartupKeys = undefined;
+  };
+  activeStartupKeys = release;
+  return release;
+}
+
+function showStartupActions(message: HTMLElement) {
+  const parent = message.parentElement;
+  if (!parent || parent.querySelector('.startup-actions')) return;
+  const actions = document.createElement('div');
+  actions.className = 'startup-actions';
+  actions.dataset.tauriDragRegion = 'false';
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.textContent = 'Retry';
+  retry.addEventListener('click', () => {
+    window.location.reload();
+  });
+  const quit = document.createElement('button');
+  quit.type = 'button';
+  quit.textContent = 'Quit';
+  quit.addEventListener('click', () => {
+    void invoke('quit');
+  });
+  actions.append(retry, quit);
+  parent.append(actions);
+}
+
 /** A failure of the work `bootstrap`'s `follow` does, which says its own. */
 export class PrepareError extends Error {}
 
@@ -51,7 +113,18 @@ export async function bootstrap(
     saved === 'dark' || (saved !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   // Only macOS draws its window controls over the title bar.
-  if (navigator.platform.toLowerCase().includes('mac')) document.documentElement.dataset.mac = '';
+  const platform = navigator.platform.toLowerCase();
+  if (platform.includes('mac')) document.documentElement.dataset.mac = '';
+  // Linux and Windows use a frameless window with an in-app header bar and window controls.
+  const isLinux = platform.includes('linux');
+  const isWindows = platform.includes('win');
+  const customFrameless = (isLinux || isWindows) && '__TAURI_INTERNALS__' in window;
+  if (customFrameless) {
+    document.documentElement.dataset.customHeader = '';
+    if (isLinux) document.documentElement.dataset.linux = '';
+    if (isWindows) document.documentElement.dataset.windows = '';
+  }
+  const releaseStartupKeys = customFrameless ? installStartupCustomChrome() : undefined;
   applyPalette(currentPalette());
   performance.mark('river-pilot-startup-shell');
   let poll: ReturnType<typeof setInterval> | undefined;
@@ -141,6 +214,7 @@ export async function bootstrap(
       }),
     ]);
     performance.mark('river-pilot-startup-backend', { detail: { nativeElapsedMs: ready } });
+    releaseStartupKeys?.();
     mount();
   } catch (error) {
     settled = true;
@@ -153,6 +227,7 @@ export async function bootstrap(
           : followed
             ? `River Pilot could not start: ${String(error)}`
             : `River Pilot could not start: ${String(error)}\nExisting data has not been reset.`;
+      showStartupActions(message);
     }
     console.error('River Pilot startup failed', error);
   } finally {

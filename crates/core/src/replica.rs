@@ -2536,6 +2536,24 @@ pub fn apply_fetched(
 /// retired while this end was away). Both the window's and phones'
 /// transcript reads pass through here.
 pub async fn complete_before_read(core: &Core, thread_id: &str) -> Result<()> {
+    complete_before_read_inner(core, thread_id, true).await
+}
+
+/// Interactive window variant of `complete_before_read`: if background
+/// `peers::sync()` is currently holding `peer.syncing` after a restart and the
+/// local store already holds cached items for this replica, return immediately
+/// so `transcript_page` serves the cached replica (`stale` set) in milliseconds
+/// instead of blocking behind unrelated eager threads; `'river-pilot-peer-synced'`
+/// triggers `transcripts.reread()` once `peers::sync()` finishes.
+pub async fn complete_before_read_unless_syncing(core: &Core, thread_id: &str) -> Result<()> {
+    complete_before_read_inner(core, thread_id, false).await
+}
+
+async fn complete_before_read_inner(
+    core: &Core,
+    thread_id: &str,
+    wait_for_sync: bool,
+) -> Result<()> {
     let owner = {
         let store = core.state.store.lock();
         match store.thread(thread_id) {
@@ -2563,7 +2581,24 @@ pub async fn complete_before_read(core: &Core, thread_id: &str) -> Result<()> {
     if !peer.session.connected() {
         return Ok(());
     }
-    let one_at_a_time = peer.syncing.clone().lock_owned().await;
+    let one_at_a_time = if wait_for_sync || peer.synced.load(std::sync::atomic::Ordering::Relaxed) {
+        peer.syncing.clone().lock_owned().await
+    } else {
+        match peer.syncing.clone().try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let has_cached_items: bool = core.state.reader.lock().conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM items WHERE thread_id=?1 LIMIT 1)",
+                    [thread_id],
+                    |row| row.get(0),
+                )?;
+                if has_cached_items {
+                    return Ok(());
+                }
+                peer.syncing.clone().lock_owned().await
+            }
+        }
+    };
     if core.state.store.lock().replica_complete(thread_id)? && !peer.is_deferred(thread_id) {
         return Ok(());
     }

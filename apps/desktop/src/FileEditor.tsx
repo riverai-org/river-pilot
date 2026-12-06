@@ -52,7 +52,8 @@ import {
 import { DaemonCapabilities } from './hooks';
 import { ownerSupports, useOwnerSupports } from './HostChip';
 import { CANONICAL_DOCUMENT_PATHS_CAPABILITY } from './pageState';
-import { documentBasename, documentDirectory, onMachineOf } from './workspace';
+import { fileReference } from './fileReference';
+import { documentBasename, documentDirectory, isLocalAbsolutePath, onMachineOf } from './workspace';
 import { HtmlPreview } from './HtmlPreview';
 import { LivePreviewBlocks, useLivePreview } from './LivePreviewBlocks';
 import {
@@ -154,8 +155,17 @@ export default function FileEditor({
   });
   const showSource = !preview || mode !== 'preview';
   const directory = documentDirectory(path, cwd);
-  const openRelative = (href: string) =>
-    openDocument(/^(\/|~\/|file:|[a-zA-Z]:[\\/]|\\\\)/i.test(href) ? href : `${directory}${href}`);
+  const openRelative = (href: string) => {
+    const ref = fileReference(href);
+    const absoluteOrHome =
+      /^(\/|~\/|~\\|file:|[a-zA-Z]:[\\/]|\\\\)/i.test(href) ||
+      (ref !== undefined &&
+        (isLocalAbsolutePath(ref.path) ||
+          ref.path === '~' ||
+          ref.path.startsWith('~/') ||
+          ref.path.startsWith('~\\')));
+    openDocument(absoluteOrHome ? href : `${directory}${href}`);
+  };
   const [initial] = useState(() => {
     const draft = recoverFileDraft(draftKey, localStorage, legacyDraftKey);
     if (draft) return { buffer: draft, revalidated: true };

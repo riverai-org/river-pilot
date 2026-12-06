@@ -381,6 +381,71 @@ it('resolves file links inside PeerMessage using the writer thread host and work
   }
 });
 
+it('preserves absolute Windows drive links inside PeerMessage without prepending writer cwd', async () => {
+  const machineFiles: MachineFileRequest[] = [];
+  const onMachine = (e: Event) => machineFiles.push((e as CustomEvent<MachineFileRequest>).detail);
+  window.addEventListener(OPEN_MACHINE_FILE, onMachine);
+  try {
+    vi.mocked(invoke).mockResolvedValue({
+      path: String.raw`C:\images\shot.png`,
+      kind: 'file',
+    });
+    const peerItem: Item = {
+      id: 'p-win-1',
+      threadId: 'mac-parent',
+      kind: 'peer',
+      state: 'complete',
+      from: 'win-worker',
+      text: String.raw`Captured [shot](C:\images\shot.png).`,
+    };
+    const rows = groupPeers([peerItem]);
+    const peerRow = rows[0].kind === 'peers' ? rows[0] : undefined;
+    expect(peerRow).toBeDefined();
+
+    await act(async () =>
+      root.render(
+        <ThreadDirectory
+          value={[
+            {
+              id: 'win-worker',
+              title: 'Win Worker',
+              placement: 'active',
+              host: 'win-host',
+              cwd: String.raw`C:\repo`,
+            },
+          ]}
+        >
+          <ThreadTitles value={{ 'win-worker': 'Win Worker' }}>
+            <PeerMessage
+              row={peerRow!}
+              cwd="/Users/ada/mac-parent"
+              openDocument={vi.fn()}
+              fail={vi.fn()}
+            />
+          </ThreadTitles>
+        </ThreadDirectory>,
+      ),
+    );
+    const details = container.querySelector<HTMLDetailsElement>('details')!;
+    await act(async () => {
+      details.open = true;
+      details.dispatchEvent(new Event('toggle'));
+    });
+    const chip = container.querySelector<HTMLAnchorElement>('a.file-reference')!;
+    await act(async () => chip.click());
+    expect(machineFiles).toEqual([
+      {
+        path: String.raw`C:\images\shot.png`,
+        host: 'win-host',
+        location: undefined,
+        threadId: 'win-worker',
+      },
+    ]);
+  } finally {
+    window.removeEventListener(OPEN_MACHINE_FILE, onMachine);
+  }
+});
+
 it('opens an available primary file immediately without waiting for a stalled alternate-host lookup', async () => {
   const openDocument = vi.fn();
   const updates: FileAlternateHostUpdate[] = [];

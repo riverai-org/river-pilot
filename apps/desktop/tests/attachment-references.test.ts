@@ -1,3 +1,4 @@
+import type { Element } from 'hast';
 import { describe, expect, it } from 'vitest';
 import {
   attachmentLink,
@@ -19,7 +20,11 @@ import {
   withoutUploads,
   withSettledUploads,
 } from '../src/attachmentReferences';
+import { fileReference } from '../src/fileReference';
+import { classifyLink } from '../src/linkClassifier';
+import { parseMarkdownTree } from '../src/markdownTree';
 import { applyShownEdit, composerText } from '../src/threadMentions';
+import { isWindowsAbsolutePath } from '../src/workspace';
 
 const saved = (hash: string, extension = '.png') =>
   `/Users/v/Library/Application Support/river-pilot/attachments/${hash.repeat(64 / hash.length)}${extension}`;
@@ -294,5 +299,96 @@ describe('files a pasted message links', () => {
     );
     // A link to a file the message does not carry stays as written.
     expect(canonicalLinks(text, [])).toBe(text);
+  });
+
+  it('supports Windows drive and UNC attachment paths and normalizes Markdown links to forward slashes', () => {
+    const hash = 'a'.repeat(64);
+    const winNative = `C:\\Users\\_dev\\.river-pilot\\attachments\\${hash}.png`;
+    const winSlash = `C:/Users/_dev/.river-pilot/attachments/${hash}.png`;
+    const unc = `\\\\fileserver\\share\\attachments\\${hash}.png`;
+    const uncSlash = `//fileserver/share/attachments/${hash}.png`;
+
+    // attachmentLink normalizes both drive-letter and UNC backslashes to forward slashes
+    // so CommonMark never unescapes `\_`, `\.`, or leading `\\`, while parsing both forms.
+    expect(attachmentLink('shot.png', winNative)).toBe(`[shot.png](<${winSlash}>)`);
+    expect(attachmentLink('shot.png', unc)).toBe(`[shot.png](<${uncSlash}>)`);
+    expect(attachmentLinks(`[shot.png](<${winNative}>)`).map((l) => l.target)).toEqual([winNative]);
+    expect(attachmentLinks(`[shot.png](<${winSlash}>)`).map((l) => l.target)).toEqual([winSlash]);
+    expect(attachmentLinks(`[shot.png](<${unc}>)`).map((l) => l.target)).toEqual([unc]);
+    expect(attachmentLinks(`[shot.png](<${uncSlash}>)`).map((l) => l.target)).toEqual([uncSlash]);
+
+    // Round-trip both Windows drive and UNC links through the actual Markdown parser and fileReference.
+    const extractHref = (markdown: string) => {
+      const tree = parseMarkdownTree(markdown);
+      const paragraph = tree.children[0] as Element;
+      const anchor = paragraph.children[0] as Element;
+      return String(anchor.properties.href);
+    };
+    const parsedWinHref = extractHref(attachmentLink('shot.png', winNative));
+    expect(parsedWinHref).toBe(winSlash);
+    expect(fileReference(parsedWinHref)).toEqual({ path: winSlash, location: undefined });
+    expect(classifyLink(parsedWinHref)).toEqual({
+      kind: 'file',
+      reference: { path: winSlash, location: undefined },
+    });
+
+    const parsedUncHref = extractHref(attachmentLink('shot.png', unc));
+    expect(parsedUncHref).toBe(uncSlash);
+    expect(fileReference(parsedUncHref)).toEqual({ path: uncSlash, location: undefined });
+    expect(classifyLink(parsedUncHref)).toEqual({
+      kind: 'file',
+      reference: { path: uncSlash, location: undefined },
+    });
+    expect(isWindowsAbsolutePath(parsedUncHref)).toBe(true);
+    expect(sameContent(parsedUncHref, unc)).toBe(true);
+
+    // Same bytes across Windows native, Windows forward-slash, UNC, and macOS paths.
+    expect(sameContent(winNative, screen)).toBe(true);
+    expect(sameContent(winNative, winSlash)).toBe(true);
+    expect(sameContent(unc, screen)).toBe(true);
+    expect(sameContent(uncSlash, screen)).toBe(true);
+
+    // Composer renders Windows links as chips, settle deduplicates, and unlink/relink/canonicalLinks work.
+    const view = composerText(`Check ${attachmentLink('shot.png', winNative)} please`);
+    expect(view.shown).toBe('Check shot.png please');
+    expect(view.mentions).toHaveLength(1);
+    expect(view.mentions[0]).toMatchObject({ attachment: true, label: 'shot.png', id: winSlash });
+
+    const duplicate = `${attachmentLink('shot.png', winNative)} and ${attachmentLink('shot 2.png', uploadTarget('u2'))}`;
+    expect(settle(duplicate, 'u2', { path: winNative, name: 'shot.png' }).text).toBe(
+      `${attachmentLink('shot.png', winNative)} and ${attachmentLink('shot.png', winNative)}`,
+    );
+
+    const legacy = `Look at [shot.png](<${winNative}>) here`;
+    expect(canonicalLinks(legacy, [file(winNative, 'shot.png')])).toBe(
+      `Look at [shot.png](<${winSlash}>) here`,
+    );
+    expect(canonicalLinks(`See [shot.png](<${unc}>)`, [file(unc, 'shot.png')])).toBe(
+      `See [shot.png](<${uncSlash}>)`,
+    );
+    expect(relinkFiles([file(winNative, 'shot.png')], legacy, 'Look at here')).toEqual([]);
+    expect(newlyLinked([], '', `Look at [shot.png](<${winNative}>)`)).toEqual([
+      { label: 'shot.png', targets: [winNative] },
+    ]);
+    expect(retarget(legacy, winNative)).toEqual({
+      text: 'Look at here',
+      caret: 'Look at here'.length,
+    });
+    // POSIX filenames with literal backslashes in their extension remain recognized,
+    // while nested backslash suffixes under Windows drive or UNC paths (both `\\` and `//`) are rejected.
+    const posixBackslash = `/tmp/attachments/${hash}.a\\b`;
+    expect(attachmentLinks(`[x](<${posixBackslash}>)`).map((l) => l.target)).toEqual([
+      posixBackslash,
+    ]);
+    expect(sameContent(posixBackslash, screen)).toBe(true);
+    for (const nested of [
+      `\\\\fileserver\\share\\attachments\\${hash}.dir\\photo.png`,
+      `//fileserver/share/attachments/${hash}.dir\\photo.png`,
+      `C:/data/attachments/${hash}.dir\\photo.png`,
+    ]) {
+      const link = `[nested](<${nested}>)`;
+      expect(attachmentLinks(link)).toEqual([]);
+      expect(sameContent(nested, screen)).toBe(false);
+    }
   });
 });

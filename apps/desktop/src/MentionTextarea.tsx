@@ -269,8 +269,10 @@ export function MentionTextarea({
         from = writtenOffset(view, selStart, selStart === selEnd ? 'end' : 'start');
         to = writtenOffset(view, selEnd, 'end');
         const before = value.slice(0, from);
+        const after = value.slice(to);
         const lead = before && !/\s$/.test(before) ? ' ' : '';
-        inserted = `${lead}${snippet} `;
+        const trail = /^\s/.test(after) ? '' : ' ';
+        inserted = `${lead}${snippet}${trail}`;
       }
       const next = value.slice(0, from) + inserted + value.slice(to);
       const nextView = composerText(next);

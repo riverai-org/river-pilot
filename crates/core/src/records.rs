@@ -45,6 +45,13 @@ pub enum ThreadView {
     Transcript,
 }
 
+/// Indexed predicate matching artifacts whose owning thread is not deleted.
+/// Uses `NOT EXISTS` on `threads(id)` primary key instead of scanning every
+/// thread row via `NOT IN (SELECT id FROM threads WHERE ...)`.
+const LIVE_ARTIFACT_PREDICATE: &str = "NOT EXISTS(\
+    SELECT 1 FROM threads t WHERE t.id=artifacts.thread_id AND json_extract(t.body,'$.deleted')=1\
+)";
+
 /// Whether `id` may match an artifact by UUID prefix: at least 8 ASCII hex
 /// digits or hyphens (matching `PlanReference.tsx`), with no SQL LIKE wildcards.
 pub(crate) fn is_id_prefix(id: &str) -> bool {
@@ -1606,17 +1613,31 @@ impl Store {
     pub fn plans_matching(&self, id: &str) -> Result<Vec<Value>> {
         let exact = rows(
             &self.conn,
-            &format!("SELECT body FROM artifacts WHERE id=?1 AND thread_id NOT IN {DELETED_IDS}"),
+            &format!("SELECT body FROM artifacts WHERE id=?1 AND {LIVE_ARTIFACT_PREDICATE}"),
             [id],
         )?;
         if !exact.is_empty() || !is_id_prefix(id) {
             return Ok(exact);
         }
+        // Full 36-char UUIDs cannot match as shorter prefixes; only retry a
+        // lowercase exact lookup if the caller supplied uppercase hex (all
+        // stored artifact UUIDs are lowercase).
+        if id.len() >= 36 {
+            if !id.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Ok(Vec::new());
+            }
+            let lower = id.to_ascii_lowercase();
+            return rows(
+                &self.conn,
+                &format!("SELECT body FROM artifacts WHERE id=?1 AND {LIVE_ARTIFACT_PREDICATE}"),
+                [lower],
+            );
+        }
         let pattern = format!("{}%", id.to_ascii_lowercase());
         rows(
             &self.conn,
             &format!(
-                "SELECT body FROM artifacts WHERE lower(id) LIKE ?1 AND thread_id NOT IN {DELETED_IDS}"
+                "SELECT body FROM artifacts WHERE lower(id) LIKE ?1 AND {LIVE_ARTIFACT_PREDICATE}"
             ),
             [pattern],
         )
@@ -1626,7 +1647,7 @@ impl Store {
     pub fn plan(&self, id: &str) -> Result<Value> {
         Ok(rows(
             &self.conn,
-            &format!("SELECT body FROM artifacts WHERE id=?1 AND thread_id NOT IN {DELETED_IDS}"),
+            &format!("SELECT body FROM artifacts WHERE id=?1 AND {LIVE_ARTIFACT_PREDICATE}"),
             [id],
         )?
         .pop()

@@ -9,13 +9,18 @@
  * - **draining:** the host drains this machine's daemon, which then starts
  *   no new turn (`restart_drain`). It holds the drain for this sequence.
  * - **waiting:** the turns already running finish; the host counts them
- *   under the drain every `POLL_MS` (`restart_turns`).
- * - **saving:** with none left, the update dialog opens, modal, before any
- *   draft is saved, and every draft is flushed and confirmed
- *   (`saveBeforeExit`).
+ *   under the drain every `POLL_MS` (`restart_turns`). Choosing **Restart
+ *   now** during `draining` or `waiting` skips the wait while keeping the
+ *   sequence's drain held through `saving` and `applying` (`interrupt:
+ *   true`), so no new turn starts and running turns resume after the
+ *   restart.
+ * - **saving:** with none left (or once **Restart now** skips the wait),
+ *   the update dialog opens, modal, before any draft is saved, and every
+ *   draft is flushed and confirmed (`saveBeforeExit`).
  * - **applying:** the host restarts under the drain (`install_update` with
- *   the sequence), through an installer that drains and counts again
- *   before this window quits. River Pilot restarts, or the step fails.
+ *   the sequence), through an installer that holds its own drain before
+ *   this window quits (counting again unless `interrupt` skipped the wait).
+ *   River Pilot restarts, or the step fails.
  *
  * Rules:
  * - **One owner.** Only this hook moves the sequence forward; everything
@@ -63,18 +68,35 @@ function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 
 let sequences = 0;
 
+export interface RestartController {
+  sequence: RestartSequence | null;
+  failure: { key: string; error: string } | null;
+  start: () => Promise<void>;
+  restartNow?: () => void;
+  cancel: () => void;
+  clearFailure: () => void;
+}
+
 export function useRestartSequence({
   status,
   setOpen,
 }: {
   status: UpdateStatus | null;
   setOpen: (open: boolean) => void;
-}) {
+}): RestartController {
   const [sequence, setSequence] = useState<RestartSequence | null>(null);
   const [failure, setFailure] = useState<{ key: string; error: string } | null>(null);
   /** The live sequence's id and step; 0 when idle. Replies are checked against it. */
-  const live = useRef({ id: 0, step: null as RestartStep | null, key: '', opened: false });
+  const live = useRef<{
+    id: number;
+    step: RestartStep | null;
+    key: string;
+    opened: boolean;
+    drain: Promise<number> | null;
+    apply: ((interrupt: boolean) => Promise<void>) | null;
+  }>({ id: 0, step: null, key: '', opened: false, drain: null, apply: null });
   const timer = useRef<number | undefined>(undefined);
+  const poll = useRef<Promise<void> | null>(null);
   const saving = useRef<AbortController | null>(null);
 
   const release = (id: number | null) =>
@@ -84,8 +106,9 @@ export function useRestartSequence({
   const end = (id: number) => {
     if (!id || live.current.id !== id) return false;
     const { opened } = live.current;
-    live.current = { id: 0, step: null, key: '', opened: false };
+    live.current = { id: 0, step: null, key: '', opened: false, drain: null, apply: null };
     window.clearTimeout(timer.current);
+    poll.current = null;
     saving.current?.abort(new Error('The restart was cancelled'));
     saving.current = null;
     release(id);
@@ -127,22 +150,43 @@ export function useRestartSequence({
     return () => window.clearTimeout(check);
   }, [key]);
 
-  const wait = (id: number, key: string, turns: number, apply: () => Promise<void>) => {
+  const wait = (
+    id: number,
+    key: string,
+    turns: number,
+    drain: Promise<number>,
+    apply: (interrupt: boolean) => Promise<void>,
+  ) => {
     if (live.current.id !== id) return;
     if (turns > 0) {
       enter('waiting', key, turns);
       timer.current = window.setTimeout(() => {
-        void invoke<number>('restart_turns', { id }).then(
-          (left) => wait(id, key, left, apply),
-          (error: unknown) => fail(id, key, error),
+        const pending = invoke<number>('restart_turns', { id }).then(
+          (left) => {
+            if (poll.current === pending) poll.current = null;
+            if (live.current.id !== id || live.current.step !== 'waiting') return;
+            wait(id, key, left, drain, apply);
+          },
+          (error: unknown) => {
+            if (poll.current === pending) poll.current = null;
+            if (live.current.id !== id) return;
+            fail(id, key, error);
+          },
         );
+        poll.current = pending;
       }, POLL_MS);
       return;
     }
-    void save(id, key, apply);
+    void save(id, key, drain, apply, false);
   };
 
-  const save = async (id: number, key: string, apply: () => Promise<void>) => {
+  const save = async (
+    id: number,
+    key: string,
+    drain: Promise<number>,
+    apply: (interrupt: boolean) => Promise<void>,
+    interrupt: boolean,
+  ) => {
     enter('saving', key);
     // The modal dialog takes the window's input before saving starts.
     live.current = { ...live.current, opened: true };
@@ -150,7 +194,12 @@ export function useRestartSequence({
     const controller = new AbortController();
     saving.current = controller;
     try {
-      await abortable(saveBeforeExit(flushDrafts), controller.signal);
+      // Wait out any in-flight `restart_turns` poll before `applying` so
+      // `install_update` never races a pending count on the host's held drain.
+      await abortable(
+        Promise.all([saveBeforeExit(flushDrafts), drain, poll.current ?? Promise.resolve()]),
+        controller.signal,
+      );
     } catch (error) {
       fail(id, key, error);
       return;
@@ -159,7 +208,7 @@ export function useRestartSequence({
     saving.current = null;
     enter('applying', key);
     try {
-      await apply();
+      await apply(interrupt);
     } catch (error) {
       fail(id, key, error);
     }
@@ -171,25 +220,46 @@ export function useRestartSequence({
     const key = stagedKey(status);
     if (live.current.id || !staged || !key) return;
     const id = ++sequences;
-    live.current = { id, step: 'draining', key, opened: false };
+    const build = { buildId: staged.buildId, channel: staged.channel ?? 'release' };
+    const apply = (interrupt: boolean) =>
+      invoke<void>(
+        'install_update',
+        interrupt ? { ...build, sequence: id, interrupt: true } : { ...build, sequence: id },
+      );
+    const drain = invoke<number>('restart_drain', { id, ...build });
+    live.current = { id, step: 'draining', key, opened: false, drain, apply };
     setFailure(null);
     setSequence({ step: 'draining', key, turns: 0 });
-    const build = { buildId: staged.buildId, channel: staged.channel ?? 'release' };
-    const apply = () => invoke<void>('install_update', { ...build, sequence: id });
     let turns: number;
     try {
-      turns = await invoke<number>('restart_drain', { id, ...build });
+      turns = await drain;
     } catch (error) {
-      fail(id, key, error);
+      if (live.current.id === id && live.current.step === 'draining') {
+        fail(id, key, error);
+      }
       return;
     }
-    // Cancelled while draining: `end` let go of the drain already, or the
-    // host takes no drain for a sequence it was told to release.
+    // Cancelled (or failed while saving) before the drain answered: `end`
+    // let go already, or the host takes no drain for a released sequence.
     if (live.current.id !== id) {
       release(id);
       return;
     }
-    wait(id, key, turns, apply);
+    // `restartNow` already moved this sequence into `saving` and awaits `drain` itself.
+    if (live.current.step !== 'draining') return;
+    wait(id, key, turns, drain, apply);
+  };
+
+  /**
+   * Skips waiting for running turns and restarts now under the sequence's
+   * drain: saves drafts, interrupts running turns, and keeps new turns held
+   * until River Pilot restarts.
+   */
+  const restartNow = () => {
+    const { id, step, key, drain, apply } = live.current;
+    if (!id || (step !== 'draining' && step !== 'waiting') || !drain || !apply) return;
+    window.clearTimeout(timer.current);
+    void save(id, key, drain, apply, true);
   };
 
   /** Leaves the live sequence before it applies: the status bar's Cancel, or closing the dialog. */
@@ -201,6 +271,7 @@ export function useRestartSequence({
     sequence,
     failure,
     start,
+    restartNow,
     cancel,
     clearFailure: () => setFailure(null),
   };

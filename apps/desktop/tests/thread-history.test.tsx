@@ -166,7 +166,7 @@ async function scrollHistory(top: number) {
   });
 }
 
-it('shows cold loading only after a beat and blocks click and keyboard submission until history is ready', async () => {
+it('shows cold loading only after a beat while allowing immediate Send before history loads', async () => {
   const thread = makeThread();
   const response = deferred<TranscriptPage>();
   const fetch = vi.fn(() => response.promise);
@@ -179,23 +179,24 @@ it('shows cold loading only after a beat and blocks click and keyboard submissio
   });
   expect(container.querySelector('[role="status"]')?.textContent).toContain('Loading messages');
   const button = container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!;
-  expect(button.disabled).toBe(true);
-  const composer = container.querySelector('textarea[aria-label="Message"]')!;
+  expect(button.disabled).toBe(false);
   await act(async () => {
-    composer.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-    composer.dispatchEvent(
-      new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true }),
-    );
     button.click();
   });
-  expect(dispatch).not.toHaveBeenCalled();
-  expect(invoke).not.toHaveBeenCalledWith('compose_send', expect.anything());
+  expect(invoke).toHaveBeenCalledWith(
+    'compose_send',
+    expect.objectContaining({
+      message: expect.objectContaining({
+        threadId: thread.id,
+        prompt: 'A new request',
+      }),
+    }),
+  );
   await act(async () => {
     response.resolve({ threadId: thread.id, items: [message(thread.id, 100)], before: 100 });
     await transcripts.ensure(thread.id);
   });
   expect(container.querySelector('.messages')?.getAttribute('data-history-loaded')).toBe('true');
-  expect(button.disabled).toBe(false);
   expect(fetch).toHaveBeenCalledOnce();
   expect(fail).not.toHaveBeenCalled();
 });

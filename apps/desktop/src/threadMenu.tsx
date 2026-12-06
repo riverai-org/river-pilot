@@ -14,7 +14,7 @@ import {
   type ExtensionMetadata,
 } from './extensions';
 import { useOwnerSupports } from './HostChip';
-import { label as shortcutLabel } from './keys';
+import { hasCustomHeader, label as shortcutLabel } from './keys';
 import { attachMenuBar } from './menuBar';
 import { shownUnread } from './state';
 import { mentionToken } from './threadMentions';
@@ -445,7 +445,8 @@ function extensionFlagMenuItems(): ThreadMenuAction[] {
   return getExtensionThreadFlags().map((flag) => ({
     id: `flag:${flag.id}`,
     group: 'run',
-    label: ({ thread }) => (thread.flags?.includes(flag.id) ? flag.toggleOffLabel : flag.toggleOnLabel),
+    label: ({ thread }) =>
+      thread.flags?.includes(flag.id) ? flag.toggleOffLabel : flag.toggleOnLabel,
     shown: ({ thread, extensionMetadata }) =>
       !thread.published &&
       (Boolean(thread.flags?.includes(flag.id)) ||
@@ -455,7 +456,8 @@ function extensionFlagMenuItems(): ThreadMenuAction[] {
       (!thread.publication && !thread.published && !busyStatus(thread.status)),
     title: ({ thread }) => {
       if (thread.flags?.includes(flag.id)) return undefined;
-      if (thread.publication) return `Unpublish this thread before setting ${flag.label.toLowerCase()}.`;
+      if (thread.publication)
+        return `Unpublish this thread before setting ${flag.label.toLowerCase()}.`;
       if (busyStatus(thread.status))
         return `Stop or wait for the current turn to finish before setting ${flag.label.toLowerCase()}.`;
       return undefined;
@@ -594,6 +596,7 @@ function ThreadMenuBar({ thread, host }: { thread?: Thread; host: ThreadMenuHost
   const { fail } = host;
   const items = JSON.stringify(target ? nativeThreadMenu(target) : []);
   useEffect(() => {
+    if (hasCustomHeader()) return;
     invoke('set_thread_menu', { items: JSON.parse(items) as NativeThreadItem[] }).catch(fail);
   }, [items, fail]);
   const run = useEffectEvent((id: string) => {

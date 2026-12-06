@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
+import { openFileDialog } from './fileDialog';
 import { act } from './api';
 
 export function WorkingFolder({
@@ -66,7 +66,7 @@ export function WorkingFolder({
       onPointerDown={(event) => event.preventDefault()}
       onClick={() => {
         setError('');
-        void open({ directory: true, multiple: false, defaultPath: path || undefined })
+        void openFileDialog({ directory: true, multiple: false, defaultPath: path || undefined })
           .then((selected) => {
             if (typeof selected === 'string') setPath(selected);
             // A folder picked in the dialog is the choice. Settings also saves the path as typed.

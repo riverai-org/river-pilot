@@ -1219,3 +1219,205 @@ it('lands pasted files in the order the text links them, uploading or saved', as
   const message_ = await sent();
   expect(message_.attachments.map((file) => file.path)).toEqual([first, second]);
 });
+
+it('keeps a Windows-saved dropped image as a composer chip, thumbnail, and removable attachment', async () => {
+  const hash = '9a'.repeat(32);
+  const winNative = `C:\\Users\\_dev\\AppData\\Local\\river-pilot\\attachments\\${hash}.png`;
+  const winSlash = `C:/Users/_dev/AppData/Local/river-pilot/attachments/${hash}.png`;
+  vi.mocked(saveAttachment).mockResolvedValueOnce({
+    path: winNative,
+    name: 'win-shot.png',
+    mediaType: 'image/png',
+  });
+  const composer = container.querySelector('.composer')!;
+  const input = message();
+  await act(async () => {
+    drag('drop', container.querySelector('.transcript-scroll')!, [
+      new File(['image'], 'win-shot.png', { type: 'image/png' }),
+    ]);
+  });
+  await until(() => !composer.querySelector('.tray li[aria-busy]'));
+  // Chip stays an atomic attachment chip rather than raw Markdown text.
+  expect(input.value).toBe('win-shot.png ');
+  expect(chips()).toEqual(['win-shot.png']);
+  expect(written()).toBe(`[win-shot.png](<${winSlash}>) `);
+  expect(composer.querySelector('img[alt="win-shot.png"]')?.getAttribute('src')).toBe(
+    `data:image/png;base64,${btoa('image')}`,
+  );
+  // Clicking Remove clears both the tile and the normalized link in the composer.
+  await act(async () =>
+    composer.querySelector<HTMLElement>('[aria-label="Remove attachment win-shot.png"]')!.click(),
+  );
+  expect(composerDraft(thread)).toEqual({ text: '', attachments: [] });
+  expect(chips()).toEqual([]);
+  expect(fail).not.toHaveBeenCalled();
+});
+
+it('attaches a dropped image even when document.execCommand returns false (unfocused WebView2)', async () => {
+  const hash = '9b'.repeat(32);
+  const winNative = `C:\\Users\\dev\\AppData\\Local\\river-pilot\\attachments\\${hash}.png`;
+  const winSlash = `C:/Users/dev/AppData/Local/river-pilot/attachments/${hash}.png`;
+  vi.mocked(saveAttachment).mockResolvedValueOnce({
+    path: winNative,
+    name: 'unfocused.png',
+    mediaType: 'image/png',
+  });
+  Object.defineProperty(document, 'execCommand', {
+    configurable: true,
+    value: () => false,
+  });
+  const input = message();
+  input.blur();
+  await act(async () => {
+    drag('drop', container.querySelector('.transcript-scroll')!, [
+      new File(['image'], 'unfocused.png', { type: 'image/png' }),
+    ]);
+  });
+  await until(() => !container.querySelector('.tray li[aria-busy]'));
+  expect(input.value).toBe('unfocused.png ');
+  expect(chips()).toEqual(['unfocused.png']);
+  expect(written()).toBe(`[unfocused.png](<${winSlash}>) `);
+  expect(composerDraft(thread).attachments.map((file) => file.path)).toEqual([winNative]);
+  expect(fail).not.toHaveBeenCalled();
+});
+
+it('previews dropped Windows images whose File.type is empty or a legacy alias', async () => {
+  const hash1 = '9c'.repeat(32);
+  const hash2 = '9d'.repeat(32);
+  vi.mocked(saveAttachment)
+    .mockResolvedValueOnce({
+      path: `C:\\data\\attachments\\${hash1}.webp`,
+      name: 'photo.webp',
+      mediaType: 'image/webp',
+    })
+    .mockResolvedValueOnce({
+      path: `C:\\data\\attachments\\${hash2}.png`,
+      name: 'legacy.png',
+      mediaType: 'image/png',
+    });
+  const composer = container.querySelector('.composer')!;
+  await act(async () => {
+    drag('drop', container.querySelector('.transcript-scroll')!, [
+      new File(['webp-bytes'], 'photo.webp', { type: '' }),
+      new File(['png-bytes'], 'legacy.png', { type: 'image/x-png' }),
+    ]);
+  });
+  await until(() => !composer.querySelector('.tray li[aria-busy]'));
+  expect(composer.querySelector('img[alt="photo.webp"]')?.getAttribute('src')).toBe(
+    `data:image/webp;base64,${btoa('webp-bytes')}`,
+  );
+  expect(composer.querySelector('img[alt="legacy.png"]')?.getAttribute('src')).toBe(
+    `data:image/png;base64,${btoa('png-bytes')}`,
+  );
+  expect(fail).not.toHaveBeenCalled();
+});
+
+it('handles unknown prototype-named extensions with empty File.type without stalling later uploads', async () => {
+  const hash1 = '9e'.repeat(32);
+  const hash2 = '9f'.repeat(32);
+  const hash3 = 'a0'.repeat(32);
+  vi.mocked(saveAttachment)
+    .mockResolvedValueOnce({
+      path: `C:\\data\\attachments\\${hash1}.constructor`,
+      name: 'notes.constructor',
+      mediaType: 'application/octet-stream',
+    })
+    .mockResolvedValueOnce({
+      path: `C:\\data\\attachments\\${hash2}.__proto__`,
+      name: 'notes.__proto__',
+      mediaType: 'application/octet-stream',
+    })
+    .mockResolvedValueOnce({
+      path: `C:\\data\\attachments\\${hash3}.png`,
+      name: 'after.png',
+      mediaType: 'image/png',
+    });
+  const composer = container.querySelector('.composer')!;
+  await act(async () => {
+    drag('drop', container.querySelector('.transcript-scroll')!, [
+      new File(['a'], 'notes.constructor', { type: '' }),
+      new File(['b'], 'notes.__proto__', { type: '' }),
+      new File(['png'], 'after.png', { type: '' }),
+    ]);
+  });
+  await until(() => !composer.querySelector('.tray li[aria-busy]'));
+  expect(composerDraft(thread).attachments.map((file) => file.name)).toEqual([
+    'notes.constructor',
+    'notes.__proto__',
+    'after.png',
+  ]);
+  expect(composer.querySelector('img[alt="after.png"]')?.getAttribute('src')).toBe(
+    `data:image/png;base64,${btoa('png')}`,
+  );
+  expect(fail).not.toHaveBeenCalled();
+});
+
+it('clears the drop outline on window dragend or blur even if dragenter depth drifted', async () => {
+  const transcript = container.querySelector('.transcript-scroll')!;
+  const composer = container.querySelector('.composer')!;
+  await act(async () => {
+    drag('dragenter', transcript);
+    drag('dragenter', composer);
+  });
+  expect(composer.classList.contains('drop-ready')).toBe(true);
+  await act(async () => {
+    window.dispatchEvent(new Event('dragend'));
+  });
+  expect(composer.classList.contains('drop-ready')).toBe(false);
+
+  await act(async () => {
+    drag('dragenter', transcript);
+    drag('dragenter', composer);
+  });
+  expect(composer.classList.contains('drop-ready')).toBe(true);
+  await act(async () => {
+    window.dispatchEvent(new Event('blur'));
+  });
+  expect(composer.classList.contains('drop-ready')).toBe(false);
+});
+
+it('keeps the drop outline when a descendant dragleave bubbles with null relatedTarget (WebKit)', async () => {
+  const transcript = container.querySelector('.transcript-scroll')!;
+  const composer = container.querySelector('.composer')!;
+  const main = container.querySelector('main.conversation')!;
+  const outside = document.createElement('div');
+  document.body.append(outside);
+  const NativeDragEvent =
+    typeof DragEvent !== 'undefined'
+      ? DragEvent
+      : class extends MouseEvent {
+          dataTransfer: unknown = null;
+        };
+  if (typeof DragEvent === 'undefined') vi.stubGlobal('DragEvent', NativeDragEvent);
+  const realDrag = (type: string, target: Element, relatedTarget: EventTarget | null) => {
+    const event = new NativeDragEvent(type, { bubbles: true, cancelable: true, relatedTarget });
+    Object.defineProperty(event, 'dataTransfer', {
+      value: { files: [], types: ['Files'], dropEffect: 'none' },
+    });
+    target.dispatchEvent(event);
+  };
+  try {
+    await act(async () => {
+      realDrag('dragenter', transcript, null);
+      realDrag('dragenter', composer, null);
+      // Bubbling descendant dragleave with null relatedTarget must not collapse depth to 0.
+      realDrag('dragleave', transcript, null);
+    });
+    expect(composer.classList.contains('drop-ready')).toBe(true);
+    // Moving to a node outside the drop zone clears the outline even with depth > 1.
+    await act(async () => {
+      realDrag('dragenter', transcript, null);
+      realDrag('dragleave', transcript, outside);
+    });
+    expect(composer.classList.contains('drop-ready')).toBe(false);
+    // Leaving the drop zone element itself with null relatedTarget also clears the outline.
+    await act(async () => {
+      realDrag('dragenter', transcript, null);
+      realDrag('dragenter', composer, null);
+      realDrag('dragleave', main, null);
+    });
+    expect(composer.classList.contains('drop-ready')).toBe(false);
+  } finally {
+    outside.remove();
+  }
+});

@@ -261,18 +261,23 @@ describe('shortcut recording', () => {
     expect(recordedChord(key({ isComposing: true }), 'new_thread')).toBeNull();
   });
 
-  it('records number shortcuts as the whole thread-number family', () => {
-    const chord = recordedChord(key({ key: '3', altKey: false }), 'select_thread');
-    expect(chord).toBe('cmd+{n}');
-    for (const n of [1, 5, 9]) {
-      expect(
-        resolve(
-          { ...defaultConfig, keys: { select_thread: chord! } },
-          key({ key: String(n), altKey: false }),
-        ),
-      ).toEqual({ action: 'select_thread', n });
+  it('records number shortcuts as the whole {n} family for select_thread and go_to_tab', () => {
+    for (const action of ['select_thread', 'go_to_tab'] as const) {
+      const chord = recordedChord(key({ key: '3', altKey: false }), action);
+      expect(chord).toBe('cmd+{n}');
+      for (const n of [1, 5, 9]) {
+        expect(
+          resolve(
+            {
+              ...defaultConfig,
+              keys: { select_thread: '', [action]: chord! },
+            },
+            key({ key: String(n), altKey: false }),
+          ),
+        ).toEqual({ action, n });
+      }
+      expect(recordedChord(key({ key: 'k' }), action)).toBeNull();
     }
-    expect(recordedChord(key({ key: 'k' }), 'select_thread')).toBeNull();
   });
 
   it('matches a shifted key under either of its characters', () => {
@@ -554,4 +559,74 @@ describe('Control elsewhere', () => {
       });
     }
   });
+
+  it.each(['Linux x86_64', 'Win32'])(
+    'resolves app-level menu shortcuts without claiming file menu shortcuts (%s)',
+    (platform) => {
+      vi.stubGlobal('navigator', { platform });
+      document.documentElement.dataset.customHeader = '';
+      try {
+        const ctrl = (overrides: Partial<KeyboardEvent>) =>
+          key({ metaKey: false, ctrlKey: true, altKey: false, shiftKey: false, ...overrides });
+        expect(resolve(defaultConfig, ctrl({ key: ',', code: 'Comma' }))).toEqual({
+          action: 'settings',
+          n: 0,
+        });
+        expect(resolve(defaultConfig, ctrl({ key: 'r', code: 'KeyR' }))).toEqual({
+          action: 'refresh_thread',
+          n: 0,
+        });
+        expect(resolve(defaultConfig, ctrl({ key: 'R', code: 'KeyR', shiftKey: true }))).toEqual({
+          action: 'refresh_all',
+          n: 0,
+        });
+        expect(resolve(defaultConfig, ctrl({ key: '>', code: 'Period', shiftKey: true }))).toEqual({
+          action: 'stop_all',
+          n: 0,
+        });
+        // File actions remain handled by pressed() in RecordPane/editors so they never double-fire.
+        expect(resolve(defaultConfig, ctrl({ key: 's', code: 'KeyS' }))).toBeNull();
+        expect(resolve(defaultConfig, ctrl({ key: 'o', code: 'KeyO' }))).toBeNull();
+        expect(resolve(defaultConfig, ctrl({ key: 'p', code: 'KeyP' }))).toBeNull();
+        expect(resolve(defaultConfig, ctrl({ key: 'w', code: 'KeyW' }))).toBeNull();
+
+        // Bare and shifted function-key menu bindings still resolve while an input is focused.
+        const input = document.createElement('input');
+        document.body.append(input);
+        const fnConfig = {
+          ...defaultConfig,
+          keybindings: {
+            chords: {
+              refresh_thread: ['f5'],
+              refresh_all: ['shift+f5'],
+            },
+            bindings: {},
+            errors: [],
+          },
+        };
+        const inInput = (overrides: Partial<KeyboardEvent>) =>
+          key({
+            metaKey: false,
+            ctrlKey: false,
+            altKey: false,
+            shiftKey: false,
+            target: input,
+            ...overrides,
+          });
+        expect(resolve(fnConfig, inInput({ key: 'F5', code: 'F5' }))).toEqual({
+          action: 'refresh_thread',
+          n: 0,
+        });
+        expect(resolve(fnConfig, inInput({ key: 'F5', code: 'F5', shiftKey: true }))).toEqual({
+          action: 'refresh_all',
+          n: 0,
+        });
+        // Plain typing in inputs remains blocked.
+        expect(resolve(fnConfig, inInput({ key: 'a', code: 'KeyA' }))).toBeNull();
+        input.remove();
+      } finally {
+        delete document.documentElement.dataset.customHeader;
+      }
+    },
+  );
 });

@@ -59,3 +59,12 @@ xcrun actool "$PWD/Sortie.icon" --compile "$icon_build" --platform macosx \
   --output-format human-readable-text
 cp "$icon_build/Sortie.icns" Sortie.icns
 ```
+
+## System tray and menu bar icons
+
+`tray-template.png` (`72×72` monochrome black + alpha) and `tray.png` (`64×64`
+white mark on the rounded `#1A3778`–`#080E30` badge) are rasterized from
+`Pilot.icon/Assets/Mark.svg` (`src/tray.rs`). macOS uses `tray-template.png` as
+a template `NSImage` (`18×18 pt`) so the menu bar tints it automatically;
+Windows and Linux (`StatusNotifierItem`) use `tray.png` so the icon stays
+legible against both light and dark taskbars.

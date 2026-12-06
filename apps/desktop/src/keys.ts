@@ -13,6 +13,7 @@ interface Registered {
   label: string;
   keys: string[];
   yields?: boolean;
+  numbered?: boolean;
 }
 
 const REGISTRY: Record<KeyAction, Registered> = keybindings satisfies Record<string, Registered>;
@@ -56,6 +57,31 @@ function separateControl(): boolean {
 /** Whether this window runs on a Mac. */
 export function isMac(): boolean {
   return (globalThis.navigator?.platform ?? '').toLowerCase().includes('mac');
+}
+
+/** Whether this window runs on Linux. */
+export function isLinux(): boolean {
+  return (globalThis.navigator?.platform ?? '').toLowerCase().includes('linux');
+}
+
+/** Whether this window runs on Windows. */
+export function isWindows(): boolean {
+  return (globalThis.navigator?.platform ?? '').toLowerCase().includes('win');
+}
+
+/**
+ * Whether this window draws its own frameless header (menu bar and window controls)
+ * instead of relying on a native OS title bar and menu bar (Linux and Windows).
+ */
+export function hasCustomHeader(): boolean {
+  if (typeof document !== 'undefined' && 'customHeader' in document.documentElement.dataset) {
+    return true;
+  }
+  return (
+    (isLinux() || isWindows()) &&
+    typeof window !== 'undefined' &&
+    '__TAURI_INTERNALS__' in (window as unknown as Record<string, unknown>)
+  );
 }
 
 /**
@@ -285,16 +311,49 @@ export function send(action: KeyAction) {
   (document.activeElement ?? document.body).dispatchEvent(event);
 }
 
+/**
+ * App-level menu-scoped actions that rely on native menu accelerators on macOS
+ * and resolve directly in the window on Linux and Windows (where there is no native menu bar).
+ * File actions (`open_file`, `quick_open`, `save`, `close_tab`) stay on `pressed()`.
+ */
+const CUSTOM_HEADER_MENU_ACTIONS = new Set<KeyAction>([
+  'settings',
+  'stop_all',
+  'refresh_thread',
+  'refresh_all',
+]);
+
+/**
+ * Whether `event` is one of the displaced menu shortcuts (every `scope: "menu"`
+ * action plus `Ctrl+Q`) that native menu accelerators intercept on macOS.
+ */
+export function isDisplacedMenuShortcut(config: Config, event: KeyboardEvent): boolean {
+  if (
+    event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey &&
+    !event.shiftKey &&
+    event.key.toLowerCase() === 'q'
+  ) {
+    return true;
+  }
+  return KEY_ACTIONS.some(
+    ([action, { scope }]) => scope === 'menu' && pressed(config, action, event),
+  );
+}
+
 export function resolve(
   config: Config,
   event: KeyboardEvent,
 ): { action: KeyAction; n: number } | null {
   const run = sent.get(event);
   if (run) return { action: run, n: 0 };
+  const isFunctionKey = /^f(?:[1-9]|1\d|2[0-4])$/i.test(event.key);
   if (
     !event.metaKey &&
     !event.ctrlKey &&
     !event.altKey &&
+    !isFunctionKey &&
     event.target &&
     event.target instanceof Element &&
     event.target.closest(
@@ -302,9 +361,15 @@ export function resolve(
     )
   )
     return null;
+  const includeMenu = hasCustomHeader();
   let other: { action: KeyAction; n: number } | null = null;
   for (const [action, { scope }] of KEY_ACTIONS) {
-    if (scope !== 'app') continue;
+    if (
+      scope !== 'app' &&
+      !(includeMenu && scope === 'menu' && CUSTOM_HEADER_MENU_ACTIONS.has(action))
+    ) {
+      continue;
+    }
     const found = hit(config, action, event);
     if (!found) continue;
     if (found.exact) return { action, n: found.n };
@@ -323,14 +388,15 @@ export function recordedChord(event: KeyboardEvent, action: KeyAction): string |
   )
     return null;
   const key = eventKey(event);
-  if (action === 'select_thread' && !/^[1-9]$/.test(key)) return null;
+  const numbered = !!REGISTRY[action].numbered;
+  if (numbered && !/^[1-9]$/.test(key)) return null;
   const separate = separateControl();
   return [
     ...(event.metaKey || (!separate && event.ctrlKey) ? ['cmd'] : []),
     ...(separate && event.ctrlKey ? ['ctrl'] : []),
     ...(event.shiftKey ? ['shift'] : []),
     ...(event.altKey ? ['alt'] : []),
-    action === 'select_thread' ? '{n}' : key,
+    numbered ? '{n}' : key,
   ].join('+');
 }
 

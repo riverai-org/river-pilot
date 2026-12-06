@@ -58,6 +58,14 @@
     "scope": "app",
     "label": "Select thread by number (1–9)",
     "keys": ["cmd+{n}"],
+    "numbered": true,
+    "opens": true
+  },
+  "go_to_tab": {
+    "scope": "app",
+    "label": "Go to tab 1–9",
+    "keys": [],
+    "numbered": true,
     "opens": true
   },
   "move_thread_up": {
@@ -240,6 +248,12 @@
   "open_plans": {
     "scope": "app",
     "label": "Open Plans",
+    "keys": [],
+    "opens": true
+  },
+  "open_briefs": {
+    "scope": "app",
+    "label": "Open Briefs",
     "keys": [],
     "opens": true
   },

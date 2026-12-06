@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { isLinkError, workflow } from './api';
 import { hostsSnapshot } from './hosts';
@@ -49,6 +49,16 @@ const UNKNOWN_OPERATION = 'Unknown River Pilot operation: plan';
 const CACHE_BYTES = 1024 * 1024;
 /** Upper bound on revalidation fetches for one on-demand plan lookup. */
 const MAX_REVALIDATIONS = 3;
+/** Max concurrent background brief prefetches; yields while any user-selected load runs. */
+const PREFETCH_CONCURRENCY = 2;
+/** Bounded in-memory artifact cache size (unwatched entries evict in LRU order). */
+const MAX_MEMORY_ENTRIES = 64;
+
+export interface PrefetchCandidate {
+  id: string;
+  revision?: number;
+  threadId?: string;
+}
 
 interface IndexInvalidation {
   all: boolean;
@@ -75,6 +85,11 @@ let cache: Map<string, Artifact> | undefined;
 let indexFetch: IndexFetch | undefined;
 let indexLoop: Promise<void> | undefined;
 const planLoads = new Set<string>();
+const inFlightRevision = new Map<string, number>();
+const activeUserLoads = new Set<string>();
+const activePrefetches = new Set<string>();
+const prefetchQueue: PrefetchCandidate[] = [];
+const prefetchFailedRevision = new Map<string, number>();
 let legacyDaemon = false;
 let listening = false;
 let version = 0;
@@ -110,10 +125,7 @@ function cached() {
   return cache;
 }
 
-function remember(plan: Artifact) {
-  const plans = cached();
-  plans.delete(plan.id);
-  plans.set(plan.id, plan);
+function flushPlanCache(plans: Map<string, Artifact>) {
   let bytes = 0;
   for (const [id, kept] of [...plans].reverse()) {
     bytes += JSON.stringify(kept).length;
@@ -126,6 +138,13 @@ function remember(plan: Artifact) {
     plans.clear();
     localStorage.removeItem(cacheKey());
   }
+}
+
+function remember(plan: Artifact) {
+  const plans = cached();
+  plans.delete(plan.id);
+  plans.set(plan.id, plan);
+  flushPlanCache(plans);
 }
 
 function entry(id: string) {
@@ -141,6 +160,49 @@ function entry(id: string) {
     plans.set(id, load);
   }
   return load;
+}
+
+function touchEntry(id: string, load: Load<Artifact | null>) {
+  if (plans.get(id) === load) {
+    plans.delete(id);
+    plans.set(id, load);
+  }
+}
+
+function pruneMemoryCache() {
+  if (plans.size <= MAX_MEMORY_ENTRIES) return;
+  for (const [id, load] of plans) {
+    if (plans.size <= MAX_MEMORY_ENTRIES) break;
+    if (load.watchers > 0 || planLoads.has(id)) continue;
+    plans.delete(id);
+  }
+}
+
+function summaryOf(id: string): PlanSummary | undefined {
+  return index.value?.plans.find((plan) => plan.id === id);
+}
+
+function summaryRevision(id: string): number | undefined {
+  return summaryOf(id)?.revision;
+}
+
+function reconcileSummaryFlags(artifact: Artifact, summary?: PlanSummary): Artifact {
+  if (!summary || summary.revision < artifact.revision) return artifact;
+  if (artifact.unread === summary.unread && artifact.archived === summary.archived) return artifact;
+  return { ...artifact, unread: summary.unread, archived: summary.archived };
+}
+
+function needsFetch(load: Load<Artifact | null>, targetRevision?: number): boolean {
+  if (load.value === undefined) return true;
+  if (load.value === null) return load.stale;
+  if (load.stale) return true;
+  if (targetRevision !== undefined && load.value.revision < targetRevision) return true;
+  return false;
+}
+
+function removeFromPrefetchQueue(id: string) {
+  const idx = prefetchQueue.findIndex((item) => item.id === id);
+  if (idx >= 0) prefetchQueue.splice(idx, 1);
 }
 
 function emptyInvalidation(): IndexInvalidation {
@@ -201,11 +263,17 @@ function listenOnce() {
         !(threads?.has(load.value.threadId) ?? false);
       if (current) continue;
       load.stale = true;
+      prefetchFailedRevision.delete(id);
       if (load.watchers) void loadPlan(id);
+    }
+    if (changes.everything) prefetchFailedRevision.clear();
+    else if (keys?.size) {
+      for (const key of keys) prefetchFailedRevision.delete(key);
     }
   });
   const reloadAll = () => {
     invalidateIndex(true);
+    prefetchFailedRevision.clear();
     if (index.watchers) void loadIndex();
     for (const [id, load] of plans) {
       load.stale = true;
@@ -236,6 +304,29 @@ function startFetch(): IndexFetch {
       index.error = '';
       index.offline = false;
       current.plans = reply.plans;
+      for (const summary of reply.plans) {
+        const load = plans.get(summary.id);
+        if (!load) continue;
+        if (load.value && summary.revision === load.value.revision) {
+          const reconciled = reconcileSummaryFlags(load.value, summary);
+          if (reconciled !== load.value) {
+            load.value = reconciled;
+            remember(reconciled);
+          }
+        }
+        const staleCached = load.value && summary.revision > load.value.revision;
+        const startedRev = inFlightRevision.get(summary.id);
+        const staleInFlight =
+          !load.value &&
+          planLoads.has(summary.id) &&
+          startedRev !== undefined &&
+          startedRev < summary.revision;
+        if (staleCached || staleInFlight) {
+          load.stale = true;
+          prefetchFailedRevision.delete(summary.id);
+          if (load.watchers) void loadPlan(summary.id);
+        }
+      }
     } catch (error) {
       index.error = message(error);
       index.offline = isLinkError(error);
@@ -267,32 +358,168 @@ async function planFromIndex(id: string) {
   return plans.find((plan) => plan.id === id) ?? null;
 }
 
-async function loadPlan(id: string) {
+function drainPrefetchQueue() {
+  if (legacyDaemon) return;
+  if (activeUserLoads.size > 0) return;
+  while (activePrefetches.size < PREFETCH_CONCURRENCY && prefetchQueue.length > 0) {
+    const next = prefetchQueue.shift()!;
+    const load = entry(next.id);
+    if (load.watchers > 0 || planLoads.has(next.id)) continue;
+    const rev = next.revision ?? summaryRevision(next.id) ?? 0;
+    if (prefetchFailedRevision.get(next.id) === rev) continue;
+    if (!needsFetch(load, next.revision)) continue;
+    void runPlanFetch(next.id, 'prefetch', next.threadId, next.revision);
+  }
+}
+
+function loadPlan(id: string) {
+  return runPlanFetch(id, 'user');
+}
+
+async function runPlanFetch(
+  id: string,
+  initialMode: 'user' | 'prefetch',
+  threadIdHint?: string,
+  targetRevision?: number,
+) {
   const load = entry(id);
-  if (planLoads.has(id)) return;
+  removeFromPrefetchQueue(id);
+  if (planLoads.has(id)) {
+    if (initialMode === 'user' && activePrefetches.has(id)) {
+      activePrefetches.delete(id);
+      activeUserLoads.add(id);
+    }
+    return;
+  }
   planLoads.add(id);
-  while (load.stale && load.watchers) {
-    load.stale = false;
-    const legacy = legacyDaemon;
-    try {
-      load.value = legacy
-        ? await planFromIndex(id)
-        : await workflow<Artifact | null>('', 'plan', { id });
-      load.error = '';
-      load.offline = false;
-      if (load.value) remember(load.value);
-    } catch (error) {
-      if (!legacy && message(error).includes(UNKNOWN_OPERATION)) {
-        legacyDaemon = true;
-        load.stale = true;
+  if (initialMode === 'user') activeUserLoads.add(id);
+  else activePrefetches.add(id);
+
+  let mode: 'user' | 'prefetch' = initialMode;
+  try {
+    let shouldRun =
+      mode === 'user' ? load.stale && load.watchers > 0 : needsFetch(load, targetRevision);
+    while (shouldRun) {
+      load.stale = false;
+      const startedRevision = targetRevision ?? summaryRevision(id);
+      if (startedRevision !== undefined) inFlightRevision.set(id, startedRevision);
+      else inFlightRevision.delete(id);
+      const legacy = legacyDaemon;
+      try {
+        const fetched = legacy
+          ? await planFromIndex(id)
+          : await (() => {
+              const summaryThreadId =
+                threadIdHint ?? index.value?.plans.find((plan) => plan.id === id)?.threadId;
+              return workflow<Artifact | null>(
+                '',
+                'plan',
+                summaryThreadId ? { id, threadId: summaryThreadId } : { id },
+              );
+            })();
+        if (!load.value || fetched === null || fetched.revision >= load.value.revision) {
+          load.value = fetched;
+        }
+        const latestSummaryRev = summaryRevision(id);
+        if (
+          load.value &&
+          latestSummaryRev !== undefined &&
+          latestSummaryRev > load.value.revision &&
+          (startedRevision === undefined || startedRevision < latestSummaryRev)
+        ) {
+          load.stale = true;
+        }
+        load.error = '';
+        load.offline = false;
+        prefetchFailedRevision.delete(id);
+        if (load.value && (mode === 'user' || load.watchers > 0)) remember(load.value);
+        touchEntry(id, load);
+        publish();
+      } catch (error) {
+        if (!legacy && message(error).includes(UNKNOWN_OPERATION)) {
+          legacyDaemon = true;
+          prefetchQueue.length = 0;
+          load.stale = true;
+          if (load.watchers > 0) {
+            mode = 'user';
+            activePrefetches.delete(id);
+            activeUserLoads.add(id);
+            continue;
+          }
+          break;
+        }
+        const isUser = mode === 'user' || load.watchers > 0;
+        if (isUser) {
+          load.error = message(error);
+          load.offline = isLinkError(error);
+          publish();
+        } else {
+          load.stale = true;
+          prefetchFailedRevision.set(id, targetRevision ?? summaryRevision(id) ?? 0);
+        }
+      }
+      if (load.watchers > 0) {
+        mode = 'user';
+        activePrefetches.delete(id);
+        activeUserLoads.add(id);
+        shouldRun = load.stale;
+      } else {
+        shouldRun = false;
+      }
+    }
+  } finally {
+    planLoads.delete(id);
+    inFlightRevision.delete(id);
+    activeUserLoads.delete(id);
+    activePrefetches.delete(id);
+    pruneMemoryCache();
+    drainPrefetchQueue();
+  }
+}
+
+/**
+ * Queues cold or outdated brief bodies for background prefetch in priority
+ * order with bounded concurrency, yielding while any explicit user-selected
+ * plan/brief fetch is in flight and deduplicating against in-flight requests.
+ */
+export function prefetchBriefs(candidates: readonly PrefetchCandidate[]): void {
+  if (legacyDaemon || candidates.length === 0) return;
+  listenOnce();
+  const seen = new Set<string>();
+  const nextQueue: PrefetchCandidate[] = [];
+  for (const candidate of candidates) {
+    if (!candidate.id || seen.has(candidate.id)) continue;
+    seen.add(candidate.id);
+    if (planLoads.has(candidate.id)) continue;
+    const existing = plans.get(candidate.id);
+    if (existing) {
+      if (existing.watchers > 0) continue;
+      if (!needsFetch(existing, candidate.revision)) continue;
+    } else {
+      const persisted = cached().get(candidate.id);
+      const summary = summaryOf(candidate.id);
+      if (persisted && summary && persisted.revision >= summary.revision) {
+        // Hydrate into memory cache with reconciled mutable flags from the
+        // current index summary without issuing a redundant IPC fetch.
+        const hydrated: Load<Artifact | null> = {
+          value: reconcileSummaryFlags(persisted, summary),
+          error: '',
+          offline: false,
+          stale: false,
+          watchers: 0,
+        };
+        plans.set(candidate.id, hydrated);
+        pruneMemoryCache();
         continue;
       }
-      load.error = message(error);
-      load.offline = isLinkError(error);
     }
-    publish();
+    const rev = candidate.revision ?? summaryRevision(candidate.id) ?? 0;
+    if (prefetchFailedRevision.get(candidate.id) === rev) continue;
+    nextQueue.push(candidate);
   }
-  planLoads.delete(id);
+  prefetchQueue.length = 0;
+  prefetchQueue.push(...nextQueue);
+  drainPrefetchQueue();
 }
 
 /**
@@ -302,21 +529,73 @@ async function loadPlan(id: string) {
  */
 export function usePlans(ids: readonly string[]) {
   useSyncExternalStore(subscribe, snapshot);
-  const key = ids.join('\n');
+  const key = [...new Set(ids.filter(Boolean))].join('\n');
+  const watchedRef = useRef<readonly string[]>([]);
   useEffect(() => {
-    if (!key) return;
-    listenOnce();
-    const watched = key.split('\n');
-    for (const id of watched) {
+    const next = key ? key.split('\n') : [];
+    const prev = watchedRef.current;
+    const prevSet = new Set(prev);
+    const nextSet = new Set(next);
+    watchedRef.current = next;
+    const added = next.filter((id) => !prevSet.has(id));
+    const removed = prev.filter((id) => !nextSet.has(id));
+    if (added.length > 0) listenOnce();
+    for (const id of added) {
       const load = entry(id);
+      touchEntry(id, load);
       load.watchers++;
-      if (load.error) load.stale = true;
+      const summary = summaryOf(id);
+      if (load.value && summary && load.value.revision === summary.revision) {
+        load.value = reconcileSummaryFlags(load.value, summary);
+      }
+      if (load.value) {
+        const persisted = cached().get(id);
+        if (
+          !persisted ||
+          persisted.revision !== load.value.revision ||
+          persisted.unread !== load.value.unread ||
+          persisted.archived !== load.value.archived
+        ) {
+          remember(load.value);
+        }
+      }
+      if (load.error || (summary && load.value && summary.revision > load.value.revision)) {
+        load.stale = true;
+      }
       void loadPlan(id);
     }
-    return () => {
-      for (const id of watched) entry(id).watchers--;
-    };
+    for (const id of removed) {
+      const load = entry(id);
+      load.watchers--;
+      if (load.watchers === 0 && activeUserLoads.has(id)) {
+        activeUserLoads.delete(id);
+        if (planLoads.has(id)) activePrefetches.add(id);
+      }
+    }
+    if (removed.length > 0) {
+      pruneMemoryCache();
+      drainPrefetchQueue();
+    }
   }, [key]);
+  useEffect(
+    () => () => {
+      const current = watchedRef.current;
+      watchedRef.current = [];
+      for (const id of current) {
+        const load = entry(id);
+        load.watchers--;
+        if (load.watchers === 0 && activeUserLoads.has(id)) {
+          activeUserLoads.delete(id);
+          if (planLoads.has(id)) activePrefetches.add(id);
+        }
+      }
+      if (current.length > 0) {
+        pruneMemoryCache();
+        drainPrefetchQueue();
+      }
+    },
+    [],
+  );
   return {
     plan: (id: string): PlanEntry => {
       const load = entry(id);
@@ -328,6 +607,7 @@ export function usePlans(ids: readonly string[]) {
       };
     },
     retry: (id: string) => {
+      prefetchFailedRevision.delete(id);
       entry(id).stale = true;
       void loadPlan(id);
     },
@@ -512,12 +792,72 @@ export function patchBriefSummary(
   if (changed) publish();
 }
 
+/**
+ * Updates cached brief read/archive flags for multiple briefs in one pass and
+ * publishes once, avoiding per-row array copies during bulk triage.
+ */
+export function patchBriefSummaries(
+  patches: ReadonlyMap<string, { unread?: boolean; archived?: boolean }>,
+): void {
+  if (patches.size === 0) return;
+  let changed = false;
+  if (index.value) {
+    let listChanged = false;
+    const next = index.value.plans.map((plan) => {
+      const patch = patches.get(plan.id);
+      if (!patch) return plan;
+      listChanged = true;
+      return { ...plan, ...patch };
+    });
+    if (listChanged) {
+      index.value = { ...index.value, plans: next };
+      changed = true;
+    }
+  }
+  let cacheChanged = false;
+  const persisted = cached();
+  for (const [id, patch] of patches) {
+    const open = plans.get(id);
+    if (open?.value) {
+      open.value = { ...open.value, ...patch };
+      persisted.delete(open.value.id);
+      persisted.set(open.value.id, open.value);
+      cacheChanged = true;
+      changed = true;
+    }
+  }
+  if (cacheChanged) flushPlanCache(persisted);
+  if (changed) publish();
+}
+
 /** Updates the cached artifact immediately once the editor confirms a save. */
 export function rememberSavedPlan(plan: Artifact): void {
   const open = plans.get(plan.id);
   if (open && (!open.value || plan.revision >= open.value.revision)) {
     open.value = plan;
+    touchEntry(plan.id, open);
     remember(plan);
     publish();
   }
+}
+
+/** Clears in-memory caches, index state, and prefetch queues between tests. */
+export function resetPlanStoreForTest(): void {
+  plans.clear();
+  index.value = undefined;
+  index.error = '';
+  index.offline = false;
+  index.stale = true;
+  index.watchers = 0;
+  cache = undefined;
+  indexFetch = undefined;
+  indexLoop = undefined;
+  planLoads.clear();
+  inFlightRevision.clear();
+  activeUserLoads.clear();
+  activePrefetches.clear();
+  prefetchQueue.length = 0;
+  prefetchFailedRevision.clear();
+  legacyDaemon = false;
+  publish();
 }

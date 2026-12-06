@@ -34,6 +34,9 @@ pub struct Action {
     /// Its default chords give way to any override that already uses them.
     #[serde(default)]
     pub yields: bool,
+    /// Its chords end in `{n}` for the digits 1–9.
+    #[serde(default)]
+    pub numbered: bool,
 }
 
 /// Where an action's keys are read. An `app` shortcut works anywhere and a
@@ -397,7 +400,7 @@ fn parse(
 /// One action's chords from a string or a list of strings; `""` and `[]`
 /// unbind it.
 fn entry(action: &str, value: &Value) -> Result<Vec<String>> {
-    let Some(defaults) = ACTIONS.get(action).map(|action| &action.keys) else {
+    let Some(action_def) = ACTIONS.get(action) else {
         bail!(
             "unknown action \"{action}\"; the actions are listed in River Pilot's docs/keyboard-shortcuts.md"
         );
@@ -414,8 +417,8 @@ fn entry(action: &str, value: &Value) -> Result<Vec<String>> {
             .collect::<Result<_>>()?,
         _ => bail!("{action} must be a chord string or a list of chord strings"),
     };
-    let numbered = defaults.iter().any(|chord| chord.ends_with("{n}"));
-    let menu = ACTIONS[action].scope == Scope::Menu;
+    let numbered = action_def.numbered;
+    let menu = action_def.scope == Scope::Menu;
     if menu && texts.iter().filter(|text| !text.is_empty()).count() > 1 {
         bail!("{action} is a native menu shortcut and takes one chord");
     }
@@ -426,7 +429,7 @@ fn entry(action: &str, value: &Value) -> Result<Vec<String>> {
             if numbered {
                 bail!("{action} = \"{text}\": the chord must end in {{n}}, such as \"cmd+{{n}}\"");
             }
-            bail!("{action} = \"{text}\": only select_thread takes {{n}}");
+            bail!("{action} = \"{text}\": only select_thread and go_to_tab take {{n}}");
         }
         if menu && accelerator(&chord).is_none() {
             bail!("{action} = \"{text}\": the native menu cannot show this chord");

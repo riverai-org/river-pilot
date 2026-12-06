@@ -32,7 +32,10 @@ beforeEach(() => {
   );
 });
 
+const roots: ReturnType<typeof createRoot>[] = [];
+
 afterEach(() => {
+  for (const root of roots.splice(0)) act(() => root.unmount());
   events.clear();
   document.body.innerHTML = '';
   vi.mocked(invoke).mockReset();
@@ -44,6 +47,7 @@ async function show(readImage: FileAccess['readImage'], src = '/tmp/kind.png') {
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
+  roots.push(root);
   await act(async () =>
     root.render(
       <Files.Provider value={{ local: false, readImage }}>
@@ -871,5 +875,55 @@ it('keeps the size of the image a preview shows when the file it came from chang
     // Its menu opened, so it rendered again.
     expect(document.querySelector('[role="menuitem"]')).not.toBeNull();
     expect(size(earlier)).toEqual(['1698', '394']);
+  }
+});
+
+it('loads absolute Windows paths without cwd and uses only the filename in labels', async () => {
+  const winPath = 'C:\\Users\\ada\\AppData\\Local\\Temp\\rp-win-real-menu.png';
+  const readImage = vi
+    .fn<FileAccess['readImage']>()
+    .mockRejectedValueOnce(new Error('not found'))
+    .mockResolvedValue({ path: winPath, url: 'data:image/png;base64,AAAA' });
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () =>
+    root.render(
+      <Files.Provider value={{ local: true, readImage }}>
+        <ImagePreview src={winPath} alt="File menu" host={null} />
+      </Files.Provider>,
+    ),
+  );
+  expect(readImage).toHaveBeenCalledWith(winPath, '', null);
+  const placeholder = container.querySelector<HTMLElement>('.image-error');
+  expect(placeholder?.textContent).toBe(
+    'Could not display File menu (rp-win-real-menu.png). Click to try again.',
+  );
+
+  await act(async () => placeholder?.click());
+  expect(readImage).toHaveBeenCalledTimes(2);
+  expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,AAAA');
+  await act(async () => root.unmount());
+});
+
+it('still requires cwd for relative Windows paths', async () => {
+  const readImage = vi.fn<FileAccess['readImage']>();
+  const container = await show(readImage, 'out%5Cchart.png');
+  expect(readImage).not.toHaveBeenCalled();
+  expect(container.querySelector('.image-error')).not.toBeNull();
+});
+
+it('loads home-relative image paths on macOS, Linux, and Windows without cwd', async () => {
+  for (const [src, expected] of [
+    ['~/Desktop/shot.png', '~/Desktop/shot.png'],
+    ['~%5CPictures%5Cshot.png', '~\\Pictures\\shot.png'],
+  ]) {
+    const readImage = vi
+      .fn<FileAccess['readImage']>()
+      .mockResolvedValue({ path: expected, url: 'data:image/png;base64,AAAA' });
+    const container = await show(readImage, src);
+    expect(readImage).toHaveBeenCalledWith(expected, '', 'f80eac92');
+    expect(container.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,AAAA');
   }
 });

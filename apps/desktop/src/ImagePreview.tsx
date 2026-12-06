@@ -13,7 +13,7 @@ import {
   type RefObject,
 } from 'react';
 import { ActionMenu, atPointer, type MenuAction, type MenuPlace } from './ActionMenu';
-import { chordLabel } from './keys';
+import { chordLabel, isWindows } from './keys';
 import {
   copyShownImage,
   copyShownText,
@@ -28,6 +28,7 @@ import { copyLinkUrl, isExternalBrowserClick, openLinkDefaultBrowser } from './l
 import { ExternalBrowserIcon } from './LinkHoverBar';
 import { report } from './report';
 import { usePeerRead } from './usePeerRead';
+import { documentBasename, isLocalAbsolutePath } from './workspace';
 import { ZoomLightbox } from './ZoomLightbox';
 
 /**
@@ -152,7 +153,7 @@ export function ImagePreview({
   const preview = useRef<HTMLSpanElement>(null);
   const files = useContext(Files);
   const path = fileReference(src)?.path;
-  const file = name ?? path?.split('/').pop();
+  const file = name ?? (path ? documentBasename(path, cwd ?? '') : undefined);
   // A file on another host has no app on this machine to open it with.
   const openFile =
     files.local && host === null && path && IMAGE_FILE.test(path)
@@ -165,7 +166,8 @@ export function ImagePreview({
   const load = useCallback(async () => {
     const reference = fileReference(src);
     if (reference) {
-      if (!cwd && !reference.path.startsWith('/'))
+      const home = reference.path.startsWith('~/') || reference.path.startsWith('~\\');
+      if (!cwd && !isLocalAbsolutePath(reference.path) && !home)
         throw new Error(`No workspace is available to resolve ${reference.path}`);
       return files.readImage(reference.path, cwd ?? '', host);
     }
@@ -233,7 +235,7 @@ export function ImagePreview({
             separator: true,
           },
           {
-            label: 'Reveal in Finder',
+            label: isWindows() ? 'Reveal in File Explorer' : 'Reveal in Finder',
             run: () => void revealItemInDir(localPath).catch((error: unknown) => report(error)),
           },
           ...(openFile ? [{ label: 'Open in default app', run: openFile }] : []),

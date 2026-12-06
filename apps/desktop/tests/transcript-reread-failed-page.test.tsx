@@ -138,7 +138,7 @@ for (const [path, reconnect] of [
   ['the data connection reopening', resync],
   ['a peer syncing', peerSync],
 ] as const) {
-  it(`a first page lost to a data drop loads again on ${path}, and Send is no longer held`, async () => {
+  it(`a first page lost to a data drop loads again on ${path}, and Send is never held by history loading`, async () => {
     const fetchPage = vi
       .fn<(threadId: string) => Promise<TranscriptPage>>()
       // What the link client answers a bulk wait when the data connection drops.
@@ -149,7 +149,7 @@ for (const [path, reconnect] of [
     expect(fetchPage).toHaveBeenCalledTimes(1);
     expect(transcripts.get(thread.id)).toMatchObject({ loaded: false, loading: false });
     expect(container.textContent).toContain('Could not load messages');
-    expect(sendButton().disabled).toBe(true);
+    expect(sendButton().disabled).toBe(false);
 
     await reconnect(transcripts);
     expect(fetchPage).toHaveBeenCalledTimes(2);
@@ -157,19 +157,19 @@ for (const [path, reconnect] of [
     expect(sendButton().disabled).toBe(false);
   });
 
-  it(`a first page that hung until the drop loads again on ${path}`, async () => {
+  it(`a first page that hung until the drop loads again on ${path} without disabling Send`, async () => {
     const hung = deferred<TranscriptPage>();
     const fetchPage = vi
       .fn<(threadId: string) => Promise<TranscriptPage>>()
       .mockImplementationOnce(() => hung.promise)
       .mockImplementation(async (threadId) => page(threadId));
     const transcripts = await render(fetchPage);
-    expect(sendButton().disabled).toBe(true);
+    expect(sendButton().disabled).toBe(false);
 
     // The data connection drops: the link client fails the bulk wait at once.
     await act(async () => hung.reject(dropped));
     await flush();
-    expect(sendButton().disabled).toBe(true);
+    expect(sendButton().disabled).toBe(false);
 
     await reconnect(transcripts);
     expect(fetchPage).toHaveBeenCalledTimes(2);
@@ -197,4 +197,89 @@ it('a reread leaves a transcript that never started loading alone', async () => 
   transcripts.reread(['never-opened']);
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(fetchPage).not.toHaveBeenCalled();
+});
+
+it('reconciles composer busy state and keeps Send enabled immediately when the daemon restarts mid-turn while transcript_page is held', async () => {
+  const { invoke } = await import('@tauri-apps/api/core');
+  const postRestartPage = deferred<TranscriptPage>();
+  const fetchPage = vi
+    .fn<(threadId: string) => Promise<TranscriptPage>>()
+    .mockImplementationOnce(async (threadId) => page(threadId))
+    .mockImplementationOnce(() => postRestartPage.promise);
+  const transcripts = createTranscriptCache(fetchPage);
+
+  // 1. Thread is mid-turn (`status: 'running'`): Stop button is shown.
+  const runningThread: Thread = { ...thread, status: 'running', draft: '' };
+  await act(async () =>
+    root.render(
+      <ThreadChat
+        thread={runningThread}
+        transcripts={transcripts}
+        controlItems={[]}
+        queued={[]}
+        detailsError=""
+        save={vi.fn(async () => runningThread)}
+        fail={fail}
+        fork={vi.fn(async () => {})}
+        config={defaultConfig}
+        openPalette={vi.fn()}
+      />,
+    ),
+  );
+  await flush();
+  expect(container.querySelector('button[aria-label="Stop"]')).not.toBeNull();
+
+  // 2. Daemon restarts mid-turn: store resets (`transcripts.reset()`), daemon reports the
+  // thread is now `status: 'idle'` (`activeTurn: false`), while `transcript_page` is held
+  // behind post-restart bulk sync (`postRestartPage.promise` unresolved, `loaded === false`).
+  await act(async () => transcripts.reset());
+  const idleAfterRestart: Thread = { ...thread, status: 'idle', draft: '' };
+  await act(async () =>
+    root.render(
+      <ThreadChat
+        thread={idleAfterRestart}
+        transcripts={transcripts}
+        controlItems={[]}
+        queued={[]}
+        detailsError=""
+        save={vi.fn(async () => idleAfterRestart)}
+        fail={fail}
+        fork={vi.fn(async () => {})}
+        config={defaultConfig}
+        openPalette={vi.fn()}
+      />,
+    ),
+  );
+  await flush();
+
+  expect(transcripts.get(thread.id).loaded).toBe(false);
+  expect(container.querySelector('button[aria-label="Stop"]')).toBeNull();
+
+  // 3. Entering text in the prompt immediately enables Send and dispatches `compose_send`
+  // even while `transcript_page` is still held pending!
+  const input = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    setter.call(input, 'ping after daemon restart');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  expect(sendButton().disabled).toBe(false);
+
+  await act(async () => {
+    sendButton().click();
+  });
+  await flush();
+  expect(vi.mocked(invoke)).toHaveBeenCalledWith(
+    'compose_send',
+    expect.objectContaining({
+      message: expect.objectContaining({
+        threadId: thread.id,
+        prompt: 'ping after daemon restart',
+      }),
+    }),
+  );
+
+  await act(async () => postRestartPage.resolve(page(thread.id)));
+  await flush();
+  expect(transcripts.get(thread.id).loaded).toBe(true);
 });

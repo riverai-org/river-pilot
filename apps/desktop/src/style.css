@@ -185,6 +185,7 @@ kbd {
 }
 /* A part of the window that stopped rendering, with the Reload button in its place. */
 .render-failure {
+  position: relative;
   display: grid;
   place-content: center;
   justify-items: center;
@@ -195,6 +196,24 @@ kbd {
   box-sizing: border-box;
   color: var(--muted);
   text-align: center;
+}
+.render-failure-close {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 32px;
+  height: 28px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: default;
+}
+.render-failure-close:hover {
+  background: var(--danger, #e5484d);
+  color: #fff;
 }
 .render-failure p {
   margin: 0;
@@ -260,7 +279,8 @@ kbd {
   background: var(--accent-hover);
 }
 .app {
-  height: 100vh;
+  width: 100%;
+  height: 100%;
   display: grid;
   overflow: hidden;
 }
@@ -5156,7 +5176,7 @@ body,
   grid-column: 1 / -1;
   grid-row: 1;
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: 1fr minmax(0, auto) 1fr;
   align-items: center;
   padding: 0 10px 0 max(78px, calc(78px / var(--ui-zoom, 1)));
   background: var(--sidebar);
@@ -5166,6 +5186,157 @@ body,
 .app:not([data-full-screen='none']) > .title-bar,
 :root:not([data-mac]) .app > .title-bar {
   padding-left: 10px;
+}
+:root[data-custom-header] .app > .title-bar {
+  padding-right: 0;
+}
+:root[data-custom-header] .app > .title-bar > .title-side.end {
+  height: 100%;
+}
+/* Crisp outer border for frameless Linux windows when unmaximized (no compositor shadow;
+   Windows 11 draws its own native DWM rounded border and drop shadow). */
+:root[data-linux]:not([data-maximized='true']) .app[data-full-screen='none'] {
+  outline: 1px solid var(--border);
+  outline-offset: -1px;
+}
+.custom-menu-bar {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  margin-left: 4px;
+  flex-shrink: 0;
+}
+.custom-menu-trigger {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  padding: 5px 7px;
+  border-radius: 5px;
+  cursor: default;
+}
+.custom-menu-trigger:hover,
+.custom-menu-trigger.open,
+.custom-menu-compact.open {
+  background: var(--hover);
+  color: var(--text);
+}
+.custom-menu-trigger:focus-visible,
+.window-control:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: -1.5px;
+}
+.custom-chrome-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 2px 0 4px;
+  flex-shrink: 0;
+}
+.window-controls {
+  position: relative;
+  z-index: 50;
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  flex-shrink: 0;
+}
+.window-controls-spacer {
+  width: 114px;
+  height: 100%;
+  flex-shrink: 0;
+}
+.window-controls-modal {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 100;
+  height: max(36px, calc(36px / var(--ui-zoom, 1)));
+}
+.window-control {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: default;
+}
+.window-control:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.window-control.close:hover {
+  background: var(--danger, #e5484d);
+  color: #fff;
+}
+.window-resize-edge {
+  position: fixed;
+  z-index: 45;
+}
+.window-resize-edge.edge-n {
+  top: 0;
+  left: 6px;
+  right: 6px;
+  height: 4px;
+  cursor: ns-resize;
+}
+.window-resize-edge.edge-s {
+  bottom: 0;
+  left: 6px;
+  right: 6px;
+  height: 4px;
+  cursor: ns-resize;
+}
+.window-resize-edge.edge-e {
+  top: 6px;
+  bottom: 6px;
+  right: 0;
+  width: 4px;
+  cursor: ew-resize;
+}
+.window-resize-edge.edge-w {
+  top: 6px;
+  bottom: 6px;
+  left: 0;
+  width: 4px;
+  cursor: ew-resize;
+}
+.window-resize-edge.edge-nw {
+  top: 0;
+  left: 0;
+  width: 6px;
+  height: 6px;
+  cursor: nwse-resize;
+}
+.window-resize-edge.edge-ne {
+  top: 0;
+  right: 0;
+  width: 6px;
+  height: 6px;
+  cursor: nesw-resize;
+}
+.window-resize-edge.edge-sw {
+  bottom: 0;
+  left: 0;
+  width: 6px;
+  height: 6px;
+  cursor: nesw-resize;
+}
+.window-resize-edge.edge-se {
+  bottom: 0;
+  right: 0;
+  width: 6px;
+  height: 6px;
+  cursor: nwse-resize;
 }
 /* Edge-to-edge full screen: the title bar fills the band beside the camera,
    split around it; the title moves left of the camera. */
@@ -6928,12 +7099,14 @@ body,
 .context-menu button .status-dot {
   margin-right: 6px;
 }
-.content-context-menu [role='menuitem'] {
+.content-context-menu [role='menuitem'],
+.custom-header-menu [role='menuitem'] {
   display: flex;
   align-items: center;
   gap: 16px;
 }
-.content-context-menu kbd {
+.content-context-menu kbd,
+.custom-header-menu kbd {
   margin-left: auto;
   color: var(--subtle);
   font-size: 12px;
@@ -8272,6 +8445,17 @@ body,
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+.brief-bar-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
 }
 .brief-bar-meta {
   flex: 1 1 200px;

@@ -1,4 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { hasCustomHeader } from './keys';
 import { reloadAfterSaving, reloadNow } from './reload';
 import { report } from './report';
 
@@ -104,8 +106,22 @@ export class RenderFailure extends Component<Props, State> {
     return (
       <div
         className={['render-failure', this.props.className].filter(Boolean).join(' ')}
-        data-tauri-drag-region={this.props.window ? '' : undefined}
+        data-tauri-drag-region={this.props.window ? 'deep' : undefined}
       >
+        {this.props.window && hasCustomHeader() && (
+          <button
+            type="button"
+            className="render-failure-close"
+            aria-label="Close"
+            title="Close"
+            data-tauri-drag-region="false"
+            onClick={() => {
+              void getCurrentWindow().close().catch(report);
+            }}
+          >
+            ×
+          </button>
+        )}
         <p>The {this.props.part} stopped working.</p>
         {this.state.unsaved ? (
           <>

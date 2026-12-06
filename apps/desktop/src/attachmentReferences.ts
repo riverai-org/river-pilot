@@ -10,8 +10,25 @@ import type { Attachment } from './types';
 
 const UPLOAD = 'upload:';
 /** A file the host saved: `attachments/<SHA-256><extension>` (`SaveAttachment` in `core/src/session.rs`). */
-const SAVED = /^\/(?:.*\/)?attachments\/[0-9a-f]{64}(?:\.[^/]*)?$/;
+const WINDOWS_SAVED =
+  /^(?:[a-zA-Z]:[\\/]|\\\\|\/\/[^/]+\/[^/]+[\\/])(?:.*[\\/])?attachments[\\/][0-9a-f]{64}(?:\.[^/\\]*)?$/;
+const POSIX_SAVED = /^\/(?!\/)(?:.*\/)?attachments\/[0-9a-f]{64}(?:\.[^/]*)?$/;
+
+function isSaved(path: string): boolean {
+  return WINDOWS_SAVED.test(path) || POSIX_SAVED.test(path);
+}
 const LINK = /\[([^[\]\n]+)\]\((?:<([^<>\n]+)>|([^\s()<>]+))\)/g;
+
+/**
+ * Normalizes a Windows drive-letter or UNC path's separators to `/` for
+ * Markdown link destinations (`[label](<target>)`) so CommonMark never
+ * interprets `\` before ASCII punctuation (`\.`, `\_`, `\-`, `\\`) as an escape.
+ */
+function markdownAttachmentTarget(target: string): string {
+  return /^[a-zA-Z]:[\\/]/.test(target) || target.startsWith('\\\\')
+    ? target.replace(/\\/g, '/')
+    : target;
+}
 
 /** An attachment reference in a written message. */
 export interface AttachmentLink {
@@ -26,7 +43,7 @@ export function attachmentLinks(text: string): AttachmentLink[] {
   const links: AttachmentLink[] = [];
   for (const match of text.matchAll(LINK)) {
     const target = match[2] ?? match[3];
-    if (!target.startsWith(UPLOAD) && !SAVED.test(target)) continue;
+    if (!target.startsWith(UPLOAD) && !isSaved(target)) continue;
     links.push({
       label: match[1],
       target,
@@ -40,7 +57,7 @@ export function attachmentLinks(text: string): AttachmentLink[] {
 /** The written reference to `target` under `label`. */
 export function attachmentLink(label: string, target: string): string {
   const shown = label.replace(/[[\]\s]+/g, ' ').trim() || 'file';
-  return `[${shown}](<${target}>)`;
+  return `[${shown}](<${markdownAttachmentTarget(target)}>)`;
 }
 
 /** Where an upload's reference points until the host has the file. */
@@ -117,8 +134,13 @@ export function retarget(
   to?: string,
   caret = text.length,
 ): { text: string; caret: number } {
+  const fromTarget = markdownAttachmentTarget(from);
   return rewriteLinks(text, caret, (link) =>
-    link.target !== from ? undefined : to === undefined ? null : attachmentLink(link.label, to),
+    link.target !== from && markdownAttachmentTarget(link.target) !== fromTarget
+      ? undefined
+      : to === undefined
+        ? null
+        : attachmentLink(link.label, to),
   );
 }
 
@@ -147,12 +169,17 @@ export function settle(
   const own = links.find((link) => link.target === upload);
   if (!own) return { text, caret };
   if (!file) return retarget(text, upload, undefined, caret);
-  const group = links.filter((link) => link.target === upload || link.target === file.path);
+  const fileTarget = markdownAttachmentTarget(file.path);
+  const matchesFile = (target: string) =>
+    target === file.path ||
+    markdownAttachmentTarget(target) === fileTarget ||
+    (isSaved(target) && sameContent(target, file.path));
+  const group = links.filter((link) => link.target === upload || matchesFile(link.target));
   const label = group.some((link) => link.label === file.name)
     ? file.name
-    : (group.find((link) => link.target === file.path) ?? own).label;
+    : (group.find((link) => matchesFile(link.target)) ?? own).label;
   return rewriteLinks(text, caret, (link) =>
-    link.target === upload || link.target === file.path
+    link.target === upload || matchesFile(link.target)
       ? attachmentLink(label, file.path)
       : undefined,
   );
@@ -165,7 +192,9 @@ export function settle(
  * another, are one.
  */
 function contentOf(path: string): string {
-  return SAVED.test(path) ? /([0-9a-f]{64})[^/]*$/.exec(path)![1] : path;
+  if (WINDOWS_SAVED.test(path)) return /([0-9a-f]{64})[^/\\]*$/.exec(path)![1];
+  if (POSIX_SAVED.test(path)) return /([0-9a-f]{64})[^/]*$/.exec(path)![1];
+  return path;
 }
 
 /** Whether two saved files hold the same content. */
@@ -255,8 +284,11 @@ function linkedContent(text: string): Set<string> {
 
 /** `text` without its links to the content of the saved file at `path`, as when its tile is removed. */
 export function unlinkFile(text: string, path: string): string {
+  const target = markdownAttachmentTarget(path);
   return rewriteLinks(text, text.length, (link) =>
-    link.target === path || (SAVED.test(link.target) && sameContent(link.target, path))
+    link.target === path ||
+    markdownAttachmentTarget(link.target) === target ||
+    (isSaved(link.target) && sameContent(link.target, path))
       ? null
       : undefined,
   ).text;
@@ -317,7 +349,7 @@ export function canonicalLinks(text: string, attachments: Attachment[]): string 
   let result = text;
   for (const link of attachmentLinks(text).reverse()) {
     const path = paths.get(contentOf(link.target));
-    if (!path || path === link.target) continue;
+    if (!path || markdownAttachmentTarget(path) === link.target) continue;
     result =
       result.slice(0, link.start) + attachmentLink(link.label, path) + result.slice(link.end);
   }

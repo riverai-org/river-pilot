@@ -22,10 +22,15 @@ mod browser;
 mod compose;
 mod daemon;
 mod dock_icon;
+mod file_dialog;
+#[cfg(target_os = "linux")]
+mod file_drop;
 mod frame_keys;
 mod hub;
 mod licenses;
 mod links;
+#[cfg(any(target_os = "linux", test))]
+mod linux_resize;
 #[cfg(feature = "desktop-test")]
 mod notification_fixture;
 #[cfg(target_os = "macos")]
@@ -45,6 +50,7 @@ mod test_phone;
 mod themes;
 #[cfg(test)]
 mod thread_references;
+mod tray;
 mod update;
 mod window_events;
 mod window_fit;

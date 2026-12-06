@@ -53,9 +53,19 @@ it('shows a shortcut the user rebound, and none for one they cleared', () => {
 });
 
 it('leaves out the keys of text boxes and the palette itself', () => {
-  const ids = buildCommands(context()).map((each) => each.id);
-  for (const id of ['send', 'newline', 'daily_indent', 'select_thread', 'command_palette'])
+  const commands = buildCommands(context());
+  const ids = commands.map((each) => each.id);
+  for (const id of [
+    'send',
+    'newline',
+    'daily_indent',
+    'select_thread',
+    'go_to_tab',
+    'command_palette',
+  ])
     expect(ids).not.toContain(id);
+  const openBriefs = commands.find((each) => each.id === 'open_briefs');
+  expect(openBriefs).toMatchObject({ title: 'Open Briefs', group: 'Go', enabled: true });
 });
 
 it('enables a command only when the window can run it', () => {

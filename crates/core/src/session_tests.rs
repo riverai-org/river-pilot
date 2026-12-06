@@ -3550,6 +3550,46 @@ async fn an_attachment_cut_short_on_disk_is_saved_again_whole() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn save_attachment_normalizes_empty_and_legacy_windows_image_media_types() -> Result<()> {
+    let (_root, core) = core()?;
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+    let webp_bytes = b"RIFF\x24\x00\x00\x00WEBPextra".to_vec();
+    let binary_bytes = b"\x00\x01\x02\x03not-an-image".to_vec();
+
+    for (name, given, bytes, expected) in [
+        ("empty.png", "", png_bytes.clone(), "image/png"),
+        (
+            "octet.webp",
+            "application/octet-stream",
+            webp_bytes,
+            "image/webp",
+        ),
+        ("legacy.png", "image/x-png", png_bytes.clone(), "image/png"),
+        ("legacy.jpg", "image/pjpeg", png_bytes, "image/jpeg"),
+        ("raw.bin", "", binary_bytes, "application/octet-stream"),
+    ] {
+        let saved = crate::session::handle_in(
+            &core,
+            crate::action::Actor::User,
+            crate::session::Request::SaveAttachment {
+                name: name.into(),
+                media_type: given.into(),
+                host: None,
+                bytes,
+                bytes_base64: None,
+            },
+            None,
+        )
+        .await?;
+        assert_eq!(
+            saved["mediaType"], expected,
+            "unexpected mediaType for {name} (given {given:?})"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn every_operation_with_fixed_parameters_is_listed_once() {
     let mut seen = std::collections::HashSet::new();

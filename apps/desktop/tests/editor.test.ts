@@ -76,6 +76,31 @@ describe('file references', () => {
     ['src/main.rs#L12-L20', { path: 'src/main.rs', location: { line: 12, column: 1 } }],
     ['main.rs:12:3', { path: 'main.rs', location: { line: 12, column: 3 } }],
     ['Makefile:7', { path: 'Makefile', location: { line: 7, column: 1 } }],
+    [
+      'C:\\Users\\ada\\AppData\\Local\\Temp\\rp-win-real-menu.png',
+      { path: 'C:\\Users\\ada\\AppData\\Local\\Temp\\rp-win-real-menu.png' },
+    ],
+    [
+      'C:%5CUsers%5Cada%5CAppData%5CLocal%5CTemp%5Crp-win-real-menu.png',
+      { path: 'C:\\Users\\ada\\AppData\\Local\\Temp\\rp-win-real-menu.png' },
+    ],
+    [
+      'C:/Users/ada/AppData/Local/Temp/rp-win-real-menu.png',
+      { path: 'C:/Users/ada/AppData/Local/Temp/rp-win-real-menu.png' },
+    ],
+    [
+      'C:\\Users\\ada\\src\\main.rs:12:4',
+      { path: 'C:\\Users\\ada\\src\\main.rs', location: { line: 12, column: 4 } },
+    ],
+    [
+      'C:\\Users\\ada\\src\\main.rs#L12C4',
+      { path: 'C:\\Users\\ada\\src\\main.rs', location: { line: 12, column: 4 } },
+    ],
+    [
+      'file:///C:/Users/My%20User/shot.png#L3C2',
+      { path: 'C:/Users/My User/shot.png', location: { line: 3, column: 2 } },
+    ],
+    ['file://localhost/C:/Users/ada/shot.png', { path: 'C:/Users/ada/shot.png' }],
   ])('parses %s', (text, expected) => expect(fileReference(text)).toEqual(expected));
   it.each([
     'https://example.com',
@@ -83,8 +108,10 @@ describe('file references', () => {
     'javascript:alert(1)',
     '#heading',
     'file://remote/tmp/a',
+    'file://remote/C:/a.png',
     'file://%',
     'src/%invalid.rs',
+    'c:relative.png',
     'arXiv:2510.13786',
     'arXiv:2510.13786v2',
     'arXiv:hep-th/9901001',
@@ -107,6 +134,8 @@ describe('file references', () => {
       'logs/20261203.log',
       'docs/2026.12.03-notes.md',
       'Makefile:7',
+      'C:\\Users\\ada\\AppData\\Local\\Temp\\rp-win-real-menu.png',
+      'C:/Users/ada/AppData/Local/Temp/rp-win-real-menu.png',
     ])
       expect(inlineFileReference(text)).toBe(true);
     for (const text of [

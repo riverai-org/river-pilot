@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { keepPreview, readPreview } from './attachmentPreviews';
+import { attachmentMediaType, keepPreview, readPreview } from './attachmentPreviews';
 import { saveAttachment } from './attachments';
 import type { Upload } from './ComposerAttachments';
 import { launchCommitted } from './compose';
@@ -230,11 +230,12 @@ export function uploadPictures(key: string, files: File[], host: string | undefi
   for (const file of files) {
     const id = crypto.randomUUID();
     const name = file.name || 'pasted.png';
+    const mediaType = attachmentMediaType(file);
     const edit = (change: (uploads: readonly Upload[]) => Upload[]) =>
       update(key, (state) => ({ ...state, uploading: change(state.uploading) }));
-    edit((uploads) => [...uploads, { id, name, mediaType: file.type }]);
+    edit((uploads) => [...uploads, { id, name, mediaType }]);
     // The picture shows from the file in hand, before the host has it.
-    const preview = readPreview(file).then(
+    const preview = readPreview(file, mediaType).then(
       (url) => {
         edit((uploads) =>
           uploads.map((entry) => (entry.id === id ? { ...entry, preview: url } : entry)),

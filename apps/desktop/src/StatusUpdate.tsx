@@ -104,7 +104,9 @@ class KeepFocus extends Component<
     const control = this.props.control.current;
     if (!control) return;
     const active = document.activeElement;
-    const first = control.querySelector<HTMLButtonElement>('button:not(:disabled)');
+    const first =
+      control.querySelector<HTMLButtonElement>('[data-default-focus]:not(:disabled)') ??
+      control.querySelector<HTMLButtonElement>('button:not(:disabled)');
     if (active === control) {
       // Focus resting on the control is the step's: a button takes it only
       // if the control showed a step before this commit too. Focus that
@@ -132,8 +134,9 @@ class KeepFocus extends Component<
  * channel. A staged build shows **Update client** (or **Go back**),
  * which starts the restart sequence (`restartSequence.ts`, whose rules hold
  * here): this machine's daemon starts no new turn, the control says how many
- * still run, with × to cancel, and once they finish the update dialog saves
- * every draft and River Pilot restarts. A restart that fails says so, with Retry.
+ * still run, with **Restart now** to skip the wait and × to cancel, and once
+ * they finish (or **Restart now** is chosen) the update dialog saves every
+ * draft and River Pilot restarts. A restart that fails says so, with Retry.
  * Nothing restarts without the click. With no build staged, it says when a
  * background check, download or install failed (`updateFailure.ts`):
  * **Update failed** opens the update dialog, which names the failure and
@@ -190,7 +193,17 @@ export function StatusUpdate({ updates }: { updates: Updates }) {
           </span>
           <button
             type="button"
+            title="Save drafts and restart now, interrupting running turns"
+            onClick={() => {
+              restart.restartNow?.();
+            }}
+          >
+            Restart now
+          </button>
+          <button
+            type="button"
             className="update-dismiss"
+            data-default-focus
             aria-label="Cancel restart"
             title="Cancel the restart: turns start again and every draft stays"
             onClick={() => {

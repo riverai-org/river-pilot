@@ -71,7 +71,9 @@ fn bad_entries_name_the_file_and_line_and_keep_their_defaults() {
             ),
             format!("{path}:5: open_prs = \"mod+enterr\": unknown key \"enterr\""),
             format!("{path}:6: focus_composer must be a chord string or a list of chord strings"),
-            format!("{path}:7: new_thread = \"mod+{{n}}\": only select_thread takes {{n}}"),
+            format!(
+                "{path}:7: new_thread = \"mod+{{n}}\": only select_thread and go_to_tab take {{n}}"
+            ),
         ]
     );
     let defaults = Keybindings::default().bindings;
@@ -425,4 +427,29 @@ fn the_command_palette_default_gives_way_to_a_chord_already_bound() {
     let (_dir, _path, keybindings) = with_file("command_palette = \"mod+shift+p\"\n");
     assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
     assert_eq!(keybindings.bindings["command_palette"], ["cmd+shift+p"]);
+}
+
+#[test]
+fn go_to_tab_and_open_briefs_rebind_without_changing_other_defaults() {
+    let defaults = Keybindings::default().bindings;
+    assert!(defaults["go_to_tab"].is_empty());
+    assert!(defaults["open_briefs"].is_empty());
+    assert_eq!(defaults["select_thread"], ["cmd+{n}"]);
+
+    let (_dir, _path, keybindings) =
+        with_file("go_to_tab = \"mod+{n}\"\nselect_thread = \"\"\nopen_briefs = \"ctrl+b\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    assert_eq!(keybindings.bindings["go_to_tab"], ["cmd+{n}"]);
+    assert!(keybindings.bindings["select_thread"].is_empty());
+    assert_eq!(keybindings.bindings["open_briefs"], ["ctrl+b"]);
+
+    let (_dir, path, rejected) = with_file("go_to_tab = \"mod+1\"\n");
+    assert_eq!(
+        rejected.errors,
+        [format!(
+            "{}:1: go_to_tab = \"mod+1\": the chord must end in {{n}}, such as \"cmd+{{n}}\"",
+            path.display()
+        )]
+    );
+    assert!(rejected.bindings["go_to_tab"].is_empty());
 }

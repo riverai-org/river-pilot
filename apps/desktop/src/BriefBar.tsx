@@ -97,9 +97,15 @@ export function findWarpCaptain(
   return top;
 }
 
+export type BriefBarDocument = Pick<
+  Artifact | PlanSummary,
+  'id' | 'threadId' | 'title' | 'at' | 'revision' | 'unread' | 'archived'
+>;
+
 export interface BriefBarProps {
-  brief: Artifact;
-  owner: Thread;
+  /** Brief metadata from the loaded artifact or its summary; absent only for an unindexed cold link. */
+  brief?: BriefBarDocument;
+  owner?: Thread;
   warp?: Warp;
   warpCaptain?: Thread;
   /** Shown only when reading in-place inside the main Briefs tab to return to the inbox list. */
@@ -110,10 +116,10 @@ export interface BriefBarProps {
   next?: PlanSummary;
   position?: { index: number; total: number };
   onStep?(target: PlanSummary): void;
-  onOpenOwner(): void;
+  onOpenOwner?(): void;
   onOpenWarpCaptain?(): void;
   onReference?(): void;
-  onToggleArchive(archived: boolean): void;
+  onToggleArchive?(archived: boolean): void;
   /** Shown when reading in-place inside the Briefs tab to move the brief into its own tab. */
   onMoveToNewTab?(): void;
 }
@@ -143,7 +149,9 @@ export function BriefBar({
   onMoveToNewTab,
 }: BriefBarProps) {
   useBriefState();
-  const archived = briefArchived(brief);
+  const archived = brief ? briefArchived(brief) : false;
+  const hasMeta = Boolean(warp || (owner && onOpenOwner) || brief?.at);
+  const hasActions = Boolean(onReference || (brief && onToggleArchive) || onMoveToNewTab);
   return (
     <div className="brief-bar" role="toolbar" aria-label="Brief controls">
       <div className="brief-bar-nav">
@@ -232,111 +240,128 @@ export function BriefBar({
           </div>
         )}
       </div>
-      <div className="brief-bar-meta">
-        {warp &&
-          (warpCaptain && onOpenWarpCaptain ? (
+      {brief?.title && (
+        <span className="brief-bar-title" title={brief.title}>
+          {brief.title}
+        </span>
+      )}
+      {hasMeta && (
+        <div className="brief-bar-meta">
+          {warp &&
+            (warpCaptain && onOpenWarpCaptain ? (
+              <button
+                type="button"
+                className="warp-tag brief-bar-warp"
+                title={`Open ${warp.name} captain: ${warpCaptain.title}`}
+                aria-label={`Open ${warp.name} captain: ${warpCaptain.title}`}
+                style={{ '--warp': warpAccent(warp) } as CSSProperties}
+                onClick={onOpenWarpCaptain}
+              >
+                <span>{warp.name}</span>
+              </button>
+            ) : (
+              <span
+                className="warp-tag"
+                title={warp.name}
+                style={{ '--warp': warpAccent(warp) } as CSSProperties}
+              >
+                {warp.name}
+              </span>
+            ))}
+          {owner && onOpenOwner && (
             <button
               type="button"
-              className="warp-tag brief-bar-warp"
-              title={`Open ${warp.name} captain: ${warpCaptain.title}`}
-              aria-label={`Open ${warp.name} captain: ${warpCaptain.title}`}
-              style={{ '--warp': warpAccent(warp) } as CSSProperties}
-              onClick={onOpenWarpCaptain}
+              className="brief-bar-owner"
+              title={`Open thread in chat: ${owner.title}`}
+              onClick={onOpenOwner}
             >
-              <span>{warp.name}</span>
+              <span>{owner.title}</span>
+              <span aria-hidden="true">↗</span>
             </button>
-          ) : (
-            <span
-              className="warp-tag"
-              title={warp.name}
-              style={{ '--warp': warpAccent(warp) } as CSSProperties}
-            >
-              {warp.name}
+          )}
+          {owner && onOpenOwner && brief?.at && (
+            <span className="brief-bar-sep" aria-hidden="true">
+              ·
             </span>
-          ))}
-        <button
-          type="button"
-          className="brief-bar-owner"
-          title={`Open thread in chat: ${owner.title}`}
-          onClick={onOpenOwner}
-        >
-          <span>{owner.title}</span>
-          <span aria-hidden="true">↗</span>
-        </button>
-        <span className="brief-bar-sep" aria-hidden="true">
-          ·
-        </span>
-        <span className="brief-bar-time">
-          <Timestamp at={brief.at} format="datetime" />
-        </span>
-      </div>
-      <div className="brief-bar-actions">
-        {onReference && (
-          <button
-            type="button"
-            className="brief-bar-icon"
-            aria-label="Link to chat"
-            title="Link to chat"
-            onClick={onReference}
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-              <path
-                d="M6.6 9.4 9.4 6.6m-4.2.5-1.3 1.3a2.2 2.2 0 1 0 3.1 3.1l1.3-1.3m-.6-5.3L9 3.6a2.2 2.2 0 1 1 3.1 3.1l-1.3 1.3"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </button>
-        )}
-        <button
-          type="button"
-          className={`brief-bar-icon${archived ? ' active' : ''}`}
-          aria-label={archived ? 'Unarchive' : 'Archive'}
-          title={archived ? 'Unarchive' : 'Archive'}
-          onClick={() => onToggleArchive(!archived)}
-        >
-          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-            <path
-              d="M2.5 3.5h11v2.4h-11V3.5Zm1 2.4h9v6.6a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V5.9Z"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.4"
-              strokeLinejoin="round"
-            />
-            <path
-              d={archived ? 'M8 11.4V7.8m0 0-1.6 1.6M8 7.8l1.6 1.6' : 'M6.3 8.8h3.4'}
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.4"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </button>
-        {onMoveToNewTab && (
-          <button
-            type="button"
-            className="brief-bar-icon"
-            aria-label="Move to new tab"
-            title="Move to new tab"
-            onClick={onMoveToNewTab}
-          >
-            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-              <path
-                d="M9.5 2.5h4v4M13.3 2.7 7.8 8.2M12.5 8.8v3.7a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3.7"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            </svg>
-          </button>
-        )}
-      </div>
+          )}
+          {brief?.at && (
+            <span className="brief-bar-time">
+              <Timestamp at={brief.at} format="datetime" />
+            </span>
+          )}
+        </div>
+      )}
+      {hasActions && (
+        <div className="brief-bar-actions">
+          {onReference && (
+            <button
+              type="button"
+              className="brief-bar-icon"
+              aria-label="Link to chat"
+              title="Link to chat"
+              onClick={onReference}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path
+                  d="M6.6 9.4 9.4 6.6m-4.2.5-1.3 1.3a2.2 2.2 0 1 0 3.1 3.1l1.3-1.3m-.6-5.3L9 3.6a2.2 2.2 0 1 1 3.1 3.1l-1.3 1.3"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          )}
+          {brief && onToggleArchive && (
+            <button
+              type="button"
+              className={`brief-bar-icon${archived ? ' active' : ''}`}
+              aria-label={archived ? 'Unarchive' : 'Archive'}
+              title={archived ? 'Unarchive' : 'Archive'}
+              onClick={() => onToggleArchive(!archived)}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path
+                  d="M2.5 3.5h11v2.4h-11V3.5Zm1 2.4h9v6.6a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V5.9Z"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinejoin="round"
+                />
+                <path
+                  d={archived ? 'M8 11.4V7.8m0 0-1.6 1.6M8 7.8l1.6 1.6' : 'M6.3 8.8h3.4'}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          )}
+          {onMoveToNewTab && (
+            <button
+              type="button"
+              className="brief-bar-icon"
+              aria-label="Move to new tab"
+              title="Move to new tab"
+              onClick={onMoveToNewTab}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path
+                  d="M9.5 2.5h4v4M13.3 2.7 7.8 8.2M12.5 8.8v3.7a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1h3.7"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

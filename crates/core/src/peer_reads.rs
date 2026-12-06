@@ -6,7 +6,10 @@
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow, bail};
-use futures_util::future::join_all;
+use futures_util::{
+    future::join_all,
+    stream::{FuturesUnordered, StreamExt},
+};
 use serde_json::{Value, json};
 
 use crate::{app::Core, link::LINK_ERROR, peers::Peer, session::Request};
@@ -30,6 +33,17 @@ pub(crate) struct ScopedPlans {
 /// plan's thread is ignored. `null` only when every host that could own it
 /// answered without it.
 pub async fn plan(core: &Core, id: &str, bound: Duration) -> Result<Value> {
+    plan_hinted(core, id, None, bound).await
+}
+
+/// Like [`plan`], optionally using a caller-supplied `thread_id` hint to ask
+/// the owning peer directly before falling back to linked-peer fan-out.
+pub async fn plan_hinted(
+    core: &Core,
+    id: &str,
+    thread_id: Option<&str>,
+    bound: Duration,
+) -> Result<Value> {
     let local_matches = core.state.reader.lock().plans_matching(id)?;
     let mut owned_here = Vec::new();
     let mut exact_peer = None;
@@ -110,7 +124,103 @@ pub async fn plan(core: &Core, id: &str, bound: Duration) -> Result<Value> {
     } else {
         id.to_owned()
     };
+    if let Some(host) = thread_id.and_then(|thread| remote_owner(core, thread)) {
+        return plan_with_hinted_host(core, &host, &lookup_id, bound).await;
+    }
     plan_from_peers(core, &lookup_id, bound, None).await
+}
+
+/// Queries the hinted owning host first (zero sibling-peer fan-out in the
+/// common case), but limits its exclusive head start when other linked peers
+/// exist so a stale hint to a hanging host still falls back to healthy peers
+/// within the same `bound` deadline.
+async fn plan_with_hinted_host(
+    core: &Core,
+    hint_host: &str,
+    id: &str,
+    bound: Duration,
+) -> Result<Value> {
+    let other_peers: Vec<Arc<Peer>> = core
+        .state
+        .peers
+        .all()
+        .into_iter()
+        .filter(|peer| peer.host != hint_host)
+        .collect();
+    let mut failures: Vec<String> = unlinked(core)
+        .into_iter()
+        .map(|host| unreachable(&short(&host), "not linked to this daemon"))
+        .collect();
+    let Some(hint_peer) = core.state.peers.get(hint_host) else {
+        if other_peers.is_empty() {
+            bail!(
+                "{}",
+                unreachable(&short(hint_host), "not linked to this daemon")
+            );
+        }
+        return match plan_from_peers(
+            core,
+            id,
+            bound,
+            Some(&other_peers.iter().map(|peer| peer.host.clone()).collect()),
+        )
+        .await
+        {
+            Ok(plan) if !plan.is_null() => Ok(plan),
+            Ok(_) => bail!(
+                "{}",
+                unreachable(&short(hint_host), "not linked to this daemon")
+            ),
+            Err(error) => Err(error),
+        };
+    };
+
+    if other_peers.is_empty() {
+        return match plan_from_host(core, hint_host, id, bound).await {
+            Ok(plan) if !plan.is_null() => Ok(plan),
+            Ok(_) if !failures.is_empty() => bail!("{}", failures.join("; ")),
+            other => other,
+        };
+    }
+
+    let deadline = tokio::time::Instant::now() + bound;
+    let input = json!({"id": id, "local": true, "restrictedRead": false});
+    let mut pending: FuturesUnordered<_> = FuturesUnordered::new();
+    pending.push(ask_one(hint_peer, "plan", input.clone(), bound));
+
+    let head_start = (bound / 2).min(Duration::from_millis(500));
+    tokio::select! {
+        maybe_answer = pending.next() => {
+            if let Some(answer) = maybe_answer {
+                match answer.value {
+                    Ok(plan) if owned_by(core, &plan, &answer.host) => return Ok(plan),
+                    Ok(_) => {}
+                    Err(error) => failures.push(unreachable(&answer.name, &format!("{error:#}"))),
+                }
+            }
+        }
+        () = tokio::time::sleep(head_start) => {}
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if !remaining.is_zero() {
+        for peer in other_peers {
+            pending.push(ask_one(peer, "plan", input.clone(), remaining));
+        }
+    }
+
+    while let Some(answer) = pending.next().await {
+        match answer.value {
+            Ok(plan) if owned_by(core, &plan, &answer.host) => return Ok(plan),
+            Ok(_) => {}
+            Err(error) => failures.push(unreachable(&answer.name, &format!("{error:#}"))),
+        }
+    }
+    if failures.is_empty() {
+        Ok(Value::Null)
+    } else {
+        bail!("{}", failures.join("; "))
+    }
 }
 
 pub(crate) async fn plan_from_host(
@@ -142,7 +252,9 @@ pub(crate) async fn plan_from_host_scoped(
     .await
     {
         match answer.value {
-            Ok(plan) if owned_by(core, &plan, &answer.host) => return Ok(plan),
+            Ok(plan) if owned_by(core, &plan, &answer.host) => {
+                return Ok(with_host(plan, &answer.host));
+            }
             Ok(_) => {}
             Err(error) => failures.push(unreachable(&answer.name, &format!("{error:#}"))),
         }
@@ -182,16 +294,16 @@ pub(crate) async fn plan_from_peers_scoped(
         .filter(|host| hosts.is_none_or(|allowed| allowed.contains(host)))
         .map(|host| unreachable(&short(&host), "not linked to this daemon"))
         .collect();
-    for answer in ask(
-        peers,
-        "plan",
-        json!({"id": id, "local": true, "restrictedRead": restricted}),
-        bound,
-    )
-    .await
-    {
+    let input = json!({"id": id, "local": true, "restrictedRead": restricted});
+    let mut pending: FuturesUnordered<_> = peers
+        .into_iter()
+        .map(|peer| ask_one(peer, "plan", input.clone(), bound))
+        .collect();
+    while let Some(answer) = pending.next().await {
         match answer.value {
-            Ok(plan) if owned_by(core, &plan, &answer.host) => return Ok(plan),
+            Ok(plan) if owned_by(core, &plan, &answer.host) => {
+                return Ok(with_host(plan, &answer.host));
+            }
             Ok(_) => {}
             Err(error) => failures.push(unreachable(&answer.name, &format!("{error:#}"))),
         }
@@ -287,11 +399,12 @@ pub(crate) async fn plans_scoped_from_local(
                         .into_iter()
                         .filter(|plan| owned_by(core, plan, &answer.host))
                         .map(|plan| {
-                            if summaries {
+                            let plan = if summaries {
                                 crate::plans::plan_summary(plan)
                             } else {
                                 plan
-                            }
+                            };
+                            with_host(plan, &answer.host)
                         }),
                 );
                 if summaries {
@@ -381,6 +494,16 @@ fn owners(core: &Core, plans: &[Value], peer_threads: Vec<Value>) -> Result<Vec<
     Ok(threads)
 }
 
+/// Records `host` on a peer's plan or brief so follow-up writes (such as
+/// `set_brief_state`) route directly to its owner even before the hub
+/// replicates that thread. Overwrites any stale `host` value after handoffs.
+fn with_host(mut plan: Value, host: &str) -> Value {
+    if let Some(fields) = plan.as_object_mut() {
+        fields.insert("host".into(), json!(host));
+    }
+    plan
+}
+
 /// Whether `plan` came from the host that owns its thread, as this daemon's
 /// replicas record it. A thread this daemon does not know counts as owned
 /// by whoever answered.
@@ -449,25 +572,29 @@ fn owner_of(core: &Core, thread: &str) -> Owner {
     }
 }
 
+async fn ask_one(peer: Arc<Peer>, operation: &str, input: Value, bound: Duration) -> Answer {
+    let request = Request::Workflow {
+        thread_id: String::new(),
+        operation: operation.to_owned(),
+        input: Some(input),
+    };
+    let value = match tokio::time::timeout(bound, peer.call(request)).await {
+        Ok(value) => value,
+        Err(_) => Err(anyhow!("did not answer within {}s", bound.as_secs_f32())),
+    };
+    Answer {
+        host: peer.host.clone(),
+        name: peer.name.clone(),
+        value,
+    }
+}
+
 async fn ask(peers: Vec<Arc<Peer>>, operation: &str, input: Value, bound: Duration) -> Vec<Answer> {
-    join_all(peers.into_iter().map(|peer| {
-        let request = Request::Workflow {
-            thread_id: String::new(),
-            operation: operation.to_owned(),
-            input: Some(input.clone()),
-        };
-        async move {
-            let value = match tokio::time::timeout(bound, peer.call(request)).await {
-                Ok(value) => value,
-                Err(_) => Err(anyhow!("did not answer within {}s", bound.as_secs_f32())),
-            };
-            Answer {
-                host: peer.host.clone(),
-                name: peer.name.clone(),
-                value,
-            }
-        }
-    }))
+    join_all(
+        peers
+            .into_iter()
+            .map(|peer| ask_one(peer, operation, input.clone(), bound)),
+    )
     .await
 }
 

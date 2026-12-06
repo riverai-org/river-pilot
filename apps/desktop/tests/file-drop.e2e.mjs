@@ -107,7 +107,10 @@ describe('Dropping files into a thread', () => {
     assert.equal(sent.attachments[0].name, 'dropped.png');
     assert.equal(sent.attachments[0].mediaType, 'image/png');
     assert.deepEqual(await readFile(sent.attachments[0].path), Buffer.from(png, 'base64'));
-    assert.equal(sent.text, `[dropped.png](<${sent.attachments[0].path}>) needs a caption`);
+    const linkTarget = /^[a-zA-Z]:[\\/]/.test(sent.attachments[0].path)
+      ? sent.attachments[0].path.replace(/\\/g, '/')
+      : sent.attachments[0].path;
+    assert.equal(sent.text, `[dropped.png](<${linkTarget}>) needs a caption`);
     // The sent message shows the link as a file chip.
     await browser.waitUntil(
       () =>
@@ -303,9 +306,11 @@ describe('Dropping files into a thread', () => {
       );
       return !!sent;
     });
+    const normalize = (value) =>
+      /^[a-zA-Z]:[\\/]/.test(value) ? value.replace(/\\/g, '/') : value;
     assert.equal(sent.text, text);
     assert.deepEqual(
-      sent.attachments.map((file) => [file.path, file.name, file.mediaType]),
+      sent.attachments.map((file) => [normalize(file.path), file.name, file.mediaType]),
       [
         [paths[0], 'image.png', 'image/png'],
         [paths[1], 'dot.gif', 'image/gif'],

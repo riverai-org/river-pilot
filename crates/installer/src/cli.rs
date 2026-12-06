@@ -27,9 +27,10 @@ Usage: river-pilot-installer <command>
                       than the installed one (JSON lines); --back BUILD
                       stages the channel's older BUILD, a go-back the user
                       confirmed
-  apply --pid PID --build ID [--drain SOCKET]
+  apply --pid PID --build ID [--drain SOCKET] [--interrupt]
                       Restart River Pilot into the staged build; --drain holds
-                      new turns on the daemon at SOCKET until it restarts
+                      new turns on the daemon at SOCKET until it restarts, and
+                      --interrupt skips waiting for turns already running
   adopt --app PATH --version V [--channel C] [--updates off]
                       Record a running River Pilot and schedule the agent;
                       --updates off disables updates first
@@ -237,6 +238,7 @@ fn run(args: &[String]) -> Result<()> {
                 pid,
                 &build,
                 flags.path("--drain"),
+                flags.interrupt,
                 &mut || {
                     println!("ready");
                     let _ = std::io::stdout().flush();
@@ -284,26 +286,27 @@ fn stdin_archive() -> Result<(Vec<u8>, String)> {
 /// `install::apply`, holding the drain of the daemon at `drain` throughout:
 /// taken first, before the window is told to quit (`ready`), so its own
 /// drain hands over to this one, and held until the daemon exits for the
-/// restart or the update settles. The window asked that no turn start or
-/// be interrupted, so a drain that cannot be held, or a turn running under
-/// it (a daemon that replaced the one the window drained could run one),
-/// restarts nothing.
+/// restart or the update settles. Unless `interrupt` is set (Restart now),
+/// a turn running under the drain restarts nothing.
 fn apply(
     paths: &Paths,
     platform: &dyn Platform,
     pid: u32,
     build: &BuildId,
     drain: Option<&Path>,
+    interrupt: bool,
     ready: &mut dyn FnMut(),
 ) -> Result<crate::Decision> {
     let _drain = match drain {
         Some(socket) => {
             let held = hold_drain(socket)?;
-            let turns = turns_under_drain(socket)?;
-            ensure!(
-                turns == 0,
-                "{turns} turns run on river-pilot-daemon; the restart waits for them"
-            );
+            if !interrupt {
+                let turns = turns_under_drain(socket)?;
+                ensure!(
+                    turns == 0,
+                    "{turns} turns run on river-pilot-daemon; the restart waits for them"
+                );
+            }
             Some(held)
         }
         None => None,
@@ -372,16 +375,22 @@ fn hold_drain(socket: &Path) -> Result<LocalStream> {
 struct Flags {
     values: Vec<(String, String)>,
     target: Target,
+    interrupt: bool,
 }
 
 impl Flags {
     fn parse(args: &[String]) -> Result<Self> {
         let mut values = Vec::new();
         let mut target = Target::App;
+        let mut interrupt = false;
         let mut args = args.iter();
         while let Some(name) = args.next() {
             if name == "--daemon" {
                 target = Target::Daemon;
+                continue;
+            }
+            if name == "--interrupt" {
+                interrupt = true;
                 continue;
             }
             if !name.starts_with("--") {
@@ -392,7 +401,11 @@ impl Flags {
                 .with_context(|| format!("{name} needs a value"))?;
             values.push((name.clone(), value.clone()));
         }
-        Ok(Self { values, target })
+        Ok(Self {
+            values,
+            target,
+            interrupt,
+        })
     }
 
     fn get(&self, name: &str) -> Option<&str> {
@@ -509,9 +522,15 @@ mod tests {
         );
         for socket in [root.path().join("daemon.sock"), refusing] {
             let mut ready = false;
-            let error = apply(&paths, &System, 1, &build, Some(&socket), &mut || {
-                ready = true
-            })
+            let error = apply(
+                &paths,
+                &System,
+                1,
+                &build,
+                Some(&socket),
+                false,
+                &mut || ready = true,
+            )
             .unwrap_err();
             assert!(!ready, "the window is never told to quit");
             assert!(
@@ -533,9 +552,15 @@ mod tests {
         let socket = root.path().join("daemon.sock");
         let ended = counting(&socket, r#"{"draining":true}"#, 2);
         let mut ready = false;
-        let error = apply(&paths, &System, 1, &build, Some(&socket), &mut || {
-            ready = true
-        })
+        let error = apply(
+            &paths,
+            &System,
+            1,
+            &build,
+            Some(&socket),
+            false,
+            &mut || ready = true,
+        )
         .unwrap_err();
         assert!(!ready, "the window is never told to quit");
         assert!(
@@ -548,6 +573,43 @@ mod tests {
             "the drain is let go"
         );
         assert!(!paths.state().exists(), "the installer state is untouched");
+    }
+
+    /// `--interrupt` (Restart now) still acquires and holds the daemon's drain
+    /// so no new turn starts, without refusing turns already running.
+    #[test]
+    fn apply_with_interrupt_holds_drain_without_waiting_for_running_turns() {
+        let parsed = super::Flags::parse(&[
+            "--pid".to_owned(),
+            "1".to_owned(),
+            "--build".to_owned(),
+            "261124-3f9c2a1e".to_owned(),
+            "--interrupt".to_owned(),
+        ])
+        .expect("parses --interrupt");
+        assert!(parsed.interrupt);
+
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new(root.path().to_owned());
+        let build = BuildId::parse("261124-3f9c2a1e").unwrap();
+        let socket = root.path().join("daemon.sock");
+        let ended = counting(&socket, r#"{"draining":true}"#, 2);
+        let mut ready = false;
+        let error = apply(&paths, &System, 1, &build, Some(&socket), true, &mut || {
+            ready = true
+        })
+        .unwrap_err();
+        assert!(!ready);
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains("turns run on river-pilot-daemon"),
+            "interrupt skips the running-turn gate: {message}"
+        );
+        assert_eq!(
+            ended.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "drain",
+            "the drain was acquired and held until apply unwound"
+        );
     }
 
     /// `supports` answers for what this installer can do and refuses the

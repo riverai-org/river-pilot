@@ -1,4 +1,13 @@
-use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    path::Path,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -55,6 +64,7 @@ struct Session {
     owner: Core,
     hub: String,
     link: Link,
+    requests: Option<Arc<AtomicUsize>>,
 }
 
 impl crate::peers::Session for Session {
@@ -62,6 +72,9 @@ impl crate::peers::Session for Session {
         &self,
         request: Request,
     ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+        if let Some(requests) = &self.requests {
+            requests.fetch_add(1, Ordering::SeqCst);
+        }
         Box::pin(async move {
             if self.link == Link::Hangs {
                 std::future::pending::<()>().await;
@@ -135,6 +148,16 @@ fn hosts(link: Link) -> Result<Hosts> {
 }
 
 fn link_to(hub: &Core, owner: &Core, name: &str, link: Link) -> Result<()> {
+    link_to_counted(hub, owner, name, link, None)
+}
+
+fn link_to_counted(
+    hub: &Core,
+    owner: &Core,
+    name: &str,
+    link: Link,
+    requests: Option<Arc<AtomicUsize>>,
+) -> Result<()> {
     let host = owner.state.store.lock().host.clone();
     let hub_host = hub.state.store.lock().host.clone();
     hub.state.peers.register(Arc::new(Peer::new(
@@ -144,6 +167,7 @@ fn link_to(hub: &Core, owner: &Core, name: &str, link: Link) -> Result<()> {
             owner: owner.clone(),
             hub: hub_host,
             link,
+            requests,
         }),
     )))
 }
@@ -538,5 +562,158 @@ async fn build_plan_records_the_built_revision_and_request_only_when_it_starts()
         Some(request),
         "once delivered, the owner works on the request the plan names"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_hinted_and_streaming_fanout_do_not_wait_for_hanging_sibling_peer() -> Result<()> {
+    let hosts = hosts(Link::Up)?;
+    let slow_root = tempfile::tempdir()?;
+    let slow_vm = core(slow_root.path())?;
+    let slow_requests = Arc::new(AtomicUsize::new(0));
+    link_to_counted(
+        &hosts.hub,
+        &slow_vm,
+        "vm-slow",
+        Link::Hangs,
+        Some(Arc::clone(&slow_requests)),
+    )?;
+
+    let id = hosts.plan["id"].as_str().unwrap();
+    let bound = Duration::from_secs(5);
+
+    // 1. Hinted lookup asks only the owning peer directly (0 requests sent to sibling peer).
+    let started = std::time::Instant::now();
+    let hinted = crate::peer_reads::plan_hinted(&hosts.hub, id, Some(&hosts.thread), bound).await?;
+    assert_eq!(hinted["title"], "Share threads");
+    assert_eq!(
+        slow_requests.load(Ordering::SeqCst),
+        0,
+        "hinted lookup must not contact non-owning sibling peers"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "hinted lookup blocked on hanging sibling peer: {:?}",
+        started.elapsed()
+    );
+
+    // 2. A stale hint pointing to the hanging peer still falls back within the same bound
+    //    and returns the plan from the healthy owning peer.
+    let stale_thread = Uuid::new_v4().to_string();
+    {
+        let mut store = slow_vm.state.store.lock();
+        store.create(
+            &stale_thread,
+            "Stale thread on hanging peer",
+            Workspace {
+                cwd: hosts.cwd.clone(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        let replica = store.thread(&stale_thread)?;
+        hosts.hub.state.store.lock().replica_put_thread(&replica)?;
+    }
+    let started = std::time::Instant::now();
+    let recovered = crate::peer_reads::plan_hinted(
+        &hosts.hub,
+        id,
+        Some(&stale_thread),
+        Duration::from_millis(300),
+    )
+    .await?;
+    assert_eq!(recovered["title"], "Share threads");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "stale hanging hint failed to fall back within bound: {:?}",
+        started.elapsed()
+    );
+
+    // 3. Unhinted fan-out streams responses and returns as soon as the owning peer answers.
+    let started = std::time::Instant::now();
+    let streamed = crate::peer_reads::plan(&hosts.hub, id, bound).await?;
+    assert_eq!(streamed["title"], "Share threads");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "unhinted fan-out blocked on hanging sibling peer: {:?}",
+        started.elapsed()
+    );
+
+    // 3. Exact 36-char UUID lookups (lowercase & uppercase) and prefix lookups respect deleted threads.
+    {
+        let reader = hosts.vm.state.reader.lock();
+        assert_eq!(reader.plans_matching(id)?.len(), 1);
+        assert_eq!(reader.plans_matching(&id.to_ascii_uppercase())?.len(), 1);
+        assert_eq!(reader.plans_matching(&id[..8])?.len(), 1);
+        assert!(
+            reader
+                .plans_matching(&Uuid::new_v4().to_string())?
+                .is_empty()
+        );
+    }
+    {
+        let mut store = hosts.vm.state.store.lock();
+        store.patch(json!({"id": hosts.thread, "placement": "retired"}))?;
+        store.delete_thread(&hosts.thread)?;
+    }
+    {
+        let reader = hosts.vm.state.reader.lock();
+        assert!(reader.plan(id)?.is_null());
+        assert!(reader.plans_matching(id)?.is_empty());
+        assert!(reader.plans_matching(&id.to_ascii_uppercase())?.is_empty());
+        assert!(reader.plans_matching(&id[..8])?.is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plan_hinted_preserves_unlinked_host_error_when_sole_linked_hint_misses() -> Result<()> {
+    let hosts = hosts(Link::Up)?;
+    // Add a replica owned by an unlinked host while `vm-ada` is the only linked peer.
+    let unlinked_root = tempfile::tempdir()?;
+    let unlinked_vm = core(unlinked_root.path())?;
+    let unlinked_thread = Uuid::new_v4().to_string();
+    let unlinked_plan = {
+        let mut store = unlinked_vm.state.store.lock();
+        store.create(
+            &unlinked_thread,
+            "Unlinked owner thread",
+            Workspace {
+                cwd: hosts.cwd.clone(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        let plan = store.create_plan(
+            &unlinked_thread,
+            json!({"name": "Unlinked plan", "overview": "Unlinked host", "plan": "# Hidden"}),
+        )?;
+        let replica = store.thread(&unlinked_thread)?;
+        hosts.hub.state.store.lock().replica_put_thread(&replica)?;
+        plan
+    };
+
+    // Stale hint points to the sole linked peer `vm-ada`, which misses; must report
+    // the unlinked host error instead of returning `null` (not found).
+    let unlinked_id = unlinked_plan["id"].as_str().unwrap();
+    let error = crate::peer_reads::plan_hinted(
+        &hosts.hub,
+        unlinked_id,
+        Some(&hosts.thread),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect_err("sole linked peer miss with an unlinked host must report unreachable");
+    let message = format!("{error:#}");
+    assert!(message.starts_with(crate::link::LINK_ERROR), "{message}");
+    assert!(message.contains("not linked to this daemon"), "{message}");
     Ok(())
 }

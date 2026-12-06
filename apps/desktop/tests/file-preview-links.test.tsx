@@ -356,6 +356,69 @@ it('handles plan, brief, artifact, warp, and app-scheme links consistently in Fi
   expect(openUrl).not.toHaveBeenCalled();
 });
 
+it('opens encoded Windows drive and home links from FileEditor rendered Markdown preview without prepending the document directory', async () => {
+  const { default: FileEditor } = await import('../src/FileEditor');
+  const { FileThread, ThreadDirectory, ThreadTitles } = await import('../src/hooks');
+
+  const docPath = String.raw`C:\repo\README.md`;
+  const md = [
+    String.raw`Absolute: [shot](C:\images\shot.png)`,
+    String.raw`Home: [home](~\notes.md)`,
+    String.raw`Relative: [rel](sub\doc.md)`,
+  ].join('\n\n');
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'watch_document' || command === 'read_document') {
+      const path = (args as { path: string }).path;
+      if (path === docPath) return { path, content: md, hash: `hash:${path}` };
+      throw new Error(`Missing test file: ${path}`);
+    }
+    if (command === 'classify_path') {
+      const path = (args as { path: string }).path;
+      return { path, kind: 'file' };
+    }
+    if (command === 'unwatch_document') return undefined;
+    return undefined;
+  });
+
+  const openDocument = vi.fn();
+  const commands = createRef<EditorCommands>();
+
+  await act(async () => {
+    root.render(
+      <ThreadTitles value={{}}>
+        <ThreadDirectory value={[]}>
+          <FileThread value="win-thread">
+            <FileEditor
+              path={docPath}
+              cwd={String.raw`C:\repo`}
+              host={null}
+              active={true}
+              dirtyChanged={vi.fn()}
+              commands={commands}
+              renamed={vi.fn()}
+              viewActions={null}
+              openDocument={openDocument}
+            />
+          </FileThread>
+        </ThreadDirectory>
+      </ThreadTitles>,
+    );
+  });
+
+  await vi.waitFor(() => {
+    expect(container.querySelectorAll('a.file-reference')).toHaveLength(3);
+  });
+
+  const links = [...container.querySelectorAll<HTMLAnchorElement>('a.file-reference')];
+  await act(async () => links[0].click());
+  await act(async () => links[1].click());
+  await act(async () => links[2].click());
+
+  expect(openDocument).toHaveBeenNthCalledWith(1, 'C:%5Cimages%5Cshot.png');
+  expect(openDocument).toHaveBeenNthCalledWith(2, '~%5Cnotes.md');
+  expect(openDocument).toHaveBeenNthCalledWith(3, String.raw`C:\repo\sub%5Cdoc.md`);
+});
+
 it('resolves plan and brief links on demand in FileEditor live preview mode when the plan index is cold', async () => {
   const { default: FileEditor } = await import('../src/FileEditor');
   const { FileThread, OpenThread } = await import('../src/hooks');

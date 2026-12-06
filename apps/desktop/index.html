@@ -61,8 +61,10 @@
           margin: 0;
         }
         .startup-shell {
+          position: relative;
           display: grid;
           place-content: center;
+          justify-items: center;
           min-height: 100vh;
           padding: 32px;
           box-sizing: border-box;
@@ -78,6 +80,38 @@
             'Liberation Sans',
             sans-serif;
           text-align: center;
+        }
+        .startup-close {
+          position: fixed;
+          top: 6px;
+          right: 6px;
+          width: 34px;
+          height: 28px;
+          border: 0;
+          border-radius: 4px;
+          background: transparent;
+          color: inherit;
+          font-size: 18px;
+          line-height: 1;
+          cursor: default;
+        }
+        .startup-close:hover {
+          background: #e5484d;
+          color: #fff;
+        }
+        .startup-actions {
+          display: flex;
+          gap: 8px;
+          margin-top: 12px;
+        }
+        .startup-actions button {
+          padding: 6px 14px;
+          border: 1px solid currentColor;
+          border-radius: 6px;
+          background: transparent;
+          color: inherit;
+          font: inherit;
+          cursor: pointer;
         }
         .startup-shell strong {
           font-size: 20px;
@@ -102,7 +136,7 @@
   </head>
   <body>
     <div id="root">
-      <div class="startup-shell">
+      <div class="startup-shell" data-tauri-drag-region="deep">
         <strong>River Pilot</strong>
         <p id="startup-message" role="status">Opening saved threads…</p>
       </div>

@@ -360,7 +360,9 @@ it('hands focus to Update client when a newer build ends the restart Cancel belo
   indicator.focus();
   await act(async () => indicator.click());
   expect(document.activeElement).toBe(button('Cancel restart'));
-  await act(async () => handlers.get('river-pilot-update')!({ payload: staged('261104-cccccccc') }));
+  await act(async () =>
+    handlers.get('river-pilot-update')!({ payload: staged('261104-cccccccc') }),
+  );
   await act(async () => vi.advanceTimersByTime(POLL_MS));
   expect(text()).toBe('Update client');
   expect(button('Update client')?.disabled).toBe(false);
@@ -410,7 +412,9 @@ it('leaves focus on the body, where the user moved it, when a later status arriv
   // The user clicks empty space: focus goes to the body.
   await act(async () => button('Update client')!.blur());
   expect(document.activeElement).toBe(document.body);
-  await act(async () => handlers.get('river-pilot-update')!({ payload: staged('261103-bbbbbbbb') }));
+  await act(async () =>
+    handlers.get('river-pilot-update')!({ payload: staged('261103-bbbbbbbb') }),
+  );
   expect(text()).toBe('Update client');
   expect(document.activeElement).toBe(document.body);
 });
@@ -427,7 +431,9 @@ it('takes no focus for an update that arrives after the control had nothing to s
   await act(async () => handlers.get('river-pilot-update')!({ payload: current }));
   expect(state()).toBe('none');
   expect(document.activeElement).toBe(document.body);
-  await act(async () => handlers.get('river-pilot-update')!({ payload: staged('261104-cccccccc') }));
+  await act(async () =>
+    handlers.get('river-pilot-update')!({ payload: staged('261104-cccccccc') }),
+  );
   expect(text()).toBe('Update client');
   expect(document.activeElement).toBe(document.body);
 });
@@ -467,7 +473,9 @@ it('ends the handoff when the control empties while the update dialog holds focu
   expect(dialog()!.contains(document.activeElement)).toBe(true);
   await act(async () => handlers.get('river-pilot-update')!({ payload: current }));
   expect(state()).toBe('none');
-  await act(async () => handlers.get('river-pilot-update')!({ payload: staged('261104-cccccccc') }));
+  await act(async () =>
+    handlers.get('river-pilot-update')!({ payload: staged('261104-cccccccc') }),
+  );
   await act(async () => updates.dismiss());
   expect(dialog()).toBeNull();
   expect(text()).toBe('Update client');
@@ -559,6 +567,53 @@ describe('draining', () => {
     expect(calls('install_update')).toEqual([]);
     expect(dialog()).toBeNull();
   });
+
+  it('Restart now enters saving, awaits the drain, and applies with interrupt while holding the drain', async () => {
+    const drain = deferred<number>();
+    const saved = deferred<void>();
+    drains = [drain.promise];
+    vi.mocked(flushDrafts).mockReturnValueOnce(saved.promise);
+    await click('Update client');
+    const id = sequenceId();
+    expect(state()).toBe('draining');
+    expect(button('Restart now')).toBeDefined();
+    await click('Restart now');
+    expect(state()).toBe('restarting');
+    expect(text()).toBe('Saving work…');
+    expect(dialog()?.textContent).toContain('Saving work');
+    await act(async () => saved.resolve());
+    await settle();
+    // Still waiting for `restart_drain` so `install_update` takes the held drain.
+    expect(calls('install_update')).toEqual([]);
+    await act(async () => drain.resolve(3));
+    await settle();
+    expect(calls('restart_turns')).toEqual([]);
+    expect(released()).toEqual([]);
+    expect(calls('install_update')).toEqual([
+      ['install_update', { ...BUILD, sequence: id, interrupt: true }],
+    ]);
+    expect(text()).toBe('Restarting…');
+  });
+
+  it('Cancel during saving after Restart now in draining still releases the drain once it arrives', async () => {
+    const drain = deferred<number>();
+    const saved = deferred<void>();
+    drains = [drain.promise];
+    vi.mocked(flushDrafts).mockReturnValueOnce(saved.promise);
+    await click('Update client');
+    const id = sequenceId();
+    await click('Restart now');
+    await click('Cancel restart', dialog());
+    expect(text()).toBe('Update client');
+    vi.mocked(invoke).mockClear();
+    await act(async () => {
+      saved.resolve();
+      drain.resolve(2);
+    });
+    await settle();
+    expect(released()).toEqual([id]);
+    expect(calls('install_update')).toEqual([]);
+  });
 });
 
 describe('waiting', () => {
@@ -623,7 +678,9 @@ describe('waiting', () => {
     vi.useFakeTimers();
     await act(async () => button('Update client')!.click());
     await act(async () => vi.advanceTimersByTime(POLL_MS));
-    expect(alert()).toBe('Restart failed: river-pilot-daemon stopped holding new turns; restart again');
+    expect(alert()).toBe(
+      'Restart failed: river-pilot-daemon stopped holding new turns; restart again',
+    );
     expect(released()).toEqual([sequenceId()]);
     expect(flushDrafts).not.toHaveBeenCalled();
     expect(calls('install_update')).toEqual([]);
@@ -632,7 +689,9 @@ describe('waiting', () => {
   it('a newer staged build leaves the wait; it needs its own click', async () => {
     vi.useFakeTimers();
     await act(async () => button('Update client')!.click());
-    await act(async () => handlers.get('river-pilot-update')!({ payload: staged('261104-cccccccc') }));
+    await act(async () =>
+      handlers.get('river-pilot-update')!({ payload: staged('261104-cccccccc') }),
+    );
     await act(async () => vi.advanceTimersByTime(POLL_MS * 3));
     expect(released()).toEqual([sequenceId()]);
     expect(text()).toBe('Update client');
@@ -640,6 +699,144 @@ describe('waiting', () => {
       '261104-cccccccc',
     );
     expect(calls('install_update')).toEqual([]);
+  });
+
+  it('Restart now skips waiting → saving → applying, interrupts turns, and keeps the drain held', async () => {
+    const saved = deferred<void>();
+    const applied = deferred<null>();
+    vi.mocked(flushDrafts).mockReturnValueOnce(saved.promise);
+    installs = [applied.promise];
+    vi.useFakeTimers();
+    await act(async () => button('Update client')!.click());
+    const id = sequenceId();
+    expect(state()).toBe('waiting');
+    expect(button('Restart now')).toBeDefined();
+
+    await act(async () => button('Restart now')!.click());
+    expect(state()).toBe('restarting');
+    expect(text()).toBe('Saving work…');
+    expect(dialog()?.textContent).toContain('Saving work');
+    expect(flushDrafts).toHaveBeenCalledOnce();
+    expect(calls('install_update')).toEqual([]);
+    expect(released()).toEqual([]);
+
+    // Poll timer was cleared when skipping the wait.
+    await act(async () => vi.advanceTimersByTime(POLL_MS * 3));
+    expect(calls('restart_turns')).toEqual([]);
+
+    await act(async () => saved.resolve());
+    expect(text()).toBe('Restarting…');
+    expect(released()).toEqual([]);
+    expect(calls('install_update')).toEqual([
+      ['install_update', { ...BUILD, sequence: id, interrupt: true }],
+    ]);
+  });
+
+  it('ignores a late poll reply or error after Restart now skips the wait', async () => {
+    const poll = deferred<number>();
+    const saved = deferred<void>();
+    const applied = deferred<null>();
+    counts = [poll.promise];
+    installs = [applied.promise];
+    vi.mocked(flushDrafts).mockReturnValueOnce(saved.promise);
+    vi.useFakeTimers();
+
+    await act(async () => button('Update client')!.click());
+    const id = sequenceId();
+    await act(async () => vi.advanceTimersByTime(POLL_MS));
+    expect(calls('restart_turns')).toEqual([['restart_turns', { id }]]);
+
+    // User clicks Restart now while `restart_turns` is still in flight.
+    await act(async () => button('Restart now')!.click());
+    expect(text()).toBe('Saving work…');
+
+    // Late poll reply reporting 2 turns still running does not pull the sequence back to waiting.
+    await act(async () => poll.resolve(2));
+    expect(state()).toBe('restarting');
+    expect(text()).toBe('Saving work…');
+    await act(async () => vi.advanceTimersByTime(POLL_MS * 2));
+    expect(calls('restart_turns')).toHaveLength(1);
+
+    await act(async () => saved.resolve());
+    expect(text()).toBe('Restarting…');
+    expect(flushDrafts).toHaveBeenCalledOnce();
+    expect(calls('install_update')).toEqual([
+      ['install_update', { ...BUILD, sequence: id, interrupt: true }],
+    ]);
+    expect(released()).toEqual([]);
+  });
+
+  it('waits out an in-flight poll before applying on Restart now, ignoring 0-turn replies and failing closed if the poll lost the drain', async () => {
+    // 1. Drafts finish saving while `restart_turns` is still in flight: `applying` waits for the
+    //    poll to settle so `install_update` never races `restart_turns` on the host's held drain,
+    //    and a 0-turn reply does not double-save or double-install.
+    const zeroPoll = deferred<number>();
+    const saved = deferred<void>();
+    const applied = deferred<null>();
+    drains = [2];
+    counts = [zeroPoll.promise];
+    installs = [applied.promise];
+    vi.mocked(flushDrafts).mockReset().mockReturnValueOnce(saved.promise);
+    vi.useFakeTimers();
+
+    await act(async () => button('Update client')!.click());
+    const id = sequenceId();
+    await act(async () => vi.advanceTimersByTime(POLL_MS));
+    await act(async () => button('Restart now')!.click());
+    await act(async () => saved.resolve());
+    // Still in `saving` until the in-flight `restart_turns` settles.
+    expect(text()).toBe('Saving work…');
+    expect(calls('install_update')).toEqual([]);
+
+    await act(async () => zeroPoll.resolve(0));
+    expect(flushDrafts).toHaveBeenCalledOnce();
+    expect(text()).toBe('Restarting…');
+    expect(calls('install_update')).toEqual([
+      ['install_update', { ...BUILD, sequence: id, interrupt: true }],
+    ]);
+
+    await act(async () => applied.reject(new Error('reset')));
+    await act(async () => button('Dismiss restart failure')!.click());
+    vi.mocked(invoke).mockClear();
+
+    // 2. Even after drafts finish saving, if the in-flight `restart_turns` rejects (meaning the
+    //    host dropped its drain), `saving` aborts before `install_update` is ever called.
+    const failedPoll = deferred<number>();
+    const fastSave = deferred<void>();
+    drains = [2];
+    counts = [failedPoll.promise];
+    vi.mocked(flushDrafts).mockReset().mockReturnValueOnce(fastSave.promise);
+
+    await act(async () => button('Update client')!.click());
+    const failedId = sequenceId();
+    await act(async () => vi.advanceTimersByTime(POLL_MS));
+    await act(async () => button('Restart now')!.click());
+    await act(async () => fastSave.resolve());
+    expect(text()).toBe('Saving work…');
+    expect(calls('install_update')).toEqual([]);
+
+    await act(async () =>
+      failedPoll.reject(new Error('river-pilot-daemon stopped holding new turns')),
+    );
+    expect(dialog()).toBeNull();
+    expect(state()).toBe('restart-failed');
+    expect(alert()).toBe('Restart failed: river-pilot-daemon stopped holding new turns');
+    expect(released()).toEqual([failedId]);
+    expect(calls('install_update')).toEqual([]);
+  });
+
+  it('hands keyboard focus from Restart now through saving to Retry when applying fails', async () => {
+    const applied = deferred<null>();
+    installs = [applied.promise];
+    vi.useFakeTimers();
+    await act(async () => button('Update client')!.click());
+    const restartNow = button('Restart now')!;
+    restartNow.focus();
+    await act(async () => restartNow.click());
+    expect(text()).toBe('Restarting…');
+    expect(document.activeElement).toBe(control());
+    await act(async () => applied.reject(new Error('apply failed')));
+    expect(document.activeElement).toBe(button('Retry'));
   });
 });
 
@@ -1170,7 +1367,9 @@ describe('status bar update channel agreement', () => {
       'Update channel: Main · Installed build: 261204-3289ca67 (Release). Open update settings.',
     );
     await act(async () => channelButton().click());
-    const select = dialog()!.querySelector<HTMLSelectElement>('select[aria-label="Update channel"]')!;
+    const select = dialog()!.querySelector<HTMLSelectElement>(
+      'select[aria-label="Update channel"]',
+    )!;
     expect(select.value).toBe('main');
   });
 
@@ -1193,7 +1392,9 @@ describe('status bar update channel agreement', () => {
     );
 
     await act(async () => channelButton().click());
-    const select = dialog()!.querySelector<HTMLSelectElement>('select[aria-label="Update channel"]')!;
+    const select = dialog()!.querySelector<HTMLSelectElement>(
+      'select[aria-label="Update channel"]',
+    )!;
     expect(select.value).toBe('release');
 
     // A failed save leaves both dialog and status bar on the persisted channel.

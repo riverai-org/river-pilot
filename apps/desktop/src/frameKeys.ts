@@ -1,4 +1,6 @@
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { hasCustomHeader, isWindows } from './keys';
 import { report } from './report';
 
 /**
@@ -19,6 +21,12 @@ export type FrameKey = {
   shiftKey: boolean;
   altKey: boolean;
   repeat: boolean;
+  /**
+   * True on Windows when WebView2's `AcceleratorKeyPressed` consumed the native
+   * event (`SetHandled(true)`) so browser defaults like `Ctrl+R` reload never
+   * fire; `deliverFrameKey` then dispatches the event once even outside preview iframes.
+   */
+  handled?: boolean;
 };
 
 /** What each mounted preview frame does with a key pressed in it. */
@@ -42,36 +50,83 @@ export function onFrameKey(frame: HTMLIFrameElement, take: (event: KeyboardEvent
  * anywhere else reached the window's own listeners already, so it is left
  * to them. Returns whether a frame took it.
  */
-export function deliverFrameKey(key: FrameKey): boolean {
+export function deliverFrameKey(
+  key: FrameKey,
+  shouldForward?: (event: KeyboardEvent) => boolean,
+): boolean {
+  const event = new KeyboardEvent('keydown', {
+    key: key.key,
+    code: key.code,
+    metaKey: key.metaKey,
+    ctrlKey: key.ctrlKey,
+    shiftKey: key.shiftKey,
+    altKey: key.altKey,
+    repeat: key.repeat,
+    bubbles: true,
+    cancelable: true,
+  });
   // The window's own document names the frame its active element while the
   // keyboard is in it.
   const frame = document.activeElement;
   const take = frame instanceof HTMLIFrameElement && frames.get(frame);
-  if (!take) return false;
-  take(
-    new KeyboardEvent('keydown', {
-      key: key.key,
-      code: key.code,
-      metaKey: key.metaKey,
-      ctrlKey: key.ctrlKey,
-      shiftKey: key.shiftKey,
-      altKey: key.altKey,
-      repeat: key.repeat,
-      cancelable: true,
-    }),
-  );
-  return true;
+  if (take) {
+    take(event);
+    // On Linux and Windows there is no native OS menu bar to intercept accelerators while
+    // an HTML preview iframe has focus, so displaced menu shortcuts route to window.
+    if (!event.defaultPrevented && hasCustomHeader() && (key.handled || shouldForward?.(event))) {
+      window.dispatchEvent(event);
+    }
+    return true;
+  }
+  // On Windows, a displaced menu chord intercepted with `SetHandled(true)` did not
+  // reach DOM listeners natively; dispatch it once on the focused non-iframe element
+  // (or directly on `window` when focus is inside an unregistered iframe or detached)
+  // so top-level handlers always receive it without double-firing.
+  if (key.handled) {
+    const target =
+      frame instanceof Element && frame.isConnected && !(frame instanceof HTMLIFrameElement)
+        ? frame
+        : window;
+    target.dispatchEvent(event);
+    return true;
+  }
+  return false;
 }
 
 /** Hands each key the host hears to the preview frame the keyboard is in, until the returned function stops it. */
-export function attachFrameKeys(): () => void {
+export function attachFrameKeys(shouldForward?: (event: KeyboardEvent) => boolean): () => void {
+  let active = true;
+  let notifiedReady = false;
+  const windows = isWindows();
   const stop = Promise.resolve()
-    .then(() => listen<FrameKey>(FRAME_PRESS_EVENT, ({ payload }) => deliverFrameKey(payload)))
+    .then(() =>
+      listen<FrameKey>(FRAME_PRESS_EVENT, ({ payload }) => deliverFrameKey(payload, shouldForward)),
+    )
+    .then((unlisten) => {
+      if (!active) {
+        unlisten();
+        return undefined;
+      }
+      if (windows) {
+        notifiedReady = true;
+        void invoke('set_frame_keys_ready', { ready: true }).catch((error: unknown) => {
+          void report(error);
+        });
+      }
+      return unlisten;
+    })
     .catch((error: unknown) => {
       void report(error);
       return undefined;
     });
   return () => {
+    active = false;
+    if (notifiedReady) {
+      notifiedReady = false;
+      void invoke('set_frame_keys_ready', { ready: false }).catch((error: unknown) => {
+        void report(error);
+      });
+    }
     void stop
       .then((unlisten) => unlisten?.())
       .catch((error: unknown) => {

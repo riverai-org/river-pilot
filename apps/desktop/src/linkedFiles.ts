@@ -8,37 +8,18 @@
  */
 
 import { invoke } from '@tauri-apps/api/core';
-import { isPicture } from './attachmentPreviews';
+import { isPicture, mediaTypeOf } from './attachmentPreviews';
 import type { LinkedContent } from './attachmentReferences';
 import { saveAttachment } from './attachments';
 import { fileHost, fileHosts } from './hosts';
 import type { Attachment, Thread } from './types';
 
+export { mediaTypeOf };
+
 /** A linked file found for a message, with its picture when one was read. */
 export interface LinkedFile {
   file: Attachment;
   preview?: string;
-}
-
-const TYPES: Record<string, string> = {
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-  svg: 'image/svg+xml',
-  pdf: 'application/pdf',
-  json: 'application/json',
-  csv: 'text/csv',
-  txt: 'text/plain',
-  md: 'text/markdown',
-  log: 'text/plain',
-};
-
-/** The media type a saved file's extension says it holds. */
-export function mediaTypeOf(path: string): string {
-  const extension = /\.([^./]+)$/.exec(path)?.[1].toLowerCase();
-  return (extension && TYPES[extension]) || 'application/octet-stream';
 }
 
 const finding = new Map<string, Promise<LinkedFile>>();

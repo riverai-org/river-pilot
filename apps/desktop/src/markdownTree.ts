@@ -7,6 +7,8 @@ import { mathPlugins } from './mathPlugins';
 import { remarkLocalTimes } from './localTimes';
 import { remarkPlanIds } from './planIds';
 import { remarkWebLinks } from './remarkWebLinks';
+import { remarkWindowsPaths } from './remarkWindowsPaths';
+import { WINDOWS_DRIVE_PATH } from './fileReference';
 import { getUrlScheme } from './extensions';
 import remarkRehype from 'remark-rehype';
 import { visit } from 'unist-util-visit';
@@ -14,6 +16,7 @@ import { visit } from 'unist-util-visit';
 const processor = unified()
   .use(remarkParse)
   .use(remarkGfm)
+  .use(remarkWindowsPaths)
   .use(remarkWebLinks)
   .use(remarkTaskInProgress)
   .use(remarkNextTask)
@@ -70,6 +73,7 @@ export function markdownUrl(url: string, key: string): string {
   if (ALLOWED_SCHEMES.test(trimmed)) return trimmed;
   if (key === 'src' && DATA_IMAGE.test(trimmed)) return trimmed;
   if (BLOCKED_SCHEMES.test(trimmed)) return '';
+  if (WINDOWS_DRIVE_PATH.test(trimmed)) return trimmed;
   if (SCHEME_PREFIX.test(trimmed)) {
     return ROOT_FILE_LINE.test(trimmed) ? trimmed : '';
   }

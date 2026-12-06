@@ -1189,16 +1189,17 @@ pub async fn release_restart(app: &AppHandle, id: Option<u64>) {
 }
 
 /// Restarts into the reviewed build. With `sequence`, the applying step of
-/// the window's restart sequence: it takes that sequence's drain, counts
-/// the turns under it once more, and applies only with none, through an
-/// installer that drains the daemon itself before the window quits and
-/// counts again (`apply`). Without (the update dialog's Restart), running
-/// turns are interrupted, as the dialog says.
+/// the window's restart sequence: it takes that sequence's drain and passes
+/// it to an installer that holds its own drain before the window quits
+/// (`apply`), counting the turns under it unless `interrupt` (Restart now)
+/// skipped the wait. Without `sequence` (the update dialog's Restart),
+/// running turns are interrupted, as the dialog says.
 pub async fn install(
     app: &AppHandle,
     reviewed_build: &str,
     reviewed_channel: Channel,
     sequence: Option<u64>,
+    interrupt: bool,
 ) -> Result<InstallOutcome> {
     ensure_enabled(app)?;
     let updates = app.state::<Updates>();
@@ -1229,7 +1230,7 @@ pub async fn install(
     };
     let mut drain = drain;
     ensure_reviewed(app, reviewed_build, reviewed_channel)?;
-    if let Some(drain) = drain.as_mut() {
+    if !interrupt && let Some(drain) = drain.as_mut() {
         let turns = drain.count().await?;
         ensure!(
             turns == 0,
@@ -1241,6 +1242,7 @@ pub async fn install(
     let result = apply(
         reviewed_build,
         drain.as_ref().map(|drain| drain.socket.as_path()),
+        interrupt,
     )
     .await;
     if let Err(error) = result {
@@ -1266,8 +1268,9 @@ pub async fn install(
 /// and returns once it has taken over. With `drain`, the daemon's control
 /// socket, the installer drains the daemon before it takes over, or fails
 /// without taking over, and holds that drain until the daemon restarts or
-/// it finishes.
-async fn apply(build: &str, drain: Option<&Path>) -> Result<()> {
+/// it finishes; `interrupt` skips its running-turn count while keeping the
+/// drain held.
+async fn apply(build: &str, drain: Option<&Path>, interrupt: bool) -> Result<()> {
     let paths = Paths::from_env()?;
     #[cfg(windows)]
     river_pilot_installer::ipc::UserOnlySecurity::for_private_path()?
@@ -1288,6 +1291,9 @@ async fn apply(build: &str, drain: Option<&Path>) -> Result<()> {
     ]);
     if let Some(socket) = drain {
         command.arg("--drain").arg(socket);
+    }
+    if interrupt {
+        command.arg("--interrupt");
     }
     command
         .stdin(Stdio::null())

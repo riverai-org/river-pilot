@@ -10,6 +10,8 @@ import { openExternalUrl } from './openLink';
 import { report } from './report';
 import { showToast } from './Toast';
 import {
+  isLocalAbsolutePath,
+  isWindowsAbsolutePath,
   OPEN_FILE_FINDER,
   OPEN_WORKSPACE_BROWSER,
   supportsInternalBrowser,
@@ -138,13 +140,16 @@ export function openLinkOtherCopy(open: () => void) {
 
 /** Resolves a local file path (including unresolved `~/` home paths) for OS reveal actions. */
 export async function resolveLocalRevealPath(path: string, cwd: string): Promise<string> {
-  if (path.startsWith('/')) return path;
+  if (isLocalAbsolutePath(path)) return path;
   if (path === '~' || path.startsWith('~/')) {
     const rawHome = hostsSnapshot().self.home;
     if (rawHome) {
-      const trimmed = rawHome.replace(/\/+$/, '');
-      if (path === '~') return trimmed || '/';
-      return `${trimmed}/${path.slice(2)}`;
+      const win = isWindowsAbsolutePath(rawHome);
+      const sep = win ? '\\' : '/';
+      const trimmed = rawHome.replace(win ? /[\\/]+$/ : /\/+$/, '');
+      if (path === '~') return trimmed || sep;
+      const rel = win ? path.slice(2).replace(/\//g, '\\') : path.slice(2);
+      return `${trimmed}${sep}${rel}`;
     }
     const info = await invoke<{ path: string; kind: string }>('classify_path', {
       path,
@@ -153,8 +158,12 @@ export async function resolveLocalRevealPath(path: string, cwd: string): Promise
     if (info.kind === 'missing') throw new Error(`File not found: ${info.path}`);
     return info.path;
   }
-  if (cwd.startsWith('/')) {
-    return `${cwd.replace(/\/+$/, '')}/${path.replace(/^\.\//, '')}`;
+  if (isLocalAbsolutePath(cwd)) {
+    const win = isWindowsAbsolutePath(cwd);
+    const sep = win ? '\\' : '/';
+    const clean = path.replace(win ? /^\.[\\/]/ : /^\.\//, '');
+    const directory = cwd.replace(win ? /[\\/]+$/ : /\/+$/, '');
+    return `${directory}${sep}${win ? clean.replace(/\//g, '\\') : clean}`;
   }
   throw new Error(`Cannot resolve local path: ${path}`);
 }

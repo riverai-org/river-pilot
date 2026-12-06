@@ -656,7 +656,7 @@ export const scenes = {
     destination: 'inbox',
   }),
   update: scene(
-    "A build staged while two turns run: the status bar's Update client. Clicking it waits for the turns, with × to cancel.",
+    "A build staged while two turns run: the status bar's Update client. Clicking it waits for the turns, with Restart now and × to cancel.",
     {
       ...withThreads([{}, {}, { status: 'running' }, { status: 'running' }]),
       selected: finishedFix,
@@ -666,6 +666,7 @@ export const scenes = {
         restart_drain: 2,
         restart_turns: 2,
         release_restart: null,
+        install_update: null,
       },
     },
   ),
@@ -849,7 +850,11 @@ export const scenes = {
             ...snapshot.config.providers,
           ],
           signIns: {
-            example: { name: 'Example', issuer: 'https://auth.example.com', clientId: 'river-pilot' },
+            example: {
+              name: 'Example',
+              issuer: 'https://auth.example.com',
+              clientId: 'river-pilot',
+            },
           },
         },
       },
@@ -1167,7 +1172,11 @@ export const scenes = {
             ...snapshot.config.providers,
           ],
           signIns: {
-            example: { name: 'Example', issuer: 'https://auth.example.com', clientId: 'river-pilot' },
+            example: {
+              name: 'Example',
+              issuer: 'https://auth.example.com',
+              clientId: 'river-pilot',
+            },
           },
         },
       },

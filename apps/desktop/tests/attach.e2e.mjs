@@ -96,7 +96,11 @@ describe('attached to a local river-pilot-daemon', () => {
     await invoke('workflow', {
       threadId: id,
       operation: 'create',
-      input: { title: 'Attached thread', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE, model: 'gpt-5.5' },
+      input: {
+        title: 'Attached thread',
+        cwd: process.env.RIVER_PILOT_TEST_WORKSPACE,
+        model: 'gpt-5.5',
+      },
     });
     await $(`[data-thread="${id}"]`).waitForDisplayed();
     await $(`[data-thread="${id}"] .thread-select`).click();
@@ -195,7 +199,48 @@ describe('attached to a local river-pilot-daemon', () => {
     assert.ok((await $$('.message.user')).length >= 2, 'the transcript is still rendered');
   });
 
-  it('shows only the chip while the daemon is away and resumes when it returns', async () => {
+  it('shows only the chip while the daemon is away, reconciles a mid-turn restart, and re-enables Send before bulk history loads', async () => {
+    const midTurnId = randomUUID();
+    const coldIdleId = randomUUID();
+    await invoke('workflow', {
+      threadId: coldIdleId,
+      operation: 'create',
+      input: {
+        title: 'Advisor after restart',
+        cwd: process.env.RIVER_PILOT_TEST_WORKSPACE,
+        model: 'gpt-5.5',
+      },
+    });
+    await invoke('act', {
+      action: { action: 'send', id: coldIdleId, prompt: 'bad wifi fixture turns-1' },
+    });
+    await browser.waitUntil(
+      async () =>
+        (await invoke('snapshot')).threads.find((t) => t.id === coldIdleId)?.status === 'idle',
+      { timeout: 30_000, timeoutMsg: 'cold idle thread never finished initial turn' },
+    );
+
+    await invoke('workflow', {
+      threadId: midTurnId,
+      operation: 'create',
+      input: {
+        title: 'Mid-turn restart',
+        cwd: process.env.RIVER_PILOT_TEST_WORKSPACE,
+        model: 'gpt-5.5',
+      },
+    });
+    await $(`[data-thread="${midTurnId}"] .thread-select`).click();
+    await send('trace activity fixture');
+    const gate = new globalThis.URL(
+      '/test/gates/trace-activity',
+      process.env.RIVER_PILOT_TEST_MODEL_URL,
+    );
+    await browser.waitUntil(async () => (await (await fetch(gate)).json()).waiting === true, {
+      timeout: 15_000,
+      timeoutMsg: 'mid-turn fixture never reached gate',
+    });
+    await $('button[aria-label="Stop"]').waitForDisplayed();
+
     const pid = Number(process.env.RIVER_PILOT_TEST_DAEMON_PID);
     assert.ok(pid > 0, 'the scenario runner starts the daemon');
     process.kill(pid, 'SIGTERM');
@@ -221,13 +266,44 @@ describe('attached to a local river-pilot-daemon', () => {
       });
       await stopMutationWatch();
       assert.equal(await $('.session-restore').isExisting(), false);
-      await $(`[data-thread="${id}"]`).waitForDisplayed({
-        timeoutMsg: 'the thread list did not survive the reconnect',
-      });
-      await browser.waitUntil(async () => (await $$('.message.user')).length > 0, {
-        timeoutMsg: 'the transcript did not survive the reconnect',
-      });
-      await send('still here?');
+
+      // Release the resumed turn on the restarted daemon so it settles to `idle`.
+      await browser.waitUntil(
+        async () => {
+          const snap = await invoke('snapshot');
+          const status = snap.threads.find((t) => t.id === midTurnId)?.status;
+          if (status === 'idle') return true;
+          await fetch(gate, { method: 'POST' });
+          return false;
+        },
+        { timeout: 30_000, timeoutMsg: 'restarted daemon never settled mid-turn thread to idle' },
+      );
+      await $('button[aria-label="Stop"]').waitForExist({ reverse: true, timeout: 15_000 });
+      await send('still here after mid-turn restart?');
+
+      // Switch to an uncached idle thread (`Advisor after restart`) while bulk data is held:
+      // Send must be enabled immediately from the daemon's turn state, never gated on `history.loaded`.
+      await writeFile(join(control, 'stall-data'), '');
+      try {
+        await $(`[data-thread="${coldIdleId}"] .thread-select`).click();
+        await browser.waitUntil(
+          async () => (await $('.messages').getAttribute('data-history-loaded')) === 'false',
+          { timeout: 10_000 },
+        );
+        await message().setValue('send immediately after restart');
+        assert.equal(
+          await $('button[aria-label="Send"]').isEnabled(),
+          true,
+          'Send must re-enable immediately after daemon restart even while bulk history is held',
+        );
+        await $('button[aria-label="Send"]').click();
+        await browser.waitUntil(async () => (await message().getValue()) === '', {
+          timeout: 10_000,
+          timeoutMsg: 'composer did not clear after sending with bulk data held',
+        });
+      } finally {
+        await rm(join(control, 'stall-data'), { force: true });
+      }
     } finally {
       daemon.kill('SIGTERM');
     }

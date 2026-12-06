@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { open } from '@tauri-apps/plugin-dialog';
+import { openFileDialog } from './fileDialog';
 import { workflow } from './api';
 import { useAfterConfirmed } from './afterConfirmed';
 import { actionFailure } from './provisional';
@@ -45,7 +45,7 @@ export function ChangeWorkspace({ thread, close }: { thread: Thread; close(): vo
     setPending('browse');
     setError('');
     try {
-      const path = await open({
+      const path = await openFileDialog({
         directory: true,
         multiple: false,
         defaultPath: cwd || undefined,

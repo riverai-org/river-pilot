@@ -58,6 +58,15 @@ precedence = "aggregate"
 SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
 SPDX-License-Identifier = "Apache-2.0"
 
+# The disk image window's background, drawn from the hosted sign-in preset:
+# River Pilot's own, except the publisher's monogram in its corner, the
+# publisher's trademark under no license (LicenseRef-Provider-Mark).
+[[annotations]]
+path = "scripts/dmg/background.png"
+precedence = "override"
+SPDX-FileCopyrightText = "Copyright 2026 River AI Inc."
+SPDX-License-Identifier = "Apache-2.0 AND LicenseRef-Provider-Mark"
+
 # River Pilot's own README download buttons, except the single-colour platform
 # marks inside them, marked as snippets in each SVG from Simple Icons
 # (https://simpleicons.org, CC0-1.0: `apple`, `linux`, and `windows11` from

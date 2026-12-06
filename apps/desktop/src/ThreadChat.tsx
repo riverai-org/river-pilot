@@ -55,7 +55,13 @@ import { useBriefSummaries } from './planStore';
 import { rememberable } from './Memory';
 import { RememberDialog } from './RememberDialog';
 import { groupPeers, peerExchange, type PeerRow } from './peerRows';
-import { dropPreview, isPicture, keepPreview, readPreview } from './attachmentPreviews';
+import {
+  attachmentMediaType,
+  dropPreview,
+  isPicture,
+  keepPreview,
+  readPreview,
+} from './attachmentPreviews';
 import { saveAttachment } from './attachments';
 import { findLinkedFile, mediaTypeOf } from './linkedFiles';
 import {
@@ -94,10 +100,17 @@ import {
   useHosts,
   useOwnerSilence,
 } from './hosts';
-import type { FileDropTarget } from './fileDrop';
+import {
+  insertFallbackUris,
+  isDeferredFile,
+  type AttachInput,
+  type DeferredDropBatch,
+  type FileDropTarget,
+} from './fileDrop';
 import {
   acknowledge,
   acknowledgeListed,
+  followTranscripts,
   pendingSends,
   retrySubmission,
   sentTime,
@@ -106,6 +119,7 @@ import {
   oneSendAtATime,
   settleHeld,
   submissionSettled,
+  submittingNow,
   trackUpload,
   uploadsSettled,
   dismissAnswer,
@@ -322,6 +336,7 @@ export function ThreadChat({
   /** The thread a send was refused for, as its host never created it: said in the composer, never silently. */
   const [notSent, setNotSent] = useState<string>();
   const history = useTranscript(transcripts, thread.id, controlItems);
+  useLayoutEffect(() => followTranscripts(transcripts), [transcripts]);
   // A message in the transcript is one the host has taken: it records the
   // message's item as it takes the message off its queue. So the transcript's
   // copy is the one shown, never a queue row the window still holds, which
@@ -440,14 +455,14 @@ export function ThreadChat({
     );
     const done = held.filter((message) => message.state === 'delivered');
     // Settled by its item; by the queue listing it only for an owner that
-    // says nothing else (`acknowledgeListed`).
+    // says nothing else (`acknowledgeListed`), once the first page has loaded.
     acknowledge(done.filter((message) => received.has(message.item.id)).map((m) => m.item.id));
-    acknowledgeListed(done.map((message) => message.item.id));
+    if (history.loaded) acknowledgeListed(done.map((message) => message.item.id));
     // The host holds a message whose answer never arrived: it was delivered.
     settleHeld(
       held.filter((message) => message.state === 'failed').map((message) => message.item.id),
     );
-  }, [items, queued, outbox]);
+  }, [items, queued, outbox, history.loaded]);
   const [context, setContext] = useState<ThreadContext>();
   const { docs, skills } = context ?? noContext;
   const [showSkills, setShowSkills] = useState(false);
@@ -696,7 +711,7 @@ export function ThreadChat({
   // link to it in the text where it was put; the upload to the host runs
   // behind them, and Send waits only for uploads still in flight.
   const [uploading, setUploading] = useState<Upload[]>([]);
-  async function attach(given: Iterable<File>) {
+  async function attach(given: Iterable<AttachInput>, waitForActiveSend = true) {
     const files = [...given].map((file) => ({
       file,
       id: crypto.randomUUID(),
@@ -704,6 +719,11 @@ export function ThreadChat({
     }));
     for (const { id } of files) beginUpload(id, thread.id);
     const linked = linkFiles(files);
+    // Snapshot whether a Send is already in flight before any await: if not,
+    // track this attach synchronously so a Send pressed right after a drop
+    // waits for deferred reads and uploads to finish before submitting.
+    const waitForSend =
+      waitForActiveSend && submittingNow(thread.id) ? submissionSettled(thread.id) : null;
     // The link follows the file: to where the host saved it, or away with a
     // failed upload. The same content saved under another extension is the
     // file the message already has. Returns the path the message keeps.
@@ -728,64 +748,95 @@ export function ThreadChat({
       });
       return kept;
     };
-    try {
-      await launchCommitted();
-      await submissionSettled(thread.id);
-    } catch (error) {
-      for (const { id } of files) land(id);
-      throw error;
-    }
-    // A box locked while a message was sent took no links; they follow the next message's text.
-    if (!linked && files.length)
-      updateDraft((current) => ({
-        ...current,
-        text: `${current.text}${/\S$/.test(current.text) ? ' ' : ''}${uploadLinks(files, current.text)} `,
-      }));
-    const started: Promise<void>[] = [];
-    let before: Promise<unknown> = Promise.resolve();
-    for (const { file, id, name } of files) {
-      setUploading((current) => [...current, { id, name, mediaType: file.type }]);
-      // A picture shows from the file in hand, before the host has it; if it
-      // cannot be read here, that is reported and the host's copy shows once it lands.
-      const preview = isPicture(file.type)
-        ? readPreview(file).then(
-            (url) => {
+    const run = async () => {
+      try {
+        await launchCommitted();
+        if (waitForSend) await waitForSend;
+      } catch (error) {
+        for (const { id, file } of files) {
+          if (isDeferredFile(file)) file.cancel();
+          land(id);
+        }
+        throw error;
+      }
+      // A box locked while a message was sent took no links; they follow the next message's text.
+      if (!linked && files.length)
+        updateDraft((current) => ({
+          ...current,
+          text: `${current.text}${/\S$/.test(current.text) ? ' ' : ''}${uploadLinks(files, current.text)} `,
+        }));
+      const started: Promise<void>[] = [];
+      let before: Promise<unknown> = Promise.resolve();
+      for (const { file, id, name } of files) {
+        const initialType = attachmentMediaType(file);
+        setUploading((current) => [...current, { id, name, mediaType: initialType }]);
+        const loaded = isDeferredFile(file) ? file.load() : Promise.resolve<File | null>(file);
+        // A picture shows from the file in hand, before the host has it; if it
+        // cannot be read here, that is reported and the host's copy shows once it lands.
+        // Decide preview eligibility from the resolved file so extensionless images
+        // whose MIME type was sniffed from bytes and Windows files with legacy or
+        // missing `File.type` both get a pending preview.
+        const preview = loaded.then(
+          (real) => {
+            if (!real) return undefined;
+            const resolvedType = attachmentMediaType(real);
+            if (resolvedType && resolvedType !== initialType) {
               setUploading((current) =>
-                current.map((entry) => (entry.id === id ? { ...entry, preview: url } : entry)),
+                current.map((entry) =>
+                  entry.id === id ? { ...entry, mediaType: resolvedType } : entry,
+                ),
               );
-              return url;
+            }
+            if (!isPicture(resolvedType)) return undefined;
+            return readPreview(real, resolvedType).then(
+              (url) => {
+                setUploading((current) =>
+                  current.map((entry) => (entry.id === id ? { ...entry, preview: url } : entry)),
+                );
+                return url;
+              },
+              (error: unknown) => {
+                fail(error);
+                return undefined;
+              },
+            );
+          },
+          () => undefined,
+        );
+        const turn = before;
+        const upload = loaded
+          .then((real) => (real ? saveAttachment(real, thread) : undefined))
+          .then(
+            async (saved) => {
+              // Files land in the order they were given, the order the model sees them in.
+              await turn;
+              if (!saved) {
+                land(id);
+                return;
+              }
+              const url = await preview;
+              // Kept under the path the message keeps, before the tile renders.
+              const kept = land(id, saved);
+              if (url && kept) keepPreview(kept, url);
             },
             (error: unknown) => {
-              fail(error);
-              return undefined;
+              land(id);
+              throw error;
             },
           )
-        : undefined;
-      const turn = before;
-      const upload = saveAttachment(file, thread)
-        .then(
-          async (saved) => {
-            // Files land in the order they were given, the order the model sees them in.
-            await turn;
-            const url = await preview;
-            // Kept under the path the message keeps, before the tile renders.
-            const kept = land(id, saved);
-            if (url && kept) keepPreview(kept, url);
-          },
-          (error: unknown) => {
-            land(id);
-            throw error;
-          },
-        )
-        .finally(() => {
-          setUploading((current) => current.filter((entry) => entry.id !== id));
-        });
-      // The next file waits for this one and every one before it, landed or failed.
-      before = Promise.allSettled([turn, upload]);
-      trackUpload(thread.id, upload);
-      started.push(upload);
-    }
-    await Promise.all(started);
+          .finally(() => {
+            setUploading((current) => current.filter((entry) => entry.id !== id));
+          });
+        // The next file waits for this one and every one before it, landed or failed.
+        before = Promise.allSettled([turn, upload]);
+        trackUpload(thread.id, upload);
+        started.push(upload);
+      }
+      await Promise.all(started);
+    };
+    const promise = run();
+    if (!waitForSend) trackUpload(thread.id, promise);
+    return promise;
   }
   /** Attaches the saved file `content` names; see `attachFound`. */
   function attachSaved(content: LinkedContent, turn: Promise<unknown>) {
@@ -869,30 +920,92 @@ export function ThreadChat({
     const input = composer.current;
     if (!input || input.readOnly) return false;
     if (!files.length) return true;
+    const links = uploadLinks(files, draftRef.current);
+    // Insert through MentionTextarea so drops into an unfocused window (e.g.
+    // from Windows File Explorer into WebView2) record one undoable edit
+    // without relying on `document.execCommand('insertText')`.
+    if (insertWritten.current?.(links)) return true;
     if (document.activeElement !== input) {
       input.focus({ preventScroll: true });
       input.setSelectionRange(input.value.length, input.value.length);
     }
     const before = input.value.slice(0, input.selectionStart);
     const after = input.value.slice(input.selectionEnd);
-    const links = uploadLinks(files, draftRef.current);
-    // The browser's own edit, so the composer's input handling and undo history see it.
-    document.execCommand(
+    return document.execCommand(
       'insertText',
       false,
       `${/\S$/.test(before) ? ' ' : ''}${links}${/^\s/.test(after) ? '' : ' '}`,
     );
-    return true;
   }
   const [dropping, setDropping] = useState(false);
   const attachLatest = useRef(attach);
   useLayoutEffect(() => {
     attachLatest.current = attach;
   });
+  function insertDroppedUris(uris: string[]) {
+    if (!uris.length) return;
+    const text = uris.join('\n');
+    const input = composer.current;
+    if (input && !input.readOnly) {
+      if (document.activeElement !== input) {
+        input.focus({ preventScroll: true });
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+      const before = input.value.slice(0, input.selectionStart);
+      const after = input.value.slice(input.selectionEnd);
+      document.execCommand(
+        'insertText',
+        false,
+        `${/\S$/.test(before) ? ' ' : ''}${text}${/^\s/.test(after) ? '' : ' '}`,
+      );
+      return;
+    }
+    // Box is locked (e.g. Send is already waiting on this pending drop) or
+    // unmounted: commit directly into this thread's draft before Send reads it.
+    updateDraft((current) => ({
+      ...current,
+      text: `${current.text}${/\S$/.test(current.text) ? ' ' : ''}${text}`,
+    }));
+  }
+  const insertDroppedUrisLatest = useRef(insertDroppedUris);
+  useLayoutEffect(() => {
+    insertDroppedUrisLatest.current = insertDroppedUris;
+  });
+  function attachPending(batch: DeferredDropBatch) {
+    // Snapshot synchronously at drop_start whether this landed on the composer
+    // itself: other editable fields inside the conversation pane (e.g. Find)
+    // must receive delayed URLs directly rather than mutating the draft.
+    const droppedOnComposer =
+      batch.editableTarget !== null && batch.editableTarget === composer.current;
+    const waitForSend = submittingNow(thread.id) ? submissionSettled(thread.id) : null;
+    const start = () => {
+      const promise = batch.ready.then((result) => {
+        if (result.kind === 'files' && result.files.length) {
+          return attachLatest.current(result.files, false);
+        }
+        if (result.kind === 'uris' && result.uris.length) {
+          if (droppedOnComposer) {
+            insertDroppedUrisLatest.current(result.uris);
+          } else if (batch.editableTarget?.isConnected) {
+            insertFallbackUris(batch.editableTarget, result.uris);
+          }
+        }
+        return undefined;
+      });
+      trackUpload(thread.id, promise);
+      return promise;
+    };
+    return waitForSend ? waitForSend.then(start) : start();
+  }
+  const attachPendingLatest = useRef(attachPending);
+  useLayoutEffect(() => {
+    attachPendingLatest.current = attachPending;
+  });
   useEffect(
     () =>
       fileDrop?.({
         attach: (files) => void attachLatest.current(files).catch(fail),
+        attachPending: (batch) => void attachPendingLatest.current(batch).catch(fail),
         setDropping,
       }),
     [fileDrop, fail],
@@ -1013,24 +1126,26 @@ export function ThreadChat({
     (live || sending) && silentMs !== null && ownerLink
       ? `${ownerLink.name} not responding for ${formatGap(silentMs)}`
       : null;
-  const slot: SlotStatus = history.loaded
-    ? slotStatus({
-        status: thread.status,
-        items,
-        compacting: !!thread.compacting,
-        retry: !!thread.retry,
-        sending,
-        waits: outstandingRequests.length > 0,
-      })
-    : 'none';
+  const slot: SlotStatus =
+    history.loaded || sending || (live && !turnsShown)
+      ? slotStatus({
+          status: thread.status,
+          items,
+          compacting: !!thread.compacting,
+          retry: !!thread.retry,
+          sending,
+          waits: outstandingRequests.length > 0,
+        })
+      : 'none';
   const historyBeforeRef = useRef(history.before);
   const anchorDismissedRef = useRef(anchorDismissed);
   useLayoutEffect(() => {
     historyBeforeRef.current = history.before;
     anchorDismissedRef.current = anchorDismissed;
   }, [history.before, anchorDismissed]);
+  const previewShown = turnsShown || pending.length > 0;
   useLayoutEffect(() => {
-    const preview = !history.loaded && turnsShown;
+    const preview = !history.loaded && previewShown;
     if (
       (!history.loaded && !preview) ||
       restoring ||
@@ -1099,7 +1214,7 @@ export function ThreadChat({
     };
   }, [
     history.loaded,
-    turnsShown,
+    previewShown,
     restoring,
     thread.id,
     save,
@@ -1304,7 +1419,6 @@ export function ThreadChat({
     return !!fresh && fresh.available !== false && currentModel.current === check;
   }
   async function submitComposer(delivery: 'steer' | 'queue', check?: string, sent?: () => void) {
-    if (!history.loaded) return;
     await launchCommitted();
     // Attachments still on their way up land first, including ones started
     // before this view remounted; a failed one was already reported and
@@ -2063,11 +2177,7 @@ export function ThreadChat({
               className="send round"
               aria-label="Send"
               title={sendAfterTurn ? 'Send · Tab sends after this turn' : 'Send'}
-              disabled={
-                (!draft.trim() && attachments.length === 0) ||
-                !history.loaded ||
-                createFailed !== undefined
-              }
+              disabled={(!draft.trim() && attachments.length === 0) || createFailed !== undefined}
               onClick={() => {
                 void send().catch(fail);
               }}

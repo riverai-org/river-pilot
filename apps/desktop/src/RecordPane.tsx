@@ -27,17 +27,17 @@ import { copyText } from './clipboard';
 import { invoke } from '@tauri-apps/api/core';
 import { fileArgs, fileHost, hostName, hostsSnapshot, isLocal } from './hosts';
 import { listen } from '@tauri-apps/api/event';
-import { open } from '@tauri-apps/plugin-dialog';
+import { openFileDialog } from './fileDialog';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { Activity } from './Activity';
 import { PlanPane } from './PlanPane';
 import { ThreadChanges } from './ThreadChanges';
 import { Scratchpad, ThreadInstructions } from './ThreadInstructions';
-import { BriefBar, findWarpCaptain } from './BriefBar';
+import { BriefBar, findWarpCaptain, type BriefBarDocument } from './BriefBar';
 import { BriefList } from './BriefList';
 import { briefArchived, briefUnread, setBriefState, useBriefState } from './briefState';
 import { PlanList } from './PlanList';
-import { usePlanIndex, usePlans, type PlanEntry } from './planStore';
+import { prefetchBriefs, usePlanIndex, usePlans, type PlanEntry } from './planStore';
 import { Daily } from './Daily';
 import { Memory } from './Memory';
 import { StatusBoard } from './StatusBoard';
@@ -52,6 +52,7 @@ import { ownerSupports } from './HostChip';
 import { CANONICAL_DOCUMENT_PATHS_CAPABILITY } from './pageState';
 import { FilePicker } from './FilePicker';
 import { ChangeWorkspace, workspaceChangeBlocked } from './ChangeWorkspace';
+import { pathReference } from './attachmentPreviews';
 import { ImagePreview } from './ImagePreview';
 import { insertInMessage, type QuoteTarget } from './QuoteSelection';
 import { briefMentionToken } from './threadMentions';
@@ -166,7 +167,7 @@ const allViews = [
   },
   {
     kind: 'briefs',
-    action: null,
+    action: 'open_briefs',
     label: 'Briefs',
     path: 'M5 2h7l3 3v13H5z M8 8h4 M8 11h4 M8 14h2',
   },
@@ -237,7 +238,7 @@ function parentDirectory(path: string): string {
     : target.lastIndexOf('/');
   if (windows) {
     if (/^[a-zA-Z]:[\\/]/.test(target) && slash <= 2) return `${target[0]}:\\`;
-    if (target.startsWith('\\\\')) {
+    if (target.startsWith('\\\\') || target.startsWith('//')) {
       const parts = target
         .slice(2)
         .split(/[\\/]+/)
@@ -766,7 +767,7 @@ export function RecordPane({
   };
   const pane = useRef<HTMLElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  useBriefState();
+  const briefStateVersion = useBriefState();
   const chatFind = useRef<ChatFindHandle>(null);
   const findViewportRef = useRef<HTMLElement | null>(null);
   const findContentRef = useRef<HTMLElement | null>(null);
@@ -990,16 +991,25 @@ export function RecordPane({
   };
   const planSummary = (id: string) =>
     openPlans.plan(id).summary ?? plansIndex.index?.plans.find((plan) => plan.id === id);
+  const artifactMetadata = (id: string): Artifact | PlanSummary | undefined => {
+    const loaded = openPlans.plan(id).plan ?? undefined;
+    const summary = planSummary(id);
+    if (summary && (!loaded || summary.revision >= loaded.revision)) return summary;
+    return loaded ?? summary;
+  };
   const artifactKind = (tab: Extract<WorkspaceTab, { kind: 'plan' }>) =>
     openPlans.plan(tab.artifactId).plan?.kind ??
     planSummary(tab.artifactId)?.kind ??
     tab.artifactKind;
   function title(tab: WorkspaceTab) {
-    if (tab.kind === 'briefs') return 'Briefs';
+    if (tab.kind === 'briefs') {
+      if (tab.briefId) return artifactMetadata(tab.briefId)?.title || 'Briefs';
+      return 'Briefs';
+    }
     if (tab.kind !== 'file' && names[tab.id]) return names[tab.id];
     if ('path' in tab) return tab.path.split('/').pop() ?? tab.path;
     if (tab.kind === 'plan') {
-      const plan = openPlans.plan(tab.artifactId).plan ?? planSummary(tab.artifactId);
+      const plan = artifactMetadata(tab.artifactId);
       return plan?.title ?? (artifactKind(tab) === 'brief' ? 'Brief' : 'Plan');
     }
     if (tab.kind === 'new-plan') return 'New plan';
@@ -1103,7 +1113,7 @@ export function RecordPane({
     });
   };
   /** Pops an in-place brief out into its own tab and resets the Briefs tab back to the list. */
-  const moveBriefToNewTab = (brief: Artifact) => {
+  const moveBriefToNewTab = (brief: Pick<PlanSummary, 'id' | 'threadId'>) => {
     // Flush any debounced source-editor edits before unmounting the inline PlanPane so
     // the new standalone PlanPane reads the latest draft from recovery storage on mount.
     editors.get('briefs')?.current?.flushDraft?.();
@@ -1151,7 +1161,7 @@ export function RecordPane({
       : activeBriefTab?.kind === 'plan'
         ? activeBriefTab.artifactId
         : undefined;
-  const resolveTabOwner = (tab: WorkspaceTab, plan?: Artifact) => {
+  const resolveTabOwner = (tab: WorkspaceTab, plan?: Pick<PlanSummary, 'threadId'>) => {
     const ownerId =
       tab.kind === 'briefs' && tab.briefId
         ? (plan?.threadId ?? tab.briefThreadId ?? thread?.id)
@@ -1162,14 +1172,28 @@ export function RecordPane({
       threads.find((item) => item.id === ownerId) ?? (ownerId === thread?.id ? thread : undefined);
     return { ownerId, owner };
   };
-  const activeBrief = activeBriefId ? (openPlans.plan(activeBriefId).plan ?? undefined) : undefined;
+  const activeBriefLoaded = activeBriefId
+    ? (openPlans.plan(activeBriefId).plan ?? undefined)
+    : undefined;
+  const activeBriefSummary = activeBriefId ? planSummary(activeBriefId) : undefined;
+  const activeBriefMeta = activeBriefId ? artifactMetadata(activeBriefId) : undefined;
   const activePlan =
     activeTab?.kind === 'briefs' && activeTab.briefId
       ? (openPlans.plan(activeTab.briefId).plan ?? undefined)
       : activeTab?.kind === 'plan'
         ? (openPlans.plan(activeTab.artifactId).plan ?? undefined)
         : undefined;
-  const activePlanOwner = activeTab ? resolveTabOwner(activeTab, activePlan).owner : undefined;
+  const activePlanOwner = activeTab
+    ? resolveTabOwner(
+        activeTab,
+        activePlan ??
+          (activeTab.kind === 'briefs' && activeTab.briefId
+            ? planSummary(activeTab.briefId)
+            : activeTab.kind === 'plan'
+              ? planSummary(activeTab.artifactId)
+              : undefined),
+      ).owner
+    : undefined;
   // Explicit visibility flag avoids WebKit's stale `:has(:not(:empty))` invalidation
   // when PlanPane or FileEditor portals Preview/Live/Editor into `.document-view-actions`.
   const hasViewActions = Boolean(
@@ -1186,18 +1210,23 @@ export function RecordPane({
         (/\.(md|markdown|html?)$/i.test(activeTab.path) || Boolean(activeTab.alternateHost)))),
   );
   const hasDocumentActions = Boolean(hasViewActions || activeFile);
-  // Automatically mark a brief read once it is opened and visible.
+  // Automatically mark a brief read only once its body is loaded at the current revision and visible.
   useEffect(() => {
-    if (!visible || !activeBrief || activeBrief.kind !== 'brief') return;
-    if (!briefUnread(activeBrief)) return;
-    void setBriefState(activeBrief, { unread: false }).catch(fail);
-  }, [visible, activeBrief, fail]);
+    if (!visible || !activeBriefLoaded || activeBriefLoaded.kind !== 'brief') return;
+    if (activeBriefSummary && activeBriefSummary.revision > activeBriefLoaded.revision) return;
+    const target =
+      activeBriefSummary && activeBriefSummary.revision === activeBriefLoaded.revision
+        ? activeBriefSummary
+        : activeBriefLoaded;
+    if (!briefUnread(target)) return;
+    void setBriefState(target, { unread: false }).catch(fail);
+  }, [visible, activeBriefLoaded, activeBriefSummary, fail]);
   /**
    * Ordered sibling briefs for cycling: uses the tab's originating Briefs list
    * order when opened from the list, otherwise every brief in the same archive
    * bucket newest first.
    */
-  const briefSeriesFor = (brief: Artifact, briefOrder?: readonly string[]): PlanSummary[] => {
+  const briefSeriesFor = (brief: PlanSummary, briefOrder?: readonly string[]): PlanSummary[] => {
     const allBriefs = plansIndex.index?.plans.filter((item) => item.kind === 'brief') ?? [];
     const byId = new Map<string, PlanSummary>(allBriefs.map((item) => [item.id, item]));
     if (!byId.has(brief.id)) byId.set(brief.id, brief);
@@ -1218,6 +1247,104 @@ export function RecordPane({
       return diff || b.at.localeCompare(a.at) || a.id.localeCompare(b.id);
     });
   };
+  const activeBriefOrder = activeTab?.kind === 'briefs' ? activeTab.briefOrder : undefined;
+  const activeIsBriefView = Boolean(
+    activeTab &&
+    (activeTab.kind === 'briefs' ||
+      (activeTab.kind === 'plan' && artifactKind(activeTab) === 'brief')),
+  );
+  // Proactively warm adjacent cold briefs (i+1, i-1, i+2) and top unread/newest
+  // briefs in the background so cycling hits memory in 0 ms.
+  const briefPrefetchTargets = useMemo(() => {
+    void briefStateVersion;
+    const targets: PlanSummary[] = [];
+    const allPlans = plansIndex.index?.plans;
+    if (!visible || !allPlans || !activeIsBriefView) return targets;
+    const seen = new Set<string>();
+    const addCandidate = (item: PlanSummary | undefined) => {
+      if (!item || item.kind !== 'brief' || item.trashed || seen.has(item.id)) return;
+      seen.add(item.id);
+      targets.push(item);
+    };
+    const allBriefs = allPlans.filter((item) => item.kind === 'brief');
+    if (activeTab?.kind === 'briefs' && activeTab.briefId) {
+      seen.add(activeTab.briefId);
+      if (activeBriefMeta?.kind === 'brief') {
+        const byId = new Map<string, PlanSummary>(allBriefs.map((item) => [item.id, item]));
+        if (!byId.has(activeBriefMeta.id)) byId.set(activeBriefMeta.id, activeBriefMeta);
+        let series: PlanSummary[] = [];
+        if (activeBriefOrder && activeBriefOrder.includes(activeBriefMeta.id)) {
+          for (const id of activeBriefOrder) {
+            const entry = byId.get(id);
+            if (entry) series.push(entry);
+          }
+        }
+        if (series.length === 0) {
+          const archived = briefArchived(activeBriefMeta);
+          series = [...byId.values()]
+            .filter((item) => item.id === activeBriefMeta.id || briefArchived(item) === archived)
+            .sort((a, b) => {
+              const diff = (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0);
+              return diff || b.at.localeCompare(a.at) || a.id.localeCompare(b.id);
+            });
+        }
+        const index = series.findIndex((item) => item.id === activeBriefMeta.id);
+        if (index >= 0) {
+          addCandidate(series[index + 1]);
+          addCandidate(series[index - 1]);
+          addCandidate(series[index + 2]);
+        }
+      }
+    } else if (activeTab?.kind === 'plan') {
+      seen.add(activeTab.artifactId);
+    }
+    const activeBriefs = allBriefs
+      .filter((item) => !item.trashed && !briefArchived(item))
+      .sort((a, b) => {
+        const diff = (Date.parse(b.at) || 0) - (Date.parse(a.at) || 0);
+        return diff || b.at.localeCompare(a.at) || a.id.localeCompare(b.id);
+      });
+    let topAdded = 0;
+    for (const item of activeBriefs) {
+      if (!briefUnread(item)) continue;
+      if (topAdded >= 3) break;
+      const before = targets.length;
+      addCandidate(item);
+      if (targets.length > before) topAdded++;
+    }
+    for (const item of activeBriefs) {
+      if (topAdded >= 3) break;
+      const before = targets.length;
+      addCandidate(item);
+      if (targets.length > before) topAdded++;
+    }
+    return targets;
+  }, [
+    visible,
+    plansIndex.index,
+    activeIsBriefView,
+    activeTab,
+    activeBriefMeta,
+    activeBriefOrder,
+    briefStateVersion,
+  ]);
+  const briefPrefetchKey = briefPrefetchTargets
+    .map((item) => `${item.id}:${item.revision}:${item.threadId}`)
+    .join('\n');
+  const runBriefPrefetch = useEffectEvent(() => {
+    if (!briefPrefetchTargets.length) return;
+    prefetchBriefs(
+      briefPrefetchTargets.map((item) => ({
+        id: item.id,
+        revision: item.revision,
+        threadId: item.threadId,
+      })),
+    );
+  });
+  useEffect(() => {
+    if (!briefPrefetchKey) return;
+    runBriefPrefetch();
+  }, [briefPrefetchKey]);
   /** Steps to a neighboring brief in place inside the main Briefs tab without stacking history. */
   const stepBrief = (
     target: PlanSummary,
@@ -1242,8 +1369,8 @@ export function RecordPane({
       !visible ||
       !activeBriefTab ||
       activeBriefTab.kind !== 'briefs' ||
-      !activeBrief ||
-      activeBrief.kind !== 'brief'
+      !activeBriefMeta ||
+      activeBriefMeta.kind !== 'brief'
     )
       return;
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || imeKey(event)) return;
@@ -1267,8 +1394,8 @@ export function RecordPane({
       !pane.current.contains(active)
     )
       return;
-    const series = briefSeriesFor(activeBrief, activeBriefTab.briefOrder);
-    const index = series.findIndex((item) => item.id === activeBrief.id);
+    const series = briefSeriesFor(activeBriefMeta, activeBriefTab.briefOrder);
+    const index = series.findIndex((item) => item.id === activeBriefMeta.id);
     const neighbor =
       event.key === '['
         ? index > 0
@@ -1525,7 +1652,7 @@ export function RecordPane({
     picking.current = true;
     let path: string | null;
     try {
-      path = await open({
+      path = await openFileDialog({
         multiple: false,
         defaultPath: thread?.cwd,
         title: 'Open file',
@@ -1612,6 +1739,31 @@ export function RecordPane({
     window.addEventListener(OPEN_WORKSPACE_VIEW, opened);
     return () => window.removeEventListener(OPEN_WORKSPACE_VIEW, opened);
   }, [views]);
+  /** Selects the n-th tab (1–9) in `.workspace-header`, counting the leading chat tab in takeover mode. */
+  const goToTab = useEffectEvent((n: number, event: KeyboardEvent) => {
+    const onDestination = !!destination?.location.destination;
+    const open = tabs.filter((tab) => !(tab.id in closingTabs));
+    if (takeover) {
+      if (n === 1) {
+        if (!showChat) return;
+        openPlace(event, !visible && !onDestination, () => showChat());
+        return;
+      }
+      const tab = open[n - 2];
+      if (!tab) return;
+      openPlace(event, visible && !onDestination && workspace.active === tab.id, () => {
+        if (!visible || onDestination) reveal();
+        change((state) => ({ ...state, active: tab.id }));
+      });
+      return;
+    }
+    const tab = open[n - 1];
+    if (!tab) return;
+    openPlace(event, visible && !onDestination && workspace.active === tab.id, () => {
+      if (!visible || onDestination) reveal();
+      change((state) => ({ ...state, active: tab.id }));
+    });
+  });
   useEffect(() => {
     const listener = listen<string>('river-pilot-file-action', ({ payload }) => {
       // The menu names a view by its shortcut action and a file action by its own word.
@@ -1625,6 +1777,10 @@ export function RecordPane({
       if (event.defaultPrevented || imeKey(event) || window.document.querySelector('dialog[open]'))
         return;
       const hit = resolve(config, event);
+      if (hit?.action === 'go_to_tab' && hit.n >= 1) {
+        goToTab(hit.n, event);
+        return;
+      }
       const view = hit && views.find((view) => view.action === hit.action);
       if (view?.action) {
         placeAction(view.action, event);
@@ -2441,7 +2597,14 @@ export function RecordPane({
                 ? openPlans.plan(inlineBriefId)
                 : undefined;
           const plan = planEntry?.plan ?? undefined;
-          const { ownerId, owner } = resolveTabOwner(tab, plan);
+          const briefMeta =
+            tab.kind === 'plan'
+              ? artifactMetadata(tab.artifactId)
+              : inlineBriefId
+                ? artifactMetadata(inlineBriefId)
+                : undefined;
+          const isBriefTab = tab.kind === 'plan' && artifactKind(tab) === 'brief';
+          const { ownerId, owner } = resolveTabOwner(tab, briefMeta);
           const isActiveTab = workspace.active === tab.id;
           // If the same brief is open in both the inline Briefs tab and a standalone
           // tab, mount only the active tab's PlanPane so two editors never hold
@@ -2454,18 +2617,20 @@ export function RecordPane({
               tabs.some((other) => other.kind === 'briefs' && other.briefId === tab.artifactId));
           const mountBriefEditor = !duplicateBrief || isActiveTab;
           const briefSeries =
-            isActiveTab && tab.kind === 'briefs' && plan?.kind === 'brief'
-              ? briefSeriesFor(plan, tab.briefOrder)
+            isActiveTab && tab.kind === 'briefs' && briefMeta?.kind === 'brief'
+              ? briefSeriesFor(briefMeta, tab.briefOrder)
               : undefined;
           const briefIndex =
-            briefSeries && plan ? briefSeries.findIndex((item) => item.id === plan.id) : -1;
+            briefSeries && briefMeta
+              ? briefSeries.findIndex((item) => item.id === briefMeta.id)
+              : -1;
           const ownerWarp = owner?.warp ? warps.find((warp) => warp.id === owner.warp) : undefined;
           const ownerWarpCaptain =
             isActiveTab && owner && ownerWarp
               ? findWarpCaptain(ownerWarp.id, owner, threads)
               : undefined;
           const archiveBrief = (
-            target: Artifact,
+            target: BriefBarDocument,
             archived: boolean,
             currentTab: Extract<WorkspaceTab, { kind: 'briefs' | 'plan' }>,
           ) => {
@@ -2551,69 +2716,56 @@ export function RecordPane({
                     referenceBrief={referenceBrief}
                     fail={fail}
                   />
-                  {inlineBriefId &&
-                    (owner && plan ? (
-                      <>
-                        {planEntry?.error && !planEntry.offline && (
-                          <div className="plan-load-warning" role="alert">
-                            <span>Couldn't refresh this brief: {planEntry.error}</span>
-                            <button onClick={() => openPlans.retry(inlineBriefId)}>Retry</button>
-                          </div>
-                        )}
-                        {plan.kind === 'brief' && briefSeries ? (
-                          <BriefBar
-                            brief={plan}
-                            owner={owner}
-                            warp={ownerWarp}
-                            warpCaptain={ownerWarpCaptain}
-                            onBack={backToBriefsList}
-                            previous={briefIndex > 0 ? briefSeries[briefIndex - 1] : undefined}
-                            next={
-                              briefIndex >= 0 && briefIndex < briefSeries.length - 1
-                                ? briefSeries[briefIndex + 1]
-                                : undefined
-                            }
-                            position={
-                              briefIndex >= 0
-                                ? { index: briefIndex, total: briefSeries.length }
-                                : undefined
-                            }
-                            onStep={(neighbor) => stepBrief(neighbor, tab)}
-                            onOpenOwner={() => openBriefOwner(owner.id, tab)}
-                            onOpenWarpCaptain={
-                              ownerWarpCaptain
-                                ? () => openBriefOwner(ownerWarpCaptain.id, tab)
-                                : undefined
-                            }
-                            onReference={referenceBrief ? () => referenceBrief(plan) : undefined}
-                            onToggleArchive={(archived) => archiveBrief(plan, archived, tab)}
-                            onMoveToNewTab={() => moveBriefToNewTab(plan)}
-                          />
-                        ) : (
-                          <div className="brief-bar" role="toolbar" aria-label="Brief controls">
-                            <div className="brief-bar-nav">
-                              <button
-                                type="button"
-                                className="brief-bar-icon"
-                                aria-label="Back to briefs"
-                                title="Back to briefs"
-                                onClick={backToBriefsList}
-                              >
-                                <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-                                  <path
-                                    d="M12.5 8H3.8m0 0 3.7-3.7M3.8 8l3.7 3.7"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    strokeWidth="1.4"
-                                    strokeLinecap="round"
-                                    strokeLinejoin="round"
-                                  />
-                                </svg>
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                        {mountBriefEditor && (
+                  {inlineBriefId && (
+                    <>
+                      {planEntry?.error && !planEntry.offline && plan && (
+                        <div className="plan-load-warning" role="alert">
+                          <span>Couldn't refresh this brief: {planEntry.error}</span>
+                          <button onClick={() => openPlans.retry(inlineBriefId)}>Retry</button>
+                        </div>
+                      )}
+                      <BriefBar
+                        brief={briefMeta?.kind === 'brief' ? briefMeta : undefined}
+                        owner={owner}
+                        warp={ownerWarp}
+                        warpCaptain={ownerWarpCaptain}
+                        onBack={backToBriefsList}
+                        previous={briefIndex > 0 ? briefSeries?.[briefIndex - 1] : undefined}
+                        next={
+                          briefSeries && briefIndex >= 0 && briefIndex < briefSeries.length - 1
+                            ? briefSeries[briefIndex + 1]
+                            : undefined
+                        }
+                        position={
+                          briefSeries && briefIndex >= 0
+                            ? { index: briefIndex, total: briefSeries.length }
+                            : undefined
+                        }
+                        onStep={briefSeries ? (neighbor) => stepBrief(neighbor, tab) : undefined}
+                        onOpenOwner={owner ? () => openBriefOwner(owner.id, tab) : undefined}
+                        onOpenWarpCaptain={
+                          ownerWarpCaptain
+                            ? () => openBriefOwner(ownerWarpCaptain.id, tab)
+                            : undefined
+                        }
+                        onReference={
+                          referenceBrief && briefMeta?.kind === 'brief'
+                            ? () => referenceBrief(briefMeta)
+                            : undefined
+                        }
+                        onToggleArchive={
+                          briefMeta?.kind === 'brief'
+                            ? (archived) => archiveBrief(briefMeta, archived, tab)
+                            : undefined
+                        }
+                        onMoveToNewTab={
+                          briefMeta?.kind === 'brief'
+                            ? () => moveBriefToNewTab(briefMeta)
+                            : undefined
+                        }
+                      />
+                      {owner && plan ? (
+                        mountBriefEditor && (
                           <PlanPane
                             key={plan.id}
                             thread={owner}
@@ -2630,39 +2782,17 @@ export function RecordPane({
                             saved={() => {}}
                             trashed={backToBriefsList}
                           />
-                        )}
-                      </>
-                    ) : (
-                      <>
-                        <div className="brief-bar" role="toolbar" aria-label="Brief controls">
-                          <div className="brief-bar-nav">
-                            <button
-                              type="button"
-                              className="brief-bar-icon"
-                              aria-label="Back to briefs"
-                              title="Back to briefs"
-                              onClick={backToBriefsList}
-                            >
-                              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-                                <path
-                                  d="M12.5 8H3.8m0 0 3.7-3.7M3.8 8l3.7 3.7"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  strokeWidth="1.4"
-                                  strokeLinecap="round"
-                                  strokeLinejoin="round"
-                                />
-                              </svg>
-                            </button>
-                          </div>
-                        </div>
+                        )
+                      ) : (
                         <PlanStatus
+                          kind="brief"
                           entry={planEntry}
                           owner={owner?.id ?? ownerId}
                           retry={() => openPlans.retry(inlineBriefId)}
                         />
-                      </>
-                    ))}
+                      )}
+                    </>
+                  )}
                 </>
               )}
               {tab.kind === 'plans' && thread && (
@@ -2760,125 +2890,114 @@ export function RecordPane({
                   quoteTarget={quoteTarget}
                 />
               )}
-              {(tab.kind === 'plan' || tab.kind === 'new-plan') &&
-                (owner && (plan || tab.kind === 'new-plan') ? (
-                  <>
-                    {planEntry?.error && !planEntry.offline && (
-                      <div className="plan-load-warning" role="alert">
-                        <span>Couldn't refresh this plan: {planEntry.error}</span>
-                        <button
-                          onClick={() => tab.kind === 'plan' && openPlans.retry(tab.artifactId)}
-                        >
-                          Retry
-                        </button>
-                      </div>
-                    )}
-                    {tab.kind === 'plan' && plan?.kind === 'brief' && (
-                      <BriefBar
-                        brief={plan}
-                        owner={owner}
-                        warp={ownerWarp}
-                        warpCaptain={ownerWarpCaptain}
-                        onOpenBriefsTab={() => goToBriefsTab(tab.id)}
-                        onOpenOwner={() => openBriefOwner(owner.id, tab)}
-                        onOpenWarpCaptain={
-                          ownerWarpCaptain
-                            ? () => openBriefOwner(ownerWarpCaptain.id, tab)
-                            : undefined
-                        }
-                        onReference={referenceBrief ? () => referenceBrief(plan) : undefined}
-                        onToggleArchive={(archived) => archiveBrief(plan, archived, tab)}
-                      />
-                    )}
-                    {!!plan?.previousOwners?.length && (
-                      <div className="plan-provenance">
-                        Owned by{' '}
-                        <button
-                          onClick={() => {
-                            select(owner.id);
-                          }}
-                        >
-                          {owner.title}
-                        </button>
-                        {' · Delegated from '}
-                        {plan.previousOwners.map((id, position) => (
-                          <span key={id}>
-                            {position > 0 && ', '}
-                            <button
-                              onClick={() => {
-                                select(id);
-                              }}
-                            >
-                              {threads.find((thread) => thread.id === id)?.title ?? id}
-                            </button>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {mountBriefEditor && (
-                      <PlanPane
-                        key={plan?.id ?? owner.id}
-                        thread={owner}
-                        plan={plan}
-                        commands={commandsFor(tab.id)}
-                        viewActions={workspace.active === tab.id ? viewActions : null}
-                        changed={(dirty, name) => editorChanged(tab.id, dirty, name)}
-                        view={(path) => void view(path, owner).catch(fail)}
-                        quoteTarget={quoteTarget}
-                        openPalette={() => {
-                          select(owner.id);
-                          openPalette();
-                        }}
-                        saved={(plan) => {
-                          if (tab.kind === 'new-plan')
-                            change(
-                              (state) =>
-                                openTab(closeTab(state, tab.id), {
-                                  id: `plan:${plan.id}`,
-                                  kind: 'plan',
-                                  artifactId: plan.id,
-                                  threadId: plan.threadId,
-                                  artifactKind: plan.kind,
-                                }),
-                              true,
-                            );
-                        }}
-                        trashed={() => change((state) => closeTab(state, tab.id))}
-                      />
-                    )}
-                  </>
-                ) : (
-                  <>
-                    {tab.kind === 'plan' && artifactKind(tab) === 'brief' && (
-                      <div className="brief-bar" role="toolbar" aria-label="Brief controls">
-                        <div className="brief-bar-nav">
+              {(tab.kind === 'plan' || tab.kind === 'new-plan') && (
+                <>
+                  {planEntry?.error && !planEntry.offline && plan && (
+                    <div className="plan-load-warning" role="alert">
+                      <span>
+                        Couldn't refresh this {isBriefTab ? 'brief' : 'plan'}: {planEntry.error}
+                      </span>
+                      <button
+                        onClick={() => tab.kind === 'plan' && openPlans.retry(tab.artifactId)}
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+                  {isBriefTab && (
+                    <BriefBar
+                      brief={briefMeta?.kind === 'brief' ? briefMeta : undefined}
+                      owner={owner}
+                      warp={ownerWarp}
+                      warpCaptain={ownerWarpCaptain}
+                      onOpenBriefsTab={() => goToBriefsTab(tab.id)}
+                      onOpenOwner={owner ? () => openBriefOwner(owner.id, tab) : undefined}
+                      onOpenWarpCaptain={
+                        ownerWarpCaptain
+                          ? () => openBriefOwner(ownerWarpCaptain.id, tab)
+                          : undefined
+                      }
+                      onReference={
+                        referenceBrief && briefMeta?.kind === 'brief'
+                          ? () => referenceBrief(briefMeta)
+                          : undefined
+                      }
+                      onToggleArchive={
+                        briefMeta?.kind === 'brief'
+                          ? (archived) => archiveBrief(briefMeta, archived, tab)
+                          : undefined
+                      }
+                    />
+                  )}
+                  {owner && (plan || tab.kind === 'new-plan') ? (
+                    <>
+                      {!!plan?.previousOwners?.length && (
+                        <div className="plan-provenance">
+                          Owned by{' '}
                           <button
-                            type="button"
-                            className="brief-bar-icon"
-                            aria-label="Go to Briefs"
-                            title="Go to Briefs"
-                            onClick={() => goToBriefsTab(tab.id)}
+                            onClick={() => {
+                              select(owner.id);
+                            }}
                           >
-                            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-                              <path
-                                d="M2.5 4h11M2.5 8h11M2.5 12h7.5"
-                                fill="none"
-                                stroke="currentColor"
-                                strokeWidth="1.4"
-                                strokeLinecap="round"
-                              />
-                            </svg>
+                            {owner.title}
                           </button>
+                          {' · Delegated from '}
+                          {plan.previousOwners.map((id, position) => (
+                            <span key={id}>
+                              {position > 0 && ', '}
+                              <button
+                                onClick={() => {
+                                  select(id);
+                                }}
+                              >
+                                {threads.find((thread) => thread.id === id)?.title ?? id}
+                              </button>
+                            </span>
+                          ))}
                         </div>
-                      </div>
-                    )}
+                      )}
+                      {mountBriefEditor && (
+                        <PlanPane
+                          key={plan?.id ?? owner.id}
+                          thread={owner}
+                          plan={plan}
+                          commands={commandsFor(tab.id)}
+                          viewActions={workspace.active === tab.id ? viewActions : null}
+                          changed={(dirty, name) => editorChanged(tab.id, dirty, name)}
+                          view={(path) => void view(path, owner).catch(fail)}
+                          quoteTarget={quoteTarget}
+                          openPalette={() => {
+                            select(owner.id);
+                            openPalette();
+                          }}
+                          saved={(plan) => {
+                            if (tab.kind === 'new-plan')
+                              change(
+                                (state) =>
+                                  openTab(closeTab(state, tab.id), {
+                                    id: `plan:${plan.id}`,
+                                    kind: 'plan',
+                                    artifactId: plan.id,
+                                    threadId: plan.threadId,
+                                    artifactKind: plan.kind,
+                                  }),
+                                true,
+                              );
+                          }}
+                          trashed={() => change((state) => closeTab(state, tab.id))}
+                        />
+                      )}
+                    </>
+                  ) : (
                     <PlanStatus
+                      kind={isBriefTab ? 'brief' : 'plan'}
                       entry={planEntry}
                       owner={owner?.id ?? ownerId}
                       retry={() => tab.kind === 'plan' && openPlans.retry(tab.artifactId)}
                     />
-                  </>
-                ))}
+                  )}
+                </>
+              )}
               {tab.kind === 'browser' && (
                 <BrowserPage
                   tab={tab}
@@ -2890,7 +3009,7 @@ export function RecordPane({
               {tab.kind === 'image' && (
                 <ImagePreview
                   key={`${tab.id}:${reopenNonce[tab.id] ?? 0}`}
-                  src={tab.path}
+                  src={pathReference(tab.path)}
                   cwd={tab.cwd}
                   host={tab.host}
                   alt={title(tab)}
@@ -3185,17 +3304,29 @@ export function RecordPane({
   );
 }
 
-function PlanStatus({ entry, owner, retry }: { entry?: PlanEntry; owner?: string; retry(): void }) {
+function PlanStatus({
+  kind = 'plan',
+  entry,
+  owner,
+  retry,
+}: {
+  kind?: 'plan' | 'brief';
+  entry?: PlanEntry;
+  owner?: string;
+  retry(): void;
+}) {
+  const label = kind === 'brief' ? 'brief' : 'plan';
+  const capitalized = kind === 'brief' ? 'Brief' : 'Plan';
   if (entry?.plan === null)
     return (
       <p className="document-body muted" role="status">
-        Plan not found. It may have been deleted on this host.
+        {capitalized} not found. It may have been deleted on this host.
       </p>
     );
   if (entry?.plan)
     return (
       <p className="document-body document-error" role="alert">
-        The thread that owns this plan ({owner}) is not on this host.
+        The thread that owns this {label} ({owner}) is not on this host.
       </p>
     );
   if (entry?.error)
@@ -3203,8 +3334,10 @@ function PlanStatus({ entry, owner, retry }: { entry?: PlanEntry; owner?: string
       <div className="document-body" role="alert">
         <div className="plan-load-error">
           <p>
-            {entry.offline ? "Can't reach the host to load this plan" : "Couldn't load this plan"}:{' '}
-            {entry.error}
+            {entry.offline
+              ? `Can't reach the host to load this ${label}`
+              : `Couldn't load this ${label}`}
+            : {entry.error}
           </p>
           <button onClick={retry}>Retry</button>
         </div>
@@ -3212,7 +3345,7 @@ function PlanStatus({ entry, owner, retry }: { entry?: PlanEntry; owner?: string
     );
   return (
     <p className="document-body muted" role="status">
-      Loading plan…
+      Loading {label}…
     </p>
   );
 }

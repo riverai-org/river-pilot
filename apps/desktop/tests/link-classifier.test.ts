@@ -168,8 +168,12 @@ describe('markdownUrl allowlist', () => {
       '/home/ada/file.txt',
       '~/notes.md',
       '#section',
+      'C:\\Users\\ada\\AppData\\Local\\Temp\\rp-win-real-menu.png',
+      'C:%5CUsers%5Cada%5CAppData%5CLocal%5CTemp%5Crp-win-real-menu.png',
+      'C:/Users/ada/AppData/Local/Temp/rp-win-real-menu.png',
     ]) {
       expect(markdownUrl(allowed, 'href')).toBe(allowed);
+      expect(markdownUrl(allowed, 'src')).toBe(allowed);
     }
     expect(markdownUrl('data:image/png;base64,AAAA', 'src')).toBe('data:image/png;base64,AAAA');
     expect(markdownUrl('data:image/png;base64,AAAA', 'href')).toBe('');
@@ -179,9 +183,13 @@ describe('markdownUrl allowlist', () => {
       'vbscript:msgbox(1)',
       'data:text/html,<script>alert(1)</script>',
       'https://example.com/\u0000bad',
+      'C:\\Users\\ada\\\u0000bad.png',
+      'c:alert(1)',
+      'c:relative.png',
       'custom:foo',
     ]) {
       expect(markdownUrl(blocked, 'href')).toBe('');
+      expect(markdownUrl(blocked, 'src')).toBe('');
     }
   });
 });

@@ -3,7 +3,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
+import { fileReference } from '../src/fileReference';
 import { FileHost, Files, type FileAccess } from '../src/hooks';
+import { resolveLocalRevealPath } from '../src/linkActions';
+import { classifyLink } from '../src/linkClassifier';
+import { markdownUrl } from '../src/markdownTree';
 import { MessageAttachments } from '../src/MessageAttachments';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => undefined) }));
@@ -142,4 +146,89 @@ it('shows a picture it cannot read or decode as a card, which still opens and sa
   expect(undecoded.container.querySelector('.image-preview')).toBeNull();
   expect(names(undecoded.container)).toEqual(['shot.png', 'spec.pdf', 'photo.heic']);
   await undecoded.unmount();
+});
+
+it('shows a Windows-path image attachment without needing a workspace cwd', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const winAttachment = String.raw`C:\Users\ada\AppData\Local\river-pilot\attachments\50038285.png`;
+  const readImage = vi
+    .fn<FileAccess['readImage']>()
+    .mockResolvedValue({ path: winAttachment, url: 'data:image/png;base64,AAAA' });
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () =>
+    root.render(
+      <Files.Provider value={{ local: true, readImage }}>
+        <FileHost value={null}>
+          <MessageAttachments
+            attachments={[{ path: winAttachment, name: 'shot.png', mediaType: 'image/png' }]}
+            fail={() => {}}
+          />
+        </FileHost>
+      </Files.Provider>,
+    ),
+  );
+  expect(readImage).toHaveBeenCalledExactlyOnceWith(winAttachment, '', null);
+  expect(container.querySelector('.image-preview-attachment img')?.getAttribute('src')).toBe(
+    'data:image/png;base64,AAAA',
+  );
+  await act(async () => root.unmount());
+});
+
+it('renders Windows attachment thumbnails without cwd and classifies Windows attachment links', async () => {
+  const hash = 'a'.repeat(64);
+  const winPath = `C:\\Users\\dev\\AppData\\Local\\river-pilot\\attachments\\${hash}.png`;
+  const winSlash = `C:/Users/dev/AppData/Local/river-pilot/attachments/${hash}.png`;
+  const winEncoded = `C:%5CUsers%5Cdev%5CAppData%5CLocal%5Criver-pilot%5Cattachments%5C${hash}.png`;
+  const readImage = vi
+    .fn<FileAccess['readImage']>()
+    .mockResolvedValue({ url: 'data:image/png;base64,AAAA', path: winPath });
+
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () =>
+    root.render(
+      <Files.Provider value={{ local: true, readImage }}>
+        <FileHost value={null}>
+          <MessageAttachments
+            attachments={[{ path: winPath, name: 'win.png', mediaType: 'image/png' }]}
+            fail={() => {}}
+          />
+        </FileHost>
+      </Files.Provider>,
+    ),
+  );
+  expect(readImage).toHaveBeenCalledExactlyOnceWith(winPath, '', null);
+  expect(container.querySelector('.image-preview-attachment img')?.getAttribute('alt')).toBe(
+    'win.png',
+  );
+  await act(async () => root.unmount());
+
+  expect(markdownUrl(winSlash, 'href')).toBe(winSlash);
+  expect(markdownUrl(winPath, 'href')).toBe(winPath);
+  expect(markdownUrl(winEncoded, 'href')).toBe(winEncoded);
+  expect(fileReference(winSlash)).toEqual({ path: winSlash, location: undefined });
+  expect(fileReference(winEncoded)).toEqual({ path: winPath, location: undefined });
+  expect(fileReference(`file:///${winSlash}`)).toEqual({ path: winSlash, location: undefined });
+  expect(classifyLink(winSlash)).toEqual({
+    kind: 'file',
+    reference: { path: winSlash, location: undefined },
+  });
+  expect(await resolveLocalRevealPath(winPath, '')).toBe(winPath);
+  expect(await resolveLocalRevealPath('src/app.ts', 'C:\\Users\\dev\\repo')).toBe(
+    'C:\\Users\\dev\\repo\\src\\app.ts',
+  );
+  // POSIX paths preserve literal backslashes in directory and file names.
+  expect(await resolveLocalRevealPath('shot.png', '/tmp/work\\')).toBe('/tmp/work\\/shot.png');
+  expect(await resolveLocalRevealPath('.\\shot.png', '/tmp/work')).toBe('/tmp/work/.\\shot.png');
 });

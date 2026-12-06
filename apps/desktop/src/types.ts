@@ -462,6 +462,8 @@ export interface PlanTask {
 export interface Artifact {
   id: string;
   threadId: string;
+  /** Owning host ID when listed or fetched from a linked peer. */
+  host?: string;
   kind: 'plan' | 'brief' | 'benchmark' | 'handoff';
   previousOwners?: string[];
   todos?: PlanTask[];

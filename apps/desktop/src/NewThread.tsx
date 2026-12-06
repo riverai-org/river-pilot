@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { open } from '@tauri-apps/plugin-dialog';
+import { openFileDialog } from './fileDialog';
 import { act, workflow } from './api';
 import {
   getExtensionThreadFlags,
@@ -437,7 +437,7 @@ export function NewThread({
                   : undefined
               }
               onClick={() => {
-                void open({ directory: true, multiple: false })
+                void openFileDialog({ directory: true, multiple: false })
                   .then((p) => {
                     if (p) setProjectInput(p);
                   })
@@ -567,7 +567,7 @@ export function NewThread({
               : undefined
           }
           onClick={() => {
-            void open({ multiple: false, directory: true })
+            void openFileDialog({ multiple: false, directory: true })
               .then(async (path) => {
                 if (path) created(await workflow<Thread>('', 'restore', { path, host }));
               })

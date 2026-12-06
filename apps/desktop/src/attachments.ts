@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { attachmentMediaType } from './attachmentPreviews';
 import { fileHost } from './hosts';
 import type { Attachment, Thread } from './types';
 
@@ -11,7 +12,7 @@ export async function saveAttachment(
   return invoke<Attachment>('save_attachment', new Uint8Array(await file.arrayBuffer()), {
     headers: {
       'x-attachment-name': asciiJson(file.name || 'pasted.png'),
-      'x-attachment-type': asciiJson(file.type || 'application/octet-stream'),
+      'x-attachment-type': asciiJson(attachmentMediaType(file)),
       ...(host ? { 'x-attachment-host': asciiJson(host) } : {}),
     },
   });

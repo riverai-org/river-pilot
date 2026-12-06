@@ -239,9 +239,11 @@ export function isDocumentTab(tab: WorkspaceTab): boolean {
   return ['plan', 'new-plan', 'external', 'image', 'file', 'browser'].includes(tab.kind);
 }
 
-/** Whether `p` is a Windows absolute filesystem path (`C:\...`, `C:/...`, or UNC `\\...`). */
+/** Whether `p` is a Windows absolute filesystem path (`C:\...`, `C:/...`, or UNC `\\...` / `//server/share`). */
 export function isWindowsAbsolutePath(p: string): boolean {
-  return /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('\\\\');
+  return (
+    /^[a-zA-Z]:[\\/]/.test(p) || p.startsWith('\\\\') || /^\/\/[^/\\]+\/[^/\\]+(?:\/|$)/.test(p)
+  );
 }
 
 /** Whether `p` is an absolute local filesystem path (POSIX `/...` or Windows drive/UNC). */
@@ -257,7 +259,7 @@ export function isLocalAbsolutePath(p: string): boolean {
 export function documentDirectory(path: string, cwd: string): string {
   const lastSlash = path.lastIndexOf('/');
   const sep =
-    isWindowsAbsolutePath(path) || isWindowsAbsolutePath(cwd)
+    isWindowsAbsolutePath(path) || isWindowsAbsolutePath(cwd) || path.startsWith('~\\')
       ? Math.max(lastSlash, path.lastIndexOf('\\'))
       : lastSlash;
   return sep >= 0 ? path.slice(0, sep + 1) : '';

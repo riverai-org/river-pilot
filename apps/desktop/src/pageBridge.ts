@@ -285,7 +285,7 @@ export function canonicalPagePath(path: string): string {
         prefix = '\\\\?\\';
         rest = inner;
       }
-    } else if (rest.startsWith('\\\\')) {
+    } else if (rest.startsWith('\\\\') || rest.startsWith('//')) {
       prefix = '\\\\';
       rest = rest.slice(2);
       minDepth = 2;

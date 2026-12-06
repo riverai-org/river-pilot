@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import { workflow } from './api';
 import { hostsSnapshot, subscribeHosts } from './hosts';
-import { patchBriefSummary } from './planStore';
+import { patchBriefSummaries, patchBriefSummary } from './planStore';
 import type { Artifact, PlanSummary } from './types';
 
 export interface BriefFlags {
@@ -14,13 +14,26 @@ export type BriefIdentity = Pick<Artifact | PlanSummary, 'id' | 'unread' | 'arch
   at?: string;
 };
 
+export type BriefTarget = BriefIdentity & {
+  threadId: string;
+  host?: string;
+};
+
+interface BriefBaseline {
+  unread?: boolean;
+  archived?: boolean;
+  revision?: number;
+  at?: string;
+}
+
 /**
  * Legacy fallback record stored per brief only when its owner daemon rejects
- * `set_brief_state` with `Unknown River Pilot operation`. Recording the daemon
- * baseline (`baseUnread`, `baseArchived`, `baseRevision`, `baseAt`) lets the
- * fallback override a rolled-back peer's unchanged persisted flags while
- * permanently retiring itself as soon as an upgraded daemon changes the brief
- * (new revision, timestamp, or flag value) or accepts `set_brief_state`.
+ * `set_brief_state` as an unknown workflow operation (from either River Pilot
+ * or an older pre-rename daemon). Recording the daemon baseline (`baseUnread`,
+ * `baseArchived`, `baseRevision`, `baseAt`) lets the fallback override a
+ * rolled-back peer's unchanged persisted flags while permanently retiring
+ * itself as soon as an upgraded daemon changes the brief (new revision,
+ * timestamp, or flag value) or accepts `set_brief_state`.
  */
 interface FallbackEntry extends BriefFlags {
   baseUnread?: boolean | null;
@@ -39,8 +52,29 @@ interface PendingEntry {
   archived?: PendingField;
 }
 
-const UNKNOWN_OPERATION = 'Unknown River Pilot operation: set_brief_state';
+interface PendingTokens {
+  unread?: number;
+  archived?: number;
+}
+
+interface BriefStateBatchReply {
+  updated?: Array<{ id: string; unread?: boolean; archived?: boolean }>;
+  unsupported?: string[];
+  failed?: Array<{ id: string; error?: string }>;
+}
+
 const FALLBACK_PREFIX = 'river-pilot-brief-state:';
+const FALLBACK_CONCURRENCY = 8;
+const UNKNOWN_OPERATION_PATTERN = /\bUnknown [A-Za-z0-9 _-]+ operation:\s*([a-z0-9_]+)(?![a-z0-9_])/;
+
+/**
+ * Matches an unknown-operation refusal from both River Pilot and older
+ * pre-rename daemons so mixed-version linked hosts fall back cleanly.
+ */
+function isUnknownOperation(message: string, operation: string): boolean {
+  const match = UNKNOWN_OPERATION_PATTERN.exec(message);
+  return match?.[1] === operation;
+}
 
 /**
  * Per-(brief, field) optimistic overrides keyed by monotonic sequence numbers,
@@ -56,6 +90,8 @@ const subscribers = new Set<() => void>();
 
 /** Memory cache of the per-host legacy fallback dictionary, avoiding JSON.parse during render. */
 let cachedFallback: { key: string; entries: Record<string, FallbackEntry> } | undefined;
+let flushGeneration = 0;
+let flushScheduled = false;
 let listening = false;
 
 function publish() {
@@ -86,9 +122,7 @@ function fallbackEntries(hostId = hostsSnapshot().self.id): Record<string, Fallb
   return entries;
 }
 
-function saveFallback(hostId: string, entries: Record<string, FallbackEntry>) {
-  const key = fallbackKey(hostId);
-  cachedFallback = { key, entries };
+function persistFallbackToStorage(key: string, entries: Record<string, FallbackEntry>) {
   try {
     if (Object.keys(entries).length > 0) localStorage.setItem(key, JSON.stringify(entries));
     else localStorage.removeItem(key);
@@ -97,13 +131,33 @@ function saveFallback(hostId: string, entries: Record<string, FallbackEntry>) {
   }
 }
 
-function writeFallbackFields(
-  hostId: string,
+function saveFallback(hostId: string, entries: Record<string, FallbackEntry>) {
+  const key = fallbackKey(hostId);
+  cachedFallback = { key, entries };
+  flushGeneration++;
+  flushScheduled = false;
+  persistFallbackToStorage(key, entries);
+}
+
+function scheduleFallbackFlush(key: string) {
+  if (flushScheduled) return;
+  flushScheduled = true;
+  const generation = flushGeneration;
+  queueMicrotask(() => {
+    if (!flushScheduled || flushGeneration !== generation) return;
+    flushScheduled = false;
+    if (cachedFallback?.key === key) {
+      persistFallbackToStorage(key, cachedFallback.entries);
+    }
+  });
+}
+
+function applyFallbackFields(
+  all: Record<string, FallbackEntry>,
   id: string,
   patch: BriefFlags,
-  baseline: { unread?: boolean; archived?: boolean; revision?: number; at?: string },
+  baseline: BriefBaseline,
 ) {
-  const all = { ...fallbackEntries(hostId) };
   const next: FallbackEntry = { ...all[id] };
   if (patch.unread !== undefined) {
     next.unread = patch.unread;
@@ -116,6 +170,28 @@ function writeFallbackFields(
     next.baseArchived = baseline.archived ?? null;
   }
   all[id] = next;
+}
+
+function writeFallbackFields(
+  hostId: string,
+  id: string,
+  patch: BriefFlags,
+  baseline: BriefBaseline,
+) {
+  const all = { ...fallbackEntries(hostId) };
+  applyFallbackFields(all, id, patch, baseline);
+  saveFallback(hostId, all);
+}
+
+function writeFallbackBatch(
+  hostId: string,
+  items: ReadonlyArray<{ id: string; patch: BriefFlags; baseline: BriefBaseline }>,
+) {
+  if (items.length === 0) return;
+  const all = { ...fallbackEntries(hostId) };
+  for (const item of items) {
+    applyFallbackFields(all, item.id, item.patch, item.baseline);
+  }
   saveFallback(hostId, all);
 }
 
@@ -128,7 +204,26 @@ function clearFallbackEntry(hostId: string, id: string) {
   saveFallback(hostId, nextAll);
 }
 
-/** Permanently retires obsolete fallback field(s) observed to have diverged on the daemon. */
+function clearFallbackBatch(hostId: string, ids: readonly string[]) {
+  if (ids.length === 0) return;
+  const current = fallbackEntries(hostId);
+  let changed = false;
+  let nextAll: Record<string, FallbackEntry> | undefined;
+  for (const id of ids) {
+    if (!(id in current)) continue;
+    nextAll ??= { ...current };
+    delete nextAll[id];
+    changed = true;
+  }
+  if (changed && nextAll) saveFallback(hostId, nextAll);
+}
+
+/**
+ * Permanently retires obsolete fallback field(s) observed to have diverged on
+ * the daemon. Updates the in-memory cache synchronously and coalesces the
+ * `localStorage` write onto a microtask so retiring 100+ rows during a render
+ * never stalls the frame.
+ */
 function retireFallbackFields(
   hostId: string,
   id: string,
@@ -155,7 +250,9 @@ function retireFallbackFields(
   const nextAll = { ...current };
   if (nextEntry.unread === undefined && nextEntry.archived === undefined) delete nextAll[id];
   else nextAll[id] = nextEntry;
-  saveFallback(hostId, nextAll);
+  const key = fallbackKey(hostId);
+  cachedFallback = { key, entries: nextAll };
+  scheduleFallbackFlush(key);
 }
 
 function ensureListeners() {
@@ -165,6 +262,8 @@ function ensureListeners() {
     const key = fallbackKey();
     if (cachedFallback && cachedFallback.key !== key) {
       cachedFallback = undefined;
+      flushGeneration++;
+      flushScheduled = false;
       publish();
     }
   });
@@ -172,6 +271,8 @@ function ensureListeners() {
     window.addEventListener('storage', (event) => {
       if (event.key === null || event.key.startsWith(FALLBACK_PREFIX)) {
         cachedFallback = undefined;
+        flushGeneration++;
+        flushScheduled = false;
         publish();
       }
     });
@@ -298,10 +399,24 @@ export function useBriefState(enabled = true): number {
   );
 }
 
-function clearPendingFields(
-  id: string,
-  tokens: { unread?: number; archived?: number },
-): BriefFlags {
+function recordPending(id: string, patch: BriefFlags): PendingTokens {
+  const entry: PendingEntry = { ...pending.get(id) };
+  const tokens: PendingTokens = {};
+  if (patch.unread !== undefined) {
+    const seq = ++nextSeq;
+    entry.unread = { value: patch.unread, seq };
+    tokens.unread = seq;
+  }
+  if (patch.archived !== undefined) {
+    const seq = ++nextSeq;
+    entry.archived = { value: patch.archived, seq };
+    tokens.archived = seq;
+  }
+  pending.set(id, entry);
+  return tokens;
+}
+
+function clearPendingFields(id: string, tokens: PendingTokens): BriefFlags {
   const entry = pending.get(id);
   const matched: BriefFlags = {};
   if (!entry) return matched;
@@ -320,48 +435,42 @@ function clearPendingFields(
   return matched;
 }
 
+function singlePayload(brief: BriefTarget, patch: BriefFlags, selfHostId: string) {
+  return {
+    id: brief.id,
+    ...(brief.host && brief.host !== selfHostId ? { host: brief.host } : {}),
+    ...(patch.unread !== undefined ? { unread: patch.unread } : {}),
+    ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
+  };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * Updates `brief`'s unread/archived flags immediately in the UI and persists
  * them to its owner daemon (`set_brief_state`), serializing overlapping writes
  * per brief. Falls back to local storage only if the owner daemon predates
- * `set_brief_state`.
+ * `set_brief_state` (including older pre-rename daemons).
  */
-export function setBriefState(
-  brief: BriefIdentity & { threadId: string },
-  patch: BriefFlags,
-): Promise<void> {
+export function setBriefState(brief: BriefTarget, patch: BriefFlags): Promise<void> {
   if (patch.unread === undefined && patch.archived === undefined) return Promise.resolve();
   ensureListeners();
   const hostId = hostsSnapshot().self.id;
-  const baseline = {
+  const baseline: BriefBaseline = {
     unread: brief.unread,
     archived: brief.archived,
     revision: brief.revision,
     at: brief.at,
   };
-  const entry: PendingEntry = { ...pending.get(brief.id) };
-  const tokens: { unread?: number; archived?: number } = {};
-  if (patch.unread !== undefined) {
-    const seq = ++nextSeq;
-    entry.unread = { value: patch.unread, seq };
-    tokens.unread = seq;
-  }
-  if (patch.archived !== undefined) {
-    const seq = ++nextSeq;
-    entry.archived = { value: patch.archived, seq };
-    tokens.archived = seq;
-  }
-  pending.set(brief.id, entry);
+  const tokens = recordPending(brief.id, patch);
   publish();
 
   const previousQueue = writeQueues.get(brief.id);
   const run = async () => {
     try {
-      await workflow(brief.threadId, 'set_brief_state', {
-        id: brief.id,
-        ...(patch.unread !== undefined ? { unread: patch.unread } : {}),
-        ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
-      });
+      await workflow(brief.threadId, 'set_brief_state', singlePayload(brief, patch, hostId));
       // A confirmed daemon write proves the owner supports `set_brief_state`,
       // so retire any remaining legacy fallback entry for this brief.
       clearFallbackEntry(hostId, brief.id);
@@ -371,9 +480,9 @@ export function setBriefState(
       }
       publish();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = errorMessage(error);
       const settled = clearPendingFields(brief.id, tokens);
-      if (message.includes(UNKNOWN_OPERATION)) {
+      if (isUnknownOperation(message, 'set_brief_state')) {
         if (settled.unread !== undefined || settled.archived !== undefined) {
           writeFallbackFields(hostId, brief.id, settled, baseline);
         }
@@ -393,11 +502,252 @@ export function setBriefState(
   return task;
 }
 
+interface PendingBulkItem {
+  brief: BriefTarget;
+  baseline: BriefBaseline;
+  tokens: PendingTokens;
+}
+
+function summarizeFailures(failures: readonly string[]): Error {
+  if (failures.length === 1) return new Error(failures[0]);
+  return new Error(`Couldn't update ${failures.length} briefs: ${failures[0]}`);
+}
+
+/**
+ * Updates unread/archived flags for a batch of briefs in one optimistic UI
+ * frame (< 16 ms) and persists them via one `set_brief_states` RPC across
+ * local and linked hosts. Falls back cleanly to per-host bounded-concurrency
+ * `set_brief_state` and batched localStorage fallback when a hub or peer runs
+ * an older or pre-rename daemon.
+ */
+export function setBriefStates(briefs: readonly BriefTarget[], patch: BriefFlags): Promise<void> {
+  if (briefs.length === 0 || (patch.unread === undefined && patch.archived === undefined)) {
+    return Promise.resolve();
+  }
+  const seen = new Set<string>();
+  const unique: BriefTarget[] = [];
+  for (const brief of briefs) {
+    if (seen.has(brief.id)) continue;
+    seen.add(brief.id);
+    unique.push(brief);
+  }
+  if (unique.length === 1) return setBriefState(unique[0], patch);
+
+  ensureListeners();
+  const hostId = hostsSnapshot().self.id;
+  const items: PendingBulkItem[] = [];
+  const previousQueues = new Set<Promise<void>>();
+  for (const brief of unique) {
+    const previous = writeQueues.get(brief.id);
+    if (previous) previousQueues.add(previous);
+    items.push({
+      brief,
+      baseline: {
+        unread: brief.unread,
+        archived: brief.archived,
+        revision: brief.revision,
+        at: brief.at,
+      },
+      tokens: recordPending(brief.id, patch),
+    });
+  }
+  publish();
+
+  const applyOutcomes = (
+    updatedIds: ReadonlySet<string>,
+    unsupportedIds: ReadonlySet<string>,
+    errors: readonly string[],
+  ) => {
+    const clearIds: string[] = [];
+    const summaryPatches = new Map<string, BriefFlags>();
+    const fallbackItems: Array<{ id: string; patch: BriefFlags; baseline: BriefBaseline }> = [];
+
+    for (const item of items) {
+      const settled = clearPendingFields(item.brief.id, item.tokens);
+      const hasSettled = settled.unread !== undefined || settled.archived !== undefined;
+      if (updatedIds.has(item.brief.id)) {
+        clearIds.push(item.brief.id);
+        if (hasSettled) summaryPatches.set(item.brief.id, settled);
+      } else if (unsupportedIds.has(item.brief.id)) {
+        if (hasSettled) {
+          fallbackItems.push({
+            id: item.brief.id,
+            patch: settled,
+            baseline: item.baseline,
+          });
+        }
+      }
+    }
+
+    clearFallbackBatch(hostId, clearIds);
+    writeFallbackBatch(hostId, fallbackItems);
+    patchBriefSummaries(summaryPatches);
+    publish();
+
+    if (errors.length > 0) throw summarizeFailures(errors);
+  };
+
+  const runPerHostFallback = async () => {
+    const byHost = new Map<string, PendingBulkItem[]>();
+    const unknownHost: PendingBulkItem[] = [];
+    for (const item of items) {
+      const key = item.brief.host;
+      if (!key) {
+        unknownHost.push(item);
+        continue;
+      }
+      let group = byHost.get(key);
+      if (!group) {
+        group = [];
+        byHost.set(key, group);
+      }
+      group.push(item);
+    }
+
+    const updatedIds = new Set<string>();
+    const unsupportedIds = new Set<string>();
+    const errors: string[] = [];
+
+    const runGroup = async (group: PendingBulkItem[], allowShortCircuit: boolean) => {
+      const [first, ...rest] = group;
+      let hostUnsupported = false;
+      try {
+        await workflow(
+          first.brief.threadId,
+          'set_brief_state',
+          singlePayload(first.brief, patch, hostId),
+        );
+        updatedIds.add(first.brief.id);
+      } catch (error) {
+        const message = errorMessage(error);
+        if (isUnknownOperation(message, 'set_brief_state')) {
+          if (allowShortCircuit) {
+            hostUnsupported = true;
+            for (const item of group) unsupportedIds.add(item.brief.id);
+            return;
+          }
+          unsupportedIds.add(first.brief.id);
+        } else {
+          errors.push(message);
+        }
+      }
+
+      if (rest.length === 0) return;
+      let nextIndex = 0;
+      const workerCount = Math.min(FALLBACK_CONCURRENCY, rest.length);
+      const worker = async () => {
+        while (!hostUnsupported) {
+          const idx = nextIndex++;
+          if (idx >= rest.length) return;
+          const item = rest[idx];
+          try {
+            await workflow(
+              item.brief.threadId,
+              'set_brief_state',
+              singlePayload(item.brief, patch, hostId),
+            );
+            updatedIds.add(item.brief.id);
+          } catch (error) {
+            const message = errorMessage(error);
+            if (isUnknownOperation(message, 'set_brief_state')) {
+              unsupportedIds.add(item.brief.id);
+              if (allowShortCircuit) {
+                hostUnsupported = true;
+                for (let j = nextIndex; j < rest.length; j++) {
+                  unsupportedIds.add(rest[j].brief.id);
+                }
+                return;
+              }
+            } else {
+              errors.push(message);
+            }
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    };
+
+    const tasks: Array<Promise<void>> = [...byHost.values()].map((group) => runGroup(group, true));
+    if (unknownHost.length > 0) tasks.push(runGroup(unknownHost, false));
+    await Promise.all(tasks);
+
+    applyOutcomes(updatedIds, unsupportedIds, errors);
+  };
+
+  const run = async () => {
+    const updates = items.map(({ brief }) => ({
+      id: brief.id,
+      threadId: brief.threadId,
+      ...(brief.host && brief.host !== hostId ? { host: brief.host } : {}),
+      ...(patch.unread !== undefined ? { unread: patch.unread } : {}),
+      ...(patch.archived !== undefined ? { archived: patch.archived } : {}),
+    }));
+    try {
+      const reply = await workflow<BriefStateBatchReply | undefined>('', 'set_brief_states', {
+        updates,
+      });
+      const structured =
+        reply != null &&
+        (Array.isArray(reply.updated) ||
+          Array.isArray(reply.unsupported) ||
+          Array.isArray(reply.failed));
+      if (!structured) {
+        applyOutcomes(new Set(items.map((item) => item.brief.id)), new Set(), []);
+        return;
+      }
+      const updatedIds = new Set((reply.updated ?? []).map((entry) => entry.id));
+      const unsupportedIds = new Set(reply.unsupported ?? []);
+      const errors: string[] = [];
+      const failedIds = new Set<string>();
+      for (const failure of reply.failed ?? []) {
+        failedIds.add(failure.id);
+        errors.push(failure.error || `Couldn't update brief ${failure.id}`);
+      }
+      for (const item of items) {
+        if (
+          !updatedIds.has(item.brief.id) &&
+          !unsupportedIds.has(item.brief.id) &&
+          !failedIds.has(item.brief.id)
+        ) {
+          errors.push(`Brief ${item.brief.id} was not confirmed by the host`);
+        }
+      }
+      applyOutcomes(updatedIds, unsupportedIds, errors);
+    } catch (error) {
+      const message = errorMessage(error);
+      if (isUnknownOperation(message, 'set_brief_states')) {
+        await runPerHostFallback();
+        return;
+      }
+      for (const item of items) {
+        clearPendingFields(item.brief.id, item.tokens);
+      }
+      publish();
+      throw error;
+    }
+  };
+
+  const waitPrior = previousQueues.size
+    ? Promise.all([...previousQueues]).then(() => {})
+    : undefined;
+  const task = waitPrior ? waitPrior.then(run, run) : run();
+  const tail = task.catch(() => {});
+  for (const item of items) {
+    writeQueues.set(item.brief.id, tail);
+    void tail.finally(() => {
+      if (writeQueues.get(item.brief.id) === tail) writeQueues.delete(item.brief.id);
+    });
+  }
+  return task;
+}
+
 /** Clears in-memory overrides and caches between tests. */
 export function resetBriefStateForTest() {
   pending.clear();
   writeQueues.clear();
   cachedFallback = undefined;
+  flushGeneration++;
+  flushScheduled = false;
   nextSeq = 0;
   publish();
 }

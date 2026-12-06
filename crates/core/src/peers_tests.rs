@@ -8228,3 +8228,190 @@ async fn disconnected_or_reconnecting_peer_returns_link_error_for_capability_gat
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn transcript_page_serves_deferred_idle_replica_without_blocking_behind_peer_sync()
+-> Result<()> {
+    struct GatedPeerSession {
+        owner: Core,
+        hub_host: String,
+        worker_tid: String,
+        entered_worker_fetch: Arc<tokio::sync::Notify>,
+        release_worker_fetch: Arc<tokio::sync::Notify>,
+    }
+    impl Session for GatedPeerSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            let is_worker_items = matches!(
+                &request,
+                Request::ItemsSince { thread_id, .. } if thread_id == &self.worker_tid
+            );
+            let entered = self.entered_worker_fetch.clone();
+            let release = self.release_worker_fetch.clone();
+            let owner = self.owner.clone();
+            let hub_host = self.hub_host.clone();
+            Box::pin(async move {
+                if is_worker_items {
+                    entered.notify_waiters();
+                    release.notified().await;
+                }
+                crate::session::handle(&owner, Actor::Peer(hub_host), request).await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "capabilities": [crate::link::SNAPSHOT_SINCE]
+                }
+            })
+        }
+    }
+
+    let (_hub_root, hub) = crate::session_tests::core()?;
+    let (_vm_root, vm) = crate::session_tests::core()?;
+    let vm_host = vm.state.host.clone();
+    let hub_host = hub.state.host.clone();
+
+    // Create idle `Advisor` thread + running `Worker` thread on `vm`.
+    let advisor_tid = thread(&vm, "Advisor")?;
+    vm.state.store.lock().event(&json!({
+        "threadId": advisor_tid,
+        "kind": "item",
+        "item": {
+            "id": "advisor-reply-1",
+            "threadId": advisor_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Cached Advisor reply before restart"
+        }
+    }))?;
+    let worker_tid = thread(&vm, "Running Worker")?;
+
+    let entered_worker_fetch = Arc::new(tokio::sync::Notify::new());
+    let release_worker_fetch = Arc::new(tokio::sync::Notify::new());
+    let peer = Arc::new(Peer::new(
+        vm_host.clone(),
+        "devbox".into(),
+        Arc::new(GatedPeerSession {
+            owner: vm.clone(),
+            hub_host,
+            worker_tid: worker_tid.clone(),
+            entered_worker_fetch: entered_worker_fetch.clone(),
+            release_worker_fetch: release_worker_fetch.clone(),
+        }),
+    ));
+    hub.state.peers.register(peer.clone())?;
+
+    // Initial full sync while `Worker` is idle: `Advisor` replicates its cached items to `hub`.
+    release_worker_fetch.notify_one();
+    crate::peers::spawn_sync(&hub, &vm_host);
+    let init_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !peer.synced() && tokio::time::Instant::now() < init_deadline {
+        release_worker_fetch.notify_one();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(peer.synced(), "initial sync must complete");
+    // User previously opened `Advisor`, caching its items locally (`replica_complete = true`).
+    let seeded_page = crate::session::transcript_page(&hub, advisor_tid.clone(), None).await?;
+    assert!(
+        serde_json::to_string(&seeded_page)?.contains("Cached Advisor reply before restart")
+            && hub.state.store.lock().replica_complete(&advisor_tid)?
+    );
+
+    // Simulate `vm` restarting: `Worker` is now `Running` with a new item, `Advisor` is `Idle`
+    // with a second reply, and `hub`'s peer cursor is invalidated (`rebase` / full resync) so
+    // `apply_snapshot` defers `Advisor` (`is_deferred = true`) while holding `peer.syncing`
+    // blocked on `Worker`'s `ItemsSince`!
+    {
+        let mut vm_store = vm.state.store.lock();
+        let mut w = vm_store.thread(&worker_tid)?;
+        w.status = crate::model::Status::Running;
+        vm_store.save_thread(&w)?;
+        vm_store.event(&json!({
+            "threadId": worker_tid,
+            "kind": "item",
+            "item": {
+                "id": "worker-item-1",
+                "threadId": worker_tid,
+                "kind": "assistant",
+                "state": "running",
+                "text": "heavy worker stream"
+            }
+        }))?;
+        vm_store.event(&json!({
+            "threadId": advisor_tid,
+            "kind": "item",
+            "item": {
+                "id": "advisor-reply-2",
+                "threadId": advisor_tid,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "Fresh Advisor reply before restart"
+            }
+        }))?;
+    }
+    // Clear `peer_cursor` so `sync()` takes a fresh post-restart `Snapshot`, marking idle
+    // `Advisor` deferred while `peer.syncing` blocks on `Running Worker`.
+    hub.state
+        .store
+        .lock()
+        .conn
+        .execute("DELETE FROM peer_cursors WHERE host=?1", [&vm_host])?;
+    hub.state.view.lock().selected = Some(worker_tid.clone());
+    peer.synced.store(false, Ordering::SeqCst);
+
+    let entered_wait = entered_worker_fetch.notified();
+    crate::peers::spawn_sync(&hub, &vm_host);
+    tokio::time::timeout(Duration::from_secs(5), entered_wait)
+        .await
+        .context("peers::sync never reached gated Running Worker fetch")?;
+    assert!(
+        peer.is_deferred(&advisor_tid),
+        "idle Advisor replica is deferred while eager Running Worker syncs"
+    );
+
+    // `transcript_page` for `Advisor` must return immediately from cached items (`stale` set)
+    // instead of hanging behind `peer.syncing`!
+    let immediate_page = tokio::time::timeout(
+        Duration::from_millis(250),
+        crate::session::transcript_page(&hub, advisor_tid.clone(), None),
+    )
+    .await
+    .context("transcript_page blocked behind peer.syncing!")??;
+    let immediate_str = serde_json::to_string(&immediate_page)?;
+    assert!(
+        immediate_str.contains("Cached Advisor reply before restart")
+            && immediate_page["stale"].is_object(),
+        "immediate transcript_page must serve cached items with stale marker: {immediate_str}"
+    );
+
+    // Once `Running Worker` finishes and `peers::sync()` releases `peer.syncing`, the reread
+    // triggered by `river-pilot-peer-synced` catches up `Advisor`'s deferred delta cleanly.
+    release_worker_fetch.notify_waiters();
+    let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !peer.synced() && tokio::time::Instant::now() < sync_deadline {
+        release_worker_fetch.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        peer.synced(),
+        "post-restart sync must finish once worker fetch releases"
+    );
+
+    let caught_up_page = crate::session::transcript_page(&hub, advisor_tid.clone(), None).await?;
+    let caught_up_str = serde_json::to_string(&caught_up_page)?;
+    assert!(
+        caught_up_str.contains("Fresh Advisor reply before restart")
+            && caught_up_page["stale"].is_null()
+            && !peer.is_deferred(&advisor_tid)
+            && hub.state.store.lock().replica_complete(&advisor_tid)?,
+        "follow-up transcript_page after peer sync must catch up deferred items: {caught_up_str}"
+    );
+    Ok(())
+}

@@ -10,17 +10,18 @@ use std::{
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use river_pilot_core::app::Launch;
+#[cfg(target_os = "macos")]
+use river_pilot_core::keybindings;
 use river_pilot_core::{
-    action::Action, keybindings, link::Link, log::Seq, notify::NotificationTarget, session::Request,
+    action::Action, link::Link, log::Seq, notify::NotificationTarget, session::Request,
 };
 use serde_json::{Value, json};
-use tauri::{
-    Emitter, Manager,
-    menu::{
-        AboutMetadata, MenuBuilder, MenuItem, MenuItemBuilder, PredefinedMenuItem, Submenu,
-        SubmenuBuilder,
-    },
+#[cfg(target_os = "macos")]
+use tauri::menu::{
+    AboutMetadata, MenuBuilder, MenuItem, MenuItemBuilder, PredefinedMenuItem, Submenu,
+    SubmenuBuilder,
 };
+use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::util::SubscriberInitExt;
@@ -65,6 +66,13 @@ fn should_hide_on_close(quitting: bool) -> bool {
     !quitting
 }
 
+/// On Linux and Windows (where the frameless window has no native menu bar), closing before
+/// `App` has mounted exits cleanly instead of hiding an unrecoverable startup shell.
+#[cfg(any(not(target_os = "macos"), test))]
+fn should_quit_unloaded_on_close(quitting: bool, loaded: bool) -> bool {
+    !quitting && !loaded
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExitDecision {
     /// Let Tauri proceed with exit (for example `app.exit(code)`).
@@ -105,6 +113,7 @@ struct StartupWindow {
 fn frontend_ready(app: tauri::AppHandle, dark: bool) -> Result<u64, String> {
     let startup = app.state::<StartupWindow>();
     *startup.loaded.lock() = false;
+    crate::frame_keys::set_listener_ready(false);
     let mut ready = startup.ready.lock();
     if *ready || app.try_state::<StartupFailed>().is_some() {
         return Ok(startup.started.elapsed().as_millis() as u64);
@@ -260,6 +269,7 @@ fn initialize_state(app: &tauri::AppHandle) -> Result<()> {
 fn startup_failed(app: &tauri::AppHandle, message: String) {
     error!(%message, "River Pilot failed to initialize");
     eprintln!("River Pilot failed to initialize: {message}");
+    crate::tray::remove_on_main_thread(app);
     if river_pilot_core::agent::hands_off() {
         crate::hub::stop_owned_daemon();
         crate::single_instance::destroy(app);
@@ -775,6 +785,14 @@ where
                 .as_ref()
                 .map(|instance| instance.display_name.as_str())
                 .unwrap_or(&default_product_name_for_setup);
+            crate::tray::configure(
+                app.handle(),
+                app_display_name,
+                instance_for_setup
+                    .as_ref()
+                    .map(|instance| instance.id.as_str()),
+            );
+            #[cfg(target_os = "macos")]
             menu(app, app_display_name)?;
             let background = river_pilot_core::agent::hands_off();
             let mut window = window_scripts.add(
@@ -787,6 +805,10 @@ where
             );
             if let Some(instance) = &instance_for_setup {
                 window = window.title(&instance.display_name);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                window = window.decorations(false);
             }
             app.manage(AppNotices::default());
             #[cfg(target_os = "macos")]
@@ -833,6 +855,8 @@ where
             app.manage(compose.clone());
             crate::compose::start(app.handle(), compose);
             app.manage(ReloadAsks::default());
+            #[cfg(target_os = "linux")]
+            app.manage(crate::file_drop::DroppedFiles::default());
             app.manage(StartupWindow {
                 ready: Mutex::new(false),
                 loaded: Mutex::new(false),
@@ -855,14 +879,26 @@ where
                 error!(error = %format!("{error:#}"), "Linux webview font sync unavailable");
             }
             #[cfg(target_os = "linux")]
+            if let Err(error) = crate::linux_resize::install(&window) {
+                error!(error = %format!("{error:#}"), "Linux webview resize resync unavailable");
+            }
+            #[cfg(target_os = "linux")]
             if let Err(error) = crate::pinch::forward(&window) {
                 error!(error = %format!("{error:#}"), "touchpad pinches magnify the window");
+            }
+            #[cfg(target_os = "linux")]
+            if let Err(error) = crate::file_drop::forward(&window) {
+                error!(error = %format!("{error:#}"), "Linux file drag-and-drop unavailable");
             }
             #[cfg(target_os = "linux")]
             if let Err(error) = crate::page_preview::install_linux(&window) {
                 error!(error = %format!("{error:#}"), "HTML preview links and selection quote unavailable");
             }
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(target_os = "linux")]
+            if let Err(error) = crate::file_dialog::install_linux_file_chooser(&window) {
+                error!(error = %format!("{error:#}"), "Linux portal file chooser unavailable");
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             if let Err(error) = crate::frame_keys::forward(&window) {
                 error!(error = %format!("{error:#}"), "keys pressed in a preview go unheard");
             }
@@ -915,6 +951,12 @@ where
             crate::links::test_open_link,
             #[cfg(all(target_os = "linux", feature = "desktop-test"))]
             crate::pinch::test_gdk_input,
+            #[cfg(target_os = "linux")]
+            crate::file_drop::read_dropped_file,
+            #[cfg(target_os = "linux")]
+            crate::file_drop::discard_dropped_files,
+            #[cfg(target_os = "linux")]
+            crate::file_drop::set_linux_file_drop_accepted,
             frontend_loaded,
             startup_migration,
             startup_daemon_starting,
@@ -945,15 +987,19 @@ where
             save_attachment_as,
             copy_image,
             save_file,
+            crate::file_dialog::pick_path,
             open_config,
             attach_resumed,
             attach_badge,
+            reload_window,
             reload_heard,
             reload_save_failed,
+            execute_edit_command,
             attach_sync_progress,
             reconnect_now,
             retired_shared_profiles,
             set_menu_keys,
+            set_frame_keys_ready,
             set_thread_menu,
             crate::platform::installed_font_families,
             crate::browser::browser_show,
@@ -1052,8 +1098,23 @@ where
             _ if crate::browser::is_page(window.label()) => {},
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                if !should_hide_on_close(is_quitting(window.app_handle())) {
+                let quitting = is_quitting(window.app_handle());
+                if !should_hide_on_close(quitting) {
                     return;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let loaded = window
+                        .app_handle()
+                        .try_state::<StartupWindow>()
+                        .is_some_and(|startup| *startup.loaded.lock());
+                    if should_quit_unloaded_on_close(quitting, loaded) {
+                        let handle = window.app_handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            quit(handle).await;
+                        });
+                        return;
+                    }
                 }
                 crate::browser::set_main_hidden(window.app_handle(), true);
                 // A hidden window must not keep the menu bar and Dock hidden.
@@ -1116,11 +1177,15 @@ where
     app.run(|handle, event| {
         if handle.try_state::<StartupFailed>().is_some() {
             if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+                crate::tray::remove_on_main_thread(handle);
                 crate::hub::stop_owned_daemon();
                 crate::single_instance::destroy(handle);
                 std::process::exit(1);
             }
             return;
+        }
+        if matches!(event, tauri::RunEvent::Ready) {
+            crate::tray::install(handle);
         }
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = event {
@@ -1135,6 +1200,7 @@ where
             }
         }
         if matches!(event, tauri::RunEvent::Exit) {
+            crate::tray::remove_on_main_thread(handle);
             if crate::hub::owns_isolated_daemon() {
                 if let Some(hub) = handle.try_state::<Hub>() {
                     hub.0.stop();
@@ -1207,8 +1273,43 @@ pub(crate) fn focus(app: &tauri::AppHandle) {
         return;
     }
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.set_focus();
+        #[cfg(target_os = "macos")]
+        let _ = app.show();
+        #[cfg(target_os = "linux")]
+        {
+            let linux_window = window.clone();
+            if app
+                .run_on_main_thread(move || {
+                    use gtk::prelude::{GtkWindowExt, WidgetExt};
+                    if let Ok(gtk_win) = linux_window.gtk_window() {
+                        gtk_win.deiconify();
+                        gtk_win.show_all();
+                        gtk_win.present();
+                    } else {
+                        if linux_window.is_minimized().unwrap_or(false) {
+                            let _ = linux_window.unminimize();
+                        }
+                        let _ = linux_window.show();
+                        let _ = linux_window.set_focus();
+                    }
+                })
+                .is_err()
+            {
+                if window.is_minimized().unwrap_or(false) {
+                    let _ = window.unminimize();
+                }
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if window.is_minimized().unwrap_or(false) {
+                let _ = window.unminimize();
+            }
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
         crate::browser::set_main_hidden(app, false);
     }
 }
@@ -1279,10 +1380,12 @@ fn take_notification_target() -> Option<NotificationTarget> {
 }
 
 /// Native menu items whose accelerators follow `keybindings.toml`.
+#[cfg(target_os = "macos")]
 struct MenuKeys(Vec<(&'static str, MenuItem<tauri::Wry>)>);
 
 /// Takes the bindings `keybindings.toml` sets, for the menu's accelerators
 /// and for the keys pressed in a preview the window hears (`frame_keys`).
+#[cfg(target_os = "macos")]
 #[tauri::command]
 fn set_menu_keys(
     app: tauri::AppHandle,
@@ -1312,11 +1415,27 @@ fn set_menu_keys(
     }
 }
 
+#[tauri::command]
+fn set_frame_keys_ready(ready: bool) {
+    crate::frame_keys::set_listener_ready(ready);
+}
+
+/// On Linux and Windows, River Pilot draws its menu bar in the window rather than
+/// through a native OS menu bar, so `set_menu_keys` only forwards the bindings to `frame_keys`.
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+fn set_menu_keys(bindings: BTreeMap<String, Vec<String>>) -> Result<(), String> {
+    crate::frame_keys::bind(&bindings);
+    Ok(())
+}
+
 /// The Thread menu of the menu bar, which the window fills for the thread on
 /// screen.
+#[cfg(target_os = "macos")]
 struct ThreadMenu(Submenu<tauri::Wry>);
 
 /// One action of the Thread menu, as the window's thread menu lists it.
+#[cfg(target_os = "macos")]
 #[derive(serde::Deserialize)]
 struct ThreadMenuItem {
     id: String,
@@ -1326,17 +1445,22 @@ struct ThreadMenuItem {
 }
 
 /// The id of a Thread menu item is this and the window's id for the action.
+#[cfg(target_os = "macos")]
 const THREAD_ITEM: &str = "thread:";
 /// The id of a View or Go item is this and the shortcut action it runs.
+#[cfg(target_os = "macos")]
 const KEY_ITEM: &str = "key:";
 /// The id of a Go item that opens a view is this and the view's action.
+#[cfg(target_os = "macos")]
 const VIEW_ITEM: &str = "view:";
 /// The id of a dev-only Debug menu item is this and its debug action.
+#[cfg(target_os = "macos")]
 const DEBUG_ITEM: &str = "debug:";
 
 /// Replaces the Thread menu's items with the actions the window lists for the
 /// thread on screen, a separator between groups. The menu is disabled while
 /// no thread is on screen.
+#[cfg(target_os = "macos")]
 #[tauri::command]
 fn set_thread_menu(app: tauri::AppHandle, items: Vec<ThreadMenuItem>) -> Result<(), String> {
     let Some(menu) = app.try_state::<ThreadMenu>() else {
@@ -1346,6 +1470,112 @@ fn set_thread_menu(app: tauri::AppHandle, items: Vec<ThreadMenuItem>) -> Result<
         .map_err(|error| format!("Setting the Thread menu: {error:#}"))
 }
 
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+fn set_thread_menu() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn edit_command_name(command: &str) -> Option<&'static str> {
+    match command {
+        "undo" => Some("Undo"),
+        "redo" => Some("Redo"),
+        "cut" => Some("Cut"),
+        "copy" => Some("Copy"),
+        "paste" => Some("Paste"),
+        "select_all" => Some("SelectAll"),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_edit_command_payload(command: &str) -> Option<String> {
+    let blink_command = edit_command_name(command)?;
+    Some(
+        json!({
+            "type": "rawKeyDown",
+            "commands": [blink_command],
+        })
+        .to_string(),
+    )
+}
+
+/// Runs a native WebKitGTK editing command in the main window for the Linux
+/// header Edit menu without relying on DOM clipboard permissions.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+fn execute_edit_command(app: tauri::AppHandle, command: String) -> Result<(), String> {
+    use webkit2gtk::WebViewExt;
+
+    let webkit_command = edit_command_name(&command)
+        .ok_or_else(|| format!("Unsupported edit command: {command}"))?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or("Main window is missing")?;
+    window
+        .with_webview(move |webview| {
+            webview.inner().execute_editing_command(webkit_command);
+        })
+        .map_err(|error| format!("Running edit command {command}: {error}"))
+}
+
+/// Runs a native Blink editing command in the main WebView2 window for the
+/// Windows header Edit menu via DevTools Protocol `Input.dispatchKeyEvent`,
+/// avoiding `document.execCommand('paste')` blocks and global `SendInput`.
+#[cfg(target_os = "windows")]
+#[tauri::command]
+fn execute_edit_command(app: tauri::AppHandle, command: String) -> Result<(), String> {
+    use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
+    use windows_core::{HSTRING, w};
+
+    let payload = windows_edit_command_payload(&command)
+        .ok_or_else(|| format!("Unsupported edit command: {command}"))?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or("Main window is missing")?;
+    let command_for_log = command.clone();
+    window
+        .with_webview(move |webview| {
+            // SAFETY: `with_webview` runs on the main UI thread where `controller()`
+            // owns the live `ICoreWebView2Controller` and `CoreWebView2()`.
+            let result = unsafe {
+                webview.controller().CoreWebView2().and_then(|core| {
+                    let params = HSTRING::from(&payload);
+                    let log_name = command_for_log.clone();
+                    let handler = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                        move |error_code, _response| {
+                            if let Err(error) = error_code {
+                                error!(
+                                    command = %log_name,
+                                    %error,
+                                    "WebView2 editing command failed"
+                                );
+                            }
+                            Ok(())
+                        },
+                    ));
+                    core.CallDevToolsProtocolMethod(w!("Input.dispatchKeyEvent"), &params, &handler)
+                })
+            };
+            if let Err(error) = result {
+                error!(
+                    command = %command_for_log,
+                    %error,
+                    "dispatching WebView2 editing command"
+                );
+            }
+        })
+        .map_err(|error| format!("Running edit command {command}: {error}"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[tauri::command]
+fn execute_edit_command() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn fill_thread_menu(
     app: &tauri::AppHandle,
     menu: &Submenu<tauri::Wry>,
@@ -1368,6 +1598,7 @@ fn fill_thread_menu(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn menu(app: &tauri::App, app_display_name: &str) -> Result<()> {
     let mut keyed = Vec::new();
     let mut item = |id: &str, text: &str, action: &'static str| -> Result<MenuItem<tauri::Wry>> {
@@ -1485,6 +1716,7 @@ fn menu(app: &tauri::App, app_display_name: &str) -> Result<()> {
         .item(&opens("open_work_log", "Work Log")?)
         .item(&opens("open_prs", "Pull Requests")?)
         .item(&opens("open_plans", "Plans")?)
+        .item(&opens("open_briefs", "Briefs")?)
         .item(&opens("open_daily", "Daily")?)
         .item(&opens("open_analytics", "Analytics")?)
         .item(&opens("open_simulator", "Simulator")?)
@@ -2093,10 +2325,17 @@ async fn install_update(
     build_id: String,
     channel: crate::update::Channel,
     sequence: Option<u64>,
+    interrupt: Option<bool>,
 ) -> Result<crate::update::InstallOutcome, String> {
-    crate::update::install(&app, &build_id, channel, sequence)
-        .await
-        .map_err(|error| format!("{error:#}"))
+    crate::update::install(
+        &app,
+        &build_id,
+        channel,
+        sequence,
+        interrupt.unwrap_or(false),
+    )
+    .await
+    .map_err(|error| format!("{error:#}"))
 }
 
 /// The interface reloaded after a resync and re-sent its selection; the
@@ -2451,26 +2690,33 @@ async fn copy_image(app: tauri::AppHandle, request: tauri::ipc::Request<'_>) -> 
 /// Asks where to save a file named `name`, starting in Downloads. `None`
 /// when the user cancels.
 async fn save_destination(app: &tauri::AppHandle, name: &str) -> Result<Option<PathBuf>, String> {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
-    let mut dialog = app.dialog().file().set_file_name(name);
-    if let Ok(downloads) = app.path().download_dir() {
-        dialog = dialog.set_directory(downloads);
+    #[cfg(target_os = "linux")]
+    {
+        crate::file_dialog::save_file(app, name, app.path().download_dir().ok()).await
     }
-    if let Some(window) = app.get_webview_window("main") {
-        dialog = dialog.set_parent(&window);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut dialog = app.dialog().file().set_file_name(name);
+        if let Ok(downloads) = app.path().download_dir() {
+            dialog = dialog.set_directory(downloads);
+        }
+        if let Some(window) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&window);
+        }
+        dialog.save_file(move |path| {
+            let _ = sender.send(path);
+        });
+        let Some(path) = receiver
+            .await
+            .map_err(|_| "The save dialog closed without an answer")?
+        else {
+            return Ok(None);
+        };
+        path.into_path()
+            .map(Some)
+            .map_err(|error| format!("The chosen destination is not a file path: {error}"))
     }
-    dialog.save_file(move |path| {
-        let _ = sender.send(path);
-    });
-    let Some(path) = receiver
-        .await
-        .map_err(|_| "The save dialog closed without an answer")?
-    else {
-        return Ok(None);
-    };
-    path.into_path()
-        .map(Some)
-        .map_err(|error| format!("The chosen destination is not a file path: {error}"))
 }
 
 /// Saves content a window shows (an image, a diagram, a table) where the
@@ -2579,9 +2825,30 @@ pub(crate) async fn exit_cleanly(app: &tauri::AppHandle, code: i32) {
     {
         return;
     }
+    crate::tray::remove(app).await;
     #[cfg(target_os = "linux")]
     teardown_linux_webviews(app).await;
     app.exit(code);
+}
+
+pub(crate) fn request_quit(app: &tauri::AppHandle) {
+    let has_hub = app.try_state::<Hub>().is_some();
+    let loaded = app
+        .try_state::<StartupWindow>()
+        .is_some_and(|startup| *startup.loaded.lock());
+    match exit_decision(is_quitting(app), has_hub, loaded, None) {
+        ExitDecision::HoldForTeardown => {}
+        ExitDecision::PromptWindow => {
+            focus(app);
+            let _ = app.emit("river-pilot-quit", ());
+        }
+        ExitDecision::Allow => {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                quit(app).await;
+            });
+        }
+    }
 }
 
 #[tauri::command]
@@ -2616,6 +2883,13 @@ impl ReloadAsks {
     fn answered(&self, ask: u64) -> bool {
         self.heard.load(Ordering::SeqCst) >= ask
     }
+}
+
+/// Asks the window to save its drafts and reload, as the native Reload Window
+/// menu item does.
+#[tauri::command]
+fn reload_window(app: tauri::AppHandle) {
+    ask_window_to_reload(&app);
 }
 
 /// The window heard River Pilot > Reload Window and is saving its drafts before
@@ -2687,12 +2961,18 @@ fn offer_reload_discarding_drafts(app: &tauri::AppHandle, why: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExitDecision, ReloadAsks, dev_env, exit_decision, logger, should_hide_on_close};
+    use super::{
+        ExitDecision, ReloadAsks, dev_env, edit_command_name, exit_decision, logger,
+        should_hide_on_close, should_quit_unloaded_on_close, windows_edit_command_payload,
+    };
 
     #[test]
     fn close_requested_hides_unless_quitting() {
         assert!(should_hide_on_close(false));
         assert!(!should_hide_on_close(true));
+        assert!(should_quit_unloaded_on_close(false, false));
+        assert!(!should_quit_unloaded_on_close(false, true));
+        assert!(!should_quit_unloaded_on_close(true, false));
     }
 
     #[test]
@@ -2715,6 +2995,30 @@ mod tests {
         );
         assert_eq!(exit_decision(false, true, false, None), ExitDecision::Allow);
         assert_eq!(exit_decision(false, false, true, None), ExitDecision::Allow);
+    }
+
+    #[test]
+    fn edit_command_name_maps_only_known_editing_actions() {
+        assert_eq!(edit_command_name("undo"), Some("Undo"));
+        assert_eq!(edit_command_name("redo"), Some("Redo"));
+        assert_eq!(edit_command_name("cut"), Some("Cut"));
+        assert_eq!(edit_command_name("copy"), Some("Copy"));
+        assert_eq!(edit_command_name("paste"), Some("Paste"));
+        assert_eq!(edit_command_name("select_all"), Some("SelectAll"));
+        assert_eq!(edit_command_name("delete"), None);
+        assert_eq!(edit_command_name(""), None);
+    }
+
+    #[test]
+    fn windows_edit_command_payload_formats_blink_dispatch_key_event() {
+        let paste: serde_json::Value =
+            serde_json::from_str(&windows_edit_command_payload("paste").expect("paste payload"))
+                .expect("valid JSON");
+        assert_eq!(
+            paste,
+            serde_json::json!({ "type": "rawKeyDown", "commands": ["Paste"] })
+        );
+        assert!(windows_edit_command_payload("delete").is_none());
     }
 
     #[test]

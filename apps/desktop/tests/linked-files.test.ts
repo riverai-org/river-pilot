@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { attachmentMediaType } from '../src/attachmentPreviews';
 import { saveAttachment } from '../src/attachments';
 import { findLinkedFile, mediaTypeOf } from '../src/linkedFiles';
 
@@ -142,8 +143,22 @@ describe('files a message links', () => {
     expect(invoke).toHaveBeenCalledTimes(1);
   });
 
-  it('reads a media type from the extension, whatever its case', () => {
+  it('reads a media type from the extension, whatever its case, ignoring Object.prototype keys', () => {
     expect(mediaTypeOf(`/a/attachments/${hash}.JPG`)).toBe('image/jpeg');
     expect(mediaTypeOf(`/a/attachments/${hash}`)).toBe('application/octet-stream');
+    expect(mediaTypeOf(`C:\\Users\\dev.box\\attachments\\${hash}.WEBP`)).toBe('image/webp');
+    expect(mediaTypeOf(`C:\\Users\\dev.box\\attachments\\${hash}`)).toBe(
+      'application/octet-stream',
+    );
+    expect(mediaTypeOf('notes.constructor')).toBe('application/octet-stream');
+    expect(mediaTypeOf('notes.__proto__')).toBe('application/octet-stream');
+    expect(mediaTypeOf('notes.toString')).toBe('application/octet-stream');
+    expect(attachmentMediaType({ name: 'notes.constructor', type: '' })).toBe(
+      'application/octet-stream',
+    );
+    expect(attachmentMediaType({ name: 'notes.__proto__', type: '' })).toBe(
+      'application/octet-stream',
+    );
+    expect(attachmentMediaType({ name: 'x.bin', type: 'constructor' })).toBe('constructor');
   });
 });

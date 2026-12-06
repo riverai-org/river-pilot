@@ -490,7 +490,24 @@ class MockCommand:
         if os.environ.get("FAIL_CODESIGN"):
             self.fail("signature rejected")
 
+    def run_SetFile(self):
+        if self.args[:2] != ["-a", "C"]:
+            self.fail(f"Unexpected SetFile command: {self.args}")
+        self.state["volume_icon"] = self.args[-1] == self.state.get("mounted")
+
     def run_hdiutil(self):
+        if self.args[:1] == ["attach"]:
+            self.state["mounted"] = self.option("-mountpoint")
+            return
+        if self.args[:1] == ["detach"]:
+            if self.state.pop("mounted", None) != self.args[1]:
+                self.fail(f"{self.args[1]}: not mounted")
+            return
+        if self.args[:1] == ["convert"]:
+            if self.option("-format") != "UDZO" or "mounted" in self.state:
+                self.fail(f"Unexpected hdiutil convert: {self.args}")
+            Path(self.option("-o")).write_bytes(Path(self.args[1]).read_bytes())
+            return
         if self.args[:1] != ["create"]:
             self.fail(f"Unexpected hdiutil command: {self.args}")
         busy = int(os.environ.get("MOCK_HDIUTIL_BUSY", "0"))

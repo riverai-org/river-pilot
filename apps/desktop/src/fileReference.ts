@@ -8,17 +8,26 @@ export interface FileReference {
   location?: FileLocation;
 }
 
+/** Whether a path or URI reference starts with a Windows drive prefix (`C:\...`, `C:/...`, or `C:%5C...`). */
+export const WINDOWS_DRIVE_PATH = /^[a-z]:(?:[\\/]|%5c)/i;
+
 export function fileReference(href: string): FileReference | undefined {
   if (!href || href.startsWith('#')) return;
   let path = href;
-  if (/^file:\/\//i.test(path)) {
+  const isFileUrl = /^file:\/\//i.test(path);
+  if (isFileUrl) {
     if (!URL.canParse(path)) return;
     const url = new URL(path);
     if (url.hostname && url.hostname !== 'localhost') return;
     path = url.pathname + url.hash;
-  } else if (/^[a-z][a-z\d+.-]*:/i.test(path) && !/^[^/:]+:\d+(?::\d+)?$/.test(path)) {
+  } else if (
+    !WINDOWS_DRIVE_PATH.test(path) &&
+    /^[a-z][a-z\d+.-]*:/i.test(path) &&
+    !/^[^/:]+:\d+(?::\d+)?$/.test(path)
+  ) {
     // A `scheme:` prefix names a URI (`doi:10.1000/182`, `arXiv:2510.13786`) unless all that
-    // follows the name is a `:line` or `:line:column` location, as in `main.rs:12:3`.
+    // follows the name is a `:line` or `:line:column` location, as in `main.rs:12:3`, or a
+    // Windows drive prefix (`C:\...`, `C:/...`).
     return;
   }
   const match = /(?:#L(\d+)(?:C(\d+))?(?:-L?\d+(?:C\d+)?)?|:(\d+)(?::(\d+))?)$/.exec(path);
@@ -31,7 +40,9 @@ export function fileReference(href: string): FileReference | undefined {
   if (match) path = path.slice(0, match.index);
   else path = path.split('#')[0];
   try {
-    return path ? { path: decodeURIComponent(path), location } : undefined;
+    let decoded = decodeURIComponent(path);
+    if (isFileUrl && /^\/[a-z]:[\\/]/i.test(decoded)) decoded = decoded.slice(1);
+    return decoded ? { path: decoded, location } : undefined;
   } catch {
     return undefined;
   }
@@ -64,7 +75,7 @@ export function inlineFileReference(text: string): boolean {
   return (
     !!reference &&
     (!!reference.location ||
-      /^(?:\.{0,2}\/|~\/)/.test(reference.path) ||
+      /^(?:\.{0,2}\/|~\/|[a-z]:[\\/]|\\\\)/i.test(reference.path) ||
       /^[^/]+(?:\/[^/]+)*\/(?![\d.]+\.\d[a-z\d]*$)[\p{L}\p{N}_.-]+\.(?=[a-z\d]*[a-z])[a-z\d]+$/iu.test(
         reference.path,
       ))
@@ -102,7 +113,7 @@ export function resolveInlineFileReference(
 ): { href: string; resolved: boolean } | undefined {
   if (inlineFileReference(text)) {
     const ref = fileReference(text);
-    if (ref?.location && !ref.path.includes('/') && basenames) {
+    if (ref?.location && !ref.path.includes('/') && !ref.path.includes('\\') && basenames) {
       const matched = basenames.get(ref.path);
       if (typeof matched === 'string' && matched !== ref.path) {
         return { href: formatFileLocation(matched, ref.location), resolved: true };

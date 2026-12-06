@@ -80,6 +80,7 @@ export const config = {
         './tests/theme-colors.e2e.mjs',
         './tests/status-bar-pin.e2e.mjs',
         './tests/ui-zoom.e2e.mjs',
+        './tests/custom-header.e2e.mjs',
         './tests/mermaid.e2e.mjs',
         './tests/markdown-math.e2e.mjs',
         './tests/message-line-breaks.e2e.mjs',

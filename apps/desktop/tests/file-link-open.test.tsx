@@ -1466,6 +1466,46 @@ describe('remote-host file link opening, error reporting, and zero-jump loading'
     );
   });
 
+  it('loads workspace image tabs whose paths contain # or % characters on POSIX and Windows', async () => {
+    const specialPath = '/Users/ada/Desktop/mockup #2 100%.png';
+    const pngDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const localThread: Thread = {
+      ...remoteThread,
+      id: 'local-special-image',
+      cwd: '/Users/ada/Desktop',
+      host: undefined,
+    };
+    const imageTab: WorkspaceTab = {
+      id: `file:${specialPath}`,
+      kind: 'image',
+      path: specialPath,
+      cwd: localThread.cwd,
+      host: null,
+    };
+    localStorage.setItem(
+      `river-pilot-workspace-${localThread.id}`,
+      JSON.stringify({ tabs: [instructionsTab, imageTab], active: imageTab.id, document: '' }),
+    );
+
+    const readImage = vi.fn<FileAccess['readImage']>(async (path) => ({
+      url: pngDataUrl,
+      path,
+    }));
+    const history = createNavigation(
+      { thread: localThread.id, document: imageTab },
+      sessionStorage,
+    );
+    await act(async () =>
+      root.render(<Harness history={history} thread={localThread} readImage={readImage} />),
+    );
+    await vi.waitFor(() =>
+      expect(container.querySelector('.image-preview img')?.getAttribute('src')).toBe(pngDataUrl),
+    );
+    expect(readImage).toHaveBeenCalledWith(specialPath, localThread.cwd, null);
+    expect(container.querySelector('.image-error')).toBeNull();
+  });
+
   it('revalidates a healthy open text tab when its file is atomically replaced with a symlink to another file', async () => {
     const originalPath = '/repo/notes.md';
     const symlinkTarget = '/other/notes.md';

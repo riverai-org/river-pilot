@@ -63,9 +63,11 @@ import {
   shouldIgnoreLinkClick,
 } from './linkActions';
 import { LinkContextMenu, type LinkMenuTarget } from './LinkContextMenu';
+import { isLocalAbsolutePath } from './workspace';
 import { placeAbove } from './placement';
 import { PlanReference, remarkPlanIds } from './PlanReference';
 import { remarkWebLinks } from './remarkWebLinks';
+import { remarkWindowsPaths } from './remarkWindowsPaths';
 import { ThreadReference } from './ThreadReference';
 import { useLinkOpeners } from './useLinkOpeners';
 import { useWorkspaceBasenameIndex } from './workspaceFiles';
@@ -82,6 +84,7 @@ import {
 
 const remarkPlugins = [
   remarkGfm,
+  remarkWindowsPaths,
   remarkWebLinks,
   remarkTaskInProgress,
   remarkNextTask,
@@ -214,7 +217,11 @@ function MarkdownCode({ children, className, node }: ComponentProps<'code'> & Ex
   const explicit = !insideLink && inline && inlineFileReference(text);
   const explicitRef = explicit ? fileReference(text) : undefined;
   const bare = !insideLink && inline && !explicit && bareFileCandidate(text);
-  const needsIndex = bare || (!!explicitRef?.location && !explicitRef.path.includes('/'));
+  const needsIndex =
+    bare ||
+    (!!explicitRef?.location &&
+      !explicitRef.path.includes('/') &&
+      !explicitRef.path.includes('\\'));
   const basenames = useWorkspaceBasenameIndex(cwd, host, needsIndex);
 
   if (language === 'math')
@@ -939,7 +946,8 @@ function LocalPathChip({
   const routedHost =
     path !== undefined ? path.host : menu ? rankHostsForPath(reference.path, host).primary : host;
   const effectiveCwd = routedHost === host ? (cwd ?? '') : '';
-  const canRevealLocal = routedHost === null && (!effectiveCwd || effectiveCwd.startsWith('/'));
+  const canRevealLocal =
+    routedHost === null && (!effectiveCwd || isLocalAbsolutePath(effectiveCwd));
 
   return (
     <>

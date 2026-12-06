@@ -107,6 +107,7 @@ pub(crate) const REPLAY: &[(&str, Replay)] = &[
     ("create_brief", Replay::Unsafe),
     ("update_brief", Replay::Unsafe),
     ("set_brief_state", Replay::Unsafe),
+    ("set_brief_states", Replay::Unsafe),
     ("read_brief", Replay::Unsafe),
     ("export_artifact", Replay::Unsafe),
     ("plan", Replay::Unsafe),
@@ -2045,6 +2046,7 @@ pub async fn execute(
             agent,
         ),
         "set_brief_state" => state.store.lock().set_brief_state(id, input)?,
+        "set_brief_states" => crate::briefs::set_states(core, input).await?,
         "read_brief" => crate::briefs::read_for(core, agent.then_some(id), input).await?,
         "export_artifact" => {
             let (path, text) = state
@@ -2082,8 +2084,13 @@ pub async fn execute(
             plan
         }
         "plan" => {
-            crate::peer_reads::plan(core, required(&input, "id")?, crate::peer_reads::READ_BOUND)
-                .await?
+            crate::peer_reads::plan_hinted(
+                core,
+                required(&input, "id")?,
+                input["threadId"].as_str(),
+                crate::peer_reads::READ_BOUND,
+            )
+            .await?
         }
         "plans" if input["local"] == true && input["summaries"] == true => {
             let reader = state.reader.lock();
@@ -3198,6 +3205,7 @@ pub async fn execute(
         "export_artifact",
         "plan",
         "plans",
+        "set_brief_states",
         "read_brief",
         "pr_index",
         "pr_preview",

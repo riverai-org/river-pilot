@@ -327,14 +327,33 @@ package_downloads() {
     mkdir -p "$image"
     ditto "$app" "$image/River Pilot.app"
     ln -s /Applications "$image/Applications"
+    # The window Finder opens on the volume (scripts/dmg): a background with
+    # an arrow from the app to Applications, its layout in .DS_Store, and the
+    # app's icon as the volume's.
+    mkdir "$image/.background"
+    cp scripts/dmg/background.png "$image/.background/background.png"
+    cp apps/desktop/src-tauri/icons/icon.icns "$image/.VolumeIcon.icns"
+    python3 scripts/dmg/layout.py "$image"
     # hdiutil sometimes finds the source busy just after it was written
     # (Resource busy); it succeeds when run again.
-    local attempt
+    local attempt writable="$out/River-Pilot-rw.dmg" mount="$out/dmg-mount"
     for attempt in 1 2 3 4 5; do
-      hdiutil create -volname "River Pilot" -srcfolder "$image" -fs HFS+ -format UDZO -ov "$dmg" && break
+      hdiutil create -volname "River Pilot" -srcfolder "$image" -fs HFS+ -format UDRW -ov "$writable" && break
       [ "$attempt" -lt 5 ] || { echo "hdiutil could not create River-Pilot.dmg" >&2; exit 1; }
       sleep $((attempt * 5))
     done
+    # A copy keeps no Finder flags on the folder that becomes the volume's
+    # root, so mark the volume as having a custom icon on the mounted image.
+    mkdir -p "$mount"
+    hdiutil attach "$writable" -nobrowse -noautoopen -noverify -mountpoint "$mount"
+    SetFile -a C "$mount"
+    for attempt in 1 2 3 4 5; do
+      hdiutil detach "$mount" && break
+      [ "$attempt" -lt 5 ] || { echo "hdiutil could not detach River-Pilot.dmg" >&2; exit 1; }
+      sleep $((attempt * 5))
+    done
+    hdiutil convert "$writable" -format UDZO -imagekey zlib-level=9 -ov -o "$dmg"
+    rm -f "$writable"
     # Keep --timestamp before --force so retries after partial signing are idempotent
     # while leaving `codesign --force` distinct for app-bundle signing checks.
     retry_apple "codesign River-Pilot.dmg" \

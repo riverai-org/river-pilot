@@ -332,9 +332,13 @@ it('supports row selection checkboxes, Select all (with indeterminate state), an
     await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
   });
   expect(document.activeElement).not.toBe(document.body);
-  expect(workflow).toHaveBeenCalledTimes(2);
-  expect(workflow).toHaveBeenCalledWith('chief', 'set_brief_state', { id: 'b1', unread: false });
-  expect(workflow).toHaveBeenCalledWith('chief', 'set_brief_state', { id: 'b3', unread: false });
+  expect(workflow).toHaveBeenCalledTimes(1);
+  expect(workflow).toHaveBeenCalledWith('', 'set_brief_states', {
+    updates: [
+      { id: 'b3', threadId: 'chief', unread: false },
+      { id: 'b1', threadId: 'chief', unread: false },
+    ],
+  });
 
   // Search scopes Select all and bulk Archive strictly to visible matching rows.
   vi.mocked(workflow).mockClear();
@@ -347,9 +351,13 @@ it('supports row selection checkboxes, Select all (with indeterminate state), an
   act(() => selectAll.click());
   expect(container.querySelector('.brief-bulk-count')?.textContent).toBe('2 selected');
   await act(async () => bulkButton('Archive').click());
-  expect(workflow).toHaveBeenCalledTimes(2);
-  expect(workflow).toHaveBeenCalledWith('chief', 'set_brief_state', { id: 'b3', archived: true });
-  expect(workflow).toHaveBeenCalledWith('chief', 'set_brief_state', { id: 'b1', archived: true });
+  expect(workflow).toHaveBeenCalledTimes(1);
+  expect(workflow).toHaveBeenCalledWith('', 'set_brief_states', {
+    updates: [
+      { id: 'b3', threadId: 'chief', archived: true },
+      { id: 'b1', threadId: 'chief', archived: true },
+    ],
+  });
 });
 
 it('falls back to localStorage when an older daemon does not support set_brief_state', async () => {
@@ -448,4 +456,233 @@ it('keeps the cached rows under a failed refresh and names unreachable hosts, ea
   expect(retries).toHaveLength(2);
   act(() => retries.forEach((button) => button.click()));
   expect(retry).toHaveBeenCalledTimes(2);
+});
+
+it('handles bulk Archive, Unarchive, Mark unread, and Mark read across 150 briefs spanning multiple threads and hosts', async () => {
+  const threads: Thread[] = [
+    { id: 't-local', title: 'Devbox Chief', status: 'idle', warp: 'w1', host: 'local-host' },
+    { id: 't-rtl', title: 'RTL Bench', status: 'idle', warp: 'w2', host: 'vm-dev' },
+    { id: 't-formal', title: 'Formal captain', status: 'idle', warp: 'w3', host: 'eda-host' },
+  ] as unknown as Thread[];
+  const warps: Warp[] = [
+    { id: 'w1', name: 'Devbox Staff', color: 1 },
+    { id: 'w2', name: 'RTL Bench', color: 2 },
+    { id: 'w3', name: 'Formal', color: 3 },
+  ] as Warp[];
+  const plans: PlanSummary[] = Array.from({ length: 150 }, (_, i) => {
+    const ownerThread = threads[i % threads.length];
+    return {
+      ...artifact(
+        `bulk-${i}`,
+        ownerThread.id,
+        `Report ${i}`,
+        `2026-12-01T00:${String(i % 60).padStart(2, '0')}:00Z`,
+        `2026-12-01T01:${String(i % 60).padStart(2, '0')}:00Z`,
+        { unread: false, archived: false },
+      ),
+      host: ownerThread.host,
+    };
+  });
+  const bigIndex: PlanIndex = { threads, warps, plans };
+  const fail = vi.fn();
+
+  act(() =>
+    root.render(
+      <BriefList
+        index={bigIndex}
+        error=""
+        retry={vi.fn()}
+        threadId="t-local"
+        open={vi.fn()}
+        fail={fail}
+      />,
+    ),
+  );
+  const selectAll = () =>
+    container.querySelector<HTMLInputElement>('input[aria-label="Select all"]')!;
+  const bulkButton = (label: string) =>
+    [...container.querySelectorAll<HTMLButtonElement>('.brief-bulk-actions button')].find(
+      (b) => b.textContent === label,
+    )!;
+
+  expect(filterButton('All').textContent).toContain('150');
+  expect(filterButton('Unread').textContent).toBe('Unread');
+
+  // Bulk Mark unread across all 150 briefs -> 1 batched RPC!
+  act(() => selectAll().click());
+  expect(container.querySelector('.brief-bulk-count')?.textContent).toBe('150 selected');
+  await act(async () => bulkButton('Mark unread').click());
+  expect(workflow).toHaveBeenCalledTimes(1);
+  expect(workflow).toHaveBeenCalledWith(
+    '',
+    'set_brief_states',
+    expect.objectContaining({
+      updates: expect.arrayContaining([
+        expect.objectContaining({ id: 'bulk-0', threadId: 't-local', unread: true }),
+        expect.objectContaining({
+          id: 'bulk-2',
+          threadId: 't-formal',
+          host: 'eda-host',
+          unread: true,
+        }),
+      ]),
+    }),
+  );
+  expect(fail).not.toHaveBeenCalled();
+
+  // Re-render with daemon-persisted unread=true and bulk Mark read.
+  const allUnreadIndex: PlanIndex = {
+    ...bigIndex,
+    plans: plans.map((p) => ({ ...p, unread: true })),
+  };
+  vi.mocked(workflow).mockClear();
+  act(() =>
+    root.render(
+      <BriefList
+        index={allUnreadIndex}
+        error=""
+        retry={vi.fn()}
+        threadId="t-local"
+        open={vi.fn()}
+        fail={fail}
+      />,
+    ),
+  );
+  expect(filterButton('Unread').textContent).toContain('150');
+  act(() => selectAll().click());
+  await act(async () => bulkButton('Mark read').click());
+  expect(workflow).toHaveBeenCalledTimes(1);
+
+  // Bulk Archive all 150 briefs.
+  const allReadIndex: PlanIndex = {
+    ...bigIndex,
+    plans: plans.map((p) => ({ ...p, unread: false, archived: false })),
+  };
+  vi.mocked(workflow).mockClear();
+  act(() =>
+    root.render(
+      <BriefList
+        index={allReadIndex}
+        error=""
+        retry={vi.fn()}
+        threadId="t-local"
+        open={vi.fn()}
+        fail={fail}
+      />,
+    ),
+  );
+  act(() => selectAll().click());
+  await act(async () => bulkButton('Archive').click());
+  expect(workflow).toHaveBeenCalledTimes(1);
+
+  // Switch to Archived view with daemon-persisted archived=true and bulk Unarchive all 150.
+  const allArchivedIndex: PlanIndex = {
+    ...bigIndex,
+    plans: plans.map((p) => ({ ...p, unread: false, archived: true })),
+  };
+  vi.mocked(workflow).mockClear();
+  act(() =>
+    root.render(
+      <BriefList
+        index={allArchivedIndex}
+        error=""
+        retry={vi.fn()}
+        threadId="t-local"
+        open={vi.fn()}
+        fail={fail}
+      />,
+    ),
+  );
+  act(() => archivedToggle().click());
+  expect(archivedToggle().textContent).toContain('150');
+  act(() => selectAll().click());
+  await act(async () => bulkButton('Unarchive').click());
+  expect(workflow).toHaveBeenCalledTimes(1);
+  expect(fail).not.toHaveBeenCalled();
+});
+
+it('keeps bulk Archive and Mark unread stuck across re-renders and reloads when legacy pre-rename daemons reject set_brief_state', async () => {
+  const threads: Thread[] = [
+    { id: 't-vm', title: 'Devbox Chief', status: 'idle', warp: 'w1', host: 'vm-host' },
+    { id: 't-eda', title: 'Formal captain', status: 'idle', warp: 'w2', host: 'eda-host' },
+  ] as unknown as Thread[];
+  const warps: Warp[] = [
+    { id: 'w1', name: 'Devbox Staff', color: 1 },
+    { id: 'w2', name: 'Formal', color: 2 },
+  ] as Warp[];
+  const legacyPlans: PlanSummary[] = Array.from({ length: 131 }, (_, i) => {
+    const ownerThread = threads[i % 2];
+    return {
+      ...artifact(
+        `legacy-${i}`,
+        ownerThread.id,
+        `Legacy brief ${i}`,
+        '2026-12-01T00:00:00Z',
+        '2026-12-01T01:00:00Z',
+        { unread: undefined, archived: undefined },
+      ),
+      host: ownerThread.host,
+    };
+  });
+  const legacyIndex: PlanIndex = { threads, warps, plans: legacyPlans };
+  const fail = vi.fn();
+
+  vi.mocked(workflow).mockImplementation(async (_thread, op) => {
+    throw new Error(`Unknown LegacyDaemon operation: ${op}`);
+  });
+
+  act(() =>
+    root.render(
+      <BriefList
+        index={legacyIndex}
+        error=""
+        retry={vi.fn()}
+        threadId="t-vm"
+        open={vi.fn()}
+        fail={fail}
+      />,
+    ),
+  );
+  const selectAll = () =>
+    container.querySelector<HTMLInputElement>('input[aria-label="Select all"]')!;
+  const bulkButton = (label: string) =>
+    [...container.querySelectorAll<HTMLButtonElement>('.brief-bulk-actions button')].find(
+      (b) => b.textContent === label,
+    )!;
+
+  // Bulk Mark unread on all 131 legacy briefs.
+  act(() => selectAll().click());
+  await act(async () => bulkButton('Mark unread').click());
+  expect(fail).not.toHaveBeenCalled();
+  // 1 batch attempt + 1 probe per distinct host (2 hosts) = 3 total calls, NOT 131!
+  expect(workflow).toHaveBeenCalledTimes(3);
+  expect(filterButton('Unread').textContent).toContain('131');
+
+  // Bulk Archive all 131 legacy briefs.
+  vi.mocked(workflow).mockClear();
+  act(() => selectAll().click());
+  await act(async () => bulkButton('Archive').click());
+  expect(fail).not.toHaveBeenCalled();
+  expect(workflow).toHaveBeenCalledTimes(3);
+  expect(filterButton('All').textContent).toBe('All');
+  expect(archivedToggle().textContent).toContain('131');
+
+  // Simulate a full window reload: reset in-memory briefState while keeping localStorage.
+  act(() => {
+    resetBriefStateForTest();
+    root.render(
+      <BriefList
+        index={legacyIndex}
+        error=""
+        retry={vi.fn()}
+        threadId="t-vm"
+        open={vi.fn()}
+        fail={fail}
+      />,
+    );
+  });
+  expect(filterButton('All').textContent).toBe('All');
+  expect(archivedToggle().textContent).toContain('131');
+  act(() => archivedToggle().click());
+  expect(titles()).toHaveLength(131);
 });

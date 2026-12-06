@@ -1,5 +1,12 @@
 import { useRef, useState, type CSSProperties } from 'react';
-import { briefArchived, briefUnread, setBriefState, useBriefState } from './briefState';
+import {
+  briefArchived,
+  briefUnread,
+  setBriefState,
+  setBriefStates,
+  useBriefState,
+  type BriefTarget,
+} from './briefState';
 import { FileList, type FileColumn } from './FileList';
 import type { PlanIndex } from './planStore';
 import { Timestamp } from './Timestamp';
@@ -66,8 +73,12 @@ export function BriefList({
   const warps = new Map(index?.warps.map((warp) => [warp.id, warp]));
   const warpOf = (brief: PlanSummary) => warps.get(threads.get(brief.threadId)?.warp ?? '');
   const owner = (brief: PlanSummary) => threads.get(brief.threadId)?.title ?? '';
+  const targetOf = (brief: PlanSummary): BriefTarget => {
+    const host = brief.host ?? threads.get(brief.threadId)?.host;
+    return host ? { ...brief, host } : brief;
+  };
   const updateState = (brief: PlanSummary, patch: { unread?: boolean; archived?: boolean }) => {
-    void setBriefState(brief, patch).catch((err) => fail?.(err));
+    void setBriefState(targetOf(brief), patch).catch((err) => fail?.(err));
   };
   const scoped = (
     index?.plans.filter((plan) => plan.kind === 'brief' && (all || plan.threadId === threadId)) ??
@@ -124,10 +135,14 @@ export function BriefList({
     targets: readonly BriefRow[],
     patch: { unread?: boolean; archived?: boolean },
   ) => {
+    const toUpdate: BriefTarget[] = [];
     for (const item of targets) {
       const needsUnread = patch.unread !== undefined && item.unread !== patch.unread;
       const needsArchived = patch.archived !== undefined && item.archived !== patch.archived;
-      if (needsUnread || needsArchived) updateState(item.brief, patch);
+      if (needsUnread || needsArchived) toUpdate.push(targetOf(item.brief));
+    }
+    if (toUpdate.length > 0) {
+      void setBriefStates(toUpdate, patch).catch((err) => fail?.(err));
     }
     setSelectedIds(new Set());
     restoreFocus();

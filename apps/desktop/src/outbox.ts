@@ -15,6 +15,7 @@ import {
   type Settling,
 } from './deliveredState';
 import { rowsStore } from './rows';
+import type { TranscriptCache } from './transcripts';
 import type {
   Answer,
   Attachment,
@@ -124,6 +125,57 @@ function reportSettling(thread: string): Settling {
 
 /** What the window knows of the messages it delivered: written only through `dispatch`. */
 let deliveredState: DeliveredState = emptyDelivered;
+
+type ObservedTranscripts = Pick<TranscriptCache, 'get' | 'observe'>;
+const transcriptCaches = new Map<ObservedTranscripts, { count: number; stop: () => void }>();
+const deferredReceived = new Map<string, Set<string>>();
+
+/**
+ * Whether any registered transcript cache has started reading `threadId`'s
+ * first page and has not landed it yet (`transcripts.ts` buffers incoming item
+ * rows until that first page resolves, so settling `deliveredState` early
+ * would hide the only visible copy of a message sent meanwhile).
+ */
+function buffersFirstPage(threadId: string): boolean {
+  for (const cache of transcriptCaches.keys()) {
+    const state = cache.get(threadId);
+    if (!state.loaded && (state.loading || state.error !== undefined)) return true;
+  }
+  return false;
+}
+
+function flushDeferredReceived(threadId: string) {
+  if (buffersFirstPage(threadId)) return;
+  const held = deferredReceived.get(threadId);
+  if (!held?.size) return;
+  deferredReceived.delete(threadId);
+  dispatch({ kind: 'received', ids: [...held] });
+}
+
+/**
+ * Registers a `TranscriptCache` so `followOutbox` keeps acknowledged sends in
+ * `deliveredState` while a thread's initial transcript page is still pending
+ * (`!loaded`), flushing deferred user-item receipts as soon as `loaded` turns
+ * `true` (or the cache entry is dropped).
+ */
+export function followTranscripts(cache: ObservedTranscripts): () => void {
+  const existing = transcriptCaches.get(cache);
+  if (existing) {
+    existing.count += 1;
+  } else {
+    const stop = cache.observe((threadId) => flushDeferredReceived(threadId));
+    transcriptCaches.set(cache, { count: 1, stop });
+  }
+  return () => {
+    const current = transcriptCaches.get(cache);
+    if (!current) return;
+    current.count -= 1;
+    if (current.count > 0) return;
+    current.stop();
+    transcriptCaches.delete(cache);
+    for (const threadId of [...deferredReceived.keys()]) flushDeferredReceived(threadId);
+  };
+}
 
 function dispatch(event: DeliveredEvent) {
   const next = reduceDelivered(deliveredState, event);
@@ -247,9 +299,37 @@ const answerKey = (threadId: string, question: string) => `${threadId}\u0000${qu
 export async function followOutbox() {
   rowsStore.onChanges((changes) => {
     const peer = changes.events.map(({ body }) => body as unknown as RuntimeEvent);
-    const items = [...changes.items, ...peer.flatMap((event) => (event.item ? [event.item] : []))]
-      .filter((item) => item.kind === 'user')
-      .map((item) => item.id);
+    const userItems = [
+      ...changes.items.map((item) => ({
+        id: item.id,
+        threadId: item.threadId,
+        kind: item.kind,
+      })),
+      ...peer.flatMap((event) =>
+        event.item
+          ? [
+              {
+                id: event.item.id,
+                threadId: event.item.threadId || event.threadId,
+                kind: event.item.kind,
+              },
+            ]
+          : [],
+      ),
+    ].filter((item) => item.kind === 'user');
+    const items: string[] = [];
+    for (const item of userItems) {
+      if (buffersFirstPage(item.threadId)) {
+        let held = deferredReceived.get(item.threadId);
+        if (!held) {
+          held = new Set();
+          deferredReceived.set(item.threadId, held);
+        }
+        held.add(item.id);
+      } else {
+        items.push(item.id);
+      }
+    }
     const canceled = [
       ...(changes.requests ?? [])
         .filter((request) => request.outcome === 'canceled')
@@ -261,15 +341,24 @@ export async function followOutbox() {
       ...changes.deletedThreads,
       ...peer.filter((event) => event.kind === 'threadDeleted').map((event) => event.threadId),
     ];
+    for (const threadId of gone) deferredReceived.delete(threadId);
+    for (const id of canceled) {
+      for (const [threadId, held] of deferredReceived) {
+        held.delete(id);
+        if (!held.size) deferredReceived.delete(threadId);
+      }
+    }
     dispatch({ kind: 'received', ids: items });
     dispatch({ kind: 'canceled', ids: canceled });
     if (listed.length) {
-      for (const thread of new Set(listed.map((message) => message.threadId)))
-        reportSettling(thread);
+      const listedThreads = [...new Set(listed.map((message) => message.threadId))];
+      for (const thread of listedThreads) reportSettling(thread);
+      const unloaded = new Set(listedThreads.filter((thread) => buffersFirstPage(thread)));
       dispatch({
         kind: 'listed',
         sends: listed.map(queuedSend),
         sending: new Set([...local.keys(), ...stored.map((send) => send.id)]),
+        unloaded,
       });
     }
     dispatch({ kind: 'threadsGone', threads: gone });
@@ -302,6 +391,10 @@ function expireLater(id: string) {
     const entry = deliveredState.messages.get(id);
     if (!entry) return;
     const thread = entry.send.item.threadId;
+    if (buffersFirstPage(thread)) {
+      expireLater(id);
+      return;
+    }
     reportSettling(thread);
     dispatch({ kind: 'expired', id });
     if (!deliveredState.messages.has(id)) return;
@@ -528,8 +621,10 @@ export function acknowledgeListed(ids: readonly string[]) {
     const entry = deliveredState.messages.get(id);
     return entry ? [entry.send.item.threadId] : [];
   });
-  for (const thread of new Set(threads)) reportSettling(thread);
-  dispatch({ kind: 'listedIds', ids });
+  const uniqueThreads = [...new Set(threads)];
+  for (const thread of uniqueThreads) reportSettling(thread);
+  const unloaded = new Set(uniqueThreads.filter((thread) => buffersFirstPage(thread)));
+  dispatch({ kind: 'listedIds', ids, unloaded });
 }
 
 /**

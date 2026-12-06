@@ -19,7 +19,7 @@ default. A chord is modifiers and a key joined by `+`: `cmd` (Command),
 one of `enter`, `tab`, `escape`, `backspace`, `delete`, `space`, `arrowup`,
 `arrowdown`, `arrowleft`, `arrowright`, `home`, `end`, `pageup`, `pagedown`,
 `f1`–`f12`.
-`select_thread` takes `{n}` for the digits 1–9, as in `cmd+{n}`. `""` or `[]`
+`select_thread` and `go_to_tab` take `{n}` for the digits 1–9, as in `cmd+{n}`. `""` or `[]`
 unbinds an action. Matching ignores case. A shifted punctuation or digit key
 matches under either of its characters, so `cmd+shift+/` and `cmd+shift+?`
 both mean ⌘?: macOS reports that key as `/` and other platforms as `?`, and
@@ -80,6 +80,7 @@ host leaves out a Control chord whose Command form another action uses.
 | `open_search`          | app     | `cmd+shift+f`                   | Search threads                                       |
 | `find_in_chat`         | app     | `cmd+f`                         | Find in the conversation                             |
 | `select_thread`        | app     | `cmd+{n}`                       | Select thread by number (1–9)                        |
+| `go_to_tab`            | app     | unbound                         | Go to tab 1–9                                        |
 | `move_thread_up`       | app     | `cmd+shift+arrowup`             | Move thread up                                       |
 | `move_thread_down`     | app     | `cmd+shift+arrowdown`           | Move thread down                                     |
 | `navigate_back`        | app     | `cmd+[`                         | Go back                                              |
@@ -107,6 +108,7 @@ host leaves out a Control chord whose Command form another action uses.
 | `open_work_log`        | app     | unbound                         | Open Work Log                                        |
 | `open_instructions`    | app     | unbound                         | Open Instructions                                    |
 | `open_plans`           | app     | unbound                         | Open Plans                                           |
+| `open_briefs`          | app     | unbound                         | Open Briefs                                          |
 | `open_needs`           | app     | unbound                         | Open Status board                                    |
 | `open_prs`             | app     | unbound                         | Open PRs                                             |
 | `open_daily`           | app     | unbound                         | Open Daily                                           |

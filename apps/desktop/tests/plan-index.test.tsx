@@ -770,3 +770,231 @@ it('stops revalidation immediately when the caller cancels before the in-flight 
   await expect(lookup).resolves.toBeUndefined();
   expect(indexRequests).toHaveLength(1);
 });
+
+it('bounds background prefetch concurrency, yields to explicit user loads, and deduplicates in-flight requests', async () => {
+  // Queue 4 cold briefs: only 2 start concurrently (bounded concurrency).
+  store.prefetchBriefs([
+    { id: 'b1', revision: 1, threadId: 't1' },
+    { id: 'b2', revision: 1, threadId: 't2' },
+    { id: 'b3', revision: 1, threadId: 't3' },
+    { id: 'b4', revision: 1, threadId: 't4' },
+  ]);
+  expect(planRequests.map((req) => req.id)).toEqual(['b1', 'b2']);
+
+  // Mounting a user view for already-in-flight b1 reuses the in-flight request (no duplicate IPC)
+  // and pauses starting b3/b4 until user-priority load settles.
+  await act(async () => root.render(<PlanProbe id="b1" />));
+  expect(planRequests.map((req) => req.id)).toEqual(['b1', 'b2']);
+
+  // b2 finishes while user is still waiting on b1: b3 must NOT start yet (yields to b1).
+  await act(async () => planRequests[1].resolve({ ...plan(1, 'b2', 't2'), kind: 'brief' }));
+  expect(planRequests.map((req) => req.id)).toEqual(['b1', 'b2']);
+
+  // Once user-selected b1 resolves, b1 paints and remaining prefetches (b3, b4) drain up to 2.
+  await act(async () => planRequests[0].resolve({ ...plan(1, 'b1', 't1'), kind: 'brief' }));
+  expect(output().textContent).toBe('1');
+  expect(planRequests.map((req) => req.id)).toEqual(['b1', 'b2', 'b3', 'b4']);
+});
+
+it('triggers background refresh without clearing cached content when a newer revision appears in the index', async () => {
+  function CombinedProbe() {
+    const { index: idx } = store.usePlanIndex(true, noThreads, noWarps);
+    const open = store.usePlans(['b-rev']);
+    const entry = open.plan('b-rev');
+    return (
+      <>
+        <output data-index-rev={idx?.plans[0]?.revision}>{entry.plan?.revision ?? 'empty'}</output>
+      </>
+    );
+  }
+
+  await act(async () => root.render(<CombinedProbe />));
+  await act(async () => {
+    indexRequests[0].resolve({
+      plans: [{ ...plan(1, 'b-rev', 'owner'), kind: 'brief' }],
+      threads: [],
+      warps: [],
+    });
+    planRequests[0].resolve({ ...plan(1, 'b-rev', 'owner'), kind: 'brief' });
+  });
+  expect(output().textContent).toBe('1');
+
+  // Index refreshes with revision 2 for b-rev (e.g. from a linked peer where no local row event fired).
+  await act(async () => listeners.get('river-pilot-resync')!({ payload: null }));
+  await act(async () => {
+    indexRequests[1].resolve({
+      plans: [{ ...plan(2, 'b-rev', 'owner'), kind: 'brief' }],
+      threads: [],
+      warps: [],
+    });
+  });
+  // Cached revision 1 stays rendered while revision 2 fetch is in flight.
+  expect(output().textContent).toBe('1');
+  expect(planRequests.length).toBeGreaterThanOrEqual(2);
+  await act(async () =>
+    planRequests[planRequests.length - 1].resolve({ ...plan(2, 'b-rev', 'owner'), kind: 'brief' }),
+  );
+  expect(output().textContent).toBe('2');
+});
+
+it('falls back to legacy plans index when a background prefetch hits Unknown operation before the brief opens', async () => {
+  store.prefetchBriefs([{ id: 'legacy-brief', revision: 1, threadId: 'owner' }]);
+  expect(planRequests.map((req) => req.id)).toEqual(['legacy-brief']);
+  await act(async () => planRequests[0].reject(new Error('Unknown River Pilot operation: plan')));
+  expect(indexRequests).toHaveLength(0);
+
+  // Opening the brief later must still run the legacy `plans` fallback instead of hanging.
+  await act(async () => root.render(<PlanProbe id="legacy-brief" />));
+  expect(indexRequests).toHaveLength(1);
+  await act(async () =>
+    indexRequests[0].resolve({
+      plans: [{ ...plan(1, 'legacy-brief', 'owner'), kind: 'brief' }],
+      threads: [],
+      warps: [],
+    }),
+  );
+  expect(output().textContent).toBe('1');
+  expect(alert()).toBeNull();
+});
+
+it('reconciles mutable unread/archived flags from the current index when hydrating a cached brief at the same revision', async () => {
+  // Seed localStorage cache with revision 1 archived=true, unread=false.
+  await act(async () => root.render(<PlanProbe id="flagged-brief" />));
+  await act(async () =>
+    planRequests[0].resolve({
+      ...plan(1, 'flagged-brief', 'owner'),
+      kind: 'brief',
+      archived: true,
+      unread: false,
+    }),
+  );
+  await act(async () => root.render(null));
+
+  // Simulate a fresh window reload where another host unarchived and marked it unread at revision 1.
+  vi.resetModules();
+  listeners.clear();
+  store = await import('../src/planStore');
+  rows = await import('../src/rows');
+
+  function FlaggedProbe({ openBrief }: { openBrief: boolean }) {
+    store.usePlanIndex(true, noThreads, noWarps);
+    const open = store.usePlans(openBrief ? ['flagged-brief'] : []);
+    const item = openBrief ? open.plan('flagged-brief').plan : undefined;
+    return (
+      <output data-archived={String(item?.archived)} data-unread={String(item?.unread)}>
+        {item?.revision ?? ''}
+      </output>
+    );
+  }
+
+  await act(async () => root.render(<FlaggedProbe openBrief={false} />));
+  await act(async () =>
+    indexRequests[0].resolve({
+      plans: [
+        {
+          ...plan(1, 'flagged-brief', 'owner'),
+          kind: 'brief',
+          archived: false,
+          unread: true,
+        },
+      ],
+      threads: [],
+      warps: [],
+    }),
+  );
+
+  // Hydrate via prefetchBriefs without an IPC call, then open: flags must match the current index.
+  const callsBeforeHydrate = planRequests.length;
+  store.prefetchBriefs([{ id: 'flagged-brief', revision: 1, threadId: 'owner' }]);
+  expect(planRequests).toHaveLength(callsBeforeHydrate);
+
+  await act(async () => root.render(<FlaggedProbe openBrief />));
+  expect(output().textContent).toBe('1');
+  expect(output().dataset.archived).toBe('false');
+  expect(output().dataset.unread).toBe('true');
+});
+
+it('persists a prefetched brief to localStorage when the user opens it so it survives reload', async () => {
+  // Prefetch completes in the background without writing to localStorage yet.
+  store.prefetchBriefs([{ id: 'prefetched-brief', revision: 2, threadId: 'owner' }]);
+  expect(planRequests.map((req) => req.id)).toEqual(['prefetched-brief']);
+  await act(async () =>
+    planRequests[0].resolve({
+      ...plan(2, 'prefetched-brief', 'owner'),
+      kind: 'brief',
+      unread: false,
+      archived: false,
+    }),
+  );
+
+  // User opens the prefetched brief: renders at once with no extra IPC and persists to localStorage.
+  const callsBeforeOpen = planRequests.length;
+  await act(async () => root.render(<PlanProbe id="prefetched-brief" />));
+  expect(output().textContent).toBe('2');
+  expect(planRequests).toHaveLength(callsBeforeOpen);
+
+  // Reloading the app renders the previously opened prefetched brief from localStorage immediately.
+  vi.resetModules();
+  listeners.clear();
+  store = await import('../src/planStore');
+  rows = await import('../src/rows');
+  await act(async () => root.render(<PlanProbe key="reloaded" id="prefetched-brief" />));
+  expect(output().textContent).toBe('2');
+});
+
+it('protects retained open tabs from LRU memory eviction when adding a 65th uncached tab', async () => {
+  function MultiTabProbe({ ids }: { ids: readonly string[] }) {
+    const open = store.usePlans(ids);
+    return <output>{open.plan('keep-open').plan?.title ?? 'missing'}</output>;
+  }
+
+  // Open `keep-open` first so it is the oldest entry in the in-memory Map.
+  await act(async () => root.render(<MultiTabProbe ids={['keep-open']} />));
+  await act(async () => planRequests[0].resolve(plan(1, 'keep-open', 'owner')));
+  expect(output().textContent).toBe('Plan revision 1');
+
+  // Fill the in-memory cache to capacity (64 total entries) via background prefetches,
+  // and clear localStorage so eviction would lose the loaded body if it happened.
+  for (let i = 1; i <= 63; i += 2) {
+    const batch = [{ id: `fill-${i}`, revision: 1, threadId: 'owner' }];
+    if (i + 1 <= 63) batch.push({ id: `fill-${i + 1}`, revision: 1, threadId: 'owner' });
+    const start = planRequests.length;
+    store.prefetchBriefs(batch);
+    await act(async () => {
+      for (let j = start; j < planRequests.length; j++) {
+        planRequests[j].resolve(plan(1, planRequests[j].id, 'owner'));
+      }
+    });
+  }
+  localStorage.clear();
+
+  // Adding a 65th uncached tab while `keep-open` stays open must NOT evict `keep-open`.
+  await act(async () => root.render(<MultiTabProbe ids={['keep-open', 'extra-65']} />));
+  expect(output().textContent).toBe('Plan revision 1');
+});
+
+it('keeps watcher counts balanced across duplicate tab IDs ([A] -> [A, A] -> [] -> [A])', async () => {
+  function DupProbe({ ids }: { ids: readonly string[] }) {
+    const open = store.usePlans(ids);
+    return <output>{open.plan('dup-brief').plan?.revision ?? 'empty'}</output>;
+  }
+
+  await act(async () => root.render(<DupProbe ids={['dup-brief']} />));
+  await act(async () =>
+    planRequests[0].resolve({ ...plan(1, 'dup-brief', 'owner'), kind: 'brief' }),
+  );
+  expect(output().textContent).toBe('1');
+
+  // Same brief open in both inline and standalone tabs, then both closed, then reopened after an update.
+  await act(async () => root.render(<DupProbe ids={['dup-brief', 'dup-brief']} />));
+  await act(async () => root.render(<DupProbe ids={[]} />));
+  await act(async () => changed('owner', 1, 'dup-brief'));
+  await act(async () => root.render(<DupProbe ids={['dup-brief']} />));
+
+  // Reopening must trigger a refresh (proving watcher count is 1, never <= 0).
+  expect(planRequests).toHaveLength(2);
+  await act(async () =>
+    planRequests[1].resolve({ ...plan(2, 'dup-brief', 'owner'), kind: 'brief' }),
+  );
+  expect(output().textContent).toBe('2');
+});

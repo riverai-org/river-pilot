@@ -49,7 +49,11 @@ describe('a thread opens from its turns while its items load', () => {
       operation: 'create',
       // A model the fixture serves: a thread made before the host has listed its
       // providers' models keeps the configured default, which the fixture does not.
-      input: { title: 'Turns first', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE, model: 'gpt-5.5' },
+      input: {
+        title: 'Turns first',
+        cwd: process.env.RIVER_PILOT_TEST_WORKSPACE,
+        model: 'gpt-5.5',
+      },
     });
     await invoke('act', { action: { action: 'send', id, prompt: 'bad wifi fixture turns-1' } });
     await browser.waitUntil(() => idle(id), {
@@ -85,6 +89,13 @@ describe('a thread opens from its turns while its items load', () => {
         false,
         'no loading line over the turns',
       );
+      await $('[aria-label="Message"]').setValue('while items are still held');
+      assert.equal(
+        await $('button[aria-label="Send"]').isEnabled(),
+        true,
+        'Send stays enabled from the daemon turn state while items are held',
+      );
+      await $('[aria-label="Message"]').setValue('');
     } finally {
       await rm(join(control, 'stall-data'), { force: true });
     }

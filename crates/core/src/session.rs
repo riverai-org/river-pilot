@@ -1112,6 +1112,31 @@ impl Drop for ForwardedHash {
 /// reads or sends it.
 pub const ATTACHMENT_LIMIT: usize = 20 * 1024 * 1024;
 
+/// Normalizes legacy Windows MIME aliases and sniffs image magic bytes when
+/// a client sends an empty or generic `application/octet-stream` type.
+fn normalize_attachment_media_type(media_type: String, bytes: &[u8]) -> String {
+    let trimmed = media_type.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("application/octet-stream") {
+        if let Some(sniffed) = crate::files::image_type(bytes) {
+            return sniffed.to_owned();
+        }
+        return if trimmed.is_empty() {
+            "application/octet-stream".to_owned()
+        } else {
+            media_type
+        };
+    }
+    if trimmed.eq_ignore_ascii_case("image/x-png") {
+        "image/png".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("image/pjpeg")
+        || trimmed.eq_ignore_ascii_case("image/jpg")
+    {
+        "image/jpeg".to_owned()
+    } else {
+        media_type
+    }
+}
+
 /// One line either end of a session sends the other: a `Request` with the
 /// `id` its reply carries back.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -2616,22 +2641,38 @@ pub(crate) async fn handle_in_with_session_policy(
                 }
                 if matches!(
                     operation.as_str(),
-                    "details" | "read_thread" | "plan" | "plans" | "state" | "activity"
+                    "details"
+                        | "read_thread"
+                        | "plan"
+                        | "plans"
+                        | "state"
+                        | "activity"
+                        | "set_brief_states"
                 ) && let Some(obj) = input.as_object_mut()
                 {
                     obj.insert("local".into(), json!(true));
                 }
             }
+            if operation == "set_brief_states"
+                && (shared_client || !matches!(actor, Actor::User))
+                && let Some(obj) = input.as_object_mut()
+            {
+                obj.insert("local".into(), json!(true));
+            }
             let flag_seq_before = crate::store::current_flag_enable_seq();
             let input_id = input["id"].as_str().map(str::to_owned);
             let input_thread = input["thread"].as_str().map(str::to_owned);
+            let mut batch_threads: Vec<String> = Vec::new();
             if matches!(actor, Actor::Peer(_)) {
                 require_peer_thread_allowed(core, &actor, &policy, &thread_id)?;
                 if let Some(ref tid) = input_thread {
                     require_peer_thread_allowed(core, &actor, &policy, tid)?;
                 }
                 if let Some(ref id_arg) = input_id {
-                    if matches!(operation.as_str(), "plan" | "read_brief") {
+                    if matches!(
+                        operation.as_str(),
+                        "plan" | "read_brief" | "set_brief_state"
+                    ) {
                         let reader = core.state.reader.lock();
                         if let Ok(plan) = reader.plan(id_arg)
                             && let Some(owner_tid) = plan["threadId"].as_str()
@@ -2641,6 +2682,28 @@ pub(crate) async fn handle_in_with_session_policy(
                         }
                     } else {
                         require_peer_thread_allowed(core, &actor, &policy, id_arg)?;
+                    }
+                }
+                if operation == "set_brief_states"
+                    && let Some(updates) = input["updates"].as_array()
+                {
+                    let reader = core.state.reader.lock();
+                    for entry in updates {
+                        if let Some(tid) = entry["threadId"].as_str().filter(|s| !s.is_empty()) {
+                            if let Some(owner_thread) = reader.find_thread(tid)? {
+                                policy.require_thread_flags(&actor, &owner_thread.flags)?;
+                            }
+                            batch_threads.push(tid.to_owned());
+                        }
+                        if let Some(brief_id) = entry["id"].as_str().filter(|s| !s.is_empty())
+                            && let Ok(plan) = reader.plan(brief_id)
+                            && let Some(owner_tid) = plan["threadId"].as_str()
+                        {
+                            if let Some(owner_thread) = reader.find_thread(owner_tid)? {
+                                policy.require_thread_flags(&actor, &owner_thread.flags)?;
+                            }
+                            batch_threads.push(owner_tid.to_owned());
+                        }
                     }
                 }
             }
@@ -2717,6 +2780,22 @@ pub(crate) async fn handle_in_with_session_policy(
                                         .as_str()
                                         .is_none_or(|id| !withheld.contains(id))
                                 });
+                            }
+                        }
+                        "set_brief_states" => {
+                            for tid in &batch_threads {
+                                if withheld.contains(tid) {
+                                    bail!("Peer does not support all flags on thread {tid}");
+                                }
+                            }
+                            if let Some(updated) = reply["updated"].as_array() {
+                                for entry in updated {
+                                    if let Some(tid) = entry["threadId"].as_str()
+                                        && withheld.contains(tid)
+                                    {
+                                        bail!("Peer does not support all flags on thread {tid}");
+                                    }
+                                }
                             }
                         }
                         "details" | "read_thread" => {
@@ -3304,6 +3383,7 @@ pub(crate) async fn handle_in_with_session_policy(
             if bytes.len() > LIMIT {
                 bail!("Attachment exceeds 20 MiB");
             }
+            let media_type = normalize_attachment_media_type(media_type, &bytes);
             let hash = sha2::Sha256::digest(&bytes)
                 .iter()
                 .map(|b| format!("{b:02x}"))
@@ -3859,7 +3939,7 @@ async fn transcript_page_for_session(
     before: Option<i64>,
 ) -> Result<Value> {
     if !matches!(actor, Actor::Peer(_)) {
-        crate::replica::complete_before_read(core, &thread_id).await?;
+        crate::replica::complete_before_read_unless_syncing(core, &thread_id).await?;
     }
     #[cfg(test)]
     run_test_pre_read_hook().await;

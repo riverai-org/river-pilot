@@ -289,10 +289,7 @@ export function hostMigration(link: HostLink | null | undefined): MigrationProgr
  * daemon mode or duplicate-host conflict) rather than a host needing a
  * River Pilot install/update.
  */
-export function isHostRefusal(
-  link: HostLink | null | undefined,
-  selfShared = false,
-): boolean {
+export function isHostRefusal(link: HostLink | null | undefined, selfShared = false): boolean {
   if (link?.state !== 'incompatible') return false;
   if (link.refused === true) return true;
   if (link.needsUpdate === true) return false;
@@ -476,6 +473,32 @@ export function rankHostsForPath(
   threadHost: string | null,
   hosts: HostsState = state,
 ): HostProbePlan {
+  const isWindowsPath =
+    /^[a-zA-Z]:[\\/]/.test(path) ||
+    path.startsWith('\\\\') ||
+    /^\/\/[^/\\]+\/[^/\\]+(?:\/|$)/.test(path);
+  if (isWindowsPath) {
+    const selfIsWin =
+      hosts.self.os === 'windows' ||
+      (hosts.self.home !== undefined &&
+        (/^[a-zA-Z]:[\\/]/.test(hosts.self.home) ||
+          hosts.self.home.startsWith('\\\\') ||
+          /^\/\/[^/\\]+\/[^/\\]+(?:\/|$)/.test(hosts.self.home)));
+    if (threadHost !== null) {
+      const threadLink = hosts.hosts.find((link) => link.id === threadHost);
+      const threadIsKnownNonWin =
+        threadLink?.daemon?.os !== undefined && threadLink.daemon.os !== 'windows';
+      if (threadIsKnownNonWin && selfIsWin) {
+        return { primary: null, fallbacks: [threadHost], parallel: false };
+      }
+      return {
+        primary: threadHost,
+        fallbacks: selfIsWin ? [null] : [],
+        parallel: false,
+      };
+    }
+    return { primary: null, fallbacks: [], parallel: false };
+  }
   const isHome = path === '~' || path.startsWith('~/');
   const isAbsolute = path.startsWith('/');
   if (!isAbsolute && !isHome) {

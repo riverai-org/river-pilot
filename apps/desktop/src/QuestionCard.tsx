@@ -13,6 +13,7 @@ import {
   uploadPictures,
   useAnswerUploads,
 } from './answerUploads';
+import { attachmentMediaType } from './attachmentPreviews';
 import { ComposerAttachments, type Upload } from './ComposerAttachments';
 import { Actions, DaemonCapabilities, FileHost, FileThread, Recommendation } from './hooks';
 import { useOwnerSupports } from './HostChip';
@@ -242,7 +243,7 @@ export const QuestionCard = memo(function QuestionCard({
   }
   /** Saves `files` on the thread's host; each joins `question`'s answer as it lands, in order. */
   function attach(question: string, files: File[]) {
-    const pictures = files.filter((file) => ANSWER_PICTURES.includes(file.type.toLowerCase()));
+    const pictures = files.filter((file) => ANSWER_PICTURES.includes(attachmentMediaType(file)));
     // A picture is an answer: it takes the place of a skip.
     if (pictures.length && shown(question).skipped) change(question, { selected: [], text: '' });
     declineUpload(
