@@ -105,10 +105,14 @@ function title(ask: ApprovalAsk): string {
 export const APPROVE_FOR_THREAD = 'approve_for_thread';
 
 /**
- * What the user reads for each rule that holds a call: why the approval is asked, what
- * allowing it for the thread is called, and what a thread that holds it does.
+ * What the user reads for each rule that holds a call: why the approval is asked (for some
+ * rules, depending on what is asked), what allowing it for the thread is called, and what a
+ * thread that holds it does.
  */
-const RULES: Record<string, { why: string; always?: string; holds?: string }> = {
+const RULES: Record<
+  string,
+  { why: string | ((ask: ApprovalAsk) => string); always?: string; holds?: string }
+> = {
   edits: {
     why: 'Settings ask before every file edit.',
     always: 'Always allow edits in this thread',
@@ -120,10 +124,16 @@ const RULES: Record<string, { why: string; always?: string; holds?: string }> = 
     holds: 'This thread runs commands without asking.',
   },
   restricted_edit: {
-    why: 'Writing inside .git, or to River Pilot configuration, data, state, or credential directories always requires confirmation.',
+    why: (ask) =>
+      ask.kind === 'edit'
+        ? 'Writing inside .git, to River Pilot configuration, data, state, or credential directories, or to a path that cannot be checked safely always requires confirmation.'
+        : 'Opening a workspace inside .git, River Pilot configuration, data, state, or credential directories, or at a path that cannot be checked safely always requires confirmation.',
   },
   external: {
-    why: 'Writing outside the workspace, committing, creating worktrees, merging pull requests, or opening workspaces outside this repository requires confirmation while approvals are on.',
+    why: (ask) =>
+      ask.kind === 'edit'
+        ? 'Writing outside the workspace and thread scratch directory requires confirmation while approvals are on.'
+        : 'Committing, creating worktrees, merging pull requests, or opening workspaces outside this repository requires confirmation while approvals are on.',
   },
   remote_spawn: {
     why: 'Spawning a thread on another host requires confirmation while shell approvals are on.',
@@ -286,7 +296,11 @@ export function ApprovalPanel({
             {title(ask)}
           </h2>
           <Asked ask={ask} />
-          {rule && <p className="approval-reason">{rule.why}</p>}
+          {rule && (
+            <p className="approval-reason">
+              {typeof rule.why === 'function' ? rule.why(ask) : rule.why}
+            </p>
+          )}
           <div className="approval-actions">
             <button
               ref={allow}

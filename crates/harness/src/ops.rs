@@ -58,8 +58,9 @@ pub trait Executor: Send + Sync {
     fn saved_capture(&self, _path: &Path) -> bool {
         false
     }
-    /// This session's own private temporary directory (`TMPDIR`), when one
-    /// already exists on disk. Never creates directories.
+    /// This session's own private temporary directory (`TMPDIR`), made when
+    /// it does not exist yet, so the file tools can use it before any command
+    /// has. Touches the filesystem: call it off the async runtime.
     fn thread_tmpdir(&self) -> Option<PathBuf> {
         None
     }
@@ -93,8 +94,8 @@ pub struct LocalExecutor {
     /// Makes the `TMPDIR` every process this executor starts gets, before
     /// each start (`with_thread_tmpdir`).
     tmpdir: Option<Arc<dyn Fn() -> Result<PathBuf> + Send + Sync>>,
-    /// Looks up the thread's existing private `TMPDIR` without creating it,
-    /// so path confinement can allow writes to the thread's own scratch folder.
+    /// Looks up the thread's existing private `TMPDIR` without creating it;
+    /// `thread_tmpdir` falls back to `tmpdir` when it finds none.
     tmpdir_lookup: Option<Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>>,
     isolation: Option<Arc<Isolation>>,
     groups: Mutex<HashMap<String, river_pilot_process::GroupSignal>>,
@@ -304,7 +305,7 @@ impl LocalExecutor {
     }
 
     /// Registers a side-effect-free lookup for this thread's existing private
-    /// `TMPDIR`, used by path confinement (`Executor::thread_tmpdir`).
+    /// `TMPDIR`, tried before `with_thread_tmpdir`'s `make` (`Executor::thread_tmpdir`).
     pub fn with_existing_thread_tmpdir(
         mut self,
         lookup: impl Fn() -> Option<PathBuf> + Send + Sync + 'static,
@@ -459,7 +460,10 @@ impl Executor for LocalExecutor {
     }
 
     fn thread_tmpdir(&self) -> Option<PathBuf> {
-        self.tmpdir_lookup.as_ref().and_then(|lookup| lookup())
+        self.tmpdir_lookup
+            .as_ref()
+            .and_then(|lookup| lookup())
+            .or_else(|| self.tmpdir.as_ref().and_then(|make| make().ok()))
     }
 
     fn stage_attachment<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, Result<PathBuf>> {

@@ -2406,30 +2406,60 @@ impl Loop {
                         };
                         let name = call.name.clone();
                         let input_id = input_id.clone();
+                        let read_only = self.settings.read_only;
                         let task = tokio::spawn(async move {
                             let outcome = AssertUnwindSafe(async {
-                                let class = if crate::policy::needs_protected_dirs_for_policy(
+                                let inspect = crate::policy::needs_protected_dirs_for_policy(
                                     policy,
                                     &operation,
                                     capture_read,
-                                ) {
+                                );
+                                // A read-only session's paths were confined as given.
+                                let expand = !read_only && operation.names_tmpdir();
+                                let classified = if inspect || expand {
                                     let cwd_for_policy = cwd.clone();
                                     let executor_for_policy = executor.clone();
                                     let op_for_policy = operation.clone();
                                     tokio::task::spawn_blocking(move || {
                                         let thread_tmpdir = executor_for_policy.thread_tmpdir();
-                                        crate::policy::effective_class(
-                                            &cwd_for_policy,
-                                            thread_tmpdir.as_deref(),
-                                            &op_for_policy,
-                                            base_class,
-                                            capture_read,
-                                        )
+                                        let operation = if expand {
+                                            op_for_policy.in_tmpdir(thread_tmpdir.as_deref()?)?
+                                        } else {
+                                            op_for_policy
+                                        };
+                                        let class = if inspect {
+                                            crate::policy::effective_class(
+                                                &cwd_for_policy,
+                                                thread_tmpdir.as_deref(),
+                                                &operation,
+                                                base_class,
+                                                capture_read,
+                                            )
+                                        } else {
+                                            crate::policy::fast_effective_class(
+                                                &operation, base_class,
+                                            )
+                                        };
+                                        Some((operation, class))
                                     })
                                     .await
-                                    .unwrap_or(crate::policy::Class::RestrictedEdit)
+                                    .unwrap_or(Some((
+                                        operation,
+                                        crate::policy::Class::RestrictedEdit,
+                                    )))
                                 } else {
-                                    crate::policy::fast_effective_class(&operation, base_class)
+                                    let class =
+                                        crate::policy::fast_effective_class(&operation, base_class);
+                                    Some((operation, class))
+                                };
+                                // Never the literal path: `$TMPDIR/x` would make a folder
+                                // named `$TMPDIR` in the workspace.
+                                let Some((operation, class)) = classified else {
+                                    return Outcome {
+                                        output: "Error: this thread has no private TMPDIR here, so a path starting with $TMPDIR names nothing. Use an absolute path.".to_owned(),
+                                        is_error: true,
+                                        ..Outcome::default()
+                                    };
                                 };
                                 let approval = policy.needs_approval(class);
                                 if approval

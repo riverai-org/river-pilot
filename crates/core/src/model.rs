@@ -770,9 +770,9 @@ pub enum ApprovalRule {
     Edits,
     /// `policy.shell` asks before a shell command.
     Shell,
-    /// Editing or writing inside `.git/` (or worktree git metadata), or inside River Pilot config/data/state or credential directories.
+    /// Editing or writing inside `.git/` (or worktree git metadata), inside River Pilot config/data/state or credential directories, or at a path that cannot be resolved or checked safely.
     RestrictedEdit,
-    /// Writing outside the workspace, opening/spawning workspaces outside this repository, or side-effecting git/forge actions (`commit`, `create_worktree`, `merge_pr`) when approvals are on.
+    /// Writing outside the workspace and the thread's private `TMPDIR`, opening/spawning workspaces outside this repository, or side-effecting git/forge actions (`commit`, `create_worktree`, `merge_pr`) when approvals are on.
     External,
     /// Spawning a thread on another host while `policy.shell` is `Ask`.
     RemoteSpawn,

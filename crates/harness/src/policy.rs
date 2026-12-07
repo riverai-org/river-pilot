@@ -89,9 +89,12 @@ pub enum Class {
     /// A read outside the workspace or targeting sensitive credential or River Pilot paths.
     SensitiveRead,
     Edit,
+    /// An edit or write inside the thread's own private `TMPDIR` (and not inside the
+    /// workspace): scratch files never wait for approval.
+    Scratch,
     /// An edit or write inside `.git/` (or worktree git metadata), inside River Pilot
     /// config/data/state or credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`), or
-    /// targeting a path that cannot be resolved safely.
+    /// targeting a path that cannot be resolved or checked safely.
     /// Always requires explicit one-time user approval, regardless of `policy.edits`,
     /// `policy.shell`, or thread grants.
     RestrictedEdit,
@@ -112,7 +115,7 @@ impl Policy {
     /// Whether a call of this class waits for the user's approval.
     pub fn needs_approval(self, class: Class) -> bool {
         match class {
-            Class::Read | Class::Record | Class::Result | Class::Ui => false,
+            Class::Read | Class::Scratch | Class::Record | Class::Result | Class::Ui => false,
             Class::Edit => self.edits == Auto::Ask,
             Class::RestrictedEdit => true,
             Class::Shell | Class::RemoteSpawn => self.shell == Auto::Ask,
@@ -161,8 +164,8 @@ const MAX_SYMLINK_EXPANSIONS: usize = 40;
 /// never stall classification; hitting any bound marks the scan incomplete and fails
 /// closed for out-of-workspace writes.
 const MAX_SENSITIVE_SCAN_DEPTH: usize = 16;
-const MAX_SENSITIVE_SCAN_DIRS: usize = 2048;
-const MAX_SENSITIVE_SCAN_ENTRIES: usize = 16_384;
+const MAX_SENSITIVE_SCAN_DIRS: usize = 16_384;
+const MAX_SENSITIVE_SCAN_ENTRIES: usize = 262_144;
 
 /// Bulk ephemeral, archive, or WebView-cache subdirectories beneath a River Pilot data,
 /// state, or desktop `app_data_dir()` root whose interior files are not descended during
@@ -1481,10 +1484,32 @@ fn is_in_workspace_or_tmpdir(
         || resolved_tmpdir.is_some_and(|tmpdir| path_starts_with_mode(resolved, tmpdir, false))
 }
 
+/// The thread's own private `TMPDIR`, resolved. A shared system temporary root, or a
+/// directory that holds one (`/`, `/tmp`, `/private/tmp`, `/var/tmp`, or
+/// `std::env::temp_dir()`), is never the thread's own: other threads and users write
+/// there too.
+fn private_tmpdir(thread_tmpdir: Option<&Path>) -> Option<PathBuf> {
+    let resolved = resolve_path(thread_tmpdir?).ok()?;
+    let shared = [
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/var/tmp"),
+        std::env::temp_dir(),
+    ];
+    let holds_shared = shared.iter().any(|root| {
+        path_starts_with_mode(root, &resolved, false)
+            || resolve_path(root).is_ok_and(|root| path_starts_with_mode(&root, &resolved, false))
+    });
+    (!holds_shared).then_some(resolved)
+}
+
+/// The stricter of two write classes: a restricted edit, then an external one, then an
+/// ordinary edit, then a scratch write.
 fn stricter_write_class(a: Class, b: Class) -> Class {
     match (a, b) {
         (Class::RestrictedEdit, _) | (_, Class::RestrictedEdit) => Class::RestrictedEdit,
         (Class::External, _) | (_, Class::External) => Class::External,
+        (Class::Scratch, other) => other,
         _ => a,
     }
 }
@@ -1517,6 +1542,10 @@ fn classify_write_path_in_scope(
         }
         return Class::External;
     }
+    if !path_starts_with_mode(&walk.resolved, &scope.root, false) {
+        // Outside the workspace but inside the thread's own private `TMPDIR`.
+        return Class::Scratch;
+    }
     base_class
 }
 
@@ -1528,7 +1557,9 @@ fn classify_write_path_in_scope(
 /// - [`Class::External`] (requires one-time confirmation while `edits == Ask || shell == Ask`,
 ///   never bypassed by a thread edit grant, silent under `auto/auto`) when an ordinary target
 ///   lies outside the workspace root and thread `TMPDIR`, or traverses outside them via `..`.
-/// - `base_class` (typically [`Class::Edit`]) for ordinary in-workspace or thread-`TMPDIR` writes.
+/// - [`Class::Scratch`] (never waits for approval) for a target inside the thread's own
+///   private `TMPDIR` and outside the workspace.
+/// - `base_class` (typically [`Class::Edit`]) for ordinary in-workspace writes.
 pub fn classify_write_path(
     cwd: &Path,
     thread_tmpdir: Option<&Path>,
@@ -1539,7 +1570,7 @@ pub fn classify_write_path(
     let Ok(scope) = workspace_scope(cwd) else {
         return Class::RestrictedEdit;
     };
-    let resolved_tmpdir = thread_tmpdir.and_then(|tmpdir| resolve_path(tmpdir).ok());
+    let resolved_tmpdir = private_tmpdir(thread_tmpdir);
     classify_write_path_in_scope(
         cwd,
         &scope,
@@ -1572,13 +1603,8 @@ pub fn is_sensitive_read_path(
     if path_starts_with_mode(&resolved, &root, false) {
         return false;
     }
-    if let Some(tmpdir) = thread_tmpdir
-        && let Ok(resolved_tmpdir) = resolve_path(tmpdir)
-        && path_starts_with_mode(&resolved, &resolved_tmpdir, false)
-    {
-        return false;
-    }
-    true
+    !private_tmpdir(thread_tmpdir)
+        .is_some_and(|tmpdir| path_starts_with_mode(&resolved, &tmpdir, false))
 }
 
 /// Whether recursively searching `raw_path` from `cwd` targets a path outside the
@@ -1603,13 +1629,8 @@ pub fn is_sensitive_search_path(
     if path_starts_with_mode(&resolved, &root, false) {
         return false;
     }
-    if let Some(tmpdir) = thread_tmpdir
-        && let Ok(resolved_tmpdir) = resolve_path(tmpdir)
-        && path_starts_with_mode(&resolved, &resolved_tmpdir, false)
-    {
-        return false;
-    }
-    true
+    !private_tmpdir(thread_tmpdir)
+        .is_some_and(|tmpdir| path_starts_with_mode(&resolved, &tmpdir, false))
 }
 
 /// Whether classifying `operation` under `policy` needs filesystem path inspection
@@ -1747,10 +1768,10 @@ pub fn effective_class_with(
             let Ok(scope) = workspace_scope(cwd) else {
                 return Class::RestrictedEdit;
             };
-            let resolved_tmpdir = thread_tmpdir.and_then(|tmpdir| resolve_path(tmpdir).ok());
-            edits.iter().fold(base_class, |acc, edit| {
-                stricter_write_class(
-                    acc,
+            let resolved_tmpdir = private_tmpdir(thread_tmpdir);
+            edits
+                .iter()
+                .map(|edit| {
                     classify_write_path_in_scope(
                         cwd,
                         &scope,
@@ -1758,9 +1779,10 @@ pub fn effective_class_with(
                         &edit.path,
                         base_class,
                         protected,
-                    ),
-                )
-            })
+                    )
+                })
+                .reduce(stricter_write_class)
+                .unwrap_or(base_class)
         }
         Operation::ReadFile { path, .. } => {
             if capture_read {
@@ -2038,17 +2060,84 @@ mod tests {
             );
         }
 
-        // Session's own private TMPDIR stays normal Class::Edit.
+        // The thread's own private TMPDIR is scratch space: no approval, even when both
+        // edits and shell ask.
+        let ask_both = Policy {
+            edits: Auto::Ask,
+            shell: Auto::Ask,
+        };
+        let scratch = tmpdir.join("scratch/output.txt");
         assert_eq!(
             classify_write_path(
                 &sub,
                 Some(&tmpdir),
-                tmpdir.join("scratch/output.txt").to_str().unwrap(),
+                scratch.to_str().unwrap(),
                 Class::Edit,
                 &protected
             ),
+            Class::Scratch
+        );
+        assert!(!ask_both.needs_approval(Class::Scratch));
+        let edit_op = |paths: &[&str]| Operation::EditFile {
+            edits: paths
+                .iter()
+                .map(|path| Edit {
+                    path: (*path).to_owned(),
+                    old: "a".into(),
+                    new: "b".into(),
+                    replace_all: false,
+                })
+                .collect(),
+        };
+        let class_of = |paths: &[&str]| {
+            effective_class_with(
+                &sub,
+                Some(&tmpdir),
+                &edit_op(paths),
+                Class::Edit,
+                false,
+                &protected,
+            )
+        };
+        assert_eq!(class_of(&[scratch.to_str().unwrap()]), Class::Scratch);
+        // An edit that also touches the workspace waits as an edit, one that also writes
+        // elsewhere outside the workspace as an external write.
+        assert_eq!(
+            class_of(&[scratch.to_str().unwrap(), "main.rs"]),
             Class::Edit
         );
+        assert_eq!(
+            class_of(&["main.rs", scratch.to_str().unwrap()]),
+            Class::Edit
+        );
+        assert_eq!(
+            class_of(&[
+                scratch.to_str().unwrap(),
+                outside.join("x.txt").to_str().unwrap()
+            ]),
+            Class::External
+        );
+        // A shared system temporary root is never the thread's own scratch space.
+        for shared in [
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+            std::env::temp_dir(),
+            PathBuf::from("/"),
+        ] {
+            let target = shared.join("river-pilot-policy-nonexistent-test/proto.txt");
+            assert_eq!(
+                classify_write_path(
+                    &sub,
+                    Some(&shared),
+                    target.to_str().unwrap(),
+                    Class::Edit,
+                    &protected
+                ),
+                Class::External,
+                "{} must not count as a private TMPDIR",
+                shared.display()
+            );
+        }
 
         // Mundane paths outside the workspace (/tmp, /dev/shm, sibling worktree, other repo,
         // arbitrary outside dir) classify as Class::External: silent under auto/auto,
@@ -3542,6 +3631,53 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_large_repository_keeps_its_git_scan_complete_and_its_ref_symlinks_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        let refs = repo.join(".git/refs");
+        fs_err::create_dir_all(refs.join("tags")).unwrap();
+        fs_err::create_dir_all(&outside).unwrap();
+        // More loose refs and linked worktrees than the scan used to stop at (16,384
+        // entries, 2,048 directories), as a busy repository with many worktrees has.
+        for i in 0..20_000 {
+            fs_err::write(refs.join(format!("tags/t{i}")), "0\n").unwrap();
+        }
+        for i in 0..2_100 {
+            fs_err::create_dir_all(repo.join(format!(".git/worktrees/wt{i}"))).unwrap();
+        }
+        // A ref that is a symlink still protects where it points.
+        let ref_target = outside.join("ref-target");
+        fs_err::write(&ref_target, "0\n").unwrap();
+        fs_err::create_dir_all(refs.join("heads")).unwrap();
+        std::os::unix::fs::symlink(&ref_target, refs.join("heads/main")).unwrap();
+
+        assert!(!workspace_scope(&repo).unwrap().git_scan_incomplete);
+        let plain = ProtectedDirs::default();
+        assert_eq!(
+            classify_write_path(
+                &repo,
+                None,
+                outside.join("note.txt").to_str().unwrap(),
+                Class::Edit,
+                &plain
+            ),
+            Class::External
+        );
+        assert_eq!(
+            classify_write_path(
+                &repo,
+                None,
+                ref_target.to_str().unwrap(),
+                Class::Edit,
+                &plain
+            ),
+            Class::RestrictedEdit
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn symlinked_config_root_in_managed_worktree_nested_credential_symlinks_and_incomplete_scan() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -4009,6 +4145,20 @@ mod tests {
                 &plain
             ),
             Class::RestrictedEdit
+        );
+        // An incomplete scan fails closed only for writes outside both the workspace and
+        // the thread's TMPDIR, so scratch writes still do not ask.
+        let thread_tmp = dir.path().join("deep-git-thread-tmp");
+        fs_err::create_dir_all(&thread_tmp).unwrap();
+        assert_eq!(
+            classify_write_path(
+                &deep_git_repo,
+                Some(&thread_tmp),
+                thread_tmp.join("note.txt").to_str().unwrap(),
+                Class::Edit,
+                &plain
+            ),
+            Class::Scratch
         );
 
         // Entry-count bounds stop scanning cleanly for sensitive and Git directories.

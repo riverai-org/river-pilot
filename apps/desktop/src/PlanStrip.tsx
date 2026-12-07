@@ -39,7 +39,7 @@ export const PlanStrip = memo(function PlanStrip({
         </span>
         <Chevron />
       </button>
-      <ol className="plan-tasks">
+      <ol className="plan-strip-tasks">
         {tasks.map((task) => (
           <li key={task.id} data-state={task.status}>
             <TaskMark status={task.status} />

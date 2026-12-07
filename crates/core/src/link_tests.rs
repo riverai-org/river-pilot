@@ -170,6 +170,62 @@ fn a_data_line_does_not_decode_as_a_control_line() {
     assert!(serde_json::from_str::<Line<ControlMsg>>(&credit).is_err());
 }
 
+/// Regression for RUSTSEC-2026-0650 and RUSTSEC-2026-0649 (fixed in
+/// `serde_json` 1.0.157): deeply nested JSON and nested
+/// `$serde_json::private::RawValue` payloads must be rejected cleanly instead
+/// of overflowing the stack, and deserializing `RawValue` from a `Map` must
+/// reject injected JSON.
+#[test]
+fn deeply_nested_and_crafted_raw_value_inputs_are_rejected_without_stack_overflow() {
+    let data_frame = |payload: &str| {
+        format!(r#"{{"msg":{{"event":{{"name":"river-pilot-event","payload":{payload}}}}}}}"#)
+    };
+    let control_frame = |args: &str| {
+        format!(
+            r#"{{"msg":{{"call":{{"id":1,"request":{{"request":"pull","call":"sync","args":{args}}}}}}}}}"#
+        )
+    };
+
+    // Sanity-check that both wire envelopes decode with an ordinary payload so
+    // the rejections below come from the malicious payload rather than framing.
+    assert!(serde_json::from_str::<Line<DataMsg>>(&data_frame("{}")).is_ok());
+    assert!(serde_json::from_str::<Line<ControlMsg>>(&control_frame("{}")).is_ok());
+
+    // Plain deep nesting (>128) is rejected by serde_json's recursion limit on
+    // direct `Value` decode, on `ControlMsg::Call` (`Request::Pull.args`), and
+    // when a `DataMsg::Event` `RawValue` payload is subsequently parsed as a
+    // `Value` (the `link/client.rs` event path).
+    let deep_arrays = format!("{}1{}", "[".repeat(256), "]".repeat(256));
+    assert!(serde_json::from_str::<Value>(&deep_arrays).is_err());
+    assert!(serde_json::from_str::<Line<ControlMsg>>(&control_frame(&deep_arrays)).is_err());
+    match serde_json::from_str::<Line<DataMsg>>(&data_frame(&deep_arrays)) {
+        Ok(Line::Msg(DataMsg::Event { payload, .. })) => {
+            assert!(serde_json::from_str::<Value>(payload.get()).is_err());
+        }
+        Err(_) => {}
+        other => panic!("unexpected data frame decode: {other:?}"),
+    }
+
+    // RUSTSEC-2026-0650: nested `$serde_json::private::RawValue` strings used
+    // to bypass the 128-level recursion limit and overflow the stack.
+    let mut nested = "1".to_owned();
+    for _ in 0..400 {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    assert!(serde_json::from_str::<Value>(&nested).is_err());
+    assert!(serde_json::from_str::<Line<DataMsg>>(&data_frame(&nested)).is_err());
+    assert!(serde_json::from_str::<Line<ControlMsg>>(&control_frame(&nested)).is_err());
+
+    // RUSTSEC-2026-0649: deserializing `RawValue` from a `Map` must validate
+    // that the inner string is a single well-formed JSON value.
+    let injected = r#"{"$serde_json::private::RawValue":"1,\"role\":\"admin\""}"#;
+    let map: serde_json::Map<String, Value> = serde_json::from_str(injected).unwrap();
+    assert!(<Box<serde_json::value::RawValue> as serde::Deserialize>::deserialize(&map).is_err());
+}
+
 mod replay {
     use std::{sync::Arc, time::Duration};
 

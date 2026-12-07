@@ -83,7 +83,11 @@ describe('The document reading column', () => {
     await invoke('workflow', {
       threadId,
       operation: 'create',
-      input: { title: 'Reading column', model: 'gpt-5.5', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE },
+      input: {
+        title: 'Reading column',
+        model: 'gpt-5.5',
+        cwd: process.env.RIVER_PILOT_TEST_WORKSPACE,
+      },
     });
     await browser.execute(() => {
       window.localStorage.setItem('river-pilot-pane-left', 'hidden');
@@ -124,12 +128,90 @@ describe('The document reading column', () => {
     same(wide.plan, narrow.chat, `at ${Math.round(narrow.chat.pane)} px`);
   });
 
+  it('keeps a plan’s task list in its reading column in Preview and Live', async () => {
+    const threadId = randomUUID();
+    await invoke('workflow', {
+      threadId,
+      operation: 'create',
+      input: { title: 'Plan tasks', model: 'gpt-5.5', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE },
+    });
+    // More tasks than the composer's plan strip shows before it scrolls.
+    await invoke('workflow', {
+      threadId,
+      operation: 'create_plan',
+      input: {
+        name: 'Plan tasks',
+        overview: paragraph,
+        plan: `# Plan tasks\n\n${paragraph}\n`,
+        todos: Array.from({ length: 6 }, (_, index) => ({
+          id: `step-${index + 1}`,
+          content: `Step ${index + 1}`,
+          status: index === 0 ? 'completed' : 'pending',
+        })),
+      },
+    });
+    await browser.execute(() => {
+      window.localStorage.setItem('river-pilot-pane-left', 'hidden');
+      window.localStorage.setItem('river-pilot-pane-right', 'shown');
+    });
+    await seedThreadOnReload(threadId);
+    await browser.refresh();
+    await browser.setWindowSize(1600, 900);
+    await $('.workspace-panel:not([hidden]) .plan-preview h1').waitForDisplayed({
+      timeout: 15_000,
+    });
+    const measure = () =>
+      browser.execute(() => {
+        const body = document.querySelector('.workspace-panel:not([hidden]) .plan-preview');
+        const box = (selector) => {
+          const rect = body.querySelector(`:scope > ${selector}`).getBoundingClientRect();
+          return { left: rect.left, right: rect.right, width: rect.width, height: rect.height };
+        };
+        const tasks = body.querySelector(':scope > .plan-tasks');
+        const heading = tasks.querySelector('.plan-task-heading').getBoundingClientRect();
+        return {
+          pane: body.getBoundingClientRect().width,
+          overview: box('.plan-overview'),
+          text: box(':is(.markdown, .plan-editor.live)'),
+          tasks: box('.plan-tasks'),
+          heading: { left: heading.left, right: heading.right, width: heading.width },
+          marginTop: window.getComputedStyle(tasks).marginTop,
+          ownScroll: tasks.scrollHeight - tasks.clientHeight,
+        };
+      });
+    for (const view of ['Preview', 'Live']) {
+      await $('[aria-label="Document view"]').$(`button=${view}`).click();
+      await $(
+        `.workspace-panel:not([hidden]) .plan-preview${view === 'Live' ? '.plan-live .cm-editor' : ' > .markdown h1'}`,
+      ).waitForDisplayed();
+      for (const width of [1000, 400]) {
+        await setPaneWidth(width);
+        const layout = await measure();
+        await shot(`document-column-plan-tasks-${view.toLowerCase()}-${width}`);
+        const label = `${view} at ${Math.round(layout.pane)} px: ${JSON.stringify(layout)}`;
+        for (const part of ['text', 'tasks', 'heading'])
+          for (const key of ['left', 'right', 'width'])
+            assert.ok(
+              Math.abs(layout[part][key] - layout.overview[key]) <= 0.5,
+              `${label}: the ${part}' ${key} matches the overview's`,
+            );
+        assert.equal(layout.marginTop, '24px', label);
+        assert.ok(layout.tasks.height > 168, `${label}: all six tasks show`);
+        assert.ok(layout.ownScroll <= 1, `${label}: the task list does not scroll on its own`);
+      }
+    }
+  });
+
   it('leaves pages with their own padding without the column’s gutter', async () => {
     const threadId = randomUUID();
     await invoke('workflow', {
       threadId,
       operation: 'create',
-      input: { title: 'Own padding', model: 'gpt-5.5', cwd: process.env.RIVER_PILOT_TEST_WORKSPACE },
+      input: {
+        title: 'Own padding',
+        model: 'gpt-5.5',
+        cwd: process.env.RIVER_PILOT_TEST_WORKSPACE,
+      },
     });
     await browser.execute(() => {
       window.localStorage.setItem('river-pilot-pane-left', 'hidden');

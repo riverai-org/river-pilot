@@ -1303,7 +1303,7 @@ it("shows the thread's active plan from the plan store and opens it", async () =
   expect(workflow).toHaveBeenCalledWith('', 'plan', { id: 'plan-1' });
   expect(strip.querySelector('.plan-strip-count')?.textContent).toBe('1 of 3 done');
   expect(
-    [...strip.querySelectorAll('.plan-tasks li')].map((task) => [
+    [...strip.querySelectorAll('.plan-strip-tasks li')].map((task) => [
       task.textContent,
       task.querySelector('[role="img"]')?.getAttribute('aria-label'),
     ]),

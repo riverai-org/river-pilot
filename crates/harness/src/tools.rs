@@ -1,4 +1,4 @@
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{future::Future, path::Path, pin::Pin, time::Duration};
 
 use anyhow::Result;
 use schemars::{JsonSchema, schema_for};
@@ -71,6 +71,52 @@ pub enum Operation {
         name: String,
         arguments: Value,
     },
+}
+
+impl Operation {
+    /// The paths a file tool reads, writes, or searches, as the call gave them.
+    fn paths_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Operation::ReadFile { path, .. }
+            | Operation::WriteFile { path, .. }
+            | Operation::ViewImage { path } => vec![path],
+            Operation::EditFile { edits } => edits.iter_mut().map(|edit| &mut edit.path).collect(),
+            Operation::Search(args) => args.paths.iter_mut().collect(),
+            Operation::Shell { .. }
+            | Operation::SkillUse { .. }
+            | Operation::Compact
+            | Operation::Host { .. } => Vec::new(),
+        }
+    }
+
+    /// Whether a path of this file tool starts with `$TMPDIR` (`tmpdir::expand`).
+    pub fn names_tmpdir(&self) -> bool {
+        let names = |path: &String| crate::tmpdir::expand(path, Path::new("/")).is_some();
+        match self {
+            Operation::ReadFile { path, .. }
+            | Operation::WriteFile { path, .. }
+            | Operation::ViewImage { path } => names(path),
+            Operation::EditFile { edits } => edits.iter().any(|edit| names(&edit.path)),
+            Operation::Search(args) => args.paths.iter().any(names),
+            Operation::Shell { .. }
+            | Operation::SkillUse { .. }
+            | Operation::Compact
+            | Operation::Host { .. } => false,
+        }
+    }
+
+    /// This operation with each path's leading `$TMPDIR` replaced by the
+    /// thread's own `tmpdir`, as the shell the agent was told to use it in
+    /// would: the file tools run no shell. `None` when `tmpdir` is not UTF-8.
+    pub fn in_tmpdir(mut self, tmpdir: &Path) -> Option<Self> {
+        tmpdir.to_str()?;
+        for path in self.paths_mut() {
+            if let Some(expanded) = crate::tmpdir::expand(path, tmpdir) {
+                *path = expanded;
+            }
+        }
+        Some(self)
+    }
 }
 
 /// One exact-string replacement in the file at `path`.

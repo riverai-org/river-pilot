@@ -670,6 +670,23 @@ mod windows_acl {
     }
 }
 
+/// `path` with a leading `$TMPDIR` or `${TMPDIR}` replaced by `tmpdir`, as a
+/// shell would expand it, for the file tools, which take paths but run no
+/// shell. `None` when `path` names no `TMPDIR` first, or `tmpdir` is not
+/// UTF-8.
+pub fn expand(path: &str, tmpdir: &Path) -> Option<String> {
+    let rest = ["${TMPDIR}", "$TMPDIR"]
+        .iter()
+        .find_map(|var| path.strip_prefix(var))?;
+    // `$TMPDIR_OLD` or `$TMPDIRS` is another variable.
+    let separated =
+        rest.is_empty() || rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'));
+    if !separated {
+        return None;
+    }
+    Some(format!("{}{rest}", tmpdir.to_str()?))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
@@ -677,6 +694,29 @@ mod tests {
     use super::*;
 
     const THREAD: &str = "f3be0cd3-5707-4454-9231-b683dd3cfe6f";
+
+    #[test]
+    fn a_leading_tmpdir_variable_expands_to_the_thread_dir() {
+        let dir = Path::new("/tmp/river-pilot-0123abcd/f3be0cd3-5707");
+        for (path, expanded) in [
+            ("$TMPDIR", Some("/tmp/river-pilot-0123abcd/f3be0cd3-5707")),
+            ("${TMPDIR}", Some("/tmp/river-pilot-0123abcd/f3be0cd3-5707")),
+            (
+                "$TMPDIR/notes/a.txt",
+                Some("/tmp/river-pilot-0123abcd/f3be0cd3-5707/notes/a.txt"),
+            ),
+            (
+                "${TMPDIR}/a.txt",
+                Some("/tmp/river-pilot-0123abcd/f3be0cd3-5707/a.txt"),
+            ),
+            ("$TMPDIRS/a.txt", None),
+            ("${TMPDIR_OLD}/a.txt", None),
+            ("notes/$TMPDIR/a.txt", None),
+            ("/tmp/a.txt", None),
+        ] {
+            assert_eq!(expand(path, dir).as_deref(), expanded, "{path}");
+        }
+    }
 
     fn mode(path: &Path) -> u32 {
         fs_err::symlink_metadata(path).unwrap().mode() & 0o777

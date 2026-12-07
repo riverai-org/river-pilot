@@ -5134,6 +5134,160 @@ async fn ask_policy_routes_shell_through_approval() {
     assert_eq!(outputs(&events)[0].1, "Declined by the user.");
 }
 
+/// A thread's executor whose private `TMPDIR` does not exist until a tool
+/// needs it, as in the app: the lookup finds none before the first command.
+#[cfg(unix)]
+fn with_thread_tmpdir(dir: &std::path::Path) -> Arc<LocalExecutor> {
+    use river_pilot_harness::tmpdir;
+    const THREAD: &str = "f3be0cd3-5707-4454-9231-b683dd3cfe6f";
+    let (parent, record) = (dir.to_path_buf(), dir.join("tmpdir-root"));
+    Arc::new(
+        LocalExecutor::new(dir.join("captures"), Vec::new(), Vec::new())
+            .with_thread_tmpdir({
+                let (parent, record) = (parent.clone(), record.clone());
+                move || tmpdir::thread_dir(&parent, &record, THREAD)
+            })
+            .with_existing_thread_tmpdir(move || {
+                let dir = tmpdir::existing_root(&parent, &record)?.join(tmpdir::key(THREAD));
+                dir.is_dir().then_some(dir)
+            }),
+    )
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_tools_use_the_threads_own_tmpdir_without_asking_and_ask_outside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let outside = dir.path().join("outside");
+    fs_err::create_dir_all(&repo).unwrap();
+    fs_err::create_dir_all(&outside).unwrap();
+    let placeholder = outside.join("placeholder-not-used");
+    let run = |policy: Policy| {
+        let (repo, placeholder) = (repo.clone(), placeholder.clone());
+        let executor = with_thread_tmpdir(dir.path());
+        async move {
+            let client = Scripted::new(vec![
+                vec![call(
+                    "w",
+                    "write_file",
+                    json!({"path": "$TMPDIR/note.txt", "content": "one\n"}),
+                )],
+                vec![call(
+                    "e",
+                    "edit_file",
+                    json!({"path": "${TMPDIR}/note.txt", "old_string": "one", "new_string": "two"}),
+                )],
+                vec![call("r", "read_file", json!({"path": "$TMPDIR/note.txt"}))],
+                vec![call(
+                    "o",
+                    "write_file",
+                    json!({"path": placeholder.to_str().unwrap(), "content": "x"}),
+                )],
+                vec![assistant("ok")],
+            ]);
+            let host = Arc::new(TestHost {
+                approve: false,
+                approvals: Mutex::new(vec![]),
+                calls: Mutex::new(vec![]),
+                policy,
+            });
+            let (tx, mut events) = mpsc::channel(256);
+            let handle = spawn_on(
+                settings(&repo),
+                History::default(),
+                client,
+                host.clone(),
+                executor.clone(),
+                tx,
+                Arc::default(),
+            );
+            handle
+                .send(Input::User {
+                    id: None,
+                    text: "scratch".into(),
+                    attachments: vec![],
+                    skills: vec![],
+                })
+                .await
+                .unwrap();
+            let events = drain_until(&mut events, idle).await;
+            let tmpdir = executor.thread_tmpdir().unwrap();
+            (host, outputs(&events), tmpdir)
+        }
+    };
+
+    // Asking before every edit and command still never asks about scratch files.
+    let (host, outputs, tmpdir) = run(Policy {
+        edits: Auto::Ask,
+        shell: Auto::Ask,
+    })
+    .await;
+    assert_eq!(
+        fs_err::read_to_string(tmpdir.join("note.txt")).unwrap(),
+        "two\n"
+    );
+    assert!(!repo.join("$TMPDIR").exists(), "{outputs:?}");
+    assert!(
+        outputs
+            .iter()
+            .any(|(id, out)| id == "r" && out.contains("two")),
+        "{outputs:?}"
+    );
+    let approvals = std::mem::take(&mut *host.approvals.lock());
+    assert_eq!(approvals.len(), 1, "{outputs:?}");
+    assert_eq!(approvals[0].tool, "write_file");
+    assert_eq!(approvals[0].class, river_pilot_harness::Class::External);
+    assert!(!placeholder.exists());
+
+    // With approvals off, an ordinary write outside the workspace goes ahead.
+    let (host, outputs, _) = run(Policy::default()).await;
+    assert!(host.approvals.lock().is_empty(), "{outputs:?}");
+    assert!(placeholder.exists(), "{outputs:?}");
+}
+
+#[tokio::test]
+async fn a_tmpdir_path_without_a_thread_tmpdir_fails_instead_of_naming_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![
+        vec![
+            call(
+                "w",
+                "write_file",
+                json!({"path": "$TMPDIR/note.txt", "content": "one"}),
+            ),
+            call("r", "read_file", json!({"path": "${TMPDIR}/note.txt"})),
+        ],
+        vec![assistant("ok")],
+    ]);
+    let host = Arc::new(TestHost {
+        approve: true,
+        approvals: Mutex::new(vec![]),
+        calls: Mutex::new(vec![]),
+        policy: Policy::default(),
+    });
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(settings(dir.path()), History::default(), client, host, tx);
+    handle
+        .send(Input::User {
+            id: None,
+            text: "scratch".into(),
+            attachments: vec![],
+            skills: vec![],
+        })
+        .await
+        .unwrap();
+    let events = drain_until(&mut events, idle).await;
+    let outputs = outputs(&events);
+    assert_eq!(outputs.len(), 2, "{outputs:?}");
+    assert!(
+        outputs.iter().all(|(_, out)| out.starts_with("Error:")),
+        "{outputs:?}"
+    );
+    assert!(!dir.path().join("$TMPDIR").exists());
+    assert!(!dir.path().join("${TMPDIR}").exists());
+}
+
 #[tokio::test]
 async fn unavailable_tool_and_host_tool_are_handled() {
     let dir = tempfile::tempdir().unwrap();

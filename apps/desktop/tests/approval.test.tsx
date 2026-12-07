@@ -406,14 +406,10 @@ it('renders restricted_edit, external, remote_spawn, and sensitive_read as one-t
   for (const [rule, snippet, path] of [
     [
       'restricted_edit',
-      'inside .git, or to River Pilot configuration, data, state, or credential directories',
+      'inside .git, to River Pilot configuration, data, state, or credential directories',
       '.git/hooks/pre-commit',
     ],
-    [
-      'external',
-      'Writing outside the workspace, committing, creating worktrees, merging pull requests, or opening workspaces',
-      '/tmp/scratch.txt',
-    ],
+    ['external', 'Writing outside the workspace and thread scratch directory', '/tmp/scratch.txt'],
     ['remote_spawn', 'Spawning a thread on another host', '/tmp/scratch.txt'],
     ['sensitive_read', 'Reading outside the workspace or in sensitive directories', '/etc/hosts'],
   ] as const) {
@@ -426,4 +422,21 @@ it('renders restricted_edit, external, remote_spawn, and sensitive_read as one-t
     expect(buttons().map((button) => button.textContent)).toEqual(['Allow once', 'Decline']);
     expect(grantLines([rule])).toEqual([]);
   }
+});
+
+it('says why for what the call does, not every action its rule covers', async () => {
+  const write = approval('w', 'write_file', { path: '/tmp/placeholder', content: '' });
+  await renderFor([because(write, 'external')], vi.fn(), true);
+  const writing = reason()?.textContent;
+  expect(writing).toContain('Writing outside the workspace');
+  expect(writing).not.toContain('merging pull requests');
+
+  await renderFor([because(approval('c', 'commit', { message: 'm' }), 'external')], vi.fn(), true);
+  const committing = reason()?.textContent;
+  expect(committing).toContain('Committing');
+  expect(committing).not.toContain('Writing');
+
+  const open = approval('s', 'switch_workspace', { cwd: '/repo/.git' });
+  await renderFor([because(open, 'restricted_edit')], vi.fn(), true);
+  expect(reason()?.textContent).toContain('Opening a workspace inside .git');
 });
