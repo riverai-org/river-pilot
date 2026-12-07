@@ -233,10 +233,42 @@ pub(crate) trait Machine: Send + Sync + 'static {
     fn is_off(&self, udid: &str, cancel: &Cancel) -> bool;
     /// Waits `delay` for a detached device's shutdown; fails as soon as `cancel` is set.
     fn wait(&self, delay: Duration, cancel: &Cancel) -> Result<()>;
+
+    /// Lists local simulator devices for this machine.
+    fn devices(&self, cancel: &Cancel) -> Result<Vec<super::Device>> {
+        super::devices_with_cancel(cancel)
+    }
+
+    /// Installs `app_path` onto `udid`.
+    fn install(&self, udid: &str, app_path: &str, cancel: &Cancel) -> Result<()> {
+        if super::is_android(udid) {
+            super::android::install(udid, app_path, cancel)
+        } else {
+            super::simctl(&["install", udid, app_path], cancel)
+        }
+    }
+
+    /// Launches `bundle_id` on `udid`.
+    fn launch(&self, udid: &str, bundle_id: &str, cancel: &Cancel) -> Result<()> {
+        if super::is_android(udid) {
+            super::android::launch(udid, bundle_id, cancel)
+        } else {
+            super::simctl(&["launch", udid, bundle_id], cancel)
+        }
+    }
+
+    /// Opens `url` on `udid`.
+    fn open_url(&self, udid: &str, url: &str, cancel: &Cancel) -> Result<()> {
+        if super::is_android(udid) {
+            super::android::open_url(udid, url, cancel)
+        } else {
+            super::simctl(&["openurl", udid, url], cancel)
+        }
+    }
 }
 
 /// This computer's simulators.
-struct Local;
+pub(super) struct Local;
 
 impl Machine for Local {
     fn boot(&self, udid: &str, cancel: &Cancel) -> Result<bool> {
@@ -1560,6 +1592,16 @@ impl Lifecycle {
     /// inconclusive discovery state.
     pub(crate) fn is_device_off(&self, key: &str, cancel: &Cancel) -> bool {
         self.machine.is_off(key, cancel)
+    }
+
+    /// Lists local simulator devices through this lifecycle's [`Machine`].
+    pub(crate) fn devices(&self, cancel: &Cancel) -> Result<Vec<super::Device>> {
+        self.machine.devices(cancel)
+    }
+
+    /// The underlying [`Machine`] for direct simulator actions (`install`, `launch`, `open_url`).
+    pub(super) fn machine(&self) -> &dyn Machine {
+        self.machine.as_ref()
     }
 
     /// Prunes stale thread leases left in `record.leases` for externally shut-down simulators,

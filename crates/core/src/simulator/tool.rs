@@ -456,7 +456,7 @@ pub(super) fn execute_authorized_with_access(
             .map_err(anyhow::Error::from)
             .and_then(|()| {
                 let pre_leases = lifecycle.pre_list_leases();
-                let mut devices = super::devices_with_cancel(cancel)?;
+                let mut devices = lifecycle.devices(cancel)?;
                 reconcile_listed_devices(
                     &lifecycle,
                     root,
@@ -516,7 +516,13 @@ pub(super) fn execute_authorized_with_access(
                 let (_lease_kind, action_guard) = lifecycle
                     .begin_agent_action(&udid, access, cancel, || validate_consent())
                     .map_err(anyhow::Error::from)?;
-                match execute_with_consent(other, &captures, cancel, validate_consent.as_ref()) {
+                match execute_with_consent(
+                    other,
+                    &captures,
+                    cancel,
+                    lifecycle.machine(),
+                    validate_consent.as_ref(),
+                ) {
                     Ok(value) => {
                         action_guard.commit();
                         Ok(value)
@@ -530,7 +536,13 @@ pub(super) fn execute_authorized_with_access(
                 validate_consent()
                     .map_err(anyhow::Error::from)
                     .and_then(|()| {
-                        execute_with_consent(other, &captures, cancel, validate_consent.as_ref())
+                        execute_with_consent(
+                            other,
+                            &captures,
+                            cancel,
+                            lifecycle.machine(),
+                            validate_consent.as_ref(),
+                        )
                     })
             }
         }
@@ -630,54 +642,49 @@ impl Drop for Settle {
 
 #[cfg(test)]
 pub(super) fn execute(operation: Operation, captures: &Path, cancel: &Cancel) -> Result<Value> {
-    execute_with_consent(operation, captures, cancel, &|| Ok(()))
+    execute_with_consent(
+        operation,
+        captures,
+        cancel,
+        &super::lifecycle::Local,
+        &|| Ok(()),
+    )
 }
 
 fn execute_with_consent(
     operation: Operation,
     captures: &Path,
     cancel: &Cancel,
+    machine: &dyn super::lifecycle::Machine,
     check_consent: &(dyn Fn() -> super::Result<()> + Send + Sync),
 ) -> Result<Value> {
     Ok(match operation {
-        Operation::List => json!(super::devices_with_cancel(cancel)?),
+        Operation::List => json!(machine.devices(cancel)?),
         Operation::Boot { udid } => {
-            super::boot(&udid, cancel)?;
+            machine.boot(&udid, cancel)?;
             json!({"booted": udid})
         }
         Operation::Shutdown { udid } => {
             forget(&udid);
-            super::shutdown(&udid, cancel)?;
+            machine.shutdown(&udid, cancel)?;
             json!({"shutdown": udid})
         }
         Operation::Install { udid, app_path } => {
             let udid = super::validate_device_id(&udid)?;
             check_consent()?;
-            if super::is_android(&udid) {
-                super::android::install(&udid, &app_path, cancel)?;
-            } else {
-                super::simctl(&["install", &udid, &app_path], cancel)?;
-            }
+            machine.install(&udid, &app_path, cancel)?;
             json!({"installed": app_path})
         }
         Operation::Launch { udid, bundle_id } => {
             let udid = super::validate_device_id(&udid)?;
             check_consent()?;
-            if super::is_android(&udid) {
-                super::android::launch(&udid, &bundle_id, cancel)?;
-            } else {
-                super::simctl(&["launch", &udid, &bundle_id], cancel)?;
-            }
+            machine.launch(&udid, &bundle_id, cancel)?;
             json!({"launched": bundle_id})
         }
         Operation::OpenUrl { udid, url } => {
             let udid = super::validate_device_id(&udid)?;
             check_consent()?;
-            if super::is_android(&udid) {
-                super::android::open_url(&udid, &url, cancel)?;
-            } else {
-                super::simctl(&["openurl", &udid, &url], cancel)?;
-            }
+            machine.open_url(&udid, &url, cancel)?;
             json!({"opened": url})
         }
         Operation::Screenshot { udid } => {

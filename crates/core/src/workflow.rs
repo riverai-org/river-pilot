@@ -456,13 +456,17 @@ pub(crate) async fn execute_simulator(
             );
         }
         if !crate::simulator::permissions::is_device_allowed(consent_root, udid) {
+            let root_lookup = consent_root.clone();
             let lookup = udid.to_owned();
             let label = tokio::task::spawn_blocking(move || {
-                crate::simulator::devices().ok().and_then(|list| {
-                    list.into_iter()
-                        .find(|d| crate::simulator::canonical_udid(&d.udid) == lookup)
-                        .map(|d| d.name)
-                })
+                crate::simulator::lifecycle::at(&root_lookup)
+                    .devices(&crate::simulator::Cancel::default())
+                    .ok()
+                    .and_then(|list| {
+                        list.into_iter()
+                            .find(|d| crate::simulator::canonical_udid(&d.udid) == lookup)
+                            .map(|d| d.name)
+                    })
             })
             .await
             .ok()

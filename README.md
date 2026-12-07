@@ -25,6 +25,14 @@
   <a href="https://github.com/riverai-org/river-pilot/discussions">Discussions</a>
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/warp-team-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/warp-team-light.png" />
+    <img alt="River Pilot multi-agent warp with Captain chat and shared live plan" src="docs/assets/warp-team-light.png" width="100%" />
+  </picture>
+</p>
+
 River Pilot is not a code editor. It runs teams of coding agents across many
 projects, on your own machines. Each piece of work is a **thread**: an agent
 with its own conversation, folder or git worktree, scratchpad, plans and pull
@@ -64,6 +72,13 @@ For huge projects, ask your agent to "plan a warp", then watch your team collabo
   the merge queue, and, if you turn it on, merged worktrees cleaned up.
 - **One list of what needs you.** Questions, approvals and PRs to merge from
   every thread and host, on the desktop and on your phone.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/needs-you-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/needs-you-light.png" />
+    <img alt="River Pilot Chief of Staff decision dock and Needs you status board" src="docs/assets/needs-you-light.png" width="100%" />
+  </picture>
+
 - **Your machines.** Link hosts over SSH. Every thread on every host shows in
   one window, and a thread runs where its code and credentials are.
 - **Your phone.** The iPhone and Android apps connect straight to your

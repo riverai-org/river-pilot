@@ -3,9 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use super::*;
 use crate::action::{Action, Actor, dispatch};
@@ -17,21 +18,26 @@ use crate::simulator::tool::{self, Operation};
 use crate::simulator::{Cancel, Error};
 use crate::workflow;
 
-const WAIT: Duration = Duration::from_secs(5);
+/// Deadlock guard for event-driven waits and spawned test tasks under heavy CI load.
+const WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
-struct RecordedEvents(Mutex<Vec<(String, Value)>>);
+struct RecordedEvents {
+    events: Mutex<Vec<(String, Value)>>,
+    notify: Notify,
+}
 
 impl Events for RecordedEvents {
     fn emit(&self, name: &str, payload: Value) -> Result<()> {
-        self.0.lock().push((name.to_owned(), payload));
+        self.events.lock().push((name.to_owned(), payload));
+        self.notify.notify_waiters();
         Ok(())
     }
 }
 
 impl RecordedEvents {
     fn pending_approvals(&self, thread_id: &str) -> Vec<(String, Option<String>)> {
-        self.0
+        self.events
             .lock()
             .iter()
             .filter_map(|(name, payload)| {
@@ -57,7 +63,7 @@ impl RecordedEvents {
     }
 
     fn opened_documents(&self, thread_id: &str) -> usize {
-        self.0
+        self.events
             .lock()
             .iter()
             .filter(|(name, payload)| {
@@ -93,18 +99,33 @@ async fn wait_for_approval(
     thread_id: &str,
     index: usize,
 ) -> (String, Option<String>) {
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        let pending = events.pending_approvals(thread_id);
-        if let Some(found) = pending.get(index) {
-            return found.clone();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let notified = events.notify.notified();
+            tokio::pin!(notified);
+            // Register before reading `events` so an `emit()` racing with the check cannot be lost.
+            notified.as_mut().enable();
+            if let Some(found) = events.pending_approvals(thread_id).get(index) {
+                return found.clone();
+            }
+            notified.await;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for approval #{index}; seen {pending:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let pending = events.pending_approvals(thread_id);
+        panic!("timed out after {WAIT:?} waiting for approval #{index}; seen {pending:?}")
+    })
+}
+
+async fn await_call(
+    label: &str,
+    handle: tokio::task::JoinHandle<Result<Value>>,
+) -> Result<Result<Value>> {
+    tokio::time::timeout(WAIT, handle)
+        .await
+        .with_context(|| format!("timed out after {WAIT:?} waiting for {label}"))?
+        .with_context(|| format!("{label} task panicked"))
 }
 
 type ReleaseGate = Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>;
@@ -112,6 +133,9 @@ type ReleaseGate = Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>;
 struct FakeMachine {
     boots: AtomicUsize,
     shutdowns: AtomicUsize,
+    installs: AtomicUsize,
+    launches: AtomicUsize,
+    open_urls: AtomicUsize,
     boot_started: AtomicBool,
     gate: Mutex<Option<(mpsc::Sender<()>, ReleaseGate)>>,
     instance_gate: Mutex<Option<(mpsc::Sender<()>, ReleaseGate)>>,
@@ -124,6 +148,9 @@ impl FakeMachine {
         Arc::new(Self {
             boots: AtomicUsize::new(0),
             shutdowns: AtomicUsize::new(0),
+            installs: AtomicUsize::new(0),
+            launches: AtomicUsize::new(0),
+            open_urls: AtomicUsize::new(0),
             boot_started: AtomicBool::new(true),
             gate: Mutex::new(None),
             instance_gate: Mutex::new(None),
@@ -202,6 +229,39 @@ impl Machine for FakeMachine {
 
     fn wait(&self, delay: Duration, cancel: &Cancel) -> crate::simulator::Result<()> {
         cancel.sleep(delay)
+    }
+
+    fn devices(&self, cancel: &Cancel) -> crate::simulator::Result<Vec<crate::simulator::Device>> {
+        cancel.check()?;
+        Ok(Vec::new())
+    }
+
+    fn install(
+        &self,
+        _udid: &str,
+        _app_path: &str,
+        cancel: &Cancel,
+    ) -> crate::simulator::Result<()> {
+        cancel.check()?;
+        self.installs.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn launch(
+        &self,
+        _udid: &str,
+        _bundle_id: &str,
+        cancel: &Cancel,
+    ) -> crate::simulator::Result<()> {
+        cancel.check()?;
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn open_url(&self, _udid: &str, _url: &str, cancel: &Cancel) -> crate::simulator::Result<()> {
+        cancel.check()?;
+        self.open_urls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -824,8 +884,8 @@ async fn workflow_denies_unconsented_device_persists_approval_and_auto_opens_pan
         },
     )
     .await?;
-    let err = tokio::time::timeout(WAIT, decline_call)
-        .await??
+    let err = await_call("declined device consent call", decline_call)
+        .await?
         .unwrap_err();
     assert!(
         format!("{err:#}").contains("declined agent access"),
@@ -863,7 +923,7 @@ async fn workflow_denies_unconsented_device_persists_approval_and_auto_opens_pan
         },
     )
     .await?;
-    let outcome = tokio::time::timeout(WAIT, allow_call).await???;
+    let outcome = await_call("approved device consent call", allow_call).await??;
     assert_eq!(outcome, json!({"booted": udid}));
     assert_eq!(fake.boots.load(Ordering::SeqCst), 1);
     assert!(is_device_allowed(&core.state.root, udid));
@@ -940,7 +1000,11 @@ async fn workflow_serializes_concurrent_device_consent_prompts() -> Result<()> {
     )
     .await?;
 
-    let (r1, r2) = tokio::time::timeout(WAIT, async { tokio::join!(first, second) }).await?;
+    let (r1, r2) = tokio::time::timeout(WAIT, async { tokio::join!(first, second) })
+        .await
+        .with_context(|| {
+            format!("timed out after {WAIT:?} waiting for serialized device consent calls")
+        })?;
     r1??;
     r2??;
     assert_eq!(events.pending_approvals(&thread_id).len(), 1);
@@ -980,6 +1044,8 @@ async fn workflow_refuses_all_calls_when_agent_tools_disabled() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn workflow_prompts_simulator_action_and_supports_thread_grant_and_revoke() -> Result<()> {
     let (_root, core, events, thread_id) = core_with_thread()?;
+    let fake = FakeMachine::new();
+    let _lifecycle = lifecycle::install(&core.state.root, fake.clone());
     let udid = "55555555-6666-7777-8888-999999999999";
     set_device_allowed(&core.state.root, udid, true)?;
 
@@ -1013,12 +1079,17 @@ async fn workflow_prompts_simulator_action_and_supports_thread_grant_and_revoke(
             },
         )
         .await?;
-        let err = tokio::time::timeout(WAIT, call).await??.unwrap_err();
+        let err = await_call(&format!("declined simulator action #{idx}"), call)
+            .await?
+            .unwrap_err();
         assert!(
             format!("{err:#}").contains("declined this simulator action"),
             "{err:#}"
         );
     }
+    assert_eq!(fake.installs.load(Ordering::SeqCst), 0);
+    assert_eq!(fake.launches.load(Ordering::SeqCst), 0);
+    assert_eq!(fake.open_urls.load(Ordering::SeqCst), 0);
 
     // Granting `simulator_action` for the thread persists in `thread.allowed` and skips prompting
     // on the next action until revoked via `Action::RevokeGrant`.
@@ -1049,11 +1120,9 @@ async fn workflow_prompts_simulator_action_and_supports_thread_grant_and_revoke(
         },
     )
     .await?;
-    // The underlying `simctl` call fails on Linux / absent device, which is past approval.
-    let after_grant = tokio::time::timeout(WAIT, grant_call).await??;
-    if let Err(err) = after_grant {
-        assert!(!format!("{err:#}").contains("declined"), "{err:#}");
-    }
+    let after_grant = await_call("granted open_url action", grant_call).await??;
+    assert_eq!(after_grant, json!({"opened": "https://example.com"}));
+    assert_eq!(fake.open_urls.load(Ordering::SeqCst), 1);
     assert_eq!(
         core.state.store.lock().thread(&thread_id)?.allowed,
         vec![ApprovalRule::SimulatorAction]
@@ -1061,14 +1130,17 @@ async fn workflow_prompts_simulator_action_and_supports_thread_grant_and_revoke(
 
     // With the grant held, the next `launch` passes approval without emitting a new card.
     let before = events.pending_approvals(&thread_id).len();
-    let _ = workflow::execute_simulator(
+    let launched = workflow::execute_simulator(
         &core,
         &thread_id,
         &json!({"action": "launch", "udid": udid, "bundle_id": "ai.example.app"}),
         true,
     )
-    .await;
+    .await?;
+    assert_eq!(launched, json!({"launched": "ai.example.app"}));
+    assert_eq!(fake.launches.load(Ordering::SeqCst), 1);
     assert_eq!(events.pending_approvals(&thread_id).len(), before);
+    assert_eq!(events.opened_documents(&thread_id), 1);
 
     // Revoking `SimulatorAction` makes the next action prompt again.
     dispatch(
@@ -1116,7 +1188,14 @@ async fn workflow_prompts_simulator_action_and_supports_thread_grant_and_revoke(
         },
     )
     .await?;
-    assert!(tokio::time::timeout(WAIT, after_revoke).await??.is_err());
+    let err = await_call("post-revoke declined launch", after_revoke)
+        .await?
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("declined this simulator action"),
+        "{err:#}"
+    );
+    assert_eq!(fake.launches.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
@@ -1352,7 +1431,9 @@ async fn older_window_connected_never_bypasses_daemon_consent() -> Result<()> {
         },
     )
     .await?;
-    let err = tokio::time::timeout(WAIT, call).await??.unwrap_err();
+    let err = await_call("declined older-window consent call", call)
+        .await?
+        .unwrap_err();
     assert!(
         format!("{err:#}").contains("declined agent access"),
         "{err:#}"
