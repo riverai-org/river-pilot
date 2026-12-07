@@ -326,7 +326,9 @@ package_downloads() {
     rm -rf "$image"
     mkdir -p "$image"
     ditto "$app" "$image/River Pilot.app"
-    ln -s /Applications "$image/Applications"
+    # Named a single space, so Finder shows the folder's icon with no name
+    # under it: over the background's navy it would show black.
+    ln -s /Applications "$image/ "
     # The window Finder opens on the volume (scripts/dmg): a background with
     # an arrow from the app to Applications, its layout in .DS_Store, and the
     # app's icon as the volume's.

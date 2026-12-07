@@ -282,7 +282,9 @@ kbd {
   width: 100%;
   height: 100%;
   display: grid;
-  overflow: hidden;
+  /* Clip without making `.app` a scroll container, so focusing or clicking a sliding pane cannot
+     scroll the whole window sideways. */
+  overflow: clip;
 }
 .sidebar {
   overflow: hidden;
@@ -7858,6 +7860,9 @@ body,
   border: 0;
   background: #ffffff;
 }
+.rich-html-brief .html-preview {
+  background: var(--bg);
+}
 /* A page asking to interact with chat: a stripe above the page on the
    theme's own surface, with the accent's speech bubble to catch the eye,
    one question and two answers. */
@@ -8386,42 +8391,58 @@ body,
   border-color: color-mix(in srgb, var(--brief) 45%, var(--border));
   background: color-mix(in srgb, var(--brief) 12%, var(--canvas));
 }
+.brief-list .file-list-table thead tr.file-list-bulk-active > :is(th, td) {
+  background: color-mix(in srgb, var(--brief) 7%, var(--surface));
+}
 .brief-bulk-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
-  margin-bottom: 10px;
-  padding: 6px 10px;
-  border: 1px solid color-mix(in srgb, var(--brief) 32%, var(--border));
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--brief) 7%, var(--surface));
+  height: 24px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
   font-size: 11px;
+  line-height: 1;
 }
 .brief-bulk-count {
+  flex: none;
   font-weight: 600;
   color: var(--text);
   font-variant-numeric: tabular-nums;
-  margin-right: 4px;
+  margin-right: 2px;
+  white-space: nowrap;
 }
 .brief-bulk-button,
 .brief-bulk-clear {
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
-  padding: 3px 9px;
+  flex: none;
+  height: 20px;
+  padding: 0 8px;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 4px;
   background: var(--canvas);
   color: var(--text);
   font-size: 11px;
   font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
 }
 .brief-bulk-button:hover,
 .brief-bulk-clear:hover {
   background: var(--hover);
 }
+.brief-bulk-button:focus-visible,
+.brief-bulk-clear:focus-visible {
+  outline-offset: -1px;
+}
 .brief-bulk-clear {
-  margin-left: auto;
+  margin-left: 2px;
   color: var(--muted);
   background: transparent;
   border-color: transparent;

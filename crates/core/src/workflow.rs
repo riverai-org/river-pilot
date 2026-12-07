@@ -3249,6 +3249,7 @@ pub async fn execute(
 fn plan_result(mut plan: Value, agent: bool) -> Value {
     if agent && let Some(fields) = plan.as_object_mut() {
         fields.remove("text");
+        fields.remove("html");
     }
     plan
 }

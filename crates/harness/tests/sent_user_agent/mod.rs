@@ -66,6 +66,7 @@ pub async fn sent_user_agent() -> String {
         effort: None,
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let (tx, _rx) = tokio::sync::mpsc::channel(8);

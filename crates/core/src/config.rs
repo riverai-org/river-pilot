@@ -31,6 +31,16 @@ use crate::{api_keys::Secrets, app::Core, keybindings::Keybindings, provider::Pr
 /// a message, a peer event or Stop ends the wait at once.
 const GEMINI_GRACE_MS: u64 = 10_000;
 
+/// Kimi models also benefit from a 10 s grace floor so routine 2–10 s commands
+/// finish before re-prompting with "still running" placeholders; a tool result,
+/// user message, peer event, or Stop ends the wait at once.
+const KIMI_GRACE_MS: u64 = 10_000;
+
+/// Whether `model` (bare model id) is a Kimi model.
+pub fn is_kimi(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("kimi")
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Config {
@@ -74,6 +84,11 @@ pub struct Config {
     /// the rest after a rollback.
     #[serde(skip_deserializing)]
     pub web_links: WebLinks,
+    /// Brief authoring preferences, from `briefs.toml`: its own file, so
+    /// builds that reject unknown keys in `config.toml` still read the rest
+    /// after a rollback.
+    #[serde(skip_deserializing)]
+    pub briefs: Briefs,
     /// Which widgets the window's status bar shows and where, from
     /// `status-bar.toml`: its own file, so builds that reject unknown keys in
     /// `config.toml` still read the rest after a rollback.
@@ -1118,6 +1133,30 @@ impl WebLinks {
     }
 }
 
+/// Brief authoring preferences, from `briefs.toml`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct Briefs {
+    /// Instruct threads to write self-contained HTML briefs with inline
+    /// diagrams and structured layout instead of Markdown, from each thread's
+    /// next turn. Off by default.
+    pub rich_html: bool,
+}
+
+impl Briefs {
+    fn path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("briefs.toml")
+    }
+
+    fn load(config_path: &Path) -> Result<Self> {
+        load_side_file(&Self::path(config_path))
+    }
+
+    fn patch(config_path: &Path, patch: Value) -> Result<()> {
+        patch_side_file::<Self>(&Self::path(config_path), patch, "briefs")
+    }
+}
+
 /// Which widgets the status bar shows on each side, from `status-bar.toml`
 /// beside `config.toml`. Missing fields keep the built-in defaults; unknown
 /// widget names are skipped by the client so rollback across widget additions
@@ -1581,20 +1620,19 @@ impl Default for Config {
                 ("gemini-4-argon", 1_048_576),
                 ("gpt-*", 272_000),
                 ("gpt-5.5", 400_000),
-                ("moonshotai/Kimi-K3.1-Pro", 1_000_000),
+                ("moonshotai/Kimi-K3.1-Pro", 200_000),
                 ("muse-wonder-*", 1_048_576),
             ]
             .into_iter()
             .map(|(model, window)| {
                 let mut context_windows = vec![window];
-                if model.starts_with("gpt-") || (model.starts_with("claude-") && window < 1_000_000)
+                if model.starts_with("gpt-")
+                    || (model.starts_with("claude-") && window < 1_000_000)
+                    || model == "moonshotai/Kimi-K3.1-Pro"
                 {
                     context_windows.push(1_000_000);
                 }
-                if matches!(
-                    model,
-                    "gemini-3.8-flash" | "gemini-4-*" | "moonshotai/Kimi-K3.1-Pro"
-                ) {
+                if matches!(model, "gemini-3.8-flash" | "gemini-4-*") {
                     context_windows.push(200_000);
                 }
                 let windows = if model.starts_with("claude-") && window < 1_000_000 {
@@ -1625,6 +1663,7 @@ impl Default for Config {
             chat_tables: ChatTables::default(),
             title_bar: TitleBar::default(),
             web_links: WebLinks::default(),
+            briefs: Briefs::default(),
             status_bar: StatusBar::default(),
             web_search: WebSearch::default(),
             web_search_mode: WebSearchMode::default(),
@@ -1858,14 +1897,25 @@ impl Config {
 
     /// How long a turn waits for the calls a response dispatched before it
     /// calls `model` again with placeholders for those still running:
-    /// `harness.graceMs`, and at least `GEMINI_GRACE_MS` for Gemini.
+    /// `harness.graceMs`, and at least `GEMINI_GRACE_MS` for Gemini or
+    /// `KIMI_GRACE_MS` for Kimi.
     pub fn grace(&self, model: &str) -> Duration {
+        let model_id = crate::provider::split(&self.providers, model).map_or(model, |(_, id)| id);
         let grace_ms = if river_pilot_harness::interactions::is_gemini(model) {
             self.harness.grace_ms.max(GEMINI_GRACE_MS)
+        } else if is_kimi(model_id) {
+            self.harness.grace_ms.max(KIMI_GRACE_MS)
         } else {
             self.harness.grace_ms
         };
         Duration::from_millis(grace_ms)
+    }
+
+    /// Whether a new user message or peer wake interrupts the grace wait for
+    /// `model` immediately instead of waiting for `grace` to expire.
+    pub fn wakes_during_grace(&self, model: &str) -> bool {
+        let model_id = crate::provider::split(&self.providers, model).map_or(model, |(_, id)| id);
+        river_pilot_harness::interactions::is_gemini(model) || is_kimi(model_id)
     }
 
     pub fn validate_context_window(&self, model: &str, window: Option<u64>) -> Result<()> {
@@ -2137,6 +2187,7 @@ fn load_locked(path: &Path) -> Result<Config> {
     config.chat_tables = ChatTables::load(path)?;
     config.title_bar = TitleBar::load(path)?;
     config.web_links = WebLinks::load(path)?;
+    config.briefs = Briefs::load(path)?;
     config.status_bar = StatusBar::load(path)?;
     config.web_search = WebSearch::load(path)?;
     config.web_search_mode = WebSearchMode::load(path)?;
@@ -2204,6 +2255,7 @@ fn resolve_config(mut settings: Value) -> Result<Config> {
     root.remove("chatTables");
     root.remove("titleBar");
     root.remove("webLinks");
+    root.remove("briefs");
     root.remove("statusBar");
     root.remove("webSearch");
     root.remove("webSearchMode");
@@ -4206,6 +4258,7 @@ impl WatchedSettings {
                 ChatTables::path(path),
                 TitleBar::path(path),
                 WebLinks::path(path),
+                Briefs::path(path),
                 StatusBar::path(path),
                 WebSearch::path(path),
                 WebSearchMode::path(path),
@@ -5075,6 +5128,9 @@ fn patch_locked(
     {
         WebLinks::patch(path, setting)?;
     }
+    if let Some(setting) = patch.as_object_mut().and_then(|root| root.remove("briefs")) {
+        Briefs::patch(path, setting)?;
+    }
     if let Some(setting) = patch
         .as_object_mut()
         .and_then(|root| root.remove("statusBar"))
@@ -5194,6 +5250,7 @@ fn patch_locked(
     config.chat_tables = ChatTables::load(path)?;
     config.title_bar = TitleBar::load(path)?;
     config.web_links = WebLinks::load(path)?;
+    config.briefs = Briefs::load(path)?;
     config.status_bar = StatusBar::load(path)?;
     config.web_search = WebSearch::load(path)?;
     config.web_search_mode = WebSearchMode::load(path)?;

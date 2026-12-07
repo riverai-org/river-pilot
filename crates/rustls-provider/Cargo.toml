@@ -4,7 +4,14 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Selects the process-wide Rustls crypto provider for workspace binaries"
+description = "Selects the process-wide Rustls crypto provider and shares the system's root certificates among HTTP clients"
 
 [dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+
+# Where reqwest's platform verifier reads the roots from files (Linux and
+# the other non-Apple Unixes); macOS, iOS, Windows and Android ask the
+# operating system on each handshake instead.
+[target.'cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))'.dependencies]
+rustls-native-certs = "0.8"

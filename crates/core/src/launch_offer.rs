@@ -42,7 +42,7 @@ pub(crate) async fn shown_at(url: &str) -> bool {
 }
 
 async fn ask(url: &str) -> Result<bool> {
-    let client = reqwest::Client::builder()
+    let client = rustls_provider::http_client()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(TIMEOUT)

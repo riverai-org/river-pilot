@@ -13,6 +13,10 @@ describe('Frameless custom header bar (Linux & Windows)', () => {
     const header = await browser.execute(() => {
       const bar = document.querySelector('.title-bar');
       const rect = bar?.getBoundingClientRect();
+      const side = bar?.querySelector('.title-side');
+      const sideRect = side?.getBoundingClientRect();
+      const menuBar = document.querySelector('.custom-menu-bar');
+      const menuBarRect = menuBar?.getBoundingClientRect();
       const triggers = [...document.querySelectorAll('.custom-menu-trigger')].map(
         (button) => button.textContent,
       );
@@ -26,6 +30,9 @@ describe('Frameless custom header bar (Linux & Windows)', () => {
           'windows' in document.documentElement.dataset,
         top: rect?.top ?? -1,
         height: rect?.height ?? 0,
+        menuBarTag: menuBar?.tagName ?? null,
+        menuBarFlexGrow: menuBar ? window.getComputedStyle(menuBar).flexGrow : null,
+        dragGap: sideRect && menuBarRect ? Math.round(sideRect.right - menuBarRect.right) : 0,
         triggers,
         controls,
         resizeEdges: document.querySelectorAll('.window-resize-edge').length,
@@ -38,6 +45,12 @@ describe('Frameless custom header bar (Linux & Windows)', () => {
     assert.ok(
       header.height >= 36 && header.height <= 44,
       `unexpected header height ${header.height}`,
+    );
+    assert.equal(header.menuBarTag, 'DIV');
+    assert.equal(header.menuBarFlexGrow, '0');
+    assert.ok(
+      header.dragGap > 100,
+      `expected open drag region beside the menu bar, got ${header.dragGap}px`,
     );
     assert.deepEqual(header.triggers.slice(0, 5), ['File', 'Edit', 'View', 'Go', 'Help']);
     assert.deepEqual(header.controls, ['Minimize', 'Maximize', 'Close']);

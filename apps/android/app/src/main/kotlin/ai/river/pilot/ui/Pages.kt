@@ -304,40 +304,66 @@ fun SettingsScreen(
         val hosts by store.hosts.collectAsStateWithLifecycle()
         val connection by store.connection.collectAsStateWithLifecycle()
         val lastFailure by store.lastFailure.collectAsStateWithLifecycle()
+        val pairingStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
+        val irohPaths by model.irohPaths.collectAsStateWithLifecycle()
         val error by store.error.collectAsStateWithLifecycle()
         val dashboardErrors by model.dashboard.errors.collectAsStateWithLifecycle()
         val now = System.currentTimeMillis()
         LazyColumn(Modifier.padding(padding).fillMaxSize(), contentPadding = pagePadding, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val pairing = model.pairing
+            val pairedList = model.pairings
             item { SavedConversations(model) }
-            item { Heading("River Pilot") }
-            if (pairing != null) {
-                pairing.pinned?.let { pinned -> item { Field("Address", address(pinned.url)) } }
-                pairing.iroh?.let { iroh -> item { Field("Endpoint", iroh.endpointId.take(16) + "…") } }
-                if (pairing.iroh != null) item { IrohPathField(model) }
-            }
-            item {
-                Field(
-                    "Connection",
-                    when (val state = connection) {
-                        ConnectionState.Connecting -> "connecting"
-                        ConnectionState.Open -> "connected"
-                        is ConnectionState.Offline -> "offline — ${state.reason}"
-                    },
-                )
-            }
-            lastFailure?.let { failure ->
-                item { Field("Last failure", "${timeAgo(failure.atMillis, now)}: ${failure.reason}") }
-            }
-            if (pairing != null) {
+            if (pairedList.isEmpty()) {
+                item { Heading("River Pilot") }
                 item {
                     Field(
-                        "Encryption",
-                        when (pairing.address) {
-                            is RiverPilotAddress.Pinned -> "TLS, pinned to this River Pilot’s certificate"
-                            is RiverPilotAddress.Iroh -> "QUIC with TLS 1.3, to this River Pilot’s endpoint key"
+                        "Connection",
+                        when (val state = connection) {
+                            ConnectionState.Connecting -> "connecting"
+                            ConnectionState.Open -> "connected"
+                            is ConnectionState.Offline -> "offline — ${state.reason}"
                         },
                     )
+                }
+                lastFailure?.let { failure ->
+                    item { Field("Last failure", "${timeAgo(failure.atMillis, now)}: ${failure.reason}") }
+                }
+            } else {
+                for (pairing in pairedList) {
+                    val status = pairingStatuses[pairing.hostId]
+                    val state = status?.state ?: connection
+                    val failure = status?.lastFailure
+                    item(key = "heading-${pairing.hostId}") { Heading(pairing.hostName) }
+                    pairing.pinned?.let { pinned ->
+                        item(key = "addr-${pairing.hostId}") { Field("Address", address(pinned.url)) }
+                    }
+                    pairing.iroh?.let { iroh ->
+                        item(key = "ep-${pairing.hostId}") { Field("Endpoint", iroh.endpointId.take(16) + "…") }
+                        item(key = "path-${pairing.hostId}") {
+                            Field("Path", irohPaths[iroh.endpointId]?.description ?: "Not connected over Iroh")
+                        }
+                    }
+                    item(key = "conn-${pairing.hostId}") {
+                        Field(
+                            "Connection",
+                            when (state) {
+                                ConnectionState.Connecting -> "connecting"
+                                ConnectionState.Open -> "connected"
+                                is ConnectionState.Offline -> "offline — ${state.reason}"
+                            },
+                        )
+                    }
+                    failure?.let { f ->
+                        item(key = "fail-${pairing.hostId}") { Field("Last failure", "${timeAgo(f.atMillis, now)}: ${f.reason}") }
+                    }
+                    item(key = "enc-${pairing.hostId}") {
+                        Field(
+                            "Encryption",
+                            when (pairing.address) {
+                                is RiverPilotAddress.Pinned -> "TLS, pinned to this River Pilot’s certificate"
+                                is RiverPilotAddress.Iroh -> "QUIC with TLS 1.3, to this River Pilot’s endpoint key"
+                            },
+                        )
+                    }
                 }
             }
 
@@ -347,7 +373,7 @@ fun SettingsScreen(
                 items(diagnostics) { line -> SelectionContainer { Text(line, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace) } }
                 item {
                     TextButton(onClick = {
-                        store.reconnectNow()
+                        model.reconnect()
                         store.resync()
                     }) { Text("Refresh") }
                 }
@@ -418,13 +444,6 @@ private fun Field(
     }
 }
 
-/** How the latest Iroh connection reaches the River Pilot: directly, and at what address, or through which relay. */
-@Composable
-private fun IrohPathField(model: AppModel) {
-    val path by model.irohPath.collectAsStateWithLifecycle()
-    Field("Path", path?.description ?: "Not connected over Iroh")
-}
-
 /** `wss://host:port/client` as the user typed the address: `host:port`. */
 private fun address(url: String): String =
     runCatching { java.net.URI(url) }.getOrNull()?.let { uri -> if (uri.port > 0) "${uri.host}:${uri.port}" else uri.host } ?: url
@@ -482,9 +501,10 @@ fun PairingScreen(model: AppModel) {
     val scrollToTop: () -> Unit = { scope.launch { listState.scrollToItem(0) } }
     val scan = rememberScanner(model, onScanned = scrollToTop)
     val state = model.pairingState
+    val pairingConnection by model.pairingConnection.collectAsStateWithLifecycle()
     val connection by model.store.connection.collectAsStateWithLifecycle()
     val offlineReason =
-        (connection as? ConnectionState.Offline)
+        ((pairingConnection ?: connection) as? ConnectionState.Offline)
             ?.reason
             ?.takeIf { state is AppModel.PairingState.Pairing && state.digits == null }
     LaunchedEffect(state) {
@@ -673,8 +693,9 @@ private fun ConfirmOnComputer(
 /** Why a pairing attempt has not reached its River Pilot yet, while it keeps trying. */
 @Composable
 private fun PairingOffline(model: AppModel) {
+    val pairingConnection by model.pairingConnection.collectAsStateWithLifecycle()
     val connection by model.store.connection.collectAsStateWithLifecycle()
-    val offline = connection as? ConnectionState.Offline ?: return
+    val offline = (pairingConnection ?: connection) as? ConnectionState.Offline ?: return
     Text(
         "Not reached yet: ${offline.reason.trimEnd('.')}. Still trying; check that this phone is on a network that reaches the computer.",
         style = MaterialTheme.typography.bodySmall,
@@ -689,8 +710,8 @@ internal fun PairAnother(model: AppModel) {
     var link by rememberPairingLinkDraft(model)
     val scan = rememberScanner(model)
     if (!open) {
-        SettingsRow(Modifier.clickable(role = Role.Button) { open = true }) {
-            Text("Pair with another River Pilot", Modifier.weight(1f))
+        SettingsRow(Modifier.testTag("add-computer").clickable(role = Role.Button) { open = true }) {
+            Text("Add a computer", Modifier.weight(1f))
             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     } else {
@@ -702,31 +723,6 @@ internal fun PairAnother(model: AppModel) {
                 scan = scan,
             )
         }
-    }
-}
-
-@Composable
-internal fun ForgetRiverPilot(
-    model: AppModel,
-    name: String,
-) {
-    var asking by rememberSaveable { mutableStateOf(false) }
-    SettingsRow(Modifier.testTag("forget-river-pilot").clickable(role = Role.Button) { asking = true }) {
-        Text("Forget this River Pilot", color = MaterialTheme.colorScheme.error)
-    }
-    if (asking) {
-        AlertDialog(
-            onDismissRequest = { asking = false },
-            title = { Text("Forget $name?") },
-            text = { Text("This phone unpairs from $name and must pair again to connect.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    asking = false
-                    model.forget()
-                }) { Text("Forget", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = { TextButton(onClick = { asking = false }) { Text("Keep") } },
-        )
     }
 }
 

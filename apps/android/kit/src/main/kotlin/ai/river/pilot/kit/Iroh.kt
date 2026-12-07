@@ -31,10 +31,10 @@ import uniffi.river_pilot_mobile_ffi.WssAddress
 import uniffi.river_pilot_mobile_ffi.parsePairingLink
 
 /**
- * This phone's Iroh endpoints (river-pilot-mobile-ffi's `PhoneClient`): one per River Pilot it is paired with
- * or still removing itself from, each with that pairing's own transport key, started the first time
- * that River Pilot is dialled. Every one hears each network change. The device key, which signs every
- * hello, is the same for all, and is never deleted here.
+ * This phone's Iroh endpoints (river-pilot-mobile-ffi's `PhoneClient`): one per River Pilot it is
+ * paired with or still removing itself from, each with that pairing's own transport key, started
+ * the first time that River Pilot is dialled. Every one hears each network change. The device key,
+ * which signs every hello, is the same for all, and is never deleted here.
  */
 class IrohEndpoints(
     /** The transport key file of the pairing named `slot` (see [slot]). */
@@ -44,34 +44,57 @@ class IrohEndpoints(
 ) {
     private val lock = Any()
     private val running = HashMap<String, IrohEndpoint>()
-    private val paths = MutableStateFlow<IrohPath?>(null)
+    private val latestPath = MutableStateFlow<IrohPath?>(null)
+    private val endpointPaths = MutableStateFlow<Map<String, IrohPath>>(emptyMap())
 
     /** The endpoint id whose connection last set [path]. */
     @Volatile private var pathOf: String? = null
 
-    /** The path of the connection the app uses: direct or relayed, and where to. */
-    val path: StateFlow<IrohPath?> = paths
+    /** The path of the latest Iroh connection (for single-endpoint callers). */
+    val path: StateFlow<IrohPath?> = latestPath
+
+    /** The live Iroh path per endpoint ID, for multi-computer Settings. */
+    val paths: StateFlow<Map<String, IrohPath>> = endpointPaths
 
     /**
-     * The endpoint for the River Pilot `endpointId`; its transport key is made when it starts, if there
-     * is none.
+     * The endpoint for the River Pilot `endpointId`; its transport key is made when it starts, if
+     * there is none.
      */
     fun endpoint(endpointId: String): IrohEndpoint =
         synchronized(lock) {
             running.getOrPut(endpointId) { IrohEndpoint(keys(slot(endpointId)), deviceKey, start) }
         }
 
-    /** The route the app's connection takes to the River Pilot at `address`: Settings shows its path. */
+    /**
+     * The route the app's connection takes to the River Pilot at `address`: Settings shows its
+     * path.
+     */
     fun route(address: RiverPilotAddress.Iroh): DirectRoute =
         IrohRoute(address, endpoint(address.endpointId)::client) { path ->
-            pathOf = address.endpointId
-            paths.value = path
+            synchronized(lock) {
+                pathOf = address.endpointId
+                latestPath.value = path
+                endpointPaths.value = endpointPaths.value + (address.endpointId to path)
+            }
         }
 
-    /** The app's connection is on the pinned `wss://` path now: Settings shows no Iroh path. */
-    fun leftIroh() {
-        pathOf = null
-        paths.value = null
+    /**
+     * The app's connection is on the pinned `wss://` path now: Settings shows no Iroh path for
+     * `endpointId` (or for the latest path when `endpointId` is null).
+     */
+    fun leftIroh(endpointId: String? = null) {
+        synchronized(lock) {
+            if (endpointId == null) {
+                pathOf = null
+                latestPath.value = null
+            } else {
+                endpointPaths.value = endpointPaths.value - endpointId
+                if (pathOf == endpointId) {
+                    pathOf = null
+                    latestPath.value = null
+                }
+            }
+        }
     }
 
     /** A route for a one-off connection, as a pending removal makes: Settings does not show it. */
@@ -87,11 +110,36 @@ class IrohEndpoints(
 
     /**
      * Shuts the endpoint for `endpointId` down and keeps its transport key, for a pairing still
-     * being removed.
+     * being removed or while paused in the background.
      */
     fun release(endpointId: String) {
-        synchronized(lock) { running.remove(endpointId) }?.stop()
-        if (pathOf == endpointId) paths.value = null
+        val stopping =
+            synchronized(lock) {
+                endpointPaths.value = endpointPaths.value - endpointId
+                if (pathOf == endpointId) {
+                    pathOf = null
+                    latestPath.value = null
+                }
+                running.remove(endpointId)
+            }
+        stopping?.stop()
+    }
+
+    /** Shuts down every running endpoint except those in `keep`, keeping their transport keys. */
+    fun releaseAll(keep: Set<String> = emptySet()) {
+        val stopping =
+            synchronized(lock) {
+                val ids = running.keys.filterNot { it in keep }
+                ids.mapNotNull { id ->
+                    endpointPaths.value = endpointPaths.value - id
+                    if (pathOf == id) {
+                        pathOf = null
+                        latestPath.value = null
+                    }
+                    running.remove(id)
+                }
+            }
+        for (endpoint in stopping) endpoint.stop()
     }
 
     /**
@@ -100,10 +148,15 @@ class IrohEndpoints(
      */
     fun forget(endpointId: String) {
         val endpoint =
-            synchronized(lock) { running.remove(endpointId) }
-                ?: IrohEndpoint(keys(slot(endpointId)), deviceKey, start)
+            synchronized(lock) {
+                endpointPaths.value = endpointPaths.value - endpointId
+                if (pathOf == endpointId) {
+                    pathOf = null
+                    latestPath.value = null
+                }
+                running.remove(endpointId)
+            } ?: IrohEndpoint(keys(slot(endpointId)), deviceKey, start)
         endpoint.forget()
-        if (pathOf == endpointId) paths.value = null
     }
 
     companion object {
@@ -120,8 +173,8 @@ class IrohEndpoints(
 }
 
 /**
- * One pairing's Iroh endpoint (river-pilot-mobile-ffi's `PhoneClient`), started the first time its River Pilot
- * is dialled, from the pairing's transport key and this phone's device key.
+ * One pairing's Iroh endpoint (river-pilot-mobile-ffi's `PhoneClient`), started the first time its
+ * River Pilot is dialled, from the pairing's transport key and this phone's device key.
  */
 class IrohEndpoint(
     private val keys: TransportKeyFile,
@@ -202,8 +255,8 @@ data class IrohPath(
 }
 
 /**
- * A River Pilot reached over Iroh: a dial to its endpoint id, with the hello the native core signs with
- * this phone's device key, and the Allow step when a pairing code is spent. The dial has no
+ * A River Pilot reached over Iroh: a dial to its endpoint id, with the hello the native core signs
+ * with this phone's device key, and the Allow step when a pairing code is spent. The dial has no
  * deadline of the app's own: only QUIC's idle timeout and a cancel end it.
  */
 class IrohRoute(
@@ -294,8 +347,8 @@ class IrohRoute(
     }
 
     /**
-     * The pairing a welcome describes: the relays, lookup and addresses the River Pilot gave, never a
-     * link's hints, sanitized so malformed relays or addresses cannot poison a saved pairing.
+     * The pairing a welcome describes: the relays, lookup and addresses the River Pilot gave, never
+     * a link's hints, sanitized so malformed relays or addresses cannot poison a saved pairing.
      */
     private fun welcomed(welcome: Welcome): DirectPairing =
         DirectPairing(
@@ -325,8 +378,8 @@ private fun WssAddress.pinned(): RiverPilotAddress.Pinned? =
 /**
  * An admitted Iroh session as `RelayClient` uses a WebSocket: one client frame per message. QUIC
  * keeps it alive, so the client sends it no timed pings. After time away it races a ping on itself
- * against a fresh dial (`Race`), and it passes on the River Pilot's new relays, lookup and addresses as
- * they change.
+ * against a fresh dial (`Race`), and it passes on the River Pilot's new relays, lookup and
+ * addresses as they change.
  */
 internal class IrohConnection(
     private val session: Session,
@@ -489,9 +542,9 @@ enum class EndpointFate {
 /**
  * What becomes of the Iroh endpoint `before` used once `next` replaces it as this phone's pairing,
  * or null when it carries on. Rolled back to `wss://`-first, it stops and keeps its transport key,
- * for the move back: only as it rolls back, when nothing dials it. Replaced by another River Pilot's
- * pairing, or forgotten, its transport key goes too, unless that River Pilot is still to be told it was
- * forgotten (`removing`), whose removal uses it.
+ * for the move back: only as it rolls back, when nothing dials it. Replaced by another
+ * River Pilot's pairing, or forgotten, its transport key goes too, unless that River Pilot is still
+ * to be told it was forgotten (`removing`), whose removal uses it.
  */
 fun endpointAfter(
     before: DirectPairing,
@@ -547,10 +600,10 @@ class DeviceKeySigner(private val key: DeviceKey) : DeviceSigner {
 }
 
 /**
- * What a failure of the native core means to the rest of the kit. A close is the River Pilot's refusal,
- * with its code and reason token, as on `wss://`; a version mismatch, or an address the core cannot
- * use, stops retrying until the user acts; anything else is a failure to reach it, retried on the
- * client's backoff.
+ * What a failure of the native core means to the rest of the kit. A close is the River Pilot's
+ * refusal, with its code and reason token, as on `wss://`; a version mismatch, or an address the
+ * core cannot use, stops retrying until the user acts; anything else is a failure to reach it,
+ * retried on the client's backoff.
  */
 internal fun PhoneException.meaning(): Exception =
     when (this) {
@@ -569,7 +622,8 @@ internal fun PhoneException.meaning(): Exception =
             DirectRefusal(Direct.INCOMPATIBLE, "This pairing can’t be used ($reason). Pair again.")
     }
 
-internal fun RiverPilotAddress.Iroh.daemon() = DaemonAddress(endpointId, relays, lookup.core(), addrs)
+internal fun RiverPilotAddress.Iroh.daemon() =
+    DaemonAddress(endpointId, relays, lookup.core(), addrs)
 
 /**
  * This address with only relays (`https` URLs, normalized and unique), lookup (`public`, `none`, or

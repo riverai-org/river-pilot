@@ -6,6 +6,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
@@ -15,6 +16,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -202,6 +205,39 @@ data class RelayTiming(
     val stableConnection: Long = 30_000,
 )
 
+/** Transport surface driven by [ThreadStore], [SendOutbox], and [TranscriptReader]. */
+interface RelayTransport {
+    val url: String
+    val updates: ReceiveChannel<RelayUpdate>
+
+    /** Per-host connection state when multiplexing multiple direct pairings; empty on a single relay. */
+    val hostConnections: StateFlow<Map<String, ConnectionState>>
+
+    /** The Open marker for the socket(s) currently accepting calls; consumers compare by identity. */
+    val openUpdate: RelayUpdate.State?
+
+    suspend fun start()
+
+    suspend fun close()
+
+    suspend fun networkSwitched(): Boolean
+
+    suspend fun reconnectNow(fresh: Boolean = false): Boolean
+
+    suspend fun call(
+        host: String,
+        name: String,
+        args: JsonElement = JsonObject(emptyMap()),
+    ): JsonElement
+
+    suspend fun callOn(
+        host: String,
+        name: String,
+        args: JsonElement = JsonObject(emptyMap()),
+        on: RelayUpdate.State?,
+    ): JsonElement = call(host, name, args)
+}
+
 /**
  * The phone's end of `/client`, on a River Pilot daemon (through `DirectLink`).
  * Keeps one socket open with exponential backoff, matches `result`/`error`
@@ -214,17 +250,18 @@ data class RelayTiming(
  * a time.
  */
 class RelayClient(
-    val url: String,
+    override val url: String,
     private val opener: WebSocketOpener,
     private val dispatcher: CoroutineDispatcher,
     private val timing: RelayTiming = RelayTiming(),
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
     private val jitter: () -> Double = { Random.nextDouble(0.75, 1.25) },
-) {
+) : RelayTransport {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     // Keep socket decoding close to the store while its main dispatcher is busy or restoring disk state.
     private val channel = Channel<RelayUpdate>(capacity = UPDATE_CAPACITY)
-    val updates: ReceiveChannel<RelayUpdate> = channel
+    override val updates: ReceiveChannel<RelayUpdate> = channel
+    override val hostConnections: StateFlow<Map<String, ConnectionState>> = EMPTY_HOST_CONNECTIONS
 
     private var socket: WebSocketConnection? = null
     private var retirement: Retirement? = null
@@ -239,7 +276,7 @@ class RelayClient(
     private var stopped = false
     private var state: ConnectionState = ConnectionState.Connecting
     /** The Open marker for the socket currently accepting calls. Consumers compare it by identity. */
-    @Volatile internal var openUpdate: RelayUpdate.State? = null
+    @Volatile override var openUpdate: RelayUpdate.State? = null
         private set
     private var statePublication: Job? = null
     private var slotsBeforeStateOnly = 0
@@ -273,12 +310,61 @@ class RelayClient(
         if (scheme != "wss") throw RelayError.InsecureURL(url)
     }
 
-    suspend fun start() =
+    override suspend fun start() =
         withContext(dispatcher) {
             if (session == null && retry == null && !stopped) connect()
         }
 
-    suspend fun close() =
+    /**
+     * Stops network I/O on any open or already-retiring socket, drains already-accepted frames onto
+     * [updates] so buffered events (such as deletions) reach [ThreadStore], and then closes the
+     * client. Safe if the caller is cancelled mid-drain: drain and cleanup still run to completion.
+     */
+    suspend fun drainAndClose() {
+        withContext(NonCancellable) {
+            val draining: Job? =
+                withContext(dispatcher) {
+                    stopped = true
+                    retry?.cancel()
+                    retry = null
+                    swapping = null
+                    swapDone = null
+                    swapped?.complete(null)
+                    swapped = null
+                    val open = socket
+                    when {
+                        open != null -> {
+                            retire(open, reason = null, retry = false)
+                            retirement?.reconnectWhenDrained = false
+                            session
+                        }
+                        retirement != null -> {
+                            // Already retiring (e.g. network switch or failed probe): let its
+                            // reader finish draining accepted frames instead of discarding them.
+                            retirement?.reconnectWhenDrained = false
+                            session
+                        }
+                        else -> {
+                            rejectAll(closed = true)
+                            null
+                        }
+                    }
+                }
+            draining?.join()
+            withContext(dispatcher) {
+                socket = null
+                openUpdate = null
+                val stale = retirement?.socket
+                retirement = null
+                rejectAll(closed = true)
+                stale?.close()
+                channel.close()
+                scope.cancel()
+            }
+        }
+    }
+
+    override suspend fun close() =
         withContext(dispatcher) {
             stopped = true
             val stale = socket ?: retirement?.socket
@@ -304,7 +390,7 @@ class RelayClient(
      *
      * Returns whether an open socket was retired.
      */
-    suspend fun networkSwitched(): Boolean =
+    override suspend fun networkSwitched(): Boolean =
         withContext(dispatcher) {
             if (stopped) return@withContext false
             if (socket?.followsNetworkChanges == true) return@withContext false
@@ -330,7 +416,7 @@ class RelayClient(
      *
      * Returns whether an open socket was retired.
      */
-    suspend fun reconnectNow(fresh: Boolean = false): Boolean =
+    override suspend fun reconnectNow(fresh: Boolean): Boolean =
         withContext(dispatcher) {
             if (stopped) return@withContext false
             if (fresh) {
@@ -377,11 +463,18 @@ class RelayClient(
             false
         }
 
-    suspend fun call(
+    override suspend fun call(
         host: String,
         name: String,
-        args: JsonElement = JsonObject(emptyMap()),
+        args: JsonElement,
     ): JsonElement = call(host, name, args, on = null)
+
+    override suspend fun callOn(
+        host: String,
+        name: String,
+        args: JsonElement,
+        on: RelayUpdate.State?,
+    ): JsonElement = call(host, name, args, on = on)
 
     internal suspend fun call(
         host: String,
@@ -773,5 +866,6 @@ class RelayClient(
         // Decoded updates waiting for the store. While it is full the client stops reading the
         // socket until the store takes one, so no update is dropped or refused.
         const val UPDATE_CAPACITY = 8
+        val EMPTY_HOST_CONNECTIONS: StateFlow<Map<String, ConnectionState>> = MutableStateFlow(emptyMap())
     }
 }

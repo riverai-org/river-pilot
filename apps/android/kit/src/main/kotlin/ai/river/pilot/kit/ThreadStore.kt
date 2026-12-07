@@ -293,7 +293,7 @@ enum class Sought {
 }
 
 class ThreadStore(
-    private val relay: RelayClient,
+    private val relay: RelayTransport,
     private val scope: CoroutineScope,
     private val work: CoroutineDispatcher,
     private val now: () -> Long = System::currentTimeMillis,
@@ -305,12 +305,14 @@ class ThreadStore(
     // A queued Hosts update belongs to its preceding Open, even after the connection is replaced.
     private var observedConnection = RelayUpdate.State(ConnectionState.Connecting)
     private val hostsFlow = MutableStateFlow<List<HostState>>(emptyList())
+    private val cacheRestoredFlow = MutableStateFlow(storageDirectory == null)
     private val transcriptsFlow = MutableStateFlow<Map<ThreadKey, TranscriptState>>(emptyMap())
     private val pendingFlow = MutableStateFlow<Map<ThreadKey, List<PendingSend>>>(emptyMap())
     private val revisionFlow = MutableStateFlow(0)
 
     val connection: StateFlow<ConnectionState> = connectionFlow
     val hosts: StateFlow<List<HostState>> = hostsFlow
+    val cacheRestored: StateFlow<Boolean> = cacheRestoredFlow
     val transcripts: StateFlow<Map<ThreadKey, TranscriptState>> = transcriptsFlow
     val pending: StateFlow<Map<ThreadKey, List<PendingSend>>> = pendingFlow
 
@@ -429,6 +431,55 @@ class ThreadStore(
         cacheAccess.withLock { withContext(work) { disk.clearCache() } }
     }
 
+    /**
+     * Removes forgotten or obsolete hosts from in-memory state and disk cache immediately.
+     * Unsent outbox entries are left untouched.
+     */
+    fun forgetHosts(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        for (id in ids) {
+            syncs.remove(id)
+            unsettled.remove(id)
+            needsLoading.remove(id)
+            needsStale.remove(id)
+            changedSidebars.remove(id)
+            confirmedQueuesFlow.value = confirmedQueuesFlow.value.disconnected(id)
+        }
+        needsCurrentFlow.value -= ids
+        needsFlow.value = needsFlow.value.filterKeys { it !in ids }
+        hostsFlow.value = hostsFlow.value.filterNot { it.id in ids }
+        for (key in loads.keys.toList()) if (key.host in ids) cancelTranscriptLoad(key)
+        for (key in activeTranscripts.toList()) if (key.host in ids) activeTranscripts.remove(key)
+        for (key in transcriptsFlow.value.keys.toList()) {
+            if (key.host in ids) {
+                changedConversations.remove(key)
+                deferredReloads.remove(key)
+                bufferedTranscriptEvents.remove(key)
+                dropCached(key)
+            }
+        }
+        val disk = storage ?: return
+        scope.launch {
+            cacheAccess.withLock {
+                withContext(work) {
+                    for (id in ids) disk.deleteHostCache(id)
+                }
+            }
+        }
+    }
+
+    /**
+     * Drops cached offline hosts that have never synced in this session and are neither in
+     * `keepHostIds` nor currently online (e.g. leftovers from an earlier single-pairing cache).
+     */
+    fun pruneUnownedCachedHosts(keepHostIds: Set<String>) {
+        val stale =
+            hostsFlow.value
+                .filter { !it.online && it.syncGeneration == 0 && it.id !in keepHostIds }
+                .mapTo(HashSet()) { it.id }
+        if (stale.isNotEmpty()) forgetHosts(stale)
+    }
+
     private class TranscriptLoad {
         var job: Job? = null
         var stagedItems: List<Item> = emptyList()
@@ -464,8 +515,11 @@ class ThreadStore(
                         throw cancelled
                     } catch (failure: Exception) {
                         error.value = "Could not read the saved cache: ${failure.message}"
+                    } finally {
+                        cacheRestoredFlow.value = true
                     }
                 }
+                cacheRestoredFlow.value = true
                 for (update in relay.updates) apply(update)
             }
     }
@@ -717,7 +771,7 @@ class ThreadStore(
         scope.launch {
             try {
                 // Retired threads with nothing open come as titles, without their rows, edits or repositories.
-                val result = relay.call(id, "snapshot", buildJsonObject { put("retired", false) }, on = entry.connection)
+                val result = relay.callOn(id, "snapshot", buildJsonObject { put("retired", false) }, on = entry.connection)
                 if (syncs[id] !== entry) return@launch
                 val (decoded, queues) = withContext(work) {
                     val snapshot = result.decode<Snapshot>()
@@ -1166,7 +1220,7 @@ class ThreadStore(
                 hostsFlow.mapNotNull { syncs[host]?.takeIf { it.ready && it.connection === relay.openUpdate } }.first()
             } ?: throw StoreError.HostNotReady()
             check(host(host)?.snapshot?.capabilities?.attachments == true) { "Update River Pilot on this computer to attach files." }
-            return relay.call(host, "save_attachment", args, on = sync.connection)
+            return relay.callOn(host, "save_attachment", args, on = sync.connection)
         }
         return try {
             send()
@@ -1421,14 +1475,30 @@ class ThreadStore(
         }.flowOn(work).first { it }
     }
 
+    private fun effectiveConnection(
+        hostId: String,
+        aggregate: ConnectionState,
+        perHost: Map<String, ConnectionState>,
+    ): ConnectionState = perHost[hostId] ?: aggregate
+
     /** `key`'s status now: what `syncStatus` publishes first. */
     fun currentSyncStatus(key: ThreadKey): ThreadSyncStatus =
-        ThreadSyncStatus.of(connectionFlow.value, host(key.host), key.thread, transcript(key))
+        ThreadSyncStatus.of(
+            effectiveConnection(key.host, connectionFlow.value, relay.hostConnections.value),
+            host(key.host),
+            key.thread,
+            transcript(key),
+        )
 
     /** `key`'s status, published only when it changes; other threads' messages do not wake its reader. */
     fun syncStatus(key: ThreadKey): Flow<ThreadSyncStatus> =
-        combine(connectionFlow, hostsFlow, transcriptsFlow) { connection, hosts, transcripts ->
-            ThreadSyncStatus.of(connection, hosts.firstOrNull { it.id == key.host }, key.thread, transcripts[key] ?: TranscriptState())
+        combine(connectionFlow, relay.hostConnections, hostsFlow, transcriptsFlow) { connection, perHost, hosts, transcripts ->
+            ThreadSyncStatus.of(
+                effectiveConnection(key.host, connection, perHost),
+                hosts.firstOrNull { it.id == key.host },
+                key.thread,
+                transcripts[key] ?: TranscriptState(),
+            )
         }.distinctUntilChanged()
 
     /** Retains the visible transcript and refreshes stale data without clearing it. */

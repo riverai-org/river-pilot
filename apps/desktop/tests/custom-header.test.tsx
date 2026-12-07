@@ -115,6 +115,9 @@ describe('CustomMenuBar', () => {
     const root = createRoot(host);
     await act(async () => root.render(<CustomMenuBar {...makeMenuProps()} />));
 
+    const menubar = host.querySelector<HTMLElement>('.custom-menu-bar');
+    expect(menubar?.tagName).toBe('DIV');
+    expect(menubar?.getAttribute('role')).toBe('menubar');
     const triggers = [...host.querySelectorAll<HTMLButtonElement>('.custom-menu-trigger')];
     expect(triggers.map((button) => button.textContent)).toEqual([
       'File',

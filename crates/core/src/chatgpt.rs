@@ -163,7 +163,7 @@ impl Session {
             refresh: Arc::new(tokio::sync::Mutex::new(())),
             notify: Arc::new(Mutex::new(None)),
             updates: tokio::sync::watch::channel(()).0,
-            client: Client::builder()
+            client: rustls_provider::http_client()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 .connect_timeout(Duration::from_secs(10))

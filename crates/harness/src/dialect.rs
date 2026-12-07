@@ -80,6 +80,35 @@ pub struct Dialect {
     /// whose dialect rejects unknown keys.
     #[serde(skip)]
     pub progress_keepalives: bool,
+    /// Keep `"tool_choice": "auto"` on read-only compaction summary requests
+    /// (`Request::tools_read_only`) when the server would otherwise alter or
+    /// drop its rendered tool-declaration prefix for `"none"`, invalidating
+    /// the cached prompt prefix. Compaction still prompts for a text summary
+    /// only and retries once with forced `"none"` if the model emits tool
+    /// calls instead.
+    ///
+    /// Never read from or written to a provider's configuration: the preset
+    /// that made the provider sets it (`Provider::dialect_for` in
+    /// river-pilot-core), so existing saved providers receive it on upgrade
+    /// and saved configs stay compatible with older builds whose dialect
+    /// rejects unknown keys.
+    #[serde(skip)]
+    pub preserve_tool_choice_on_compaction: bool,
+    /// Send `Role::Developer` and `Role::System` messages inside Responses
+    /// `input` with `"role": "user"`, matching Chat Completions
+    /// (`chat::messages`). Servers whose chat template coalesces
+    /// mid-conversation `developer`/`system` messages into the leading system
+    /// block would otherwise hoist durable updates (workspace, scratchpad,
+    /// thread instructions) ahead of the tool declarations and invalidate the
+    /// cached prompt prefix.
+    ///
+    /// Never read from or written to a provider's configuration: the preset
+    /// that made the provider sets it (`Provider::dialect_for` in
+    /// river-pilot-core), so existing saved providers receive it on upgrade
+    /// and saved configs stay compatible with older builds whose dialect
+    /// rejects unknown keys.
+    #[serde(skip)]
+    pub inline_developer_as_user: bool,
 }
 
 /// Where a late tool result goes.

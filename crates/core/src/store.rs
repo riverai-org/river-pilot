@@ -3125,7 +3125,7 @@ impl Store {
     /// newest before it.
     pub fn history(&self, thread_id: &str) -> Result<river_pilot_harness::History> {
         let mut query = self.conn.prepare(
-            "SELECT seq, body FROM events INDEXED BY events_kind_thread WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('modelItem','durableItem','memoryItem','placeholderItem','hostedItem','heldMoved','compaction','toolOutputCapture')
+            "SELECT seq, body FROM events INDEXED BY events_kind_thread WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('modelItem','durableItem','memoryItem','workspaceItem','placeholderItem','hostedItem','heldMoved','compaction','toolOutputCapture')
                 AND seq>=(SELECT coalesce(max(seq),0) FROM events INDEXED BY events_kind_thread WHERE thread_id=?1 AND json_extract(body,'$.kind')='compaction') ORDER BY seq",
         )?;
         let mut events = query.query([thread_id])?;
@@ -3155,7 +3155,8 @@ impl Store {
                     history.capture(&captured);
                 }
                 Some(
-                    "modelItem" | "durableItem" | "memoryItem" | "placeholderItem" | "hostedItem",
+                    "modelItem" | "durableItem" | "memoryItem" | "workspaceItem"
+                    | "placeholderItem" | "hostedItem",
                 ) => {
                     history.push(
                         serde_json::from_value(event["item"].take())

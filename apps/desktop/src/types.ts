@@ -479,6 +479,19 @@ export interface Artifact {
   buildRequest?: string;
   title: string;
   text: string;
+  /**
+   * Optional full self-contained HTML body for a Rich HTML brief; `text` holds
+   * a Markdown fallback for older clients, rollback, exports, and platforms
+   * without the isolated preview bridge.
+   */
+  html?: string;
+  /**
+   * Prior HTML source recovered from `artifact_revisions` when a rolled-back
+   * daemon edited the Markdown fallback `text` without preserving `html`.
+   */
+  recoveredHtml?: string;
+  /** Revision number that `recoveredHtml` came from. */
+  recoveredHtmlRevision?: number;
   revision: number;
   at: string;
   summary: string;
@@ -489,7 +502,10 @@ export interface Artifact {
  * read when the plan opens. A daemon older than summaries sends `todos`
  * instead of `tasks`.
  */
-export type PlanSummary = Omit<Artifact, 'text' | 'todos'> & {
+export type PlanSummary = Omit<
+  Artifact,
+  'text' | 'html' | 'recoveredHtml' | 'recoveredHtmlRevision' | 'todos'
+> & {
   /** Time of revision 1. Older hosts send only the current revision's `at`. */
   createdAt?: string | null;
   tasks?: { done: number; total: number };
@@ -1262,6 +1278,11 @@ export interface Config {
    * not offer the setting.
    */
   webLinks?: { defaultBrowser: boolean };
+  /**
+   * Brief authoring preferences (`briefs.toml`). Absent on older daemons:
+   * threads author Markdown briefs and Settings does not offer the toggle.
+   */
+  briefs?: { richHtml: boolean };
   /** Absent on older daemons: use the built-in status bar widgets and order. */
   statusBar?: StatusBarConfig;
   worktrees: {
@@ -1608,6 +1629,7 @@ export const defaultConfig: Config = {
   chatTables: { fullWidth: false },
   titleBar: { warpName: true },
   webLinks: { defaultBrowser: false },
+  briefs: { richHtml: false },
   statusBar: {},
   webSearch: { dailyLimit: 10_000, threadDailyLimit: 50, baseUrl: 'https://google.serper.dev' },
   worktrees: { branchPrefix: 'river-pilot/', location: 'adjacent', directory: '' },

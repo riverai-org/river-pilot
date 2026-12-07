@@ -12,7 +12,7 @@ import kotlinx.serialization.json.put
 
 /** Reads the host's paged transcript and item bodies using the negotiated wire format. */
 internal class TranscriptReader(
-    private val relay: RelayClient,
+    private val relay: RelayTransport,
     private val work: CoroutineDispatcher,
 ) {
     /**

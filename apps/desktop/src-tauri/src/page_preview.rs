@@ -243,6 +243,10 @@ struct PreviewSession {
     cwd: Option<String>,
     /// Owning daemon host for workspace images (`None` = local daemon).
     host: Option<String>,
+    /// Whether inline page scripts and session-scoped workspace images are
+    /// permitted. Interactive HTML files set `true`; rich HTML briefs set
+    /// `false` so `default-src 'none'` blocks all page scripts and local reads.
+    allow_scripts: bool,
 }
 
 #[derive(Default)]
@@ -259,11 +263,24 @@ pub struct PagePreviews {
 
 impl PagePreviews {
     /// Registers a new preview session and returns its unique session id and
-    /// `river-pilot-page://` document URL.
-    pub fn open(&self, html: String, cwd: Option<String>, host: Option<String>) -> PreviewOpen {
+    /// `river-pilot-page://` document URL. When `allow_scripts` is `false`,
+    /// the document is served with a scriptless `default-src 'none'` CSP and
+    /// cannot read workspace images.
+    pub fn open(
+        &self,
+        html: String,
+        cwd: Option<String>,
+        host: Option<String>,
+        allow_scripts: bool,
+    ) -> PreviewOpen {
         let session = Uuid::new_v4().simple().to_string();
         let sha256 = sha256_hex(html.as_bytes());
-        let cwd = cwd.filter(|value| !value.is_empty());
+        let cwd = if allow_scripts {
+            cwd.filter(|value| !value.is_empty())
+        } else {
+            None
+        };
+        let host = if allow_scripts { host } else { None };
         let index_path = document_path(cwd.as_deref());
         let url = preview_url_for(&session, &index_path, cfg!(windows));
         let mut store = self.inner.lock();
@@ -281,6 +298,7 @@ impl PagePreviews {
                 index_path,
                 cwd,
                 host,
+                allow_scripts,
             },
         );
         PreviewOpen {
@@ -312,7 +330,11 @@ impl PagePreviews {
             return Some(ResolvedRequest::Html {
                 session: session_id.to_owned(),
                 bytes: html,
+                allow_scripts: session.allow_scripts,
             });
+        }
+        if !session.allow_scripts {
+            return None;
         }
         let image_path = resolve_image_path(request_path, session.cwd.as_deref())?;
         Some(ResolvedRequest::Image {
@@ -327,6 +349,7 @@ enum ResolvedRequest {
     Html {
         session: String,
         bytes: Vec<u8>,
+        allow_scripts: bool,
     },
     Image {
         path: String,
@@ -342,9 +365,10 @@ pub fn page_preview_open(
     html: String,
     cwd: Option<String>,
     host: Option<String>,
+    allow_scripts: Option<bool>,
     previews: tauri::State<'_, PagePreviews>,
 ) -> PreviewOpen {
-    previews.open(html, cwd, host)
+    previews.open(html, cwd, host, allow_scripts.unwrap_or(true))
 }
 
 /// Closes a previously opened `river-pilot-page:` preview session.
@@ -400,6 +424,17 @@ fn is_windows_preview_host(host: &str, page_scheme: &str) -> bool {
 /// Response `Content-Security-Policy` for a preview HTML document.
 pub fn document_csp(session: &str) -> String {
     document_csp_for(session, cfg!(windows))
+}
+
+/// Response `Content-Security-Policy` for a scriptless HTML brief document.
+///
+/// `default-src 'none'` (without `script-src`) blocks all page scripts, inline
+/// handlers, and external fetches; `sandbox allow-scripts` (without
+/// `allow-same-origin`) keeps the frame in an opaque origin while letting
+/// WebKit's isolated `river-pilot-preview-world` deliver trusted link clicks
+/// and text selection events.
+pub fn brief_document_csp() -> &'static str {
+    "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; sandbox allow-scripts"
 }
 
 fn document_csp_for(session: &str, windows: bool) -> String {
@@ -474,8 +509,12 @@ pub fn protocol<R: Runtime>(
         return;
     };
     match resolved {
-        ResolvedRequest::Html { session, bytes } => {
-            responder.respond(html_response(&session, bytes));
+        ResolvedRequest::Html {
+            session,
+            bytes,
+            allow_scripts,
+        } => {
+            responder.respond(html_response(&session, bytes, allow_scripts));
         }
         ResolvedRequest::Image { path, cwd, host } => {
             let Some(hub) = ctx
@@ -511,11 +550,16 @@ pub fn protocol<R: Runtime>(
     }
 }
 
-fn html_response(session: &str, bytes: Vec<u8>) -> HttpResponse<Vec<u8>> {
+fn html_response(session: &str, bytes: Vec<u8>, allow_scripts: bool) -> HttpResponse<Vec<u8>> {
+    let csp = if allow_scripts {
+        document_csp(session)
+    } else {
+        brief_document_csp().to_owned()
+    };
     HttpResponse::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header("Content-Security-Policy", document_csp(session))
+        .header("Content-Security-Policy", csp)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::CACHE_CONTROL, "no-store")
         .body(bytes)
@@ -914,6 +958,7 @@ mod tests {
             "<p>hello</p>".to_owned(),
             Some("/ws/report images".to_owned()),
             None,
+            true,
         );
         let expected_origin = preview_origin_for(&opened.session, cfg!(windows));
         assert!(
@@ -931,10 +976,15 @@ mod tests {
         let path = opened.url.strip_prefix(&expected_origin).unwrap();
         let first = previews.resolve_request(&opened.session, path);
         match first {
-            Some(ResolvedRequest::Html { session, bytes }) => {
+            Some(ResolvedRequest::Html {
+                session,
+                bytes,
+                allow_scripts,
+            }) => {
                 assert_eq!(session, opened.session);
                 assert_eq!(bytes, b"<p>hello</p>");
-                let response = html_response(&session, bytes);
+                assert!(allow_scripts);
+                let response = html_response(&session, bytes, allow_scripts);
                 assert_eq!(response.status(), StatusCode::OK);
                 assert_eq!(
                     response.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -1007,7 +1057,12 @@ mod tests {
     #[test]
     fn preview_without_dir_rejects_doc_prefix_but_resolves_absolute_images() {
         let previews = PagePreviews::default();
-        let opened = previews.open("<p>daily</p>".to_owned(), None, Some("peer-1".to_owned()));
+        let opened = previews.open(
+            "<p>daily</p>".to_owned(),
+            None,
+            Some("peer-1".to_owned()),
+            true,
+        );
         assert_eq!(
             opened.url,
             preview_url_for(&opened.session, &format!("/{INDEX_NAME}"), cfg!(windows))
@@ -1028,23 +1083,78 @@ mod tests {
     }
 
     #[test]
+    fn scriptless_brief_preview_blocks_scripts_and_workspace_images() {
+        let previews = PagePreviews::default();
+        let opened = previews.open(
+            "<!DOCTYPE html><html><body>Brief</body></html>".to_owned(),
+            Some("/ws/secret".to_owned()),
+            Some("peer-1".to_owned()),
+            false,
+        );
+        let expected_origin = preview_origin_for(&opened.session, cfg!(windows));
+        assert_eq!(
+            opened.url,
+            preview_url_for(&opened.session, &format!("/{INDEX_NAME}"), cfg!(windows))
+        );
+        let path = opened.url.strip_prefix(&expected_origin).unwrap();
+        match previews.resolve_request(&opened.session, path) {
+            Some(ResolvedRequest::Html {
+                session,
+                bytes,
+                allow_scripts,
+            }) => {
+                assert_eq!(session, opened.session);
+                assert!(!allow_scripts);
+                let response = html_response(&session, bytes, allow_scripts);
+                let csp = response
+                    .headers()
+                    .get("Content-Security-Policy")
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                assert!(csp.contains("default-src 'none'"), "{csp}");
+                assert!(
+                    !csp.contains("script-src"),
+                    "brief CSP must not allow scripts: {csp}"
+                );
+                assert!(csp.contains("style-src 'unsafe-inline'"), "{csp}");
+                assert!(csp.contains("img-src data: blob:;"), "{csp}");
+                assert!(!csp.contains("allow-same-origin"), "{csp}");
+            }
+            _ => panic!("expected scriptless HTML response"),
+        }
+        assert!(
+            previews
+                .resolve_request(&opened.session, "/tmp/chart.png")
+                .is_none(),
+            "scriptless brief previews must not serve workspace images"
+        );
+        assert!(
+            previews
+                .resolve_request(&opened.session, "/__doc__/ws/secret/a.png")
+                .is_none(),
+            "scriptless brief previews must not resolve __doc__ paths"
+        );
+    }
+
+    #[test]
     fn a_session_names_the_sha256_of_the_bytes_it_serves() {
         let previews = PagePreviews::default();
-        let opened = previews.open("abc".to_owned(), None, None);
+        let opened = previews.open("abc".to_owned(), None, None, true);
         assert_eq!(
             opened.sha256,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        let other = previews.open("abd".to_owned(), None, None);
+        let other = previews.open("abd".to_owned(), None, None, true);
         assert_ne!(other.sha256, opened.sha256);
     }
 
     #[test]
     fn evicts_oldest_session_past_bound() {
         let previews = PagePreviews::default();
-        let first = previews.open("<p>0</p>".to_owned(), None, None);
+        let first = previews.open("<p>0</p>".to_owned(), None, None, true);
         for index in 1..=MAX_SESSIONS {
-            previews.open(format!("<p>{index}</p>"), None, None);
+            previews.open(format!("<p>{index}</p>"), None, None, true);
         }
         assert!(!previews.contains(&first.session));
         assert_eq!(previews.inner.lock().sessions.len(), MAX_SESSIONS);
@@ -1260,7 +1370,7 @@ mod tests {
     #[test]
     fn parse_bridge_message_validates_active_session_and_bounds() {
         let previews = PagePreviews::default();
-        let opened = previews.open("<p>hi</p>".to_owned(), None, None);
+        let opened = previews.open("<p>hi</p>".to_owned(), None, None, true);
 
         let link = serde_json::json!({
             "kind": "link",

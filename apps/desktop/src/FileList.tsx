@@ -43,7 +43,8 @@ export interface FileListProps<T> {
     selectedKeys: ReadonlySet<string>;
     onToggle(row: T): void;
     onToggleAll(visibleRows: readonly T[], checked: boolean): void;
-    bar?(selectedVisibleRows: readonly T[]): ReactNode;
+    /** Rendered in each table's header row with that table's selected rows. */
+    bar?(selectedRowsInTable: readonly T[]): ReactNode;
   };
   detail?(row: T): ReactNode;
   section?(row: T): string | undefined;
@@ -204,21 +205,29 @@ export function FileList<T>(p: FileListProps<T>) {
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group)!.push(row);
   }
-  const selectedRanked = p.selection
-    ? ranked.filter((row) => p.selection!.selectedKeys.has(p.rowKey(row)))
-    : [];
   const direction = term && byScore ? undefined : desc ? 'descending' : 'ascending';
+  const columnWidth = (c: FileColumn<T>, index: number) =>
+    canResize(c, index) && widths[c.id] !== undefined ? `${widths[c.id]}px` : c.width;
   const table = (rows: T[], label: string) => {
-    const selectedInTable = p.selection
-      ? rows.filter((row) => p.selection!.selectedKeys.has(p.rowKey(row))).length
-      : 0;
+    const selectedRows = p.selection
+      ? rows.filter((row) => p.selection!.selectedKeys.has(p.rowKey(row)))
+      : [];
+    const selectedInTable = selectedRows.length;
     const allSelected = rows.length > 0 && selectedInTable === rows.length;
     const someSelected = selectedInTable > 0 && selectedInTable < rows.length;
+    const showBulkBar = Boolean(p.selection?.bar && selectedInTable > 0);
     return (
       <div className="file-list-scroll">
         <table className="file-list-table" aria-label={label}>
+          <colgroup>
+            {p.selection && <col style={{ width: 32 }} />}
+            {visible.map((c, index) => (
+              <col key={c.id} style={{ width: columnWidth(c, index) }} />
+            ))}
+            {p.actions && <col style={{ width: p.actionsWidth ?? 30 }} />}
+          </colgroup>
           <thead>
-            <tr>
+            <tr className={showBulkBar ? 'file-list-bulk-active' : undefined}>
               {p.selection && (
                 <th scope="col" className="file-list-select-column" style={{ width: 32 }}>
                   <input
@@ -234,92 +243,101 @@ export function FileList<T>(p: FileListProps<T>) {
                   />
                 </th>
               )}
-              {visible.map((c, index) => (
-                <th
-                  key={c.id}
-                  scope="col"
-                  style={{
-                    width:
-                      canResize(c, index) && widths[c.id] !== undefined
-                        ? `${widths[c.id]}px`
-                        : c.width,
-                  }}
-                  aria-sort={sort === c.id ? direction : undefined}
+              {showBulkBar ? (
+                <td
+                  colSpan={visible.length + (p.actions ? 1 : 0)}
+                  className="file-list-bulk-header"
                 >
-                  <button
-                    onClick={() => {
-                      setSort(c.id);
-                      setDesc(c.id === sort ? !desc : !!c.descending);
-                      setByScore(false);
-                    }}
-                  >
-                    <span>{c.label}</span>
-                    {sort === c.id && direction && (
-                      <svg
-                        className="file-list-sort-icon"
-                        viewBox="0 0 12 12"
-                        width="10"
-                        height="10"
-                        aria-hidden="true"
+                  {p.selection!.bar!(selectedRows)}
+                </td>
+              ) : (
+                <>
+                  {visible.map((c, index) => (
+                    <th
+                      key={c.id}
+                      scope="col"
+                      style={{ width: columnWidth(c, index) }}
+                      aria-sort={sort === c.id ? direction : undefined}
+                    >
+                      <button
+                        onClick={() => {
+                          setSort(c.id);
+                          setDesc(c.id === sort ? !desc : !!c.descending);
+                          setByScore(false);
+                        }}
                       >
-                        <path
-                          d={desc ? 'M2.5 4.5 6 8l3.5-3.5' : 'M2.5 7.5 6 4l3.5 3.5'}
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1.4"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
+                        <span>{c.label}</span>
+                        {sort === c.id && direction && (
+                          <svg
+                            className="file-list-sort-icon"
+                            viewBox="0 0 12 12"
+                            width="10"
+                            height="10"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d={desc ? 'M2.5 4.5 6 8l3.5-3.5' : 'M2.5 7.5 6 4l3.5 3.5'}
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="1.4"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
+                        )}
+                      </button>
+                      {canResize(c, index) && (
+                        <span
+                          className="file-list-resize"
+                          role="separator"
+                          tabIndex={0}
+                          aria-orientation="vertical"
+                          aria-label={`Resize ${c.label} column`}
+                          aria-valuemin={MIN_COLUMN_WIDTH}
+                          aria-valuemax={MAX_COLUMN_WIDTH}
+                          aria-valuenow={widths[c.id] ?? (parseInt(c.width!, 10) || undefined)}
+                          title="Drag to resize column (double-click to reset)"
+                          onPointerDown={(event) => startResize(c.id, event)}
+                          onClick={(event) => event.stopPropagation()}
+                          onDoubleClick={(event) => {
+                            event.stopPropagation();
+                            const next = { ...widths };
+                            delete next[c.id];
+                            saveWidths(next);
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              const current =
+                                widths[c.id] ??
+                                (event.currentTarget.closest('th')?.getBoundingClientRect().width ||
+                                  parseInt(c.width ?? '120', 10) ||
+                                  120);
+                              const delta = event.key === 'ArrowRight' ? 12 : -12;
+                              const clamped = Math.round(
+                                Math.max(
+                                  MIN_COLUMN_WIDTH,
+                                  Math.min(MAX_COLUMN_WIDTH, current + delta),
+                                ),
+                              );
+                              saveWidths({ ...widths, [c.id]: clamped });
+                            } else if (event.key === 'Home') {
+                              event.preventDefault();
+                              event.stopPropagation();
+                              const next = { ...widths };
+                              delete next[c.id];
+                              saveWidths(next);
+                            }
+                          }}
                         />
-                      </svg>
-                    )}
-                  </button>
-                  {canResize(c, index) && (
-                    <span
-                      className="file-list-resize"
-                      role="separator"
-                      tabIndex={0}
-                      aria-orientation="vertical"
-                      aria-label={`Resize ${c.label} column`}
-                      aria-valuemin={MIN_COLUMN_WIDTH}
-                      aria-valuemax={MAX_COLUMN_WIDTH}
-                      aria-valuenow={widths[c.id] ?? (parseInt(c.width!, 10) || undefined)}
-                      title="Drag to resize column (double-click to reset)"
-                      onPointerDown={(event) => startResize(c.id, event)}
-                      onClick={(event) => event.stopPropagation()}
-                      onDoubleClick={(event) => {
-                        event.stopPropagation();
-                        const next = { ...widths };
-                        delete next[c.id];
-                        saveWidths(next);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          const current =
-                            widths[c.id] ??
-                            (event.currentTarget.closest('th')?.getBoundingClientRect().width ||
-                              parseInt(c.width ?? '120', 10) ||
-                              120);
-                          const delta = event.key === 'ArrowRight' ? 12 : -12;
-                          const clamped = Math.round(
-                            Math.max(MIN_COLUMN_WIDTH, Math.min(MAX_COLUMN_WIDTH, current + delta)),
-                          );
-                          saveWidths({ ...widths, [c.id]: clamped });
-                        } else if (event.key === 'Home') {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          const next = { ...widths };
-                          delete next[c.id];
-                          saveWidths(next);
-                        }
-                      }}
-                    />
+                      )}
+                    </th>
+                  ))}
+                  {p.actions && (
+                    <th scope="col" aria-label="Actions" style={{ width: p.actionsWidth ?? 30 }} />
                   )}
-                </th>
-              ))}
-              {p.actions && (
-                <th scope="col" aria-label="Actions" style={{ width: p.actionsWidth ?? 30 }} />
+                </>
               )}
             </tr>
           </thead>
@@ -467,7 +485,6 @@ export function FileList<T>(p: FileListProps<T>) {
           )}
         </div>
       </div>
-      {p.selection && selectedRanked.length > 0 && p.selection.bar?.(selectedRanked)}
       {p.summary?.(groups.get('')!)}
       {Array.from(groups, ([group, rows]) =>
         group ? (

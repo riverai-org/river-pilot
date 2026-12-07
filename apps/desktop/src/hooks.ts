@@ -6,7 +6,7 @@ import { launchCommitted } from './compose';
 import { submit, submitAnswer } from './outbox';
 import type { Location } from './navigation';
 import type { MentionCandidate } from './threadMentions';
-import type { Action, Answer, Attachment, NeedsHuman } from './types';
+import type { Action, Answer, Attachment, NeedsHuman, PlanSummary } from './types';
 import { showTranscriptItem } from './transcriptAnchor';
 
 /** Where a transcript's cards send their actions; tests stand in their own. */
@@ -86,6 +86,8 @@ export const ChatMarkdown = createContext(false);
 export const OpenThread = createContext<
   ((id: string, destination?: Partial<Location>) => void) | undefined
 >(undefined);
+/** Opens a brief in the workspace side pane without switching the active thread to its owner. */
+export const OpenBrief = createContext<((brief: PlanSummary) => void) | undefined>(undefined);
 /** Opens a warp filter in the sidebar (`warp:<id>` links). */
 export const OpenWarp = createContext<((id: string) => void) | undefined>(undefined);
 /** Navigates an in-app `river-pilot://thread/<id>` deep link. */

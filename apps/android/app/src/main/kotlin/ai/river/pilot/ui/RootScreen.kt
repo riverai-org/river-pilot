@@ -270,11 +270,27 @@ private fun SidebarOptions(
         )
         HorizontalDivider()
         val saved = model.orderingHost
-        val missing = saved.isNotEmpty() && hosts.none { it.id == saved }
-        if (hosts.size > 1 || missing) {
+        val pairedStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
+        val computerEntries =
+            remember(hosts, model.pairings) {
+                val byId = hosts.associateBy { it.id }
+                val extras =
+                    model.pairings
+                        .filter { it.hostId !in byId }
+                        .map { HostState(it.hostId, it.hostName, online = false, lastSeen = 0L) }
+                (hosts + extras).sortedBy { it.id }
+            }
+        val missing = saved.isNotEmpty() && computerEntries.none { it.id == saved }
+        if (computerEntries.size > 1 || missing) {
             if (missing) Choice(stringResource(R.string.sidebar_saved), selected = true) { open = false }
-            for (host in hosts.sortedBy { it.id }) {
-                Choice(host.name, selected = host.id == saved) {
+            for (host in computerEntries) {
+                val statusDot =
+                    when {
+                        host.online -> StatusColors.online
+                        pairedStatuses[host.id]?.state == ConnectionState.Connecting -> RiverPilotPalette.subtle
+                        else -> MaterialTheme.colorScheme.outline
+                    }
+                Choice(host.name, selected = host.id == saved, statusColor = statusDot) {
                     model.chooseOrderingHost(host.id)
                     open = false
                 }
@@ -323,11 +339,16 @@ private fun StopAllDialog(
 private fun Choice(
     label: String,
     selected: Boolean,
+    statusColor: androidx.compose.ui.graphics.Color? = null,
     onClick: () -> Unit,
 ) {
     DropdownMenuItem(
         text = { Text(label) },
         leadingIcon = { RadioButton(selected = selected, onClick = null) },
+        trailingIcon =
+            statusColor?.let { color ->
+                { Spacer(Modifier.size(8.dp).background(color, CircleShape)) }
+            },
         onClick = onClick,
     )
 }
@@ -346,19 +367,21 @@ fun ConnectionStatus(
     val available =
         connection == ConnectionState.Open &&
             hosts.any { (hostId == null || it.id == hostId) && it.online && it.snapshot != null && it.error == null }
-    var notice by remember { mutableStateOf(ConnectionNotice()) }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(available) {
-        notice = notice.update(available, System.currentTimeMillis())
+    var notice by remember(hostId) { mutableStateOf(ConnectionNotice()) }
+    var now by remember(hostId) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(hostId, available) {
+        now = System.currentTimeMillis()
+        notice = notice.update(available, now)
         while (!available) {
             now = System.currentTimeMillis()
             delay(1_000)
         }
     }
-    val offline = notice.isVisible(now)
+    val offline = !available && notice.isVisible(now)
     val host = hosts.firstOrNull { it.id == hostId } ?: hosts.firstOrNull().takeIf { hostId == null }
+    val pairedName = hostId?.let { model.pairingFor(it)?.hostName }
     var showingOffline by rememberSaveable(hostId) { mutableStateOf(false) }
-    val hostName = host?.name ?: stringResource(R.string.app_name)
+    val hostName = host?.name ?: pairedName ?: stringResource(R.string.app_name)
     if (showHost) {
         val state = stringResource(when {
             offline -> R.string.connection_offline

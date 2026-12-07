@@ -162,9 +162,11 @@ impl Provider {
     /// with an unset reasoning scope filled in: the provider's id, or the id
     /// and the owner for an owner's own dialect. The preset that made the
     /// provider adds what it keeps out of saved dialects
-    /// (`Preset::chat_cache_key`, `Preset::progress_keepalive_owners`), and
-    /// gives a model it names its own efforts (`Preset::model_efforts`) where
-    /// the provider takes any.
+    /// (`Preset::chat_cache_key`, `Preset::progress_keepalive_owners`,
+    /// `Preset::preserve_tool_choice_on_compaction_owners`,
+    /// `Preset::inline_developer_as_user_owners`), and gives a model
+    /// it names its own efforts (`Preset::model_efforts`) where the provider
+    /// takes any.
     pub fn dialect_for(&self, model: &str, owned_by: Option<&str>) -> Dialect {
         let (mut dialect, scope) = match owned_by.and_then(|owner| {
             self.owner_dialects
@@ -181,24 +183,15 @@ impl Provider {
         if preset.is_some_and(|preset| preset.chat_cache_key) {
             dialect.chat_cache_key = true;
         }
-        if let Some(preset) = preset
-            && !preset.progress_keepalive_owners.is_empty()
-        {
-            let listed = |owner: &str| {
-                preset
-                    .progress_keepalive_owners
-                    .iter()
-                    .any(|kept| kept == owner)
-            };
-            let matched = match owned_by {
-                Some(owner) => listed(owner),
-                None => {
-                    !self.models.owned_by.is_empty()
-                        && self.models.owned_by.iter().all(|owner| listed(owner))
-                }
-            };
-            if matched {
+        if let Some(preset) = preset {
+            if self.owner_matches(&preset.progress_keepalive_owners, owned_by) {
                 dialect.progress_keepalives = true;
+            }
+            if self.owner_matches(&preset.preserve_tool_choice_on_compaction_owners, owned_by) {
+                dialect.preserve_tool_choice_on_compaction = true;
+            }
+            if self.owner_matches(&preset.inline_developer_as_user_owners, owned_by) {
+                dialect.inline_developer_as_user = true;
             }
         }
         if let Some(efforts) = preset.and_then(|preset| preset.model_efforts.get(model))
@@ -207,6 +200,61 @@ impl Provider {
             dialect.efforts.clone_from(efforts);
         }
         dialect
+    }
+
+    fn owner_matches(&self, owners: &[String], owned_by: Option<&str>) -> bool {
+        if owners.is_empty() {
+            return false;
+        }
+        let listed = |owner: &str| owners.iter().any(|kept| kept == owner);
+        match owned_by {
+            Some(owner) => listed(owner),
+            None => {
+                !self.models.owned_by.is_empty()
+                    && self.models.owned_by.iter().all(|owner| listed(owner))
+            }
+        }
+    }
+
+    /// Whether resolving preset-level owner-scoped flags (`progress_keepalives`,
+    /// `preserve_tool_choice_on_compaction`, `inline_developer_as_user`) needs
+    /// the listing's `owned_by` for a model on this provider. Providers restricted
+    /// solely to listed or non-listed owners (`models.owned_by`) or non-Responses/Chat
+    /// wire APIs already settle those flags without a listing lookup.
+    pub fn needs_preset_owner_lookup(&self) -> bool {
+        if !matches!(self.api, Api::Responses | Api::Chat) {
+            return false;
+        }
+        let Some(preset) = preset(&self.preset) else {
+            return false;
+        };
+        let lists = [
+            preset.progress_keepalive_owners.as_slice(),
+            preset.preserve_tool_choice_on_compaction_owners.as_slice(),
+            preset.inline_developer_as_user_owners.as_slice(),
+        ];
+        lists.into_iter().any(|owners| {
+            if owners.is_empty() {
+                return false;
+            }
+            if !self.models.owned_by.is_empty() {
+                let any_listed = self
+                    .models
+                    .owned_by
+                    .iter()
+                    .any(|o| owners.iter().any(|kept| kept == o));
+                let all_listed = self
+                    .models
+                    .owned_by
+                    .iter()
+                    .all(|o| owners.iter().any(|kept| kept == o));
+                any_listed && !all_listed
+            } else {
+                owners
+                    .iter()
+                    .any(|owner| !self.models.except_owned_by.iter().any(|ex| ex == owner))
+            }
+        })
     }
 
     /// The account a `session:` credential names.
@@ -547,6 +595,22 @@ pub struct Preset {
     /// is, so saved configurations remain compatible with older builds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub progress_keepalive_owners: Vec<String>,
+    /// Model `owned_by` values whose read-only compaction summary requests keep
+    /// `"tool_choice": "auto"` (`Dialect::preserve_tool_choice_on_compaction`)
+    /// so the server renders the same tool-declaration prefix as earlier turns.
+    /// Kept on the preset rather than in saved dialects, as `chat_cache_key`
+    /// and `progress_keepalive_owners` are, so existing saved providers get it
+    /// on upgrade and saved configurations remain compatible with older builds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserve_tool_choice_on_compaction_owners: Vec<String>,
+    /// Model `owned_by` values whose Responses `input` maps mid-conversation
+    /// `developer`/`system` messages to `"role": "user"`
+    /// (`Dialect::inline_developer_as_user`) so chat templates that coalesce
+    /// system/developer roles do not hoist durable updates ahead of tools.
+    /// Kept on the preset rather than in saved dialects so existing saved
+    /// providers get it on upgrade and saved configs remain rollback-compatible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_developer_as_user_owners: Vec<String>,
     /// Whether this preset routes requests through a multi-vendor gateway or
     /// relay (used for latency route classification). Kept on the preset
     /// rather than in saved provider configs so older builds never reject an

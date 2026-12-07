@@ -52,6 +52,7 @@ fn meta_receives_the_full_river_pilot_tool_catalog_without_schema_rewriting() {
         effort: Some("high".into()),
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let body = request.body_for(&meta_dialect());
@@ -278,6 +279,7 @@ async fn meta_live_tool_loop_cache_persistence_and_compaction() -> Result<()> {
         effort: Some("low".into()),
         thread: Some(THREAD_ID.into()),
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let mut cached = 0;

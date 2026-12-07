@@ -71,7 +71,7 @@ class KeystoreDeviceKey private constructor(
 }
 
 /**
- * The River Pilot this phone paired with, in the app's private preferences. None of
+ * The River Pilot computers this phone paired with, in the app's private preferences. None of
  * it is secret; the app is excluded from backups, so it never reaches another
  * phone without the key.
  */
@@ -80,14 +80,72 @@ class PairingPreferences(
 ) {
     private val preferences = context.getSharedPreferences("river-pilot-direct", Context.MODE_PRIVATE)
 
-    fun load(): DirectPairing? =
+    fun loadAll(): List<DirectPairing> {
+        val raw = preferences.getString(PAIRINGS, null)
+        if (raw != null) {
+            val saved =
+                runCatching {
+                    RiverPilotJson.parseToJsonElement(raw).jsonArray.mapNotNull { entry ->
+                        runCatching { DirectPairing.from(entry.jsonObject) }.getOrNull()
+                    }
+                }.getOrDefault(emptyList()).distinctBy { it.hostId }
+            val reconciled = reconcileLegacyChange(saved)
+            if (reconciled != saved) saveAll(reconciled)
+            return reconciled
+        }
+        return listOfNotNull(loadLegacy())
+    }
+
+    /**
+     * Detects when an older single-pairing build cleared or replaced the legacy `pairing` key
+     * during a downgrade and reconciles that change into `saved` upon re-upgrade.
+     */
+    private fun reconcileLegacyChange(saved: List<DirectPairing>): List<DirectPairing> {
+        val lastWritten = preferences.getString(PAIRING_SNAPSHOT, null) ?: return saved
+        val currentRaw = preferences.getString(PAIRING, null)
+        if (currentRaw == lastWritten) return saved
+        val previousLegacy =
+            runCatching { DirectPairing.from(RiverPilotJson.parseToJsonElement(lastWritten).jsonObject) }.getOrNull()
+        val withoutOldLegacy =
+            if (previousLegacy != null) saved.filterNot { it.hostId == previousLegacy.hostId } else saved
+        if (currentRaw == null) return withoutOldLegacy
+        val currentLegacy =
+            runCatching { DirectPairing.from(RiverPilotJson.parseToJsonElement(currentRaw).jsonObject) }.getOrNull()
+                ?: return withoutOldLegacy
+        return (withoutOldLegacy.filterNot { it.hostId == currentLegacy.hostId } + currentLegacy)
+    }
+
+    fun saveAll(pairings: List<DirectPairing>) {
+        val unique = pairings.distinctBy { it.hostId }
+        preferences.edit {
+            if (unique.isEmpty()) {
+                remove(PAIRINGS)
+                remove(PAIRING)
+                remove(PAIRING_SNAPSHOT)
+            } else {
+                val legacy = unique.first().json.toString()
+                putString(PAIRINGS, JsonArray(unique.map { it.json }).toString())
+                // Keep the legacy single-pairing key populated for clean downgrade compatibility,
+                // and record what we wrote so any legacy edit/clear during rollback is reconciled.
+                putString(PAIRING, legacy)
+                putString(PAIRING_SNAPSHOT, legacy)
+            }
+        }
+    }
+
+    fun load(): DirectPairing? = loadAll().lastOrNull()
+
+    fun save(pairing: DirectPairing) {
+        val updated = loadAll().filterNot { it.hostId == pairing.hostId } + pairing
+        saveAll(updated)
+    }
+
+    fun clear() = saveAll(emptyList())
+
+    private fun loadLegacy(): DirectPairing? =
         preferences.getString(PAIRING, null)?.let { text ->
             runCatching { DirectPairing.from(RiverPilotJson.parseToJsonElement(text).jsonObject) }.getOrNull()
         }
-
-    fun save(pairing: DirectPairing) = preferences.edit { putString(PAIRING, pairing.json.toString()) }
-
-    fun clear() = preferences.edit { remove(PAIRING) }
 
     /**
      * The pairings this phone forgot but has not yet told their River Pilot about (`removing`), kept
@@ -111,6 +169,8 @@ class PairingPreferences(
 
     private companion object {
         const val PAIRING = "pairing"
+        const val PAIRINGS = "pairings"
+        const val PAIRING_SNAPSHOT = "pairing_legacy_snapshot"
         const val REMOVING = "removing"
     }
 }

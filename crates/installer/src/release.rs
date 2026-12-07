@@ -1285,7 +1285,7 @@ async fn http_get_following_redirects(
         "Refused request to untrusted URL: {}",
         initial_url.host_str().unwrap_or("<missing host>")
     );
-    let client = reqwest::Client::builder()
+    let client = rustls_provider::http_client()
         .redirect(reqwest::redirect::Policy::none())
         .https_only(transport.https_only)
         .connect_timeout(CONNECT_TIMEOUT)

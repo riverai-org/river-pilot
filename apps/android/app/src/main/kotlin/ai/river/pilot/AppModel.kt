@@ -1,40 +1,39 @@
 package ai.river.pilot
 
-import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardStore
 import ai.river.pilot.kit.Direct
+import ai.river.pilot.kit.DirectLink
+import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.DirectRefusal
 import ai.river.pilot.kit.DirectRoute
+import ai.river.pilot.kit.EndpointFate
 import ai.river.pilot.kit.IrohEndpoints
-import ai.river.pilot.kit.PendingRemovals
-import ai.river.pilot.kit.sameRiverPilotAs
-import ai.river.pilot.kit.transportKeyEndedBy
-import ai.river.pilot.kit.unpairOnce
 import ai.river.pilot.kit.IrohPath
 import ai.river.pilot.kit.MobileCore
-import ai.river.pilot.kit.endpointAfter
+import ai.river.pilot.kit.MultiRelay
 import ai.river.pilot.kit.NetworkFollower
-import ai.river.pilot.kit.TransportKeyFile
 import ai.river.pilot.kit.NetworkMonitor
 import ai.river.pilot.kit.OkHttpWebSocketOpener
 import ai.river.pilot.kit.PairingClaim
-import ai.river.pilot.kit.PinnedRoute
-import ai.river.pilot.kit.RelayRequest
-import ai.river.pilot.kit.QuestionDrafts
-import ai.river.pilot.kit.RelayClient
-import ai.river.pilot.kit.DirectLink
-import ai.river.pilot.kit.EndpointFate
-import ai.river.pilot.kit.DirectPairing
+import ai.river.pilot.kit.PairingConnectionStatus
 import ai.river.pilot.kit.PairingLink
-import ai.river.pilot.kit.PairingProjection
 import ai.river.pilot.kit.PairingLinkProblem
+import ai.river.pilot.kit.PendingRemovals
+import ai.river.pilot.kit.PinnedRoute
+import ai.river.pilot.kit.QuestionDrafts
+import ai.river.pilot.kit.RelayRequest
+import ai.river.pilot.kit.RelayTransport
+import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.SocketCheck
 import ai.river.pilot.kit.SocketFreshness
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStore
+import ai.river.pilot.kit.TransportKeyFile
+import ai.river.pilot.kit.endpointAfter
+import ai.river.pilot.kit.sameRiverPilotAs
+import ai.river.pilot.kit.unpairOnce
 import ai.river.pilot.ui.trimPictureCache
-import androidx.annotation.StringRes
 import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
@@ -42,26 +41,32 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
-import androidx.core.content.edit
+import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.edit
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import uniffi.river_pilot_mobile_ffi.DeviceInfo
 import uniffi.river_pilot_mobile_ffi.EndpointConfig
 import uniffi.river_pilot_mobile_ffi.PhoneClient
 import uniffi.river_pilot_mobile_ffi.Platform
 import uniffi.river_pilot_mobile_ffi.newTransportSecret
-import java.io.File
 
 enum class AppTab(
     @get:StringRes val titleResource: Int,
@@ -74,30 +79,38 @@ enum class AppTab(
 enum class Appearance { System, Light, Dark }
 
 /**
- * The one object the screens share: the store, the route, and the lifecycle
- * and network plumbing that drives them. Everything runs on the main thread;
- * the client parses frames and the store decodes payloads off it.
+ * The one object the screens share: the store, the multi-computer relay pool, and the lifecycle
+ * and network plumbing that drives them. Everything runs on the main thread; the client parses
+ * frames and the store decodes payloads off it.
  */
 class AppModel(
     private val application: Application,
-    relayClient: RelayClient? = null,
+    relayClient: RelayTransport? = null,
     /** How each River Pilot is reached; tests stand a protocol fake in for a route. */
     routes: ((RiverPilotAddress) -> DirectRoute)? = null,
     /** The phone's network changes; tests stand a fake in for `ConnectivityManager`. */
     private val network: NetworkMonitor = ConnectivityNetworkMonitor(application),
     /** How pairing links are read; tests stand a fake in when the native library is absent. */
     private val parseLink: (String) -> PairingLink = PairingLink::parse,
+    /** How long after backgrounding before idle connections and Iroh endpoints pause. */
+    private val backgroundPauseDelayMillis: Long = BACKGROUND_PAUSE_MILLIS,
+    /** Test hook invoked whenever an endpoint's transport key is scheduled for deletion. */
+    private val onForgetTransportKey: ((String) -> Unit)? = null,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val preferences = application.getSharedPreferences("river-pilot", Context.MODE_PRIVATE)
 
     val store: ThreadStore
     val dashboard = DashboardStore()
-    private val pairings = PairingPreferences(application)
+    private val pairingsStore = PairingPreferences(application)
 
-    /** The River Pilot this phone connects to; `null` until it pairs. */
-    var pairing by mutableStateOf(pairings.load())
+    /** Every River Pilot computer this phone is directly paired with. */
+    var pairings by mutableStateOf(pairingsStore.loadAll())
         private set
+
+    /** The currently selected paired computer (or the most recently paired), or null until paired. */
+    val pairing: DirectPairing?
+        get() = pairings.firstOrNull { it.hostId == orderingHost } ?: pairings.lastOrNull()
 
     /** Pairing from a link now, or how the last attempt ended. */
     var pairingState by mutableStateOf<PairingState>(PairingState.Idle)
@@ -107,7 +120,7 @@ class AppModel(
     var pairingCompletions by mutableIntStateOf(0)
         private set
 
-    /** Why this phone is no longer paired, for the pairing screen to say. */
+    /** Why a computer was removed, for the pairing screen or Settings to say. */
     var notice by mutableStateOf<String?>(null)
         private set
 
@@ -117,8 +130,8 @@ class AppModel(
      */
     var offeredLink by mutableStateOf<PairingLink?>(null)
 
-    /** Whether the app has somewhere to connect: a paired River Pilot. */
-    val connects: Boolean get() = pairing != null
+    /** Whether the app has at least one paired River Pilot computer. */
+    val connects: Boolean get() = pairings.isNotEmpty()
 
     sealed interface PairingState {
         data object Idle : PairingState
@@ -146,15 +159,21 @@ class AppModel(
     private val iroh =
         IrohEndpoints(
             { slot ->
-                TransportKeyFile(File(application.noBackupFilesDir, "river-pilot-transport/$slot"), KeystoreSecretWrap(application, "$TRANSPORT_WRAP-$slot")) {
+                TransportKeyFile(
+                    File(application.noBackupFilesDir, "river-pilot-transport/$slot"),
+                    KeystoreSecretWrap(application, "$TRANSPORT_WRAP-$slot"),
+                ) {
                     newTransportSecret()
                 }
             },
             { KeystoreDeviceKey.loadOrCreate(application) },
         ) { secret, signer -> PhoneClient(secret, signer, deviceInfo(), EndpointConfig(portMapping = true)) }
 
-    /** The path of the latest Iroh connection, for Settings. */
+    /** The path of the latest Iroh connection (kept for backwards compatibility). */
     val irohPath: StateFlow<IrohPath?> get() = iroh.path
+
+    /** The live Iroh path per endpoint ID, for multi-computer Advanced Settings. */
+    val irohPaths: StateFlow<Map<String, IrohPath>> get() = iroh.paths
 
     /**
      * The River Pilot instances this phone forgot but could not tell yet: each is told on the next launch,
@@ -162,33 +181,54 @@ class AppModel(
      */
     private val removals =
         PendingRemovals(
-            pairings.removing,
+            pairingsStore.removing,
             scope,
             unpair = { removing ->
                 try {
                     unpairOnce(removing, { address -> route(address, quiet = true) }, Dispatchers.Default.limitedParallelism(1))
                 } finally {
                     // Between tries its endpoint stops; its transport key stays.
-                    removing.iroh?.let { address -> if (pairing?.iroh?.endpointId != address.endpointId) iroh.release(address.endpointId) }
+                    removing.iroh?.let { address ->
+                        if (
+                            pairings.none { it.iroh?.endpointId == address.endpointId } &&
+                                !endpointInUseByPairing(address.endpointId)
+                        ) {
+                            iroh.release(address.endpointId)
+                        }
+                    }
                 }
             },
-            removed = { done -> done.iroh?.endpointId?.let { forgetTransportKey(it) } },
+            removed = { done -> done.iroh?.endpointId?.let { forgetOrDeferTransportKey(it) } },
         )
 
-    private val direct: DirectLink =
-        DirectLink(
-            saved = pairing,
-            routes = routes ?: { address -> route(address) },
-            // Iroh did not get through, or the River Pilot was rolled back: its endpoint stops until the
-            // next dial starts it again.
-            irohIdle = { endpoint -> iroh.release(endpoint) },
-            events = { event ->
-                // Called right after the change it reports, under the link's
-                // lock: the epoch read here is the event's.
-                val at = direct.epoch
-                scope.launch { linkEvent(event, at) }
-            },
-        )
+    private val multiRelay: MultiRelay? =
+        if (relayClient != null) {
+            null
+        } else {
+            MultiRelay(
+                url = UNPAIRED_URL,
+                initialPairings = pairings,
+                routes = routes ?: { address -> route(address) },
+                dispatcher = Dispatchers.Default.limitedParallelism(1),
+                irohIdle = { endpoint ->
+                    if (!endpointInUseByPairing(endpoint)) iroh.release(endpoint)
+                },
+                onSlotEvent = { slotToken, hostId, event, _, snapshot ->
+                    scope.launch { handleSlotEvent(slotToken, hostId, event, snapshot) }
+                },
+                onPairingEvent = { slotToken, attemptId, event, _, snapshot ->
+                    scope.launch { handlePairingEvent(slotToken, attemptId, event, snapshot) }
+                },
+            )
+        }
+
+    /** Per-paired-computer live connection state, last failure, and suspension flag. */
+    val pairingStatuses: StateFlow<Map<String, PairingConnectionStatus>> =
+        multiRelay?.slotStates ?: EMPTY_PAIRING_STATUSES
+
+    /** Connection state of an in-flight pairing attempt, or null when idle. */
+    val pairingConnection: StateFlow<ConnectionState?> =
+        multiRelay?.pairingConnection ?: EMPTY_PAIRING_CONNECTION
 
     /** How this build reaches a River Pilot at `address`; a `quiet` connection's path is not shown in Settings. */
     private fun route(
@@ -201,13 +241,14 @@ class AppModel(
                 if (quiet) {
                     pinned
                 } else {
-                    // On wss:// now, as before the move or after a fallback: Settings shows no Iroh path.
+                    val fallbackEndpoint = pairings.firstOrNull { it.pinned == address || it.fallback == address }?.iroh?.endpointId
+                    // On wss:// now, as before the move or after a fallback: Settings shows no Iroh path for that pairing.
                     object : DirectRoute by pinned {
                         override suspend fun admit(
                             request: RelayRequest,
                             claim: PairingClaim?,
                             confirm: (digits: String) -> Unit,
-                        ) = pinned.admit(request, claim, confirm).also { iroh.leftIroh() }
+                        ) = pinned.admit(request, claim, confirm).also { iroh.leftIroh(fallbackEndpoint) }
                     }
                 }
             }
@@ -227,6 +268,7 @@ class AppModel(
             os = "Android ${Build.VERSION.RELEASE}",
             appVersion = BuildConfig.VERSION_NAME,
         )
+
     val drafts: QuestionDrafts
     private val paths = mutableStateMapOf<AppTab, List<ThreadKey>>()
     var selectedTab by mutableStateOf(AppTab.Threads)
@@ -256,32 +298,24 @@ class AppModel(
     }
 
     private var started = false
+    private var pauseJob: Job? = null
 
     /**
      * What each change of the phone's network does: a switch (another default network, the same
-     * one back after a loss, or a VPN coming or going) replaces a WebSocket with a fresh one and
-     * leaves an Iroh session as it is; every change reaches the Iroh endpoints and what subscribes.
+     * one back after a loss, or a VPN coming or going) replaces WebSockets with fresh ones and
+     * leaves Iroh sessions as they are; every change reaches all running Iroh endpoints.
      */
     internal val networkChanges =
         NetworkFollower { store.networkSwitched() }.also {
-            // Every Iroh endpoint, a pairing's waiting for Allow included, also hears the app come
-            // back to the front.
             it.subscribeEndpoint { iroh.networkChange() }
-            it.subscribe {
-                // A pairing still on wss:// whose River Pilot offers Iroh tries Iroh again, beside it.
-                direct.networkChanged()
-                removals.attempt()
-            }
+            it.subscribe { removals.attempt() }
         }
 
-    /** Phones were turned off on the River Pilot, or its certificate changed: only the user reconnects, not the network. */
-    private var suspended = false
     private val freshness = SocketFreshness(STALE_AFTER_MILLIS, REPLACED_RECENTLY_MILLIS)
     private val connectivity: ConnectivityManager? = application.getSystemService(ConnectivityManager::class.java)
 
     init {
-        // `DirectLink` connects to the paired River Pilot's own address; this one is never dialled.
-        val client = relayClient ?: RelayClient(UNPAIRED_URL, direct, Dispatchers.Default.limitedParallelism(1))
+        val client: RelayTransport = relayClient ?: checkNotNull(multiRelay)
         store =
             ThreadStore(
                 client,
@@ -293,7 +327,28 @@ class AppModel(
                 },
             )
         drafts = QuestionDrafts(store, scope)
+        multiRelay?.let { relay ->
+            scope.launch {
+                combine(relay.settledHostIds, store.cacheRestored) { keep, restored ->
+                    keep.takeIf { restored }
+                }.collect { keep ->
+                    if (keep != null) {
+                        store.pruneUnownedCachedHosts(keep)
+                        if (orderingHost.isNotEmpty() && orderingHost !in keep) {
+                            chooseOrderingHost(
+                                store.hosts.value.firstOrNull { it.online }?.id
+                                    ?: pairings.firstOrNull()?.hostId.orEmpty(),
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
+
+    fun isDirectlyPaired(hostId: String): Boolean = pairings.any { it.hostId == hostId }
+
+    fun pairingFor(hostId: String): DirectPairing? = pairings.firstOrNull { it.hostId == hostId }
 
     /**
      * A link another app opened River Pilot with: it pairs only once the user confirms it. Another app's
@@ -330,104 +385,295 @@ class AppModel(
         }
     }
 
-    /** The River Pilot paired before stays until the new one welcomes this phone. */
+    /**
+     * Pairs with an additional (or re-paired) River Pilot computer without interrupting any
+     * computers already connected.
+     */
     internal fun pair(link: PairingLink) {
-        suspended = false
-        // Each attempt shows only its own outcome: what an earlier pairing ended with goes.
+        pauseJob?.cancel()
+        pauseJob = null
+        // Each attempt shows only its own outcome: what an earlier notice said goes.
         notice = null
+        val previousEndpoint = pendingPairingEndpoint
+        val nextEndpoint = (link.address as? RiverPilotAddress.Iroh)?.endpointId
+        pendingPairingEndpoint = nextEndpoint
+        if (previousEndpoint != null && previousEndpoint != nextEndpoint) {
+            finishPairingEndpoint(previousEndpoint)
+        }
         pairingState = PairingState.Pairing(link.displayName("River Pilot"))
         val attempt = ++pairingAttempt
         scope.launch {
-            // Pairing a River Pilot this phone is still removing itself from: the new pairing wins. A
-            // try under way ends, its connection closed, before the first dial, so no `unpair`
-            // from it can reach the River Pilot after the new pairing. With none, this runs at once.
+            // Pairing a River Pilot this phone is still removing itself from: the new pairing wins.
             removals.clear { it.sameRiverPilotAs(link) }
-            // Cancelled or replaced meanwhile.
             if (attempt != pairingAttempt) return@launch
-            direct.pair(link, deviceName())
-            store.reconnectNow(fresh = true)
+            multiRelay?.startPairing(attempt, link, deviceName())
         }
     }
 
     /** Counts pairing attempts, so one the user replaced or cancelled never starts late. */
     private var pairingAttempt = 0L
 
+    /** Iroh endpoint currently being dialed by an in-flight pairing attempt (must not be torn down). */
+    @Volatile private var pendingPairingEndpoint: String? = null
+
+    /** Endpoints whose transport-key deletion was deferred while a replacement pairing used them. */
+    private val deferredForgottenEndpoints = HashSet<String>()
+
     /** Clears a pairing attempt's failure once the user has read it. */
     fun dismissPairingFailure() {
         if (pairingState is PairingState.Failed) pairingState = PairingState.Idle
     }
 
-    /** Stops pairing from a link. A code already sent may still have paired, which Settings → Phones on the computer shows. */
+    /** Stops pairing from a link without affecting already-paired computers. */
     fun cancelPairing() {
+        val previousEndpoint = pendingPairingEndpoint
+        pendingPairingEndpoint = null
         pairingAttempt += 1
-        direct.cancelPairing()
         pairingState = PairingState.Idle
-        store.reconnectNow(fresh = true)
+        scope.launch {
+            multiRelay?.cancelPairing()
+            finishPairingEndpoint(previousEndpoint)
+        }
+    }
+
+    /** Forgets the currently selected paired computer (compatibility helper). */
+    fun forget() {
+        val target = pairing ?: return
+        forget(target.hostId)
     }
 
     /**
-     * Unpairs: forgets the River Pilot here at once, and tells it. Until it has heard (`unpair`, on a
-     * connection of its own) or already forgot this phone, the pairing stays marked `removing`,
-     * and is told on the next launch, return to the front or network change; then its transport
-     * key goes. The device key stays.
+     * Unpairs from one paired River Pilot computer: forgets it here at once, prunes its cached
+     * host state, and tells it via [PendingRemovals]. Other paired computers stay connected.
      */
-    fun forget() {
-        val current = pairing ?: return
+    fun forget(hostId: String) {
+        val target = pairings.firstOrNull { it.hostId == hostId } ?: return
         // Saved first: a phone that dies now still tells the River Pilot on its next launch.
-        removals.mark(current)
-        direct.forget()
-        settle(null)
-        store.reconnectNow(fresh = true)
+        removals.mark(target)
+        val remaining = pairings.filterNot { it.hostId == hostId }
+        pairingsStore.saveAll(remaining)
+        pairings = remaining
+        scope.launch {
+            multiRelay?.removePairing(hostId)
+            stopUsing(target, remaining)
+        }
+        store.forgetHosts(setOf(hostId))
+        pruneRoutesFor(hostId)
+        if (orderingHost == hostId) {
+            val nextHost =
+                store.hosts.value.firstOrNull { it.online && it.id != hostId }?.id
+                    ?: remaining.firstOrNull()?.hostId.orEmpty()
+            chooseOrderingHost(nextHost)
+        }
         removals.attempt()
     }
 
-    /** Applies a link event, emitted at link epoch `emittedAt`, as the link is now: see [PairingProjection]. */
-    private fun linkEvent(
-        event: DirectLink.Event,
-        emittedAt: Long,
+    /** Unsuspends and reconnects one paired computer (or all computers when `hostId` is null). */
+    fun reconnect(
+        hostId: String? = null,
+        fresh: Boolean = true,
     ) {
-        val outcome = PairingProjection.apply(event, emittedAt, direct.snapshot())
-        settle(outcome.pairing)
-        // Removed on the computer (4001): the pairing's transport key goes with it.
-        transportKeyEndedBy(event, pairing)?.let { forgetTransportKey(it) }
-        if (outcome.clearsNotice) notice = null
-        outcome.notice?.let { notice = it }
-        val failure = outcome.failure
-        if (failure != null) {
-            pairingState = PairingState.Failed(failure)
-        } else if (outcome.attemptEnded) {
-            if (event is DirectLink.Event.Paired) pairingCompletions += 1
-            pairingState = PairingState.Idle
+        pauseJob?.cancel()
+        pauseJob = null
+        val relay = multiRelay
+        if (relay != null && hostId != null) {
+            scope.launch { relay.reconnectHost(hostId, fresh) }
+        } else {
+            store.reconnectNow(fresh)
         }
-        (pairingState as? PairingState.Pairing)?.let { attempt -> if (outcome.confirms) pairingState = attempt.copy(digits = outcome.digits) }
-        if (outcome.suspend) suspended = true
     }
 
-    /** Shows and saves `next`, the pairing the link has settled on. */
-    private fun settle(next: DirectPairing?) {
-        if (next == pairing) return
-        val before = pairing
-        // Paired again with a River Pilot still marked: the new pairing wins.
-        if (next != null) removals.drop { it.sameRiverPilotAs(next) }
-        if (next == null) pairings.clear() else pairings.save(next)
-        pairing = next
-        before?.let { stopUsing(it, next) }
-        // The new River Pilot's threads, not the last one's.
-        if (next != null && orderingHost != next.hostId) chooseOrderingHost(next.hostId)
-        // Each tab keeps only the threads of the River Pilot now paired.
-        for (tab in paths.keys.toList()) paths[tab] = paths[tab].orEmpty().filter { PairingProjection.route(it, next) != null }
+    private fun handlePairingEvent(
+        slotToken: Long,
+        attemptId: Long,
+        event: DirectLink.Event,
+        snapshot: DirectLink.Snapshot,
+    ) {
+        if (event is DirectLink.Event.Paired) {
+            // Reconcile promotion independently of attemptId: MultiRelay promotes a welcomed
+            // connection immediately, so if Cancel or another pairing attempt raced on Main,
+            // any promoted slot must still be persisted and manageable (or otherwise ignored
+            // if it was cancelled/superseded before promotion).
+            val promotedLive = multiRelay?.currentSlotToken(event.pairing.hostId) == slotToken
+            if (!promotedLive && attemptId != pairingAttempt) return
+            val isCurrentAttempt = attemptId == pairingAttempt
+            val welcomedEndpoint = event.pairing.iroh?.endpointId
+            if (welcomedEndpoint != null) deferredForgottenEndpoints.remove(welcomedEndpoint)
+            upsertPairing(event.pairing, switchOrdering = isCurrentAttempt)
+            if (isCurrentAttempt) {
+                val previousEndpoint = pendingPairingEndpoint
+                pendingPairingEndpoint = null
+                if (previousEndpoint != welcomedEndpoint) finishPairingEndpoint(previousEndpoint)
+                pairingCompletions += 1
+                pairingState = PairingState.Idle
+                notice = null
+            }
+            return
+        }
+        if (attemptId != pairingAttempt) return
+        when (event) {
+            is DirectLink.Event.Confirm -> {
+                (pairingState as? PairingState.Pairing)?.let { attempt ->
+                    pairingState = attempt.copy(digits = event.digits)
+                }
+            }
+            is DirectLink.Event.PairingFailed -> {
+                val previousEndpoint = pendingPairingEndpoint
+                pendingPairingEndpoint = null
+                pairingState = PairingState.Failed(event.reason)
+                scope.launch {
+                    multiRelay?.cancelPairing()
+                    finishPairingEndpoint(previousEndpoint)
+                }
+            }
+            is DirectLink.Event.Updated -> {
+                updateExistingPairing(slotToken, event.pairing, snapshot)
+            }
+            is DirectLink.Event.Removed -> {
+                handleSlotEvent(slotToken, event.pairing.hostId, event, snapshot)
+            }
+            is DirectLink.Event.Suspended -> Unit
+            is DirectLink.Event.Paired -> Unit
+        }
     }
 
-    /** What this phone no longer uses over Iroh once `next` replaces `before` stops ([endpointAfter]). */
+    private fun handleSlotEvent(
+        slotToken: Long,
+        hostId: String,
+        event: DirectLink.Event,
+        snapshot: DirectLink.Snapshot,
+    ) {
+        // Validate against the slot currently owning `hostId` so delayed callbacks from a replaced
+        // or forgotten slot can never modify or remove a newer pairing (even with the same device ID).
+        if (multiRelay?.currentSlotToken(hostId) != slotToken) return
+        when (event) {
+            is DirectLink.Event.Updated -> {
+                updateExistingPairing(slotToken, event.pairing, snapshot)
+            }
+            is DirectLink.Event.Removed -> {
+                val existing = pairings.firstOrNull { it.hostId == hostId } ?: return
+                if (existing.device != event.pairing.device) return
+                val remaining = pairings.filterNot { it.hostId == hostId }
+                pairingsStore.saveAll(remaining)
+                pairings = remaining
+                val endpoint = event.pairing.iroh?.endpointId
+                scope.launch {
+                    multiRelay?.removePairing(hostId, expectedToken = slotToken)
+                    if (endpoint != null) forgetOrDeferTransportKey(endpoint)
+                }
+                store.forgetHosts(setOf(hostId))
+                pruneRoutesFor(hostId)
+                if (orderingHost == hostId) {
+                    val nextHost =
+                        store.hosts.value.firstOrNull { it.online && it.id != hostId }?.id
+                            ?: remaining.firstOrNull()?.hostId.orEmpty()
+                    chooseOrderingHost(nextHost)
+                }
+                notice =
+                    if (event.keyReset) {
+                        "${event.pairing.hostName} reset its connection key. Pair again to reconnect."
+                    } else {
+                        "${event.pairing.hostName} removed this phone. Pair again to reconnect."
+                    }
+            }
+            is DirectLink.Event.Suspended -> Unit
+            is DirectLink.Event.Paired,
+            is DirectLink.Event.PairingFailed,
+            is DirectLink.Event.Confirm -> Unit
+        }
+    }
+
+    /**
+     * Applies an address/name update only if the originating slot still owns `hostId` and the
+     * exact same `(hostId, device)` pairing is active. Never resurrects a forgotten pairing or
+     * drops a removal mark.
+     */
+    private fun updateExistingPairing(
+        slotToken: Long,
+        updated: DirectPairing,
+        snapshot: DirectLink.Snapshot,
+    ) {
+        if (multiRelay?.currentSlotToken(updated.hostId) != slotToken) return
+        if (snapshot.settled?.sameIdentityAs(updated) != true) return
+        val existing = pairings.firstOrNull { it.hostId == updated.hostId && it.device == updated.device } ?: return
+        if (existing == updated) return
+        val next = pairings.map { if (it.hostId == updated.hostId && it.device == updated.device) updated else it }
+        pairingsStore.saveAll(next)
+        pairings = next
+        stopUsing(existing, next)
+    }
+
+    /** Inserts or replaces `welcomed` in [pairings], preserving all other paired computers. */
+    private fun upsertPairing(
+        welcomed: DirectPairing,
+        switchOrdering: Boolean,
+    ) {
+        removals.drop { it.sameRiverPilotAs(welcomed) }
+        val replaced = pairings.firstOrNull { it.hostId == welcomed.hostId }
+        val next =
+            if (replaced != null) {
+                pairings.map { if (it.hostId == welcomed.hostId) welcomed else it }
+            } else {
+                pairings + welcomed
+            }
+        if (next != pairings) {
+            pairingsStore.saveAll(next)
+            pairings = next
+            replaced?.let { before ->
+                if (before != welcomed) stopUsing(before, next)
+            }
+        }
+        if (switchOrdering && orderingHost != welcomed.hostId) {
+            chooseOrderingHost(welcomed.hostId)
+        }
+    }
+
+    private fun pruneRoutesFor(hostId: String) {
+        for (tab in paths.keys.toList()) {
+            paths[tab] = paths[tab].orEmpty().filterNot { it.host == hostId }
+        }
+    }
+
+    /** Stops or forgets `before`'s Iroh endpoint once no remaining pairing uses it. */
     private fun stopUsing(
         before: DirectPairing,
-        next: DirectPairing?,
+        remaining: List<DirectPairing>,
     ) {
-        val (endpoint, fate) =
-            endpointAfter(before, next) { endpoint -> pairings.removing.load().any { it.iroh?.endpointId == endpoint } } ?: return
+        val endpoint = before.iroh?.endpointId ?: return
+        val stillUsed = remaining.firstOrNull { it.iroh?.endpointId == endpoint }
+        val (_, fate) =
+            endpointAfter(before, stillUsed) { id ->
+                pairingsStore.removing.load().any { it.iroh?.endpointId == id }
+            } ?: return
+        if (endpointInUseByPairing(endpoint)) {
+            if (fate == EndpointFate.Forgotten) deferredForgottenEndpoints.add(endpoint)
+            return
+        }
         when (fate) {
             EndpointFate.Released -> iroh.release(endpoint)
-            EndpointFate.Forgotten -> forgetTransportKey(endpoint)
+            EndpointFate.Forgotten -> forgetOrDeferTransportKey(endpoint)
+        }
+    }
+
+    private fun endpointInUseByPairing(endpointId: String): Boolean =
+        endpointId == pendingPairingEndpoint ||
+            (multiRelay?.ownsEndpoint(endpointId) == true)
+
+    private fun forgetOrDeferTransportKey(endpointId: String) {
+        if (endpointInUseByPairing(endpointId)) {
+            deferredForgottenEndpoints.add(endpointId)
+            return
+        }
+        if (pairings.any { it.iroh?.endpointId == endpointId }) return
+        if (pairingsStore.removing.load().any { it.iroh?.endpointId == endpointId }) return
+        deferredForgottenEndpoints.remove(endpointId)
+        forgetTransportKey(endpointId)
+    }
+
+    private fun finishPairingEndpoint(endpointId: String?) {
+        if (endpointId == null) return
+        if (deferredForgottenEndpoints.remove(endpointId)) {
+            forgetOrDeferTransportKey(endpointId)
         }
     }
 
@@ -437,8 +683,8 @@ class AppModel(
      * grants nothing on its own: every connection also needs the device key's signature.
      */
     private fun forgetTransportKey(endpointId: String) {
-        // Paired with that River Pilot again meanwhile: the new pairing keeps it.
-        if (pairing?.iroh?.endpointId == endpointId) return
+        if (pairings.any { it.iroh?.endpointId == endpointId }) return
+        onForgetTransportKey?.invoke(endpointId)
         scope.launch(Dispatchers.IO) { runCatching { iroh.forget(endpointId) } }
     }
 
@@ -456,32 +702,63 @@ class AppModel(
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) = foregrounded()
 
-                override fun onStop(owner: LifecycleOwner) {
-                    freshness.backgrounded(SystemClock.elapsedRealtime())
-                }
+                override fun onStop(owner: LifecycleOwner) = backgrounded()
             },
         )
-        network.start { change -> scope.launch { networkChanges.changed(change, suspended) } }
+        network.start { change ->
+            scope.launch {
+                val allSuspended =
+                    pairings.isNotEmpty() &&
+                        pairingState !is PairingState.Pairing &&
+                        pairings.all { pairingStatuses.value[it.hostId]?.suspended == true }
+                networkChanges.changed(change, allSuspended)
+            }
+        }
     }
 
     /**
-     * After more than a moment in the background the socket is replaced, not trusted: the store
-     * then shows that it is connecting and loads every host again. A short absence only probes and
-     * resyncs. A socket replaced a moment ago is kept with the loads on it, and the hosts that
-     * have nothing loading are reloaded.
+     * Records backgrounding and, after a short grace period, pauses idle computer connections and
+     * releases their Iroh endpoints so multiple computers do not spin against Android's
+     * `APP_BACKGROUND` firewall. Active pairing attempts awaiting confirmation are left running.
      */
-    private fun foregrounded() {
-        suspended = false
+    internal fun backgrounded() {
+        freshness.backgrounded(SystemClock.elapsedRealtime())
+        val relay = multiRelay ?: return
+        pauseJob?.cancel()
+        pauseJob =
+            scope.launch {
+                delay(backgroundPauseDelayMillis)
+                if (pairingState is PairingState.Pairing) return@launch
+                if (relay.pause()) {
+                    iroh.releaseAll(keep = relay.activePairingEndpoints())
+                }
+            }
+    }
+
+    /**
+     * After more than a moment in the background connections are resumed/replaced rather than
+     * trusted: the store then shows connecting and loads every host again. A short absence only
+     * probes and resyncs.
+     */
+    internal fun foregrounded() {
+        pauseJob?.cancel()
+        pauseJob = null
         networkChanges.foregrounded()
         removals.attempt()
+        val relay = multiRelay
         when (freshness.foregrounded(SystemClock.elapsedRealtime())) {
-            SocketCheck.Replace -> store.reconnectNow(fresh = true)
+            SocketCheck.Replace -> {
+                if (relay != null) scope.launch { relay.resume(fresh = true) }
+                else store.reconnectNow(fresh = true)
+            }
             SocketCheck.ProbeAndResync -> {
-                store.reconnectNow()
+                if (relay != null) scope.launch { relay.resume(fresh = false) }
+                else store.reconnectNow()
                 if (store.connection.value == ConnectionState.Open) store.resync()
             }
             SocketCheck.ProbeAndSettle -> {
-                store.reconnectNow()
+                if (relay != null) scope.launch { relay.resume(fresh = false) }
+                else store.reconnectNow()
                 store.resyncSettled()
             }
         }
@@ -541,6 +818,22 @@ class AppModel(
     fun chooseOrderingHost(id: String) {
         orderingHost = id
         preferences.edit { putString(ORDERING_HOST, id) }
+        // Switching to a directly paired computer that is offline or suspended kicks a reconnect right away.
+        val relay = multiRelay ?: return
+        if (id.isNotEmpty() && isDirectlyPaired(id)) {
+            val status = relay.slotStates.value[id]
+            if (status != null && (status.suspended || status.state is ConnectionState.Offline)) {
+                reconnect(id, fresh = true)
+            }
+        }
+    }
+
+    /** Tears down background coroutines and relay slots cleanly (for test cleanup). */
+    internal suspend fun close() {
+        pauseJob?.cancel()
+        pauseJob = null
+        multiRelay?.close()
+        scope.cancel()
     }
 
     private companion object {
@@ -548,9 +841,13 @@ class AppModel(
         const val ORDERING_HOST = "sidebarOrderingHost"
         const val STALE_AFTER_MILLIS = 5_000L
         const val REPLACED_RECENTLY_MILLIS = 30_000L
+        const val BACKGROUND_PAUSE_MILLIS = 15_000L
 
         /** The Keystore alias prefix of the keys that seal each pairing's transport key. */
         const val TRANSPORT_WRAP = "river-pilot-transport-wrap"
+
+        val EMPTY_PAIRING_STATUSES: StateFlow<Map<String, PairingConnectionStatus>> = MutableStateFlow(emptyMap())
+        val EMPTY_PAIRING_CONNECTION: StateFlow<ConnectionState?> = MutableStateFlow(null)
     }
 }
 
@@ -558,7 +855,7 @@ class RiverPilotApplication : Application() {
     private val lazyModel = lazy { AppModel(this).also { it.start() } }
     val model: AppModel get() = lazyModel.value
 
-    /** Why the native library did not load, if it did not: Iroh is then unavailable. */
+    /** Why the native library did not load at start, if it did not: Iroh is then unavailable. */
     var nativeProblem: String? = null
         private set
 

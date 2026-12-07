@@ -1,4 +1,4 @@
-import { Component, useRef, type ReactNode, type RefObject } from 'react';
+import { Component, Fragment, useRef, type ReactNode, type RefObject } from 'react';
 import type { Updates } from './UpdateControls';
 import { stagedKey } from './updateInstall';
 
@@ -179,7 +179,7 @@ export function StatusUpdate({ updates }: { updates: Updates }) {
     if (ours?.step === 'draining' || ours?.step === 'waiting') {
       state = ours.step;
       content = (
-        <>
+        <Fragment key="wait">
           <span
             className="update-step"
             title={`New turns wait until River Pilot restarts · ${builds}`}
@@ -212,12 +212,12 @@ export function StatusUpdate({ updates }: { updates: Updates }) {
           >
             <Icon name="close" />
           </button>
-        </>
+        </Fragment>
       );
     } else if (ours || updates.phase === 'installing') {
       state = 'restarting';
       content = (
-        <span className="update-step" title={builds}>
+        <span key="restarting" className="update-step" title={builds}>
           <Icon name="restart" />
           {updates.saving ? 'Saving work…' : 'Restarting…'}
         </span>
@@ -225,7 +225,7 @@ export function StatusUpdate({ updates }: { updates: Updates }) {
     } else if (error) {
       state = 'restart-failed';
       content = (
-        <>
+        <Fragment key="restart-failed">
           <span className="update-error" role="alert" title={error}>
             <Icon name="failed" />
             Restart failed
@@ -245,12 +245,13 @@ export function StatusUpdate({ updates }: { updates: Updates }) {
           >
             <Icon name="close" />
           </button>
-        </>
+        </Fragment>
       );
     } else {
       state = 'ready';
       content = (
         <button
+          key="ready"
           type="button"
           className="update-available"
           disabled={!!sequence}
@@ -266,7 +267,7 @@ export function StatusUpdate({ updates }: { updates: Updates }) {
     state = 'failed';
     const shown = failure.shown;
     content = (
-      <>
+      <Fragment key="failed">
         <button
           type="button"
           className="update-failed"
@@ -289,7 +290,7 @@ export function StatusUpdate({ updates }: { updates: Updates }) {
         >
           <Icon name="close" />
         </button>
-      </>
+      </Fragment>
     );
   } else state = 'none';
 

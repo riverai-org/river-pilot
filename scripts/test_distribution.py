@@ -439,10 +439,10 @@ class DistributionTests(unittest.TestCase):
         assert state["image"] == {
             "volume": "River Pilot",
             "entries": [
+                " ",
                 ".DS_Store",
                 ".VolumeIcon.icns",
                 ".background",
-                "Applications",
                 "River Pilot.app",
             ],
             "applications": "/Applications",

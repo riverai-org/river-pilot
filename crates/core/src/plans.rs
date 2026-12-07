@@ -487,6 +487,7 @@ pub fn plan_summary(mut plan: Value) -> Value {
         return plan;
     };
     fields.remove("text");
+    fields.remove("html");
     if let Some(todos) = fields.remove("todos") {
         let statuses = todos
             .as_array()

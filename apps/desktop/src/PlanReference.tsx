@@ -1,6 +1,6 @@
 import { useContext, useRef, useState, type ReactNode } from 'react';
 import { isContextMenuOnSelection } from './ContentContextMenu';
-import { FileThread, OpenThread, ThreadDirectory } from './hooks';
+import { FileThread, OpenBrief, OpenThread, ThreadDirectory } from './hooks';
 import { copyLinkReference, shouldIgnoreLinkClick } from './linkActions';
 import { LinkContextMenu } from './LinkContextMenu';
 import { planLabel } from './PlanList';
@@ -9,9 +9,10 @@ import { report } from './report';
 
 export { planReference, remarkPlanIds } from './planIds';
 
-/** A chip naming a plan or brief by its title and stage that opens it in its owner thread. A
- * reference to no known document, or to more than one, shows `children` instead — except an
- * explicit plan link while the plan index is cold or failed, which stays clickable to retry. */
+/** A chip naming a plan or brief by its title and stage: a plan opens in its owner thread, while
+ * a brief opens in the workspace side pane without jumping threads. A reference to no known
+ * document, or to more than one, shows `children` instead — except an explicit plan link while the
+ * plan index is cold or failed, which stays clickable to retry. */
 export function PlanReference({
   reference,
   fallbackHref,
@@ -27,12 +28,18 @@ export function PlanReference({
 }) {
   const plan = usePlanReference(reference);
   const openThread = useContext(OpenThread);
+  const openBrief = useContext(OpenBrief);
   const directory = useContext(ThreadDirectory);
   const surfaceThread = useContext(FileThread);
   const anchorRef = useRef<HTMLButtonElement>(null);
   const [menu, setMenu] = useState<{ x: number; y: number }>();
   if (!plan) {
-    if (fallbackHref && onOpen && openThread && isPlanIndexUnavailable()) {
+    if (
+      fallbackHref &&
+      onOpen &&
+      (openThread || (openBrief && /^brief:/i.test(fallbackHref))) &&
+      isPlanIndexUnavailable()
+    ) {
       return (
         <a
           href={fallbackHref}
@@ -53,11 +60,15 @@ export function PlanReference({
   const owner = directory.find((thread) => thread.id === plan.threadId);
   const kind: 'plan' | 'brief' = plan.kind === 'brief' ? 'brief' : 'plan';
   const copyValue = `[${plan.title}](${kind}:${plan.id})`;
-  const disabled = !openThread;
+  const disabled = plan.kind === 'brief' ? !openBrief && !openThread : !openThread;
   const activate = () => {
     if (disabled) return;
     if (onOpen) {
       onOpen();
+      return;
+    }
+    if (plan.kind === 'brief' && openBrief) {
+      openBrief(plan);
       return;
     }
     openThread?.(plan.threadId, {

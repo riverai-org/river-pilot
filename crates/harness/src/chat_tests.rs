@@ -97,6 +97,7 @@ fn request(input: Vec<Item>) -> Request {
         effort: None,
         thread: Some("thread-1".into()),
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     }
 }

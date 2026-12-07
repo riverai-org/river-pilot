@@ -300,12 +300,37 @@ it('supports row selection checkboxes, Select all (with indeterminate state), an
   const b3Check = container.querySelector<HTMLInputElement>(
     'input[aria-label="Select Hourly brief 10:00 (unread)"]',
   )!;
+  const fileList = container.querySelector('.file-list')!;
+  const scrollWrap = container.querySelector('.file-list-scroll')!;
+  const childrenBeforeSelect = [...fileList.children];
+  const colWidths = () =>
+    [...container.querySelectorAll<HTMLTableColElement>('colgroup col')].map(
+      (col) => col.style.width,
+    );
+  const initialColWidths = colWidths();
+  expect(initialColWidths).toEqual(['32px', '104px', '116px', '', '124px', '34px']);
 
-  // Selecting one row does not open the brief and sets Select all to indeterminate.
+  // Selecting one row does not open the brief, sets Select all to indeterminate, and renders
+  // bulk actions in-place inside <thead> without adding a block above the table or changing colgroup widths.
   act(() => b2Check.click());
   expect(open).not.toHaveBeenCalled();
   expect(selectAll.checked).toBe(false);
   expect(selectAll.indeterminate).toBe(true);
+  expect([...fileList.children]).toEqual(childrenBeforeSelect);
+  expect(scrollWrap.previousElementSibling?.className).toBe('index-filters');
+  expect(colWidths()).toEqual(initialColWidths);
+  const bulkHeader = container.querySelector<HTMLTableCellElement>(
+    'thead td.file-list-bulk-header',
+  )!;
+  expect(bulkHeader).not.toBeNull();
+  expect(bulkHeader.colSpan).toBe(5);
+  expect(bulkHeader.previousElementSibling?.classList.contains('file-list-select-column')).toBe(
+    true,
+  );
+  expect(bulkHeader.querySelector('.brief-bulk-actions')).not.toBeNull();
+  expect(container.querySelector('thead tr')?.classList.contains('file-list-bulk-active')).toBe(
+    true,
+  );
   expect(container.querySelector('.brief-bulk-count')?.textContent).toBe('1 selected');
 
   // Bulk Mark unread on read brief b2.
@@ -316,6 +341,8 @@ it('supports row selection checkboxes, Select all (with indeterminate state), an
   await act(async () => bulkButton('Mark unread').click());
   expect(workflow).toHaveBeenCalledWith('research', 'set_brief_state', { id: 'b2', unread: true });
   expect(container.querySelector('.brief-bulk-actions')).toBeNull();
+  expect(container.querySelector('thead .file-list-bulk-header')).toBeNull();
+  expect(colWidths()).toEqual(initialColWidths);
 
   // Select all checks every visible row; bulk Mark read updates ONLY the 2 unread briefs (b1, b3),
   // skipping already-read b2, and restores keyboard focus instead of dropping to document.body.
@@ -324,6 +351,11 @@ it('supports row selection checkboxes, Select all (with indeterminate state), an
   expect(selectAll.checked).toBe(true);
   expect(selectAll.indeterminate).toBe(false);
   expect(b3Check.checked).toBe(true);
+  expect([...fileList.children]).toEqual(childrenBeforeSelect);
+  expect(
+    container.querySelector('thead td.file-list-bulk-header .brief-bulk-actions'),
+  ).not.toBeNull();
+  expect(colWidths()).toEqual(initialColWidths);
   expect(container.querySelector('.brief-bulk-count')?.textContent).toBe('3 selected');
   const markReadBtn = bulkButton('Mark read');
   markReadBtn.focus();
@@ -423,6 +455,9 @@ it('resizes only left fixed columns (Warp and Thread), ignores stale Time widths
     window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 220 }));
   });
   expect(warpHeader.style.width).toBe('220px');
+  expect(container.querySelectorAll<HTMLTableColElement>('colgroup col')[1].style.width).toBe(
+    '220px',
+  );
   expect(JSON.parse(localStorage.getItem('river-pilot-brief-hidden-columns-widths')!)).toEqual({
     at: 260,
     warp: 220,
@@ -432,11 +467,34 @@ it('resizes only left fixed columns (Warp and Thread), ignores stale Time widths
     handle.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
   });
   expect(warpHeader.style.width).toBe('232px');
+  expect(container.querySelectorAll<HTMLTableColElement>('colgroup col')[1].style.width).toBe(
+    '232px',
+  );
+
+  // Selecting a row keeps the resized colgroup width intact even while column headers swap to the bulk bar.
+  act(() =>
+    container.querySelector<HTMLInputElement>('input[aria-label="Select Code documents"]')!.click(),
+  );
+  expect(container.querySelectorAll<HTMLTableColElement>('colgroup col')[1].style.width).toBe(
+    '232px',
+  );
+  act(() =>
+    container
+      .querySelector<HTMLButtonElement>('.brief-bulk-actions button[aria-label="Clear selection"]')!
+      .click(),
+  );
+  const restoredWarpHeader = container.querySelectorAll<HTMLTableCellElement>('th')[1];
+  expect(restoredWarpHeader.style.width).toBe('232px');
 
   act(() => {
-    handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    restoredWarpHeader
+      .querySelector<HTMLSpanElement>('.file-list-resize')!
+      .dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
   });
-  expect(warpHeader.style.width).toBe('104px');
+  expect(restoredWarpHeader.style.width).toBe('104px');
+  expect(container.querySelectorAll<HTMLTableColElement>('colgroup col')[1].style.width).toBe(
+    '104px',
+  );
 });
 
 it('keeps the cached rows under a failed refresh and names unreachable hosts, each with Retry', () => {

@@ -192,6 +192,22 @@ internal class PhoneStorage(root: File, relay: String) {
         cacheFiles().forEach { Files.deleteIfExists(it.toPath()) }
     }
 
+    /** Removes cached sidebar and conversation previews for `hostId`; never touches the outbox. */
+    fun deleteHostCache(hostId: String) {
+        Files.deleteIfExists(File(File(directory, "sidebar"), fileId(hostId)).toPath())
+        val threads = File(directory, "threads").listFiles().orEmpty()
+        for (file in threads) {
+            if (!file.isFile || file.name.endsWith(".tmp")) continue
+            val host =
+                runCatching {
+                    file.inputStream().buffered().use { input ->
+                        RiverPilotJson.decodeFromStream<Conversation>(input).host
+                    }
+                }.getOrNull()
+            if (host == hostId) Files.deleteIfExists(file.toPath())
+        }
+    }
+
     private class TooLarge : IOException()
 
     /** Stop encoding at the file budget even if the host sent megabytes of tool arguments. */

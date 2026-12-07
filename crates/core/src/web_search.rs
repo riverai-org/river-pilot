@@ -142,7 +142,7 @@ impl WebSearch {
             key_path: root.join(KEY_FILE),
             usage_path,
             usage: Mutex::new(usage),
-            client: Client::builder()
+            client: rustls_provider::http_client()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 .connect_timeout(timeout)

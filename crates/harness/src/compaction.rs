@@ -3,7 +3,7 @@ use std::{collections::HashSet, time::SystemTime};
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{
     context::{Durable, RUNNING_PLACEHOLDER},
@@ -338,6 +338,10 @@ pub fn repair(items: &mut Vec<Item>, pending: &HashSet<String>) -> usize {
 /// stay verbatim, for the mid-turn case where the head is the turn in
 /// progress and the model has not read them yet. Nothing is rephrased.
 pub fn clear_tools(head: &[Item], protect_recent: usize) -> Vec<Item> {
+    clear_tools_inner(head, protect_recent, false)
+}
+
+fn clear_tools_inner(head: &[Item], protect_recent: usize, keep_workspace: bool) -> Vec<Item> {
     let protected_from = protect_recent
         .checked_sub(1)
         .and_then(|nth| {
@@ -379,7 +383,12 @@ pub fn clear_tools(head: &[Item], protect_recent: usize) -> Vec<Item> {
                 }))
             }
             Item::Message(message) if message.native_step.is_some() => Some(item.clone()),
-            Item::Message(_) if Durable::is_copy(item) => None,
+            Item::Message(_)
+                if Durable::is_copy(item)
+                    && !(keep_workspace && Durable::Workspace.body(item).is_some()) =>
+            {
+                None
+            }
             Item::Message(message) => Some(Item::Message(without_images(message))),
             other => Some(other.clone()),
         })
@@ -570,10 +579,15 @@ fn plan_with_request(
         .collect();
     repair(&mut cleared, &answered_in_tail);
     let tail_tokens = estimate_total(tail);
+    let head_non_durable_tokens: u64 = head
+        .iter()
+        .filter(|item| !Durable::is_copy(item))
+        .map(estimate_tokens)
+        .sum();
     let cleared_tokens = estimate_total(&cleared);
     let fits_target = cleared_tokens + tail_tokens <= budget.target();
     let local = if requested {
-        fits_target && cleared_tokens < head_tokens
+        fits_target && cleared_tokens < head_non_durable_tokens
     } else {
         fits_target || cleared_tokens < budget.window / 10
     };
@@ -585,7 +599,14 @@ fn plan_with_request(
         } else {
             bound(trim(&head), budget.target().saturating_sub(tail_tokens))
         };
-        let mut input = cleared;
+        // Keep `Durable::Workspace` in the model-summarization request so its
+        // leading Turn-1 prefix stays byte-identical to earlier cached turns,
+        // while still clearing superseded instructions, memories, and
+        // scratchpad copies; fallback and snapshots carry no durable copies.
+        let mut input = cap(bound(
+            clear_tools_inner(&head, protect, true),
+            budget.trigger(),
+        ));
         repair(&mut input, &HashSet::new());
         Summary::Model { input, fallback }
     };
@@ -617,10 +638,14 @@ pub struct SummaryCall {
 }
 
 /// A completed summary call. The provider answered and billed it even when
-/// its text is unusable, so the call is recorded either way.
+/// its text is unusable, so the call is recorded either way. If the first
+/// attempt unexpectedly emitted tool calls (under a dialect that preserves
+/// `tool_choice: "auto"` to keep the cached prefix) and a fallback retry with
+/// forced `"none"` ran, `prior_calls` holds the earlier billed attempt.
 #[derive(Debug)]
 pub struct Summarized {
     pub call: SummaryCall,
+    pub prior_calls: Vec<SummaryCall>,
     pub summary: Result<Vec<Item>>,
 }
 
@@ -643,8 +668,27 @@ pub struct Summarize<'a> {
 /// Summarizes `input` with an ordinary model request, the same way for every
 /// provider, so the result is readable text that any model can continue from.
 /// The request carries the thread's `tools` and cache key so its prefix is
-/// the one the thread's calls already cached; the tools cannot be called.
-pub async fn summarize(
+/// the one the thread's calls already cached; dialects that keep
+/// `tool_choice: "auto"` for prefix stability retry once with forced `"none"`
+/// if the model emits tool calls instead of a plain summary.
+pub async fn summarize(client: &dyn ResponsesClient, args: Summarize<'_>) -> Result<Summarized> {
+    let mut calls = Vec::new();
+    let summary = summarize_reporting(client, args, |call| calls.push(call)).await;
+    let Some(call) = calls.pop() else {
+        return Err(summary.expect_err("no completed call requires an error"));
+    };
+    Ok(Summarized {
+        call,
+        prior_calls: calls,
+        summary,
+    })
+}
+
+/// Same as [`summarize`], but invokes `record_call` synchronously as soon as
+/// each billed provider attempt finishes — before starting any cancellable
+/// fallback retry — so callers that enforce a timeout or cancel the future
+/// never lose accounting for an already-completed attempt.
+pub async fn summarize_reporting(
     client: &dyn ResponsesClient,
     Summarize {
         model,
@@ -656,10 +700,11 @@ pub async fn summarize(
         previous_items,
         web_search,
     }: Summarize<'_>,
-) -> Result<Summarized> {
+    mut record_call: impl FnMut(SummaryCall),
+) -> Result<Vec<Item>> {
     let mut items = input.to_vec();
     items.push(Item::user_text(summary_prompt(scratchpad)));
-    let request = Request {
+    let mut request = Request {
         model: model.to_owned(),
         instructions: instructions.to_owned(),
         input: items,
@@ -667,10 +712,46 @@ pub async fn summarize(
         effort: None,
         thread: thread.map(str::to_owned),
         tools_read_only: true,
+        force_tools_none: false,
         web_search: web_search.cloned(),
     };
     let (request_hash, prefix_hash) =
         prompt_hashes(model, instructions, tools, &request.input, previous_items);
+
+    let (first_call, first_completion) =
+        stream_summary_once(client, &request, &request_hash, prefix_hash.as_deref()).await?;
+    // Record the first completed attempt immediately before awaiting any
+    // cancellable fallback retry so a timeout or Stop cannot drop its usage.
+    record_call(first_call);
+
+    let first_had_tool_calls = first_completion
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::FunctionCall(_)));
+
+    if !first_completion.truncated && first_had_tool_calls && !request.tools.is_empty() {
+        warn!(
+            model = %request.model,
+            "compaction summary returned tool calls; retrying once with tool_choice=none"
+        );
+        request.force_tools_none = true;
+        let (retry_hash, _) =
+            prompt_hashes(model, instructions, &[], &request.input, previous_items);
+        let (retry_call, retry_completion) =
+            stream_summary_once(client, &request, &retry_hash, prefix_hash.as_deref()).await?;
+        record_call(retry_call);
+        return extract_summary(&retry_completion);
+    }
+
+    extract_summary(&first_completion)
+}
+
+async fn stream_summary_once(
+    client: &dyn ResponsesClient,
+    request: &Request,
+    request_hash: &str,
+    prefix_hash: Option<&str>,
+) -> Result<(SummaryCall, crate::responses::Completion)> {
     let requested_at = SystemTime::now();
     let (sink, mut events) = mpsc::channel(64);
     let watch = async {
@@ -729,7 +810,7 @@ pub async fn summarize(
     let (
         completion,
         (routing, attempt_requested_at, started_at, first_item_at, first_visible_at, attempts),
-    ) = tokio::join!(client.stream(&request, sink), watch);
+    ) = tokio::join!(client.stream(request, sink), watch);
     let completion = completion?;
     let call = SummaryCall {
         response_id: completion.response_id.clone(),
@@ -742,31 +823,41 @@ pub async fn summarize(
         attempts,
         usage: completion.usage.clone(),
         routing,
-        request_hash,
-        prefix_hash,
+        request_hash: request_hash.to_owned(),
+        prefix_hash: prefix_hash.map(str::to_owned),
     };
     debug!(
         input_tokens = completion.usage.input_tokens,
         cached_input_tokens = completion.usage.cached_input_tokens,
         cache_creation_input_tokens = completion.usage.cache_creation_input_tokens,
+        force_tools_none = request.force_tools_none,
         "compaction summary usage"
     );
+    Ok((call, completion))
+}
+
+fn extract_summary(completion: &crate::responses::Completion) -> Result<Vec<Item>> {
     let summary = completion
         .items
         .iter()
         .filter_map(Item::assistant_text)
         .collect::<Vec<_>>()
         .join("\n");
-    let summary = if completion.truncated {
+    let had_tool_calls = completion
+        .items
+        .iter()
+        .any(|item| matches!(item, Item::FunctionCall(_)));
+    if completion.truncated {
         Err(anyhow!("compaction summary hit the output token limit"))
     } else if summary.trim().is_empty() {
         Err(anyhow!("compaction summary was empty"))
+    } else if had_tool_calls {
+        Err(anyhow!("compaction summary returned tool calls"))
     } else {
         Ok(vec![Item::user_text(format!(
             "{SUMMARY_HEADER}\n\n{summary}"
         ))])
-    };
-    Ok(Summarized { call, summary })
+    }
 }
 
 pub const SUMMARY_HEADER: &str = "Context summary (earlier conversation compacted):";
@@ -1126,6 +1217,31 @@ mod tests {
         ];
         assert!(estimate_total(&clear_tools(&history, 2)) < estimate_total(&history));
         assert!(requested_plan(&history, history.len(), &budget(100, 2)).is_none());
+    }
+
+    #[test]
+    fn requested_compaction_summarizes_text_history_even_with_durable_copies() {
+        let history = vec![
+            Item::user_text("a".repeat(6_000)),
+            Durable::Workspace.item("/workspace/repo"),
+            assistant("noted"),
+            Item::user_text("compact now"),
+        ];
+        let plan = requested_plan(&history, history.len(), &budget(20_000, 1)).expect("a plan");
+        let Summary::Model { input, fallback } = plan.summary else {
+            panic!(
+                "stripping durable copies that are immediately re-appended must not short-circuit requested compaction to Summary::Local"
+            );
+        };
+        assert_eq!(
+            Durable::Workspace.last_body(&input),
+            Some("/workspace/repo"),
+            "Summary::Model input preserves durable copies so the cached prompt prefix stays intact"
+        );
+        assert!(
+            !fallback.iter().any(Durable::is_copy),
+            "fallback snapshot still strips durable copies"
+        );
     }
 
     #[test]
@@ -1579,5 +1695,238 @@ mod tests {
         let routing = summarized.call.routing.as_ref().unwrap();
         assert!(routing.sent_at.is_none());
         assert_eq!(routing.auth_resends, 0);
+    }
+
+    #[test]
+    fn preserve_tool_choice_on_compaction_keeps_auto_until_forced_none() {
+        let tools = vec![json!({
+            "type": "function",
+            "name": "read_file",
+            "description": "Read a file",
+            "parameters": {"type": "object", "properties": {}},
+        })];
+        let request = Request {
+            model: "open-weights-model".into(),
+            instructions: "sys".into(),
+            input: vec![Item::user_text("summarize")],
+            tools,
+            effort: None,
+            thread: Some("t-1".into()),
+            tools_read_only: true,
+            force_tools_none: false,
+            web_search: None,
+        };
+        let default_dialect = crate::dialect::Dialect::default();
+        let preserve_dialect = crate::dialect::Dialect {
+            preserve_tool_choice_on_compaction: true,
+            ..crate::dialect::Dialect::default()
+        };
+
+        assert_eq!(request.body_for(&default_dialect)["tool_choice"], "none");
+        assert_eq!(request.body_for(&preserve_dialect)["tool_choice"], "auto");
+        assert_eq!(
+            crate::chat::body(&request, &default_dialect)["tool_choice"],
+            "none"
+        );
+        assert_eq!(
+            crate::chat::body(&request, &preserve_dialect)["tool_choice"],
+            "auto"
+        );
+
+        let mut forced = request.clone();
+        forced.force_tools_none = true;
+        assert_eq!(forced.body_for(&preserve_dialect)["tool_choice"], "none");
+        assert_eq!(
+            crate::chat::body(&forced, &preserve_dialect)["tool_choice"],
+            "none"
+        );
+    }
+
+    #[tokio::test]
+    async fn summarize_retries_once_with_forced_none_when_tool_calls_are_returned() {
+        use std::sync::Mutex;
+
+        struct ScriptedSummaryClient {
+            replies: Mutex<Vec<Result<crate::responses::Completion>>>,
+            seen: Mutex<Vec<Request>>,
+        }
+
+        impl ResponsesClient for ScriptedSummaryClient {
+            fn stream<'a>(
+                &'a self,
+                request: &'a Request,
+                _sink: crate::responses::EventSink,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<crate::responses::Completion>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                self.seen.lock().unwrap().push(request.clone());
+                let next = self.replies.lock().unwrap().remove(0);
+                Box::pin(async move { next })
+            }
+        }
+
+        let tool_call = Item::FunctionCall(FunctionCall {
+            kind: FunctionCallTag::FunctionCall,
+            call_id: "c1".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"README.md"}"#.into(),
+            native_step: None,
+            id: None,
+        });
+        let tools = vec![json!({
+            "type": "function",
+            "name": "read_file",
+            "description": "Read a file",
+            "parameters": {"type": "object", "properties": {}},
+        })];
+
+        // Case 1: Empty assistant text + tool call -> retries once with force_tools_none=true.
+        let client = ScriptedSummaryClient {
+            replies: Mutex::new(vec![
+                Ok(crate::responses::Completion {
+                    items: vec![tool_call.clone()],
+                    usage: Usage {
+                        input_tokens: 100,
+                        cached_input_tokens: 92,
+                        output_tokens: 10,
+                        total_tokens: 110,
+                        ..Usage::default()
+                    },
+                    response_id: "resp_tool_call".into(),
+                    truncated: false,
+                    paused: false,
+                }),
+                Ok(crate::responses::Completion {
+                    items: vec![assistant("## Task\nRecovered cleanly.")],
+                    usage: Usage {
+                        input_tokens: 100,
+                        output_tokens: 20,
+                        total_tokens: 120,
+                        ..Usage::default()
+                    },
+                    response_id: "resp_retry_summary".into(),
+                    truncated: false,
+                    paused: false,
+                }),
+            ]),
+            seen: Mutex::new(Vec::new()),
+        };
+
+        let summarized = summarize(
+            &client,
+            Summarize {
+                model: "open-weights-model",
+                instructions: "sys",
+                tools: &tools,
+                scratchpad: "",
+                input: &[Item::user_text("hi")],
+                thread: Some("t-1"),
+                previous_items: None,
+                web_search: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        {
+            let seen = client.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2);
+            assert!(seen[0].tools_read_only && !seen[0].force_tools_none);
+            assert!(seen[1].tools_read_only && seen[1].force_tools_none);
+        }
+        assert_eq!(summarized.prior_calls.len(), 1);
+        assert_eq!(summarized.prior_calls[0].response_id, "resp_tool_call");
+        assert_eq!(summarized.call.response_id, "resp_retry_summary");
+        let summary_items = summarized.summary.unwrap();
+        assert_eq!(summary_items.len(), 1);
+        assert!(
+            serde_json::to_string(&summary_items[0])
+                .unwrap()
+                .contains("Recovered cleanly.")
+        );
+
+        // Case 2: Pre-tool commentary + tool call -> also retries once so commentary never
+        // replaces the compacted conversation summary.
+        let commentary_client = ScriptedSummaryClient {
+            replies: Mutex::new(vec![
+                Ok(crate::responses::Completion {
+                    items: vec![assistant("Let me read README.md first."), tool_call.clone()],
+                    usage: Usage::default(),
+                    response_id: "resp_commentary_tool".into(),
+                    truncated: false,
+                    paused: false,
+                }),
+                Ok(crate::responses::Completion {
+                    items: vec![assistant("## Task\nFull summary.")],
+                    usage: Usage::default(),
+                    response_id: "resp_retry_full".into(),
+                    truncated: false,
+                    paused: false,
+                }),
+            ]),
+            seen: Mutex::new(Vec::new()),
+        };
+        let summarized = summarize(
+            &commentary_client,
+            Summarize {
+                model: "open-weights-model",
+                instructions: "sys",
+                tools: &tools,
+                scratchpad: "",
+                input: &[Item::user_text("hi")],
+                thread: Some("t-1"),
+                previous_items: None,
+                web_search: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(commentary_client.seen.lock().unwrap().len(), 2);
+        assert_eq!(summarized.call.response_id, "resp_retry_full");
+        assert!(
+            serde_json::to_string(&summarized.summary.unwrap()[0])
+                .unwrap()
+                .contains("Full summary.")
+        );
+
+        // Case 3: Retry transport failure still preserves the first billed call and returns Err summary.
+        let failing_retry = ScriptedSummaryClient {
+            replies: Mutex::new(vec![
+                Ok(crate::responses::Completion {
+                    items: vec![tool_call],
+                    usage: Usage {
+                        total_tokens: 77,
+                        ..Usage::default()
+                    },
+                    response_id: "resp_first_billed".into(),
+                    truncated: false,
+                    paused: false,
+                }),
+                Err(anyhow!("retry failed")),
+            ]),
+            seen: Mutex::new(Vec::new()),
+        };
+        let summarized = summarize(
+            &failing_retry,
+            Summarize {
+                model: "open-weights-model",
+                instructions: "sys",
+                tools: &tools,
+                scratchpad: "",
+                input: &[Item::user_text("hi")],
+                thread: Some("t-1"),
+                previous_items: None,
+                web_search: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(summarized.call.response_id, "resp_first_billed");
+        assert_eq!(summarized.call.usage.total_tokens, 77);
+        assert!(summarized.summary.is_err());
     }
 }

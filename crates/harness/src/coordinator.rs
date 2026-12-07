@@ -601,7 +601,8 @@ impl Handle {
 }
 
 struct CompactionRun {
-    task: JoinHandle<Result<compaction::Summarized>>,
+    task: JoinHandle<Result<Vec<Item>>>,
+    calls: mpsc::UnboundedReceiver<compaction::SummaryCall>,
     split: usize,
     head_tokens: u64,
     fallback: Vec<Item>,
@@ -728,6 +729,7 @@ struct Awaiting {
 
 #[derive(Debug, Default)]
 struct Seen {
+    workspace: Option<String>,
     memories: Option<String>,
     thread_instructions: Option<String>,
     scratchpad: Option<String>,
@@ -736,6 +738,7 @@ struct Seen {
 impl Seen {
     fn from_history(history: &[Item]) -> Self {
         Self {
+            workspace: Durable::Workspace.last_body(history).map(str::to_owned),
             memories: Durable::Memories.last_body(history).map(str::to_owned),
             thread_instructions: Durable::ThreadInstructions
                 .last_body(history)
@@ -746,6 +749,7 @@ impl Seen {
 
     fn get(&self, kind: Durable) -> Option<&str> {
         match kind {
+            Durable::Workspace => self.workspace.as_deref(),
             Durable::Memories => self.memories.as_deref(),
             Durable::ThreadInstructions => self.thread_instructions.as_deref(),
             Durable::Scratchpad => self.scratchpad.as_deref(),
@@ -754,6 +758,7 @@ impl Seen {
 
     fn set(&mut self, kind: Durable, text: String) {
         match kind {
+            Durable::Workspace => self.workspace = Some(text),
             Durable::Memories => self.memories = Some(text),
             Durable::ThreadInstructions => self.thread_instructions = Some(text),
             Durable::Scratchpad => self.scratchpad = Some(text),
@@ -925,10 +930,7 @@ pub fn spawn(
         let tool_definitions: Vec<Value> = specs.iter().map(Spec::definition).collect();
         let estimate = |text: &str| (text.len() as u64).div_ceil(4);
         let project_docs = docs.iter().map(|(_, content)| estimate(content)).sum();
-        let skills_tokens = skills
-            .iter()
-            .map(|s| estimate(&format!("- {}: {} ({})", s.name, s.description, s.path)))
-            .sum();
+        let skills_tokens = context::estimate_skills_tokens(&settings.cwd, &skills);
         let fixed = Breakdown {
             system: estimate(&instructions).saturating_sub(project_docs + skills_tokens),
             project_docs,
@@ -1301,10 +1303,10 @@ impl Loop {
                 .release_after
                 .filter(|_| self.releasable())
                 .and_then(|after| self.idle_since.checked_add(after));
-            let (sink, model, compaction) = match &mut self.phase {
-                Phase::Sampling(run) => (Some(&mut run.sink), Some(&mut run.task), None),
-                Phase::Compacting(run) => (None, None, Some(&mut run.task)),
-                Phase::Idle | Phase::Turn => (None, None, None),
+            let (sink, model, compaction, compaction_calls) = match &mut self.phase {
+                Phase::Sampling(run) => (Some(&mut run.sink), Some(&mut run.task), None, None),
+                Phase::Compacting(run) => (None, None, Some(&mut run.task), Some(&mut run.calls)),
+                Phase::Idle | Phase::Turn => (None, None, None, None),
             };
             tokio::select! {
                 biased;
@@ -1316,24 +1318,28 @@ impl Loop {
                 Some(call_id) = self.cancels.recv() => {
                     self.cancel_call(call_id).await?;
                 }
+                Some(call) = async {
+                    match compaction_calls {
+                        Some(calls) => calls.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.emit(Event::CompactionCall(Box::new(call))).await;
+                }
                 result = async {
                     match compaction {
                         Some(task) => task.await,
                         None => std::future::pending().await,
                     }
                 } => {
-                    let Phase::Compacting(run) = std::mem::replace(&mut self.phase, Phase::Turn) else {
+                    let Phase::Compacting(mut run) = std::mem::replace(&mut self.phase, Phase::Turn) else {
                         unreachable!("compaction finished outside Phase::Compacting");
                     };
+                    while let Ok(call) = run.calls.try_recv() {
+                        self.emit(Event::CompactionCall(Box::new(call))).await;
+                    }
                     self.emit(Event::Compacting(false)).await;
                     let result = result.context("Compaction task failed").and_then(|result| result);
-                    let result = match result {
-                        Ok(compaction::Summarized { call, summary }) => {
-                            self.emit(Event::CompactionCall(Box::new(call))).await;
-                            summary
-                        }
-                        Err(error) => Err(error),
-                    };
                     let items = match result {
                         Ok(items) => items,
                         Err(error) => {
@@ -1748,6 +1754,7 @@ impl Loop {
     /// the conversation and the cached prefix is never rewritten.
     async fn refresh_durable(&mut self, kind: Durable) -> Result<()> {
         let current = match kind {
+            Durable::Workspace => self.settings.cwd.to_string_lossy().into_owned(),
             Durable::Memories => self.host.memories()?.unwrap_or_default(),
             Durable::ThreadInstructions => {
                 let host = self.host.clone();
@@ -1809,10 +1816,7 @@ impl Loop {
         );
         let estimate = |text: &str| (text.len() as u64).div_ceil(4);
         self.fixed.project_docs = docs.iter().map(|(_, content)| estimate(content)).sum();
-        self.fixed.skills = skills
-            .iter()
-            .map(|s| estimate(&format!("- {}: {} ({})", s.name, s.description, s.path)))
-            .sum();
+        self.fixed.skills = context::estimate_skills_tokens(&cwd, &skills);
         self.fixed.system =
             estimate(&instructions).saturating_sub(self.fixed.project_docs + self.fixed.skills);
         if moved {
@@ -2119,10 +2123,11 @@ impl Loop {
                 let thread_id = self.settings.thread_id.clone();
                 let previous_items = self.last_request.as_ref().map(|last| last.history.len());
                 let web_search = self.settings.web_search.clone();
+                let (calls_tx, calls_rx) = mpsc::unbounded_channel();
                 let task = tokio::spawn(async move {
                     timeout(
                         COMPACTION_DEADLINE,
-                        compaction::summarize(
+                        compaction::summarize_reporting(
                             client.as_ref(),
                             compaction::Summarize {
                                 model: &model,
@@ -2133,6 +2138,9 @@ impl Loop {
                                 thread: Some(&thread_id),
                                 previous_items,
                                 web_search: web_search.as_ref(),
+                            },
+                            |call| {
+                                let _ = calls_tx.send(call);
                             },
                         ),
                     )
@@ -2146,6 +2154,7 @@ impl Loop {
                 });
                 self.phase = Phase::Compacting(CompactionRun {
                     task,
+                    calls: calls_rx,
                     split: plan.split,
                     head_tokens: plan.head_tokens,
                     fallback,
@@ -2839,8 +2848,11 @@ impl Loop {
             Phase::Idle
         };
         match std::mem::replace(&mut self.phase, rest) {
-            Phase::Compacting(run) => {
+            Phase::Compacting(mut run) => {
                 run.task.abort();
+                while let Ok(call) = run.calls.try_recv() {
+                    self.emit(Event::CompactionCall(Box::new(call))).await;
+                }
                 self.emit(Event::Compacting(false)).await;
             }
             Phase::Sampling(run) => {

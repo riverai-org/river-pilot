@@ -330,12 +330,20 @@ certificate are refused.
   the socket reader free to handle heartbeats. On reconnect, the phone applies
   frames the old socket already accepted before loading fresh snapshots. This
   also happens when an incoming burst fills the receive buffer.
-- **Back from the background.** Android may freeze the app or cut its socket
-  with no close frame. After more than 5 seconds away the app replaces the
-  socket and loads every desktop again, without waiting for a missing pong.
-  If there is no socket, it starts a new connection attempt in place of one
-  left from the background, and the next retry follows after 0.5 seconds: the
-  failures of the background attempts do not lengthen it.
+- **Multiple paired computers.** The app can pair directly with multiple
+  computers (**Settings → Computers → Add a computer**) and keeps all paired
+  computers connected simultaneously in the foreground, multiplexing them into
+  **Threads**, **Needs you**, **Pull Requests**, and **Search**. Forgetting a
+  computer removes only that pairing and its cached previews.
+- **Back from the background.** Android may freeze the app or block background
+  sockets via its `APP_BACKGROUND` firewall. After 15 seconds in the background
+  (unless a pairing confirmation is awaiting Allow), the app pauses settled
+  connections and releases idle Iroh endpoints. Returning to the foreground
+  resumes all paired computers; after more than 5 seconds away the app replaces
+  stale sockets and loads every desktop again, without waiting for a missing
+  pong. If there is no socket, it starts a new connection attempt in place of
+  one left from the background, and the next retry follows after 0.5 seconds:
+  the failures of the background attempts do not lengthen it.
 - **A thread says whether it is current.** A line above the message field reads
   "Connecting to River Pilot…", "Offline, retrying: …" with the reason,
   "Waiting for … to connect" or "Checking for new messages…", with a progress

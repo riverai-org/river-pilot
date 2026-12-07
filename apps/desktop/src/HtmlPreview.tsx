@@ -146,6 +146,7 @@ export function HtmlPreview({
   host,
   openDocument,
   quoteTarget,
+  allowScripts = true,
   pageReplies = false,
   pageStateEnabled = true,
   toolbar,
@@ -163,6 +164,12 @@ export function HtmlPreview({
   openDocument?(path: string): void;
   /** Where text selected in the page quotes to; absent with no chat to quote in. */
   quoteTarget?: QuoteTarget;
+  /**
+   * Whether the preview's response CSP permits inline scripts and workspace
+   * images. Interactive HTML files default to `true`; rich HTML briefs pass
+   * `false` for scriptless `default-src 'none'` isolation.
+   */
+  allowScripts?: boolean;
   /** Opt-in (`config.pageReplies`) enabling `river-pilot.reply` / `river-pilot.open` page messages. */
   pageReplies?: boolean;
   /**
@@ -266,11 +273,12 @@ export function HtmlPreview({
 
   useLayoutEffect(() => {
     let cancelled = false;
-    const args = fileArgs(dir ?? '', host === null ? null : { host });
+    const args = allowScripts ? fileArgs(dir ?? '', host === null ? null : { host }) : null;
     void invoke<PreviewOpen>('page_preview_open', {
       html,
-      cwd: args.cwd || null,
-      host: args.host ?? null,
+      cwd: args?.cwd || null,
+      host: args?.host ?? null,
+      ...(allowScripts ? {} : { allowScripts: false }),
     }).then(
       (opened) => {
         if (cancelled) {
@@ -316,6 +324,7 @@ export function HtmlPreview({
     dir,
     host,
     name,
+    allowScripts,
     documentPath,
     canonicalStatePath,
     nextSessionVerified,

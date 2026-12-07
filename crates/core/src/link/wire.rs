@@ -443,6 +443,12 @@ pub const PAGE_REPLY: &str = "page_reply";
 /// preview view state by `Document.path`.
 pub const CANONICAL_DOCUMENT_PATHS: &str = "canonical_document_paths";
 
+/// A daemon capability: `create_brief`, `update_brief`, and `update_note` split
+/// self-contained HTML briefs into `html` plus a readable Markdown fallback in
+/// `text`, so clients may safely submit HTML brief edits without overwriting
+/// older readers' Markdown fallback.
+pub const RICH_HTML_BRIEFS: &str = "rich_html_briefs";
+
 /// A daemon capability: it says where each message a window sent stands.
 /// A message the user takes off a thread's queue is named in the `queue`
 /// event's `canceled` (and its `requests` row's outcome is `canceled`),

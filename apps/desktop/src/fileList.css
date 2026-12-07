@@ -50,12 +50,25 @@
   text-overflow: ellipsis;
   overflow: hidden;
 }
-.file-list-table th {
-  position: relative;
+.file-list-table thead tr {
   height: 26px;
+}
+.file-list-table thead :is(th, td) {
+  position: relative;
+  box-sizing: border-box;
+  height: 26px;
+  vertical-align: middle;
   border-block: 1px solid var(--border);
   color: var(--muted);
   background: var(--surface);
+}
+.file-list-table thead tr.file-list-bulk-active > :is(th, td) {
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+.file-list-table thead .file-list-bulk-header {
+  padding: 0 6px;
+  color: var(--text);
+  font-weight: 400;
 }
 .file-list-resize {
   position: absolute;
@@ -83,7 +96,7 @@
 .file-list-resize:hover::after {
   background: var(--accent);
 }
-.file-list-table th button {
+.file-list-table th:not(.file-list-bulk-header) > button {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -96,7 +109,7 @@
   font-size: 11px;
   font-weight: 550;
 }
-.file-list-table th button > span {
+.file-list-table th:not(.file-list-bulk-header) > button > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

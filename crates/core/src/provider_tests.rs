@@ -276,6 +276,138 @@ fn progress_keepalive_owners_reach_only_matching_owners_and_never_saved_config()
     );
 }
 
+/// A preset's `preserveToolChoiceOnCompactionOwners` reaches only matching
+/// owners (or providers restricted solely to those owners), applies to
+/// providers saved before this build, and never appears in saved provider
+/// configuration so rollbacks to older builds keep loading cleanly.
+#[test]
+fn preserve_tool_choice_on_compaction_owners_reach_only_matching_owners_and_never_saved_config() {
+    let preserving_presets: Vec<&Preset> = presets()
+        .iter()
+        .filter(|preset| !preset.preserve_tool_choice_on_compaction_owners.is_empty())
+        .collect();
+    assert!(
+        !preserving_presets.is_empty(),
+        "expected at least one preset with preserveToolChoiceOnCompactionOwners"
+    );
+    for entry in preserving_presets {
+        let provider = entry
+            .providers
+            .iter()
+            .find(|provider| provider.api == Api::Responses)
+            .expect(
+                "preset with preserveToolChoiceOnCompactionOwners should have a Responses provider",
+            );
+        for owner in &entry.preserve_tool_choice_on_compaction_owners {
+            let dialect = provider.dialect_for("moonshotai/Kimi-K3.1-Pro", Some(owner));
+            assert!(
+                dialect.preserve_tool_choice_on_compaction,
+                "{}: owner {owner} should enable preserve_tool_choice_on_compaction",
+                entry.id
+            );
+            assert!(
+                dialect.inline_developer_as_user,
+                "{}: owner {owner} should enable inline_developer_as_user",
+                entry.id
+            );
+        }
+        for other in [
+            None,
+            Some("openai"),
+            Some("meta"),
+            Some("anthropic"),
+            Some("gemini"),
+        ] {
+            let dialect = provider.dialect_for("m", other);
+            assert!(
+                !dialect.preserve_tool_choice_on_compaction,
+                "{}: owner {other:?} must not enable preserve_tool_choice_on_compaction",
+                entry.id
+            );
+            assert!(
+                !dialect.inline_developer_as_user,
+                "{}: owner {other:?} must not enable inline_developer_as_user",
+                entry.id
+            );
+        }
+        let saved = toml::to_string(provider).unwrap();
+        assert!(!saved.contains("preserveToolChoice"), "{saved}");
+        assert!(!saved.contains("inlineDeveloperAsUser"), "{saved}");
+        let sent = serde_json::to_string(provider).unwrap();
+        assert!(!sent.contains("preserveToolChoice"), "{sent}");
+        assert!(!sent.contains("inlineDeveloperAsUser"), "{sent}");
+        // A provider saved by an older build without the flag still receives it on upgrade.
+        let older: Provider = serde_json::from_value(serde_json::json!({
+            "id": provider.id,
+            "preset": entry.id,
+            "api": "responses",
+            "baseUrl": provider.base_url,
+            "credential": "none",
+        }))
+        .unwrap();
+        assert!(
+            older.needs_preset_owner_lookup(),
+            "{}: Responses provider with preset owner-scoped flags must look up model owner even with empty owner_dialects",
+            entry.id
+        );
+        for non_responses in entry
+            .providers
+            .iter()
+            .filter(|p| !matches!(p.api, Api::Responses | Api::Chat))
+        {
+            assert!(
+                !non_responses.needs_preset_owner_lookup(),
+                "{}: non-Responses/Chat provider {} must not trigger preset owner listing",
+                entry.id,
+                non_responses.id
+            );
+        }
+        for owner in &entry.preserve_tool_choice_on_compaction_owners {
+            let dialect = older.dialect_for("moonshotai/Kimi-K3.1-Pro", Some(owner));
+            assert!(
+                dialect.preserve_tool_choice_on_compaction,
+                "{}: upgraded saved provider should preserve tool choice for {owner}",
+                entry.id
+            );
+            assert!(
+                dialect.inline_developer_as_user,
+                "{}: upgraded saved provider should map inline developer messages for {owner}",
+                entry.id
+            );
+        }
+    }
+    for non_preserving in [
+        "openai",
+        "anthropic",
+        "google",
+        "meta",
+        "groq",
+        "openrouter",
+    ] {
+        let dialect = copy(non_preserving).dialect_for("m", None);
+        assert!(
+            !dialect.preserve_tool_choice_on_compaction,
+            "{non_preserving} must not preserve tool_choice on compaction"
+        );
+        assert!(
+            !dialect.inline_developer_as_user,
+            "{non_preserving} must not remap developer role"
+        );
+    }
+    assert!(
+        serde_json::from_value::<Dialect>(serde_json::json!({
+            "preserveToolChoiceOnCompaction": true
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<Dialect>(serde_json::json!({
+            "inlineDeveloperAsUser": true
+        }))
+        .is_err()
+    );
+}
+
 /// The thinking levels Google's thinking guide lists for each Gemini model
 /// (https://ai.google.dev/gemini-api/docs/thinking): Neon and Hydrogen think
 /// at `xhigh` too, the rest at most at `high`, and none above `xhigh`.

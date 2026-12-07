@@ -6,6 +6,8 @@ import {
   COMMAND_FOR_MS,
   commandOf,
   hideClosing,
+  hideDismissedAlerts,
+  pruneDismissedAlerts,
   type Intent,
   isRepeated,
   isLocalAction,
@@ -993,5 +995,93 @@ describe('a close', () => {
       thread: thread('a'),
     });
     expect(hideClosing(created, new Set(['a'])).threads.map((t) => t.id)).toEqual(['b']);
+  });
+});
+
+describe('confirmed alert dismissals', () => {
+  it('hides confirmed dismissed alerts across stale snapshots and prunes cleanly once rows catch up', () => {
+    const first: Item = {
+      id: 'sys-1',
+      seq: 3,
+      threadId: 'a',
+      kind: 'system',
+      state: 'complete',
+      text: 'First alert',
+    };
+    const second: Item = {
+      id: 'sys-2',
+      seq: 4,
+      threadId: 'a',
+      kind: 'system',
+      state: 'complete',
+      text: 'Second alert',
+    };
+    const dismissed = new Map<string, boolean>([['a\0sys-1', true]]);
+
+    // Stale showRows arrives before replication delivers the resolved row: alert stays hidden.
+    const stale = { ...snapshot([patched('a')], [first, second]), alerts: { a: 2 } };
+    pruneDismissedAlerts(dismissed, stale.items);
+    expect(dismissed.has('a\0sys-1')).toBe(true);
+    const hidden = hideDismissedAlerts(stale, new Set(dismissed.keys()));
+    expect(hidden.items.map((item) => item.id)).toEqual(['sys-2']);
+    expect(hidden.alerts).toEqual({ a: 1 });
+
+    // Once the resolved row arrives and `first` leaves open items, the key is pruned cleanly.
+    const caughtUp = { ...snapshot([patched('a')], [second]), alerts: { a: 1 } };
+    pruneDismissedAlerts(dismissed, caughtUp.items, [{ ...first, state: 'resolved' }]);
+    expect(dismissed.size).toBe(0);
+    expect(hideDismissedAlerts(caughtUp, new Set(dismissed.keys()))).toBe(caughtUp);
+
+    // Confirm arriving before the alert's creation row stays held until creation + resolution arrive.
+    const early = new Map<string, boolean>([['a\0sys-2', false]]);
+    pruneDismissedAlerts(early, []);
+    expect(early.get('a\0sys-2')).toBe(false);
+    pruneDismissedAlerts(early, [second]);
+    expect(early.get('a\0sys-2')).toBe(true);
+    expect(hideDismissedAlerts(caughtUp, new Set(early.keys())).alerts).toEqual({});
+    pruneDismissedAlerts(early, []);
+    expect(early.size).toBe(0);
+
+    // A full bootstrap reset clears any confirmed key whose alert is absent from the fresh snapshot.
+    const onReset = new Map<string, boolean>([['a\0sys-2', false]]);
+    pruneDismissedAlerts(onReset, [], [], true);
+    expect(onReset.size).toBe(0);
+  });
+
+  it('does not double-decrement alerts when a resolved peer event arrives before the dismiss RPC confirms', () => {
+    const first: Item = {
+      id: 'sys-1',
+      seq: 3,
+      threadId: 'p',
+      kind: 'system',
+      state: 'complete',
+      text: 'First peer alert',
+    };
+    const second: Item = {
+      id: 'sys-2',
+      seq: 4,
+      threadId: 'p',
+      kind: 'system',
+      state: 'complete',
+      text: 'Second peer alert',
+    };
+    const initial = { ...snapshot([patched('p')], [first, second]), alerts: { p: 2 } };
+    const afterEvent = applyMetadataEvent(initial, {
+      kind: 'item',
+      threadId: 'p',
+      item: { ...first, state: 'resolved' },
+    });
+    expect(afterEvent.alerts).toEqual({ p: 1 });
+    expect(afterEvent.items.find((item) => item.id === 'sys-1')?.state).toBe('resolved');
+
+    // Confirming the RPC after the event arrived must be a no-op and keep `p: 1` for `sys-2`.
+    const afterConfirm = applyIntent(afterEvent, {
+      action: 'dismiss_alert',
+      id: 'p',
+      item: 'sys-1',
+    });
+    expect(afterConfirm).toBe(afterEvent);
+    expect(afterConfirm.alerts).toEqual({ p: 1 });
+    expect(hideDismissedAlerts(afterEvent, new Set(['p\0sys-1']))).toBe(afterEvent);
   });
 });

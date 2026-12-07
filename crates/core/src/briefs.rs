@@ -26,12 +26,1106 @@ use crate::{
     store::{Store, rows},
 };
 
+/// Content format of a brief body, detected deterministically from its text so
+/// rendering follows actual content across hosts and setting changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BriefFormat {
+    Markdown,
+    Html,
+}
+
+/// Top-level HTML block elements accepted immediately after a leading `<style>`
+/// block when classifying a fragment-style self-contained HTML brief.
+const HTML_ROOT_AFTER_STYLE: [&str; 10] = [
+    "main", "article", "section", "div", "header", "body", "svg", "figure", "table", "h1",
+];
+
+/// Classifies a brief body as self-contained HTML or Markdown without
+/// misclassifying Markdown that contains inline HTML tags or fenced code blocks.
+pub fn detect_brief_format(text: &str) -> BriefFormat {
+    if is_html_brief(text) {
+        BriefFormat::Html
+    } else {
+        BriefFormat::Markdown
+    }
+}
+
+/// Returns `true` when `text` is a self-contained HTML document (starting, after
+/// optional UTF-8 BOM, whitespace, and HTML comments, with `<!DOCTYPE html>`,
+/// `<html...>`, `<head...>`, `<body...>`, or `<style>...</style>` followed
+/// directly by a top-level HTML container tag).
+pub fn is_html_brief(text: &str) -> bool {
+    let rest = skip_leading_ws_and_comments(text.strip_prefix('\u{FEFF}').unwrap_or(text));
+    if starts_with_doctype_html(rest)
+        || starts_with_open_tag(rest, "html")
+        || starts_with_open_tag(rest, "head")
+        || starts_with_open_tag(rest, "body")
+    {
+        return true;
+    }
+    if let Some(after_open) = strip_open_tag(rest, "style")
+        && let Some(after_style) = skip_until_close_tag(after_open, "style")
+    {
+        let next = skip_leading_ws_and_comments(after_style);
+        return HTML_ROOT_AFTER_STYLE
+            .iter()
+            .any(|tag| starts_with_open_tag(next, tag));
+    }
+    false
+}
+
+/// Splits a brief body into `(markdown_text, optional_html)`, rejecting
+/// oversized bodies before running the HTML-to-Markdown converter.
+///
+/// For self-contained HTML briefs, `optional_html` holds the full HTML document
+/// while `markdown_text` holds a readable Markdown fallback with preserved
+/// headings, structure, SVG labels, and clickable `[label](href)` citations so
+/// older desktop builds, rolled-back versions, mobile apps, `.md` exports, and
+/// Windows fallback readers never see raw escaped HTML markup.
+pub(crate) fn split_brief_body(
+    raw: &str,
+    title: &str,
+    summary: &str,
+) -> Result<(String, Option<String>)> {
+    if raw.len() > 2 * 1024 * 1024 {
+        bail!("Artifact exceeds the 2 MiB limit");
+    }
+    if is_html_brief(raw) {
+        Ok((
+            brief_html_to_markdown(raw, title, summary),
+            Some(raw.to_owned()),
+        ))
+    } else {
+        Ok((raw.to_owned(), None))
+    }
+}
+
+struct TableCell {
+    text: String,
+    colspan: usize,
+    /// `0` means HTML5 "span all remaining rows in the current row group".
+    rowspan: usize,
+}
+
+struct TableRow {
+    group: usize,
+    cells: Vec<TableCell>,
+}
+
+const MAX_TABLE_COLS: usize = 64;
+const MAX_TABLE_GRID_CELLS: usize = 20_000;
+
+/// Derives a readable Markdown fallback from a self-contained HTML brief,
+/// preserving headings, paragraphs, list items, tables, `<details>` summaries,
+/// SVG text labels, and clickable `[label](href)` citations.
+pub fn brief_html_to_markdown(html: &str, title: &str, summary: &str) -> String {
+    let mut out = String::new();
+    let mut skip_depth: usize = 0;
+    let mut skip_tag = String::new();
+    let mut in_pre = false;
+    let mut pre_buf = String::new();
+    let mut in_code = false;
+    let mut in_svg = false;
+    let mut in_svg_defs = false;
+    let mut active_link: Option<(String, String)> = None;
+    let mut table_rows: Vec<TableRow> = Vec::new();
+    let mut table_row_cells: Vec<TableCell> = Vec::new();
+    let mut table_group: usize = 0;
+    let mut in_table_row = false;
+    let mut in_table_cell = false;
+    let mut cell_colspan: usize = 1;
+    let mut cell_rowspan: usize = 1;
+    let mut cell_buf = String::new();
+
+    let mut i = 0;
+    let bytes = html.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // HTML comment `<!-- ... -->`
+            if html[i..].starts_with("<!--") {
+                if let Some(end) = html[i + 4..].find("-->") {
+                    i += 4 + end + 3;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            // Doctype / declaration `<!...>`
+            if html[i..].starts_with("<!") || html[i..].starts_with("<?") {
+                if let Some(end) = find_tag_end(&html[i..]) {
+                    i += end + 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            let Some(end_rel) = find_tag_end(&html[i..]) else {
+                break;
+            };
+            let raw_tag = &html[i + 1..i + end_rel];
+            i += end_rel + 1;
+
+            let trimmed = raw_tag.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let is_closing = trimmed.starts_with('/');
+            let self_closing = trimmed.ends_with('/');
+            let body = trimmed.trim_start_matches('/').trim_end_matches('/').trim();
+            let name_end = body
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(body.len());
+            let tag = body[..name_end].to_ascii_lowercase();
+            let attrs = &body[name_end..];
+
+            // HTML raw-text/RCDATA elements (`<style>`, `<script>`, `<noscript>`,
+            // `<noframes>`, and document `<title>` outside `<svg>`) can contain
+            // arbitrary `<` and quote characters (for example CSS `content: '<'`);
+            // fast-forward directly to the matching close tag. Document `<head>`
+            // itself is not skipped because all other valid `<head>` children
+            // (`<meta>`, `<link>`, `<base>`) are void elements and HTML5 allows
+            // omitting `</head>` before body elements.
+            if !is_closing
+                && !self_closing
+                && (matches!(tag.as_str(), "style" | "script" | "noscript" | "noframes")
+                    || (tag == "title" && !in_svg))
+            {
+                if let Some(after) = skip_until_close_tag(&html[i..], &tag) {
+                    i = bytes.len() - after.len();
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            if skip_depth > 0 {
+                if tag == skip_tag {
+                    if is_closing {
+                        skip_depth -= 1;
+                    } else if !self_closing {
+                        skip_depth += 1;
+                    }
+                }
+                continue;
+            }
+
+            if !is_closing && tag == "template" {
+                if !self_closing {
+                    skip_depth = 1;
+                    skip_tag = tag;
+                }
+                continue;
+            }
+
+            if in_pre {
+                if tag == "pre" && is_closing {
+                    in_pre = false;
+                    if in_table_cell {
+                        push_text_target(&mut out, &mut cell_buf, &mut active_link, true, &pre_buf);
+                        pre_buf.clear();
+                    } else {
+                        flush_pre_block(&mut out, &mut pre_buf);
+                    }
+                } else if tag == "br" {
+                    pre_buf.push('\n');
+                }
+                continue;
+            }
+
+            if tag == "svg" {
+                if is_closing {
+                    in_svg = false;
+                    in_svg_defs = false;
+                    ensure_blank_line(&mut out);
+                } else if !self_closing {
+                    in_svg = true;
+                    ensure_blank_line(&mut out);
+                }
+                continue;
+            }
+            if in_svg {
+                if tag == "defs" {
+                    in_svg_defs = !is_closing && !self_closing;
+                    continue;
+                }
+                if is_closing && matches!(tag.as_str(), "text" | "title") {
+                    push_text_target(
+                        &mut out,
+                        &mut cell_buf,
+                        &mut active_link,
+                        in_table_cell,
+                        "\n",
+                    );
+                }
+                continue;
+            }
+
+            match tag.as_str() {
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                    if in_table_cell {
+                        push_text_target(&mut out, &mut cell_buf, &mut active_link, true, " ");
+                    } else {
+                        let level = (tag.as_bytes()[1] - b'0') as usize;
+                        if is_closing {
+                            ensure_blank_line(&mut out);
+                        } else {
+                            ensure_blank_line(&mut out);
+                            for _ in 0..level {
+                                out.push('#');
+                            }
+                            out.push(' ');
+                        }
+                    }
+                }
+                "p" | "div" | "section" | "article" | "main" | "header" | "footer" | "details"
+                | "ul" | "ol" | "dl" | "dt" | "dd" | "figure" | "figcaption" => {
+                    if in_table_cell {
+                        push_text_target(&mut out, &mut cell_buf, &mut active_link, true, " ");
+                    } else {
+                        ensure_blank_line(&mut out);
+                    }
+                }
+                "blockquote" => {
+                    if in_table_cell {
+                        push_text_target(&mut out, &mut cell_buf, &mut active_link, true, " ");
+                    } else if is_closing {
+                        ensure_blank_line(&mut out);
+                    } else {
+                        ensure_blank_line(&mut out);
+                        out.push_str("> ");
+                    }
+                }
+                "summary" => {
+                    if in_table_cell {
+                        push_text_target(&mut out, &mut cell_buf, &mut active_link, true, " ");
+                    } else if is_closing {
+                        out.push_str("**");
+                        ensure_blank_line(&mut out);
+                    } else {
+                        ensure_blank_line(&mut out);
+                        out.push_str("**");
+                    }
+                }
+                "li" => {
+                    if in_table_cell {
+                        push_text_target(&mut out, &mut cell_buf, &mut active_link, true, " ");
+                    } else if is_closing {
+                        if !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                    } else {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str("- ");
+                    }
+                }
+                "br" => {
+                    push_text_target(
+                        &mut out,
+                        &mut cell_buf,
+                        &mut active_link,
+                        in_table_cell,
+                        if in_table_cell { " " } else { "\n" },
+                    );
+                }
+                "hr" => {
+                    ensure_blank_line(&mut out);
+                    out.push_str("---\n\n");
+                }
+                "pre" => {
+                    if !is_closing {
+                        in_pre = true;
+                        pre_buf.clear();
+                    }
+                }
+                "code" if !in_pre => {
+                    in_code = !is_closing;
+                    push_text_target(
+                        &mut out,
+                        &mut cell_buf,
+                        &mut active_link,
+                        in_table_cell,
+                        "`",
+                    );
+                }
+                "table" => {
+                    flush_table(
+                        &mut out,
+                        &mut table_rows,
+                        &mut table_row_cells,
+                        table_group,
+                        &mut in_table_row,
+                        &mut cell_buf,
+                        &mut active_link,
+                        &mut in_table_cell,
+                        &mut cell_colspan,
+                        &mut cell_rowspan,
+                    );
+                    table_group = 0;
+                    ensure_blank_line(&mut out);
+                }
+                "thead" | "tbody" | "tfoot" => {
+                    flush_table_row(
+                        &mut out,
+                        &mut table_rows,
+                        &mut table_row_cells,
+                        table_group,
+                        &mut in_table_row,
+                        &mut cell_buf,
+                        &mut active_link,
+                        &mut in_table_cell,
+                        &mut cell_colspan,
+                        &mut cell_rowspan,
+                    );
+                    table_group = table_group.saturating_add(1);
+                }
+                "tr" => {
+                    flush_table_row(
+                        &mut out,
+                        &mut table_rows,
+                        &mut table_row_cells,
+                        table_group,
+                        &mut in_table_row,
+                        &mut cell_buf,
+                        &mut active_link,
+                        &mut in_table_cell,
+                        &mut cell_colspan,
+                        &mut cell_rowspan,
+                    );
+                    if !is_closing {
+                        in_table_row = true;
+                    }
+                }
+                "th" | "td" => {
+                    flush_table_cell(
+                        &mut out,
+                        &mut table_row_cells,
+                        &mut cell_buf,
+                        &mut active_link,
+                        &mut in_table_cell,
+                        &mut cell_colspan,
+                        &mut cell_rowspan,
+                    );
+                    if !is_closing {
+                        in_table_cell = true;
+                        cell_colspan = extract_attr(attrs, "colspan")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .map_or(1, |n| n.clamp(1, MAX_TABLE_COLS));
+                        cell_rowspan = extract_attr(attrs, "rowspan")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .map_or(1, |n| if n == 0 { 0 } else { n.min(65_534) });
+                    }
+                }
+                "a" => {
+                    flush_active_link(&mut out, &mut cell_buf, &mut active_link, in_table_cell);
+                    if !is_closing && !self_closing {
+                        let href = extract_attr(attrs, "href")
+                            .map(|v| decode_html_entities(&v))
+                            .unwrap_or_default();
+                        active_link = Some((href.trim().to_owned(), String::new()));
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // Plain text segment until next `<`.
+        let next_tag = html[i..].find('<').map_or(bytes.len(), |pos| i + pos);
+        if skip_depth == 0 && !in_svg_defs {
+            let decoded = decode_html_entities(&html[i..next_tag]);
+            if in_pre {
+                pre_buf.push_str(&decoded);
+            } else {
+                let piece = if in_code {
+                    decoded
+                } else {
+                    collapse_inline_ws(&decoded)
+                };
+                if !piece.is_empty() {
+                    push_text_target(
+                        &mut out,
+                        &mut cell_buf,
+                        &mut active_link,
+                        in_table_cell,
+                        &piece,
+                    );
+                }
+            }
+        }
+        i = next_tag;
+    }
+
+    flush_table(
+        &mut out,
+        &mut table_rows,
+        &mut table_row_cells,
+        table_group,
+        &mut in_table_row,
+        &mut cell_buf,
+        &mut active_link,
+        &mut in_table_cell,
+        &mut cell_colspan,
+        &mut cell_rowspan,
+    );
+    flush_active_link(&mut out, &mut cell_buf, &mut active_link, false);
+    if in_pre {
+        flush_pre_block(&mut out, &mut pre_buf);
+    }
+
+    let cleaned = normalize_markdown(&out);
+    if cleaned.is_empty() {
+        let mut fallback = String::new();
+        if !title.trim().is_empty() {
+            fallback.push_str("# ");
+            fallback.push_str(title.trim());
+        }
+        if !summary.trim().is_empty() {
+            if !fallback.is_empty() {
+                fallback.push_str("\n\n");
+            }
+            fallback.push_str(summary.trim());
+        }
+        fallback
+    } else {
+        cleaned
+    }
+}
+
+fn flush_active_link(
+    out: &mut String,
+    cell_buf: &mut String,
+    active_link: &mut Option<(String, String)>,
+    in_table_cell: bool,
+) {
+    if let Some((href, label)) = active_link.take() {
+        let label = collapse_ws(&label);
+        let rendered = if label.is_empty() {
+            String::new()
+        } else if is_safe_markdown_href(&href) {
+            format!("[{}]({})", escape_md_label(&label), escape_md_href(&href))
+        } else {
+            label
+        };
+        push_text_target(out, cell_buf, &mut None, in_table_cell, &rendered);
+    }
+}
+
+fn flush_table_cell(
+    out: &mut String,
+    table_row_cells: &mut Vec<TableCell>,
+    cell_buf: &mut String,
+    active_link: &mut Option<(String, String)>,
+    in_table_cell: &mut bool,
+    cell_colspan: &mut usize,
+    cell_rowspan: &mut usize,
+) {
+    if *in_table_cell {
+        flush_active_link(out, cell_buf, active_link, true);
+        table_row_cells.push(TableCell {
+            text: normalize_cell(cell_buf),
+            colspan: *cell_colspan,
+            rowspan: *cell_rowspan,
+        });
+        cell_buf.clear();
+        *in_table_cell = false;
+        *cell_colspan = 1;
+        *cell_rowspan = 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_table_row(
+    out: &mut String,
+    table_rows: &mut Vec<TableRow>,
+    table_row_cells: &mut Vec<TableCell>,
+    table_group: usize,
+    in_table_row: &mut bool,
+    cell_buf: &mut String,
+    active_link: &mut Option<(String, String)>,
+    in_table_cell: &mut bool,
+    cell_colspan: &mut usize,
+    cell_rowspan: &mut usize,
+) {
+    flush_table_cell(
+        out,
+        table_row_cells,
+        cell_buf,
+        active_link,
+        in_table_cell,
+        cell_colspan,
+        cell_rowspan,
+    );
+    if !table_row_cells.is_empty() || *in_table_row {
+        table_rows.push(TableRow {
+            group: table_group,
+            cells: std::mem::take(table_row_cells),
+        });
+    }
+    *in_table_row = false;
+}
+
+fn span_for_rowspan(rowspan: usize) -> usize {
+    if rowspan == 0 {
+        usize::MAX
+    } else {
+        rowspan.saturating_sub(1)
+    }
+}
+
+fn consume_span(span: &mut usize) {
+    if *span > 0 && *span != usize::MAX {
+        *span -= 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_table(
+    out: &mut String,
+    table_rows: &mut Vec<TableRow>,
+    table_row_cells: &mut Vec<TableCell>,
+    table_group: usize,
+    in_table_row: &mut bool,
+    cell_buf: &mut String,
+    active_link: &mut Option<(String, String)>,
+    in_table_cell: &mut bool,
+    cell_colspan: &mut usize,
+    cell_rowspan: &mut usize,
+) {
+    flush_table_row(
+        out,
+        table_rows,
+        table_row_cells,
+        table_group,
+        in_table_row,
+        cell_buf,
+        active_link,
+        in_table_cell,
+        cell_colspan,
+        cell_rowspan,
+    );
+    if table_rows.is_empty() {
+        return;
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+
+    // Measure logical grid dimensions (honoring `colspan`, `rowspan`,
+    // `rowspan="0"`, empty `<tr></tr>` rows, and row-group boundaries) before
+    // allocating an expanded GFM grid so adversarial wide/tall tables cannot
+    // exhaust memory while holding the store lock.
+    let mut measure_spans: Vec<usize> = Vec::new();
+    let mut prev_group: Option<usize> = None;
+    let mut max_cols: usize = 0;
+    let mut within_budget = true;
+    for row in table_rows.iter() {
+        if prev_group != Some(row.group) {
+            measure_spans.clear();
+            prev_group = Some(row.group);
+        }
+        let mut col: usize = 0;
+        for cell in &row.cells {
+            while col < measure_spans.len() && measure_spans[col] > 0 {
+                consume_span(&mut measure_spans[col]);
+                col += 1;
+            }
+            let end = col.saturating_add(cell.colspan);
+            if end > MAX_TABLE_COLS {
+                within_budget = false;
+                break;
+            }
+            if measure_spans.len() < end {
+                measure_spans.resize(end, 0);
+            }
+            let next_span = span_for_rowspan(cell.rowspan);
+            for span in &mut measure_spans[col..end] {
+                *span = (*span).max(next_span);
+            }
+            col = end;
+        }
+        if !within_budget {
+            break;
+        }
+        while col < measure_spans.len() {
+            consume_span(&mut measure_spans[col]);
+            col += 1;
+        }
+        max_cols = max_cols.max(measure_spans.len());
+        if table_rows.len().saturating_mul(max_cols) > MAX_TABLE_GRID_CELLS {
+            within_budget = false;
+            break;
+        }
+    }
+
+    if !within_budget || max_cols == 0 {
+        // Bounded O(n) fallback preserving every cell without quadratic grid expansion.
+        for row in table_rows.drain(..) {
+            let values: Vec<&str> = row
+                .cells
+                .iter()
+                .map(|c| c.text.as_str())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if !values.is_empty() {
+                out.push_str("- ");
+                out.push_str(&values.join(" · "));
+                out.push('\n');
+            }
+        }
+        return;
+    }
+
+    let mut active_spans: Vec<usize> = vec![0; max_cols];
+    let mut active_group: Option<usize> = None;
+    let mut header_emitted = false;
+    for row in table_rows.drain(..) {
+        if active_group != Some(row.group) {
+            active_spans.fill(0);
+            active_group = Some(row.group);
+        }
+        let is_empty_row = row.cells.is_empty();
+        let mut grid_row: Vec<String> = vec![String::new(); max_cols];
+        let mut col: usize = 0;
+        for cell in row.cells {
+            while col < max_cols && active_spans[col] > 0 {
+                consume_span(&mut active_spans[col]);
+                col += 1;
+            }
+            if col >= max_cols {
+                break;
+            }
+            grid_row[col] = cell.text;
+            let end = col.saturating_add(cell.colspan).min(max_cols);
+            let next_span = span_for_rowspan(cell.rowspan);
+            for span in &mut active_spans[col..end] {
+                *span = (*span).max(next_span);
+            }
+            col = end;
+        }
+        while col < max_cols {
+            consume_span(&mut active_spans[col]);
+            col += 1;
+        }
+        if is_empty_row {
+            continue;
+        }
+        out.push('|');
+        for cell in &grid_row {
+            out.push(' ');
+            out.push_str(cell);
+            out.push_str(" |");
+        }
+        out.push('\n');
+        if !header_emitted {
+            out.push('|');
+            for _ in 0..max_cols {
+                out.push_str(" --- |");
+            }
+            out.push('\n');
+            header_emitted = true;
+        }
+    }
+}
+
+fn push_text_target(
+    out: &mut String,
+    cell_buf: &mut String,
+    active_link: &mut Option<(String, String)>,
+    in_table_cell: bool,
+    text: &str,
+) {
+    let target = if let Some((_, label)) = active_link.as_mut() {
+        label
+    } else if in_table_cell {
+        cell_buf
+    } else {
+        out
+    };
+    if text == " " {
+        if !target.is_empty() && !target.ends_with([' ', '\n', '\t', '(', '[']) {
+            target.push(' ');
+        }
+        return;
+    }
+    let trimmed = if text.starts_with(' ')
+        && (target.is_empty() || target.ends_with([' ', '\n', '\t', '(', '[']))
+    {
+        &text[1..]
+    } else {
+        text
+    };
+    target.push_str(trimmed);
+}
+
+fn ensure_blank_line(out: &mut String) {
+    if out.is_empty() {
+        return;
+    }
+    let trimmed = out.trim_end_matches([' ', '\t']);
+    if trimmed.len() != out.len() {
+        out.truncate(trimmed.len());
+    }
+    if out.ends_with("\n\n") {
+        return;
+    }
+    if out.ends_with('\n') {
+        out.push('\n');
+    } else {
+        out.push_str("\n\n");
+    }
+}
+
+fn find_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(idx),
+            None => {}
+        }
+    }
+    None
+}
+
+fn extract_attr(attrs: &str, target: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if i == name_start {
+            // Skip stray `/` or `=` tokens so malformed attributes never loop forever.
+            i += 1;
+            continue;
+        }
+        let name = &attrs[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = None;
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                value = Some(attrs[val_start..i].to_owned());
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                let val_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                value = Some(attrs[val_start..i].to_owned());
+            }
+        }
+        if name.eq_ignore_ascii_case(target) {
+            return value;
+        }
+    }
+    None
+}
+
+fn is_safe_markdown_href(href: &str) -> bool {
+    let trimmed = href.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    let normalized: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    !(normalized.starts_with("javascript:")
+        || normalized.starts_with("vbscript:")
+        || normalized.starts_with("data:"))
+}
+
+fn escape_md_label(label: &str) -> String {
+    label.replace('[', "\\[").replace(']', "\\]")
+}
+
+fn escape_md_href(href: &str) -> String {
+    let mut out = String::with_capacity(href.len());
+    for ch in href.trim().chars() {
+        match ch {
+            ' ' => out.push_str("%20"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '<' => out.push_str("%3C"),
+            '>' => out.push_str("%3E"),
+            c if c.is_ascii_whitespace() => out.push_str("%20"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn normalize_cell(cell: &str) -> String {
+    collapse_ws(cell).replace('|', "\\|")
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_ws = true;
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn collapse_inline_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_ws = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn flush_pre_block(out: &mut String, pre_buf: &mut String) {
+    let body = pre_buf.trim_matches(['\n', '\r']);
+    if !body.is_empty() {
+        let mut max_run = 0usize;
+        let mut run = 0usize;
+        for b in body.bytes() {
+            if b == b'`' {
+                run += 1;
+                max_run = max_run.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        let fence = "`".repeat(max_run.max(2) + 1);
+        ensure_blank_line(out);
+        out.push_str(&fence);
+        out.push('\n');
+        out.push_str(body);
+        out.push('\n');
+        out.push_str(&fence);
+        out.push_str("\n\n");
+    }
+    pre_buf.clear();
+}
+
+fn normalize_markdown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut blank_run = 0usize;
+    let mut fence_len: Option<usize> = None;
+    for line in s.lines() {
+        let trimmed = line.trim();
+        let is_pure_fence = trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'`');
+        match fence_len {
+            None if is_pure_fence => {
+                fence_len = Some(trimmed.len());
+                blank_run = 0;
+                out.push_str(trimmed);
+                out.push('\n');
+                continue;
+            }
+            Some(open_len) if is_pure_fence && trimmed.len() >= open_len => {
+                fence_len = None;
+                blank_run = 0;
+                out.push_str(trimmed);
+                out.push('\n');
+                continue;
+            }
+            Some(_) => {
+                out.push_str(line.trim_end_matches('\r'));
+                out.push('\n');
+                continue;
+            }
+            None => {}
+        }
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !out.is_empty() {
+                out.push('\n');
+            }
+        } else {
+            blank_run = 0;
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn decode_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        // Bound the semicolon search to 12 ASCII bytes after `&` so inputs with
+        // many literal `&` characters stay strictly O(n).
+        if let Some(semi) = rest.as_bytes().iter().take(13).position(|&b| b == b';') {
+            let entity = &rest[1..semi];
+            if let Some(decoded) = decode_entity(entity) {
+                out.push_str(&decoded);
+                rest = &rest[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &rest[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity(entity: &str) -> Option<String> {
+    match entity {
+        "amp" => Some("&".to_owned()),
+        "lt" => Some("<".to_owned()),
+        "gt" => Some(">".to_owned()),
+        "quot" => Some("\"".to_owned()),
+        "apos" => Some("'".to_owned()),
+        "nbsp" => Some(" ".to_owned()),
+        "mdash" => Some("—".to_owned()),
+        "ndash" => Some("–".to_owned()),
+        "rarr" => Some("→".to_owned()),
+        "larr" => Some("←".to_owned()),
+        "times" => Some("×".to_owned()),
+        "middot" => Some("·".to_owned()),
+        _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+            u32::from_str_radix(&entity[2..], 16)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+        }
+        _ if entity.starts_with('#') => entity[1..]
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string()),
+        _ => None,
+    }
+}
+
+fn skip_leading_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(after) = s.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return s;
+            };
+            s = &after[end + 3..];
+        } else {
+            return s;
+        }
+    }
+}
+
+fn starts_with_doctype_html(s: &str) -> bool {
+    let Some(rest) = strip_ascii_prefix_ignore_case(s, "<!doctype") else {
+        return false;
+    };
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    if !first.is_ascii_whitespace() {
+        return false;
+    }
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let Some(after_html) = strip_ascii_prefix_ignore_case(rest, "html") else {
+        return false;
+    };
+    let Some(next) = after_html.chars().next() else {
+        return false;
+    };
+    if next != '>' && !next.is_ascii_whitespace() {
+        return false;
+    }
+    after_html.contains('>')
+}
+
+fn starts_with_open_tag(s: &str, tag: &str) -> bool {
+    strip_open_tag(s, tag).is_some()
+}
+
+fn strip_open_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix('<')?;
+    let after_name = strip_ascii_prefix_ignore_case(rest, tag)?;
+    let next = after_name.chars().next()?;
+    if next != '>' && !next.is_ascii_whitespace() {
+        return None;
+    }
+    let end = after_name.find('>')?;
+    Some(&after_name[end + 1..])
+}
+
+fn skip_until_close_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes.get(i + 1) == Some(&b'/')
+            && let Some(after_name) = strip_ascii_prefix_ignore_case(&s[i + 2..], tag)
+        {
+            let trimmed = after_name.trim_start_matches(|c: char| c.is_ascii_whitespace());
+            if let Some(after) = trimmed.strip_prefix('>') {
+                return Some(after);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then_some(&s[prefix.len()..])
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct CreateBrief {
     pub title: String,
     /// One sentence the Briefs list shows under the title.
     pub summary: String,
-    /// The brief's Markdown body.
+    /// The brief's body (Markdown, or self-contained HTML when Rich HTML briefs are enabled).
     pub text: String,
 }
 
@@ -120,14 +1214,16 @@ fn brief_state_summary(id: &str, thread_id: &str, brief: &Value) -> Value {
 impl Store {
     pub fn create_brief(&mut self, owner: &str, input: Value) -> Result<Value> {
         let input: CreateBrief = serde_json::from_value(input).context("Invalid brief")?;
-        self.update_artifact(
-            owner,
-            &json!({
-                "kind": "brief", "revision": 0, "title": input.title,
-                "summary": input.summary, "text": input.text,
-                "unread": true, "archived": false,
-            }),
-        )
+        let (text, html) = split_brief_body(&input.text, &input.title, &input.summary)?;
+        let mut body = json!({
+            "kind": "brief", "revision": 0, "title": input.title,
+            "summary": input.summary, "text": text,
+            "unread": true, "archived": false,
+        });
+        if let Some(html) = html {
+            body["html"] = json!(html);
+        }
+        self.update_artifact(owner, &body)
     }
 
     pub fn update_brief(&mut self, owner: &str, input: Value) -> Result<Value> {
@@ -142,21 +1238,40 @@ impl Store {
         if brief["kind"] != "brief" {
             bail!("{} is not a brief", input.id);
         }
+        brief = self.restore_brief_html(brief)?;
         if brief["revision"].as_u64() != Some(input.revision) {
             bail!("This brief changed since you read it. Read the latest revision before saving.");
         }
-        for (field, value) in [
-            ("title", input.title),
-            ("summary", input.summary),
-            ("text", input.text),
-        ] {
-            if let Some(value) = value {
-                brief[field] = json!(value);
+        if let Some(title) = input.title {
+            brief["title"] = json!(title);
+        }
+        if let Some(summary) = input.summary {
+            brief["summary"] = json!(summary);
+        }
+        if let Some(raw_text) = input.text {
+            let had_html = brief
+                .get("html")
+                .or_else(|| brief.get("recoveredHtml"))
+                .and_then(Value::as_str)
+                .is_some_and(|h| !h.is_empty());
+            let title = brief["title"].as_str().unwrap_or("");
+            let summary = brief["summary"].as_str().unwrap_or("");
+            let (text, html) = split_brief_body(&raw_text, title, summary)?;
+            brief["text"] = json!(text);
+            if let Some(html) = html {
+                brief["html"] = Value::String(html);
+                brief["format"] = Value::Null;
+            } else {
+                brief["html"] = Value::Null;
+                if had_html {
+                    brief["format"] = json!("markdown");
+                }
             }
         }
         // A new revision from the agent brings new content to read while keeping archive status.
         brief["unread"] = json!(true);
-        self.update_artifact(owner, &brief)
+        let saved = self.update_artifact(owner, &brief)?;
+        self.restore_brief_html(saved)
     }
 
     /// Updates a brief's read/archived state in place without creating a new

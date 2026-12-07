@@ -149,6 +149,7 @@ async fn streams_thinking_text_and_tool_use_into_items() {
         effort: Some("medium".into()),
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let (tx, mut rx) = mpsc::channel(128);
@@ -245,6 +246,7 @@ async fn verify_live_prompt_cache() {
         effort: Some("low".into()),
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let mut baseline = river_pilot_harness::messages::body(&request).unwrap();
@@ -313,10 +315,11 @@ async fn compaction_summarizes_through_the_model() {
         effort: None,
         thread: Some("thread-1".into()),
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     })
     .unwrap();
-    let river_pilot_harness::compaction::Summarized { call, summary } =
+    let river_pilot_harness::compaction::Summarized { call, summary, .. } =
         river_pilot_harness::compaction::summarize(
             &client,
             river_pilot_harness::compaction::Summarize {
@@ -418,6 +421,7 @@ fn say(text: &str) -> Request {
         effort: None,
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     }
 }

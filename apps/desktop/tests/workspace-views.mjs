@@ -6,7 +6,13 @@ import { $, $$, browser } from '@wdio/globals';
  */
 export async function openView(label) {
   const show = $('button[aria-label="Show right pane"]');
-  if ((await show.isExisting()) && (await show.isEnabled())) await show.click();
+  if ((await show.isExisting()) && (await show.isEnabled())) {
+    await show.click();
+    await $('.document-pane[data-sliding]').waitForExist({
+      reverse: true,
+      timeoutMsg: 'the workspace pane never finished sliding into place',
+    });
+  }
   const row = $(`.workspace-empty button[aria-label="${label}"]`);
   const chooser = $('button[aria-label="Views"]');
   await browser.waitUntil(async () => (await row.isDisplayed()) || (await chooser.isDisplayed()), {

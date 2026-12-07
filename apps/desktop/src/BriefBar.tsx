@@ -99,7 +99,7 @@ export function findWarpCaptain(
 
 export type BriefBarDocument = Pick<
   Artifact | PlanSummary,
-  'id' | 'threadId' | 'title' | 'at' | 'revision' | 'unread' | 'archived'
+  'id' | 'threadId' | 'host' | 'title' | 'at' | 'revision' | 'unread' | 'archived'
 >;
 
 export interface BriefBarProps {

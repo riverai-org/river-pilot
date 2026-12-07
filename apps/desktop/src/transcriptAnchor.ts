@@ -141,16 +141,24 @@ export function captureTranscriptAnchor(viewport: HTMLElement, content: HTMLElem
 }
 
 /**
- * Scrolls the conversation that holds `from` to item `id`, moves focus to it
- * and highlights it briefly: an answer's link to its question and back.
- * Returns false when the item is not rendered, such as on an older page.
+ * Scrolls `scroller` to item `id`, moves focus to it, and highlights it
+ * briefly. Returns false when the item is not rendered, such as on an older
+ * page.
  */
-export function showTranscriptItem(from: Element, id: string): boolean {
-  const scroller = from.closest<HTMLElement>('.messages');
+export function showTranscriptItemIn(scroller: HTMLElement | null, id: string): boolean {
   const row = scroller && transcriptItemElement(scroller, id);
   if (!scroller || !row) return false;
   row.scrollIntoView({ block: 'center' });
   row.focus({ preventScroll: true });
   revealTranscriptItem(scroller, id);
   return true;
+}
+
+/**
+ * Scrolls the conversation that holds `from` to item `id`, moves focus to it
+ * and highlights it briefly: an answer's link to its question and back.
+ * Returns false when the item is not rendered, such as on an older page.
+ */
+export function showTranscriptItem(from: Element, id: string): boolean {
+  return showTranscriptItemIn(from.closest<HTMLElement>('.messages'), id);
 }

@@ -568,6 +568,29 @@ describe('draining', () => {
     expect(dialog()).toBeNull();
   });
 
+  it('hands keyboard focus to Retry when draining fails, and back to Cancel restart on Retry', async () => {
+    const firstDrain = deferred<number>();
+    const retryDrain = deferred<number>();
+    drains = [firstDrain.promise, retryDrain.promise];
+    await act(async () => {
+      const indicator = control()!.querySelector<HTMLButtonElement>('.update-available')!;
+      indicator.focus();
+      indicator.click();
+    });
+    expect(state()).toBe('draining');
+    expect(document.activeElement).toBe(button('Cancel restart'));
+    await act(async () => firstDrain.reject(new Error('disabled in test')));
+    await settle();
+    expect(state()).toBe('restart-failed');
+    expect(document.activeElement).toBe(button('Retry'));
+    // Retrying from keyboard must hand focus to Cancel restart, never Restart now.
+    await act(async () => button('Retry')!.click());
+    expect(state()).toBe('draining');
+    expect(document.activeElement).toBe(button('Cancel restart'));
+    await act(async () => button('Cancel restart')!.click());
+    expect(document.activeElement).toBe(button('Update client'));
+  });
+
   it('Restart now enters saving, awaits the drain, and applies with interrupt while holding the drain', async () => {
     const drain = deferred<number>();
     const saved = deferred<void>();
@@ -684,6 +707,21 @@ describe('waiting', () => {
     expect(released()).toEqual([sequenceId()]);
     expect(flushDrafts).not.toHaveBeenCalled();
     expect(calls('install_update')).toEqual([]);
+  });
+
+  it('hands keyboard focus from Cancel restart to Retry when a turn poll fails', async () => {
+    counts = [new Error('river-pilot-daemon stopped holding new turns; restart again')];
+    vi.useFakeTimers();
+    await act(async () => {
+      const indicator = control()!.querySelector<HTMLButtonElement>('.update-available')!;
+      indicator.focus();
+      indicator.click();
+    });
+    expect(state()).toBe('waiting');
+    expect(document.activeElement).toBe(button('Cancel restart'));
+    await act(async () => vi.advanceTimersByTime(POLL_MS));
+    expect(state()).toBe('restart-failed');
+    expect(document.activeElement).toBe(button('Retry'));
   });
 
   it('a newer staged build leaves the wait; it needs its own click', async () => {

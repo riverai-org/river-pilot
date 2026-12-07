@@ -991,6 +991,7 @@ async fn a_seat_request_names_its_thread_as_session_and_thread_id() {
         effort: None,
         thread: Some("thread-1".into()),
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let (sink, mut events) = mpsc::channel(16);

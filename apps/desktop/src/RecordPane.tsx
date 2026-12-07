@@ -47,7 +47,7 @@ import { MilestoneEditor } from './MilestoneEditor';
 import { ContextMenu } from './ContextMenu';
 import { ActionMenu, below, belowEnd, type MenuAction, type MenuPlace } from './ActionMenu';
 import { DeleteMenuItem } from './DeleteDialog';
-import { DaemonCapabilities, useDismiss } from './hooks';
+import { DaemonCapabilities, OpenBrief, useDismiss } from './hooks';
 import { ownerSupports } from './HostChip';
 import { CANONICAL_DOCUMENT_PATHS_CAPABILITY } from './pageState';
 import { FilePicker } from './FilePicker';
@@ -785,7 +785,13 @@ export function RecordPane({
         ? [tab.briefId]
         : [],
   );
-  const openPlans = usePlans(planIds);
+  const planThreadHints = new Map<string, string>();
+  for (const tab of workspace.tabs) {
+    if (tab.kind === 'plan' && tab.threadId) planThreadHints.set(tab.artifactId, tab.threadId);
+    else if (tab.kind === 'briefs' && tab.briefId && tab.briefThreadId)
+      planThreadHints.set(tab.briefId, tab.briefThreadId);
+  }
+  const openPlans = usePlans(planIds, planThreadHints);
   const knownPlans = planIds.flatMap((id) => openPlans.plan(id).plan ?? []);
   const plansIndex = usePlanIndex(
     visible &&
@@ -1002,10 +1008,7 @@ export function RecordPane({
     planSummary(tab.artifactId)?.kind ??
     tab.artifactKind;
   function title(tab: WorkspaceTab) {
-    if (tab.kind === 'briefs') {
-      if (tab.briefId) return artifactMetadata(tab.briefId)?.title || 'Briefs';
-      return 'Briefs';
-    }
+    if (tab.kind === 'briefs') return 'Briefs';
     if (tab.kind !== 'file' && names[tab.id]) return names[tab.id];
     if ('path' in tab) return tab.path.split('/').pop() ?? tab.path;
     if (tab.kind === 'plan') {
@@ -1019,6 +1022,10 @@ export function RecordPane({
     }
     return views.find((view) => view.kind === tab.kind)!.label;
   }
+  const historyTitle = (tab: WorkspaceTab) =>
+    tab.kind === 'briefs' && tab.briefId
+      ? artifactMetadata(tab.briefId)?.title || 'Briefs'
+      : title(tab);
   /** `quiet` brings a document no one asked for just now in front without showing the pane. */
   const change = (
     update: (state: WorkspaceState) => WorkspaceState,
@@ -1043,7 +1050,7 @@ export function RecordPane({
           destination: undefined,
           statusEvent: document?.kind === 'needs' ? statusEvent : undefined,
         },
-        { replace, quiet, title: document ? title(document) : undefined },
+        { replace, quiet, title: document ? historyTitle(document) : undefined },
       );
   };
   useEffect(() => {
@@ -1112,6 +1119,29 @@ export function RecordPane({
       artifactKind: 'brief',
     });
   };
+  const inheritedOpenBrief = useContext(OpenBrief);
+  const openBriefHandlerRef = useRef((brief: PlanSummary) => {
+    editors.get(latestWorkspace.current.active)?.current?.flushDraft?.();
+    if (inheritedOpenBrief) inheritedOpenBrief(brief);
+    else {
+      reveal();
+      openBriefInNewTab(brief);
+    }
+  });
+  useLayoutEffect(() => {
+    openBriefHandlerRef.current = (brief: PlanSummary) => {
+      editors.get(latestWorkspace.current.active)?.current?.flushDraft?.();
+      if (inheritedOpenBrief) inheritedOpenBrief(brief);
+      else {
+        reveal();
+        openBriefInNewTab(brief);
+      }
+    };
+  });
+  const openBriefValue = useCallback(
+    (brief: PlanSummary) => openBriefHandlerRef.current(brief),
+    [],
+  );
   /** Pops an in-place brief out into its own tab and resets the Briefs tab back to the list. */
   const moveBriefToNewTab = (brief: Pick<PlanSummary, 'id' | 'threadId'>) => {
     // Flush any debounced source-editor edits before unmounting the inline PlanPane so
@@ -1165,11 +1195,15 @@ export function RecordPane({
     const ownerId =
       tab.kind === 'briefs' && tab.briefId
         ? (plan?.threadId ?? tab.briefThreadId ?? thread?.id)
-        : 'threadId' in tab
-          ? tab.threadId
-          : thread?.id;
+        : tab.kind === 'plan'
+          ? (plan?.threadId ?? tab.threadId)
+          : 'threadId' in tab
+            ? tab.threadId
+            : thread?.id;
     const owner =
-      threads.find((item) => item.id === ownerId) ?? (ownerId === thread?.id ? thread : undefined);
+      threads.find((item) => item.id === ownerId) ??
+      plansIndex.index?.threads.find((item) => item.id === ownerId) ??
+      (ownerId === thread?.id ? thread : undefined);
     return { ownerId, owner };
   };
   const activeBriefLoaded = activeBriefId
@@ -1214,13 +1248,18 @@ export function RecordPane({
   useEffect(() => {
     if (!visible || !activeBriefLoaded || activeBriefLoaded.kind !== 'brief') return;
     if (activeBriefSummary && activeBriefSummary.revision > activeBriefLoaded.revision) return;
-    const target =
+    const baseTarget =
       activeBriefSummary && activeBriefSummary.revision === activeBriefLoaded.revision
         ? activeBriefSummary
         : activeBriefLoaded;
+    const host =
+      baseTarget.host ??
+      threads.find((item) => item.id === baseTarget.threadId)?.host ??
+      plansIndex.index?.threads.find((item) => item.id === baseTarget.threadId)?.host;
+    const target = host ? { ...baseTarget, host } : baseTarget;
     if (!briefUnread(target)) return;
     void setBriefState(target, { unread: false }).catch(fail);
-  }, [visible, activeBriefLoaded, activeBriefSummary, fail]);
+  }, [visible, activeBriefLoaded, activeBriefSummary, threads, plansIndex.index?.threads, fail]);
   /**
    * Ordered sibling briefs for cycling: uses the tab's originating Briefs list
    * order when opened from the list, otherwise every brief in the same archive
@@ -2152,596 +2191,777 @@ export function RecordPane({
         .catch(fail);
   };
   return (
-    <aside className="document-pane" ref={pane} data-lightbox-scope="">
-      {changingWorkspace && thread && (
-        <ChangeWorkspace
-          key={thread.id}
-          thread={thread}
-          close={() => setChangingWorkspace(false)}
-        />
-      )}
-      {filePicker && thread && (
-        <FilePicker
-          cwd={workspacePath(thread)}
-          host={fileHost(thread) ?? null}
-          close={() => setFilePicker(false)}
-          open={view}
-        />
-      )}
-      {showOpening && openingBusy && (
-        <div className="file-opening" role="status" data-empty={!activeTab ? 'true' : undefined}>
-          <span className="file-opening-spinner" aria-hidden="true" />
-          <span>{openingMilestone ? 'Opening result…' : 'Opening file…'}</span>
-        </div>
-      )}
-      {actionsTarget &&
-        createPortal(
-          <div className="workspace-tools">
-            <div className="pane-menu" ref={menuRef}>
-              <button
-                className="pane-menu-toggle"
-                aria-label="Workspace menu"
-                aria-expanded={menuOpen}
-                onClick={() => {
-                  setMenuOpen(!menuOpen);
-                }}
-              >
-                ···
-              </button>
-              {menuOpen && (
-                <div
-                  role="menu"
-                  onClick={(event) => {
-                    if ((event.target as Element).closest('button')) setMenuOpen(false);
+    <OpenBrief value={openBriefValue}>
+      <aside className="document-pane" ref={pane} data-lightbox-scope="">
+        {changingWorkspace && thread && (
+          <ChangeWorkspace
+            key={thread.id}
+            thread={thread}
+            close={() => setChangingWorkspace(false)}
+          />
+        )}
+        {filePicker && thread && (
+          <FilePicker
+            cwd={workspacePath(thread)}
+            host={fileHost(thread) ?? null}
+            close={() => setFilePicker(false)}
+            open={view}
+          />
+        )}
+        {showOpening && openingBusy && (
+          <div className="file-opening" role="status" data-empty={!activeTab ? 'true' : undefined}>
+            <span className="file-opening-spinner" aria-hidden="true" />
+            <span>{openingMilestone ? 'Opening result…' : 'Opening file…'}</span>
+          </div>
+        )}
+        {actionsTarget &&
+          createPortal(
+            <div className="workspace-tools">
+              <div className="pane-menu" ref={menuRef}>
+                <button
+                  className="pane-menu-toggle"
+                  aria-label="Workspace menu"
+                  aria-expanded={menuOpen}
+                  onClick={() => {
+                    setMenuOpen(!menuOpen);
                   }}
                 >
-                  {thread && (
-                    <>
-                      <label className="workspace-menu-name">
-                        Thread name
-                        <input
-                          defaultValue={thread.title}
-                          onBlur={(event) => {
-                            if (event.target.value !== thread.title)
-                              void save({ id: thread.id, title: event.target.value }).catch(fail);
-                          }}
-                        />
-                      </label>
-                      <button
-                        role="menuitem"
-                        aria-label="Copy worktree path"
-                        disabled={!currentWorkspace}
-                        onClick={() => {
-                          if (currentWorkspace) void copyText(currentWorkspace.cwd).catch(fail);
-                        }}
-                      >
-                        <span>Worktree</span>
-                        <small>{currentWorkspace?.cwd ?? 'Unknown'}</small>
-                      </button>
-                      <button
-                        role="menuitem"
-                        aria-label="Copy branch name"
-                        disabled={!branch}
-                        onClick={() => {
-                          if (branch) void copyText(branch).catch(fail);
-                        }}
-                      >
-                        <span>Branch</span>
-                        <small>{branchLabel}</small>
-                      </button>
-                      <div className="workspace-menu-info">
-                        <span>Warp</span>
-                        <small>{warpName}</small>
-                      </div>
-                      <button
-                        role="menuitem"
-                        disabled={workspaceChangeBlocked(thread) || changingWorkspace}
-                        onClick={() => {
-                          setMenuOpen(false);
-                          setChangingWorkspace(true);
-                        }}
-                      >
-                        Change workspace…
-                      </button>
-                      <hr />
-                    </>
-                  )}
-                  <button
-                    role="menuitem"
-                    disabled={!thread || Boolean(pickerHint)}
-                    title={pickerHint}
-                    onClick={openFileClicked}
-                  >
-                    Open file…
-                  </button>
-                  <button
-                    role="menuitem"
-                    disabled={!thread}
-                    onClick={() => {
-                      setMilestone({
-                        title: '',
-                        kind: 'investigation',
-                        state: 'completed',
-                        evidence: [],
-                        area: '',
-                        revision: 0,
-                      });
+                  ···
+                </button>
+                {menuOpen && (
+                  <div
+                    role="menu"
+                    onClick={(event) => {
+                      if ((event.target as Element).closest('button')) setMenuOpen(false);
                     }}
                   >
-                    Add result…
-                  </button>
-                  <hr />
-                  {placePane && (
-                    <button role="menuitem" onClick={placeClicked}>
-                      {takeover ? 'Show tabs in a sidebar' : 'Show tabs above the chat'}
-                    </button>
-                  )}
-                  {placePane && <hr />}
-                  <button
-                    role="menuitem"
-                    disabled={!thread}
-                    onClick={() => {
-                      exported('record');
-                    }}
-                  >
-                    Copy record path
-                  </button>
-                  <button
-                    role="menuitem"
-                    disabled={!thread}
-                    onClick={() => {
-                      exported('transcript');
-                    }}
-                  >
-                    Copy transcript path
-                  </button>
-                  <button
-                    role="menuitem"
-                    disabled={!thread}
-                    onClick={() => {
-                      exported('manifest');
-                    }}
-                  >
-                    Export archive
-                  </button>
-                  {thread?.parent && !thread.published && (
-                    <>
-                      <hr />
-                      <button
-                        role="menuitem"
-                        onClick={() => {
-                          void act({ action: 'make_independent', id: thread.id }).catch(fail);
-                        }}
-                      >
-                        Make independent
-                      </button>
-                      {thread.delegation !== 'finished' && (
+                    {thread && (
+                      <>
+                        <label className="workspace-menu-name">
+                          Thread name
+                          <input
+                            defaultValue={thread.title}
+                            onBlur={(event) => {
+                              if (event.target.value !== thread.title)
+                                void save({ id: thread.id, title: event.target.value }).catch(fail);
+                            }}
+                          />
+                        </label>
                         <button
                           role="menuitem"
-                          disabled={
-                            thread.delegation !== 'result_ready' ||
-                            ['running', 'waiting', 'delegating'].includes(thread.status)
-                          }
-                          title="Mark this subthread’s work finished. Keeps conversation and files; does not approve or merge code."
+                          aria-label="Copy worktree path"
+                          disabled={!currentWorkspace}
                           onClick={() => {
-                            void finish(thread, menuToggle()).catch(fail);
+                            if (currentWorkspace) void copyText(currentWorkspace.cwd).catch(fail);
                           }}
                         >
-                          Mark finished
+                          <span>Worktree</span>
+                          <small>{currentWorkspace?.cwd ?? 'Unknown'}</small>
                         </button>
-                      )}
-                    </>
-                  )}
-                  {thread && !thread.parent && (
-                    <>
-                      <hr />
-                      <button
-                        role="menuitem"
-                        disabled={['running', 'waiting', 'delegating'].includes(thread.status)}
-                        onClick={() => {
-                          void save(
-                            {
-                              id: thread.id,
-                              placement: thread.placement === 'retired' ? 'active' : 'retired',
-                            },
-                            menuToggle(),
-                          ).catch(fail);
-                        }}
-                      >
-                        {thread.placement === 'retired' ? 'Restore' : 'Retire'}
+                        <button
+                          role="menuitem"
+                          aria-label="Copy branch name"
+                          disabled={!branch}
+                          onClick={() => {
+                            if (branch) void copyText(branch).catch(fail);
+                          }}
+                        >
+                          <span>Branch</span>
+                          <small>{branchLabel}</small>
+                        </button>
+                        <div className="workspace-menu-info">
+                          <span>Warp</span>
+                          <small>{warpName}</small>
+                        </div>
+                        <button
+                          role="menuitem"
+                          disabled={workspaceChangeBlocked(thread) || changingWorkspace}
+                          onClick={() => {
+                            setMenuOpen(false);
+                            setChangingWorkspace(true);
+                          }}
+                        >
+                          Change workspace…
+                        </button>
+                        <hr />
+                      </>
+                    )}
+                    <button
+                      role="menuitem"
+                      disabled={!thread || Boolean(pickerHint)}
+                      title={pickerHint}
+                      onClick={openFileClicked}
+                    >
+                      Open file…
+                    </button>
+                    <button
+                      role="menuitem"
+                      disabled={!thread}
+                      onClick={() => {
+                        setMilestone({
+                          title: '',
+                          kind: 'investigation',
+                          state: 'completed',
+                          evidence: [],
+                          area: '',
+                          revision: 0,
+                        });
+                      }}
+                    >
+                      Add result…
+                    </button>
+                    <hr />
+                    {placePane && (
+                      <button role="menuitem" onClick={placeClicked}>
+                        {takeover ? 'Show tabs in a sidebar' : 'Show tabs above the chat'}
                       </button>
-                      {requestDelete && <DeleteMenuItem thread={thread} request={requestDelete} />}
-                    </>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>,
-          actionsTarget,
-        )}
-      <div className="workspace-header">
-        {takeover && (
-          <button
-            className={`chat-tab ${visible ? '' : 'active'}`}
-            aria-pressed={!visible}
-            onClick={() => {
-              showChat?.();
-            }}
-          >
-            <svg viewBox="0 0 20 20" aria-hidden="true">
-              <path d="M4 4h12v9H9l-4 3v-3H4z" />
-            </svg>
-            {/* The conversation, under its thread's name. */}
-            <span>{thread ? thread.title || 'New thread' : 'Chat'}</span>
-          </button>
-        )}
-        <div
-          className="editor-tabs"
-          role="tablist"
-          aria-label="Open editors"
-          onKeyDown={(event) => {
-            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-            event.preventDefault();
-            const index = tabs.findIndex((tab) => tab.id === workspace.active);
-            const next =
-              event.key === 'Home'
-                ? 0
-                : event.key === 'End'
-                  ? tabs.length - 1
-                  : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
-            change((state) => ({ ...state, active: tabs[next].id }));
-            const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-            buttons[next]?.focus();
-          }}
-        >
-          {tabs.map((tab) => {
-            // A view's tab leads with its icon, and a web page's with a globe.
-            const icon =
-              tab.kind === 'browser'
-                ? WEB_ICON
-                : views.find((view) => view.kind === tab.kind)?.path;
-            const docTabClass =
-              tab.kind === 'new-plan'
-                ? 'plan-tab'
-                : tab.kind === 'plan'
-                  ? artifactKind(tab) === 'brief'
-                    ? 'brief-tab'
-                    : 'plan-tab'
-                  : '';
-            return (
-              <div
-                className={`editor-tab ${shownTab === tab.id ? 'active' : ''} ${docTabClass} ${icon ? 'view-tab' : ''} ${draggedTab === tab.id ? 'dragging' : ''} ${tab.id in closingTabs ? 'closing' : settledTabs.has(tab.id) ? '' : 'opening'}`}
-                key={tab.id}
-                data-tab={tab.id}
-                style={
-                  tab.id in closingTabs
-                    ? ({ '--tab-width': `${closingTabs[tab.id]}px` } as CSSProperties)
-                    : undefined
-                }
-                onAnimationEnd={(event) => {
-                  if (event.target !== event.currentTarget) return;
-                  if (tab.id in closingTabs) {
-                    setClosingTabs((closing) =>
-                      Object.fromEntries(Object.entries(closing).filter(([id]) => id !== tab.id)),
-                    );
-                    change((state) => closeTab(state, tab.id));
-                  } else setSettledTabs((settled) => new Set(settled).add(tab.id));
-                }}
-                onPointerDown={(event) => dragTab(tab.id, event)}
-                onAuxClick={(event) => {
-                  if (event.button === 1) shutTab(tab.id, event.currentTarget);
-                }}
-                onContextMenu={(event) => {
-                  event.preventDefault();
-                  setTabMenu({
-                    tab,
-                    x: event.clientX,
-                    y: event.clientY,
-                  });
-                }}
-              >
-                <button
-                  role="tab"
-                  id={`tab-${tab.id}`}
-                  aria-controls={`panel-${tab.id}`}
-                  aria-selected={shownTab === tab.id}
-                  tabIndex={workspace.active === tab.id ? 0 : -1}
-                  title={tab.kind === 'file' ? tab.path : title(tab)}
-                  onClick={() => {
-                    if (tabMoved.current) return;
-                    // In the chat's place, choosing a tab brings the pane in front of the chat.
-                    if (!visible) reveal();
-                    change((state) => ({ ...state, active: tab.id }));
-                  }}
-                >
-                  {icon && (
-                    <svg viewBox="0 0 20 20" aria-hidden="true">
-                      <path d={icon} />
-                    </svg>
-                  )}
-                  <span>{title(tab)}</span>
-                </button>
-                <button
-                  className={`close-tab ${dirty[tab.id] ? 'dirty' : ''}`}
-                  aria-label={`Close ${title(tab)}`}
-                  title="Close tab (unsaved drafts are kept)"
-                  onClick={(event) => shutTab(tab.id, event.currentTarget.parentElement)}
-                >
-                  {dirty[tab.id] ? (
-                    <span aria-label="Unsaved changes">●</span>
-                  ) : (
-                    <svg viewBox="0 0 8 8" aria-hidden="true">
-                      <path d="M1 1l6 6M7 1 1 7" />
-                    </svg>
-                  )}
-                </button>
+                    )}
+                    {placePane && <hr />}
+                    <button
+                      role="menuitem"
+                      disabled={!thread}
+                      onClick={() => {
+                        exported('record');
+                      }}
+                    >
+                      Copy record path
+                    </button>
+                    <button
+                      role="menuitem"
+                      disabled={!thread}
+                      onClick={() => {
+                        exported('transcript');
+                      }}
+                    >
+                      Copy transcript path
+                    </button>
+                    <button
+                      role="menuitem"
+                      disabled={!thread}
+                      onClick={() => {
+                        exported('manifest');
+                      }}
+                    >
+                      Export archive
+                    </button>
+                    {thread?.parent && !thread.published && (
+                      <>
+                        <hr />
+                        <button
+                          role="menuitem"
+                          onClick={() => {
+                            void act({ action: 'make_independent', id: thread.id }).catch(fail);
+                          }}
+                        >
+                          Make independent
+                        </button>
+                        {thread.delegation !== 'finished' && (
+                          <button
+                            role="menuitem"
+                            disabled={
+                              thread.delegation !== 'result_ready' ||
+                              ['running', 'waiting', 'delegating'].includes(thread.status)
+                            }
+                            title="Mark this subthread’s work finished. Keeps conversation and files; does not approve or merge code."
+                            onClick={() => {
+                              void finish(thread, menuToggle()).catch(fail);
+                            }}
+                          >
+                            Mark finished
+                          </button>
+                        )}
+                      </>
+                    )}
+                    {thread && !thread.parent && (
+                      <>
+                        <hr />
+                        <button
+                          role="menuitem"
+                          disabled={['running', 'waiting', 'delegating'].includes(thread.status)}
+                          onClick={() => {
+                            void save(
+                              {
+                                id: thread.id,
+                                placement: thread.placement === 'retired' ? 'active' : 'retired',
+                              },
+                              menuToggle(),
+                            ).catch(fail);
+                          }}
+                        >
+                          {thread.placement === 'retired' ? 'Restore' : 'Retire'}
+                        </button>
+                        {requestDelete && (
+                          <DeleteMenuItem thread={thread} request={requestDelete} />
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
-            );
-          })}
-        </div>
-        {/* After the last tab, as a browser has it; in a column its menu keeps to the pane. */}
-        <ViewMenu
-          views={viewMenu}
-          end={!takeover}
-          hint={pages ? 'Open a view or a browser tab' : 'Open a view'}
-          mark={setPlusMark}
-          shown={(open) => {
-            // The menu opens where the hints are: they wait while it is open, and opening it
-            // is having seen the hint about it.
-            setViewsOpen(open);
-            if (open && stripHint === null) hintStrip('plus');
-          }}
-        />
-        <div className="strip-tools">
-          {quickOpen('pane-menu-toggle strip-tool')}
-          {/* At the strip's far end, in a window with room for both: sidebar or tabs. */}
-          {placePane && roomForSidebar && (
-            <button
-              ref={setPlaceMark}
-              className="pane-menu-toggle strip-tool"
-              aria-label={takeover ? 'Show tabs in a sidebar' : 'Show tabs above the chat'}
-              title={
-                takeover ? 'Move tabs to a sidebar beside the chat' : 'Expand tabs above the chat'
-              }
-              onClick={placeClicked}
-            >
-              <svg viewBox="0 0 16 16" aria-hidden="true">
-                <path
-                  d={
-                    takeover
-                      ? 'M6.5 2.5v4h-4 M9.5 13.5v-4h4 M6.5 6.5 2.5 2.5 M9.5 9.5l4 4'
-                      : 'M2.5 6.5v-4h4 M13.5 9.5v4h-4 M2.5 2.5l4 4 M13.5 13.5l-4-4'
-                  }
-                />
-              </svg>
-            </button>
+            </div>,
+            actionsTarget,
           )}
-        </div>
-      </div>
-      {hinting && hintDue && stripHint === null && (
-        <ChiefHint anchor={plusMark} centred>
-          <span className="chief-hint-text">
-            <strong>Open things as tabs</strong>
-            <span>
-              {pages
-                ? 'Plans, the work log, files and web pages open here, next to the chat.'
-                : 'Plans, the work log and files open here, next to the chat.'}
-            </span>
-          </span>
-          <span className="chief-hint-actions">
-            <button type="button" className="primary" onClick={() => hintSeen('plus')}>
-              Got it
-            </button>
-          </span>
-        </ChiefHint>
-      )}
-      {hinting && hintDue && stripHint === 'plus' && placeMark && (
-        <ChiefHint anchor={placeMark} centred>
-          <span className="chief-hint-text">
-            <strong>Prefer a sidebar?</strong>
-            <span>
-              This moves the tabs beside the chat. You can also switch in Settings › Appearance.
-            </span>
-          </span>
-          <span className="chief-hint-actions">
-            <button type="button" className="primary" onClick={() => hintSeen('seen')}>
-              Got it
-            </button>
-          </span>
-        </ChiefHint>
-      )}
-      <div
-        className="workspace-document-actions"
-        role="group"
-        aria-label="Document actions"
-        data-view-actions={hasDocumentActions ? 'shown' : undefined}
-      >
-        <div
-          className="document-view-actions"
-          ref={setViewActions}
-          data-view-actions={hasViewActions ? 'shown' : undefined}
-        />
-        <div className="document-file-actions" ref={setDocumentIcons} />
-        {activeFile && (
-          <div className="workspace-shortcuts workspace-file-actions">
+        <div className="workspace-header">
+          {takeover && (
             <button
-              aria-label="Reveal in Finder"
-              title={`Reveal ${activeFile} in Finder`}
-              onClick={() => revealClicked(activeFile)}
+              className={`chat-tab ${visible ? '' : 'active'}`}
+              aria-pressed={!visible}
+              onClick={() => {
+                showChat?.();
+              }}
             >
               <svg viewBox="0 0 20 20" aria-hidden="true">
-                <path d="M2 16V4h6l2 2h8v10Z M7 11h6m-2.5-2.5L13 11l-2.5 2.5" />
+                <path d="M4 4h12v9H9l-4 3v-3H4z" />
               </svg>
+              {/* The conversation, under its thread's name. */}
+              <span>{thread ? thread.title || 'New thread' : 'Chat'}</span>
             </button>
-          </div>
-        )}
-      </div>
-      <div className="workspace-panels">
-        {!activeTab && !openingDocument && (
-          <div className="workspace-empty" aria-label="Empty editor">
-            <span
-              className="workspace-empty-mark"
-              style={{ '--mark': `url(${riverPilotIcon})` } as CSSProperties}
-            >
-              <img src={riverPilotIcon} alt="River Pilot" draggable={false} />
-            </span>
-            {shortcuts}
-          </div>
-        )}
-        {tabs.map((tab) => {
-          const inlineBriefId = tab.kind === 'briefs' ? tab.briefId : undefined;
-          const planEntry =
-            tab.kind === 'plan'
-              ? openPlans.plan(tab.artifactId)
-              : inlineBriefId
-                ? openPlans.plan(inlineBriefId)
-                : undefined;
-          const plan = planEntry?.plan ?? undefined;
-          const briefMeta =
-            tab.kind === 'plan'
-              ? artifactMetadata(tab.artifactId)
-              : inlineBriefId
-                ? artifactMetadata(inlineBriefId)
-                : undefined;
-          const isBriefTab = tab.kind === 'plan' && artifactKind(tab) === 'brief';
-          const { ownerId, owner } = resolveTabOwner(tab, briefMeta);
-          const isActiveTab = workspace.active === tab.id;
-          // If the same brief is open in both the inline Briefs tab and a standalone
-          // tab, mount only the active tab's PlanPane so two editors never hold
-          // divergent drafts against the same recovery storage key.
-          const duplicateBrief =
-            (tab.kind === 'briefs' &&
-              !!inlineBriefId &&
-              tabs.some((other) => other.kind === 'plan' && other.artifactId === inlineBriefId)) ||
-            (tab.kind === 'plan' &&
-              tabs.some((other) => other.kind === 'briefs' && other.briefId === tab.artifactId));
-          const mountBriefEditor = !duplicateBrief || isActiveTab;
-          const briefSeries =
-            isActiveTab && tab.kind === 'briefs' && briefMeta?.kind === 'brief'
-              ? briefSeriesFor(briefMeta, tab.briefOrder)
-              : undefined;
-          const briefIndex =
-            briefSeries && briefMeta
-              ? briefSeries.findIndex((item) => item.id === briefMeta.id)
-              : -1;
-          const ownerWarp = owner?.warp ? warps.find((warp) => warp.id === owner.warp) : undefined;
-          const ownerWarpCaptain =
-            isActiveTab && owner && ownerWarp
-              ? findWarpCaptain(ownerWarp.id, owner, threads)
-              : undefined;
-          const archiveBrief = (
-            target: BriefBarDocument,
-            archived: boolean,
-            currentTab: Extract<WorkspaceTab, { kind: 'briefs' | 'plan' }>,
-          ) => {
-            void setBriefState(target, { archived }).catch(fail);
-            if (currentTab.kind !== 'briefs') return;
-            const nextActive =
-              archived && briefSeries && briefIndex >= 0
-                ? (briefSeries[briefIndex + 1] ?? briefSeries[briefIndex - 1])
-                : undefined;
-            const nextOrder =
-              archived && currentTab.briefOrder
-                ? currentTab.briefOrder.filter((id) => id !== target.id)
-                : currentTab.briefOrder;
-            if (nextActive && nextActive.id !== target.id) {
-              stepBrief(nextActive, currentTab, nextOrder);
-            } else if (archived) {
-              backToBriefsList();
-            }
-          };
-          return (
-            <div
-              key={tab.id}
-              className="workspace-panel"
-              id={`panel-${tab.id}`}
-              role="tabpanel"
-              aria-labelledby={`tab-${tab.id}`}
-              hidden={workspace.active !== tab.id}
-              // An enlarged image steps through this tab's images with the arrow
-              // keys; other tabs stay mounted but hidden, so the series is per tab.
-              data-image-gallery=""
-            >
-              {tab.kind === 'instructions' &&
-                (thread ? (
-                  <ThreadInstructions
-                    key={thread.id}
-                    thread={thread}
-                    openDocument={(path) => void view(path).catch(fail)}
-                  />
-                ) : (
-                  <p className="document-body muted">Select a thread.</p>
-                ))}
-              {tab.kind === 'scratchpad' &&
-                (thread ? (
-                  <Scratchpad
-                    key={thread.id}
-                    thread={thread}
-                    openDocument={(path) => void view(path).catch(fail)}
-                  />
-                ) : (
-                  <p className="document-body muted">Select a thread.</p>
-                ))}
-              {tab.kind === 'work' && (
-                <div className="document-body work-log-page">
-                  <Activity
-                    select={select}
-                    dates={dates}
-                    setDates={setDates}
-                    threadId={thread?.id}
-                    edit={thread ? (id) => void openMilestone(thread.id, id) : undefined}
-                  />
+          )}
+          <div
+            className="editor-tabs"
+            role="tablist"
+            aria-label="Open editors"
+            onKeyDown={(event) => {
+              if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+              event.preventDefault();
+              const index = tabs.findIndex((tab) => tab.id === workspace.active);
+              const next =
+                event.key === 'Home'
+                  ? 0
+                  : event.key === 'End'
+                    ? tabs.length - 1
+                    : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+              change((state) => ({ ...state, active: tabs[next].id }));
+              const buttons =
+                event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+              buttons[next]?.focus();
+            }}
+          >
+            {tabs.map((tab) => {
+              // A view's tab leads with its icon, and a web page's with a globe.
+              const icon =
+                tab.kind === 'browser'
+                  ? WEB_ICON
+                  : views.find((view) => view.kind === tab.kind)?.path;
+              const docTabClass =
+                tab.kind === 'new-plan'
+                  ? 'plan-tab'
+                  : tab.kind === 'plan'
+                    ? artifactKind(tab) === 'brief'
+                      ? 'brief-tab'
+                      : 'plan-tab'
+                    : '';
+              return (
+                <div
+                  className={`editor-tab ${shownTab === tab.id ? 'active' : ''} ${docTabClass} ${icon ? 'view-tab' : ''} ${draggedTab === tab.id ? 'dragging' : ''} ${tab.id in closingTabs ? 'closing' : settledTabs.has(tab.id) ? '' : 'opening'}`}
+                  key={tab.id}
+                  data-tab={tab.id}
+                  style={
+                    tab.id in closingTabs
+                      ? ({ '--tab-width': `${closingTabs[tab.id]}px` } as CSSProperties)
+                      : undefined
+                  }
+                  onAnimationEnd={(event) => {
+                    if (event.target !== event.currentTarget) return;
+                    if (tab.id in closingTabs) {
+                      setClosingTabs((closing) =>
+                        Object.fromEntries(Object.entries(closing).filter(([id]) => id !== tab.id)),
+                      );
+                      change((state) => closeTab(state, tab.id));
+                    } else setSettledTabs((settled) => new Set(settled).add(tab.id));
+                  }}
+                  onPointerDown={(event) => dragTab(tab.id, event)}
+                  onAuxClick={(event) => {
+                    if (event.button === 1) shutTab(tab.id, event.currentTarget);
+                  }}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    setTabMenu({
+                      tab,
+                      x: event.clientX,
+                      y: event.clientY,
+                    });
+                  }}
+                >
+                  <button
+                    role="tab"
+                    id={`tab-${tab.id}`}
+                    aria-controls={`panel-${tab.id}`}
+                    aria-selected={shownTab === tab.id}
+                    tabIndex={workspace.active === tab.id ? 0 : -1}
+                    title={tab.kind === 'file' ? tab.path : title(tab)}
+                    onClick={() => {
+                      if (tabMoved.current) return;
+                      // In the chat's place, choosing a tab brings the pane in front of the chat.
+                      if (!visible) reveal();
+                      change((state) => ({ ...state, active: tab.id }));
+                    }}
+                  >
+                    {icon && (
+                      <svg viewBox="0 0 20 20" aria-hidden="true">
+                        <path d={icon} />
+                      </svg>
+                    )}
+                    <span>{title(tab)}</span>
+                  </button>
+                  <button
+                    className={`close-tab ${dirty[tab.id] ? 'dirty' : ''}`}
+                    aria-label={`Close ${title(tab)}`}
+                    title="Close tab (unsaved drafts are kept)"
+                    onClick={(event) => shutTab(tab.id, event.currentTarget.parentElement)}
+                  >
+                    {dirty[tab.id] ? (
+                      <span aria-label="Unsaved changes">●</span>
+                    ) : (
+                      <svg viewBox="0 0 8 8" aria-hidden="true">
+                        <path d="M1 1l6 6M7 1 1 7" />
+                      </svg>
+                    )}
+                  </button>
                 </div>
-              )}
-              {!thread && ['plans', 'briefs', 'changes'].includes(tab.kind) && (
-                <p className="document-body muted">Select a thread to view its {tab.kind}.</p>
-              )}
-              {tab.kind === 'changes' && thread && (
-                <ThreadChanges
-                  key={thread.id}
-                  thread={thread}
-                  active={visible && workspace.active === tab.id}
-                />
-              )}
-              {tab.kind === 'briefs' && thread && (
-                <>
-                  <BriefList
-                    index={plansIndex.index}
+              );
+            })}
+          </div>
+          {/* After the last tab, as a browser has it; in a column its menu keeps to the pane. */}
+          <ViewMenu
+            views={viewMenu}
+            end={!takeover}
+            hint={pages ? 'Open a view or a browser tab' : 'Open a view'}
+            mark={setPlusMark}
+            shown={(open) => {
+              // The menu opens where the hints are: they wait while it is open, and opening it
+              // is having seen the hint about it.
+              setViewsOpen(open);
+              if (open && stripHint === null) hintStrip('plus');
+            }}
+          />
+          <div className="strip-tools">
+            {quickOpen('pane-menu-toggle strip-tool')}
+            {/* At the strip's far end, in a window with room for both: sidebar or tabs. */}
+            {placePane && roomForSidebar && (
+              <button
+                ref={setPlaceMark}
+                className="pane-menu-toggle strip-tool"
+                aria-label={takeover ? 'Show tabs in a sidebar' : 'Show tabs above the chat'}
+                title={
+                  takeover ? 'Move tabs to a sidebar beside the chat' : 'Expand tabs above the chat'
+                }
+                onClick={placeClicked}
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <path
+                    d={
+                      takeover
+                        ? 'M6.5 2.5v4h-4 M9.5 13.5v-4h4 M6.5 6.5 2.5 2.5 M9.5 9.5l4 4'
+                        : 'M2.5 6.5v-4h4 M13.5 9.5v4h-4 M2.5 2.5l4 4 M13.5 13.5l-4-4'
+                    }
+                  />
+                </svg>
+              </button>
+            )}
+          </div>
+        </div>
+        {hinting && hintDue && stripHint === null && (
+          <ChiefHint anchor={plusMark} centred>
+            <span className="chief-hint-text">
+              <strong>Open things as tabs</strong>
+              <span>
+                {pages
+                  ? 'Plans, the work log, files and web pages open here, next to the chat.'
+                  : 'Plans, the work log and files open here, next to the chat.'}
+              </span>
+            </span>
+            <span className="chief-hint-actions">
+              <button type="button" className="primary" onClick={() => hintSeen('plus')}>
+                Got it
+              </button>
+            </span>
+          </ChiefHint>
+        )}
+        {hinting && hintDue && stripHint === 'plus' && placeMark && (
+          <ChiefHint anchor={placeMark} centred>
+            <span className="chief-hint-text">
+              <strong>Prefer a sidebar?</strong>
+              <span>
+                This moves the tabs beside the chat. You can also switch in Settings › Appearance.
+              </span>
+            </span>
+            <span className="chief-hint-actions">
+              <button type="button" className="primary" onClick={() => hintSeen('seen')}>
+                Got it
+              </button>
+            </span>
+          </ChiefHint>
+        )}
+        <div
+          className="workspace-document-actions"
+          role="group"
+          aria-label="Document actions"
+          data-view-actions={hasDocumentActions ? 'shown' : undefined}
+        >
+          <div
+            className="document-view-actions"
+            ref={setViewActions}
+            data-view-actions={hasViewActions ? 'shown' : undefined}
+          />
+          <div className="document-file-actions" ref={setDocumentIcons} />
+          {activeFile && (
+            <div className="workspace-shortcuts workspace-file-actions">
+              <button
+                aria-label="Reveal in Finder"
+                title={`Reveal ${activeFile} in Finder`}
+                onClick={() => revealClicked(activeFile)}
+              >
+                <svg viewBox="0 0 20 20" aria-hidden="true">
+                  <path d="M2 16V4h6l2 2h8v10Z M7 11h6m-2.5-2.5L13 11l-2.5 2.5" />
+                </svg>
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="workspace-panels">
+          {!activeTab && !openingDocument && (
+            <div className="workspace-empty" aria-label="Empty editor">
+              <span
+                className="workspace-empty-mark"
+                style={{ '--mark': `url(${riverPilotIcon})` } as CSSProperties}
+              >
+                <img src={riverPilotIcon} alt="River Pilot" draggable={false} />
+              </span>
+              {shortcuts}
+            </div>
+          )}
+          {tabs.map((tab) => {
+            const inlineBriefId = tab.kind === 'briefs' ? tab.briefId : undefined;
+            const planEntry =
+              tab.kind === 'plan'
+                ? openPlans.plan(tab.artifactId)
+                : inlineBriefId
+                  ? openPlans.plan(inlineBriefId)
+                  : undefined;
+            const plan = planEntry?.plan ?? undefined;
+            const briefMeta =
+              tab.kind === 'plan'
+                ? artifactMetadata(tab.artifactId)
+                : inlineBriefId
+                  ? artifactMetadata(inlineBriefId)
+                  : undefined;
+            const isBriefTab = tab.kind === 'plan' && artifactKind(tab) === 'brief';
+            const { ownerId, owner } = resolveTabOwner(tab, briefMeta);
+            const isActiveTab = workspace.active === tab.id;
+            // If the same brief is open in both the inline Briefs tab and a standalone
+            // tab, mount only the active tab's PlanPane so two editors never hold
+            // divergent drafts against the same recovery storage key.
+            const duplicateBrief =
+              (tab.kind === 'briefs' &&
+                !!inlineBriefId &&
+                tabs.some(
+                  (other) => other.kind === 'plan' && other.artifactId === inlineBriefId,
+                )) ||
+              (tab.kind === 'plan' &&
+                tabs.some((other) => other.kind === 'briefs' && other.briefId === tab.artifactId));
+            const mountBriefEditor = !duplicateBrief || isActiveTab;
+            const briefSeries =
+              isActiveTab && tab.kind === 'briefs' && briefMeta?.kind === 'brief'
+                ? briefSeriesFor(briefMeta, tab.briefOrder)
+                : undefined;
+            const briefIndex =
+              briefSeries && briefMeta
+                ? briefSeries.findIndex((item) => item.id === briefMeta.id)
+                : -1;
+            const ownerWarp = owner?.warp
+              ? (warps.find((warp) => warp.id === owner.warp) ??
+                plansIndex.index?.warps.find((warp) => warp.id === owner.warp))
+              : undefined;
+            const ownerWarpCaptain =
+              isActiveTab && owner && ownerWarp
+                ? findWarpCaptain(ownerWarp.id, owner, plansIndex.index?.threads ?? threads)
+                : undefined;
+            const archiveBrief = (
+              target: BriefBarDocument,
+              archived: boolean,
+              currentTab: Extract<WorkspaceTab, { kind: 'briefs' | 'plan' }>,
+            ) => {
+              const targetHost = target.host ?? owner?.host;
+              void setBriefState(targetHost ? { ...target, host: targetHost } : target, {
+                archived,
+              }).catch(fail);
+              if (currentTab.kind !== 'briefs') return;
+              const nextActive =
+                archived && briefSeries && briefIndex >= 0
+                  ? (briefSeries[briefIndex + 1] ?? briefSeries[briefIndex - 1])
+                  : undefined;
+              const nextOrder =
+                archived && currentTab.briefOrder
+                  ? currentTab.briefOrder.filter((id) => id !== target.id)
+                  : currentTab.briefOrder;
+              if (nextActive && nextActive.id !== target.id) {
+                stepBrief(nextActive, currentTab, nextOrder);
+              } else if (archived) {
+                backToBriefsList();
+              }
+            };
+            return (
+              <div
+                key={tab.id}
+                className="workspace-panel"
+                id={`panel-${tab.id}`}
+                role="tabpanel"
+                aria-labelledby={`tab-${tab.id}`}
+                hidden={workspace.active !== tab.id}
+                // An enlarged image steps through this tab's images with the arrow
+                // keys; other tabs stay mounted but hidden, so the series is per tab.
+                data-image-gallery=""
+              >
+                {tab.kind === 'instructions' &&
+                  (thread ? (
+                    <ThreadInstructions
+                      key={thread.id}
+                      thread={thread}
+                      openDocument={(path) => void view(path).catch(fail)}
+                    />
+                  ) : (
+                    <p className="document-body muted">Select a thread.</p>
+                  ))}
+                {tab.kind === 'scratchpad' &&
+                  (thread ? (
+                    <Scratchpad
+                      key={thread.id}
+                      thread={thread}
+                      openDocument={(path) => void view(path).catch(fail)}
+                    />
+                  ) : (
+                    <p className="document-body muted">Select a thread.</p>
+                  ))}
+                {tab.kind === 'work' && (
+                  <div className="document-body work-log-page">
+                    <Activity
+                      select={select}
+                      dates={dates}
+                      setDates={setDates}
+                      threadId={thread?.id}
+                      edit={thread ? (id) => void openMilestone(thread.id, id) : undefined}
+                    />
+                  </div>
+                )}
+                {!thread && ['plans', 'briefs', 'changes'].includes(tab.kind) && (
+                  <p className="document-body muted">Select a thread to view its {tab.kind}.</p>
+                )}
+                {tab.kind === 'changes' && thread && (
+                  <ThreadChanges
+                    key={thread.id}
+                    thread={thread}
+                    active={visible && workspace.active === tab.id}
+                  />
+                )}
+                {tab.kind === 'briefs' && thread && (
+                  <>
+                    <BriefList
+                      index={plansIndex.index}
+                      error={plansIndex.error}
+                      retry={plansIndex.retry}
+                      threadId={thread.id}
+                      hidden={!!inlineBriefId}
+                      open={openBriefInPlace}
+                      openInNewTab={openBriefInNewTab}
+                      referenceBrief={referenceBrief}
+                      fail={fail}
+                    />
+                    {inlineBriefId && (
+                      <>
+                        {planEntry?.error && !planEntry.offline && plan && (
+                          <div className="plan-load-warning" role="alert">
+                            <span>Couldn't refresh this brief: {planEntry.error}</span>
+                            <button onClick={() => openPlans.retry(inlineBriefId)}>Retry</button>
+                          </div>
+                        )}
+                        <BriefBar
+                          brief={briefMeta?.kind === 'brief' ? briefMeta : undefined}
+                          owner={owner}
+                          warp={ownerWarp}
+                          warpCaptain={ownerWarpCaptain}
+                          onBack={backToBriefsList}
+                          previous={briefIndex > 0 ? briefSeries?.[briefIndex - 1] : undefined}
+                          next={
+                            briefSeries && briefIndex >= 0 && briefIndex < briefSeries.length - 1
+                              ? briefSeries[briefIndex + 1]
+                              : undefined
+                          }
+                          position={
+                            briefSeries && briefIndex >= 0
+                              ? { index: briefIndex, total: briefSeries.length }
+                              : undefined
+                          }
+                          onStep={briefSeries ? (neighbor) => stepBrief(neighbor, tab) : undefined}
+                          onOpenOwner={owner ? () => openBriefOwner(owner.id, tab) : undefined}
+                          onOpenWarpCaptain={
+                            ownerWarpCaptain
+                              ? () => openBriefOwner(ownerWarpCaptain.id, tab)
+                              : undefined
+                          }
+                          onReference={
+                            referenceBrief && briefMeta?.kind === 'brief'
+                              ? () => referenceBrief(briefMeta)
+                              : undefined
+                          }
+                          onToggleArchive={
+                            briefMeta?.kind === 'brief'
+                              ? (archived) => archiveBrief(briefMeta, archived, tab)
+                              : undefined
+                          }
+                          onMoveToNewTab={
+                            briefMeta?.kind === 'brief'
+                              ? () => moveBriefToNewTab(briefMeta)
+                              : undefined
+                          }
+                        />
+                        {owner && plan ? (
+                          mountBriefEditor && (
+                            <PlanPane
+                              key={plan.id}
+                              thread={owner}
+                              plan={plan}
+                              commands={commandsFor(tab.id)}
+                              viewActions={workspace.active === tab.id ? viewActions : null}
+                              changed={(dirty) => editorChanged(tab.id, dirty)}
+                              view={(path) => void view(path, owner).catch(fail)}
+                              quoteTarget={quoteTarget}
+                              openPalette={() => {
+                                select(owner.id);
+                                openPalette();
+                              }}
+                              saved={() => {}}
+                              trashed={backToBriefsList}
+                            />
+                          )
+                        ) : (
+                          <PlanStatus
+                            kind="brief"
+                            entry={planEntry}
+                            owner={owner?.id ?? ownerId}
+                            retry={() => openPlans.retry(inlineBriefId)}
+                          />
+                        )}
+                      </>
+                    )}
+                  </>
+                )}
+                {tab.kind === 'plans' && thread && (
+                  <PlanList
+                    index={
+                      plansIndex.index && {
+                        ...plansIndex.index,
+                        plans: plansIndex.index.plans.filter((plan) => plan.kind !== 'brief'),
+                      }
+                    }
                     error={plansIndex.error}
                     retry={plansIndex.retry}
                     threadId={thread.id}
-                    hidden={!!inlineBriefId}
-                    open={openBriefInPlace}
-                    openInNewTab={openBriefInNewTab}
-                    referenceBrief={referenceBrief}
+                    delegate={thread.delegate}
+                    needs={needsHuman}
+                    selectThread={select}
+                    open={openPlan}
+                    create={() =>
+                      openWorkspaceTab({
+                        id: `new-plan:${thread.id}`,
+                        kind: 'new-plan',
+                        threadId: thread.id,
+                      })
+                    }
+                  />
+                )}
+                {tab.kind === 'needs' && (
+                  <StatusBoard
+                    needs={needsHuman}
+                    threads={threads}
+                    warps={warps}
+                    selectedThreadId={thread?.id}
+                    active={visible && workspace.active === tab.id}
+                    focusEvent={statusEvent}
+                    openEvent={
+                      openStatusEvent ??
+                      ((event) => {
+                        if (event.recordThreadId)
+                          openNeed(event.recordThreadId, event.itemId ?? undefined);
+                      })
+                    }
+                    openThread={openNeed}
+                    filesOf={filesOf}
+                    openWarp={(id) => openWarp?.(id)}
+                    openMilestone={(threadId, id) => void openMilestone(threadId, id)}
                     fail={fail}
                   />
-                  {inlineBriefId && (
-                    <>
-                      {planEntry?.error && !planEntry.offline && plan && (
-                        <div className="plan-load-warning" role="alert">
-                          <span>Couldn't refresh this brief: {planEntry.error}</span>
-                          <button onClick={() => openPlans.retry(inlineBriefId)}>Retry</button>
-                        </div>
-                      )}
+                )}
+                {tab.kind === 'simulator' && (
+                  <Suspense fallback={null}>
+                    <SimulatorPane
+                      active={visible && workspace.active === tab.id}
+                      agentDevices={agentSimulators}
+                      agentActivity={agentSimulatorActivity}
+                      thread={thread}
+                      threads={threads}
+                      warps={warps}
+                      select={select}
+                    />
+                  </Suspense>
+                )}
+                {tab.kind === 'analytics' && (
+                  <Analytics
+                    warps={warps}
+                    threads={threads}
+                    active={visible && workspace.active === tab.id}
+                    openThread={openNeed}
+                  />
+                )}
+                {tab.kind === 'memory' && (
+                  <Memory
+                    threads={threads}
+                    thread={thread}
+                    enabled={Boolean(config.memory?.enabled)}
+                    consumeByDefault={config.memory?.defaults.consume ?? true}
+                    setEnabled={(enabled) =>
+                      void act({ action: 'set_config', patch: { memory: { enabled } } }).catch(fail)
+                    }
+                    select={select}
+                    fail={fail}
+                  />
+                )}
+                {tab.kind === 'daily' && (
+                  <Daily
+                    active={visible && workspace.active === tab.id}
+                    pageReplies={config.pageReplies}
+                    threads={threads}
+                    warps={warps}
+                    focus={focusDaily}
+                    select={select}
+                    fail={fail}
+                    needsHuman={needsHuman}
+                    openNeed={openNeed}
+                    filesOf={filesOf}
+                    quoteTarget={quoteTarget}
+                  />
+                )}
+                {(tab.kind === 'plan' || tab.kind === 'new-plan') && (
+                  <>
+                    {planEntry?.error && !planEntry.offline && plan && (
+                      <div className="plan-load-warning" role="alert">
+                        <span>
+                          Couldn't refresh this {isBriefTab ? 'brief' : 'plan'}: {planEntry.error}
+                        </span>
+                        <button
+                          onClick={() => tab.kind === 'plan' && openPlans.retry(tab.artifactId)}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    )}
+                    {isBriefTab && (
                       <BriefBar
                         brief={briefMeta?.kind === 'brief' ? briefMeta : undefined}
                         owner={owner}
                         warp={ownerWarp}
                         warpCaptain={ownerWarpCaptain}
-                        onBack={backToBriefsList}
-                        previous={briefIndex > 0 ? briefSeries?.[briefIndex - 1] : undefined}
-                        next={
-                          briefSeries && briefIndex >= 0 && briefIndex < briefSeries.length - 1
-                            ? briefSeries[briefIndex + 1]
-                            : undefined
-                        }
-                        position={
-                          briefSeries && briefIndex >= 0
-                            ? { index: briefIndex, total: briefSeries.length }
-                            : undefined
-                        }
-                        onStep={briefSeries ? (neighbor) => stepBrief(neighbor, tab) : undefined}
+                        onOpenBriefsTab={() => goToBriefsTab(tab.id)}
                         onOpenOwner={owner ? () => openBriefOwner(owner.id, tab) : undefined}
                         onOpenWarpCaptain={
                           ownerWarpCaptain
@@ -2758,549 +2978,383 @@ export function RecordPane({
                             ? (archived) => archiveBrief(briefMeta, archived, tab)
                             : undefined
                         }
-                        onMoveToNewTab={
-                          briefMeta?.kind === 'brief'
-                            ? () => moveBriefToNewTab(briefMeta)
-                            : undefined
-                        }
                       />
-                      {owner && plan ? (
-                        mountBriefEditor && (
+                    )}
+                    {owner && (plan || tab.kind === 'new-plan') ? (
+                      <>
+                        {!!plan?.previousOwners?.length && (
+                          <div className="plan-provenance">
+                            Owned by{' '}
+                            <button
+                              onClick={() => {
+                                select(owner.id);
+                              }}
+                            >
+                              {owner.title}
+                            </button>
+                            {' · Delegated from '}
+                            {plan.previousOwners.map((id, position) => (
+                              <span key={id}>
+                                {position > 0 && ', '}
+                                <button
+                                  onClick={() => {
+                                    select(id);
+                                  }}
+                                >
+                                  {threads.find((thread) => thread.id === id)?.title ?? id}
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {mountBriefEditor && (
                           <PlanPane
-                            key={plan.id}
+                            key={plan?.id ?? owner.id}
                             thread={owner}
                             plan={plan}
                             commands={commandsFor(tab.id)}
                             viewActions={workspace.active === tab.id ? viewActions : null}
-                            changed={(dirty) => editorChanged(tab.id, dirty)}
+                            changed={(dirty, name) => editorChanged(tab.id, dirty, name)}
                             view={(path) => void view(path, owner).catch(fail)}
                             quoteTarget={quoteTarget}
                             openPalette={() => {
                               select(owner.id);
                               openPalette();
                             }}
-                            saved={() => {}}
-                            trashed={backToBriefsList}
-                          />
-                        )
-                      ) : (
-                        <PlanStatus
-                          kind="brief"
-                          entry={planEntry}
-                          owner={owner?.id ?? ownerId}
-                          retry={() => openPlans.retry(inlineBriefId)}
-                        />
-                      )}
-                    </>
-                  )}
-                </>
-              )}
-              {tab.kind === 'plans' && thread && (
-                <PlanList
-                  index={
-                    plansIndex.index && {
-                      ...plansIndex.index,
-                      plans: plansIndex.index.plans.filter((plan) => plan.kind !== 'brief'),
-                    }
-                  }
-                  error={plansIndex.error}
-                  retry={plansIndex.retry}
-                  threadId={thread.id}
-                  delegate={thread.delegate}
-                  needs={needsHuman}
-                  selectThread={select}
-                  open={openPlan}
-                  create={() =>
-                    openWorkspaceTab({
-                      id: `new-plan:${thread.id}`,
-                      kind: 'new-plan',
-                      threadId: thread.id,
-                    })
-                  }
-                />
-              )}
-              {tab.kind === 'needs' && (
-                <StatusBoard
-                  needs={needsHuman}
-                  threads={threads}
-                  warps={warps}
-                  selectedThreadId={thread?.id}
-                  active={visible && workspace.active === tab.id}
-                  focusEvent={statusEvent}
-                  openEvent={
-                    openStatusEvent ??
-                    ((event) => {
-                      if (event.recordThreadId)
-                        openNeed(event.recordThreadId, event.itemId ?? undefined);
-                    })
-                  }
-                  openThread={openNeed}
-                  filesOf={filesOf}
-                  openWarp={(id) => openWarp?.(id)}
-                  openMilestone={(threadId, id) => void openMilestone(threadId, id)}
-                  fail={fail}
-                />
-              )}
-              {tab.kind === 'simulator' && (
-                <Suspense fallback={null}>
-                  <SimulatorPane
-                    active={visible && workspace.active === tab.id}
-                    agentDevices={agentSimulators}
-                    agentActivity={agentSimulatorActivity}
-                    thread={thread}
-                    threads={threads}
-                    warps={warps}
-                    select={select}
-                  />
-                </Suspense>
-              )}
-              {tab.kind === 'analytics' && (
-                <Analytics
-                  warps={warps}
-                  threads={threads}
-                  active={visible && workspace.active === tab.id}
-                  openThread={openNeed}
-                />
-              )}
-              {tab.kind === 'memory' && (
-                <Memory
-                  threads={threads}
-                  thread={thread}
-                  enabled={Boolean(config.memory?.enabled)}
-                  consumeByDefault={config.memory?.defaults.consume ?? true}
-                  setEnabled={(enabled) =>
-                    void act({ action: 'set_config', patch: { memory: { enabled } } }).catch(fail)
-                  }
-                  select={select}
-                  fail={fail}
-                />
-              )}
-              {tab.kind === 'daily' && (
-                <Daily
-                  active={visible && workspace.active === tab.id}
-                  pageReplies={config.pageReplies}
-                  threads={threads}
-                  warps={warps}
-                  focus={focusDaily}
-                  select={select}
-                  fail={fail}
-                  needsHuman={needsHuman}
-                  openNeed={openNeed}
-                  filesOf={filesOf}
-                  quoteTarget={quoteTarget}
-                />
-              )}
-              {(tab.kind === 'plan' || tab.kind === 'new-plan') && (
-                <>
-                  {planEntry?.error && !planEntry.offline && plan && (
-                    <div className="plan-load-warning" role="alert">
-                      <span>
-                        Couldn't refresh this {isBriefTab ? 'brief' : 'plan'}: {planEntry.error}
-                      </span>
-                      <button
-                        onClick={() => tab.kind === 'plan' && openPlans.retry(tab.artifactId)}
-                      >
-                        Retry
-                      </button>
-                    </div>
-                  )}
-                  {isBriefTab && (
-                    <BriefBar
-                      brief={briefMeta?.kind === 'brief' ? briefMeta : undefined}
-                      owner={owner}
-                      warp={ownerWarp}
-                      warpCaptain={ownerWarpCaptain}
-                      onOpenBriefsTab={() => goToBriefsTab(tab.id)}
-                      onOpenOwner={owner ? () => openBriefOwner(owner.id, tab) : undefined}
-                      onOpenWarpCaptain={
-                        ownerWarpCaptain
-                          ? () => openBriefOwner(ownerWarpCaptain.id, tab)
-                          : undefined
-                      }
-                      onReference={
-                        referenceBrief && briefMeta?.kind === 'brief'
-                          ? () => referenceBrief(briefMeta)
-                          : undefined
-                      }
-                      onToggleArchive={
-                        briefMeta?.kind === 'brief'
-                          ? (archived) => archiveBrief(briefMeta, archived, tab)
-                          : undefined
-                      }
-                    />
-                  )}
-                  {owner && (plan || tab.kind === 'new-plan') ? (
-                    <>
-                      {!!plan?.previousOwners?.length && (
-                        <div className="plan-provenance">
-                          Owned by{' '}
-                          <button
-                            onClick={() => {
-                              select(owner.id);
+                            saved={(plan) => {
+                              if (tab.kind === 'new-plan')
+                                change(
+                                  (state) =>
+                                    openTab(closeTab(state, tab.id), {
+                                      id: `plan:${plan.id}`,
+                                      kind: 'plan',
+                                      artifactId: plan.id,
+                                      threadId: plan.threadId,
+                                      artifactKind: plan.kind,
+                                    }),
+                                  true,
+                                );
                             }}
-                          >
-                            {owner.title}
-                          </button>
-                          {' · Delegated from '}
-                          {plan.previousOwners.map((id, position) => (
-                            <span key={id}>
-                              {position > 0 && ', '}
-                              <button
-                                onClick={() => {
-                                  select(id);
-                                }}
-                              >
-                                {threads.find((thread) => thread.id === id)?.title ?? id}
-                              </button>
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                      {mountBriefEditor && (
-                        <PlanPane
-                          key={plan?.id ?? owner.id}
-                          thread={owner}
-                          plan={plan}
-                          commands={commandsFor(tab.id)}
-                          viewActions={workspace.active === tab.id ? viewActions : null}
-                          changed={(dirty, name) => editorChanged(tab.id, dirty, name)}
-                          view={(path) => void view(path, owner).catch(fail)}
-                          quoteTarget={quoteTarget}
-                          openPalette={() => {
-                            select(owner.id);
-                            openPalette();
-                          }}
-                          saved={(plan) => {
-                            if (tab.kind === 'new-plan')
-                              change(
-                                (state) =>
-                                  openTab(closeTab(state, tab.id), {
-                                    id: `plan:${plan.id}`,
-                                    kind: 'plan',
-                                    artifactId: plan.id,
-                                    threadId: plan.threadId,
-                                    artifactKind: plan.kind,
-                                  }),
-                                true,
-                              );
-                          }}
-                          trashed={() => change((state) => closeTab(state, tab.id))}
-                        />
-                      )}
-                    </>
-                  ) : (
-                    <PlanStatus
-                      kind={isBriefTab ? 'brief' : 'plan'}
-                      entry={planEntry}
-                      owner={owner?.id ?? ownerId}
-                      retry={() => tab.kind === 'plan' && openPlans.retry(tab.artifactId)}
-                    />
-                  )}
-                </>
-              )}
-              {tab.kind === 'browser' && (
-                <BrowserPage
-                  tab={tab}
-                  active={visible && workspace.active === tab.id}
-                  update={(patch) => patchBrowserTab(tab.id, patch)}
-                  fail={fail}
-                />
-              )}
-              {tab.kind === 'image' && (
-                <ImagePreview
-                  key={`${tab.id}:${reopenNonce[tab.id] ?? 0}`}
-                  src={pathReference(tab.path)}
-                  cwd={tab.cwd}
-                  host={tab.host}
-                  alt={title(tab)}
-                  variant="document"
-                />
-              )}
-              {tab.kind === 'external' && (
-                <div className="file-unavailable">
-                  <p>
-                    {tab.reason === 'binary'
-                      ? 'This file isn’t a text document.'
-                      : 'This file is too large for the editor (2 MiB limit).'}
-                  </p>
-                  <p className="muted">{tab.path}</p>
-                  <div className="actions">
-                    {tab.host === null && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void invoke('open_external_file', {
-                            path: tab.path,
-                            cwd: tab.cwd,
-                            host: tab.host,
-                          }).catch(fail);
-                        }}
-                      >
-                        Open in default app
-                      </button>
+                            trashed={() => change((state) => closeTab(state, tab.id))}
+                          />
+                        )}
+                      </>
+                    ) : (
+                      <PlanStatus
+                        kind={isBriefTab ? 'brief' : 'plan'}
+                        entry={planEntry}
+                        owner={owner?.id ?? ownerId}
+                        retry={() => tab.kind === 'plan' && openPlans.retry(tab.artifactId)}
+                      />
                     )}
-                    <button
-                      type="button"
-                      onClick={() => void copyLinkPath(tab.path, null).catch(fail)}
-                    >
-                      Copy path
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => change((state) => closeTab(state, tab.id))}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              )}
-              {tab.kind === 'file' && (
-                <Suspense fallback={<p role="status">Opening editor…</p>}>
-                  <FileEditor
+                  </>
+                )}
+                {tab.kind === 'browser' && (
+                  <BrowserPage
+                    tab={tab}
+                    active={visible && workspace.active === tab.id}
+                    update={(patch) => patchBrowserTab(tab.id, patch)}
+                    fail={fail}
+                  />
+                )}
+                {tab.kind === 'image' && (
+                  <ImagePreview
                     key={`${tab.id}:${reopenNonce[tab.id] ?? 0}`}
-                    path={tab.path}
-                    viewActions={workspace.active === tab.id ? viewActions : null}
-                    fileActions={workspace.active === tab.id ? documentIcons : null}
-                    openDocument={(path) =>
-                      void view(path, thread, tab.cwd, tabMachine(tab)).catch(fail)
-                    }
-                    quoteTarget={quoteTarget}
-                    pageReplies={config.pageReplies}
-                    commands={commandsFor(tab.id)}
-                    renamed={(document) =>
-                      change(
-                        (state) => ({
-                          ...state,
-                          tabs: state.tabs.map((item) =>
-                            item.id === tab.id
-                              ? {
-                                  ...tab,
-                                  id: `file:${fileKey(tab.cwd, document.path, tab.host ?? undefined)}`,
-                                  path: document.path,
-                                }
-                              : item,
-                          ),
-                          active:
-                            state.active === tab.id
-                              ? `file:${fileKey(tab.cwd, document.path, tab.host ?? undefined)}`
-                              : state.active,
-                        }),
-                        true,
-                      )
-                    }
+                    src={pathReference(tab.path)}
                     cwd={tab.cwd}
                     host={tab.host}
-                    active={visible && workspace.active === tab.id}
-                    location={tab.location}
-                    alternateHost={tab.alternateHost}
-                    onOpenAlternate={(alternate) =>
-                      runOpenMachineFile({
-                        path: alternate.path,
-                        host: alternate.host,
-                        location: tab.location
-                          ? { line: tab.location.line, column: tab.location.column }
-                          : undefined,
-                        threadId: thread?.id,
-                        alternateHost: { host: tab.host, path: tab.path },
-                      })
-                    }
-                    dirtyChanged={(dirty) => editorChanged(tab.id, dirty)}
-                    errorChanged={(failed) => tabErrorChanged(tab.id, failed)}
+                    alt={title(tab)}
+                    variant="document"
                   />
-                </Suspense>
+                )}
+                {tab.kind === 'external' && (
+                  <div className="file-unavailable">
+                    <p>
+                      {tab.reason === 'binary'
+                        ? 'This file isn’t a text document.'
+                        : 'This file is too large for the editor (2 MiB limit).'}
+                    </p>
+                    <p className="muted">{tab.path}</p>
+                    <div className="actions">
+                      {tab.host === null && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void invoke('open_external_file', {
+                              path: tab.path,
+                              cwd: tab.cwd,
+                              host: tab.host,
+                            }).catch(fail);
+                          }}
+                        >
+                          Open in default app
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void copyLinkPath(tab.path, null).catch(fail)}
+                      >
+                        Copy path
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => change((state) => closeTab(state, tab.id))}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {tab.kind === 'file' && (
+                  <Suspense fallback={<p role="status">Opening editor…</p>}>
+                    <FileEditor
+                      key={`${tab.id}:${reopenNonce[tab.id] ?? 0}`}
+                      path={tab.path}
+                      viewActions={workspace.active === tab.id ? viewActions : null}
+                      fileActions={workspace.active === tab.id ? documentIcons : null}
+                      openDocument={(path) =>
+                        void view(path, thread, tab.cwd, tabMachine(tab)).catch(fail)
+                      }
+                      quoteTarget={quoteTarget}
+                      pageReplies={config.pageReplies}
+                      commands={commandsFor(tab.id)}
+                      renamed={(document) =>
+                        change(
+                          (state) => ({
+                            ...state,
+                            tabs: state.tabs.map((item) =>
+                              item.id === tab.id
+                                ? {
+                                    ...tab,
+                                    id: `file:${fileKey(tab.cwd, document.path, tab.host ?? undefined)}`,
+                                    path: document.path,
+                                  }
+                                : item,
+                            ),
+                            active:
+                              state.active === tab.id
+                                ? `file:${fileKey(tab.cwd, document.path, tab.host ?? undefined)}`
+                                : state.active,
+                          }),
+                          true,
+                        )
+                      }
+                      cwd={tab.cwd}
+                      host={tab.host}
+                      active={visible && workspace.active === tab.id}
+                      location={tab.location}
+                      alternateHost={tab.alternateHost}
+                      onOpenAlternate={(alternate) =>
+                        runOpenMachineFile({
+                          path: alternate.path,
+                          host: alternate.host,
+                          location: tab.location
+                            ? { line: tab.location.line, column: tab.location.column }
+                            : undefined,
+                          threadId: thread?.id,
+                          alternateHost: { host: tab.host, path: tab.path },
+                        })
+                      }
+                      dirtyChanged={(dirty) => editorChanged(tab.id, dirty)}
+                      errorChanged={(failed) => tabErrorChanged(tab.id, failed)}
+                    />
+                  </Suspense>
+                )}
+              </div>
+            );
+          })}
+          <ChatFind
+            threadId={thread?.id ?? ''}
+            viewport={findViewportRef}
+            content={findContentRef}
+            handle={chatFind}
+            label="Find in document"
+            active={
+              visible && !!activeTab && activeTab.kind !== 'browser' && activeTab.kind !== 'image'
+            }
+            overSheet={inSheet}
+            targetKey={`${workspace.active}:${activeTab?.kind === 'briefs' ? (activeTab.briefId ?? '') : ''}:${findTargetRevision}`}
+            onOpenChange={handleFindOpenChange}
+          />
+        </div>
+        {tabMenu &&
+          createPortal(
+            <ContextMenu ref={tabMenuRef} x={tabMenu.x} y={tabMenu.y} className="editor-tab-menu">
+              {(tabMenu.tab.kind === 'file' ||
+                tabMenu.tab.kind === 'image' ||
+                tabMenu.tab.kind === 'external' ||
+                tabMenu.tab.kind === 'plan') && (
+                <button
+                  role="menuitem"
+                  title={
+                    tabMenu.tab.kind === 'plan'
+                      ? 'Copy path to a Markdown snapshot of the saved document'
+                      : 'Copy absolute file path'
+                  }
+                  onClick={() => {
+                    const tab = tabMenu.tab;
+                    setTabMenu(undefined);
+                    if (tab.kind === 'file' || tab.kind === 'image' || tab.kind === 'external')
+                      void copyText(tab.path).catch(fail);
+                    if (tab.kind === 'plan')
+                      void workflow<string>(tab.threadId, 'export_artifact', { id: tab.artifactId })
+                        .then(copyText)
+                        .catch(fail);
+                  }}
+                >
+                  Copy path
+                </button>
               )}
-            </div>
-          );
-        })}
-        <ChatFind
-          threadId={thread?.id ?? ''}
-          viewport={findViewportRef}
-          content={findContentRef}
-          handle={chatFind}
-          label="Find in document"
-          active={
-            visible && !!activeTab && activeTab.kind !== 'browser' && activeTab.kind !== 'image'
-          }
-          overSheet={inSheet}
-          targetKey={`${workspace.active}:${activeTab?.kind === 'briefs' ? (activeTab.briefId ?? '') : ''}:${findTargetRevision}`}
-          onOpenChange={handleFindOpenChange}
-        />
-      </div>
-      {tabMenu &&
-        createPortal(
-          <ContextMenu ref={tabMenuRef} x={tabMenu.x} y={tabMenu.y} className="editor-tab-menu">
-            {(tabMenu.tab.kind === 'file' ||
-              tabMenu.tab.kind === 'image' ||
-              tabMenu.tab.kind === 'external' ||
-              tabMenu.tab.kind === 'plan') && (
-              <button
-                role="menuitem"
-                title={
-                  tabMenu.tab.kind === 'plan'
-                    ? 'Copy path to a Markdown snapshot of the saved document'
-                    : 'Copy absolute file path'
-                }
-                onClick={() => {
-                  const tab = tabMenu.tab;
-                  setTabMenu(undefined);
-                  if (tab.kind === 'file' || tab.kind === 'image' || tab.kind === 'external')
-                    void copyText(tab.path).catch(fail);
-                  if (tab.kind === 'plan')
-                    void workflow<string>(tab.threadId, 'export_artifact', { id: tab.artifactId })
-                      .then(copyText)
-                      .catch(fail);
-                }}
-              >
-                Copy path
-              </button>
-            )}
-            {tabMenu.tab.kind === 'file' && tabMenuRemote && (
-              <button
-                role="menuitem"
-                onClick={() => {
-                  const remote = tabMenuRemote;
-                  setTabMenu(undefined);
-                  openLinkRemoteForge(
-                    remote.url,
-                    thread?.id,
-                    config.webLinks?.defaultBrowser === true,
-                  );
-                }}
-              >
-                Open on {tabMenuRemote.forge}
-              </button>
-            )}
-            {localFilePath(tabMenu.tab) && (
-              <button
-                role="menuitem"
-                onClick={() => {
-                  const path = localFilePath(tabMenu.tab);
-                  setTabMenu(undefined);
-                  if (path) revealClicked(path);
-                }}
-              >
-                Reveal in Finder
-              </button>
-            )}
-            {tabMenuCommands && (
-              <>
+              {tabMenu.tab.kind === 'file' && tabMenuRemote && (
                 <button
                   role="menuitem"
                   onClick={() => {
-                    setRenameError('');
-                    setRename({ tab: tabMenu.tab, name: tabMenuCommands.name });
+                    const remote = tabMenuRemote;
                     setTabMenu(undefined);
+                    openLinkRemoteForge(
+                      remote.url,
+                      thread?.id,
+                      config.webLinks?.defaultBrowser === true,
+                    );
                   }}
                 >
-                  Rename…
+                  Open on {tabMenuRemote.forge}
                 </button>
-                {tabMenuCommands.actions.map((action) => (
+              )}
+              {localFilePath(tabMenu.tab) && (
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    const path = localFilePath(tabMenu.tab);
+                    setTabMenu(undefined);
+                    if (path) revealClicked(path);
+                  }}
+                >
+                  Reveal in Finder
+                </button>
+              )}
+              {tabMenuCommands && (
+                <>
                   <button
-                    key={action.label}
                     role="menuitem"
-                    disabled={action.disabled}
                     onClick={() => {
-                      action.run();
+                      setRenameError('');
+                      setRename({ tab: tabMenu.tab, name: tabMenuCommands.name });
                       setTabMenu(undefined);
                     }}
                   >
-                    {action.label}
+                    Rename…
                   </button>
-                ))}
-                <hr />
-              </>
-            )}
-            <button
-              role="menuitem"
-              onClick={() => {
-                closeTabClicked(tabMenu.tab.id);
-                setTabMenu(undefined);
+                  {tabMenuCommands.actions.map((action) => (
+                    <button
+                      key={action.label}
+                      role="menuitem"
+                      disabled={action.disabled}
+                      onClick={() => {
+                        action.run();
+                        setTabMenu(undefined);
+                      }}
+                    >
+                      {action.label}
+                    </button>
+                  ))}
+                  <hr />
+                </>
+              )}
+              <button
+                role="menuitem"
+                onClick={() => {
+                  closeTabClicked(tabMenu.tab.id);
+                  setTabMenu(undefined);
+                }}
+              >
+                Close tab
+              </button>
+            </ContextMenu>,
+            window.document.body,
+          )}
+        {rename &&
+          createPortal(
+            <div
+              className="modal-backdrop"
+              onKeyDown={(event) => {
+                if (event.key === 'Escape' && !renaming) {
+                  event.stopPropagation();
+                  setRename(undefined);
+                }
               }}
             >
-              Close tab
-            </button>
-          </ContextMenu>,
-          window.document.body,
-        )}
-      {rename &&
-        createPortal(
-          <div
-            className="modal-backdrop"
-            onKeyDown={(event) => {
-              if (event.key === 'Escape' && !renaming) {
-                event.stopPropagation();
-                setRename(undefined);
-              }
-            }}
-          >
-            <form
-              className="modal editor-rename"
-              role="dialog"
-              aria-label="Rename document"
-              aria-modal="true"
-              onSubmit={(event) => {
-                event.preventDefault();
-                const command = commandsFor(rename.tab.id).current;
-                if (!command || renaming) return;
-                if (rename.name === command.name) {
-                  setRename(undefined);
-                  return;
-                }
-                if (rename.tab.kind === 'file') {
-                  const destination =
-                    rename.tab.path.slice(0, rename.tab.path.lastIndexOf('/') + 1) + rename.name;
-                  if (
-                    workspace.tabs.some(
-                      (tab) =>
-                        tab.kind === 'file' && tab.id !== rename.tab.id && tab.path === destination,
-                    )
-                  ) {
-                    setRenameError('Close the existing editor for this path before renaming.');
+              <form
+                className="modal editor-rename"
+                role="dialog"
+                aria-label="Rename document"
+                aria-modal="true"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const command = commandsFor(rename.tab.id).current;
+                  if (!command || renaming) return;
+                  if (rename.name === command.name) {
+                    setRename(undefined);
                     return;
                   }
-                }
-                setRenaming(true);
-                setRenameError('');
-                void command
-                  .rename(rename.name)
-                  .then(() => setRename(undefined))
-                  .catch((error) => setRenameError(String(error)))
-                  .finally(() => setRenaming(false));
-              }}
-            >
-              <h2>Rename</h2>
-              <input
-                autoFocus
-                aria-label="Name"
-                value={rename.name}
-                disabled={renaming}
-                onFocus={(event) => event.currentTarget.select()}
-                onChange={(event) => setRename({ ...rename, name: event.target.value })}
-              />
-              {renameError && <p role="alert">{renameError}</p>}
-              <div className="actions">
-                <button type="button" disabled={renaming} onClick={() => setRename(undefined)}>
-                  Cancel
-                </button>
-                <button className="primary" disabled={renaming || !rename.name.trim()}>
-                  Rename
-                </button>
-              </div>
-            </form>
-          </div>,
-          window.document.body,
+                  if (rename.tab.kind === 'file') {
+                    const destination =
+                      rename.tab.path.slice(0, rename.tab.path.lastIndexOf('/') + 1) + rename.name;
+                    if (
+                      workspace.tabs.some(
+                        (tab) =>
+                          tab.kind === 'file' &&
+                          tab.id !== rename.tab.id &&
+                          tab.path === destination,
+                      )
+                    ) {
+                      setRenameError('Close the existing editor for this path before renaming.');
+                      return;
+                    }
+                  }
+                  setRenaming(true);
+                  setRenameError('');
+                  void command
+                    .rename(rename.name)
+                    .then(() => setRename(undefined))
+                    .catch((error) => setRenameError(String(error)))
+                    .finally(() => setRenaming(false));
+                }}
+              >
+                <h2>Rename</h2>
+                <input
+                  autoFocus
+                  aria-label="Name"
+                  value={rename.name}
+                  disabled={renaming}
+                  onFocus={(event) => event.currentTarget.select()}
+                  onChange={(event) => setRename({ ...rename, name: event.target.value })}
+                />
+                {renameError && <p role="alert">{renameError}</p>}
+                <div className="actions">
+                  <button type="button" disabled={renaming} onClick={() => setRename(undefined)}>
+                    Cancel
+                  </button>
+                  <button className="primary" disabled={renaming || !rename.name.trim()}>
+                    Rename
+                  </button>
+                </div>
+              </form>
+            </div>,
+            window.document.body,
+          )}
+        {milestone && (milestone.threadId || thread) && (
+          <MilestoneEditor
+            value={milestone}
+            close={() => setMilestone(undefined)}
+            save={async (input) => {
+              await workflow(milestone.threadId ?? thread!.id, 'milestone', input);
+              setMilestone(undefined);
+            }}
+          />
         )}
-      {milestone && (milestone.threadId || thread) && (
-        <MilestoneEditor
-          value={milestone}
-          close={() => setMilestone(undefined)}
-          save={async (input) => {
-            await workflow(milestone.threadId ?? thread!.id, 'milestone', input);
-            setMilestone(undefined);
-          }}
-        />
-      )}
-    </aside>
+      </aside>
+    </OpenBrief>
   );
 }
 

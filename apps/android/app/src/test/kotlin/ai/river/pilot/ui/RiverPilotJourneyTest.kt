@@ -432,7 +432,8 @@ class RiverPilotJourneyTest {
         val second = compose.onNodeWithText("Mac mini")
         primary.assertIsSelected()
         second.assertIsNotSelected()
-        assertTrue(compose.onNodeWithTag("forget-river-pilot").getBoundsInRoot().bottom <= primary.getBoundsInRoot().top)
+        compose.onNodeWithTag("forget-computer-${host.id}").assertExists()
+        assertTrue(compose.onNodeWithTag("add-computer").getBoundsInRoot().top >= second.getBoundsInRoot().bottom)
         val preview = File(File("build/reports/settings").apply { mkdirs() }, "settings-android.png")
         preview.outputStream().use { compose.onRoot().captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, it) }
         second.performClick().assertIsSelected()

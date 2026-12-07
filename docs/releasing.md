@@ -195,9 +195,9 @@ before, including a `.env.local` beside an existing `.env`, run
   to tag- and dispatch-only release publication. Besides the update archive
   (`River-Pilot.app.tar.gz`) and `latest.json`, each build release carries the
   downloads people pick by hand: `River-Pilot.dmg` (the app beside an
-  Applications link in a laid-out window, signed, notarized and stapled; its
+  unnamed link to Applications in a laid-out window, signed, notarized and stapled; its
   background, layout and volume icon come from `scripts/dmg`, whose
-  `render.sh` redraws the background PNG from `background.svg`) and `River-Pilot-macOS.zip`
+  `render.sh` redraws the background PNG from `background.py`) and `River-Pilot-macOS.zip`
   (the stapled app). A release-channel build becomes the repository's
   latest release once it carries all four advertised direct downloads
   (`River-Pilot.dmg`, `River-Pilot-linux-desktop-x86_64.tar.gz`,

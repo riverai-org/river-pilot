@@ -39,6 +39,7 @@ river-pilot-net = { path = "../net" }
 river-pilot-relay-protocol = { path = "../relay-protocol" }
 river-pilot-sync = { path = "../sync" }
 rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
+rustls-provider = { path = "../rustls-provider" }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }

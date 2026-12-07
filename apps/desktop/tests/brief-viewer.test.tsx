@@ -225,6 +225,8 @@ it('opens briefs in-place inside the Briefs tab (Gmail-style), supports icon act
   await act(async () => firstRow.click());
   expect(container.querySelectorAll('.editor-tab')).toHaveLength(1);
   expect(container.querySelectorAll('.editor-tab.brief-tab')).toHaveLength(0);
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
+  expect(history.getState().current.title).toBe('Morning brief');
   expect(
     container.querySelector('.workspace-document-actions')?.getAttribute('data-view-actions'),
   ).toBe('shown');
@@ -320,6 +322,7 @@ it('opens briefs in-place inside the Briefs tab (Gmail-style), supports icon act
       .click(),
   );
   expect(document.getElementById(`tab-plan:${brief1.id}`)).not.toBeNull();
+  expect(document.getElementById(`tab-plan:${brief1.id}`)?.textContent).toBe('Morning brief');
   expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
   expect(history.getState().back.length).toBe(backLenBeforeMove);
   // Standalone brief tab hides Back to briefs, Move to new tab, and Previous/Next cycling,
@@ -620,7 +623,8 @@ it('opens a brief directly in a new standalone tab from the row Open in new tab 
       .querySelector<HTMLButtonElement>('button[aria-label="Open Morning brief in new tab"]')!
       .click(),
   );
-  expect(document.getElementById(`tab-plan:${brief1.id}`)).not.toBeNull();
+  expect(document.getElementById(`tab-plan:${brief1.id}`)?.textContent).toBe('Morning brief');
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
 });
 
 it('preserves unsaved source-editor edits when clicking Move to new tab before the 250 ms draft timer fires', async () => {
@@ -853,7 +857,7 @@ function briefSummaryOf(brief: Artifact) {
   };
 }
 
-it('seeds tab label and persistent BriefBar immediately on frame 1 while cold brief body loads, and never shows "Loading plan…"', async () => {
+it('keeps the Briefs tab titled "Briefs" while seeding persistent BriefBar immediately on frame 1, uses the brief title for standalone tabs, and never shows "Loading plan…"', async () => {
   const pendingPlans = new Map<string, ReturnType<typeof deferred<Artifact | null>>>();
   vi.mocked(workflow).mockImplementation((_threadId, operation, input) => {
     const id = (input as { id?: string } | undefined)?.id;
@@ -894,10 +898,11 @@ it('seeds tab label and persistent BriefBar immediately on frame 1 while cold br
     ),
   );
 
-  // Open cold brief1 while its `plan` IPC fetch is held pending.
+  // Open cold brief1 in-place while its `plan` IPC fetch is held pending:
+  // the main Briefs tab stays titled "Briefs" while the persistent BriefBar shows the brief title immediately.
   await act(async () => container.querySelector<HTMLElement>('.file-list-entry')!.click());
 
-  expect(document.getElementById('tab-briefs')?.textContent).toBe('Morning brief');
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
   const bar = container.querySelector('.brief-bar')!;
   expect(bar).not.toBeNull();
   expect(bar.querySelector('button[aria-label="Back to briefs"]')).not.toBeNull();
@@ -923,12 +928,24 @@ it('seeds tab label and persistent BriefBar immediately on frame 1 while cold br
   // and only then marks the unread brief as read.
   await act(async () => pendingPlans.get(brief1.id)!.resolve({ ...brief1 }));
   expect(container.querySelector('.brief-bar')).toBe(bar);
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
   expect(container.textContent).not.toContain('Loading brief…');
   expect(container.textContent).not.toContain('Loading plan…');
   expect(workflow).toHaveBeenCalledWith('worker', 'set_brief_state', {
     id: brief1.id,
     unread: false,
   });
+
+  // Returning to the list and opening cold brief2 in a new tab uses brief2's title on frame 1
+  // while the Briefs tab remains titled "Briefs".
+  act(() => bar.querySelector<HTMLButtonElement>('button[aria-label="Back to briefs"]')!.click());
+  await act(async () =>
+    container
+      .querySelector<HTMLButtonElement>('button[aria-label="Open Earlier brief in new tab"]')!
+      .click(),
+  );
+  expect(document.getElementById(`tab-plan:${brief2.id}`)?.textContent).toBe('Earlier brief');
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
 });
 
 it('rapid cycling A -> B -> C while B is pending keeps BriefBar mounted, never marks unseen B read, and ignores stale B resolution over C', async () => {
@@ -984,7 +1001,7 @@ it('rapid cycling A -> B -> C while B is pending keeps BriefBar mounted, never m
     barNode.querySelector<HTMLButtonElement>('button[aria-label="Next brief"]')!.click(),
   );
   expect(container.querySelector('.brief-bar')).toBe(barNode);
-  expect(document.getElementById('tab-briefs')?.textContent).toBe('Earlier brief');
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
   expect(barNode.querySelector('.brief-bar-title')?.textContent).toBe('Earlier brief');
   expect(barNode.querySelector('.brief-bar-position')?.textContent).toBe('2 / 3');
   expect(container.textContent).toContain('Loading brief…');
@@ -995,7 +1012,7 @@ it('rapid cycling A -> B -> C while B is pending keeps BriefBar mounted, never m
     window.dispatchEvent(new KeyboardEvent('keydown', { key: ']', bubbles: true }));
   });
   expect(container.querySelector('.brief-bar')).toBe(barNode);
-  expect(document.getElementById('tab-briefs')?.textContent).toBe('Oldest active brief');
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
   expect(barNode.querySelector('.brief-bar-title')?.textContent).toBe('Oldest active brief');
   expect(barNode.querySelector('.brief-bar-position')?.textContent).toBe('3 / 3');
 
@@ -1005,7 +1022,7 @@ it('rapid cycling A -> B -> C while B is pending keeps BriefBar mounted, never m
 
   await act(async () => gates.get(brief2.id)!.resolve({ ...unreadBrief2 }));
   expect(container.querySelector('.brief-bar')).toBe(barNode);
-  expect(document.getElementById('tab-briefs')?.textContent).toBe('Oldest active brief');
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
   expect(barNode.querySelector('.brief-bar-title')?.textContent).toBe('Oldest active brief');
   expect(barNode.querySelector('.brief-bar-position')?.textContent).toBe('3 / 3');
   expect(container.querySelector('.plan-preview')?.textContent).toContain('Oldest');
@@ -1022,7 +1039,8 @@ it('rapid cycling A -> B -> C while B is pending keeps BriefBar mounted, never m
     barNode.querySelector<HTMLButtonElement>('button[aria-label="Previous brief"]')!.click(),
   );
   expect(container.querySelector('.brief-bar')).toBe(barNode);
-  expect(document.getElementById('tab-briefs')?.textContent).toBe('Earlier brief');
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
+  expect(barNode.querySelector('.brief-bar-title')?.textContent).toBe('Earlier brief');
   expect(container.textContent).not.toContain('Loading brief…');
   expect(container.querySelector('.plan-preview')?.textContent).toContain('Earlier');
   expect(workflow).toHaveBeenCalledWith(unreadBrief2.threadId, 'set_brief_state', {
@@ -1182,7 +1200,7 @@ it('refreshes a newer brief revision in the background without flashing a loadin
   expect(container.textContent).not.toContain('Loading brief…');
   expect(container.textContent).not.toContain('Loading plan…');
   expect(container.querySelector('.plan-preview')?.textContent).toContain('Revision two body');
-  expect(document.getElementById('tab-briefs')?.textContent).toBe('Morning brief v3');
+  expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
   expect(container.querySelector('.brief-bar-title')?.textContent).toBe('Morning brief v3');
 
   // Once rev-3 resolves, the preview updates seamlessly in place.

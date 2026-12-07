@@ -995,6 +995,7 @@ pub(crate) async fn ask_model(core: &Core, call: Call) -> Result<Reply> {
         effort: None,
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let (sink, mut drain) = tokio::sync::mpsc::channel(64);

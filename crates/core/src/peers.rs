@@ -1742,6 +1742,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::REQUEST_OUTCOMES,
     link::PAGE_REPLY,
     link::CANONICAL_DOCUMENT_PATHS,
+    link::RICH_HTML_BRIEFS,
     link::PEER_ANSWER,
     link::WINDOWS_PATHS,
     // It links to a shared daemon one way, as its client (`link::client`).

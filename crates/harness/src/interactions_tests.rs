@@ -35,6 +35,7 @@ fn request() -> Request {
         effort: Some("high".into()),
         thread: Some("local-thread".into()),
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     }
 }

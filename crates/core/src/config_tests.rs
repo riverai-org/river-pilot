@@ -319,6 +319,45 @@ fn web_links_open_in_a_browser_tab_until_their_own_file_says_the_default_browser
 }
 
 #[test]
+fn rich_html_briefs_default_off_and_live_in_their_own_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let setting = dir.path().join("briefs.toml");
+    fs_err::write(&path, "defaultModel = \"gpt-5.5\"\n").unwrap();
+    // No file yet: off by default, backwards-compatible with existing configs.
+    let config = load(&path).unwrap();
+    assert!(!config.briefs.rich_html);
+    assert_eq!(json!(config)["briefs"]["richHtml"], false);
+
+    let config = patch_file(&path, json!({"briefs": {"richHtml": true}})).unwrap();
+    assert!(config.briefs.rich_html);
+    assert_eq!(json!(config)["briefs"]["richHtml"], true);
+    // Persists to briefs.toml and reloads cleanly.
+    assert!(load(&path).unwrap().briefs.rich_html);
+    // Builds that reject unknown keys in `config.toml` still read it unchanged after a rollback.
+    let main_config = fs_err::read_to_string(&path).unwrap();
+    assert!(!main_config.contains("briefs"), "{main_config}");
+    assert!(!main_config.contains("richHtml"), "{main_config}");
+
+    for bad in [json!({"richHtml": "yes"}), json!({"unknownKey": true})] {
+        assert!(patch_file(&path, json!({"briefs": bad})).is_err());
+        assert!(load(&path).unwrap().briefs.rich_html);
+    }
+
+    let config = patch_file(&path, json!({"briefs": {"richHtml": false}})).unwrap();
+    assert!(!config.briefs.rich_html);
+    assert!(!load(&path).unwrap().briefs.rich_html);
+
+    // An empty briefs.toml keeps the default (false).
+    fs_err::write(&setting, "").unwrap();
+    assert!(!load(&path).unwrap().briefs.rich_html);
+
+    fs_err::write(&setting, "richHtml = 1\n").unwrap();
+    let error = format!("{:#}", load(&path).unwrap_err());
+    assert!(error.contains("briefs.toml"), "{error}");
+}
+
+#[test]
 fn the_status_bar_reads_and_patches_its_own_side_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -1241,10 +1280,17 @@ fn default_windows_match_provider_docs() {
         ("gpt-5.5-pro", 272_000),
         ("gpt-6-astra", 272_000),
         ("kimi-k2", 200_000),
-        ("moonshotai/Kimi-K3.1-Pro", 1_000_000),
+        ("kimi-k3.1-pro", 200_000),
+        ("moonshotai/Kimi-K3.1-Pro", 200_000),
     ] {
         assert_eq!(config.window(model, 0), window, "{model}");
     }
+    assert_eq!(
+        config
+            .model_info("moonshotai/Kimi-K3.1-Pro")
+            .context_windows,
+        vec![200_000, 1_000_000]
+    );
 }
 
 #[test]
@@ -1255,12 +1301,12 @@ fn k31_context_selections_survive_upgrade_and_rollback() {
         previous.models.remove(key);
     }
 
-    for model in [
-        "moonshotai/Kimi-K3.1-Pro",
-        "gemini-4-neon",
-        "gemini-4-carbon",
-        "gemini-4-hydrogen",
-        "gemini-3.8-flash",
+    for (model, expected_default) in [
+        ("moonshotai/Kimi-K3.1-Pro", 200_000),
+        ("gemini-4-neon", 1_000_000),
+        ("gemini-4-carbon", 1_000_000),
+        ("gemini-4-hydrogen", 1_000_000),
+        ("gemini-3.8-flash", 1_000_000),
     ] {
         // Old hosts use the fallback tiers; saved explicit choices must resume.
         for window in previous.model_info(model).context_windows {
@@ -1274,8 +1320,20 @@ fn k31_context_selections_survive_upgrade_and_rollback() {
                 .validate_context_window(model, Some(window))
                 .unwrap();
         }
-        assert_eq!(current.window(model, 0), 1_000_000);
+        assert_eq!(current.window(model, 0), expected_default, "{model}");
     }
+    assert_eq!(
+        current
+            .model_info("moonshotai/Kimi-K3.1-Pro")
+            .context_windows,
+        vec![200_000, 1_000_000]
+    );
+    current
+        .validate_context_window("moonshotai/Kimi-K3.1-Pro", Some(200_000))
+        .unwrap();
+    current
+        .validate_context_window("moonshotai/Kimi-K3.1-Pro", Some(1_000_000))
+        .unwrap();
 }
 
 #[test]
@@ -1350,7 +1408,7 @@ fn only_gemini_models_preempt_a_model_call_for_a_steer() {
 }
 
 #[test]
-fn only_gemini_models_wait_longer_for_dispatched_calls() {
+fn only_gemini_and_kimi_models_wait_longer_for_dispatched_calls() {
     let defaults = Config::default();
     for model in [
         "claude-opus-5-5",
@@ -1364,9 +1422,18 @@ fn only_gemini_models_wait_longer_for_dispatched_calls() {
             Duration::from_millis(1500),
             "{model}"
         );
+        assert!(!defaults.wakes_during_grace(model), "{model}");
     }
-    for model in ["gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash"] {
+    for model in [
+        "gemini-4-carbon",
+        "gemini-4-argon",
+        "gemini-3.8-flash",
+        "kimi-k3.1-pro",
+        "moonshotai/Kimi-K3.1-Pro",
+        "KIMI-K2",
+    ] {
         assert_eq!(defaults.grace(model), Duration::from_secs(10), "{model}");
+        assert!(defaults.wakes_during_grace(model), "{model}");
     }
     let dir = tempfile::tempdir().unwrap();
     let config = patch_file(
@@ -1377,6 +1444,50 @@ fn only_gemini_models_wait_longer_for_dispatched_calls() {
     assert_eq!(config.grace("claude-opus-5-5"), Duration::from_millis(900));
     assert_eq!(config.grace("gpt-6-astra"), Duration::from_millis(900));
     assert_eq!(config.grace("gemini-4-carbon"), Duration::from_secs(10));
+    assert_eq!(
+        config.grace("moonshotai/Kimi-K3.1-Pro"),
+        Duration::from_secs(10)
+    );
+    assert_eq!(config.grace("kimi-k3.1-pro"), Duration::from_secs(10));
+
+    // A higher explicit graceMs wins over the 10 s floor.
+    let higher = patch_file(
+        &dir.path().join("config-high.toml"),
+        json!({"harness": {"graceMs": 15_000}}),
+    )
+    .unwrap();
+    assert_eq!(
+        higher.grace("moonshotai/Kimi-K3.1-Pro"),
+        Duration::from_secs(15)
+    );
+
+    // Provider prefixes are stripped before matching Kimi, so a provider named
+    // `kimi` serving a non-Kimi model stays at the default grace, while a
+    // provider-qualified Kimi reference gets the 10 s floor.
+    let custom = Config {
+        providers: vec![
+            crate::provider::Provider::new(
+                "kimi",
+                crate::provider::Api::Responses,
+                "https://example.invalid/v1",
+                river_pilot_harness::Credential::None,
+            ),
+            crate::provider::Provider::new(
+                "hosted",
+                crate::provider::Api::Responses,
+                "https://example.invalid/v1",
+                river_pilot_harness::Credential::None,
+            ),
+        ],
+        ..Config::default()
+    };
+    assert_eq!(custom.grace("kimi/gpt-5.5"), Duration::from_millis(1500));
+    assert!(!custom.wakes_during_grace("kimi/gpt-5.5"));
+    assert_eq!(
+        custom.grace("hosted/moonshotai/Kimi-K3.1-Pro"),
+        Duration::from_secs(10)
+    );
+    assert!(custom.wakes_during_grace("hosted/moonshotai/Kimi-K3.1-Pro"));
 }
 
 #[test]
@@ -1537,6 +1648,7 @@ fn config_serializes_round_trip() {
     file.as_table_mut().unwrap().remove("chatTables");
     file.as_table_mut().unwrap().remove("titleBar");
     file.as_table_mut().unwrap().remove("webLinks");
+    file.as_table_mut().unwrap().remove("briefs");
     file.as_table_mut().unwrap().remove("statusBar");
     file.as_table_mut().unwrap().remove("webSearch");
     file.as_table_mut().unwrap().remove("webSearchMode");

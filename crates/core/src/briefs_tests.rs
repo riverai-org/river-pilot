@@ -717,6 +717,633 @@ fn brief_state_changes_invalidate_thread_archive_and_survive_restore() -> Result
     Ok(())
 }
 
+#[test]
+fn brief_format_detection_distinguishes_html_documents_from_markdown_with_html() {
+    use crate::briefs::{BriefFormat, detect_brief_format, is_html_brief};
+
+    // True self-contained HTML briefs.
+    for html in [
+        "<!DOCTYPE html><html><body><h1>Report</h1></body></html>",
+        "  \n<!doctype html>\n<html lang=\"en\" data-theme=\"light\"><body>Hi</body></html>",
+        "\u{FEFF}<!DOCTYPE html><html><head><style>body{}</style></head><body>ok</body></html>",
+        "<!-- generated brief -->\n<!DOCTYPE html><html><body>ok</body></html>",
+        "<html lang=\"en\"><body><svg viewBox=\"0 0 10 10\"></svg></body></html>",
+        "<html><body>minimal</body></html>",
+        "<head><style>body{color:var(--ink)}</style></head><body>Hi</body>",
+        "<body class=\"sheet\"><h1>Hi</h1></body>",
+        "<style>:root{--bg:#fff}</style>\n<main><h1>Styled fragment</h1></main>",
+        "<!-- header -->\n<STYLE type=\"text/css\">.k{}</STYLE><section><p>KPI</p></section>",
+    ] {
+        assert!(is_html_brief(html), "expected HTML for: {html:?}");
+        assert_eq!(detect_brief_format(html), BriefFormat::Html);
+    }
+
+    // Markdown briefs (including inline HTML tags and fenced HTML blocks) must stay Markdown.
+    for markdown in [
+        "",
+        "   \n\t  ",
+        "# Weekly Status\n\nAll checks green.",
+        "```html\n<!DOCTYPE html>\n<html><body>Example</body></html>\n```",
+        "# Report\n\nHere is an example:\n\n```html\n<!DOCTYPE html><html></html>\n```",
+        "The rendered page begins with `<!DOCTYPE html>` and `<html lang=\"en\">`.",
+        "<details><summary>Details</summary>\n\n- item 1\n</details>",
+        "<div align=\"center\">\n\n# Centered Heading\n\n</div>",
+        "<table><tr><th>A</th></tr><tr><td>1</td></tr></table>",
+        "<img src=\"chart.png\" alt=\"chart\">\n\n# Findings",
+        "<!-- note -->\n# Heading after comment",
+        "<html-widget>custom element in markdown</html-widget>",
+        "<html",
+        "<!DOCTYPE xml><root/>",
+        "<style>body{}</style>\n# Markdown heading after style",
+    ] {
+        assert!(
+            !is_html_brief(markdown),
+            "expected Markdown for: {markdown:?}"
+        );
+        assert_eq!(detect_brief_format(markdown), BriefFormat::Markdown);
+    }
+}
+
+#[test]
+fn html_briefs_persist_html_alongside_markdown_fallback_for_older_readers_and_rollback()
+-> Result<()> {
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let owner = thread(&mut store, "Author")?;
+    let raw_html = r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <title>Ignored Head Title</title>
+  <style>:root { --bg: #fff; } .hidden { display: none; }</style>
+  <script>alert('xss')</script>
+</head>
+<body>
+  <main>
+    <h1>Storage Architecture</h1>
+    <p>Throughput improved 2.4x. See <a href="thread:11111111-1111-1111-1111-111111111111">Bench Thread</a>,
+       <a href="brief:22222222-2222-2222-2222-222222222222">Prior Brief</a>,
+       <a href="src/storage.rs#L42">storage.rs</a>,
+       <a href="https://example.com/spec">Spec</a>,
+       <a href="#top">Top</a>, and
+       <a href="javascript:alert(1)">Unsafe</a>.</p>
+    <svg viewBox="0 0 100 40"><defs><style>.a{}</style></defs><text>Ingest Pipeline</text></svg>
+    <table>
+      <tr><th>Metric</th><th>Value</th></tr>
+      <tr><td>Latency</td><td>12 ms</td></tr>
+    </table>
+    <details><summary>Details</summary><ul><li>Item one</li><li>Item two</li></ul></details>
+  </main>
+</body>
+</html>"##;
+
+    let created = store.create_brief(
+        &owner,
+        json!({
+            "title": "Storage Architecture",
+            "summary": "2.4x throughput gain",
+            "text": raw_html,
+        }),
+    )?;
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["html"], raw_html);
+
+    // Older desktop/mobile readers and rolled-back builds read `text` as Markdown.
+    let fallback = created["text"].as_str().unwrap();
+    assert!(
+        !fallback.contains("<!DOCTYPE") && !fallback.contains("<style>"),
+        "fallback text must be readable Markdown, not raw HTML: {fallback}"
+    );
+    assert!(fallback.contains("# Storage Architecture"), "{fallback}");
+    assert!(
+        fallback.contains("[Bench Thread](thread:11111111-1111-1111-1111-111111111111)"),
+        "{fallback}"
+    );
+    assert!(
+        fallback.contains("[Prior Brief](brief:22222222-2222-2222-2222-222222222222)"),
+        "{fallback}"
+    );
+    assert!(
+        fallback.contains("[storage.rs](src/storage.rs#L42)"),
+        "{fallback}"
+    );
+    assert!(
+        fallback.contains("[Spec](https://example.com/spec)"),
+        "{fallback}"
+    );
+    assert!(
+        !fallback.contains("javascript:"),
+        "unsafe hrefs must not become Markdown links: {fallback}"
+    );
+    assert!(fallback.contains("Ingest Pipeline"), "{fallback}");
+    assert!(fallback.contains("| Metric | Value |"), "{fallback}");
+    assert!(fallback.contains("| Latency | 12 ms |"), "{fallback}");
+    assert!(fallback.contains("- Item one"), "{fallback}");
+
+    // Plan summaries strip both `text` and `html` bodies.
+    let summaries = store.plan_summaries()?;
+    let summary_row = summaries["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap();
+    assert!(summary_row.get("text").is_none());
+    assert!(summary_row.get("html").is_none());
+
+    // Renaming via update_note preserves both `html` and Markdown `text`.
+    let renamed = store.update_note(
+        &owner,
+        &json!({"id": id, "revision": 1, "name": "Storage Architecture v2"}),
+    )?;
+    assert_eq!(renamed["html"], raw_html);
+    assert_eq!(renamed["text"], fallback);
+
+    // Editing HTML via update_note updates both `html` and Markdown `text`.
+    let updated_html = "<!DOCTYPE html><html><body><h1>Updated</h1><p>Fresh</p></body></html>";
+    let edited = store.update_note(
+        &owner,
+        &json!({"id": id, "revision": 2, "name": "Storage Architecture v2", "plan": updated_html}),
+    )?;
+    assert_eq!(edited["html"], updated_html);
+    assert!(edited["text"].as_str().unwrap().contains("# Updated"));
+
+    // Converting back to plain Markdown clears `html`.
+    let converted = store.update_brief(
+        &owner,
+        json!({"id": id, "revision": 3, "text": "# Plain Markdown\n\nConverted."}),
+    )?;
+    assert!(converted.get("html").is_none());
+    assert_eq!(converted["text"], "# Plain Markdown\n\nConverted.");
+    assert!(store.plan(&id)?.get("html").is_none());
+
+    // Advertises `rich_html_briefs` capability so desktop clients know HTML saves
+    // preserve the Markdown fallback.
+    assert!(crate::peers::DIAL_CAPABILITIES.contains(&crate::link::RICH_HTML_BRIEFS));
+    Ok(())
+}
+
+#[test]
+fn html_briefs_survive_legacy_client_edits_and_rolled_back_daemon_renames() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let owner = thread(&mut store, "Author")?;
+    let raw_html = "<!DOCTYPE html><html><body><h1>Architecture</h1><p>Diagram</p></body></html>";
+
+    let created = store.create_brief(
+        &owner,
+        json!({"title": "Architecture", "summary": "With SVG", "text": raw_html}),
+    )?;
+    let id = created["id"].as_str().unwrap().to_owned();
+    let fallback_text = created["text"].as_str().unwrap().to_owned();
+
+    // 1. Older desktop client editing the fallback text via `update_note` without
+    // explicit `format: "markdown"` must be refused rather than silently dropping `html`.
+    let legacy_edit = store.update_note(
+        &owner,
+        &json!({
+            "id": id,
+            "revision": 1,
+            "name": "Architecture",
+            "plan": "# Architecture\n\nMinor typo fix",
+        }),
+    );
+    assert!(
+        legacy_edit.unwrap_err().to_string().contains("HTML brief"),
+        "legacy update_note without format conversion must not erase html"
+    );
+    assert_eq!(store.plan(&id)?["html"], raw_html);
+
+    // 2. Simulate a rolled-back daemon (`ff215656`) performing a title-only rename:
+    // its `update_artifact` writes revision 2 with identical `text` and drops `html`.
+    let rolled_back_body = json!({
+        "id": id,
+        "threadId": owner,
+        "kind": "brief",
+        "title": "Architecture (Renamed on Rollback)",
+        "text": fallback_text,
+        "summary": "With SVG",
+        "todos": [],
+        "revision": 2,
+        "at": "2026-12-06T03:00:00Z",
+        "unread": false,
+        "archived": false,
+    });
+    store.conn.execute(
+        "UPDATE artifacts SET body=?2 WHERE id=?1",
+        rusqlite::params![id, rolled_back_body.to_string()],
+    )?;
+    store.conn.execute(
+        "INSERT INTO artifact_revisions VALUES(?1, 2, ?2)",
+        rusqlite::params![id, rolled_back_body.to_string()],
+    )?;
+
+    // Upgraded daemon recovers `html` transparently on `plan()` and `plans_matching()`.
+    let recovered = store.plan(&id)?;
+    assert_eq!(recovered["title"], "Architecture (Renamed on Rollback)");
+    assert_eq!(recovered["html"], raw_html);
+    let matched = store.plans_matching(&id[..8])?;
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0]["html"], raw_html);
+
+    // Subsequent title-only rename on the upgraded daemon re-persists `html`.
+    let renamed_again = store.update_note(
+        &owner,
+        &json!({"id": id, "revision": 2, "name": "Architecture v3"}),
+    )?;
+    assert_eq!(renamed_again["html"], raw_html);
+    assert_eq!(renamed_again["revision"], 3);
+
+    // 3. Explicit conversion (`format: "markdown"`) via `update_note` clears `html`
+    // permanently and must not be resurrected by revision recovery.
+    let converted = store.update_note(
+        &owner,
+        &json!({
+            "id": id,
+            "revision": 3,
+            "name": "Architecture v3",
+            "plan": fallback_text,
+            "format": "markdown",
+        }),
+    )?;
+    assert!(converted.get("html").is_none());
+    assert_eq!(converted["format"], "markdown");
+    assert!(store.plan(&id)?.get("html").is_none());
+    assert!(store.plan(&id)?.get("recoveredHtml").is_none());
+
+    // 4. Rollback fallback-body edit sequence: create HTML brief, roll back to
+    // older daemon, edit one word of fallback `text` (dropping `html`), then
+    // upgrade. The prior HTML must stay exposed as `recoveredHtml`, legacy
+    // writes without explicit conversion must remain blocked, and callers can
+    // either restore HTML or explicitly convert to Markdown.
+    let created2 = store.create_brief(
+        &owner,
+        json!({"title": "Rollout", "summary": "With diagram", "text": raw_html}),
+    )?;
+    let id2 = created2["id"].as_str().unwrap().to_owned();
+    let edited_fallback = "# Architecture\n\nDiagram (typo fixed during rollback)";
+    let rollback_edited = json!({
+        "id": id2,
+        "threadId": owner,
+        "kind": "brief",
+        "title": "Rollout",
+        "text": edited_fallback,
+        "summary": "With diagram",
+        "todos": [],
+        "revision": 2,
+        "at": "2026-12-06T03:05:00Z",
+        "unread": false,
+        "archived": false,
+    });
+    store.conn.execute(
+        "UPDATE artifacts SET body=?2 WHERE id=?1",
+        rusqlite::params![id2, rollback_edited.to_string()],
+    )?;
+    store.conn.execute(
+        "INSERT INTO artifact_revisions VALUES(?1, 2, ?2)",
+        rusqlite::params![id2, rollback_edited.to_string()],
+    )?;
+
+    let after_upgrade = store.plan(&id2)?;
+    assert_eq!(after_upgrade["text"], edited_fallback);
+    assert!(after_upgrade.get("html").is_none());
+    assert_eq!(after_upgrade["recoveredHtml"], raw_html);
+    assert_eq!(after_upgrade["recoveredHtmlRevision"], 1);
+
+    // Title-only rename while recovery is unresolved must preserve `recoveredHtml`
+    // in the returned artifact so the UI keeps Restore HTML / Keep Markdown visible.
+    let renamed_unresolved = store.update_note(
+        &owner,
+        &json!({"id": id2, "revision": 2, "name": "Rollout Renamed"}),
+    )?;
+    assert_eq!(renamed_unresolved["revision"], 3);
+    assert_eq!(renamed_unresolved["title"], "Rollout Renamed");
+    assert_eq!(renamed_unresolved["recoveredHtml"], raw_html);
+    assert_eq!(renamed_unresolved["recoveredHtmlRevision"], 1);
+
+    // Legacy `update_note` without explicit `format: "markdown"` still refuses
+    // to discard `recoveredHtml`.
+    assert!(
+        store
+            .update_note(
+                &owner,
+                &json!({"id": id2, "revision": 3, "name": "Rollout Renamed", "plan": "# Another edit"}),
+            )
+            .is_err()
+    );
+
+    // Restoring the recovered HTML puts it back in `html` and clears `recoveredHtml`.
+    let restored = store.update_note(
+        &owner,
+        &json!({"id": id2, "revision": 3, "name": "Rollout Renamed", "plan": raw_html}),
+    )?;
+    assert_eq!(restored["html"], raw_html);
+    assert!(restored.get("recoveredHtml").is_none());
+    let reread = store.plan(&id2)?;
+    assert_eq!(reread["html"], raw_html);
+    assert!(reread.get("recoveredHtml").is_none());
+
+    // Conversely, confirming Markdown conversion after a rollback body edit
+    // clears `recoveredHtml` permanently.
+    let rollback_edited2 = json!({
+        "id": id2,
+        "threadId": owner,
+        "kind": "brief",
+        "title": "Rollout Renamed",
+        "text": edited_fallback,
+        "summary": "With diagram",
+        "todos": [],
+        "revision": 5,
+        "at": "2026-12-06T03:06:00Z",
+        "unread": false,
+        "archived": false,
+    });
+    store.conn.execute(
+        "UPDATE artifacts SET body=?2 WHERE id=?1",
+        rusqlite::params![id2, rollback_edited2.to_string()],
+    )?;
+    store.conn.execute(
+        "INSERT INTO artifact_revisions VALUES(?1, 5, ?2)",
+        rusqlite::params![id2, rollback_edited2.to_string()],
+    )?;
+    assert_eq!(store.plan(&id2)?["recoveredHtml"], raw_html);
+    let kept_md = store.update_note(
+        &owner,
+        &json!({
+            "id": id2,
+            "revision": 5,
+            "name": "Rollout Renamed",
+            "plan": edited_fallback,
+            "format": "markdown",
+        }),
+    )?;
+    assert!(kept_md.get("html").is_none());
+    assert_eq!(kept_md["format"], "markdown");
+    let final_read = store.plan(&id2)?;
+    assert!(final_read.get("html").is_none());
+    assert!(final_read.get("recoveredHtml").is_none());
+    Ok(())
+}
+
+#[test]
+fn html_brief_markdown_fallback_handles_malformed_attrs_indentation_and_large_ampersands()
+-> Result<()> {
+    use crate::briefs::brief_html_to_markdown;
+
+    // Malformed anchor attributes (`/`, `=`) must terminate cleanly without hanging.
+    let malformed = r#"<!DOCTYPE html><html><body><a / href="https://example.com/a">A</a> <a =x / href="https://example.com/b">B</a></body></html>"#;
+    let md = brief_html_to_markdown(malformed, "Malformed", "Summary");
+    assert!(md.contains("[A](https://example.com/a)"), "{md}");
+    assert!(md.contains("[B](https://example.com/b)"), "{md}");
+
+    // Indentation inside `<pre>` fenced blocks (including indented first lines
+    // such as YAML snippets) must be preserved verbatim.
+    let code_html = "<!DOCTYPE html><html><body><h1>Example</h1><pre><code>def run(ready):\n    if ready:\n        return 1\n</code></pre><pre>  first: 1\n  second: 2</pre></body></html>";
+    let code_md = brief_html_to_markdown(code_html, "Example", "Code");
+    assert!(
+        code_md.contains("def run(ready):\n    if ready:\n        return 1"),
+        "expected preserved Python indentation in fallback:\n{code_md}"
+    );
+    assert!(
+        code_md.contains("```\n  first: 1\n  second: 2\n```"),
+        "expected preserved first-line indentation in <pre>:\n{code_md}"
+    );
+
+    // Preformatted blocks containing triple backticks must use a longer outer
+    // fence so embedded YAML indentation and following prose/citations survive.
+    let nested_fence_html = r#"<!DOCTYPE html><html><body><pre>```yaml
+  a: 1
+  b: 2
+```</pre><p>After <a href="https://example.com/ok">Citation</a></p></body></html>"#;
+    let nested_md = brief_html_to_markdown(nested_fence_html, "Nested", "Summary");
+    assert!(
+        nested_md.contains("````\n```yaml\n  a: 1\n  b: 2\n```\n````"),
+        "expected 4-backtick outer fence preserving embedded indentation:\n{nested_md}"
+    );
+    assert!(
+        nested_md.contains("After [Citation](https://example.com/ok)"),
+        "expected following citation outside code fence:\n{nested_md}"
+    );
+
+    // Inline descendant tags (like `<a href="...">`) inside `<pre>` must stay
+    // in place inside the code block rather than flushing outside it.
+    let pre_link_html = r#"<!DOCTYPE html><html><body><pre>curl <a href="https://example.com">https://example.com</a> -I</pre></body></html>"#;
+    let pre_link_md = brief_html_to_markdown(pre_link_html, "PreLink", "Summary");
+    assert!(
+        pre_link_md.contains("```\ncurl https://example.com -I\n```"),
+        "expected linked text preserved in place inside <pre>:\n{pre_link_md}"
+    );
+
+    // Many literal ampersands without semicolons must decode in linear time.
+    let ampersands = format!(
+        "<!DOCTYPE html><html><body><p>{}</p></body></html>",
+        "&".repeat(100_000)
+    );
+    let decoded = brief_html_to_markdown(&ampersands, "Amp", "Summary");
+    assert_eq!(decoded.len(), 100_000);
+
+    // Raw-text `<style>` containing `<` and quotes (e.g. CSS `content: '<'`)
+    // must not swallow the rest of the document.
+    let css_lt = r#"<!DOCTYPE html><html><head><style>.chevron::before { content: '<'; }</style></head><body><h1>Report</h1><p>Body preserved. See <a href="app/(main)/page.tsx">Page</a>.</p><p><strong>North</strong> <em>America</em> — <code>42</code> <span>ms</span> <a href="https://a.test">A</a> <a href="https://b.test">B</a></p></body></html>"#;
+    let css_md = brief_html_to_markdown(css_lt, "Report", "Summary");
+    assert!(css_md.contains("# Report"), "{css_md}");
+    assert!(css_md.contains("Body preserved."), "{css_md}");
+    // Parenthesized paths encode both `(` and `)` so Markdown links stay balanced.
+    assert!(
+        css_md.contains("[Page](app/%28main%29/page.tsx)"),
+        "expected balanced encoded parens in Markdown link: {css_md}"
+    );
+    // Whitespace separators between adjacent inline elements must never be dropped.
+    assert!(
+        css_md.contains("North America"),
+        "expected space between adjacent inline tags: {css_md}"
+    );
+    assert!(
+        css_md.contains("`42` ms"),
+        "expected space between adjacent code/span values: {css_md}"
+    );
+    assert!(
+        css_md.contains("[A](https://a.test) [B](https://b.test)"),
+        "expected space between adjacent inline links: {css_md}"
+    );
+
+    // Block elements inside table cells must separate values instead of concatenating.
+    let cell_blocks = "<!DOCTYPE html><html><body><table><tr><th>Metric</th><th>Values</th></tr><tr><td>Throughput</td><td><div>10</div><div>20</div></td></tr></table></body></html>";
+    let cell_md = brief_html_to_markdown(cell_blocks, "Table", "Summary");
+    assert!(
+        cell_md.contains("| Throughput | 10 20 |"),
+        "expected separated block values in table cell: {cell_md}"
+    );
+
+    // Tables with spanning headers (`colspan`) or wider body rows must normalize
+    // header and separator column counts so GFM never drops trailing cells.
+    let spanning = r#"<!DOCTYPE html><html><body><table><thead><tr><th colspan="2">Metrics</th></tr></thead><tbody><tr><td>Latency</td><td>12 ms</td></tr></tbody></table></body></html>"#;
+    let spanning_md = brief_html_to_markdown(spanning, "Spanning", "Summary");
+    assert!(
+        spanning_md.contains("| Metrics |  |\n| --- | --- |\n| Latency | 12 ms |"),
+        "expected 2-column normalized GFM table:\n{spanning_md}"
+    );
+    let wider_body = "<!DOCTYPE html><html><body><table><tr><th>Group</th></tr><tr><td>Latency</td><td>12 ms</td><td>p99</td></tr></table></body></html>";
+    let wider_md = brief_html_to_markdown(wider_body, "Wider", "Summary");
+    assert!(
+        wider_md.contains("| Group |  |  |\n| --- | --- | --- |\n| Latency | 12 ms | p99 |"),
+        "expected 3-column normalized GFM table:\n{wider_md}"
+    );
+
+    // `rowspan` cells (including HTML5 `rowspan="0"` spanning the rest of a
+    // row group without crossing into `<tfoot>`) must preserve column alignment.
+    let rowspan_html = r#"<!DOCTYPE html><html><body><table><thead><tr><th>Region</th><th>Latency</th></tr></thead><tbody><tr><td rowspan="2">US</td><td>10 ms</td></tr><tr><td>20 ms</td></tr></tbody></table></body></html>"#;
+    let rowspan_md = brief_html_to_markdown(rowspan_html, "Rowspan", "Summary");
+    assert!(
+        rowspan_md.contains("| Region | Latency |\n| --- | --- |\n| US | 10 ms |\n|  | 20 ms |"),
+        "expected 20 ms aligned under Latency column:\n{rowspan_md}"
+    );
+    let rowspan_zero = r#"<!DOCTYPE html><html><body><table><thead><tr><th>Region</th><th>Latency</th></tr></thead><tbody><tr><td rowspan="0">US</td><td>10 ms</td></tr><tr><td>20 ms</td></tr><tr><td>30 ms</td></tr></tbody><tfoot><tr><td>Total</td><td>60 ms</td></tr></tfoot></table></body></html>"#;
+    let rowspan_zero_md = brief_html_to_markdown(rowspan_zero, "RowspanZero", "Summary");
+    assert!(
+        rowspan_zero_md.contains(
+            "| Region | Latency |\n| --- | --- |\n| US | 10 ms |\n|  | 20 ms |\n|  | 30 ms |\n| Total | 60 ms |"
+        ),
+        "expected rowspan=0 to span tbody and reset at tfoot:\n{rowspan_zero_md}"
+    );
+
+    // Empty `<tr></tr>` rows must advance active rowspans so subsequent rows align.
+    let empty_row_span = r#"<!DOCTYPE html><html><body><table><thead><tr><th>Region</th><th>Latency</th></tr></thead><tbody><tr><td rowspan="2">US</td><td>10 ms</td></tr><tr></tr><tr><td>EU</td><td>20 ms</td></tr></tbody></table></body></html>"#;
+    let empty_row_md = brief_html_to_markdown(empty_row_span, "EmptyRow", "Summary");
+    assert!(
+        empty_row_md
+            .contains("| Region | Latency |\n| --- | --- |\n| US | 10 ms |\n| EU | 20 ms |"),
+        "expected empty <tr></tr> to consume rowspan so EU aligns under Region:\n{empty_row_md}"
+    );
+
+    // Adversarial wide/tall spanning table must stay within bounded memory/output
+    // (falling back to a linear row list rather than expanding to GBs of pipes).
+    let mut wide_row = String::from("<tr>");
+    for _ in 0..1_000 {
+        wide_row.push_str(r#"<td colspan="64">x</td>"#);
+    }
+    wide_row.push_str("</tr>");
+    let mut tall_rows = String::new();
+    for _ in 0..10_000 {
+        tall_rows.push_str("<tr><td>v</td></tr>");
+    }
+    let adversarial =
+        format!("<!DOCTYPE html><html><body><table>{wide_row}{tall_rows}</table></body></html>");
+    let bounded_md = brief_html_to_markdown(&adversarial, "Adversarial", "Summary");
+    assert!(
+        bounded_md.len() < 512 * 1024,
+        "adversarial table fallback must stay bounded, got {} bytes",
+        bounded_md.len()
+    );
+    assert!(bounded_md.contains("- v"), "cell content must be preserved");
+
+    // Optional HTML end tags (`<td>`, `<th>`, `<tr>`, `<dt>`, `<dd>`) must flush
+    // implicitly closed cells and rows instead of discarding them.
+    let omitted_end_tags = "<!DOCTYPE html><html><body><table><thead><tr><th>A<th>B<tbody><tr><td>10<td>20<tr><td>30<td>40</table><dl><dt>Latency<dd>12 ms</dl></body></html>";
+    let omitted_md = brief_html_to_markdown(omitted_end_tags, "Omitted", "Summary");
+    assert!(omitted_md.contains("| A | B |"), "{omitted_md}");
+    assert!(omitted_md.contains("| 10 | 20 |"), "{omitted_md}");
+    assert!(omitted_md.contains("| 30 | 40 |"), "{omitted_md}");
+    assert!(
+        omitted_md.contains("Latency")
+            && omitted_md.contains("12 ms")
+            && !omitted_md.contains("Latency12"),
+        "{omitted_md}"
+    );
+
+    // Omitting `</head>` (and even `<body>`) is valid HTML5 and must preserve
+    // the document body (and SVG `<title>` labels) in persisted Markdown.
+    let omitted_head_end = "<!DOCTYPE html><html><head><title>Report</title><body><p>12 ms</p><svg><title>Flow</title><text>Ingest</text></svg></body></html>";
+    let omitted_both = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Report</title><style>p{color:red}</style><h1>Metrics</h1><p>42 ms</p></html>";
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let owner = thread(&mut store, "Author")?;
+    let saved_head = store.create_brief(
+        &owner,
+        json!({"title": "Report", "summary": "Summary", "text": omitted_head_end}),
+    )?;
+    let saved_head_md = saved_head["text"].as_str().unwrap();
+    assert!(saved_head_md.contains("12 ms"), "{saved_head_md}");
+    assert!(saved_head_md.contains("Flow"), "{saved_head_md}");
+    assert!(saved_head_md.contains("Ingest"), "{saved_head_md}");
+    assert!(
+        !saved_head_md.contains("Report"),
+        "document <title> must not leak into body: {saved_head_md}"
+    );
+    let saved_both = store.create_brief(
+        &owner,
+        json!({"title": "Metrics", "summary": "Summary", "text": omitted_both}),
+    )?;
+    let saved_both_md = saved_both["text"].as_str().unwrap();
+    assert!(
+        saved_both_md.contains("# Metrics") && saved_both_md.contains("42 ms"),
+        "{saved_both_md}"
+    );
+
+    // Oversized HTML briefs are rejected before conversion.
+    let oversized = format!(
+        "<!DOCTYPE html><html><body>{}</body></html>",
+        "x".repeat(2 * 1024 * 1024)
+    );
+    let err = store
+        .create_brief(
+            &owner,
+            json!({"title": "Huge", "summary": "Too big", "text": oversized}),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("2 MiB"), "{err}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_create_brief_tool_response_strips_html_alongside_text() -> Result<()> {
+    struct Quiet;
+    impl Events for Quiet {
+        fn emit(&self, _: &str, _: Value) -> Result<()> {
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let state = Arc::new(State::new(
+        Install {
+            root: root.path().into(),
+            resource_dir: root.path().into(),
+            system_config_dir: root.path().into(),
+            version: "test".into(),
+        },
+        Store::open(root.path())?,
+        Config::default(),
+        None,
+    )?);
+    let core = Core::new(state, Arc::new(Quiet), Arc::new(NoopPlatform));
+    let id = {
+        let mut store = core.state.store.lock();
+        let id = thread(&mut store, "Writer")?;
+        let mut writer = store.thread(&id)?;
+        writer.active_turn = true;
+        store.save_thread(&writer)?;
+        id
+    };
+    let html = "<!DOCTYPE html><html><body><h1>Status</h1><p>Green</p></body></html>";
+    let created = execute(
+        &core,
+        &id,
+        "create_brief",
+        json!({"title": "HTML status", "summary": "All green", "text": html}),
+        true,
+    )
+    .await?;
+    assert!(created.get("text").is_none());
+    assert!(created.get("html").is_none());
+    let stored = core
+        .state
+        .store
+        .lock()
+        .plan(created["id"].as_str().unwrap())?;
+    assert_eq!(stored["html"], html);
+    assert!(stored["text"].as_str().unwrap().contains("# Status"));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn brief_state_updates_succeed_for_retired_killed_and_published_conversation_threads()
 -> Result<()> {

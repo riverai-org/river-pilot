@@ -35,6 +35,9 @@ struct Scripted {
     compaction_fails: Mutex<bool>,
     /// The summary call completes, but at the output token limit.
     compaction_truncated: Mutex<bool>,
+    /// First summary attempt returns a tool call (without waiting on
+    /// `compaction_gate`) so the forced-none fallback retry hits the gate.
+    compaction_returns_tool_call_once: Mutex<bool>,
     compaction_gate: Mutex<Option<Arc<Semaphore>>>,
     compaction_started: Notify,
     stream_failures: Mutex<u32>,
@@ -63,6 +66,7 @@ impl Scripted {
             compactions: Mutex::new(0),
             compaction_fails: Mutex::new(false),
             compaction_truncated: Mutex::new(false),
+            compaction_returns_tool_call_once: Mutex::new(false),
             compaction_gate: Mutex::new(None),
             compaction_started: Notify::new(),
             stream_failures: Mutex::new(0),
@@ -84,8 +88,21 @@ impl Scripted {
 }
 
 impl Scripted {
-    async fn summarize(&self, items: usize) -> Result<Completion> {
+    async fn summarize(&self, items: usize, force_tools_none: bool) -> Result<Completion> {
         *self.compactions.lock() += 1;
+        if !force_tools_none && std::mem::take(&mut *self.compaction_returns_tool_call_once.lock())
+        {
+            return Ok(Completion {
+                items: vec![call("c_summary", "read_file", json!({"path": "a.txt"}))],
+                usage: Usage {
+                    total_tokens: SUMMARY_TOKENS,
+                    ..Usage::default()
+                },
+                response_id: "summary_tool_call".into(),
+                truncated: false,
+                paused: false,
+            });
+        }
         let gate = self.compaction_gate.lock().clone();
         self.compaction_started.notify_one();
         if let Some(gate) = gate {
@@ -147,7 +164,9 @@ impl ResponsesClient for Scripted {
                 && matches!(&last.content[..], [Content::InputText { text, .. }] if text.starts_with(SUMMARY_PROMPT))
             {
                 self.summary_requests.lock().push(request.clone());
-                return self.summarize(request.input.len() - 1).await;
+                return self
+                    .summarize(request.input.len() - 1, request.force_tools_none)
+                    .await;
             }
             let ordinal = {
                 let mut requests = self.requests.lock();
@@ -909,7 +928,7 @@ async fn context_events_record_whether_the_prefix_survived() {
             first: false,
             system_changed: false,
             tools_changed: false,
-            previous_items: 1,
+            previous_items: 2,
             diverged_at: None,
             unbound_thinking: 0,
             request_hash: recorded[1].request_hash.clone(),
@@ -1137,8 +1156,8 @@ async fn context_events_name_the_item_where_compaction_rewrote_the_prefix() {
         "the summary replaced the first item: {recorded:?}"
     );
     assert_eq!(
-        recorded[0].previous_items, 1,
-        "the first request carried only the user message"
+        recorded[0].previous_items, 2,
+        "the first request carried the user message and durable workspace binding"
     );
     assert!(!recorded[0].system_changed);
 }
@@ -1224,6 +1243,13 @@ impl Host for WorkspaceHost {
     ) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
             let cwd = fs_err::canonicalize(arguments["cwd"].as_str().unwrap())?;
+            #[cfg(windows)]
+            let cwd = {
+                let s = cwd.to_string_lossy();
+                s.strip_prefix(r"\\?\")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or(cwd)
+            };
             *self.cwd.lock() = cwd.clone();
             Ok(json!({"cwd": cwd}))
         })
@@ -1347,6 +1373,174 @@ async fn workspace_switch_refreshes_tools_instructions_and_skills_in_the_same_tu
             .instructions
             .contains("Old workspace instructions")
     );
+    assert_eq!(
+        Durable::Workspace.last_body(&requests[0].input),
+        Some(old.to_str().unwrap())
+    );
+    assert_eq!(
+        Durable::Workspace.last_body(&requests[4].input),
+        Some(new.to_str().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn worktree_switch_with_unchanged_docs_and_skills_preserves_cached_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    let main_repo = root.path().join("repo");
+    let worktree = root.path().join("repo-feature-wt");
+    fs_err::create_dir(&main_repo).unwrap();
+    fs_err::create_dir(&worktree).unwrap();
+    let main_repo = fs_err::canonicalize(main_repo).unwrap();
+    let worktree = fs_err::canonicalize(worktree).unwrap();
+    #[cfg(windows)]
+    let strip_verbatim = |p: std::path::PathBuf| {
+        let s = p.to_string_lossy();
+        s.strip_prefix(r"\\?\")
+            .map(std::path::PathBuf::from)
+            .unwrap_or(p)
+    };
+    #[cfg(windows)]
+    let (main_repo, worktree) = (strip_verbatim(main_repo), strip_verbatim(worktree));
+    for checkout in [&main_repo, &worktree] {
+        fs_err::create_dir_all(checkout.join(".git")).unwrap();
+        fs_err::write(checkout.join("AGENTS.md"), "Shared repo instructions").unwrap();
+        let skill = checkout.join(".agents/skills/wt-probe");
+        fs_err::create_dir_all(&skill).unwrap();
+        fs_err::write(
+            skill.join("SKILL.md"),
+            "---\nname: wt-probe\ndescription: Probe active worktree\n---\nWorktree skill body",
+        )
+        .unwrap();
+    }
+    fs_err::write(main_repo.join("marker"), "main checkout").unwrap();
+    fs_err::write(worktree.join("marker"), "feature worktree").unwrap();
+
+    let thinking = |id: &str| -> Item {
+        serde_json::from_value(json!({
+            "type": "reasoning", "id": format!("msg_{id}:0"), "summary": [], "encrypted_content": "sig", "source": "anthropic"
+        }))
+        .unwrap()
+    };
+    let host = Arc::new(WorkspaceHost {
+        cwd: Mutex::new(main_repo.clone()),
+    });
+    let client = Scripted::new(vec![
+        vec![
+            thinking("a"),
+            call("read_main", "read_file", json!({"path": "marker"})),
+        ],
+        vec![
+            thinking("b"),
+            call("switch", "switch_workspace", json!({"cwd": worktree})),
+        ],
+        vec![
+            thinking("c"),
+            call("read_wt", "read_file", json!({"path": "marker"})),
+            call("skill", "skill_use", json!({"name": "wt-probe"})),
+        ],
+        vec![assistant("Done in worktree")],
+    ]);
+    let persisted = Arc::new(Mutex::new(Vec::new()));
+    let (send, mut receive) = mpsc::channel(256);
+    let handle = spawn_persisting(
+        settings(&main_repo),
+        History::default(),
+        client.clone(),
+        host.clone(),
+        send,
+        persisted.clone(),
+    );
+    say(&handle, "Inspect then move to worktree").await;
+    let events = drain_until(&mut receive, idle).await;
+    let recorded = prefixes(&events);
+    assert_eq!(recorded.len(), 4, "{recorded:?}");
+    for (idx, prefix) in recorded.iter().enumerate().skip(1) {
+        assert!(
+            !prefix.system_changed,
+            "request {idx} must keep system prompt unchanged across sibling worktree switch: {prefix:?}"
+        );
+        assert_eq!(prefix.diverged_at, None, "request {idx}: {prefix:?}");
+        assert_eq!(prefix.unbound_thinking, 0, "request {idx}: {prefix:?}");
+        assert_eq!(
+            prefix.prefix_hash.as_deref(),
+            Some(recorded[idx - 1].request_hash.as_str()),
+            "request {idx} must extend prior request's cached prefix: {recorded:?}"
+        );
+    }
+    let outs = outputs(&events);
+    assert!(
+        outs.iter()
+            .any(|(id, out)| id == "read_main" && out.contains("main checkout"))
+    );
+    assert!(
+        outs.iter()
+            .any(|(id, out)| id == "read_wt" && out.contains("feature worktree"))
+    );
+    assert!(
+        outs.iter()
+            .any(|(id, out)| id == "skill" && out.contains("Worktree skill body"))
+    );
+    let (saved_instructions, prior_input) = {
+        let requests = client.requests.lock();
+        assert_eq!(requests[0].instructions, requests[2].instructions);
+        assert!(
+            !requests[0]
+                .instructions
+                .contains(main_repo.to_str().unwrap())
+        );
+        assert!(
+            !requests[2]
+                .instructions
+                .contains(worktree.to_str().unwrap())
+        );
+        assert_eq!(
+            Durable::Workspace.last_body(&requests[0].input),
+            Some(main_repo.to_str().unwrap())
+        );
+        assert_eq!(
+            Durable::Workspace.last_body(&requests[2].input),
+            Some(worktree.to_str().unwrap())
+        );
+        (requests[2].instructions.clone(), requests[3].input.clone())
+    };
+    handle.kill();
+
+    // Restarting from persisted history on the new worktree preserves the exact
+    // same instructions and does not append a duplicate Durable::Workspace item.
+    let restart_client = Scripted::new(vec![vec![assistant("After restart")]]);
+    let (send2, mut receive2) = mpsc::channel(256);
+    let saved_history = History::from(persisted.lock().clone());
+    let handle2 = spawn_persisting(
+        settings(&worktree),
+        saved_history,
+        restart_client.clone(),
+        host,
+        send2,
+        persisted,
+    );
+    say(&handle2, "Continue").await;
+    drain_until(&mut receive2, idle).await;
+    let resumed = restart_client.requests.lock();
+    assert_eq!(resumed[0].instructions, saved_instructions);
+    assert_eq!(
+        resumed[0].input[..prior_input.len()],
+        prior_input[..],
+        "resumed request must extend pre-restart prefix byte-for-byte"
+    );
+    assert_eq!(
+        Durable::Workspace.last_body(&resumed[0].input),
+        Some(worktree.to_str().unwrap())
+    );
+    let workspace_copies = resumed[0]
+        .input
+        .iter()
+        .filter(|item| Durable::Workspace.body(item).is_some())
+        .count();
+    assert_eq!(
+        workspace_copies, 2,
+        "only the original and switched workspace copies exist; restart adds none"
+    );
+    handle2.kill();
 }
 
 struct InboxHost {
@@ -1620,7 +1814,7 @@ async fn text_turn_persists_items_and_goes_idle() {
             _ => None,
         })
         .collect();
-    assert_eq!(items, vec!["user", "assistant"]);
+    assert_eq!(items, vec!["user", "developer", "assistant"]);
     assert!(events.iter().any(|event| matches!(event,
         Event::Reply { input_id: Some(input_id), item_id }
             if input_id == "queued-user" && item_id == "msg_hello"
@@ -3009,9 +3203,9 @@ async fn fast_tool_result_lands_in_the_same_turn_without_placeholder() {
     let second: Vec<&str> = requests[1].input.iter().map(Item::kind_name).collect();
     assert_eq!(
         second,
-        vec!["user", "function_call", "function_call_output"]
+        vec!["user", "developer", "function_call", "function_call_output"]
     );
-    let Item::FunctionCallOutput(output) = &requests[1].input[2] else {
+    let Item::FunctionCallOutput(output) = &requests[1].input[3] else {
         unreachable!()
     };
     assert_eq!(output.exit_code, Some(0));
@@ -3968,7 +4162,7 @@ async fn reply_lifecycle_late_results_and_bookkeeping_do_not_require_another_ans
                     request
                         .input
                         .iter()
-                        .filter(|item| item.kind_name() == "developer")
+                        .filter(|item| item.kind_name() == "developer" && !Durable::is_copy(item))
                         .count(),
                     1,
                     "one persisted continuation notice per turn"
@@ -4063,7 +4257,7 @@ async fn late_results_after_an_answer_allow_remaining_milestones_before_idle() {
                 request
                     .input
                     .iter()
-                    .filter(|item| item.kind_name() == "developer")
+                    .filter(|item| item.kind_name() == "developer" && !Durable::is_copy(item))
                     .count(),
                 early_reply,
                 "the continuation notice follows the early reply once"
@@ -5613,6 +5807,112 @@ async fn hung_compaction_has_a_total_deadline_and_clears_its_status() {
     assert_eq!(client.requests.lock().len(), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn compaction_timeout_during_fallback_retry_preserves_first_call_accounting() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![vec![assistant("one")], vec![assistant("two")]]);
+    *client.compaction_returns_tool_call_once.lock() = true;
+    *client.compaction_gate.lock() = Some(Arc::new(Semaphore::new(0)));
+    *client.usage.lock() = Usage {
+        total_tokens: 18_000,
+        ..Usage::default()
+    };
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(cfg, History::default(), client.clone(), host(), tx);
+    say(&handle, &"x".repeat(40_000)).await;
+    drain_until(&mut events, idle).await;
+    say(&handle, "second").await;
+    let mut seen = drain_until(&mut events, |event| {
+        matches!(event, Event::Compacting(true))
+    })
+    .await;
+    client.compaction_started.notified().await;
+    tokio::time::advance(Duration::from_secs(121)).await;
+    seen.extend(drain_until(&mut events, idle).await);
+
+    let calls: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::CompactionCall(call) => Some(call),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "first completed summary call must be recorded even when the fallback retry times out"
+    );
+    assert_eq!(calls[0].response_id, "summary_tool_call");
+    assert_eq!(calls[0].usage.total_tokens, SUMMARY_TOKENS);
+    assert!(seen.iter().any(|event| matches!(event, Event::Error(message) if message.contains("Timed out waiting for context compaction"))));
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event, Event::Compacted(_)))
+    );
+    let summary_requests = client.summary_requests.lock();
+    assert_eq!(summary_requests.len(), 2);
+    assert!(!summary_requests[0].force_tools_none);
+    assert!(summary_requests[1].force_tools_none);
+}
+
+#[tokio::test]
+async fn compaction_stop_during_fallback_retry_preserves_first_call_accounting() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Scripted::new(vec![vec![assistant("one")], vec![assistant("two")]]);
+    *client.compaction_returns_tool_call_once.lock() = true;
+    *client.compaction_gate.lock() = Some(Arc::new(Semaphore::new(0)));
+    *client.usage.lock() = Usage {
+        total_tokens: 18_000,
+        ..Usage::default()
+    };
+    let mut cfg = settings(dir.path());
+    cfg.window = 20_000;
+    cfg.compaction_threshold = 0.8;
+    let (tx, mut events) = mpsc::channel(256);
+    let handle = spawn(cfg, History::default(), client.clone(), host(), tx);
+    say(&handle, &"x".repeat(40_000)).await;
+    drain_until(&mut events, idle).await;
+    say(&handle, "second").await;
+    let mut seen = drain_until(&mut events, |event| {
+        matches!(event, Event::Compacting(true))
+    })
+    .await;
+    client.compaction_started.notified().await;
+    handle.stop();
+    seen.extend(
+        drain_until(&mut events, |event| {
+            matches!(event, Event::Status(Status::Stopped))
+        })
+        .await,
+    );
+
+    let calls: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::CompactionCall(call) => Some(call),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls.len(),
+        1,
+        "first completed summary call must be recorded even when Stop cancels the fallback retry"
+    );
+    assert_eq!(calls[0].response_id, "summary_tool_call");
+    assert_eq!(calls[0].usage.total_tokens, SUMMARY_TOKENS);
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event, Event::Compacting(false)))
+    );
+    let summary_requests = client.summary_requests.lock();
+    assert_eq!(summary_requests.len(), 2);
+    assert!(!summary_requests[0].force_tools_none);
+    assert!(summary_requests[1].force_tools_none);
+}
+
 #[tokio::test]
 async fn image_followed_by_tool_calls_does_not_compact_encoded_bytes_as_text() {
     let dir = tempfile::tempdir().unwrap();
@@ -6144,7 +6444,7 @@ async fn compaction_summarizes_from_originals_and_keeps_recent_turns_verbatim() 
     say(&handle, "second").await;
     let second = drain_until(&mut events, idle).await;
     let items = compacted_items(&second);
-    assert!(items[0].contains("[summary of 2 items]"), "{items:?}");
+    assert!(items[0].contains("[summary of 3 items]"), "{items:?}");
     assert!(items[1].contains("second"), "{items:?}");
     assert_eq!(
         items.len(),
@@ -6173,7 +6473,7 @@ async fn compaction_summarizes_from_originals_and_keeps_recent_turns_verbatim() 
     let third = drain_until(&mut events, idle).await;
     let items = compacted_items(&third);
     assert!(
-        items[0].contains("[summary of 4 items]"),
+        items[0].contains("[summary of 6 items]"),
         "rebuilt from originals: {items:?}"
     );
     assert!(items[1].contains("third"), "{items:?}");
@@ -6188,11 +6488,11 @@ async fn compaction_summarizes_from_originals_and_keeps_recent_turns_verbatim() 
     );
     let sent = serde_json::to_string(&requests[2].input).unwrap();
     assert!(
-        sent.contains("[summary of 4 items]") && sent.contains("third"),
+        sent.contains("[summary of 6 items]") && sent.contains("third"),
         "{sent}"
     );
     assert!(
-        !sent.contains("first") && !sent.contains("[summary of 2"),
+        !sent.contains("first") && !sent.contains("[summary of 3"),
         "{sent}"
     );
     assert_eq!(
@@ -6288,17 +6588,25 @@ async fn compaction_snapshots_never_carry_a_durable_copy_even_from_the_kept_tail
             _ => None,
         })
         .collect();
-    assert_eq!(copies_after.len(), 1, "{copies_after:?}");
+    assert_eq!(copies_after.len(), 2, "{copies_after:?}");
     assert_eq!(
-        Durable::ThreadInstructions.body(copies_after[0]),
+        Durable::Workspace.body(copies_after[0]),
+        Some(dir.path().to_str().unwrap())
+    );
+    assert_eq!(
+        Durable::ThreadInstructions.body(copies_after[1]),
         Some(permission)
     );
     let requests = client.requests.lock();
     let sent = &requests.last().unwrap().input;
     assert_eq!(
         sent.iter().filter(|item| Durable::is_copy(item)).count(),
-        1,
-        "the model still sees exactly one current copy: {sent:?}"
+        2,
+        "the model still sees exactly one current copy per durable kind: {sent:?}"
+    );
+    assert_eq!(
+        Durable::Workspace.last_body(sent),
+        Some(dir.path().to_str().unwrap())
     );
     assert_eq!(
         Durable::ThreadInstructions.last_body(sent),
@@ -7795,8 +8103,8 @@ async fn slow_history_persistence_delays_turns_without_failing_them() {
     }
     assert_eq!(
         confirmed.load(std::sync::atomic::Ordering::SeqCst),
-        LOOPS * 2,
-        "every user and assistant item was recorded"
+        LOOPS * 3,
+        "every user, durable workspace, and assistant item was recorded"
     );
     for handle in handles {
         handle.kill();

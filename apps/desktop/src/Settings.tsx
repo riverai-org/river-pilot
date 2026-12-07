@@ -1001,6 +1001,16 @@ export function Settings({
                     sidebar, from each thread’s next turn.
                   </p>
                 </SettingsGroup>
+                {config.briefs && (
+                  <SettingsGroup title="Briefs">
+                    {check(['briefs', 'richHtml'], config.briefs.richHtml, 'Rich HTML briefs')}
+                    <p className="muted">
+                      Instructs threads to write self-contained HTML briefs with inline diagrams and
+                      structured layout instead of Markdown, from each thread’s next turn. HTML
+                      briefs render inline in the Briefs pane regardless of this setting.
+                    </p>
+                  </SettingsGroup>
+                )}
                 <SettingsGroup title="HTML previews">
                   {check(['pageReplies'], config.pageReplies, 'Let HTML previews reply to threads')}
                   <p className="muted">

@@ -578,7 +578,11 @@ export function applyIntent(state: Snapshot, action: LocalAction): Snapshot {
     case 'dismiss_alert':
     case 'dismiss_error': {
       const items = state.items.filter(
-        (item) => item.threadId !== id || item.id !== action.item || item.kind !== 'system',
+        (item) =>
+          item.threadId !== id ||
+          item.id !== action.item ||
+          item.kind !== 'system' ||
+          item.state === 'resolved',
       );
       if (items.length === state.items.length) return state;
       const alerts = { ...state.alerts };
@@ -622,6 +626,59 @@ export function holdReads(state: Snapshot, reading: ReadonlySet<string>): Snapsh
     return { ...thread, unread: false };
   });
   return changed ? { ...state, threads } : state;
+}
+
+/**
+ * Tracks confirmed `dismiss_alert` keys (`threadId\0itemId`) -> whether the
+ * alert has been observed open in the host's rows/snapshot. Reconciles against
+ * `items` from the latest derived snapshot: keeps a key until it was seen open
+ * and then disappeared (or `resolvedItems` explicitly resolved it, or `reset`
+ * replaced every row).
+ */
+export function pruneDismissedAlerts(
+  dismissed: Map<string, boolean>,
+  items: readonly Item[],
+  resolvedItems: readonly Item[] = [],
+  reset = false,
+): void {
+  if (!dismissed.size) return;
+  for (const item of resolvedItems) {
+    if (item.kind === 'system' && item.state === 'resolved') {
+      dismissed.delete(`${item.threadId}\0${item.id}`);
+    }
+  }
+  if (!dismissed.size) return;
+  const open = new Set(
+    items
+      .filter((item) => item.kind === 'system' && item.state !== 'resolved')
+      .map((item) => `${item.threadId}\0${item.id}`),
+  );
+  for (const [key, seenOpen] of dismissed) {
+    if (open.has(key)) {
+      if (!seenOpen) dismissed.set(key, true);
+    } else if (seenOpen || reset) {
+      dismissed.delete(key);
+    }
+  }
+}
+
+/**
+ * `state` with system alerts whose `dismiss_alert` RPC the host has already
+ * confirmed removed, until the replicated row catches up and drops them.
+ */
+export function hideDismissedAlerts(state: Snapshot, dismissed: ReadonlySet<string>): Snapshot {
+  if (!dismissed.size) return state;
+  let next = state;
+  for (const key of dismissed) {
+    const sep = key.indexOf('\0');
+    if (sep < 0) continue;
+    next = applyIntent(next, {
+      action: 'dismiss_alert',
+      id: key.slice(0, sep),
+      item: key.slice(sep + 1),
+    });
+  }
+  return next;
 }
 
 /** A thread's state as it was before `intent`, for reverting a refusal. */

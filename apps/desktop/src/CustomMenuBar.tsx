@@ -101,7 +101,7 @@ export const CustomMenuBar = memo(function CustomMenuBar({
   fail,
 }: CustomMenuBarProps) {
   const compact = useCompactMenu();
-  const barRef = useRef<HTMLElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
   const triggerRefs = useRef<Partial<Record<TopMenuId, HTMLButtonElement | null>>>({});
   const [openState, setOpenState] = useState<OpenMenu | null>(null);
 
@@ -490,7 +490,7 @@ export const CustomMenuBar = memo(function CustomMenuBar({
   }, [activeMenu, compactPlace]);
 
   return (
-    <nav
+    <div
       ref={barRef}
       className="custom-menu-bar"
       role="menubar"
@@ -578,6 +578,6 @@ export const CustomMenuBar = memo(function CustomMenuBar({
           preserveSelection
         />
       )}
-    </nav>
+    </div>
   );
 });

@@ -220,6 +220,85 @@ fn page_replies_lists_interactive_page_skill_only_while_opted_in() {
 }
 
 #[test]
+fn rich_html_briefs_injects_host_and_tool_guidance_only_when_enabled() {
+    use crate::agent::build_host_instructions;
+    use crate::tools::{
+        RICH_HTML_BRIEFS_INSTRUCTIONS, RICH_HTML_CREATE_BRIEF_DESCRIPTION,
+        RICH_HTML_UPDATE_BRIEF_DESCRIPTION, apply_rich_html_brief_descriptions,
+    };
+
+    let off = build_host_instructions(
+        None,
+        false,
+        false,
+        false,
+        false,
+        crate::memory::Participation::NONE,
+        None,
+    );
+    assert!(!off.contains(RICH_HTML_BRIEFS_INSTRUCTIONS));
+
+    let on = build_host_instructions(
+        None,
+        false,
+        false,
+        false,
+        true,
+        crate::memory::Participation::NONE,
+        None,
+    );
+    assert!(on.contains(RICH_HTML_BRIEFS_INSTRUCTIONS));
+
+    let mut base_specs = specs(
+        false,
+        false,
+        crate::memory::Participation::NONE,
+        false,
+        false,
+    );
+    let create_off = base_specs
+        .iter()
+        .find(|spec| spec.name == "create_brief")
+        .unwrap()
+        .description
+        .clone();
+    let update_off = base_specs
+        .iter()
+        .find(|spec| spec.name == "update_brief")
+        .unwrap()
+        .description
+        .clone();
+    let read_off = base_specs
+        .iter()
+        .find(|spec| spec.name == "read_brief")
+        .unwrap()
+        .description
+        .clone();
+    assert_ne!(create_off, RICH_HTML_CREATE_BRIEF_DESCRIPTION);
+    assert_ne!(update_off, RICH_HTML_UPDATE_BRIEF_DESCRIPTION);
+
+    apply_rich_html_brief_descriptions(&mut base_specs);
+    let create_on = &base_specs
+        .iter()
+        .find(|spec| spec.name == "create_brief")
+        .unwrap()
+        .description;
+    let update_on = &base_specs
+        .iter()
+        .find(|spec| spec.name == "update_brief")
+        .unwrap()
+        .description;
+    let read_on = &base_specs
+        .iter()
+        .find(|spec| spec.name == "read_brief")
+        .unwrap()
+        .description;
+    assert_eq!(create_on, RICH_HTML_CREATE_BRIEF_DESCRIPTION);
+    assert_eq!(update_on, RICH_HTML_UPDATE_BRIEF_DESCRIPTION);
+    assert_eq!(read_on, &read_off);
+}
+
+#[test]
 fn no_tool_publishes_to_or_messages_a_team() {
     let every = specs(
         true,

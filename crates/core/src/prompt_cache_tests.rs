@@ -140,6 +140,8 @@ fn rows() -> Vec<Row> {
     let open_weights = Dialect {
         reasoning_text: true,
         late_tool_outputs: LateToolOutputs::Tool,
+        preserve_tool_choice_on_compaction: true,
+        inline_developer_as_user: true,
         ..Dialect::default()
     };
     let searching = Dialect {
@@ -290,6 +292,8 @@ fn shape(dialect: &Dialect) -> Dialect {
         betas: _,
         usage_refusals: _,
         progress_keepalives: _,
+        preserve_tool_choice_on_compaction,
+        inline_developer_as_user,
     } = dialect.clone();
     Dialect {
         reasoning_text,
@@ -300,6 +304,8 @@ fn shape(dialect: &Dialect) -> Dialect {
         cache_breakpoints,
         annotations,
         hosted_search,
+        preserve_tool_choice_on_compaction,
+        inline_developer_as_user,
         ..Dialect::default()
     }
 }
@@ -1298,4 +1304,180 @@ fn first_difference(before: &[String], now: &[String]) -> String {
         ),
         None => format!("{} entries before, {} now", before.len(), now.len()),
     }
+}
+
+/// Compaction summary calls (`tools_read_only: true`) built from the real
+/// compaction planner keep `"tool_choice": "auto"` with identical tools and
+/// cached prefix ONLY on routes whose dialect enables
+/// `preserve_tool_choice_on_compaction` (hosted open-weights models), and keep
+/// `"tool_choice": "none"` (or empty tools on Interactions) on every other route.
+#[test]
+fn compaction_preserves_tool_choice_only_for_open_weights_and_keeps_prefix_byte_identical() {
+    let root = tempfile::TempDir::new().unwrap();
+    let cwd = root.path().join("workspace");
+    fs_err::create_dir_all(&cwd).unwrap();
+    fs_err::write(cwd.join("AGENTS.md"), "Keep the prefix stable.\n").unwrap();
+    let base_template = conversation(&cwd).into_iter().next().unwrap();
+    let turn_history = vec![
+        Item::user_text("Design notes: ".to_owned() + &"invariant-check ".repeat(400)),
+        river_pilot_harness::context::Durable::Workspace.item(&cwd.display().to_string()),
+        serde_json::from_value(json!({
+            "type": "message",
+            "role": "assistant",
+            "id": "msg_noted",
+            "content": [{"type": "output_text", "text": "Noted."}]
+        }))
+        .unwrap(),
+    ];
+    let mut normal = base_template.clone();
+    normal.input = turn_history.clone();
+    normal.effort = None;
+
+    // Exercise the real compaction planner (`requested_plan` -> `Summary::Model`
+    // + `summary_prompt`) so production compaction transformations are tested
+    // end-to-end rather than cloning a normal request.
+    let budget = river_pilot_harness::compaction::Budget {
+        window: 20_000,
+        threshold: 0.8,
+        reserved_output_tokens: 2_000,
+        keep_tokens: 100,
+        keep_messages: 1,
+    };
+    let mut to_compact = turn_history;
+    to_compact.push(Item::user_text("Please compact now."));
+    let plan =
+        river_pilot_harness::compaction::requested_plan(&to_compact, to_compact.len(), &budget)
+            .expect("compaction plan");
+    let river_pilot_harness::compaction::Summary::Model {
+        input: mut planned_input,
+        ..
+    } = plan.summary
+    else {
+        panic!("expected Summary::Model compaction plan");
+    };
+    planned_input.push(Item::user_text(
+        river_pilot_harness::compaction::summary_prompt(""),
+    ));
+
+    let mut compact_auto = base_template;
+    compact_auto.input = planned_input;
+    compact_auto.effort = None;
+    compact_auto.tools_read_only = true;
+    compact_auto.force_tools_none = false;
+
+    let mut compact_forced_none = compact_auto.clone();
+    compact_forced_none.force_tools_none = true;
+
+    let rows = rows();
+    let routes = preset_routes();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let recorded = Recorded::default();
+        let app = Router::new()
+            .route("/v1/responses", post(answer))
+            .route("/v1/messages", post(answer))
+            .route("/v1/interactions", post(answer))
+            .route("/v1/chat/completions", post(answer))
+            .with_state(recorded.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let seat_root = root.path().join("chatgpt");
+        fs_err::create_dir_all(&seat_root).unwrap();
+        let mut seat_session = None;
+        let mut checked_preserving = 0usize;
+        let mut checked_non_preserving = 0usize;
+
+        for route in &routes {
+            let (provider, dialect) = (route.provider, &route.dialect);
+            for row in rows.iter().filter(|row| covers(row, route)) {
+                let model = row.models[0];
+                let what = format!("{} · {} · {model}", row.name, route.name);
+                let session: Option<Arc<dyn SessionAuth>> = match &provider.credential {
+                    Credential::Session(_) if row.seat => {
+                        if seat_session.is_none() {
+                            seat_session = Some(seat(&seat_root).await);
+                        }
+                        seat_session.clone()
+                    }
+                    Credential::Session(_) => Some(Arc::new(SignedIn)),
+                    _ => None,
+                };
+                let client = wire_client(
+                    &local(provider, &base_url),
+                    dialect.clone(),
+                    RetryPolicy {
+                        attempts: 1,
+                        ..RetryPolicy::default()
+                    },
+                    None,
+                    session,
+                )
+                .unwrap();
+
+                recorded.lock().clear();
+                for req in [&normal, &compact_auto, &compact_forced_none] {
+                    let req = routed_request(req, model.to_owned(), dialect);
+                    let (sink, mut events) = mpsc::channel(64);
+                    let (completion, ()) = tokio::join!(client.stream(&req, sink), async {
+                        while events.recv().await.is_some() {}
+                    });
+                    completion.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                }
+
+                let seen = recorded.lock().clone();
+                assert_eq!(seen.len(), 3, "{what}");
+                let normal_body: Value = serde_json::from_str(&seen[0].body).unwrap();
+                let compact_body: Value = serde_json::from_str(&seen[1].body).unwrap();
+                let forced_body: Value = serde_json::from_str(&seen[2].body).unwrap();
+
+                if dialect.preserve_tool_choice_on_compaction {
+                    checked_preserving += 1;
+                    assert_eq!(compact_body["tool_choice"], "auto", "{what}");
+                    assert_eq!(compact_body["tools"], normal_body["tools"], "{what}");
+                    let before_cut = cut(row.api, &seen[0].body);
+                    let compact_cut = cut(row.api, &seen[1].body);
+                    assert_eq!(
+                        compact_cut.head, before_cut.head,
+                        "{what}: open-weights compaction head (instructions, tools, tool_choice) must stay byte-identical"
+                    );
+                    assert_eq!(
+                        compact_cut.entries[..before_cut.entries.len()],
+                        before_cut.entries[..],
+                        "{what}: open-weights compaction must extend the cached prefix byte-for-byte"
+                    );
+                    assert_eq!(
+                        forced_body["tool_choice"], "none",
+                        "{what}: fallback retry must force tool_choice=none"
+                    );
+                } else {
+                    checked_non_preserving += 1;
+                    match row.api {
+                        Api::Responses | Api::Chat => {
+                            assert_eq!(compact_body["tool_choice"], "none", "{what}");
+                            assert_eq!(forced_body["tool_choice"], "none", "{what}");
+                        }
+                        Api::Messages => {
+                            assert_eq!(
+                                compact_body["tool_choice"],
+                                json!({"type": "none"}),
+                                "{what}"
+                            );
+                        }
+                        Api::Interactions => {
+                            assert!(
+                                compact_body["tools"]
+                                    .as_array()
+                                    .is_none_or(Vec::is_empty),
+                                "{what}: {compact_body}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked_preserving >= 1, "expected open-weights preserving route");
+        assert!(checked_non_preserving >= 5, "expected non-preserving routes");
+        server.abort();
+    });
 }

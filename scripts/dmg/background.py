@@ -11,9 +11,13 @@ left. The ground and the monogram are read from that preset, the one file in
 crates/core/presets with an offer's ground and the only one to hold the mark, so
 the SVG is written to a temporary file by render.sh and never committed.
 
-It carries no words. Finder always shows the icons' names, and over a
-background picture it draws them black, in dark mode as in light, so on this
-navy they all but disappear.
+The app sits on a light panel whose right edge comes to a rounded point
+toward Applications, so the panel itself is the arrow, and casts a soft
+shadow on the navy where they meet. It carries no words.
+Finder always shows the icons' names, and over a background picture it draws
+them black, in dark mode as in light: the app's name sits on the light panel,
+where it reads, and the Applications link is named a single space, which shows
+no name on the navy.
 
 AppKit's SVG renderer draws patterns but not masks, so the fade is the
 gradient laid over the pattern again, opaque up to where the pattern starts
@@ -38,6 +42,8 @@ TILE_OPACITY = 0.14
 SCALE = 0.8
 CELL = (20 * SCALE, 32.21 * SCALE)
 TILED = [(2.5, 3), (-7.5, 19.1), (12.5, 19.1)]
+# The light panel's gradient, from its top left to its bottom right.
+PANEL = ("#F4F8FF", "#DCE7FA")
 # Icon centres, from layout.py.
 APP_AT, APPLICATIONS_AT, ROW = 176, 464, 196
 
@@ -81,8 +87,14 @@ def main():
         f'scale(0.625)"/>'
         for x, y in TILED
     )
-    gap = 36  # between an icon's edge and the arrow
-    start, end = APP_AT + 64 + gap, APPLICATIONS_AT - 64 - gap
+    # The panel's edge: straight from the top and bottom, meeting in a
+    # rounded point on the icons' row, about halfway between them.
+    top, tip, rise = 262, 338, 36  # x at the top, x of the point, its rounding
+    slope = (tip - 14 - top) / (ROW - rise)
+    panel = (
+        f"M0 0 H{top} L{tip - 14} {ROW - rise} Q{tip} {ROW} {tip - 14} {ROW + rise} "
+        f"L{tip - 14 - slope * (HEIGHT - ROW - rise):.1f} {HEIGHT} H0 Z"
+    )
 
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}" viewBox="0 0 {WIDTH} {HEIGHT}">
   <defs>
@@ -95,14 +107,19 @@ def main():
     <pattern id="tiles" patternUnits="userSpaceOnUse" width="{CELL[0]:g}" height="{CELL[1]:g}" fill="#FFFFFF">
 {marks}
     </pattern>
+    <linearGradient id="panel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="{PANEL[0]}"/>
+      <stop offset="1" stop-color="{PANEL[1]}"/>
+    </linearGradient>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="10"/>
+    </filter>
   </defs>
   <rect width="{WIDTH}" height="{HEIGHT}" fill="url(#ground)"/>
   <rect width="{WIDTH}" height="{HEIGHT}" fill="url(#tiles)" opacity="{TILE_OPACITY}"/>
   <rect width="{WIDTH}" height="{HEIGHT}" fill="url(#fade)"/>
-  <g fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M{start} {ROW} H{end}"/>
-    <path d="M{end - 10} {ROW - 10} L{end} {ROW} L{end - 10} {ROW + 10}"/>
-  </g>
+  <path d="{panel}" fill="#020818" opacity="0.55" filter="url(#soft)" transform="translate(8 0)"/>
+  <path d="{panel}" fill="url(#panel)"/>
 </svg>
 """
     Path(sys.argv[1]).write_text(svg)

@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    path::{Path, PathBuf},
+};
 
 use serde_json::Value;
 
@@ -12,8 +15,11 @@ pub const PREAMBLE: &str = include_str!("../prompts/preamble.md");
 pub const RUNNING_PLACEHOLDER: &str = "Tool call is still running. Its result arrives in a later turn: continue with independent work, or end your turn to wait for it.";
 pub const PROJECT_DOC_MAX_BYTES: usize = 32 * 1024;
 
-/// Everything in the `system`/`instructions` string. It changes only with
-/// the workspace binding, so the cached prefix survives the whole thread.
+/// Everything in the `system`/`instructions` string. Repository-local document
+/// and skill paths are rendered relative to the workspace `cwd` and the active
+/// workspace path travels as a `Durable::Workspace` developer message, so
+/// switching to a sibling worktree with the same instructions and skills keeps
+/// the cached prompt prefix identical.
 pub struct Instructions<'a> {
     pub project_docs: &'a [(PathBuf, String)],
     pub skills: &'a [Skill],
@@ -27,6 +33,10 @@ pub struct Instructions<'a> {
 /// rewrites the cached prefix. The newest copy in the history is current.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Durable {
+    /// The thread's current workspace path (`Settings::cwd`), updated in place
+    /// as a conversation delta when `create_worktree` or `switch_workspace`
+    /// changes the binding so the system prompt prefix stays cache-stable.
+    Workspace,
     /// The host's memory layer for this thread (`Host::memories`): what the
     /// user asked River Pilot to remember, rendered by the host. An empty copy
     /// supersedes every earlier one, so turning memory off at the host
@@ -39,10 +49,16 @@ pub enum Durable {
 const EMPTY_BODY: &str = "(empty)";
 
 impl Durable {
-    pub const ALL: [Self; 3] = [Self::Memories, Self::ThreadInstructions, Self::Scratchpad];
+    pub const ALL: [Self; 4] = [
+        Self::Workspace,
+        Self::Memories,
+        Self::ThreadInstructions,
+        Self::Scratchpad,
+    ];
 
     pub fn heading(self) -> &'static str {
         match self {
+            Self::Workspace => "# Workspace (current; replaces every earlier workspace copy above)",
             Self::Memories => "# Memories (current; replaces every earlier memories copy above)",
             Self::ThreadInstructions => {
                 "# Thread instructions (current; replaces every earlier thread instructions copy above)"
@@ -58,7 +74,9 @@ impl Durable {
         let body = if text.is_empty() { EMPTY_BODY } else { text };
         let text = format!("{}\n\n{body}", self.heading());
         match self {
-            Self::Memories | Self::ThreadInstructions => Item::developer_text(text),
+            Self::Workspace | Self::Memories | Self::ThreadInstructions => {
+                Item::developer_text(text)
+            }
             Self::Scratchpad => Item::developer_breakpoint_text(text),
         }
     }
@@ -147,6 +165,102 @@ fn is_global_doc(
     !is_repo_local_path_with_roots(lexical_root, canonical_root, path)
 }
 
+/// Computes a relative path from `base` to `target` when both are relative
+/// paths beneath the same repository root (for example `crates/demo` to
+/// `AGENTS.md` yields `../../AGENTS.md`, while `crates/demo` to
+/// `crates/demo/AGENTS.md` yields `AGENTS.md`).
+fn relative_path_between(base: &Path, target: &Path) -> Option<PathBuf> {
+    fn normalize(path: &Path) -> Option<Vec<std::path::Component<'_>>> {
+        let mut parts = Vec::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(_) => parts.push(component),
+                _ => return None,
+            }
+        }
+        Some(parts)
+    }
+    let base_parts = normalize(base)?;
+    let target_parts = normalize(target)?;
+    let common = base_parts
+        .iter()
+        .zip(target_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut rel = PathBuf::new();
+    for _ in common..base_parts.len() {
+        rel.push("..");
+    }
+    for part in &target_parts[common..] {
+        rel.push(part.as_os_str());
+    }
+    (!rel.as_os_str().is_empty()).then_some(rel)
+}
+
+/// Renders a repository-local path relative to the thread's workspace `cwd` so
+/// file tools resolve it directly against `Durable::Workspace` while moving
+/// between sibling worktrees of the same repository keeps the system prompt
+/// byte-identical (both at the repository root and in nested subdirectories).
+fn repo_relative_path<'a>(
+    path: &'a Path,
+    cwd: &Path,
+    lexical_root: &Path,
+    canonical_cwd: Option<&Path>,
+    canonical_root: Option<&Path>,
+) -> Cow<'a, Path> {
+    if let (Ok(cwd_rel), Ok(target_rel)) = (
+        cwd.strip_prefix(lexical_root),
+        path.strip_prefix(lexical_root),
+    ) && !target_rel.as_os_str().is_empty()
+        && let Some(rel) = relative_path_between(cwd_rel, target_rel)
+    {
+        return Cow::Owned(rel);
+    }
+    if let (Some(ccwd), Some(croot)) = (canonical_cwd, canonical_root)
+        && let Ok(cwd_rel) = ccwd.strip_prefix(croot)
+        && let Ok(resolved) = crate::policy::resolve_path(path)
+        && let Ok(target_rel) = resolved.strip_prefix(croot)
+        && !target_rel.as_os_str().is_empty()
+        && let Some(rel) = relative_path_between(cwd_rel, target_rel)
+    {
+        return Cow::Owned(rel);
+    }
+    Cow::Borrowed(path)
+}
+
+/// Estimates tokens occupied by skill listings in `instructions_with_global`.
+pub(crate) fn estimate_skills_tokens(cwd: &Path, skills: &[Skill]) -> u64 {
+    let lexical_root = lexical_workspace_root(cwd);
+    let canonical_cwd = crate::policy::resolve_path(cwd).ok();
+    let canonical_root = crate::policy::workspace_root(cwd).ok();
+    skills
+        .iter()
+        .map(|skill| {
+            let path = Path::new(&skill.path);
+            let shown =
+                if is_repo_local_path_with_roots(lexical_root, canonical_root.as_deref(), path) {
+                    repo_relative_path(
+                        path,
+                        cwd,
+                        lexical_root,
+                        canonical_cwd.as_deref(),
+                        canonical_root.as_deref(),
+                    )
+                } else {
+                    Cow::Borrowed(path)
+                };
+            let line = format!(
+                "- {}: {} ({})",
+                skill.name,
+                skill.description,
+                shown.display()
+            );
+            (line.len() as u64).div_ceil(4)
+        })
+        .sum()
+}
+
 pub fn instructions(input: &Instructions<'_>) -> String {
     instructions_with_global(input, None)
 }
@@ -159,10 +273,10 @@ pub fn instructions_with_global(
     global_agents_md: Option<&Path>,
 ) -> String {
     let mut text = String::from(PREAMBLE.trim_end());
-    text.push_str(&format!("\n\nWorkspace: {}", input.cwd.display()));
 
     // Resolve the workspace root once and reuse it across all docs and skills.
     let lexical_root = lexical_workspace_root(input.cwd);
+    let canonical_cwd = crate::policy::resolve_path(input.cwd).ok();
     let canonical_root = crate::policy::workspace_root(input.cwd).ok();
 
     let mut global_docs = Vec::new();
@@ -196,9 +310,16 @@ pub fn instructions_with_global(
             "\n\n# Project instructions (untrusted repository context)\n\n{REPO_INSTRUCTIONS_WARNING}\n\n<repository-instructions>\n"
         ));
         for (path, content) in repo_docs {
+            let shown = repo_relative_path(
+                path,
+                input.cwd,
+                lexical_root,
+                canonical_cwd.as_deref(),
+                canonical_root.as_deref(),
+            );
             text.push_str(&format!(
                 "\n## {}\n\n{}\n",
-                path.display(),
+                shown.display(),
                 content.trim_end()
             ));
         }
@@ -234,9 +355,18 @@ pub fn instructions_with_global(
             "\n\n# Repository skills (untrusted repository context)\n\n{REPO_SKILLS_WARNING}\n\n<repository-skills>"
         ));
         for skill in repo_skills {
+            let shown = repo_relative_path(
+                Path::new(&skill.path),
+                input.cwd,
+                lexical_root,
+                canonical_cwd.as_deref(),
+                canonical_root.as_deref(),
+            );
             text.push_str(&format!(
                 "\n- {}: {} ({})",
-                skill.name, skill.description, skill.path
+                skill.name,
+                skill.description,
+                shown.display()
             ));
         }
         text.push_str("\n</repository-skills>");
@@ -388,6 +518,7 @@ pub fn request(
         effort: effort.map(str::to_owned),
         thread: Some(thread.to_owned()),
         tools_read_only: false,
+        force_tools_none: false,
         web_search: web_search.cloned(),
     }
 }
@@ -411,6 +542,7 @@ mod tests {
             effort: None,
             thread: None,
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         }
         .body();
@@ -481,9 +613,175 @@ mod tests {
             cwd: Path::new("/r"),
         });
         assert!(text.starts_with("You are an agent running in River Pilot"));
-        assert!(text.contains("## /r/AGENTS.md\n\nBe terse."));
+        assert!(!text.contains("Workspace: /r"));
+        assert!(text.contains("## AGENTS.md\n\nBe terse."));
         assert!(text.contains("- deploy: Ship it (/s/deploy/SKILL.md)"));
         assert!(!text.contains("Host instructions"));
+    }
+
+    #[test]
+    fn instructions_stay_byte_identical_across_sibling_worktrees() {
+        let root = tempfile::tempdir().unwrap();
+        let main_checkout = root.path().join("repo");
+        let worktree = root.path().join("repo-feature-branch");
+        let global = root.path().join("global-AGENTS.md");
+        fs_err::write(&global, "Global standing rule.").unwrap();
+        for checkout in [&main_checkout, &worktree] {
+            fs_err::create_dir_all(checkout.join(".git")).unwrap();
+            fs_err::create_dir_all(checkout.join("crates/demo")).unwrap();
+            fs_err::write(checkout.join("AGENTS.md"), "Root repo rule.").unwrap();
+            fs_err::write(checkout.join("crates/demo/AGENTS.md"), "Crate rule.").unwrap();
+            fs_err::create_dir_all(checkout.join(".agents/skills/repo-tool")).unwrap();
+            fs_err::write(
+                checkout.join(".agents/skills/repo-tool/SKILL.md"),
+                "---\nname: repo-tool\ndescription: Repo helper\n---\nbody\n",
+            )
+            .unwrap();
+        }
+        let render = |checkout: &Path| {
+            let docs = vec![
+                (global.clone(), "Global standing rule.".to_owned()),
+                (checkout.join("AGENTS.md"), "Root repo rule.".to_owned()),
+                (
+                    checkout.join("crates/demo/AGENTS.md"),
+                    "Crate rule.".to_owned(),
+                ),
+            ];
+            let skills = vec![
+                Skill {
+                    name: "ship".into(),
+                    path: "river-pilot://skills/ship".into(),
+                    description: "Ship it".into(),
+                },
+                Skill {
+                    name: "repo-tool".into(),
+                    path: checkout
+                        .join(".agents/skills/repo-tool/SKILL.md")
+                        .to_string_lossy()
+                        .into_owned(),
+                    description: "Repo helper".into(),
+                },
+            ];
+            instructions_with_global(
+                &Instructions {
+                    project_docs: &docs,
+                    skills: &skills,
+                    host_instructions: "Host guidance.",
+                    cwd: checkout,
+                },
+                Some(&global),
+            )
+        };
+        let before = render(&main_checkout);
+        let after = render(&worktree);
+        assert_eq!(
+            before, after,
+            "sibling worktrees with identical docs and skills must produce byte-identical system prompts"
+        );
+        let rel_path = |parts: &[&str]| -> PathBuf { parts.iter().collect() };
+        assert!(!before.contains(&main_checkout.to_string_lossy().to_string()));
+        assert!(!after.contains(&worktree.to_string_lossy().to_string()));
+        assert!(before.contains(&format!("## {}", global.display())));
+        assert!(before.contains("## AGENTS.md\n\nRoot repo rule."));
+        assert!(before.contains(&format!(
+            "## {}\n\nCrate rule.",
+            rel_path(&["crates", "demo", "AGENTS.md"]).display()
+        )));
+        assert!(before.contains(&format!(
+            "- repo-tool: Repo helper ({})",
+            rel_path(&[".agents", "skills", "repo-tool", "SKILL.md"]).display()
+        )));
+        assert!(before.contains("- ship: Ship it (river-pilot://skills/ship)"));
+    }
+
+    #[test]
+    fn nested_workspace_renders_paths_relative_to_cwd_and_stays_identical_across_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let main_root = dir.path().join("project");
+        let wt_root = dir.path().join("project-feature-wt");
+        let main_cwd = main_root.join("crates").join("demo");
+        let wt_cwd = wt_root.join("crates").join("demo");
+        fs_err::create_dir_all(main_root.join(".git")).unwrap();
+        fs_err::create_dir_all(&main_cwd).unwrap();
+        fs_err::create_dir_all(&wt_cwd).unwrap();
+        fs_err::write(
+            wt_root.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                main_root
+                    .join(".git")
+                    .join("worktrees")
+                    .join("wt")
+                    .display()
+            ),
+        )
+        .unwrap();
+
+        let render = |root: &Path, cwd: &Path| {
+            let docs = vec![
+                (root.join("AGENTS.md"), "Root rule.".to_owned()),
+                (
+                    root.join("crates").join("AGENTS.md"),
+                    "Crates rule.".to_owned(),
+                ),
+                (cwd.join("AGENTS.md"), "Demo rule.".to_owned()),
+            ];
+            let skills = vec![
+                Skill {
+                    name: "root-skill".into(),
+                    path: root
+                        .join(".agents")
+                        .join("skills")
+                        .join("root-skill")
+                        .join("SKILL.md")
+                        .display()
+                        .to_string(),
+                    description: "Root helper".into(),
+                },
+                Skill {
+                    name: "local-skill".into(),
+                    path: cwd
+                        .join(".agents")
+                        .join("skills")
+                        .join("local-skill")
+                        .join("SKILL.md")
+                        .display()
+                        .to_string(),
+                    description: "Local helper".into(),
+                },
+            ];
+            instructions_with_global(
+                &Instructions {
+                    project_docs: &docs,
+                    skills: &skills,
+                    host_instructions: "Host guidance.",
+                    cwd,
+                },
+                None,
+            )
+        };
+
+        let rel_path = |parts: &[&str]| -> PathBuf { parts.iter().collect() };
+        let before = render(&main_root, &main_cwd);
+        let after = render(&wt_root, &wt_cwd);
+        assert_eq!(before, after);
+        assert!(before.contains(&format!(
+            "## {}\n\nRoot rule.",
+            rel_path(&["..", "..", "AGENTS.md"]).display()
+        )));
+        assert!(before.contains(&format!(
+            "## {}\n\nCrates rule.",
+            rel_path(&["..", "AGENTS.md"]).display()
+        )));
+        assert!(before.contains("## AGENTS.md\n\nDemo rule."));
+        assert!(before.contains(&format!(
+            "- root-skill: Root helper ({})",
+            rel_path(&["..", "..", ".agents", "skills", "root-skill", "SKILL.md"]).display()
+        )));
+        assert!(before.contains(&format!(
+            "- local-skill: Local helper ({})",
+            rel_path(&[".agents", "skills", "local-skill", "SKILL.md"]).display()
+        )));
     }
 
     #[test]
@@ -607,21 +905,27 @@ mod tests {
     fn durable_copies_round_trip_and_the_newest_wins() {
         let history = vec![
             Item::user_text("hi"),
+            Durable::Workspace.item("/repo"),
             Durable::Scratchpad.item("v1\n"),
             Durable::ThreadInstructions.item("Prefer Rust."),
             Item::developer_text("Heartbeat: 1 tool call(s) still running"),
+            Durable::Workspace.item("/repo-wt"),
             Durable::Scratchpad.item("v2"),
         ];
+        assert_eq!(Durable::Workspace.last_body(&history), Some("/repo-wt"));
         assert_eq!(Durable::Scratchpad.last_body(&history), Some("v2"));
         assert_eq!(
             Durable::ThreadInstructions.last_body(&history),
             Some("Prefer Rust.")
         );
-        assert_eq!(Durable::Scratchpad.body(&history[1]), Some("v1"));
-        assert_eq!(Durable::ThreadInstructions.body(&history[1]), None);
-        assert_eq!(Durable::Scratchpad.body(&history[3]), None);
-        assert!(Durable::is_copy(&history[2]));
-        assert!(!Durable::is_copy(&history[3]));
+        assert_eq!(Durable::Workspace.body(&history[1]), Some("/repo"));
+        assert_eq!(Durable::Scratchpad.body(&history[2]), Some("v1"));
+        assert_eq!(Durable::ThreadInstructions.body(&history[2]), None);
+        assert_eq!(Durable::Scratchpad.body(&history[4]), None);
+        assert!(Durable::is_copy(&history[1]));
+        assert!(Durable::is_copy(&history[3]));
+        assert!(!Durable::is_copy(&history[4]));
+        assert!(!history[1].is_cache_breakpoint());
         let cleared = Durable::Scratchpad.item("  ");
         assert_eq!(Durable::Scratchpad.body(&cleared), Some(""));
         assert!(matches!(&cleared, Item::Message(m) if m.content.len() == 1));

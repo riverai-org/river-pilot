@@ -1362,15 +1362,24 @@ impl Catalog {
             Some(found) => found,
             None => self.provider_for(config, reference).await?,
         };
-        let owned_by = if provider.owner_dialects.is_empty() {
-            None
-        } else {
+        let owned_by = if !provider.owner_dialects.is_empty() {
             self.models(provider, false)
                 .await
                 .context("Loading model ownership for request routing")?
                 .into_iter()
                 .find(|entry| entry.id == model)
                 .and_then(|entry| entry.owned_by)
+        } else if provider.needs_preset_owner_lookup() {
+            // Best-effort lookup for preset-level owner flags: never fail
+            // routing ahead of `accounts.require_ready()` when signed out.
+            self.models(provider, false).await.ok().and_then(|entries| {
+                entries
+                    .into_iter()
+                    .find(|entry| entry.id == model)
+                    .and_then(|entry| entry.owned_by)
+            })
+        } else {
+            None
         };
         Ok(Route {
             dialect: provider.dialect_for(model, owned_by.as_deref()),
@@ -1877,6 +1886,7 @@ async fn probe(client: &dyn ResponsesClient, model: &str) -> Result<String> {
         effort: None,
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let (sink, mut events) = mpsc::channel(16);
@@ -2082,8 +2092,8 @@ pub struct Route {
     pub provider: Provider,
     pub model: String,
     pub dialect: Dialect,
-    /// The owner the provider's listing names for the model, looked up only
-    /// for a provider with owner dialects.
+    /// The owner the provider's listing names for the model, looked up for
+    /// providers with owner dialects or mixed-owner preset flags.
     pub owned_by: Option<String>,
 }
 

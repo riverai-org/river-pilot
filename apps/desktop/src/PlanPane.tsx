@@ -37,6 +37,7 @@ import {
 import { workspacePath } from './workspace';
 import { fileHost } from './hosts';
 import { FileThread } from './hooks';
+import { useOwnerSupports } from './HostChip';
 import { registerPlanDraft } from './planDrafts';
 import { rememberSavedPlan } from './planStore';
 import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
@@ -44,6 +45,14 @@ import { copyRichSelection } from './richCopy';
 import { KeyConfig, pressed } from './keys';
 import { DocumentQuote, type QuoteTarget } from './QuoteSelection';
 import { buildPlanClicked, completePlanClicked, trashPlanClicked } from './planButtons';
+import {
+  briefHtmlSource,
+  briefMarkdownFallback,
+  isHtmlBrief,
+  RICH_HTML_BRIEFS_CAPABILITY,
+  supportsRichHtmlPreview,
+} from './briefHtml';
+import { RichHtmlBrief, RichHtmlBriefViewSwitch } from './RichHtmlBrief';
 
 const PlanEditor = lazy(() => import('./PlanEditor'));
 
@@ -82,7 +91,7 @@ const draftOf = (plan?: Artifact): Draft => ({
   revision: plan?.revision ?? 0,
   name: plan?.title ?? 'Untitled plan',
   overview: plan?.summary ?? '',
-  plan: plan?.text ?? '# Plan\n\n',
+  plan: briefHtmlSource(plan) ?? plan?.text ?? '# Plan\n\n',
   todos: plan?.todos ?? [],
 });
 
@@ -127,9 +136,32 @@ function PlanSession({
     !plan || !!recovery || !['plan', 'brief'].includes(plan.kind) ? 'editor' : 'preview',
   );
   const [local, setLocal] = useState(plan);
-  const latest = plan && (!local || plan.revision > local.revision) ? plan : local;
-  // Live preview saves a plan that exists; a new one is created from Editor first.
-  const mode = storedMode === 'live' && !latest ? 'editor' : storedMode;
+  const latest =
+    plan &&
+    (!local ||
+      plan.revision > local.revision ||
+      (plan.revision === local.revision &&
+        (plan.html !== local.html ||
+          plan.recoveredHtml !== local.recoveredHtml ||
+          plan.recoveredHtmlRevision !== local.recoveredHtmlRevision)))
+      ? plan
+      : local;
+  const ownerSupportsRichHtml = useOwnerSupports(thread.host, RICH_HTML_BRIEFS_CAPABILITY);
+  const savedHtmlBrief = briefHtmlSource(latest);
+  // Classify editor chrome/mode from the saved artifact so typing or pasting
+  // HTML tokens mid-edit never unmounts the active editor or flips its header.
+  const isRichHtmlBrief = Boolean(savedHtmlBrief);
+  const currentSource = editing ? draft.plan : (savedHtmlBrief ?? latest?.text ?? '');
+  const renderHtmlInline = !editing ? isRichHtmlBrief : isHtmlBrief(draft.plan);
+  const canRenderInlineHtml = renderHtmlInline && supportsRichHtmlPreview();
+  // Live preview saves a Markdown plan/brief that exists; a new plan is created
+  // from Editor first, and Rich HTML briefs use Rendered/Source without Live.
+  const mode =
+    storedMode === 'live' && (!latest || isRichHtmlBrief)
+      ? isRichHtmlBrief
+        ? 'preview'
+        : 'editor'
+      : storedMode;
   const showEditor = mode !== 'preview';
   const isPlan = !plan || plan.kind === 'plan';
   const preview = useRef<HTMLDivElement>(null);
@@ -196,6 +228,7 @@ function PlanSession({
       setEditing(true);
     } else if (plan) {
       pending.current = undefined;
+      if (result) setDraft(draftOf(result));
       setEditing(false);
     }
   });
@@ -288,6 +321,64 @@ function PlanSession({
       setBusy(false);
     }
   };
+  const hasUnresolvedRecovery = Boolean(latest?.recoveredHtml && !latest.html);
+  const commitRecovery = (planText: string, format?: 'markdown') => {
+    if (!latest?.recoveredHtml || busy) return;
+    if (format !== 'markdown' && !ownerSupportsRichHtml) {
+      setError(
+        "This thread's host does not support saving HTML briefs yet. Update that host before restoring HTML.",
+      );
+      return;
+    }
+    const base = editing ? currentDraft.current : draftOf(latest);
+    const submitted: Draft = {
+      ...base,
+      revision: latest.revision,
+      name: latest.title,
+      overview: latest.summary || latest.title,
+      plan: planText,
+    };
+    storeNow();
+    const before = localStorage.getItem(storageKey);
+    cancelScheduled(storageKey);
+    saveNow(storageKey, async () => {
+      setError('');
+      try {
+        const value = await workflow<Artifact>(thread.id, 'update_note', {
+          id: latest.id,
+          revision: latest.revision,
+          name: submitted.name,
+          overview: submitted.overview,
+          plan: submitted.plan,
+          ...(format ? { format } : {}),
+        });
+        const after = localStorage.getItem(storageKey);
+        const rest = after ? (JSON.parse(after) as Draft) : undefined;
+        // Compare against the pre-action stored draft (not `submitted` HTML) so
+        // Restore HTML clears the replaced Markdown draft when no intervening
+        // edits occurred, while preserving any newer edits typed while saving.
+        if (rest && (after !== before || savesWaiting(storageKey))) {
+          localStorage.setItem(storageKey, JSON.stringify({ ...rest, revision: value.revision }));
+        } else {
+          localStorage.removeItem(storageKey);
+        }
+        saveReturned(storageKey, value);
+        rememberSavedPlan(value);
+        setLocal(value);
+        saved(value);
+      } catch (e) {
+        setError(String(e));
+      }
+    });
+  };
+  const restoreRecoveredHtml = () => {
+    if (!latest?.recoveredHtml) return;
+    commitRecovery(latest.recoveredHtml);
+  };
+  const keepRecoveredMarkdown = () => {
+    if (!latest?.recoveredHtml) return;
+    commitRecovery(editing ? currentDraft.current.plan : latest.text, 'markdown');
+  };
   /**
    * Saves the stored draft over the revision it names, with `text` as the
    * plan when given: live preview saves the text it saw, not Editor edits
@@ -298,6 +389,33 @@ function PlanSession({
     if (!stored || !latest) return;
     const draft = JSON.parse(stored) as Draft;
     const submitted = text === undefined ? draft : { ...draft, plan: text };
+    // Never submit raw HTML to an owning daemon that lacks `rich_html_briefs`:
+    // an older/rolled-back daemon writes `plan` straight into `text` and drops
+    // `html`, overwriting the readable Markdown fallback for older readers.
+    if (
+      !isPlan &&
+      latest.kind === 'brief' &&
+      isHtmlBrief(submitted.plan) &&
+      !ownerSupportsRichHtml
+    ) {
+      setError(
+        "This thread's host does not support saving HTML briefs yet. Update that host before saving HTML edits.",
+      );
+      return;
+    }
+    // Require an explicit Restore HTML / Keep Markdown choice before ordinary
+    // saves or Live autosaves can dismiss an unresolved rollback recovery.
+    if (
+      !isPlan &&
+      latest.kind === 'brief' &&
+      hasUnresolvedRecovery &&
+      !isHtmlBrief(submitted.plan)
+    ) {
+      setError('Choose Restore HTML or Keep Markdown before saving edits to this brief.');
+      return;
+    }
+    const explicitMarkdownConversion =
+      !isPlan && latest.kind === 'brief' && Boolean(savedHtmlBrief) && !isHtmlBrief(submitted.plan);
     // Saved even when it matches the version this view last knew: after a
     // failed save, the plan may hold another writer's revision, which refuses it.
     setError('');
@@ -306,6 +424,7 @@ function PlanSession({
         ...submitted,
         overview: submitted.overview || submitted.name,
         id: latest.id,
+        ...(explicitMarkdownConversion ? { format: 'markdown' } : {}),
       });
       const after = localStorage.getItem(storageKey);
       const rest = after && (JSON.parse(after) as Draft);
@@ -374,7 +493,7 @@ function PlanSession({
   const changeMode = (next: DocumentMode) => {
     if (mode === 'live' && next !== 'live') flushSaves(storageKey);
     // Entering live preview with unsaved edits saves them after the pause.
-    if (next === 'live' && mode !== 'live' && dirty && !conflict) {
+    if (next === 'live' && mode !== 'live' && dirty && !conflict && !hasUnresolvedRecovery) {
       storeNow();
       saveSoon(storageKey, saveStored(currentDraft.current.plan), autosaveDelay);
     }
@@ -382,7 +501,13 @@ function PlanSession({
   };
   // A plan reopened in live preview with unsaved edits saves them after the pause.
   const resume = useEffectEvent(() => {
-    if (mode === 'live' && dirty && !conflict && !savesPending(storageKey))
+    if (
+      mode === 'live' &&
+      dirty &&
+      !conflict &&
+      !hasUnresolvedRecovery &&
+      !savesPending(storageKey)
+    )
       saveSoon(storageKey, saveStored(currentDraft.current.plan), autosaveDelay);
   });
   useEffect(() => resume(), []);
@@ -438,6 +563,11 @@ function PlanSession({
       change({ name: name.trim() });
       return;
     }
+    if (!isPlan && latest.kind === 'brief' && Boolean(savedHtmlBrief) && !ownerSupportsRichHtml) {
+      throw new Error(
+        "This thread's host does not support updating HTML briefs yet. Update that host before renaming an HTML brief.",
+      );
+    }
     setBusy(true);
     try {
       const value = await workflow<Artifact>(thread.id, isPlan ? 'update_plan' : 'update_note', {
@@ -459,7 +589,13 @@ function PlanSession({
     flushDraft: storeNow,
     rename,
     actions: [
-      ...documentViewActions(mode, changeMode, !!latest),
+      ...(isRichHtmlBrief
+        ? [
+            mode === 'editor'
+              ? { label: 'View rendered', run: () => changeMode('preview') }
+              : { label: 'View source', run: () => changeMode('editor') },
+          ]
+        : documentViewActions(mode, changeMode, !!latest)),
       {
         label: 'Discard changes',
         disabled: !dirty || busy,
@@ -537,7 +673,14 @@ function PlanSession({
       {viewActions &&
         createPortal(
           <>
-            <DocumentViewSwitch mode={mode} onChange={changeMode} live={!!latest} />
+            {isRichHtmlBrief ? (
+              <RichHtmlBriefViewSwitch
+                view={mode === 'editor' ? 'source' : 'rendered'}
+                onChange={(next) => changeMode(next === 'source' ? 'editor' : 'preview')}
+              />
+            ) : (
+              <DocumentViewSwitch mode={mode} onChange={changeMode} live={!!latest} />
+            )}
             {isPlan && latest && !completed && (
               <button
                 type="button"
@@ -560,6 +703,22 @@ function PlanSession({
           </>,
           viewActions,
         )}
+      {latest?.recoveredHtml && !latest.html && (
+        <div role="alert" className="plan-warning plan-conflict">
+          <span>
+            This brief’s Markdown fallback was edited while an older build was running. Its prior
+            HTML version (r{latest.recoveredHtmlRevision ?? '?'}) is still available.
+          </span>
+          <div className="row">
+            <button type="button" disabled={busy} onClick={restoreRecoveredHtml}>
+              Restore HTML
+            </button>
+            <button type="button" disabled={busy} onClick={keepRecoveredMarkdown}>
+              Keep Markdown
+            </button>
+          </div>
+        </div>
+      )}
       {conflict && (
         <div role="alert" className="plan-warning plan-conflict">
           <span>
@@ -585,27 +744,38 @@ function PlanSession({
           {mode === 'live' && overview}
           <Suspense fallback={<p role="status">Opening editor…</p>}>
             <PlanEditor
-              initialValue={editing ? draft.plan : (latest?.text ?? draft.plan)}
+              initialValue={currentSource}
               onChange={(text) => {
                 change({ ...(!editing ? draftOf(latest) : {}), plan: text });
                 // Live preview saves after a pause; a scheduled save still runs once the view closes.
-                if (mode === 'live' && !conflict)
+                if (mode === 'live' && !conflict && !hasUnresolvedRecovery)
                   saveSoon(storageKey, saveStored(text), autosaveDelay);
               }}
               label={
                 isPlan
                   ? 'Plan Markdown'
                   : plan?.kind === 'brief'
-                    ? 'Brief Markdown'
+                    ? isRichHtmlBrief
+                      ? 'Brief HTML'
+                      : 'Brief Markdown'
                     : 'Note Markdown'
               }
-              live={mode === 'live'}
+              live={!isRichHtmlBrief && mode === 'live'}
               cwd={workspacePath(thread)}
               host={fileHost(thread) ?? null}
               openDocument={view}
             />
           </Suspense>
           {mode === 'live' && taskList}
+        </div>
+      ) : canRenderInlineHtml ? (
+        <div className="document-body file-preview html-file-preview rich-html-brief">
+          <RichHtmlBrief
+            html={currentSource}
+            title={editing ? draft.name : (latest?.title ?? draft.name)}
+            openDocument={view}
+            quoteTarget={quoteTarget}
+          />
         </div>
       ) : (
         <div
@@ -620,7 +790,11 @@ function PlanSession({
           {overview}
           <div className="markdown">
             <DocumentMarkdown
-              text={editing ? draft.plan : (latest?.text ?? '')}
+              text={
+                renderHtmlInline && latest
+                  ? briefMarkdownFallback(latest, editing ? draft.plan : undefined)
+                  : currentSource
+              }
               cwd={workspacePath(thread)}
               host={fileHost(thread) ?? null}
               openDocument={view}
@@ -633,7 +807,7 @@ function PlanSession({
           {taskList}
         </div>
       )}
-      {!showEditor && (
+      {!showEditor && !canRenderInlineHtml && (
         <>
           <DocumentQuote scroller={preview} target={quoteTarget} />
           <ContentContextMenu ref={contentMenu} scroller={preview} label="Document actions" />

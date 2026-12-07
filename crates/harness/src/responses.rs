@@ -89,6 +89,11 @@ pub struct Request {
     /// compaction summary does.
     #[serde(default)]
     pub tools_read_only: bool,
+    /// When `tools_read_only` is set, force `"tool_choice": "none"` even on a
+    /// dialect with `preserve_tool_choice_on_compaction` (for example on a
+    /// fallback retry after a summary call unexpectedly returned tool calls).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force_tools_none: bool,
     /// The provider-hosted web search to offer, while it is enabled.
     #[serde(default)]
     pub web_search: Option<crate::HostedSearch>,
@@ -111,7 +116,19 @@ impl Request {
             effort: Some("low".into()),
             thread: None,
             tools_read_only: true,
+            force_tools_none: true,
             web_search: None,
+        }
+    }
+
+    /// Wire `"tool_choice"` value for Responses and Chat Completions.
+    pub(crate) fn tool_choice_for(&self, dialect: &Dialect) -> &'static str {
+        if self.tools_read_only
+            && (self.force_tools_none || !dialect.preserve_tool_choice_on_compaction)
+        {
+            "none"
+        } else {
+            "auto"
         }
     }
 
@@ -146,7 +163,7 @@ impl Request {
             "model": self.model,
             "input": input,
             "tools": tools,
-            "tool_choice": if self.tools_read_only { "none" } else { "auto" },
+            "tool_choice": self.tool_choice_for(dialect),
             "parallel_tool_calls": true,
             "stream": true,
             "store": false,
@@ -265,6 +282,16 @@ pub(crate) fn input_items(items: &[Item], dialect: &Dialect, web_search: bool) -
             }
             if matches!(item, Item::Message(_)) {
                 outgoing_annotations(&mut value, dialect.annotations);
+                if dialect.inline_developer_as_user
+                    && matches!(
+                        item,
+                        Item::Message(message)
+                            if matches!(message.role, Role::Developer | Role::System)
+                    )
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.insert("role".to_owned(), json!("user"));
+                }
             }
             if matches!(item, Item::FunctionCallOutput(_))
                 && let Some(object) = value.as_object_mut()
@@ -1458,7 +1485,7 @@ pub(crate) fn spread() -> f64 {
 /// Whether `base_url` answers HTTP at all: any status counts, since the
 /// question is reachability, not authorization.
 pub async fn reachable(base_url: &str) -> bool {
-    let Ok(http) = reqwest::Client::builder()
+    let Ok(http) = rustls_provider::http_client()
         .user_agent(crate::build::user_agent())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
@@ -1662,7 +1689,7 @@ pub(crate) fn http_client_awaiting_headers() -> Result<reqwest::Client> {
 }
 
 fn http_client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    rustls_provider::http_client()
         .user_agent(crate::build::user_agent())
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(20))
@@ -2555,6 +2582,7 @@ mod tests {
             effort: None,
             thread: None,
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         }
     }
@@ -3966,6 +3994,7 @@ mod tests {
             effort: Some("max".into()),
             thread: Some("private-thread-id".into()),
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         };
         request.input =
@@ -4011,6 +4040,45 @@ mod tests {
                 &json!({"type":"thought","signature":crate::interactions::DUMMY_THOUGHT_SIGNATURE}),
             ]
         );
+    }
+
+    #[test]
+    fn inline_developer_as_user_maps_only_input_developer_messages_for_enabled_dialects() {
+        let request = Request {
+            model: "open-weights-model".into(),
+            instructions: "system prompt".into(),
+            input: vec![
+                Item::user_text("hi"),
+                crate::context::Durable::Workspace.item("/workspace/repo"),
+            ],
+            tools: vec![],
+            effort: None,
+            thread: Some("t-1".into()),
+            tools_read_only: false,
+            force_tools_none: false,
+            web_search: None,
+        };
+        let default_body = request.body_for(&Dialect::default());
+        assert_eq!(default_body["instructions"], "system prompt");
+        assert_eq!(default_body["input"][0]["role"], "user");
+        assert_eq!(default_body["input"][1]["role"], "developer");
+
+        let mapped_dialect = Dialect {
+            inline_developer_as_user: true,
+            ..Dialect::default()
+        };
+        let mapped_body = request.body_for(&mapped_dialect);
+        assert_eq!(mapped_body["instructions"], "system prompt");
+        assert_eq!(mapped_body["input"][0]["role"], "user");
+        assert_eq!(mapped_body["input"][1]["role"], "user");
+
+        // GPT-6.2+ leading system instructions (inserted after input_items) keep role=developer.
+        let mut gpt_request = request;
+        gpt_request.model = "gpt-6.2-astra".into();
+        let gpt_body = gpt_request.body_for(&mapped_dialect);
+        assert_eq!(gpt_body["input"][0]["role"], "developer");
+        assert_eq!(gpt_body["input"][1]["role"], "user");
+        assert_eq!(gpt_body["input"][2]["role"], "user");
     }
 
     #[test]

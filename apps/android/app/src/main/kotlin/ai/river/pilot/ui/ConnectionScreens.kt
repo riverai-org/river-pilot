@@ -33,7 +33,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 @Composable
 fun OfflineSheet(model: AppModel, hostId: String?, onDismiss: () -> Unit, onSettings: () -> Unit) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    val pairingStatuses by model.pairingStatuses.collectAsStateWithLifecycle()
     val host = hosts.firstOrNull { it.id == hostId }
+    val paired = hostId?.let { model.pairingFor(it) }
+    val status = hostId?.let { pairingStatuses[it] }
+    val displayName = host?.name?.takeIf { it.isNotBlank() } ?: paired?.hostName?.takeIf { it.isNotBlank() }
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
             Modifier.fillMaxWidth()
@@ -44,9 +48,7 @@ fun OfflineSheet(model: AppModel, hostId: String?, onDismiss: () -> Unit, onSett
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    host
-                        ?.name
-                        ?.takeIf { it.isNotBlank() }
+                    displayName
                         ?.let { stringResource(R.string.offline_host_title, it) }
                         ?: stringResource(R.string.offline_title),
                     Modifier.weight(1f).semantics { heading() },
@@ -66,6 +68,13 @@ fun OfflineSheet(model: AppModel, hostId: String?, onDismiss: () -> Unit, onSett
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            status?.lastFailure?.reason?.takeIf { it.isNotBlank() }?.let { reason ->
+                Text(
+                    reason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     CheckText(
@@ -81,7 +90,7 @@ fun OfflineSheet(model: AppModel, hostId: String?, onDismiss: () -> Unit, onSett
             }
             Button(
                 onClick = {
-                    model.store.reconnectNow()
+                    model.reconnect(hostId)
                     model.store.resync(hostId)
                     onDismiss()
                 },

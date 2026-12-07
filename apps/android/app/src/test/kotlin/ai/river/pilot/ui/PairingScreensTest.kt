@@ -40,6 +40,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -59,8 +61,17 @@ import org.robolectric.shadows.ShadowLooper
 @Config(sdk = [35], application = Application::class, qualifiers = "w411dp-h891dp")
 class PairingScreensTest {
     @get:Rule val compose = createComposeRule()
+    private val models = mutableListOf<AppModel>()
     private val app
         get() = RuntimeEnvironment.getApplication() as Application
+
+    @After
+    fun tearDown() {
+        runBlocking { models.forEach { it.close() } }
+        models.clear()
+    }
+
+    private fun track(model: AppModel): AppModel = model.also { models.add(it) }
 
     private val endpoint =
         RiverPilotAddress.Iroh(
@@ -113,11 +124,13 @@ class PairingScreensTest {
     }
 
     private fun model(dial: DirectRoute) =
-        AppModel(
-            app,
-            routes = { address ->
-                if (address is RiverPilotAddress.Iroh) dial else error("only Iroh here")
-            },
+        track(
+            AppModel(
+                app,
+                routes = { address ->
+                    if (address is RiverPilotAddress.Iroh) dial else error("only Iroh here")
+                },
+            )
         )
 
     private fun settled(check: () -> Boolean) =
@@ -197,11 +210,13 @@ class PairingScreensTest {
     private fun removedPhone(): Pair<AppModel, RemovingDial> {
         val dial = RemovingDial()
         val model =
-            AppModel(
-                app,
-                routes = { address ->
-                    if (address is RiverPilotAddress.Iroh) dial else error("only Iroh here")
-                },
+            track(
+                AppModel(
+                    app,
+                    routes = { address ->
+                        if (address is RiverPilotAddress.Iroh) dial else error("only Iroh here")
+                    },
+                )
             )
         compose.setContent { RiverPilotTheme { PairingScreen(model) } }
         compose.runOnIdle { model.pair(link) }
@@ -285,23 +300,25 @@ class PairingScreensTest {
         val dial = FakeDial()
         // The computer paired before answers on a connection that carries nothing.
         val model =
-            AppModel(
-                app,
-                routes = { address ->
-                    if (address == saved.iroh) {
-                        object : DirectRoute {
-                            override val hasConnectDeadline = false
+            track(
+                AppModel(
+                    app,
+                    routes = { address ->
+                        if (address == saved.iroh) {
+                            object : DirectRoute {
+                                override val hasConnectDeadline = false
 
-                            override suspend fun admit(
-                                request: RelayRequest,
-                                claim: PairingClaim?,
-                                confirm: (digits: String) -> Unit,
-                            ) = Admission(Quiet(), saved)
+                                override suspend fun admit(
+                                    request: RelayRequest,
+                                    claim: PairingClaim?,
+                                    confirm: (digits: String) -> Unit,
+                                ) = Admission(Quiet(), saved)
+                            }
+                        } else {
+                            dial
                         }
-                    } else {
-                        dial
-                    }
-                },
+                    },
+                )
             )
         assertTrue(model.connects)
         compose.setContent { RiverPilotTheme { PairingProgressDialog(model) } }
@@ -328,14 +345,16 @@ class PairingScreensTest {
         val parsed = mapOf("link-1" to firstLink, "link-2" to secondLink)
         val dial = FakeDial()
         val model =
-            AppModel(
-                app,
-                routes = { address ->
-                    if (address is RiverPilotAddress.Iroh) dial else error("only Iroh here")
-                },
-                parseLink = { text ->
-                    parsed[text] ?: throw ai.river.pilot.kit.PairingLinkProblem("bad link")
-                },
+            track(
+                AppModel(
+                    app,
+                    routes = { address ->
+                        if (address is RiverPilotAddress.Iroh) dial else error("only Iroh here")
+                    },
+                    parseLink = { text ->
+                        parsed[text] ?: throw ai.river.pilot.kit.PairingLinkProblem("bad link")
+                    },
+                )
             )
         compose.setContent {
             RiverPilotTheme {
@@ -376,12 +395,14 @@ class PairingScreensTest {
         val parsed = mapOf("spoofed" to spoofedLink, "invisible" to invisibleNameLink)
         val dial = FakeDial()
         val model =
-            AppModel(
-                app,
-                routes = { address ->
-                    if (address is RiverPilotAddress.Iroh) dial else error("only Iroh here")
-                },
-                parseLink = { text -> parsed.getValue(text) },
+            track(
+                AppModel(
+                    app,
+                    routes = { address ->
+                        if (address is RiverPilotAddress.Iroh) dial else error("only Iroh here")
+                    },
+                    parseLink = { text -> parsed.getValue(text) },
+                )
             )
         compose.setContent {
             RiverPilotTheme {
@@ -603,15 +624,17 @@ class PairingScreensTest {
     fun pairingScreenScrollsBackToTopAndPreservesUnfocusedPasteAcrossSlotDisposal() {
         val dial = SteppedDial()
         val model =
-            AppModel(
-                app,
-                routes = { address ->
-                    if (address is RiverPilotAddress.Iroh) dial else error("only Iroh here")
-                },
-                parseLink = { text ->
-                    if (text == "valid") link
-                    else throw ai.river.pilot.kit.PairingLinkProblem("Not a pairing link.")
-                },
+            track(
+                AppModel(
+                    app,
+                    routes = { address ->
+                        if (address is RiverPilotAddress.Iroh) dial else error("only Iroh here")
+                    },
+                    parseLink = { text ->
+                        if (text == "valid") link
+                        else throw ai.river.pilot.kit.PairingLinkProblem("Not a pairing link.")
+                    },
+                )
             )
         val clipboard = app.getSystemService(ClipboardManager::class.java)!!
         compose.runOnUiThread { model.store.start() }
@@ -757,34 +780,38 @@ class PairingScreensTest {
         fun quiet() = ClosableQuiet().also { synchronized(opened) { opened.add(it) } }
         val parsed = mapOf("link-1" to link, "link-2" to secondLink)
         val model =
-            AppModel(
-                app,
-                routes = { address ->
-                    if (address !is RiverPilotAddress.Iroh) error("only Iroh here")
-                    object : DirectRoute {
-                        override val hasConnectDeadline = false
+            track(
+                AppModel(
+                    app,
+                    routes = { address ->
+                        if (address !is RiverPilotAddress.Iroh) error("only Iroh here")
+                        object : DirectRoute {
+                            override val hasConnectDeadline = false
 
-                        override suspend fun admit(
-                            request: RelayRequest,
-                            claim: PairingClaim?,
-                            confirm: (digits: String) -> Unit,
-                        ): Admission =
-                            if (claim == null) {
-                                Admission(
-                                    quiet(),
-                                    if (address.endpointId == secondEndpoint.endpointId)
-                                        secondWelcomed
-                                    else welcomed,
-                                )
-                            } else {
-                                dial.admit(request, claim, confirm)
-                            }
-                    }
-                },
-                parseLink = { text ->
-                    parsed[text]
-                        ?: throw ai.river.pilot.kit.PairingLinkProblem("Malformed pairing link.")
-                },
+                            override suspend fun admit(
+                                request: RelayRequest,
+                                claim: PairingClaim?,
+                                confirm: (digits: String) -> Unit,
+                            ): Admission =
+                                if (claim == null) {
+                                    Admission(
+                                        quiet(),
+                                        if (address.endpointId == secondEndpoint.endpointId)
+                                            secondWelcomed
+                                        else welcomed,
+                                    )
+                                } else {
+                                    dial.admit(request, claim, confirm)
+                                }
+                        }
+                    },
+                    parseLink = { text ->
+                        parsed[text]
+                            ?: throw ai.river.pilot.kit.PairingLinkProblem(
+                                "Malformed pairing link."
+                            )
+                    },
+                )
             )
         val clipboard = app.getSystemService(ClipboardManager::class.java)!!
         try {
@@ -840,7 +867,7 @@ class PairingScreensTest {
             settled { model.pairing == welcomed }
             dial.answer = CompletableDeferred()
 
-            compose.onNodeWithText("Pair with another River Pilot").performClick()
+            compose.onNodeWithText("Add a computer").performClick()
 
             // A background Event.Updated (address change on the current pairing) does not wipe an
             // unsubmitted draft in PairAnother.

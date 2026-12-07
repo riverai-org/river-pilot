@@ -298,9 +298,13 @@ export const NavigationContext = createContext<
 >(undefined);
 
 export function captureNavigationView(): NavigationView {
-  const documentTitle =
-    document.querySelector('.document-pane [role="tab"][aria-selected="true"]')?.textContent ??
-    undefined;
+  const activeTab = document.querySelector('.document-pane [role="tab"][aria-selected="true"]');
+  const panelId = activeTab?.getAttribute('aria-controls');
+  const briefTitle =
+    panelId === 'panel-briefs'
+      ? document.getElementById(panelId)?.querySelector('.brief-bar-title')?.textContent
+      : undefined;
+  const documentTitle = briefTitle || activeTab?.textContent || undefined;
   const history = document.querySelector<HTMLElement>(
     '.destination-page .status-history, .workspace-panel:not([hidden]) .status-history',
   );

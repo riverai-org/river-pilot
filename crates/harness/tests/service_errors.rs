@@ -87,6 +87,7 @@ fn say() -> Request {
         effort: None,
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     }
 }

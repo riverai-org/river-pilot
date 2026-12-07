@@ -962,6 +962,7 @@ async fn requests_carry_the_provider_s_model_id_effort_search_and_tier_settings(
         effort: Some("xhigh".into()),
         thread: Some("thread".into()),
         tools_read_only: false,
+        force_tools_none: false,
         web_search: Some(river_pilot_harness::HostedSearch::default()),
     };
     let send = |client: RoutedClient, model: &'static str| async move {
@@ -1076,6 +1077,7 @@ async fn gemini_thinking_levels_follow_the_model() {
                 effort: Some(effort.into()),
                 thread: Some("thread".into()),
                 tools_read_only: false,
+                force_tools_none: false,
                 web_search: None,
             };
             let (sink, mut events) = mpsc::channel(64);
@@ -1146,6 +1148,7 @@ async fn a_context_tier_s_model_id_gets_the_efforts_that_model_takes() {
             effort: Some("xhigh".into()),
             thread: Some("thread".into()),
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         };
         let (sink, mut events) = mpsc::channel(64);
@@ -2088,6 +2091,7 @@ async fn turn(client: &RoutedClient, model: &str) -> anyhow::Result<()> {
         effort: None,
         thread: Some("thread".into()),
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let (sink, mut events) = mpsc::channel(64);
@@ -2856,6 +2860,7 @@ async fn an_older_build_s_claude_threads_run_on_the_first_run_service_once_it_li
         effort: None,
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     async fn run(client: &river_pilot_harness::MessagesClient, request: &Request) -> Result<()> {
@@ -5016,6 +5021,7 @@ async fn routed_client_stamps_group_provider_route_effort_and_sent_at_on_answere
             effort: req_effort.map(str::to_owned),
             thread: Some("t-route".into()),
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         };
         let (sink, mut events) = mpsc::channel(64);
@@ -5304,6 +5310,7 @@ async fn shared_account_backoff_coordinates_across_clients_and_isolates_sign_in_
         effort: None,
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let (res, events) = tokio::join!(client.stream(&req, sink), async {
@@ -5390,6 +5397,7 @@ async fn shared_account_backoff_coordinates_across_clients_and_isolates_sign_in_
         effort: None,
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let in_flight = tokio::spawn(async move { (client.stream(&req, sink).await, client) });
@@ -6170,6 +6178,7 @@ async fn explicit_epoch_cold_start_delayed_secret_read_never_poisons_replacement
         effort: None,
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let err = resolved_a.client.stream(&req, sink).await.unwrap_err();
@@ -6529,6 +6538,7 @@ async fn pinned_epoch_session_preserves_conversation_headers_and_rejected() {
         effort: None,
         thread: Some("thread-cache-key".into()),
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     client.stream(&req, sink).await.unwrap();
@@ -6715,6 +6725,7 @@ async fn explicit_epoch_standalone_route_re_resolves_before_binding_new_epoch() 
         effort: None,
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     resolved.client.stream(&req, sink).await.unwrap();
@@ -6983,6 +6994,7 @@ async fn explicit_epoch_saved_key_base_url_edit_resets_gate_and_re_resolves_stal
         effort: None,
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     resolved.client.stream(&req, sink).await.unwrap();

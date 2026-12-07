@@ -376,11 +376,7 @@ pub fn body(request: &Request, dialect: &Dialect) -> Value {
         .collect();
     if !tools.is_empty() {
         body["tools"] = json!(tools);
-        body["tool_choice"] = json!(if request.tools_read_only {
-            "none"
-        } else {
-            "auto"
-        });
+        body["tool_choice"] = json!(request.tool_choice_for(dialect));
         body["parallel_tool_calls"] = json!(true);
     }
     if let Some(effort) = request

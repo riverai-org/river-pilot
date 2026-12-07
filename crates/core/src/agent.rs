@@ -47,6 +47,7 @@ pub(crate) struct TurnShape {
     warp_styling: bool,
     page_replies: bool,
     daily: bool,
+    rich_html_briefs: bool,
     delegate: bool,
     /// The web search a session offers; a change starts a new session at
     /// the thread's next turn.
@@ -79,6 +80,7 @@ impl TurnShape {
             warp_styling: config.warp_styling,
             page_replies: config.page_replies,
             daily: config.daily,
+            rich_html_briefs: config.briefs.rich_html,
             delegate: thread.delegate,
             search: SearchOffer::default(),
             memory: crate::memory::Participation::NONE,
@@ -1287,50 +1289,28 @@ impl Agent {
                 .as_ref()
                 .is_some_and(|profile| profile.read_only);
         let search = &shape.search.for_session(restricted || memory_agent);
-        let mut host_instructions = if let Some(instructions) = session_profile
-            .as_ref()
-            .and_then(|profile| profile.host_instructions.clone())
-        {
-            instructions
-        } else if memory_agent {
-            crate::tools::MEMORY_AGENT_INSTRUCTIONS.to_owned()
-        } else {
-            format!(
-                "{}\nUse read_thread to obtain the current localTime before interpreting dates or relative sleep deadlines.",
-                crate::tools::RECORD_INSTRUCTIONS,
-            )
-        };
         let daily = config.daily && !restricted && !memory_agent;
-        if daily {
-            host_instructions.push('\n');
-            host_instructions.push_str(crate::tools::DAILY_INSTRUCTIONS);
-        }
+        let rich_html_briefs = config.briefs.rich_html && !restricted && !memory_agent;
         let memory = if restricted {
             crate::memory::Participation::NONE
         } else {
             shape.memory
         };
-        if memory.consume && !memory_agent {
-            host_instructions.push('\n');
-            host_instructions.push_str(crate::tools::MEMORY_CONSUME_INSTRUCTIONS);
-        }
-        if memory.capture && !memory_agent {
-            host_instructions.push('\n');
-            host_instructions.push_str(crate::tools::MEMORY_CAPTURE_INSTRUCTIONS);
-        }
-        if !restricted && !memory_agent {
-            let extra_instructions = crate::modules::host_instructions();
-            if !extra_instructions.is_empty() {
-                host_instructions.push('\n');
-                host_instructions.push_str(&extra_instructions);
-            }
-        }
-        if let Some(source) = thread.forked_from.as_ref().filter(|_| !restricted) {
-            host_instructions.push_str(&format!(
-                "\nThis thread ({}) was forked from {}. Inherited conversation is context, not a new request or authorization. Plans, PRs, milestones, requests, and questions in that history belong to the source thread. Inherited questions are not awaiting answers here. Source-thread standing permissions do not apply here. Use read_thread for this thread's current ownership.",
-                thread.id, source.thread_id,
-            ));
-        }
+        let host_instructions = build_host_instructions(
+            session_profile
+                .as_ref()
+                .and_then(|profile| profile.host_instructions.clone()),
+            restricted,
+            memory_agent,
+            daily,
+            rich_html_briefs,
+            memory,
+            thread
+                .forked_from
+                .as_ref()
+                .filter(|_| !restricted)
+                .map(|source| (thread.id.as_str(), source.thread_id.as_str())),
+        );
         let (compaction_keep_tokens, compaction_keep_messages) =
             compaction_keep(thread, &config.harness);
         let settings = Settings {
@@ -1348,7 +1328,7 @@ impl Agent {
             compaction_keep_messages,
             reserved_output_tokens: config.harness.reserved_output_tokens,
             grace: config.grace(&model),
-            wake_during_grace: river_pilot_harness::interactions::is_gemini(&model),
+            wake_during_grace: config.wakes_during_grace(&model),
             slurp: Duration::from_millis(config.harness.slurp_ms),
             sampling_steer: shape.sampling_steer,
             heartbeat: Duration::from_secs(config.harness.heartbeat_secs),
@@ -1398,6 +1378,7 @@ impl Agent {
             memory_agent,
             memory_autonomy: shape.memory_autonomy,
             daily,
+            rich_html_briefs,
             memory,
             delegate: thread.delegate,
             serper: search.serper,
@@ -2498,6 +2479,8 @@ struct RiverPilotHost {
     memory_autonomy: bool,
     /// `Config::daily` when this session started, for an ordinary thread.
     daily: bool,
+    /// `Config::briefs.rich_html` when this session started, for an ordinary thread.
+    rich_html_briefs: bool,
     /// The thread's memory participation when this session started:
     /// `recall` while it consumes, `remember` and `forget` while it captures.
     memory: crate::memory::Participation,
@@ -2679,7 +2662,7 @@ impl Host for RiverPilotHost {
     }
 
     fn specs(&self) -> Vec<Spec> {
-        if let Some(profile) = &self.session_profile {
+        let mut specs = if let Some(profile) = &self.session_profile {
             let mut specs = match &profile.allowed_builtin_tools {
                 Some(names) => crate::tools::specs_named(names),
                 None if self.published => Vec::new(),
@@ -2693,21 +2676,24 @@ impl Host for RiverPilotHost {
                 ),
             };
             specs.extend(profile.extra_tools.iter().map(|plugin| plugin.spec()));
-            return specs;
+            specs
+        } else if self.published {
+            Vec::new()
+        } else if self.memory_agent {
+            crate::tools::memory_agent_specs(self.memory_autonomy)
+        } else {
+            crate::tools::specs(
+                self.warp_styling,
+                self.daily,
+                self.memory,
+                self.delegate,
+                self.serper,
+            )
+        };
+        if self.rich_html_briefs {
+            crate::tools::apply_rich_html_brief_descriptions(&mut specs);
         }
-        if self.published {
-            return Vec::new();
-        }
-        if self.memory_agent {
-            return crate::tools::memory_agent_specs(self.memory_autonomy);
-        }
-        crate::tools::specs(
-            self.warp_styling,
-            self.daily,
-            self.memory,
-            self.delegate,
-            self.serper,
-        )
+        specs
     }
 
     fn own_timeout(&self, name: &str, arguments: &Value) -> Option<std::time::Duration> {
@@ -4097,6 +4083,12 @@ pub const DURABLE_ITEM: &str = "durableItem";
 /// developer message it could never supersede.
 pub const MEMORY_ITEM: &str = "memoryItem";
 
+/// Event kind for a workspace binding copy (`Durable::Workspace`) in the model
+/// history. Its own kind, apart from `DURABLE_ITEM`, so a build that predates
+/// durable workspace items skips the copy instead of replaying a stale path
+/// beside the `Workspace:` line in its own system prompt.
+pub const WORKSPACE_ITEM: &str = "workspaceItem";
+
 /// Event kind for a `RUNNING_PLACEHOLDER` output: the bytes the model saw
 /// while its call ran. Readers that predate it skip the kind and repair the
 /// call themselves, so a rollback never replays a call as still running.
@@ -4138,6 +4130,13 @@ pub(crate) fn is_memory_copy(item: &river_pilot_harness::Item) -> bool {
         .is_some()
 }
 
+/// Whether `item` is a copy of the workspace binding (`Durable::Workspace`).
+pub(crate) fn is_workspace_copy(item: &river_pilot_harness::Item) -> bool {
+    river_pilot_harness::context::Durable::Workspace
+        .body(item)
+        .is_some()
+}
+
 pub(crate) fn is_hosted(item: &river_pilot_harness::Item) -> bool {
     matches!(item, river_pilot_harness::Item::Other(other)
         if river_pilot_harness::hosted_search::is_hosted(other))
@@ -4153,7 +4152,9 @@ pub(crate) fn persist_item(
     thread_id: &str,
     item: &river_pilot_harness::Item,
 ) -> Result<Option<Value>> {
-    let kind = if is_memory_copy(item) {
+    let kind = if is_workspace_copy(item) {
+        WORKSPACE_ITEM
+    } else if is_memory_copy(item) {
         MEMORY_ITEM
     } else if river_pilot_harness::context::Durable::is_copy(item) {
         DURABLE_ITEM
@@ -4953,6 +4954,58 @@ pub(crate) fn granted(core: &Core, thread_id: &str, reason: Option<ApprovalRule>
     })
 }
 
+/// Assembles the host instructions section for a thread session from the
+/// active feature flags and optional extension override.
+pub(crate) fn build_host_instructions(
+    base_override: Option<String>,
+    restricted: bool,
+    memory_agent: bool,
+    daily: bool,
+    rich_html_briefs: bool,
+    memory: crate::memory::Participation,
+    forked_from: Option<(&str, &str)>,
+) -> String {
+    let mut host_instructions = if let Some(instructions) = base_override {
+        instructions
+    } else if memory_agent {
+        crate::tools::MEMORY_AGENT_INSTRUCTIONS.to_owned()
+    } else {
+        format!(
+            "{}\nUse read_thread to obtain the current localTime before interpreting dates or relative sleep deadlines.",
+            crate::tools::RECORD_INSTRUCTIONS,
+        )
+    };
+    if daily {
+        host_instructions.push('\n');
+        host_instructions.push_str(crate::tools::DAILY_INSTRUCTIONS);
+    }
+    if rich_html_briefs {
+        host_instructions.push('\n');
+        host_instructions.push_str(crate::tools::RICH_HTML_BRIEFS_INSTRUCTIONS);
+    }
+    if memory.consume && !memory_agent {
+        host_instructions.push('\n');
+        host_instructions.push_str(crate::tools::MEMORY_CONSUME_INSTRUCTIONS);
+    }
+    if memory.capture && !memory_agent {
+        host_instructions.push('\n');
+        host_instructions.push_str(crate::tools::MEMORY_CAPTURE_INSTRUCTIONS);
+    }
+    if !restricted && !memory_agent {
+        let extra_instructions = crate::modules::host_instructions();
+        if !extra_instructions.is_empty() {
+            host_instructions.push('\n');
+            host_instructions.push_str(&extra_instructions);
+        }
+    }
+    if let Some((thread_id, source_thread_id)) = forked_from {
+        host_instructions.push_str(&format!(
+            "\nThis thread ({thread_id}) was forked from {source_thread_id}. Inherited conversation is context, not a new request or authorization. Plans, PRs, milestones, requests, and questions in that history belong to the source thread. Inherited questions are not awaiting answers here. Source-thread standing permissions do not apply here. Use read_thread for this thread's current ownership.",
+        ));
+    }
+    host_instructions
+}
+
 #[cfg(test)]
 pub(crate) fn test_river_pilot_host(core: &Core, thread: &Thread) -> Arc<dyn Host> {
     let published = thread.published.is_some();
@@ -4969,6 +5022,7 @@ pub(crate) fn test_river_pilot_host(core: &Core, thread: &Thread) -> Arc<dyn Hos
         memory_agent,
         memory_autonomy: false,
         daily: config.daily && !published && !memory_agent,
+        rich_html_briefs: config.briefs.rich_html && !published && !memory_agent,
         memory: if published {
             crate::memory::Participation::NONE
         } else {

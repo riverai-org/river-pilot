@@ -47,6 +47,7 @@ async function layout() {
     const bar = document.querySelector('.status-bar');
     const pin = document.querySelector('.status-pin');
     const box = rect(pin);
+    const barBox = rect(bar);
     const style = window.getComputedStyle(bar);
     const at = (x, y) => document.elementFromPoint(x, y);
     return {
@@ -55,7 +56,7 @@ async function layout() {
       pressed: pin.getAttribute('aria-pressed'),
       saved: window.localStorage.getItem('river-pilot-status-bar'),
       pin: box,
-      bar: rect(bar),
+      bar: barBox,
       panes: rect(document.querySelector('.app > .conversation')),
       shown: style.visibility === 'visible' && !bar.getAnimations().length,
       hidden: style.visibility === 'hidden',
@@ -64,7 +65,8 @@ async function layout() {
       // Room the window could scroll into, which would lift every pane off its place.
       overflow: app.scrollHeight - app.clientHeight,
       pinOnTop: pin.contains(at((box.left + box.right) / 2, (box.top + box.bottom) / 2)),
-      barAtLeft: bar.contains(at(40, window.innerHeight - 4)),
+      // Probe the bar's vertical center, clear of the 4 px frameless bottom resize edge.
+      barAtLeft: bar.contains(at(40, (barBox.top + barBox.bottom) / 2)),
       contentRight: Math.max(...[...bar.children].map((child) => rect(child).right)),
       active: document.activeElement?.className,
     };
@@ -112,7 +114,9 @@ describe('Status bar pin', () => {
     assert.ok(pinned.pinOnTop);
     place = pinned.pin;
     if (process.env.RIVER_PILOT_TEST_RESULTS)
-      await browser.saveScreenshot(join(process.env.RIVER_PILOT_TEST_RESULTS, 'status-pin-pinned.png'));
+      await browser.saveScreenshot(
+        join(process.env.RIVER_PILOT_TEST_RESULTS, 'status-pin-pinned.png'),
+      );
   });
 
   it('unpinning hides the bar at once, though the pointer is still on the pin', async () => {
@@ -132,7 +136,9 @@ describe('Status bar pin', () => {
     assert.deepEqual(unpinned.pin, place);
     assert.ok(unpinned.pinOnTop);
     if (process.env.RIVER_PILOT_TEST_RESULTS)
-      await browser.saveScreenshot(join(process.env.RIVER_PILOT_TEST_RESULTS, 'status-pin-tab.png'));
+      await browser.saveScreenshot(
+        join(process.env.RIVER_PILOT_TEST_RESULTS, 'status-pin-tab.png'),
+      );
     await pointAway();
     assert.ok((await layout()).hidden, 'the bar showed when the pointer left');
   });
@@ -151,7 +157,9 @@ describe('Status bar pin', () => {
       assert.deepEqual(peek.pin, place);
       assert.ok(peek.pinOnTop);
       if (round === 1 && process.env.RIVER_PILOT_TEST_RESULTS)
-        await browser.saveScreenshot(join(process.env.RIVER_PILOT_TEST_RESULTS, 'status-pin-peek.png'));
+        await browser.saveScreenshot(
+          join(process.env.RIVER_PILOT_TEST_RESULTS, 'status-pin-peek.png'),
+        );
       await pseudoState();
       await settle(
         (state) => state.hidden,
@@ -208,10 +216,11 @@ describe('Status bar pin', () => {
     const covered = await browser.execute(() => {
       const backdrop = document.querySelector('.modal-backdrop');
       const pin = document.querySelector('.status-pin').getBoundingClientRect();
+      const bar = document.querySelector('.status-bar').getBoundingClientRect();
       const at = (x, y) => document.elementFromPoint(x, y);
       return {
         pin: backdrop.contains(at((pin.left + pin.right) / 2, (pin.top + pin.bottom) / 2)),
-        bar: backdrop.contains(at(40, window.innerHeight - 4)),
+        bar: backdrop.contains(at(40, (bar.top + bar.bottom) / 2)),
       };
     });
     assert.deepEqual(covered, { pin: true, bar: true });

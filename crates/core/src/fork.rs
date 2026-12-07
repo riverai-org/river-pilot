@@ -170,7 +170,7 @@ impl Store {
                         THEN 'resolved' ELSE json_extract(body,'$.item.state') END)
              ELSE json_set(body,'$.threadId',?1,'$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?2)) END
              FROM events WHERE thread_id=?2 AND seq<=?3 AND
-                (json_extract(body,'$.kind') IN ('modelItem','durableItem','memoryItem','hostedItem','compaction','notification') OR
+                (json_extract(body,'$.kind') IN ('modelItem','durableItem','memoryItem','workspaceItem','hostedItem','compaction','notification') OR
                 (json_extract(body,'$.kind')='item' AND
                     (json_extract(body,'$.item.kind')='compaction' OR
                     (json_extract(body,'$.item.kind') IN ('user','assistant','reasoning','tool') AND

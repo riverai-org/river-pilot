@@ -6102,6 +6102,7 @@ dependencies = [
  "river-pilot-sync",
  "rusqlite",
  "rustix",
+ "rustls-provider",
  "schemars 1.2.2",
  "security-framework",
  "serde",
@@ -6180,6 +6181,7 @@ dependencies = [
  "parking_lot",
  "reqwest",
  "river-pilot-process",
+ "rustls-provider",
  "schemars 1.2.2",
  "serde",
  "serde_json",
@@ -6483,7 +6485,9 @@ checksum = "eec689c0bc40ff2458a5977b6619cb718087084a18e02a131c599b62d05e1a5f"
 name = "rustls-provider"
 version = "0.1.0"
 dependencies = [
+ "reqwest",
  "rustls",
+ "rustls-native-certs",
 ]
 
 [[package]]

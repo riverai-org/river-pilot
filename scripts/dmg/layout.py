@@ -4,7 +4,7 @@
 Usage: layout.py FOLDER
 
 FOLDER is the folder `hdiutil create -srcfolder` turns into the image. It must
-already hold `River Pilot.app`, the `Applications` link and
+already hold `River Pilot.app`, the link to /Applications (named ` `) and
 `.background/background.png`. This writes `FOLDER/.DS_Store`, which tells
 Finder how to show the mounted volume: the window's size, no toolbar, sidebar,
 path or status bar, 128-point icons at fixed places and the background
@@ -25,7 +25,7 @@ from pathlib import Path
 
 VOLUME = "River Pilot"
 APP = "River Pilot.app"
-APPLICATIONS = "Applications"
+APPLICATIONS = " "
 BACKGROUND = ".background/background.png"
 
 # The window's content is the background's size, in points

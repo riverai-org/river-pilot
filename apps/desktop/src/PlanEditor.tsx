@@ -40,7 +40,11 @@ export default function PlanEditor({
   const replacing = useRef(false);
   const preview = useLivePreview(openDocument);
   const [mode] = useState(() => new Compartment());
+  const [labelCompartment] = useState(() => new Compartment());
   const modeExtension = useEffectEvent(() => (live ? preview.extension : []));
+  const labelExtension = useEffectEvent(() =>
+    EditorView.contentAttributes.of({ 'aria-label': label }),
+  );
   const [initialPlaceholder] = useState(placeholder);
   useEffect(() => {
     const editor = new EditorView({
@@ -51,7 +55,7 @@ export default function PlanEditor({
         markdown({ base: markdownLanguage, codeLanguages: languages }),
         editorTheme,
         EditorView.lineWrapping,
-        EditorView.contentAttributes.of({ 'aria-label': label }),
+        labelCompartment.of(labelExtension()),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !replacing.current) changed(update.state.doc.toString());
         }),
@@ -80,7 +84,14 @@ export default function PlanEditor({
       view.current = null;
       editor.destroy();
     };
-  }, [initial, label, initialPlaceholder, mode]);
+  }, [initial, initialPlaceholder, labelCompartment, mode]);
+  useEffect(() => {
+    view.current?.dispatch({
+      effects: labelCompartment.reconfigure(
+        EditorView.contentAttributes.of({ 'aria-label': label }),
+      ),
+    });
+  }, [label, labelCompartment]);
   useEffect(() => {
     view.current?.dispatch({ effects: mode.reconfigure(live ? preview.extension : []) });
   }, [live, mode, preview]);

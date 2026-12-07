@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { isLinkError, workflow } from './api';
 import { hostsSnapshot } from './hosts';
@@ -372,8 +372,8 @@ function drainPrefetchQueue() {
   }
 }
 
-function loadPlan(id: string) {
-  return runPlanFetch(id, 'user');
+function loadPlan(id: string, threadIdHint?: string) {
+  return runPlanFetch(id, 'user', threadIdHint);
 }
 
 async function runPlanFetch(
@@ -527,10 +527,14 @@ export function prefetchBriefs(candidates: readonly PrefetchCandidate[]): void {
  * seen before renders from the cache at once; a host change to its owner,
  * or a resync, refreshes it. Remounting refetches nothing that is current.
  */
-export function usePlans(ids: readonly string[]) {
+export function usePlans(ids: readonly string[], threadHints?: ReadonlyMap<string, string>) {
   useSyncExternalStore(subscribe, snapshot);
   const key = [...new Set(ids.filter(Boolean))].join('\n');
   const watchedRef = useRef<readonly string[]>([]);
+  const hintsRef = useRef(threadHints);
+  useLayoutEffect(() => {
+    hintsRef.current = threadHints;
+  }, [threadHints]);
   useEffect(() => {
     const next = key ? key.split('\n') : [];
     const prev = watchedRef.current;
@@ -562,7 +566,7 @@ export function usePlans(ids: readonly string[]) {
       if (load.error || (summary && load.value && summary.revision > load.value.revision)) {
         load.stale = true;
       }
-      void loadPlan(id);
+      void loadPlan(id, hintsRef.current?.get(id));
     }
     for (const id of removed) {
       const load = entry(id);
@@ -609,7 +613,7 @@ export function usePlans(ids: readonly string[]) {
     retry: (id: string) => {
       prefetchFailedRevision.delete(id);
       entry(id).stale = true;
-      void loadPlan(id);
+      void loadPlan(id, hintsRef.current?.get(id));
     },
   };
 }

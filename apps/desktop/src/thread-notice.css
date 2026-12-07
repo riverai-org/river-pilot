@@ -166,3 +166,71 @@
   font-size: 11px;
   line-height: 1.35;
 }
+
+.thread-alert-banner {
+  border-color: color-mix(in srgb, var(--warning) 45%, var(--border));
+  background: color-mix(in srgb, var(--warning) 7%, var(--panel));
+}
+
+.thread-alert-icon {
+  fill: var(--warning);
+  stroke: none;
+}
+
+.thread-alert-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.thread-alert-banner-multi {
+  height: auto;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px 10px 8px 12px;
+}
+
+.thread-alert-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.thread-alert-head strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.thread-alert-head .thread-alert-dismiss-all {
+  margin-left: auto;
+}
+
+.thread-alert-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 180px;
+  margin: 0;
+  padding: 6px 0 0;
+  border-top: 1px solid color-mix(in srgb, var(--warning) 25%, var(--border));
+  list-style: none;
+  overflow-y: auto;
+}
+
+.thread-alert-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.thread-alert-row-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

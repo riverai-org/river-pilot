@@ -109,7 +109,8 @@ afterEach(async () => {
 
 it('opens plan, brief, artifact, thread, warp, and app-scheme links from an HTML preview in FileEditor even on a cold plan index, while rejecting unsafe schemes', async () => {
   const { default: FileEditor } = await import('../src/FileEditor');
-  const { FileThread, OpenRiverPilotLink, OpenThread, OpenWarp } = await import('../src/hooks');
+  const { FileThread, OpenBrief, OpenRiverPilotLink, OpenThread, OpenWarp } =
+    await import('../src/hooks');
   const { deliverPagePreview: deliver } = await import('../src/pagePreview');
   const { rowsStore } = await import('../src/rows');
 
@@ -126,6 +127,7 @@ it('opens plan, brief, artifact, thread, warp, and app-scheme links from an HTML
   mockFiles({ '/ws/dashboard.html': html });
 
   const openThread = vi.fn();
+  const openBrief = vi.fn();
   const openWarp = vi.fn();
   const openRiverPilotLink = vi.fn();
   const openDocument = vi.fn();
@@ -135,21 +137,23 @@ it('opens plan, brief, artifact, thread, warp, and app-scheme links from an HTML
     root.render(
       <OpenWarp value={openWarp}>
         <OpenRiverPilotLink value={openRiverPilotLink}>
-          <OpenThread value={openThread}>
-            <FileThread value="cos-thread">
-              <FileEditor
-                path="/ws/dashboard.html"
-                cwd="/ws"
-                host={null}
-                active={true}
-                dirtyChanged={vi.fn()}
-                commands={commands}
-                renamed={vi.fn()}
-                viewActions={null}
-                openDocument={openDocument}
-              />
-            </FileThread>
-          </OpenThread>
+          <OpenBrief value={openBrief}>
+            <OpenThread value={openThread}>
+              <FileThread value="cos-thread">
+                <FileEditor
+                  path="/ws/dashboard.html"
+                  cwd="/ws"
+                  host={null}
+                  active={true}
+                  dirtyChanged={vi.fn()}
+                  commands={commands}
+                  renamed={vi.fn()}
+                  viewActions={null}
+                  openDocument={openDocument}
+                />
+              </FileThread>
+            </OpenThread>
+          </OpenBrief>
         </OpenRiverPilotLink>
       </OpenWarp>,
     );
@@ -174,19 +178,15 @@ it('opens plan, brief, artifact, thread, warp, and app-scheme links from an HTML
     }),
   );
 
-  // Warm index: brief:<id>, artifact:<prefix>, thread:<id>, warp:<id>, river-pilot:// all work.
+  // Warm index: brief:<id> opens via OpenBrief without calling OpenThread; artifact:<prefix>, thread:<id>, warp:<id>, river-pilot:// all work.
+  const threadCallsBeforeBrief = openThread.mock.calls.length;
   await act(async () => {
     deliver({ kind: 'link', session, href: `brief:${OTHER_BRIEF}` });
   });
-  expect(openThread).toHaveBeenLastCalledWith('brief-thread', {
-    document: {
-      id: `plan:${OTHER_BRIEF}`,
-      kind: 'plan',
-      threadId: 'brief-thread',
-      artifactId: OTHER_BRIEF,
-      artifactKind: 'brief',
-    },
-  });
+  expect(openThread).toHaveBeenCalledTimes(threadCallsBeforeBrief);
+  expect(openBrief).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ id: OTHER_BRIEF, kind: 'brief', threadId: 'brief-thread' }),
+  );
 
   await act(async () => {
     deliver({ kind: 'link', session, href: `artifact:${OTHER_PLAN.slice(0, 8)}` });
@@ -257,8 +257,15 @@ it('opens plan, brief, artifact, thread, warp, and app-scheme links from an HTML
 
 it('handles plan, brief, artifact, warp, and app-scheme links consistently in FileEditor rendered Markdown preview and rejects unsafe schemes', async () => {
   const { default: FileEditor } = await import('../src/FileEditor');
-  const { FileThread, OpenRiverPilotLink, OpenThread, OpenWarp, ThreadDirectory, ThreadTitles } =
-    await import('../src/hooks');
+  const {
+    FileThread,
+    OpenBrief,
+    OpenRiverPilotLink,
+    OpenThread,
+    OpenWarp,
+    ThreadDirectory,
+    ThreadTitles,
+  } = await import('../src/hooks');
 
   const md = [
     `See [Worker plan](plan:${OTHER_PLAN}) and [Research brief](brief:${OTHER_BRIEF}) and [By prefix](artifact:${OTHER_PLAN.slice(0, 8)}).`,
@@ -268,6 +275,7 @@ it('handles plan, brief, artifact, warp, and app-scheme links consistently in Fi
   mockFiles({ '/ws/notes.md': md });
 
   const openThread = vi.fn();
+  const openBrief = vi.fn();
   const openWarp = vi.fn();
   const openRiverPilotLink = vi.fn();
   const openDocument = vi.fn();
@@ -277,25 +285,27 @@ it('handles plan, brief, artifact, warp, and app-scheme links consistently in Fi
     root.render(
       <OpenWarp value={openWarp}>
         <OpenRiverPilotLink value={openRiverPilotLink}>
-          <OpenThread value={openThread}>
-            <ThreadTitles value={{ [TEST_THREAD]: 'Worker' }}>
-              <ThreadDirectory value={[]}>
-                <FileThread value="cos-thread">
-                  <FileEditor
-                    path="/ws/notes.md"
-                    cwd="/ws"
-                    host={null}
-                    active={true}
-                    dirtyChanged={vi.fn()}
-                    commands={commands}
-                    renamed={vi.fn()}
-                    viewActions={null}
-                    openDocument={openDocument}
-                  />
-                </FileThread>
-              </ThreadDirectory>
-            </ThreadTitles>
-          </OpenThread>
+          <OpenBrief value={openBrief}>
+            <OpenThread value={openThread}>
+              <ThreadTitles value={{ [TEST_THREAD]: 'Worker' }}>
+                <ThreadDirectory value={[]}>
+                  <FileThread value="cos-thread">
+                    <FileEditor
+                      path="/ws/notes.md"
+                      cwd="/ws"
+                      host={null}
+                      active={true}
+                      dirtyChanged={vi.fn()}
+                      commands={commands}
+                      renamed={vi.fn()}
+                      viewActions={null}
+                      openDocument={openDocument}
+                    />
+                  </FileThread>
+                </ThreadDirectory>
+              </ThreadTitles>
+            </OpenThread>
+          </OpenBrief>
         </OpenRiverPilotLink>
       </OpenWarp>,
     );
@@ -321,16 +331,12 @@ it('handles plan, brief, artifact, warp, and app-scheme links consistently in Fi
     },
   });
 
+  const threadCallsBeforeBrief = openThread.mock.calls.length;
   await act(async () => briefButton.click());
-  expect(openThread).toHaveBeenLastCalledWith('brief-thread', {
-    document: {
-      id: `plan:${OTHER_BRIEF}`,
-      kind: 'plan',
-      threadId: 'brief-thread',
-      artifactId: OTHER_BRIEF,
-      artifactKind: 'brief',
-    },
-  });
+  expect(openThread).toHaveBeenCalledTimes(threadCallsBeforeBrief);
+  expect(openBrief).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ id: OTHER_BRIEF, kind: 'brief', threadId: 'brief-thread' }),
+  );
 
   await act(async () => planButtons[1].click());
   expect(openThread).toHaveBeenLastCalledWith('worker-thread', {
@@ -421,7 +427,7 @@ it('opens encoded Windows drive and home links from FileEditor rendered Markdown
 
 it('resolves plan and brief links on demand in FileEditor live preview mode when the plan index is cold', async () => {
   const { default: FileEditor } = await import('../src/FileEditor');
-  const { FileThread, OpenThread } = await import('../src/hooks');
+  const { FileThread, OpenBrief, OpenThread } = await import('../src/hooks');
   const { fileDraftKey } = await import('../src/session');
   const { ensureSyntaxTree } = await import('@codemirror/language');
   const { EditorView } = await import('@codemirror/view');
@@ -433,26 +439,29 @@ it('resolves plan and brief links on demand in FileEditor live preview mode when
   });
 
   const openThread = vi.fn();
+  const openBrief = vi.fn();
   const openDocument = vi.fn();
   const commands = createRef<EditorCommands>();
 
   await act(async () => {
     root.render(
-      <OpenThread value={openThread}>
-        <FileThread value="cos-thread">
-          <FileEditor
-            path={path}
-            cwd="/ws"
-            host={null}
-            active={true}
-            dirtyChanged={vi.fn()}
-            commands={commands}
-            renamed={vi.fn()}
-            viewActions={null}
-            openDocument={openDocument}
-          />
-        </FileThread>
-      </OpenThread>,
+      <OpenBrief value={openBrief}>
+        <OpenThread value={openThread}>
+          <FileThread value="cos-thread">
+            <FileEditor
+              path={path}
+              cwd="/ws"
+              host={null}
+              active={true}
+              dirtyChanged={vi.fn()}
+              commands={commands}
+              renamed={vi.fn()}
+              viewActions={null}
+              openDocument={openDocument}
+            />
+          </FileThread>
+        </OpenThread>
+      </OpenBrief>,
     );
   });
 
@@ -483,20 +492,16 @@ it('resolves plan and brief links on demand in FileEditor live preview mode when
     }),
   );
 
+  const threadCallsBeforeBrief = openThread.mock.calls.length;
   await act(async () => {
     briefLink.dispatchEvent(
       new MouseEvent('mousedown', { bubbles: true, button: 0, metaKey: true }),
     );
   });
-  expect(openThread).toHaveBeenLastCalledWith('brief-thread', {
-    document: {
-      id: `plan:${OTHER_BRIEF}`,
-      kind: 'plan',
-      threadId: 'brief-thread',
-      artifactId: OTHER_BRIEF,
-      artifactKind: 'brief',
-    },
-  });
+  expect(openThread).toHaveBeenCalledTimes(threadCallsBeforeBrief);
+  expect(openBrief).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ id: OTHER_BRIEF, kind: 'brief', threadId: 'brief-thread' }),
+  );
 });
 
 it('supports OpenBrowserTab on macOS for HTML preview web links and respects unmount cancellation during cold plan lookup', async () => {

@@ -119,20 +119,26 @@ Android.
   the app forgets the pairing, deletes its transport key and the Keystore
   key that sealed it, says so, and stops connecting. The device key stays,
   for a later pairing. No key changes on the computer.
-- **Forget this River Pilot.** The app marks the pairing `removing` in its private
-  preferences, forgets the River Pilot at once, and tells it on a connection of its
-  own: a key-only dial, then `unpair`. A River Pilot that cannot be reached is told
-  on the next launch, return to the front, or network change, one try per
-  event, with no timer. Only once it has heard, or refuses the phone as
-  already removed (4001), does the mark go, with the pairing's transport
-  key. A moved pairing's removal goes over Iroh, and over `wss://` when Iroh
-  cannot reach the River Pilot; it never moves. So the computer's list of phones
-  never keeps a phone that forgot it.
+- **Forget a computer.** Forgetting one paired computer marks that pairing
+  `removing` in the app's private preferences, removes it (and its cached
+  sidebar/conversations) at once without disturbing other paired computers, and
+  tells it on a connection of its own: a key-only dial, then `unpair`. A
+  River Pilot that cannot be reached is told on the next launch, return to the
+  front, or network change, one try per event, with no timer. Only once it has
+  heard, or refuses the phone as already removed (4001), does the mark go, with
+  that pairing's transport key. A moved pairing's removal goes over Iroh, and
+  over `wss://` when Iroh cannot reach the River Pilot; it never moves. So the
+  computer's list of phones never keeps a phone that forgot it.
   Pairing that River Pilot again (the same id, endpoint id or certificate pin)
   drops the mark unsent and cancels a try under way, and the new pairing
   dials only once that try has ended and closed its connection: both are
   signed by the same device key, so a late `unpair` would remove the new
   pairing. A mark for another River Pilot keeps trying with its own transport key.
+- **Background endpoint suspension.** After 15 seconds in the background
+  (unless a pairing confirmation is awaiting Allow), the app pauses settled
+  connections and releases their Iroh endpoints so multiple paired computers do
+  not keep retrying against Android's `APP_BACKGROUND` network firewall. Coming
+  back to the foreground resumes every paired computer at once.
 - **Phones turned off** on the desktop (4004): the app stops retrying until
   it comes back to the front. **A River Pilot restarting** (4006): it redials at
   once.
@@ -187,11 +193,12 @@ The verdicts are the iPhone app's:
   not a pairing's: forgetting a River Pilot keeps it.
 - **The transport keys:** one per pairing, sealed as above, for the life of
   that pairing, removal included.
-- **The pairing:** the daemon's endpoint id with the relays, lookup and
-  direct addresses of its latest welcome; on the older path, the address and
-  the pin; and the daemon's id and name, in the app's private preferences
-  (`river-pilot-direct`), beside any pairings still marked `removing`. None of it
-  is secret, and none of it works without the keys.
+- **The pairings:** a JSON array (`pairings`, migrated automatically from the
+  legacy single `pairing` key) of each paired daemon's endpoint id with the
+  relays, lookup and direct addresses of its latest welcome; on the older path,
+  the address and the pin; and the daemon's id and name, in the app's private
+  preferences (`river-pilot-direct`), beside any pairings still marked
+  `removing`. None of it is secret, and none of it works without the keys.
 - **Saved conversations and unsent messages,** as on iPhone: bounded previews
   of recent conversations and each desktop's sidebar, so a launch shows them
   before it connects, and the full text of each message not yet delivered to a

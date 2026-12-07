@@ -88,6 +88,7 @@ async fn generate(core: &Core, thread_id: &str, prompt: &str) -> Result<String> 
         effort: Some("low".to_owned()),
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let (sink, mut drain) = mpsc::channel(64);

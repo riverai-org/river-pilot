@@ -624,16 +624,19 @@ describe('HTML file preview', () => {
       { timeoutMsg: 'clicking plan:<id> inside HTML preview did not open the plan' },
     );
 
-    // 3. Clicking brief:<id> opens the worker's brief in its owner thread.
+    // 3. Clicking brief:<id> opens the worker's brief in the side pane without jumping threads.
     await openDashboard();
     await clickInFrame('brief');
-    await $(`.thread-row.selected[data-thread="${workerThread}"]`).waitForExist();
     await browser.waitUntil(
       async () =>
         (await $('.workspace-panel:not([hidden])').getText()).includes(
           'UNIQUE_HTML_BRIEF_BODY_TOKEN',
         ),
       { timeoutMsg: 'clicking brief:<id> inside HTML preview did not open the brief' },
+    );
+    assert.equal(
+      await $(`.thread-row.selected[data-thread="${dashboardThread}"]`).isExisting(),
+      true,
     );
 
     // 4. Clicking artifact:<8-char-prefix> resolves and opens the plan too.

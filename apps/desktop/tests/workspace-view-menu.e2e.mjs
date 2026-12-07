@@ -6,6 +6,8 @@ import { browser, $ } from '@wdio/globals';
 import { before, describe, it } from 'mocha';
 import { openView } from './workspace-views.mjs';
 
+const VIEWS_MENU_ITEM = '[role="menu"][aria-label="Views"] [role="menuitem"]';
+
 async function invoke(command, args = {}) {
   const response = await browser.executeAsync(
     (command, args, done) => {
@@ -45,7 +47,13 @@ describe('Workspace view menu', () => {
       timeoutMsg: 'the thread never opened',
     });
     const show = $('button[aria-label="Show right pane"]');
-    if (await show.isExisting()) await show.click();
+    if (await show.isExisting()) {
+      await show.click();
+      await $('.document-pane[data-sliding]').waitForExist({
+        reverse: true,
+        timeoutMsg: 'the workspace pane never finished sliding into place',
+      });
+    }
   });
 
   it('keeps the chooser and its whole menu in reach with Scratchpad active', async () => {
@@ -58,10 +66,13 @@ describe('Workspace view menu', () => {
     const chooser = $('button[aria-label="Views"]');
     await chooser.click();
     const labels = () =>
-      browser.execute(() =>
-        [...document.querySelectorAll('[role="menu"][aria-label="Views"] [role="menuitem"]')].map(
-          (item) => [item.textContent, item.getAttribute('aria-current')],
-        ),
+      browser.execute(
+        (selector) =>
+          [...document.querySelectorAll(selector)].map((item) => [
+            item.textContent,
+            item.getAttribute('aria-current'),
+          ]),
+        VIEWS_MENU_ITEM,
       );
     const rows = await labels();
     for (const view of ['Instructions', 'Scratchpad', 'Work Log', 'Plans', 'Status board'])
@@ -69,10 +80,12 @@ describe('Workspace view menu', () => {
         rows.some(([text]) => text.startsWith(view)),
         `${view} is missing: ${JSON.stringify(rows)}`,
       );
-    await browser.execute(() =>
-      [...document.querySelectorAll('[role="menuitem"]')]
-        .find((item) => item.textContent.startsWith('Work Log'))
-        .click(),
+    await browser.execute(
+      (selector) =>
+        [...document.querySelectorAll(selector)]
+          .find((item) => item.textContent.startsWith('Work Log'))
+          .click(),
+      VIEWS_MENU_ITEM,
     );
     await browser.waitUntil(
       async () => (await $('[role="tab"][aria-selected="true"]').getText()) === 'Work Log',
@@ -83,7 +96,7 @@ describe('Workspace view menu', () => {
     assert.equal(current.length, 1, JSON.stringify(current));
     assert.ok(current[0][0].startsWith('Work Log'), JSON.stringify(current));
     await browser.keys('Escape');
-    await $('[role="menuitem"]').waitForExist({ reverse: true });
+    await $(VIEWS_MENU_ITEM).waitForExist({ reverse: true });
   });
 
   it('keeps the chooser in reach beside Markdown view and file controls', async () => {
@@ -142,20 +155,22 @@ async function expectChooserReachable() {
   );
   assert.ok(layout.reachable, `the chooser is clipped or covered: ${where}`);
   await chooser.click();
-  await $('[role="menuitem"]').waitForDisplayed();
+  await $(VIEWS_MENU_ITEM).waitForDisplayed();
   // Every row shows whole, its icon at the left edge and its shortcut at the right: nothing clips it.
-  const clipped = await browser.execute(() =>
-    [...document.querySelectorAll('[role="menuitem"]')]
-      .filter((item) => {
-        const box = item.getBoundingClientRect();
-        const y = box.top + box.height / 2;
-        return [box.left + 2, box.right - 2].some(
-          (x) => !item.contains(document.elementFromPoint(x, y)),
-        );
-      })
-      .map((item) => item.textContent),
+  const clipped = await browser.execute(
+    (selector) =>
+      [...document.querySelectorAll(selector)]
+        .filter((item) => {
+          const box = item.getBoundingClientRect();
+          const y = box.top + box.height / 2;
+          return [box.left + 2, box.right - 2].some(
+            (x) => !item.contains(document.elementFromPoint(x, y)),
+          );
+        })
+        .map((item) => item.textContent),
+    VIEWS_MENU_ITEM,
   );
   assert.deepEqual(clipped, [], 'menu rows the pane cuts off');
   await chooser.click();
-  await $('[role="menuitem"]').waitForExist({ reverse: true });
+  await $(VIEWS_MENU_ITEM).waitForExist({ reverse: true });
 }

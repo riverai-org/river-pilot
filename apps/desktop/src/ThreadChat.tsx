@@ -148,6 +148,12 @@ import { CreatedPlan } from './CreatedPlan';
 import { CREATED_DOCUMENTS } from './transcriptView';
 import { ThreadHeader } from './ThreadHeader';
 import { ThreadNotice } from './ThreadNotice';
+import { ThreadAlertBanner } from './ThreadAlertBanner';
+import {
+  lastVisibleTranscriptItemId,
+  openThreadAlerts,
+  shouldShowAlertBanner,
+} from './threadAlerts';
 import { HostSegment } from './HostSegment';
 import { act, backend as call, isLinkError, type ThreadPatch } from './api';
 import { imeKey, insertNewline, label, pressed } from './keys';
@@ -194,6 +200,7 @@ import {
   readTranscriptAnchor,
   revealTranscriptItem,
   showTranscriptItem,
+  showTranscriptItemIn,
   transcriptAnchorPosition,
   transcriptItemElement,
 } from './transcriptAnchor';
@@ -1227,6 +1234,24 @@ export function ThreadChat({
   const showItem = useCallback((from: Element, id: string) => {
     if (!showTranscriptItem(from, id)) setJump(id);
   }, []);
+  const jumpToItem = useCallback((id: string) => {
+    if (!showTranscriptItemIn(list.current, id)) setJump(id);
+  }, []);
+  const openAlerts = useMemo(
+    () => openThreadAlerts(thread.id, items, controlItems),
+    [thread.id, items, controlItems],
+  );
+  const lastVisibleItemId = useMemo(
+    () => lastVisibleTranscriptItemId(items, pending.length),
+    [items, pending.length],
+  );
+  const showAlertBanner = shouldShowAlertBanner({
+    openAlerts,
+    historyLoaded: history.loaded,
+    restoring,
+    turnsShown,
+    lastVisibleItemId,
+  });
   /** `restoring` as of the latest commit, for a page that started loading earlier. */
   const restoringNow = useRef(restoring);
   useLayoutEffect(() => {
@@ -1495,6 +1520,7 @@ export function ThreadChat({
     <ChatFontSize value={chatFontSize}>
       <ThreadHeader thread={thread} details={details} detailsError={detailsError} />
       <ThreadNotice thread={thread} save={save} fail={fail} />
+      {showAlertBanner && <ThreadAlertBanner alerts={openAlerts} onJump={jumpToItem} fail={fail} />}
       <div className="transcript-scroll" data-owner-silent={silent ? '' : undefined}>
         <div
           id={transcriptId}

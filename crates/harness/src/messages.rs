@@ -709,6 +709,7 @@ fn without_images(request: &Request, through: usize) -> Request {
         effort: request.effort.clone(),
         thread: request.thread.clone(),
         tools_read_only: request.tools_read_only,
+        force_tools_none: request.force_tools_none,
         web_search: request.web_search.clone(),
     }
 }
@@ -1980,6 +1981,7 @@ mod tests {
             effort: None,
             thread: None,
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         };
         let first = vec![
@@ -2138,6 +2140,7 @@ mod tests {
             effort: None,
             thread: Some("cache-test".into()),
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         };
         let first = body(&request).unwrap();
@@ -2212,6 +2215,7 @@ mod tests {
             effort: None,
             thread: Some("cache-test".into()),
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         };
         let waiting = body(&request(history.clone())).unwrap();
@@ -2295,6 +2299,7 @@ mod tests {
             effort: None,
             thread: None,
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         };
         let built = body(&request).unwrap();
@@ -2340,6 +2345,7 @@ mod tests {
                 effort: None,
                 thread: None,
                 tools_read_only: false,
+                force_tools_none: false,
                 web_search: None,
             };
             let history = messages(&request.input);
@@ -2375,6 +2381,7 @@ mod tests {
                 effort: None,
                 thread: None,
                 tools_read_only: false,
+                force_tools_none: false,
                 web_search: None,
             };
             let built = body(&request).unwrap();
@@ -2401,6 +2408,7 @@ mod tests {
             effort: Some("high".into()),
             thread: None,
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         };
         let built = body(&request).unwrap();
@@ -2456,6 +2464,7 @@ mod tests {
             effort: None,
             thread: Some("t-1".into()),
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         };
         let built = body(&request).unwrap();
@@ -2493,6 +2502,7 @@ mod tests {
         let untracked = body(&Request {
             thread: None,
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
             ..request
         })
@@ -2542,6 +2552,7 @@ mod tests {
             effort: None,
             thread: None,
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         };
         let original = serde_json::to_value(&request.input).unwrap();
@@ -2644,6 +2655,7 @@ mod tests {
             effort: None,
             thread: None,
             tools_read_only: false,
+            force_tools_none: false,
             web_search: None,
         }
     }

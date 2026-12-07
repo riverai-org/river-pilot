@@ -519,7 +519,7 @@ class MockCommand:
         self.state["image"] = {
             "volume": self.option("-volname"),
             "entries": sorted(entry.name for entry in source.iterdir()),
-            "applications": os.readlink(source / "Applications"),
+            "applications": os.readlink(source / " "),
             "app_build": _plistlib().loads(
                 (source / "River Pilot.app" / "Contents" / "Info.plist").read_bytes()
             )["RiverPilotBuildID"],

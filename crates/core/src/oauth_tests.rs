@@ -780,6 +780,7 @@ async fn providers_on_one_account_share_a_refresh_when_the_resource_rejects_a_to
         effort: None,
         thread: None,
         tools_read_only: false,
+        force_tools_none: false,
         web_search: None,
     };
     let run = |client: HttpClient| {

@@ -31,7 +31,7 @@ internal class SendOutbox(
     private val set: (ThreadKey, List<PendingSend>) -> Unit,
     private val host: (String) -> HostState?,
     private val ready: (String) -> Boolean,
-    private val relay: RelayClient,
+    private val relay: RelayTransport,
     private val scope: CoroutineScope,
     private val io: CoroutineDispatcher,
     private val now: () -> Long,

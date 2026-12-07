@@ -718,6 +718,27 @@ pub const MEMORY_CAPTURE_INSTRUCTIONS: &str = "When the user asks you to remembe
 /// Host guidance while `Config::daily` is on.
 pub const DAILY_INSTRUCTIONS: &str = "The user plans work on a shared Daily page. When you work on one of its items, or the user asks you to track work there, record it with the daily tool as well as in your reply: add or reuse the item, then record progress, results, and files on it.";
 
+/// Host guidance while `Config::briefs.rich_html` is on.
+pub const RICH_HTML_BRIEFS_INSTRUCTIONS: &str = "Rich HTML briefs are enabled: author new briefs as self-contained HTML documents (starting with <!DOCTYPE html>) rather than Markdown, following the create_brief tool and brief skill.";
+
+/// Description for `create_brief` when `Config::briefs.rich_html` is on.
+pub const RICH_HTML_CREATE_BRIEF_DESCRIPTION: &str = "Write a brief: a self-contained HTML document (starting with <!DOCTYPE html>) the user keeps and rereads, such as a write-up of research or one report of a recurring series. Use inline <style>, inline <svg> diagrams, KPI summary cards, structured tables, <details> sections, and :root / :root[data-theme=\"dark\"] CSS custom properties; include no external scripts, stylesheets, web fonts, or remote image URLs. It renders inline in the Briefs pane (with an automatic Markdown fallback for older readers). To revise a brief, use update_brief rather than writing a copy.";
+
+/// Description for `update_brief` when `Config::briefs.rich_html` is on.
+pub const RICH_HTML_UPDATE_BRIEF_DESCRIPTION: &str = "Revise a brief this thread owns. Read it first with read_brief (HTML briefs store their full HTML in `html` and a Markdown fallback in `text`) and supply its current revision. Omitted fields remain unchanged; text replaces the whole body (pass self-contained HTML or Markdown).";
+
+/// Updates `create_brief` and `update_brief` tool descriptions in `specs` when
+/// `Config::briefs.rich_html` is enabled.
+pub fn apply_rich_html_brief_descriptions(specs: &mut [Spec]) {
+    for spec in specs {
+        match spec.name.as_str() {
+            "create_brief" => spec.description = RICH_HTML_CREATE_BRIEF_DESCRIPTION.to_owned(),
+            "update_brief" => spec.description = RICH_HTML_UPDATE_BRIEF_DESCRIPTION.to_owned(),
+            _ => {}
+        }
+    }
+}
+
 /// The opt-in tools behind `Config::warp_styling`.
 pub const STYLE_WARP: &str = "style_warp";
 pub const STYLE_THREAD: &str = "style_thread";

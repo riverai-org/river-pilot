@@ -179,24 +179,75 @@ describe('attached to a local river-pilot-daemon', () => {
       kept: document.querySelector('.message')?.__identity !== undefined,
     }));
     assert.equal(after.items, before.items, 'the transcript kept its messages');
+    const assistantsBefore = (await $$('.message.assistant')).length;
     await send('still here after the black hole?');
+    await browser.waitUntil(
+      async () => (await $$('.message.assistant')).length > assistantsBefore,
+      { timeout: 30_000, timeoutMsg: 'the daemon never answered after the black hole' },
+    );
   });
 
   it('reconnects at once on ⌘R and keeps the page in place', async () => {
     await writeFile(join(control, 'blackhole'), '');
-    // Do not wait for the pings to notice: the user asks for a refresh.
-    await browser.pause(1_000);
-    await rm(join(control, 'blackhole'));
     await startMutationWatch();
-    const started = Date.now();
-    await invoke('reconnect_now');
-    await waitForAttach('connected', 15_000);
-    assert.ok(Date.now() - started < 10_000, 'a requested reconnect is immediate');
-    await browser.waitUntil(async () => !/reconnecting|syncing/.test(await chip().getText()), {
-      timeout: 15_000,
+    // Subscribe before probing so a fast local `reconnecting -> connected` cycle
+    // and data-lane `river-pilot-resync` cannot land between polls.
+    await browser.executeAsync((done) => {
+      const probe = { sawReconnecting: false, reconnected: false, resynced: false, unlisten: [] };
+      window.__attachProbe = probe;
+      Promise.all([
+        window.__TAURI__.event.listen('river-pilot-attach', ({ payload }) => {
+          if (payload?.state === 'reconnecting') {
+            probe.sawReconnecting = true;
+            probe.reconnected = false;
+          } else if (probe.sawReconnecting && payload?.state === 'connected') {
+            probe.reconnected = true;
+          }
+        }),
+        window.__TAURI__.event.listen('river-pilot-resync', () => {
+          probe.resynced = true;
+        }),
+      ]).then((unlisteners) => {
+        probe.unlisten = unlisteners;
+        done(null);
+      });
     });
-    await stopMutationWatch();
-    assert.ok((await $$('.message.user')).length >= 2, 'the transcript is still rendered');
+    try {
+      const started = Date.now();
+      // Do not wait for the pings to notice: probe while black-holed so both lanes'
+      // proxies latch dead, then clear the fault before PROBE_LIMIT (5 s) fires so the
+      // first reconnect attempt succeeds immediately.
+      await invoke('reconnect_now');
+      await browser.pause(1_000);
+      await rm(join(control, 'blackhole'));
+      await browser.waitUntil(
+        async () => {
+          const probe = await browser.execute(() => ({
+            reconnected: !!window.__attachProbe?.reconnected,
+            resynced: !!window.__attachProbe?.resynced,
+          }));
+          if (!probe.reconnected || !probe.resynced) return false;
+          const attach = await attachState();
+          return attach.state === 'connected' && attach.data === 'up';
+        },
+        {
+          timeout: 15_000,
+          timeoutMsg: `reconnect_now never cycled through reconnecting to a live link: ${JSON.stringify(await attachState())}`,
+        },
+      );
+      assert.ok(Date.now() - started < 10_000, 'a requested reconnect is immediate');
+      await browser.waitUntil(async () => !/reconnecting|syncing/.test(await chip().getText()), {
+        timeout: 15_000,
+      });
+      await stopMutationWatch();
+      assert.ok((await $$('.message.user')).length >= 2, 'the transcript is still rendered');
+    } finally {
+      await rm(join(control, 'blackhole'), { force: true });
+      await browser.execute(() => {
+        for (const unlisten of window.__attachProbe?.unlisten ?? []) unlisten();
+        delete window.__attachProbe;
+      });
+    }
   });
 
   it('shows only the chip while the daemon is away, reconciles a mid-turn restart, and re-enables Send before bulk history loads', async () => {

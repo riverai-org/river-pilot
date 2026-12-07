@@ -63,6 +63,8 @@ import {
   applyMetadataEvent,
   baseBefore,
   hideClosing,
+  hideDismissedAlerts,
+  pruneDismissedAlerts,
   type Intent,
   holdReads,
   shownUnread,
@@ -303,10 +305,13 @@ import {
 } from './PlacementConfirm';
 import { sleepLabel } from './threadSleep';
 import {
+  Actions,
   DaemonCapabilities,
   DraftRecovery,
+  localActions,
   OpenRiverPilotLink,
   OpenBrowserTab,
+  OpenBrief,
   OpenThread,
   OpenWarp,
   ThreadDirectory,
@@ -378,6 +383,7 @@ import {
   type NeedsHuman,
   type NeedsYouNotice,
   type OutstandingRequest,
+  type PlanSummary,
   type Project,
   type QueuedMessage,
   type RuntimeEvent,
@@ -1263,7 +1269,46 @@ export function App() {
    */
   const reading = useRef<Set<string>>(new Set());
   const leaving = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  /** System alerts whose `dismiss_alert` RPC the host confirmed (`threadId\0itemId` -> seenOpen). */
+  const dismissedAlerts = useRef<Map<string, boolean>>(new Map());
   const pendingIntents = useRef<Map<string, Intent>>(new Map());
+  const chatActions = useMemo(
+    () => ({
+      ...localActions,
+      act: async (action: Action) => {
+        const reply = await localActions.act(action);
+        if (action.action === 'dismiss_alert') {
+          const key = `${action.id}\0${action.item}`;
+          const seenOpen = stateRef.current.items.some(
+            (item) =>
+              item.threadId === action.id &&
+              item.id === action.item &&
+              item.kind === 'system' &&
+              item.state !== 'resolved',
+          );
+          const alreadyResolved =
+            !seenOpen &&
+            (stateRef.current.items.some(
+              (item) =>
+                item.threadId === action.id &&
+                item.id === action.item &&
+                item.kind === 'system' &&
+                item.state === 'resolved',
+            ) ||
+              transcripts
+                .get(action.id)
+                .items.some((item) => item.id === action.item && item.state === 'resolved'));
+          if (!alreadyResolved) dismissedAlerts.current.set(key, seenOpen);
+          setState((current) => applyIntent(current, action));
+          if (reply && typeof reply === 'object' && 'id' in reply && 'kind' in reply) {
+            transcripts.apply({ kind: 'item', threadId: action.id, item: reply as Item });
+          }
+        }
+        return reply;
+      },
+    }),
+    [transcripts],
+  );
   /** Threads with an edit sent `UNCONFIRMED_MS` ago or more that has not settled. */
   const [unconfirmed, setUnconfirmed] = useState<ReadonlySet<string>>(() => new Set());
   /** Created threads whose create answer a dropped link lost (`uncertainCreates`), for the Discard item. */
@@ -2120,6 +2165,35 @@ export function App() {
       });
     },
     [state.threads, setWarpCollapsed, revealWorkspace, navigate, setSurface],
+  );
+  /**
+   * Opens `brief` in the workspace side pane without switching the active thread
+   * to the brief's owner. Leaves any destination page (such as Inbox) so the
+   * side pane can show beside the current thread while Back returns to that page.
+   */
+  const openBriefInSidePane = useCallback(
+    (brief: PlanSummary) => {
+      const current = navigation.getState().current.location;
+      const targetThread = current.thread ?? '';
+      const briefTab: WorkspaceTab = {
+        id: `plan:${brief.id}`,
+        kind: 'plan',
+        threadId: brief.threadId,
+        artifactId: brief.id,
+        artifactKind: 'brief',
+      };
+      navigate(
+        {
+          ...current,
+          destination: undefined,
+          document: briefTab,
+          statusEvent: undefined,
+        },
+        { title: brief.title },
+      );
+      revealWorkspace(targetThread);
+    },
+    [navigate, navigation, revealWorkspace],
   );
   /**
    * Switches the chat pane to `id` while keeping `briefTab` open (never closing
@@ -3004,7 +3078,7 @@ export function App() {
         clearThreadPageData(id);
       }
       const rows = rowsStore.get();
-      showRows(rows);
+      showRows(rows, changes.items);
       if (changes.touched.has('warps')) setWarps(warpsOf(rows));
       if (changes.events.some(({ body }) => body.kind === 'usage' && body.estimated === false))
         setWelcome((value) => (value ? { ...value, dismissed: true } : value));
@@ -3040,17 +3114,22 @@ export function App() {
     const showPeers = coalesceToFrame(() => {
       if (!disposed) showRows(rowsStore.get());
     });
-    const showRows = (rows: Rows) => {
+    const showRows = (rows: Rows, resolvedItems: readonly Item[] = []) => {
       markUnconfirmed.current();
+      const derived = shownOf(rows, peers, localActivity);
+      pruneDismissedAlerts(dismissedAlerts.current, derived.items, resolvedItems);
+      const hiddenAlerts = new Set(dismissedAlerts.current.keys());
       setState((current) => {
-        const derived = shownOf(rows, peers, localActivity);
         const threads = keepCreated(
           derived.threads,
           current.threads,
           awaitingRow.current,
           uncertainCreates.current,
         );
-        const seen = holdReads({ ...current, ...derived, threads }, reading.current);
+        const seen = hideDismissedAlerts(
+          holdReads({ ...current, ...derived, threads }, reading.current),
+          hiddenAlerts,
+        );
         const pending = [...pendingIntents.current.values()].sort((a, b) => a.at - b.at);
         return hideClosing(pending.length ? reapplyPending(seen, pending) : seen, closing.current);
       });
@@ -3372,19 +3451,24 @@ export function App() {
         hostThreads.current = new Map();
         for (const thread of derived.threads) confirm(thread);
         reading.current.clear();
+        pruneDismissedAlerts(dismissedAlerts.current, derived.items, [], true);
+        const hiddenAlerts = new Set(dismissedAlerts.current.keys());
         setState((current) => {
-          const next = {
-            ...current,
-            ...derived,
-            threads: keepCreated(
-              derived.threads,
-              current.threads,
-              awaitingRow.current,
-              uncertainCreates.current,
-            ),
-            needsHuman: needsHuman ?? snapshot.needsHuman ?? [],
-            repoUrls: repoUrls ?? snapshot.repoUrls ?? {},
-          };
+          const next = hideDismissedAlerts(
+            {
+              ...current,
+              ...derived,
+              threads: keepCreated(
+                derived.threads,
+                current.threads,
+                awaitingRow.current,
+                uncertainCreates.current,
+              ),
+              needsHuman: needsHuman ?? snapshot.needsHuman ?? [],
+              repoUrls: repoUrls ?? snapshot.repoUrls ?? {},
+            },
+            hiddenAlerts,
+          );
           const pending = [...pendingIntents.current.values()].sort((a, b) => a.at - b.at);
           return hideClosing(
             pending.length ? reapplyPending(next, pending) : next,
@@ -5408,53 +5492,55 @@ export function App() {
                           return (
                             <RenderFailure part="thread" resetKey={shown.id}>
                               <ThreadFiles thread={shown}>
-                                <ThreadChat
-                                  key={revealHere ? `${shown.id}:${revealHere.nonce}` : shown.id}
-                                  reveal={revealHere?.itemId}
-                                  revealNeed={revealHere?.needId}
-                                  revealLatest={!!revealHere && !revealHere.itemId}
-                                  fileDrop={paneDrop ?? registerFileDrop}
-                                  repoUrl={state.repoUrls?.[shown.id]}
-                                  outstandingRequests={
-                                    outstandingByCaller.get(shown.id) ?? EMPTY_REQUESTS
-                                  }
-                                  blockedThreads={blockedThreads}
-                                  hasOpenNeed={openHumanNeeds.some(
-                                    (need) =>
-                                      need.threadId === shown.id && need.kind !== 'pr_approval',
-                                  )}
-                                  fork={
-                                    forking || shown.setup || shown.provisional
-                                      ? undefined
-                                      : pickForkHost
-                                  }
-                                  discard={discardCreated}
-                                  thread={shown}
-                                  details={own ? details : sideDetails}
-                                  detailsError={own ? detailsError : sideDetailsError}
-                                  config={config}
-                                  transcripts={transcripts}
-                                  controlItems={own ? controlItems : sideControlItems}
-                                  queued={queuedByThread.get(shown.id) ?? EMPTY_QUEUED}
-                                  save={save}
-                                  fail={fail}
-                                  openPalette={(select) => {
-                                    if (!focused) focusPane(shown.id);
-                                    setPaletteSelect(select);
-                                    setPalette(true);
-                                  }}
-                                  stopping={stopping.has(shown.id)}
-                                  focused={focused}
-                                  devDebug={devDebug}
-                                  openNextMessageDebug={
-                                    devDebug
-                                      ? () => {
-                                          if (!focused) focusPane(shown.id);
-                                          setDebugPanel(true);
-                                        }
-                                      : undefined
-                                  }
-                                />
+                                <Actions.Provider value={chatActions}>
+                                  <ThreadChat
+                                    key={revealHere ? `${shown.id}:${revealHere.nonce}` : shown.id}
+                                    reveal={revealHere?.itemId}
+                                    revealNeed={revealHere?.needId}
+                                    revealLatest={!!revealHere && !revealHere.itemId}
+                                    fileDrop={paneDrop ?? registerFileDrop}
+                                    repoUrl={state.repoUrls?.[shown.id]}
+                                    outstandingRequests={
+                                      outstandingByCaller.get(shown.id) ?? EMPTY_REQUESTS
+                                    }
+                                    blockedThreads={blockedThreads}
+                                    hasOpenNeed={openHumanNeeds.some(
+                                      (need) =>
+                                        need.threadId === shown.id && need.kind !== 'pr_approval',
+                                    )}
+                                    fork={
+                                      forking || shown.setup || shown.provisional
+                                        ? undefined
+                                        : pickForkHost
+                                    }
+                                    discard={discardCreated}
+                                    thread={shown}
+                                    details={own ? details : sideDetails}
+                                    detailsError={own ? detailsError : sideDetailsError}
+                                    config={config}
+                                    transcripts={transcripts}
+                                    controlItems={own ? controlItems : sideControlItems}
+                                    queued={queuedByThread.get(shown.id) ?? EMPTY_QUEUED}
+                                    save={save}
+                                    fail={fail}
+                                    openPalette={(select) => {
+                                      if (!focused) focusPane(shown.id);
+                                      setPaletteSelect(select);
+                                      setPalette(true);
+                                    }}
+                                    stopping={stopping.has(shown.id)}
+                                    focused={focused}
+                                    devDebug={devDebug}
+                                    openNextMessageDebug={
+                                      devDebug
+                                        ? () => {
+                                            if (!focused) focusPane(shown.id);
+                                            setDebugPanel(true);
+                                          }
+                                        : undefined
+                                    }
+                                  />
+                                </Actions.Provider>
                               </ThreadFiles>
                             </RenderFailure>
                           );
@@ -5932,19 +6018,21 @@ export function App() {
       <NavigationContext value={navigationContext}>
         <DaemonCapabilities value={daemonCapabilities}>
           <OpenWarp value={openWarp}>
-            <OpenRiverPilotLink value={triggerRiverPilotLink}>
-              <OpenBrowserTab value={openBrowserTab}>
-                <ProviderSetup value={providerSetup}>
-                  <NeedsShown value={reportNeedsShown}>
-                    <RepoUrls value={state.repoUrls ?? noRepoUrls}>
-                      <SetupBack value={offerSetupBack}>
-                        <SetupPresets value={presets}>{content}</SetupPresets>
-                      </SetupBack>
-                    </RepoUrls>
-                  </NeedsShown>
-                </ProviderSetup>
-              </OpenBrowserTab>
-            </OpenRiverPilotLink>
+            <OpenBrief value={openBriefInSidePane}>
+              <OpenRiverPilotLink value={triggerRiverPilotLink}>
+                <OpenBrowserTab value={openBrowserTab}>
+                  <ProviderSetup value={providerSetup}>
+                    <NeedsShown value={reportNeedsShown}>
+                      <RepoUrls value={state.repoUrls ?? noRepoUrls}>
+                        <SetupBack value={offerSetupBack}>
+                          <SetupPresets value={presets}>{content}</SetupPresets>
+                        </SetupBack>
+                      </RepoUrls>
+                    </NeedsShown>
+                  </ProviderSetup>
+                </OpenBrowserTab>
+              </OpenRiverPilotLink>
+            </OpenBrief>
           </OpenWarp>
         </DaemonCapabilities>
       </NavigationContext>

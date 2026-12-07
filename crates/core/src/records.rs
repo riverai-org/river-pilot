@@ -1174,14 +1174,52 @@ impl Store {
         if note["kind"] == "plan" {
             bail!("Use update_plan to edit a plan");
         }
+        if note["kind"] == "brief" {
+            note = self.restore_brief_html(note)?;
+        }
         note["title"] = json!(required(input, "name")?);
         if let Some(overview) = input.get("overview") {
             note["summary"] = overview.clone();
         }
         if let Some(text) = input.get("plan") {
-            note["text"] = text.clone();
+            if note["kind"] == "brief"
+                && let Some(raw) = text.as_str()
+            {
+                let had_html = note
+                    .get("html")
+                    .or_else(|| note.get("recoveredHtml"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|h| !h.is_empty());
+                let explicit_markdown =
+                    input.get("format").and_then(Value::as_str) == Some("markdown");
+                let title = note["title"].as_str().unwrap_or("");
+                let summary = note["summary"].as_str().unwrap_or("");
+                let (markdown, html) = crate::briefs::split_brief_body(raw, title, summary)?;
+                if had_html && html.is_none() && !explicit_markdown {
+                    bail!(
+                        "This brief is an HTML brief; update River Pilot to edit its HTML source or explicitly convert it to Markdown."
+                    );
+                }
+                note["text"] = json!(markdown);
+                if let Some(html) = html {
+                    note["html"] = Value::String(html);
+                    note["format"] = Value::Null;
+                } else {
+                    note["html"] = Value::Null;
+                    if had_html {
+                        note["format"] = json!("markdown");
+                    }
+                }
+            } else {
+                note["text"] = text.clone();
+            }
         }
-        self.update_artifact(owner, &note)
+        let saved = self.update_artifact(owner, &note)?;
+        if saved["kind"] == "brief" {
+            self.restore_brief_html(saved)
+        } else {
+            Ok(saved)
+        }
     }
 
     pub fn update_artifact(&mut self, owner: &str, input: &Value) -> Result<Value> {
@@ -1190,7 +1228,11 @@ impl Store {
         let title = required(input, "title")?;
         let text = required(input, "text")?;
         let summary = required(input, "summary")?;
-        if text.len() > 2 * 1024 * 1024 {
+        let html_len = input
+            .get("html")
+            .and_then(Value::as_str)
+            .map_or(0, str::len);
+        if text.len().saturating_add(html_len) > 2 * 1024 * 1024 {
             bail!("Artifact exceeds the 2 MiB limit");
         }
         let kind = required(input, "kind")?;
@@ -1238,6 +1280,34 @@ impl Store {
                     .and_then(Value::as_bool)
                 {
                     artifact[key] = json!(value);
+                }
+            }
+            match input.get("html") {
+                Some(Value::String(html)) if !html.is_empty() => {
+                    artifact["html"] = json!(html);
+                }
+                Some(Value::Null) => {}
+                Some(_) => {}
+                None => {
+                    if let Some(Value::String(html)) = existing.as_ref().and_then(|v| v.get("html"))
+                        && !html.is_empty()
+                    {
+                        artifact["html"] = json!(html);
+                    }
+                }
+            }
+            if artifact.get("html").is_none() {
+                let format = match input.get("format") {
+                    Some(Value::String(fmt)) if fmt == "markdown" => Some("markdown"),
+                    Some(_) => None,
+                    None => existing
+                        .as_ref()
+                        .and_then(|v| v.get("format"))
+                        .and_then(Value::as_str)
+                        .filter(|fmt| *fmt == "markdown"),
+                };
+                if let Some(fmt) = format {
+                    artifact["format"] = json!(fmt);
                 }
             }
         }
@@ -1587,7 +1657,7 @@ impl Store {
     pub fn plan_summaries(&self) -> Result<Value> {
         let plans: Vec<Value> = rows(
             &self.conn,
-            &format!("SELECT json_set(json_remove(a.body,'$.text'),'$.createdAt',json_extract(r.body,'$.at'))
+            &format!("SELECT json_set(json_remove(a.body,'$.text','$.html'),'$.createdAt',json_extract(r.body,'$.at'))
                 FROM artifacts a LEFT JOIN artifact_revisions r ON r.id=a.id AND r.revision=1
                 WHERE a.thread_id NOT IN {DELETED_IDS} ORDER BY json_extract(a.body,'$.at') DESC, a.rowid DESC"),
             [],
@@ -1608,6 +1678,83 @@ impl Store {
         Ok(json!({"plans": plans, "threads": threads, "warps": self.warps()?}))
     }
 
+    /// Recovers a brief's `html` field from `artifact_revisions` when a
+    /// rolled-back daemon rewrote the artifact without preserving `html`.
+    /// Uses a single bounded `LIMIT 1` lookup so ordinary Markdown brief reads
+    /// never deserialize revision history.
+    ///
+    /// - If `text` is unchanged since the prior HTML revision (e.g. a title-only
+    ///   rename on rollback), restores `html` directly.
+    /// - If `text` changed during rollback without an explicit `format: "markdown"`
+    ///   conversion, preserves the edited Markdown in `text` while exposing the
+    ///   prior rich source as `recoveredHtml` (and `recoveredHtmlRevision`) so
+    ///   callers can restore HTML or explicitly confirm conversion to Markdown.
+    pub(crate) fn restore_brief_html(&self, mut artifact: Value) -> Result<Value> {
+        if artifact["kind"] != "brief"
+            || artifact
+                .get("html")
+                .and_then(Value::as_str)
+                .is_some_and(|h| !h.is_empty())
+            || artifact.get("format").and_then(Value::as_str) == Some("markdown")
+        {
+            return Ok(artifact);
+        }
+        let Some(id) = artifact["id"].as_str() else {
+            return Ok(artifact);
+        };
+        let Some(current_rev) = artifact["revision"].as_i64() else {
+            return Ok(artifact);
+        };
+        if current_rev <= 1 {
+            return Ok(artifact);
+        }
+        let Some(current_text) = artifact["text"].as_str() else {
+            return Ok(artifact);
+        };
+        struct PriorBriefRevision {
+            html: Option<String>,
+            text: Option<String>,
+            format: Option<String>,
+            revision: i64,
+        }
+        let prior = self
+            .conn
+            .query_row(
+                "SELECT json_extract(body, '$.html'), json_extract(body, '$.text'), json_extract(body, '$.format'), revision
+                 FROM artifact_revisions
+                 WHERE id=?1 AND revision<?2
+                   AND (json_extract(body, '$.html') IS NOT NULL OR json_extract(body, '$.format')='markdown')
+                 ORDER BY revision DESC LIMIT 1",
+                params![id, current_rev],
+                |r| {
+                    Ok(PriorBriefRevision {
+                        html: r.get(0)?,
+                        text: r.get(1)?,
+                        format: r.get(2)?,
+                        revision: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(PriorBriefRevision {
+            html: Some(prev_html),
+            text: prev_text,
+            format: prev_format,
+            revision: prev_rev,
+        }) = prior
+            && !prev_html.is_empty()
+            && prev_format.as_deref() != Some("markdown")
+        {
+            if prev_text.as_deref() == Some(current_text) {
+                artifact["html"] = json!(prev_html);
+            } else {
+                artifact["recoveredHtml"] = json!(prev_html);
+                artifact["recoveredHtmlRevision"] = json!(prev_rev);
+            }
+        }
+        Ok(artifact)
+    }
+
     /// Plans and notes matching `id`: an exact match, else every live artifact
     /// whose id begins with `id` when `is_id_prefix(id)` holds.
     pub fn plans_matching(&self, id: &str) -> Result<Vec<Value>> {
@@ -1617,7 +1764,10 @@ impl Store {
             [id],
         )?;
         if !exact.is_empty() || !is_id_prefix(id) {
-            return Ok(exact);
+            return exact
+                .into_iter()
+                .map(|item| self.restore_brief_html(item))
+                .collect();
         }
         // Full 36-char UUIDs cannot match as shorter prefixes; only retry a
         // lowercase exact lookup if the caller supplied uppercase hex (all
@@ -1640,18 +1790,23 @@ impl Store {
                 "SELECT body FROM artifacts WHERE lower(id) LIKE ?1 AND {LIVE_ARTIFACT_PREDICATE}"
             ),
             [pattern],
-        )
+        )?
+        .into_iter()
+        .map(|item| self.restore_brief_html(item))
+        .collect()
     }
 
     /// One plan or note by exact id, or `null` when no artifact has that id.
     pub fn plan(&self, id: &str) -> Result<Value> {
-        Ok(rows(
+        let Some(item) = rows(
             &self.conn,
             &format!("SELECT body FROM artifacts WHERE id=?1 AND {LIVE_ARTIFACT_PREDICATE}"),
             [id],
         )?
-        .pop()
-        .unwrap_or(Value::Null))
+        .pop() else {
+            return Ok(Value::Null);
+        };
+        self.restore_brief_html(item)
     }
 
     pub fn activity(&self, from: &str, to: &str) -> Result<Value> {
@@ -2311,6 +2466,7 @@ impl Store {
             let decoded = serde_json::from_value::<river_pilot_harness::Item>(item.clone()).ok();
             let kind = match &decoded {
                 Some(item) if crate::agent::is_hosted(item) => crate::agent::HOSTED_ITEM,
+                Some(item) if crate::agent::is_workspace_copy(item) => crate::agent::WORKSPACE_ITEM,
                 Some(item) if crate::agent::is_memory_copy(item) => crate::agent::MEMORY_ITEM,
                 _ => "modelItem",
             };
@@ -2529,7 +2685,9 @@ impl Store {
         // the sharing decision whichever builds archived and restored it.
         let full: Vec<river_pilot_harness::Item> = active
             .into_iter()
-            .filter(|item| !crate::agent::is_memory_copy(item))
+            .filter(|item| {
+                !crate::agent::is_memory_copy(item) && !crate::agent::is_workspace_copy(item)
+            })
             .collect();
         // Builds that predate hosted records import `history` as it is and
         // would forward them to any provider; current builds read

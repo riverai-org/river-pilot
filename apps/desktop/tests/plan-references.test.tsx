@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { OpenThread, ThreadDirectory } from '../src/hooks';
+import { OpenBrief, OpenThread, ThreadDirectory } from '../src/hooks';
 import { Markdown } from '../src/Markdown';
 import { markdownUrl } from '../src/markdownTree';
 import { planReference } from '../src/PlanReference';
@@ -152,13 +152,44 @@ it('reads only plan IDs from plan links', () => {
   expect(markdownUrl(`plan:${BUILT}`, 'href')).toBe(`plan:${BUILT}`);
 });
 
-it('renders a brief link as a brief chip that opens the brief in its owner thread', async () => {
-  await render(`Read [the brief](brief:${BRIEF}).`);
-  const chip = container.querySelector<HTMLButtonElement>('[data-link-kind="brief"]')!;
-  expect([chip.dataset.linkId, chip.textContent]).toEqual([BRIEF, 'Research stateBrief']);
-  expect(chip.querySelector('.plan-state.brief')).not.toBeNull();
+it('renders a brief link as a brief chip that opens via OpenBrief without jumping threads when provided, and falls back to OpenThread otherwise', async () => {
+  const openBrief = vi.fn();
+  await act(async () => {
+    root.render(
+      <OpenBrief value={openBrief}>
+        <OpenThread value={open}>
+          <ThreadDirectory value={[]}>
+            <Markdown text={`Read [the brief](brief:${BRIEF}) and ${BRIEF.slice(0, 8)}.`} breaks />
+          </ThreadDirectory>
+        </OpenThread>
+      </OpenBrief>,
+    );
+  });
+  await act(async () => {});
+  const briefChips = container.querySelectorAll<HTMLButtonElement>('[data-link-kind="brief"]');
+  expect(briefChips).toHaveLength(2);
+  expect([briefChips[0].dataset.linkId, briefChips[0].textContent]).toEqual([
+    BRIEF,
+    'Research stateBrief',
+  ]);
+  expect(briefChips[0].querySelector('.plan-state.brief')).not.toBeNull();
   expect(markdownUrl(`brief:${BRIEF}`, 'href')).toBe(`brief:${BRIEF}`);
-  await act(async () => chip.click());
+
+  await act(async () => briefChips[0].click());
+  expect(openBrief).toHaveBeenCalledTimes(1);
+  expect(openBrief).toHaveBeenCalledWith(
+    expect.objectContaining({ id: BRIEF, kind: 'brief', threadId: 'brief-owner' }),
+  );
+  expect(open).not.toHaveBeenCalled();
+
+  await act(async () => briefChips[1].click());
+  expect(openBrief).toHaveBeenCalledTimes(2);
+  expect(open).not.toHaveBeenCalled();
+
+  // Without OpenBrief context, falls back to OpenThread.
+  await render(`Read [the brief](brief:${BRIEF}).`);
+  const fallbackChip = container.querySelector<HTMLButtonElement>('[data-link-kind="brief"]')!;
+  await act(async () => fallbackChip.click());
   expect(open).toHaveBeenCalledWith('brief-owner', {
     document: {
       id: `plan:${BRIEF}`,

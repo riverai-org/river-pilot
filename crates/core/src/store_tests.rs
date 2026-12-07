@@ -639,6 +639,96 @@ fn transcript_pages_include_answer_questions_without_changing_the_cursor() -> Re
 }
 
 #[test]
+fn startup_snapshot_surfaces_buried_open_alerts_outside_latest_transcript_page() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+    let other = create(&mut store, root.path())?;
+
+    // Add two open alerts and one already-resolved alert, plus an alert on another thread.
+    for (item_id, state, text) in [
+        (
+            "alert-1",
+            "complete",
+            "Reminder: check nightly build failures",
+        ),
+        ("alert-resolved", "resolved", "Already dismissed"),
+        ("alert-2", "complete", "Worktree is dirty; left in place"),
+    ] {
+        store.event(&json!({"kind":"item","threadId":id,"item":{
+            "id":item_id,"threadId":id,"kind":"system","text":text,"state":state
+        }}))?;
+    }
+    store.event(&json!({"kind":"item","threadId":other,"item":{
+        "id":"other-alert","threadId":other,"kind":"system","text":"Other thread alert","state":"complete"
+    }}))?;
+
+    // Bury the alerts more than 150 messages back (outside the latest 100-item page).
+    for index in 0..160 {
+        store.event(&json!({"kind":"item","threadId":id,"item":{
+            "id":format!("msg-{index}"),"threadId":id,"kind":"assistant","text":format!("Turn {index}"),"state":"complete"
+        }}))?;
+    }
+
+    // The latest 100-item transcript page does not contain the buried alerts,
+    // while `startup_snapshot` carries both open alert items alongside `alerts`.
+    let page = store.transcript_page(&id, None)?;
+    let page_items = page["items"].as_array().unwrap();
+    assert_eq!(page_items.len(), 100);
+    assert!(
+        page_items
+            .iter()
+            .all(|item| item["id"] != "alert-1" && item["id"] != "alert-2")
+    );
+
+    let snapshot = store.startup_snapshot()?;
+    assert_eq!(snapshot["alerts"][&id], 2);
+    let thread_alerts: Vec<&Value> = snapshot["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["threadId"] == id && item["kind"] == "system")
+        .collect();
+    assert_eq!(
+        thread_alerts
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["alert-1", "alert-2"]
+    );
+    assert!(thread_alerts.iter().all(|item| item["seq"].is_i64()));
+    assert!(thread_alerts[0]["seq"].as_i64() < thread_alerts[1]["seq"].as_i64());
+
+    // Dismissing buried alerts removes them from `startup_snapshot` and lowers `alert_counts`.
+    store.dismiss_alert(&id, "alert-1")?;
+    let after_one = store.startup_snapshot()?;
+    assert_eq!(after_one["alerts"][&id], 1);
+    assert_eq!(
+        after_one["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["threadId"] == id && item["kind"] == "system")
+            .map(|item| item["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["alert-2"]
+    );
+
+    store.dismiss_alert(&id, "alert-2")?;
+    let after_all = store.startup_snapshot()?;
+    assert!(after_all["alerts"].get(&id).is_none());
+    assert!(
+        after_all["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["threadId"] != id || item["kind"] != "system")
+    );
+    assert_eq!(store.alert_counts()?.get(&other), Some(&1));
+    Ok(())
+}
+
+#[test]
 fn live_item_sequences_match_pages_and_survive_updates() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;
@@ -2607,6 +2697,11 @@ fn rebinding_an_idle_thread_preserves_its_work_and_rejects_busy_turns() -> Resul
         crate::agent::TurnShape::of(&thread, &plain),
         with(|config| config.daily = true),
         "toggling Daily restarts an idle session so the daily tool appears"
+    );
+    assert_ne!(
+        crate::agent::TurnShape::of(&thread, &plain),
+        with(|config| config.briefs.rich_html = true),
+        "toggling Rich HTML briefs restarts an idle session so host and tool guidance update"
     );
     let search = river_pilot_harness::HostedSearch::default();
     let narrowed = river_pilot_harness::HostedSearch {
@@ -6313,6 +6408,67 @@ fn durable_copies_are_invisible_to_the_released_history_reader() -> Result<()> {
         2,
         "the user message and the compaction snapshot remain: {replayed}"
     );
+    Ok(())
+}
+
+#[test]
+fn workspace_copies_use_their_own_event_kind_and_skip_cleanly_on_rollback() -> Result<()> {
+    use river_pilot_harness::context::Durable;
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+    crate::agent::persist_item(&mut store, &id, &river_pilot_harness::Item::user_text("go"))?;
+    crate::agent::persist_item(&mut store, &id, &Durable::Workspace.item("/repo"))?;
+    crate::agent::persist_item(&mut store, &id, &Durable::Workspace.item("/repo-wt"))?;
+
+    let kinds: Vec<String> = store
+        .conn
+        .prepare("SELECT json_extract(body,'$.kind') FROM events WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('modelItem','workspaceItem') ORDER BY seq")?
+        .query_map([&id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(
+        kinds,
+        vec![
+            "modelItem".to_owned(),
+            crate::agent::WORKSPACE_ITEM.to_owned(),
+            crate::agent::WORKSPACE_ITEM.to_owned(),
+        ]
+    );
+
+    let history = store.history(&id)?;
+    assert_eq!(
+        Durable::Workspace.last_body(&history.active),
+        Some("/repo-wt")
+    );
+
+    // An older history reader (which knows durableItem & memoryItem but not workspaceItem)
+    // skips workspaceItem cleanly and injects `Workspace:` in its own system prompt.
+    for released in [
+        RELEASED_HISTORY_KINDS,
+        "('modelItem','durableItem','memoryItem','placeholderItem','hostedItem','heldMoved','compaction','toolOutputCapture')",
+    ] {
+        let replayed: Vec<String> = store
+            .conn
+            .prepare(&format!(
+                "SELECT body FROM events WHERE thread_id=?1 AND json_extract(body,'$.kind') IN {released} ORDER BY seq"
+            ))?
+            .query_map([&id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(
+            replayed.len(),
+            1,
+            "only user modelItem survives on rollback: {replayed:?}"
+        );
+        assert!(
+            !replayed[0].contains("/repo-wt"),
+            "older readers must not replay workspaceItem as a developer message"
+        );
+    }
+
+    // Portable archives strip Durable::Workspace copies just like Durable::Memories.
+    let manifest = store.manifest(&id)?;
+    let archived = serde_json::to_string(&manifest["history"])?;
+    assert!(!archived.contains("# Workspace (current;"));
     Ok(())
 }
 
