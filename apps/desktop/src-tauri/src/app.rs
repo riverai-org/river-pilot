@@ -1655,6 +1655,14 @@ fn menu(app: &tauri::App, app_display_name: &str) -> Result<()> {
         .separator()
         .quit()
         .build()?;
+    // The window reads these shortcuts itself, so their items carry no
+    // accelerator: a key reaches one handler, as it did before the items.
+    let sends = |prefix: &str, action: &str, text: &str| {
+        debug_assert!(keybindings::ACTIONS.contains_key(action));
+        MenuItemBuilder::with_id(format!("{prefix}{action}"), text).build(app)
+    };
+    let key = |action, text| sends(KEY_ITEM, action, text);
+    let opens = |action, text| sends(VIEW_ITEM, action, text);
     let new_thread = MenuItemBuilder::with_id("new-thread", "New Thread").build(app)?;
     let new_thread_dialog =
         MenuItemBuilder::with_id("new-thread-dialog", "New Thread with Options…").build(app)?;
@@ -1670,6 +1678,7 @@ fn menu(app: &tauri::App, app_display_name: &str) -> Result<()> {
         .separator()
         .item(&save)
         .item(&close)
+        .item(&key("close_other_tabs", "Close Other Tabs")?)
         .build()?;
     let edit = SubmenuBuilder::new(app, "Edit")
         .undo()
@@ -1680,14 +1689,6 @@ fn menu(app: &tauri::App, app_display_name: &str) -> Result<()> {
         .paste()
         .select_all()
         .build()?;
-    // The window reads these shortcuts itself, so their items carry no
-    // accelerator: a key reaches one handler, as it did before the items.
-    let sends = |prefix: &str, action: &str, text: &str| {
-        debug_assert!(keybindings::ACTIONS.contains_key(action));
-        MenuItemBuilder::with_id(format!("{prefix}{action}"), text).build(app)
-    };
-    let key = |action, text| sends(KEY_ITEM, action, text);
-    let opens = |action, text| sends(VIEW_ITEM, action, text);
     let view = SubmenuBuilder::new(app, "View")
         .item(&key("toggle_sidebar", "Toggle Thread List")?)
         .item(&key("toggle_record", "Toggle Record Pane")?)

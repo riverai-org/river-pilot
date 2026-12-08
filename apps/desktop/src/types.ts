@@ -1626,7 +1626,7 @@ export const defaultConfig: Config = {
   layout: { mirror: false },
   editor: { fontSize: 11, lineHeight: 1.1 },
   chat: { fontSize: 14 },
-  chatTables: { fullWidth: false },
+  chatTables: { fullWidth: true },
   titleBar: { warpName: true },
   webLinks: { defaultBrowser: false },
   briefs: { richHtml: false },

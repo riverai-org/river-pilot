@@ -178,6 +178,12 @@ export const CustomMenuBar = memo(function CustomMenuBar({
             run: () => send('close_tab'),
           },
           {
+            label: 'Close Other Tabs',
+            shortcut: key('close_other_tabs'),
+            unavailable: hasThread ? undefined : 'Select a thread first',
+            run: () => send('close_other_tabs'),
+          },
+          {
             label: 'Stop All Threads…',
             shortcut: key('stop_all'),
             separator: true,

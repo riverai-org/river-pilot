@@ -201,6 +201,16 @@ pub const SNAPSHOT_SINCE: &str = "snapshot_since";
 /// peer's rows in a cache of its own (`crate::peer_rows`).
 pub const PULL: &str = "pull";
 
+/// A daemon capability: over a link a hub dialed, the hub keeps its copies
+/// of the owner's threads current from the owner's change log
+/// (`crate::sync::replica`, pulled on the data connection) instead of
+/// `snapshot`, `snapshot_since` and every thread's broadcast events. When
+/// the dialing hub says it too, the owner sends it the runtime events of
+/// the thread its window shows alone, besides the few that are not rows,
+/// and a `crate::peers::PEER_HEAD` notice whenever its log moves. A link
+/// where either end lacks it keeps the broadcast and the snapshots.
+pub const PEER_TAIL: &str = "peer_tail";
+
 /// A daemon capability: it runs `delete_thread`, deleting a retired thread
 /// for good.
 pub const DELETE_THREAD: &str = "delete_thread";

@@ -6,11 +6,12 @@
 //! shows in a frame that may run no scripts (`HtmlPreview.tsx`), and WebKit
 //! runs no event listener on a node of such a frame, not even one the window
 //! adds, so the window never hears a key pressed there. The web view hears
-//! it natively: a key press with the modifiers of a chord bound to quote the
-//! selection ([`bind`]) goes to the window as [`EVENT`], once the page has
-//! had it, and the window takes it only while the keyboard is in a preview
-//! frame (`frameKeys.ts`), where its own listeners heard nothing. Nothing is
-//! added to the page or changed in it.
+//! it natively: a key press with the modifiers of a chord bound to
+//! `quote_selection` or `find_in_chat` (plus displaced menu chords off macOS)
+//! ([`bind`]) goes to the window as [`EVENT`], once the page has had it, and
+//! the window takes it only while the keyboard is in a preview frame
+//! (`frameKeys.ts`), where its own listeners heard nothing. Nothing is added
+//! to the page or changed in it.
 //!
 //! WebKit sends each key press to the page and, on both platforms, hands
 //! one the page left unhandled back to the toolkit; River Pilot hears only those
@@ -40,8 +41,8 @@ use tracing::error;
 /// The event the window takes (`frameKeys.ts`).
 pub const EVENT: &str = "river-pilot-frame-key";
 
-/// The action whose chords a key press must match to reach the window.
-const ACTION: &str = "quote_selection";
+/// Actions whose chords a key press must match to reach the window while a preview iframe has focus.
+const ACTIONS: [&str; 2] = ["quote_selection", "find_in_chat"];
 
 /// A key press as the window reads a `KeyboardEvent`'s fields: `key` is
 /// what `KeyboardEvent.key` names, a character or a named key, as WebKit
@@ -125,22 +126,35 @@ impl Modifiers {
     }
 }
 
-/// The modifiers of each chord bound to [`ACTION`]: its defaults until the
+fn action_chords(
+    bindings: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+) -> Vec<Modifiers> {
+    let mut chords = Vec::new();
+    for name in ACTIONS {
+        let configured: &[String] = match bindings {
+            Some(map) => map.get(name).map(Vec::as_slice).unwrap_or(&[]),
+            None => river_pilot_core::keybindings::ACTIONS
+                .get(name)
+                .map(|action| action.keys.as_slice())
+                .unwrap_or(&[]),
+        };
+        for chord in configured {
+            if chord.is_empty() {
+                continue;
+            }
+            let modifiers = Modifiers::of_chord(chord);
+            if !chords.contains(&modifiers) {
+                chords.push(modifiers);
+            }
+        }
+    }
+    chords
+}
+
+/// The modifiers of each chord bound to [`ACTIONS`]: their defaults until the
 /// window names the bindings in force.
-static CHORDS: LazyLock<RwLock<Vec<Modifiers>>> = LazyLock::new(|| {
-    RwLock::new(
-        river_pilot_core::keybindings::ACTIONS
-            .get(ACTION)
-            .map(|action| {
-                action
-                    .keys
-                    .iter()
-                    .map(|chord| Modifiers::of_chord(chord))
-                    .collect()
-            })
-            .unwrap_or_default(),
-    )
-});
+static CHORDS: LazyLock<RwLock<Vec<Modifiers>>> =
+    LazyLock::new(|| RwLock::new(action_chords(None)));
 
 /// On Linux and Windows, where there is no native OS menu bar to intercept
 /// accelerators while a preview frame has focus, also forward chords matching
@@ -357,14 +371,7 @@ fn matches_menu_chord(chords: &[MenuChord], held: Modifiers, key: &str, code: &s
 /// Takes the bindings in force, as `keybindings.toml` sets them: every
 /// action's chords, by action.
 pub fn bind(bindings: &std::collections::BTreeMap<String, Vec<String>>) {
-    let chords = bindings.get(ACTION).map_or_else(Vec::new, |chords| {
-        chords
-            .iter()
-            .filter(|chord| !chord.is_empty())
-            .map(|chord| Modifiers::of_chord(chord))
-            .collect()
-    });
-    *CHORDS.write() = chords;
+    *CHORDS.write() = action_chords(Some(bindings));
     #[cfg(any(not(target_os = "macos"), test))]
     {
         *MENU_CHORDS.write() = menu_chords(Some(bindings));
@@ -1280,7 +1287,7 @@ mod appkit {
         fn the_hook_hands_every_event_on_and_tells_only_of_a_bound_chord() {
             let _chords = crate::frame_keys::tests::CHORDS_HELD.lock();
             let mut bindings = std::collections::BTreeMap::new();
-            bindings.insert(super::super::ACTION.to_owned(), vec!["cmd+e".to_owned()]);
+            bindings.insert("quote_selection".to_owned(), vec!["cmd+e".to_owned()]);
             super::super::bind(&bindings);
             let holder = Holder::create();
             HOLDER_OBJECT.store(
@@ -1445,22 +1452,30 @@ pub(crate) mod tests {
         );
         let mut bindings = std::collections::BTreeMap::new();
         bindings.insert(
-            ACTION.to_owned(),
+            "quote_selection".to_owned(),
             vec!["alt+shift+q".to_owned(), String::new()],
         );
+        bindings.insert("find_in_chat".to_owned(), vec!["ctrl+f".to_owned()]);
         bindings.insert("save".to_owned(), vec!["cmd+s".to_owned()]);
         bind(&bindings);
         assert_eq!(
             *CHORDS.read(),
-            [Modifiers {
-                shift: true,
-                alt: true,
-                ..Modifiers::default()
-            }]
+            [
+                Modifiers {
+                    shift: true,
+                    alt: true,
+                    ..Modifiers::default()
+                },
+                Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+            ]
         );
-        bindings.insert(ACTION.to_owned(), Vec::new());
+        bindings.insert("quote_selection".to_owned(), Vec::new());
+        bindings.insert("find_in_chat".to_owned(), Vec::new());
         bind(&bindings);
-        assert!(CHORDS.read().is_empty(), "an unbound action takes no keys");
+        assert!(CHORDS.read().is_empty(), "unbound actions take no keys");
     }
 
     #[test]

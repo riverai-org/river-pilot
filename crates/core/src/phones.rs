@@ -2204,6 +2204,10 @@ mod test_isolation {
             (crate::config::connections_path(&file), "connections.toml"),
             (crate::config::moved_marker_path(&file), "connections.moved"),
             (crate::iroh_hosts::path_beside(&file), "iroh-hosts.toml"),
+            (
+                crate::iroh_hosts::links_path_beside(&file),
+                "iroh-links.toml",
+            ),
         ] {
             let _ = crate::private_file::remove_ephemeral(&path, label);
         }

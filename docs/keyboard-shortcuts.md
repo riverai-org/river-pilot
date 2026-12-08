@@ -81,6 +81,7 @@ host leaves out a Control chord whose Command form another action uses.
 | `find_in_chat`         | app     | `cmd+f`                         | Find in the conversation                             |
 | `select_thread`        | app     | `cmd+{n}`                       | Select thread by number (1–9)                        |
 | `go_to_tab`            | app     | unbound                         | Go to tab 1–9                                        |
+| `search_tabs`          | app     | `cmd+shift+a`                   | Search tabs                                          |
 | `move_thread_up`       | app     | `cmd+shift+arrowup`             | Move thread up                                       |
 | `move_thread_down`     | app     | `cmd+shift+arrowdown`           | Move thread down                                     |
 | `navigate_back`        | app     | `cmd+[`                         | Go back                                              |
@@ -119,6 +120,7 @@ host leaves out a Control chord whose Command form another action uses.
 | `quick_open`           | menu    | `cmd+p`                         | Quick open                                           |
 | `save`                 | menu    | `cmd+s`                         | Save the open document                               |
 | `close_tab`            | menu    | `cmd+w`                         | Close tab                                            |
+| `close_other_tabs`     | app     | unbound                         | Close other tabs                                     |
 | `settings`             | menu    | `cmd+,`                         | Settings                                             |
 | `refresh_thread`       | menu    | `cmd+r`                         | Refresh thread and connection                        |
 | `refresh_all`          | menu    | `cmd+shift+r`                   | Refresh everything                                   |

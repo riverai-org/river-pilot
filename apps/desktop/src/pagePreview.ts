@@ -7,12 +7,24 @@ import { report } from './report';
  * handler does not exist in the page's JavaScript world.
  */
 export const PAGE_PREVIEW_EVENT = 'river-pilot-page-preview';
+/** Dispatched on `window` when a preview iframe inside `.document-pane` sees user interaction. */
+export const WORKSPACE_FRAME_INTERACT = 'river-pilot-workspace-frame-interact';
 
 export type PagePreviewEvent =
   | { kind: 'link'; session: string; href: string; external?: boolean }
   | { kind: 'selection'; session: string; text: string }
   | { kind: 'history'; session: string; delta: -1 | 1; pos: number }
-  | { kind: 'interact'; session: string; at: number };
+  | { kind: 'interact'; session: string; at: number }
+  | { kind: 'escape'; session: string }
+  | { kind: 'find'; session: string; id: number; count: number; current: number; more?: boolean }
+  | {
+      kind: 'find_text';
+      session: string;
+      id: number;
+      revision: number;
+      text: string;
+      truncated?: boolean;
+    };
 
 /** Active listeners keyed by preview session id. */
 const sessions = new Map<string, (event: PagePreviewEvent) => void>();

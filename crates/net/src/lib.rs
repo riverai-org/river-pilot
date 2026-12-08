@@ -35,7 +35,10 @@ mod log_filter_tests;
 mod settings_tests;
 
 pub use close::{Close, CloseCode};
-pub use endpoint::{Dialer, Endpoint, Options, Protocol, Unwelcomed, Welcomed};
+pub use endpoint::{
+    Dialer, Endpoint, LINK_ALPN, Options, Protocol, Unwelcomed, Welcomed, alpn_unserved,
+    closed_with,
+};
 /// The iroh this crate is built on, so its callers name the same types.
 pub use iroh;
 pub use iroh::{EndpointAddr, EndpointId, RelayUrl, SecretKey};

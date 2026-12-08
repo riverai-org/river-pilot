@@ -453,14 +453,36 @@ impl Store {
         if plan["state"] == "completed" {
             bail!("Reopen this completed plan before building it");
         }
+        let empty = json!([]);
+        let todos = plan.get("todos").unwrap_or(&empty);
         Ok(format!(
-            "Implement this reviewed plan. Keep its task statuses current with update_plan (plan ID {id}, reviewed revision {revision}). Read the latest revision before each update. Do not create a replacement plan.\n\n# {}\n\n{}\n\n{}\n\nTasks:\n{}",
+            "Implement this reviewed plan. Keep its task statuses current with update_plan (plan ID {id}, reviewed revision {revision}). Read the latest revision before each update. Do not create a replacement plan.\n\n# {}\n\n{}\n\n{}\n\nTasks:\n\n{}",
             required(&plan, "title")?,
             required(&plan, "summary")?,
             required(&plan, "text")?,
-            serde_json::to_string_pretty(&plan.get("todos").cloned().unwrap_or_else(|| json!([])))?,
+            fenced_json(todos)?,
         ))
     }
+}
+
+fn longest_backtick_run(text: &str) -> usize {
+    let mut longest = 0;
+    let mut run = 0;
+    for byte in text.bytes() {
+        if byte == b'`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    longest
+}
+
+fn fenced_json(value: &Value) -> Result<String> {
+    let body = serde_json::to_string_pretty(value)?;
+    let fence = "`".repeat(longest_backtick_run(&body).max(2) + 1);
+    Ok(format!("{fence}json\n{body}\n{fence}"))
 }
 
 fn validate_tasks(tasks: &[PlanTask]) -> Result<()> {

@@ -6,7 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { Actions, DaemonCapabilities, Files } from '../src/hooks';
-import { NeedsYou, threadNeeds } from '../src/NeedsYou';
+import { NeedsYou, delegateNeedCounts, threadNeeds } from '../src/NeedsYou';
 import {
   declaredNeedId,
   latestHumanItem,
@@ -332,6 +332,36 @@ it('shows global needs only to delegates, and owned/subtree/via needs elsewhere'
       { ...owner, parent: 'grandchild' },
     ]),
   ).toEqual([needs[0], needs[1], needs[3]]);
+});
+
+it("counts on each host's delegate the open needs that host owns, and on every delegate those no delegate's host owns", () => {
+  const threads = [
+    { ...thread('mac-chief'), delegate: true },
+    { ...thread('eda-chief'), host: 'eda', delegate: true },
+    { ...thread('vm-worker'), host: 'vm' },
+    { ...thread('old-chief'), host: 'old', delegate: true, placement: 'retired' as const },
+  ];
+  const needs = [
+    { ...need('decision'), id: 'mac', ownerHost: 'mac' },
+    { ...need('decision', 'mac-chief'), id: 'mac-thread' },
+    { ...need('decision', 'eda-chief'), id: 'eda-thread' },
+    { ...need('decision'), id: 'eda', ownerHost: 'eda' },
+    { ...need('pr_approval'), id: 'eda-pr', ownerHost: 'eda' },
+    { ...need('decision'), id: 'eda-dismissed', ownerHost: 'eda', dismissed: true },
+    { ...need('pr_blocked'), id: 'eda-ci', ownerHost: 'eda' },
+    { ...need('decision', 'vm-worker'), id: 'vm-thread' },
+    { ...need('decision'), id: 'old', ownerHost: 'old' },
+    { ...need('decision', 'unknown-thread'), id: 'nowhere' },
+  ];
+  const count = delegateNeedCounts(needs, threads, 'mac');
+  // Every delegate also counts vm-thread, old and nowhere: no live delegate's host owns them.
+  expect([undefined, 'mac', 'eda', 'vm'].map(count)).toEqual([
+    { here: 2, all: 5 },
+    { here: 2, all: 5 },
+    { here: 3, all: 6 },
+    { here: 0, all: 3 },
+  ]);
+  expect(delegateNeedCounts([], threads, 'mac')('eda')).toEqual({ here: 0, all: 0 });
 });
 
 it('keeps blocked and pending PR needs in owning, subtree and via views but not the global delegate view', () => {

@@ -1,7 +1,7 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
-import { installContextMenuGuard } from './ContentContextMenu';
+import { installContextMenuGuard } from './contextMenuGuard';
 import { keepEscapeInApp } from './hooks';
 import { trackInputModality } from './inputModality';
 import { startPerfProbe } from './perfProbe';

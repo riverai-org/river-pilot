@@ -81,6 +81,9 @@ pub struct Session {
     #[cfg(test)]
     path_tx: watch::Sender<Option<river_pilot_net::PathKind>>,
     cancel: Cancel,
+    /// Stops reading new frames from the network while letting `recv()` drain
+    /// frames already accepted into `inbox`.
+    sealed: Cancel,
 }
 
 /// What `recv()` reads: the reader's events, and the session's path, which
@@ -115,6 +118,7 @@ impl Session {
         // missed.
         let path_events = connection.path_events();
         let (path_tx, path) = watch::channel(paths::current(&connection));
+        let sealed = Cancel::default();
         let session = Arc::new(Self {
             connection: connection.clone(),
             send: tokio::sync::Mutex::new(send),
@@ -134,6 +138,7 @@ impl Session {
             #[cfg(test)]
             path_tx: path_tx.clone(),
             cancel: cancel.clone(),
+            sealed: sealed.clone(),
         });
         let runtime = inner.runtime.clone();
         runtime.spawn(read(
@@ -143,6 +148,7 @@ impl Session {
             room,
             pings,
             cancel.clone(),
+            sealed,
             inner.frame_limit,
             over,
         ));
@@ -220,7 +226,7 @@ impl Session {
                         }
                     }
                 },
-                changed = path.changed(), if *path_open => match changed {
+                changed = path.changed(), if *path_open && !self.sealed.is_cancelled() => match changed {
                     Ok(()) => {
                         let now = PathInfo::of(path.borrow_and_update().as_ref());
                         return Ok(SessionEvent::PathChanged { path: now });
@@ -321,13 +327,26 @@ impl Session {
     /// reads nothing, so frames the app has not taken stay for `recv()`.
     /// The app asks before it swaps onto a session that waited unread.
     pub fn is_closed(&self) -> bool {
-        self.cancel.is_cancelled() || self.connection.close_reason().is_some()
+        self.cancel.is_cancelled()
+            || self.sealed.is_cancelled()
+            || self.connection.close_reason().is_some()
+    }
+
+    /// Seals the session so no new frames are read from the network while
+    /// letting `recv()` drain frames already accepted into the inbox.
+    /// Never blocks.
+    pub fn seal(&self) {
+        if self.sealed.cancel() {
+            self.connection.close(0u32.into(), b"done");
+        }
     }
 
     /// Ends the session and closes its connection. Never blocks; nothing
     /// more happens once it returns.
     pub fn shutdown(&self) {
-        if self.cancel.cancel() {
+        let sealed = self.sealed.cancel();
+        let cancelled = self.cancel.cancel();
+        if sealed || cancelled {
             self.connection.close(0u32.into(), b"done");
         }
     }
@@ -466,24 +485,47 @@ async fn read(
     room: Arc<Room>,
     pings: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
     cancel: Cancel,
+    sealed: Cancel,
     limit: usize,
     over: Arc<Mutex<Option<PhoneError>>>,
 ) {
     loop {
+        if sealed.is_cancelled() {
+            pings.lock().clear();
+            let _ = events.send(Err(PhoneError::Cancelled));
+            return;
+        }
         let frame = tokio::select! {
+            biased;
             () = cancel.cancelled() => return,
+            () = sealed.cancelled() => {
+                pings.lock().clear();
+                let _ = events.send(Err(PhoneError::Cancelled));
+                return;
+            }
             frame = read_frame(&mut recv, limit) => frame,
         };
         let frame = match frame {
             Ok(Some(frame)) => frame,
             Ok(None) => {
+                if sealed.is_cancelled() {
+                    pings.lock().clear();
+                    let _ = events.send(Err(PhoneError::Cancelled));
+                    return;
+                }
                 // The computer finished its stream: it sends nothing more,
                 // and closes the connection once this phone has it all,
                 // saying why (a restart, say). That close, not the stream's
                 // end, is how the session ends; the connection itself, or
                 // this session's own end, bounds the wait.
                 let closed = tokio::select! {
+                    biased;
                     () = cancel.cancelled() => return,
+                    () = sealed.cancelled() => {
+                        pings.lock().clear();
+                        let _ = events.send(Err(PhoneError::Cancelled));
+                        return;
+                    }
                     closed = connection.closed() => closed,
                 };
                 let why = end_of(cancel.is_cancelled(), None, Some(&closed));
@@ -493,6 +535,11 @@ async fn read(
                 return;
             }
             Err(_) => {
+                if sealed.is_cancelled() {
+                    pings.lock().clear();
+                    let _ = events.send(Err(PhoneError::Cancelled));
+                    return;
+                }
                 let why =
                     reading_ended_into(&connection, frame.as_ref().err(), Some(&over), &|closed| {
                         end_of(cancel.is_cancelled(), None, Some(closed))

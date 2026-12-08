@@ -1,6 +1,9 @@
-import { Fragment, type ReactNode, useEffect, useMemo, useState } from 'react';
+import { Fragment, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { listen } from '@tauri-apps/api/event';
 import { backend as callBackend, workflow } from './api';
+import { ContextMenu } from './ContextMenu';
+import { useDismiss } from './hooks';
 import { isLinkError } from './linkError';
 import { dismissNotice, useNotice } from './report';
 import type { AttachState } from './HostChip';
@@ -174,19 +177,24 @@ export function backendFor(config: Config, model: string, route?: ModelRoute) {
     /* not a URL; show it as typed */
   }
   const credential = route?.auth ?? provider?.credential ?? '';
-  // One sign-in's providers read as one: the group's name, its lead's.
+  // One sign-in's providers read as one: the group's name, its lead's. A
+  // provider left unnamed reads as its host.
   const lead = groupLead(config.providers, route?.provider ?? provider?.id ?? '');
-  const name = lead
-    ? lead.name || lead.id
-    : (route?.groupName ?? route?.providerName ?? provider?.name ?? provider?.id ?? '');
+  const name = lead ? lead.name : (route?.groupName ?? route?.providerName ?? '');
   return {
     known: !!route || !!provider,
     api: route?.api ?? (provider ? (API_NAMES[provider.api] ?? provider.api) : ''),
+    name,
     host,
+    baseUrl,
     auth: credential.startsWith('token') ? 'token' : credential,
-    label: name && host ? `${name} · ${host}` : name || host,
+    // The bar names the provider alone; where it sends requests is in the
+    // tooltip and the widget's popover.
+    label: name || host,
   };
 }
+
+export type Backend = ReturnType<typeof backendFor>;
 
 /** The model backend's dot, by its `status-dot` class: the route's state in words, as colour is not enough. */
 const ROUTE_STATES = {
@@ -195,6 +203,159 @@ const ROUTE_STATES = {
   connected: 'Route resolved',
   idle: 'Not set up',
 } as const;
+
+type RouteState = keyof typeof ROUTE_STATES;
+
+/**
+ * The status bar's `backend` widget: the provider's name alone, with where
+ * its requests go in the tooltip and in a popover a click opens. That popover
+ * says which host routes the model before offering this computer's providers,
+ * as a linked host's providers are its own. With no provider set up, a click
+ * opens the providers at once.
+ */
+function ModelBackendWidget({
+  backend,
+  routeState,
+  error,
+  model,
+  linkedHost,
+  openEndpoints,
+}: {
+  backend: Backend;
+  routeState: RouteState;
+  error?: string;
+  /** The model the route resolved to, else the thread's. */
+  model: string;
+  /** The name of the linked host that routes the model, for a thread there. */
+  linkedHost?: string;
+  openEndpoints(): void;
+}) {
+  const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  const popover = useRef<HTMLDivElement>(null);
+  const inside = useMemo(() => [button, popover], []);
+  const refocus = useRef(false);
+  const idle = routeState === 'idle';
+  // A route that goes away (no provider set up) takes its popover with it,
+  // so the next click opens the providers.
+  const [wasIdle, setWasIdle] = useState(idle);
+  if (wasIdle !== idle) {
+    setWasIdle(idle);
+    if (idle && anchor) setAnchor(null);
+  }
+  const open = !!anchor && !idle;
+  const close = useCallback(() => {
+    refocus.current = !!popover.current?.contains(document.activeElement);
+    setAnchor(null);
+  }, []);
+  useDismiss(open, inside, close);
+  useEffect(() => {
+    if (!open) return;
+    popover.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+    // Focus starts in the popover; `close` says where it went if it left.
+    refocus.current = true;
+    const chip = button.current;
+    return () => {
+      const active = document.activeElement;
+      if (refocus.current && (!active || active === document.body)) chip?.focus();
+    };
+  }, [open]);
+
+  // A failed or pending route says so; a resolved one names its provider.
+  const label =
+    routeState === 'failed' || routeState === 'connecting'
+      ? ROUTE_STATES[routeState]
+      : backend.label;
+  const where = [backend.name, `${backend.api} API → ${backend.host}`, backend.auth]
+    .filter(Boolean)
+    .join(' · ');
+  const title =
+    error ||
+    (routeState === 'connecting'
+      ? 'Resolving the model route'
+      : backend.known
+        ? `${where}. Click for details.`
+        : 'Click to set up providers.');
+  const details: [string, string, boolean?][] = [
+    ['Endpoint', backend.baseUrl || backend.host, true],
+    ['API', backend.api],
+    ['Model', model],
+    ['Auth', backend.auth],
+    ['Host', linkedHost ?? ''],
+  ];
+  return (
+    <>
+      <button
+        ref={button}
+        className="backend"
+        title={title}
+        aria-label="Model backend"
+        aria-haspopup={idle ? undefined : 'menu'}
+        aria-expanded={idle ? undefined : open}
+        onClick={(event) => {
+          if (open) close();
+          else if (idle) openEndpoints();
+          else setAnchor(event.currentTarget.getBoundingClientRect());
+        }}
+      >
+        <span
+          className={`status-dot ${routeState}`}
+          role="img"
+          aria-label={ROUTE_STATES[routeState]}
+          title={ROUTE_STATES[routeState]}
+        />
+        <span className="backend-label">{label}</span>
+      </button>
+      {open &&
+        anchor &&
+        createPortal(
+          <ContextMenu
+            ref={popover}
+            x={anchor.right}
+            y={anchor.top - 6}
+            end
+            className="backend-menu"
+            label="Model backend"
+          >
+            <div className="backend-popover-body">
+              <div className="backend-popover-head">
+                <span className={`status-dot ${routeState}`} aria-hidden="true" />
+                <strong>{backend.label || ROUTE_STATES[routeState]}</strong>
+                {backend.label && (
+                  <span className="backend-popover-sub">{ROUTE_STATES[routeState]}</span>
+                )}
+              </div>
+              {error && <p className="backend-popover-error">{error}</p>}
+              <dl className="backend-popover-details">
+                {details.map(([term, value, code]) =>
+                  value ? (
+                    <Fragment key={term}>
+                      <dt>{term}</dt>
+                      <dd>{code ? <code className="backend-popover-url">{value}</code> : value}</dd>
+                    </Fragment>
+                  ) : null,
+                )}
+              </dl>
+            </div>
+            <div className="host-chip-footer backend-popover-footer">
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  close();
+                  openEndpoints();
+                }}
+              >
+                {/* The linked host's providers are its own; Settings holds this computer's. */}
+                {linkedHost ? 'Manage this computer’s providers…' : 'Manage providers…'}
+              </button>
+            </div>
+          </ContextMenu>,
+          document.body,
+        )}
+    </>
+  );
+}
 
 /**
  * The route of a model named without its provider, which only the host can
@@ -479,43 +640,22 @@ export function StatusBar({
         );
         // Only a model named without its provider has a route to resolve; a
         // reference shows its provider at once.
-        const routePending = resolution.pending;
-        const routeState: keyof typeof ROUTE_STATES = resolution.error
+        const routeState: RouteState = resolution.error
           ? 'failed'
-          : routePending
+          : resolution.pending
             ? 'connecting'
             : backend.known
               ? 'connected'
               : 'idle';
-        // A failed or pending route says so; a resolved one names where it goes.
-        const routeLabel =
-          routeState === 'failed' || routeState === 'connecting'
-            ? ROUTE_STATES[routeState]
-            : backend.label;
         return (
-          <button
-            className="backend"
-            title={
-              resolution.error ||
-              (routePending
-                ? 'Resolving the model route'
-                : backend.known
-                  ? `${backend.api} API → ${backend.host} · ${backend.auth}. Click to change providers.`
-                  : 'Click to set up providers.')
-            }
-            aria-label="Model backend"
-            onClick={() => {
-              openEndpoints();
-            }}
-          >
-            <span
-              className={`status-dot ${routeState}`}
-              role="img"
-              aria-label={ROUTE_STATES[routeState]}
-              title={ROUTE_STATES[routeState]}
-            />
-            <span className="backend-label">{routeLabel}</span>
-          </button>
+          <ModelBackendWidget
+            backend={backend}
+            routeState={routeState}
+            error={resolution.error}
+            model={resolution.route?.model || model}
+            linkedHost={modelHost ? link?.name : undefined}
+            openEndpoints={openEndpoints}
+          />
         );
       }
       case 'usage_limits':

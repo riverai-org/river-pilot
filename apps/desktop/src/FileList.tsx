@@ -2,6 +2,7 @@ import { Fzf, extendedMatch } from 'fzf';
 import {
   Fragment,
   useEffect,
+  useEffectEvent,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
@@ -34,6 +35,11 @@ export interface FileListProps<T> {
   rowKey(row: T): string;
   rowLabel(row: T): string;
   searchText(row: T): string;
+  /** Optional pre-lowercased long-form body text (`undefined` while still unloaded)
+   * matched by exact case-insensitive tokens (avoiding fuzzy subsequence false positives). */
+  bodySearchLower?(row: T): string | undefined;
+  /** Notified whenever the trimmed search query changes. */
+  onQueryChange?(query: string): void;
   open(row: T, orderedRows: readonly T[], options?: { newTab?: boolean }): void;
   toolbar?: ReactNode;
   summary?(matches: T[]): ReactNode;
@@ -174,6 +180,10 @@ export function FileList<T>(p: FileListProps<T>) {
   const picker = useRef<HTMLDivElement>(null);
   useDismiss(choosing, picker, () => setChoosing(false));
   const term = query.trim();
+  const notifyQueryChange = useEffectEvent((next: string) => p.onQueryChange?.(next));
+  useEffect(() => {
+    notifyQueryChange(term);
+  }, [term]);
   const matches = [...p.rows].sort((a, b) => {
     const x = column.value(a);
     const y = column.value(b);
@@ -186,19 +196,128 @@ export function FileList<T>(p: FileListProps<T>) {
         : collate.compare(String(x), String(y)))
     );
   });
-  const ranked = term
-    ? new Fzf(
-        matches.map((row) => ({ row, text: p.searchText(row) })),
-        {
-          selector: (entry) => entry.text,
+  const ranked = (() => {
+    if (!term) return matches;
+    const metaHits = new Fzf(
+      matches.map((row) => ({ row, text: p.searchText(row) })),
+      {
+        selector: (entry) => entry.text,
+        match: extendedMatch,
+        casing: 'case-insensitive',
+        sort: byScore,
+      },
+    )
+      .find(term)
+      .map(({ item }) => item.row);
+    if (!p.bodySearchLower) return metaHits;
+    type TermBranch = {
+      negated: boolean;
+      prefix: boolean;
+      suffix: boolean;
+      token: string;
+      rawPositive: string;
+    };
+    const groups: TermBranch[][] = [];
+    let expectOr = false;
+    for (const raw of term.toLowerCase().split(/\s+/)) {
+      if (!raw) continue;
+      if (raw === '|') {
+        if (groups.length > 0) expectOr = true;
+        continue;
+      }
+      const negated = raw.startsWith('!');
+      let body = negated ? raw.slice(1) : raw;
+      const rawPositive = body;
+      if (body.startsWith("'")) body = body.slice(1);
+      const prefix = body.startsWith('^');
+      if (prefix) body = body.slice(1);
+      const suffix = body.endsWith('$');
+      if (suffix) body = body.slice(0, -1);
+      if (!body) continue;
+      const branch: TermBranch = { negated, prefix, suffix, token: body, rawPositive };
+      if (expectOr && groups.length > 0) {
+        groups[groups.length - 1].push(branch);
+        expectOr = false;
+      } else {
+        groups.push([branch]);
+      }
+    }
+    const matchesExact = (text: string, { prefix, suffix, token }: TermBranch): boolean =>
+      prefix && suffix
+        ? text === token
+        : prefix
+          ? text.startsWith(token)
+          : suffix
+            ? text.endsWith(token)
+            : text.includes(token);
+    const hasNegation = groups.some((group) => group.some((branch) => branch.negated));
+    const groupMatchesExact = (
+      group: readonly TermBranch[],
+      metaLower: string,
+      bodyLower: string | undefined,
+    ) =>
+      group.some((branch) =>
+        branch.negated
+          ? bodyLower !== undefined &&
+            !matchesExact(metaLower, branch) &&
+            !matchesExact(bodyLower, branch)
+          : matchesExact(metaLower, branch) ||
+            (bodyLower !== undefined && matchesExact(bodyLower, branch)),
+      );
+    const metaHitSet = new Set(metaHits);
+    const branchMatchesForMetaHit = (
+      branch: TermBranch,
+      metaLower: string,
+      bodyLower: string | undefined,
+    ): boolean => {
+      if (branch.negated) {
+        // Fail closed while the body is unloaded so excluded briefs cannot slip in before loading finishes.
+        return (
+          bodyLower !== undefined &&
+          !matchesExact(metaLower, branch) &&
+          !matchesExact(bodyLower, branch)
+        );
+      }
+      if (
+        matchesExact(metaLower, branch) ||
+        (bodyLower !== undefined && matchesExact(bodyLower, branch))
+      )
+        return true;
+      // Preserve fuzzy metadata matches for positive branches inside OR groups.
+      return (
+        new Fzf([metaLower], {
           match: extendedMatch,
           casing: 'case-insensitive',
-          sort: byScore,
-        },
-      )
-        .find(term)
-        .map(({ item }) => item.row)
-    : matches;
+          sort: false,
+        }).find(branch.rawPositive).length > 0
+      );
+    };
+    const filteredMetaHits = hasNegation
+      ? metaHits.filter((row) => {
+          const metaLower = p.searchText(row).toLowerCase();
+          const bodyLower = p.bodySearchLower!(row);
+          return groups.every((group) =>
+            group.some((branch) => branchMatchesForMetaHit(branch, metaLower, bodyLower)),
+          );
+        })
+      : metaHits;
+    const matched = new Set(filteredMetaHits);
+    const bodyHits: T[] = [];
+    if (groups.length > 0) {
+      for (const row of matches) {
+        if (matched.has(row) || (hasNegation && metaHitSet.has(row))) continue;
+        const bodyLower = p.bodySearchLower(row);
+        if (bodyLower === undefined) continue;
+        const metaLower = p.searchText(row).toLowerCase();
+        if (groups.every((group) => groupMatchesExact(group, metaLower, bodyLower))) {
+          matched.add(row);
+          bodyHits.push(row);
+        }
+      }
+    }
+    if (byScore) return [...filteredMetaHits, ...bodyHits];
+    return matches.filter((row) => matched.has(row));
+  })();
   const groups = new Map<string, T[]>([['', []]]);
   for (const row of ranked) {
     const group = p.section?.(row) ?? '';

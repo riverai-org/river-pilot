@@ -139,6 +139,10 @@ const DROPPED_CLASSES = new Set([
   'mermaid-diagram',
   'image-preview',
   'notification-needs',
+  'peer-reply-header',
+  'open-reader-button',
+  'document-outline',
+  'reader-header',
 ]);
 
 const CHROME_OR_SPECIAL_SELECTOR = [
@@ -153,6 +157,9 @@ const CHROME_OR_SPECIAL_SELECTOR = [
   '[aria-hidden="true"]',
   '[data-find-skip]',
   '.task-mark',
+  '.plan-tasks',
+  '.plan-task-heading',
+  '.plan-task',
   ...[...DROPPED_CLASSES].map((name) => `.${name}`),
 ].join(',');
 
@@ -677,6 +684,71 @@ function cloneRangePreservingMath(
   return raw;
 }
 
+function planTaskHeadingText(el: Element): string {
+  const parts = [...el.children].map((child) => (child.textContent ?? '').trim()).filter(Boolean);
+  return parts.length ? parts.join(' ') : (el.textContent ?? '').trim();
+}
+
+function planTaskParts(el: Element): {
+  status: 'pending' | 'in_progress' | 'completed' | 'cancelled';
+  content: string;
+} {
+  const status = el.classList.contains('completed')
+    ? 'completed'
+    : el.classList.contains('in_progress')
+      ? 'in_progress'
+      : el.classList.contains('cancelled')
+        ? 'cancelled'
+        : 'pending';
+  const label = el.querySelector(':scope > span');
+  const content = (label ? label.textContent : el.textContent) ?? '';
+  return { status, content: content.trim() };
+}
+
+function planTaskItemNode(el: Element, doc: Document): HTMLLIElement | null {
+  const { status, content } = planTaskParts(el);
+  if (!content) return null;
+  const li = doc.createElement('li');
+  li.append(doc.createTextNode(status === 'completed' ? '☑ ' : '☐ '));
+  if (status === 'completed' || status === 'cancelled') {
+    const del = doc.createElement('del');
+    del.append(doc.createTextNode(content));
+    li.append(del);
+    if (status === 'cancelled') li.append(doc.createTextNode(' (cancelled)'));
+  } else {
+    li.append(doc.createTextNode(content));
+    if (status === 'in_progress') li.append(doc.createTextNode(' (In progress)'));
+  }
+  return li;
+}
+
+function sanitizePlanTasks(el: Element, doc: Document): Node[] {
+  const out: Node[] = [];
+  let list: HTMLUListElement | undefined;
+  for (const child of [...el.children]) {
+    if (child.classList.contains('plan-task-heading')) {
+      list = undefined;
+      const heading = planTaskHeadingText(child);
+      if (heading) {
+        const h3 = doc.createElement('h3');
+        h3.append(doc.createTextNode(heading));
+        out.push(h3);
+      }
+      continue;
+    }
+    if (child.classList.contains('plan-task')) {
+      const li = planTaskItemNode(child, doc);
+      if (!li) continue;
+      if (!list) {
+        list = doc.createElement('ul');
+        out.push(list);
+      }
+      list.append(li);
+    }
+  }
+  return out;
+}
+
 function sanitizeChildren(parent: Node, doc: Document): Node[] {
   const out: Node[] = [];
   for (const child of [...parent.childNodes]) {
@@ -702,6 +774,23 @@ function sanitizeNode(node: Node, doc: Document): Node[] {
   if (isStrippedElement(el)) return [];
 
   const tag = el.tagName.toLowerCase();
+  if (tag === 'div' && el.classList.contains('plan-tasks')) {
+    return sanitizePlanTasks(el, doc);
+  }
+  if (el.classList.contains('plan-task-heading')) {
+    const heading = planTaskHeadingText(el);
+    if (!heading) return [];
+    const h3 = doc.createElement('h3');
+    h3.append(doc.createTextNode(heading));
+    return [h3];
+  }
+  if (el.classList.contains('plan-task')) {
+    const li = planTaskItemNode(el, doc);
+    if (!li) return [];
+    const ul = doc.createElement('ul');
+    ul.append(li);
+    return [ul];
+  }
   if (isMathElement(el)) {
     return sanitizeMathElement(el, doc);
   }
@@ -1229,6 +1318,37 @@ function fragmentToPlainText(fragment: DocumentFragment): string {
       return;
     }
     const tag = el.tagName.toLowerCase();
+    if (tag === 'div' && el.classList.contains('plan-tasks')) {
+      pushSeparator(2);
+      for (const child of el.childNodes) walk(child);
+      pushSeparator(2);
+      return;
+    }
+    if (el.classList.contains('plan-task-heading')) {
+      const heading = planTaskHeadingText(el);
+      if (heading) {
+        pushSeparator(2);
+        pushPlain(heading);
+        pushSeparator(1);
+      }
+      return;
+    }
+    if (el.classList.contains('plan-task')) {
+      const { status, content } = planTaskParts(el);
+      if (content) {
+        pushSeparator(1);
+        const mark = status === 'completed' ? '☑ ' : '☐ ';
+        const suffix =
+          status === 'in_progress'
+            ? ' (In progress)'
+            : status === 'cancelled'
+              ? ' (cancelled)'
+              : '';
+        pushPlain(`${mark}${content}${suffix}`);
+        pushSeparator(1);
+      }
+      return;
+    }
     if (tag === 'details') {
       const children = visibleChildNodes(el);
       if (!children.length) return;
@@ -1369,7 +1489,7 @@ export function selectionClipboard(container: HTMLElement): RichClipboardData | 
     hasBoundaryMath ||
     raw.querySelector(CHROME_OR_SPECIAL_SELECTOR) !== null ||
     within.closest(
-      'math, .markdown-math, .markdown-math-block, .task-mark, details:not([open]), [hidden]',
+      'math, .markdown-math, .markdown-math-block, .task-mark, .plan-tasks, .plan-task-heading, .plan-task, details:not([open]), [hidden]',
     ) !== null;
   const plain = needsCleanPlain ? fragmentToPlainText(raw) : selection.toString();
 

@@ -1,6 +1,7 @@
 import type { FilePreview } from './fileBuffer';
 import type { FileLocation } from './fileReference';
 import { fileHost } from './hosts';
+import { hasReaderDocument } from './readerStore';
 import type { Artifact, Thread } from './types';
 
 export const OPEN_WORKSPACE_VIEW = 'river-pilot-open-workspace-view';
@@ -159,9 +160,10 @@ export const WORKSPACE_TAB_KINDS = [
   'external',
   'image',
   'file',
+  'reader',
 ] as const;
 
-export type WorkspaceTab =
+type WorkspaceTabBody =
   | {
       id: string;
       kind:
@@ -216,7 +218,21 @@ export type WorkspaceTab =
       location?: { line: number; column: number; request: number };
       /** Another host where the same path also exists (e.g. `~/.gitconfig` on VM and Mac). */
       alternateHost?: AlternateHost;
+    }
+  | {
+      id: string;
+      kind: 'reader';
+      threadId: string;
+      itemId: string;
+      title: string;
+      recipientId?: string;
+      at?: string;
     };
+
+export type WorkspaceTab = WorkspaceTabBody & {
+  /** Pinned tabs stay grouped at the left of the strip and are protected from bulk or accidental close. */
+  pinned?: boolean;
+};
 
 // Every kind is listed, and nothing else: either way, one of these is not `true`.
 const everyKindListed: Exclude<
@@ -236,7 +252,7 @@ void onlyKindsListed;
 
 /** Tabs that hold a document, as opposed to one of the pane's built-in views. */
 export function isDocumentTab(tab: WorkspaceTab): boolean {
-  return ['plan', 'new-plan', 'external', 'image', 'file', 'browser'].includes(tab.kind);
+  return ['plan', 'new-plan', 'external', 'image', 'file', 'browser', 'reader'].includes(tab.kind);
 }
 
 /** Whether `p` is a Windows absolute filesystem path (`C:\...`, `C:/...`, or UNC `\\...` / `//server/share`). */
@@ -326,20 +342,154 @@ export function retiredTab(tab: WorkspaceTab): boolean {
   return (tab.kind as string) === 'prs';
 }
 
+/** Stably orders pinned tabs ahead of unpinned tabs while preserving order within each group. */
+function normalizePinOrder(tabs: readonly WorkspaceTab[]): WorkspaceTab[] {
+  const pinned: WorkspaceTab[] = [];
+  const unpinned: WorkspaceTab[] = [];
+  for (const tab of tabs) {
+    if (tab.pinned) pinned.push(tab);
+    else unpinned.push(tab);
+  }
+  return [...pinned, ...unpinned];
+}
+
+function unpinnedCopy(tab: WorkspaceTab): WorkspaceTab {
+  if (!tab.pinned) return tab;
+  const copy: WorkspaceTab = { ...tab };
+  delete copy.pinned;
+  return copy;
+}
+
+/** Whether a saved tab can still be reopened after reload. */
+export function restorableTab(tab: WorkspaceTab): boolean {
+  return (
+    savedTabNamesHost(tab) &&
+    !retiredTab(tab) &&
+    (tab.kind !== 'reader' || hasReaderDocument(tab.threadId, tab.itemId))
+  );
+}
+
+/** Strips ephemeral in-memory `reader` tabs before writing workspace state to `localStorage`. */
+export function persistableWorkspace(state: WorkspaceState): WorkspaceState {
+  if (!state.tabs.some((tab) => tab.kind === 'reader')) return state;
+  const tabs = state.tabs.filter((tab) => tab.kind !== 'reader');
+  const active =
+    state.active === '' || tabs.some((tab) => tab.id === state.active)
+      ? state.active
+      : (tabs.at(-1)?.id ?? '');
+  return { ...state, tabs, active };
+}
+
+type ReaderTab = Extract<WorkspaceTab, { kind: 'reader' }>;
+
+const sessionReaders = new Map<string, { tabs: ReaderTab[]; active?: string }>();
+
+/**
+ * Remembers ephemeral in-memory `reader` tabs for a thread so switching away and back
+ * restores them without writing `'reader'` tabs into `localStorage`.
+ */
+export function rememberWorkspace(threadKey: string, state: WorkspaceState): void {
+  const readerTabs = state.tabs.filter((tab): tab is ReaderTab => tab.kind === 'reader');
+  if (readerTabs.length === 0) {
+    sessionReaders.delete(threadKey);
+    return;
+  }
+  const active = readerTabs.some((tab) => tab.id === state.active) ? state.active : undefined;
+  sessionReaders.set(threadKey, { tabs: readerTabs, active });
+}
+
+/** Clears the in-memory reader tab overlay (used by tests to simulate a cold restart). */
+export function clearSessionWorkspaces(): void {
+  sessionReaders.clear();
+}
+
+/** Loads a thread's workspace from `localStorage`, merging any live in-memory `reader` tabs for this session. */
+export function loadWorkspace(threadKey: string, saved: string | null): WorkspaceState {
+  const base = savedWorkspace(saved);
+  if (saved === null) return base;
+  const overlay = sessionReaders.get(threadKey);
+  if (!overlay) return base;
+  const liveReaders = overlay.tabs.filter(
+    (tab) => restorableTab(tab) && !base.tabs.some((existing) => existing.id === tab.id),
+  );
+  if (liveReaders.length === 0) return base;
+  const tabs = normalizePinOrder([...base.tabs, ...liveReaders]);
+  const active =
+    overlay.active && liveReaders.some((tab) => tab.id === overlay.active)
+      ? overlay.active
+      : base.active;
+  return { ...base, tabs, active };
+}
+
 /**
  * A workspace saved by this app, with any file tab from before hosts
  * dropped: such a tab names no host, so there is no machine to open it on.
- * A retired PRs tab is dropped too.
+ * A retired PRs tab or unloaded ephemeral Reader tab is dropped too.
  */
 export function savedWorkspace(saved: string | null): WorkspaceState {
   if (!saved) return emptyWorkspace;
   const parsed = JSON.parse(saved) as WorkspaceState;
-  const tabs = parsed.tabs.filter((tab) => savedTabNamesHost(tab) && !retiredTab(tab));
+  const tabs = normalizePinOrder(parsed.tabs.filter(restorableTab));
   return {
     ...parsed,
     tabs,
     active: tabs.some((tab) => tab.id === parsed.active) ? parsed.active : '',
   };
+}
+
+export const RECENTLY_CLOSED_LIMIT = 20;
+
+/**
+ * Restores a thread's saved recently-closed tab list, dropping tabs from before
+ * hosts or retired views and ensuring none carry stale `pinned` flags.
+ */
+export function savedClosedTabs(saved: string | null): WorkspaceTab[] {
+  if (!saved) return [];
+  try {
+    const parsed = JSON.parse(saved) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as WorkspaceTab[])
+      .filter((tab) => tab && typeof tab.id === 'string' && restorableTab(tab))
+      .map(unpinnedCopy)
+      .slice(0, RECENTLY_CLOSED_LIMIT);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Prepends `closed` tabs (newest first) onto `history`, deduplicating by tab id
+ * and stripping transient fields (`pinned`, `location`, `briefOrder`).
+ */
+export function recordClosedTabs(
+  history: readonly WorkspaceTab[],
+  closed: readonly WorkspaceTab[],
+  limit = RECENTLY_CLOSED_LIMIT,
+): WorkspaceTab[] {
+  if (closed.length === 0) return [...history];
+  const seen = new Set<string>();
+  const next: WorkspaceTab[] = [];
+  const push = (tab: WorkspaceTab) => {
+    if (seen.has(tab.id)) return;
+    seen.add(tab.id);
+    const copy = unpinnedCopy({ ...tab });
+    if ('location' in copy) delete copy.location;
+    if ('briefOrder' in copy) delete copy.briefOrder;
+    next.push(copy);
+  };
+  for (let i = closed.length - 1; i >= 0; i--) push(closed[i]);
+  for (const tab of history) push(tab);
+  return next.slice(0, limit);
+}
+
+/** Removes any tabs whose ids are in `openIds` from the recently-closed list. */
+export function pruneClosedTabs(
+  history: readonly WorkspaceTab[],
+  openIds: ReadonlySet<string>,
+): WorkspaceTab[] {
+  if (history.length === 0 || openIds.size === 0) return history as WorkspaceTab[];
+  const filtered = history.filter((tab) => !openIds.has(tab.id));
+  return filtered.length === history.length ? (history as WorkspaceTab[]) : filtered;
 }
 
 export function fileKey(cwd: string, path: string, host?: string): string {
@@ -356,23 +506,29 @@ export interface WorkspaceState {
 export const emptyWorkspace: WorkspaceState = { tabs: [], active: '', document: '' };
 
 export function openTab(state: WorkspaceState, tab: WorkspaceTab): WorkspaceState {
+  if (state.tabs.some((item) => item.id === tab.id)) {
+    return {
+      ...state,
+      tabs: state.tabs.map((item) => {
+        // A browser tab's page has moved on since any copy of the tab was taken, such as
+        // the one a history entry holds: the open tab's own address and title stand.
+        // A briefs tab replaces cleanly so returning to `{ id: 'briefs', kind: 'briefs' }`
+        // clears any in-place `briefId`. The strip owns pin state: preserve the open tab's
+        // current pin state in both directions so stale history snapshots cannot re-pin it.
+        if (item.id !== tab.id) return item;
+        if (item.kind === 'browser') return item;
+        const updated =
+          item.kind === 'briefs' || item.kind !== tab.kind ? { ...tab } : { ...item, ...tab };
+        if (item.pinned) updated.pinned = true;
+        else delete updated.pinned;
+        return updated;
+      }),
+      active: tab.id,
+    };
+  }
   return {
     ...state,
-    tabs: state.tabs.some((item) => item.id === tab.id)
-      ? state.tabs.map((item) =>
-          // A browser tab's page has moved on since any copy of the tab was taken, such as
-          // the one a history entry holds: the open tab's own address and title stand.
-          // A briefs tab replaces cleanly so returning to `{ id: 'briefs', kind: 'briefs' }`
-          // clears any in-place `briefId`.
-          item.id !== tab.id
-            ? item
-            : item.kind === 'browser'
-              ? item
-              : item.kind === 'briefs' || item.kind !== tab.kind
-                ? tab
-                : { ...item, ...tab },
-        )
-      : [...state.tabs, tab],
+    tabs: [...state.tabs, unpinnedCopy(tab)],
     active: tab.id,
   };
 }
@@ -382,14 +538,73 @@ export function browserTab(url = ''): Extract<WorkspaceTab, { kind: 'browser' }>
   return { id: `web-${crypto.randomUUID()}`, kind: 'browser', url };
 }
 
-/** Moves tab `id` to the place of tab `to`, shifting the tabs between them along. */
+/**
+ * Moves tab `id` to the place of tab `to`, shifting the tabs between them along.
+ * Pinned tabs reorder only among pinned tabs and unpinned tabs only among unpinned tabs.
+ */
 export function moveTab(state: WorkspaceState, id: string, to: string): WorkspaceState {
   const from = state.tabs.findIndex((tab) => tab.id === id);
   const target = state.tabs.findIndex((tab) => tab.id === to);
   if (from < 0 || target < 0 || from === target) return state;
+  if (Boolean(state.tabs[from].pinned) !== Boolean(state.tabs[target].pinned)) return state;
   const tabs = [...state.tabs];
   tabs.splice(target, 0, ...tabs.splice(from, 1));
   return { ...state, tabs };
+}
+
+/** Pins tab `id`, moving it to the end of the pinned group at the left of the strip. */
+export function pinTab(state: WorkspaceState, id: string): WorkspaceState {
+  const index = state.tabs.findIndex((tab) => tab.id === id);
+  if (index < 0 || state.tabs[index].pinned) return state;
+  const pinnedTab: WorkspaceTab = { ...state.tabs[index], pinned: true };
+  const rest = state.tabs.filter((tab) => tab.id !== id);
+  let insertAt = 0;
+  while (insertAt < rest.length && rest[insertAt].pinned) insertAt++;
+  return {
+    ...state,
+    tabs: [...rest.slice(0, insertAt), pinnedTab, ...rest.slice(insertAt)],
+  };
+}
+
+/** Unpins tab `id`, moving it to the first unpinned slot right after all pinned tabs. */
+export function unpinTab(state: WorkspaceState, id: string): WorkspaceState {
+  const index = state.tabs.findIndex((tab) => tab.id === id);
+  if (index < 0 || !state.tabs[index].pinned) return state;
+  const unpinned = unpinnedCopy(state.tabs[index]);
+  const rest = state.tabs.filter((tab) => tab.id !== id);
+  let insertAt = 0;
+  while (insertAt < rest.length && rest[insertAt].pinned) insertAt++;
+  return {
+    ...state,
+    tabs: [...rest.slice(0, insertAt), unpinned, ...rest.slice(insertAt)],
+  };
+}
+
+/**
+ * Replaces tab `id` in place with `next`, preserving its strip position and
+ * pinned state. If another tab already has `next.id`, closes `id` and focuses
+ * that existing tab instead so tab IDs stay unique. When `activate` is true,
+ * the replacement becomes active even if `id` was inactive.
+ */
+export function replaceTab(
+  state: WorkspaceState,
+  id: string,
+  next: WorkspaceTab,
+  options?: { activate?: boolean },
+): WorkspaceState {
+  const existing = state.tabs.find((tab) => tab.id === id);
+  if (!existing) return openTab(state, next);
+  if (next.id !== id && state.tabs.some((tab) => tab.id === next.id)) {
+    return openTab(closeTab(state, id), next);
+  }
+  const replacement: WorkspaceTab = existing.pinned
+    ? { ...next, pinned: true }
+    : unpinnedCopy(next);
+  return {
+    ...state,
+    tabs: state.tabs.map((tab) => (tab.id === id ? replacement : tab)),
+    active: options?.activate || state.active === id ? replacement.id : state.active,
+  };
 }
 
 /** The thread that owns a plan tab: the plan's own thread once the plan index lists it. */
@@ -407,5 +622,25 @@ export function closeTab(state: WorkspaceState, id: string): WorkspaceState {
     ...state,
     tabs,
     active: state.active === id ? (tabs[Math.min(index, tabs.length - 1)]?.id ?? '') : state.active,
+  };
+}
+
+/**
+ * Closes every unpinned tab other than `id` that matches `closable` (by default,
+ * all other unpinned tabs), keeping `id`, every pinned tab, and any non-closable
+ * tab (such as saved tabs whose view is currently turned off). Activates `id`.
+ */
+export function closeOtherTabs(
+  state: WorkspaceState,
+  id: string,
+  closable: (tab: WorkspaceTab) => boolean = () => true,
+): WorkspaceState {
+  if (!state.tabs.some((tab) => tab.id === id && closable(tab))) return state;
+  const tabs = state.tabs.filter((tab) => tab.id === id || tab.pinned || !closable(tab));
+  if (tabs.length === state.tabs.length && state.active === id) return state;
+  return {
+    ...state,
+    tabs,
+    active: id,
   };
 }

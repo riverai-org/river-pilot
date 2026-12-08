@@ -19,6 +19,7 @@ import {
 import { ChatFind, type ChatFindHandle } from './ChatFind';
 import { ChiefHint } from './ChiefHint';
 import { openEditorFind, visibleEditorIn } from './editorFind';
+import { visibleFrameIn } from './frameFind';
 import type { PanePlacement } from './workspacePane';
 import { createPortal, flushSync } from 'react-dom';
 import { NavigationContext } from './navigation';
@@ -30,9 +31,11 @@ import { listen } from '@tauri-apps/api/event';
 import { openFileDialog } from './fileDialog';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { Activity } from './Activity';
+import { DocumentReader } from './DocumentReader';
 import { PlanPane } from './PlanPane';
 import { ThreadChanges } from './ThreadChanges';
 import { Scratchpad, ThreadInstructions } from './ThreadInstructions';
+import { supportsRichHtmlPreview } from './briefHtml';
 import { BriefBar, findWarpCaptain, type BriefBarDocument } from './BriefBar';
 import { BriefList } from './BriefList';
 import { briefArchived, briefUnread, setBriefState, useBriefState } from './briefState';
@@ -63,11 +66,19 @@ import { act, type ThreadPatch, workflow } from './api';
 import { useWaitOwner } from './afterConfirmed';
 import { confirmedLatest } from './provisional';
 import { isMissingDocument } from './missingDocument';
+import { OPEN_READER_DOCUMENT, type ReaderDocument } from './readerStore';
 import { report } from './report';
 import {
   browserTab,
+  closeOtherTabs,
   closeTab,
   moveTab,
+  pinTab,
+  pruneClosedTabs,
+  recordClosedTabs,
+  replaceTab,
+  savedClosedTabs,
+  unpinTab,
   OPEN_WORKSPACE_VIEW,
   OPEN_WORKSPACE_DOCUMENT,
   OPEN_WORKSPACE_BROWSER,
@@ -84,16 +95,20 @@ import {
   isDocumentTab,
   isLocalAbsolutePath,
   isWindowsAbsolutePath,
+  loadWorkspace,
   localFilePath,
   openTab,
+  persistableWorkspace,
   planOwnerId,
-  savedWorkspace,
+  rememberWorkspace,
+  restorableTab,
   type WorkspaceState,
   type WorkspaceTab,
   workspacePath,
   tabMachine,
   linkFiles,
 } from './workspace';
+import { PIN_ICON, TabSearch, type TabSearchEntry } from './TabSearch';
 import {
   copyLinkPath,
   openLinkRemoteForge,
@@ -213,6 +228,11 @@ export const STRIP_HINT_WAIT = 10 * 60_000;
 /** The icon of a browser tab: a globe. */
 const WEB_ICON =
   'M10 3a7 7 0 1 0 0 14a7 7 0 1 0 0-14 M3 10h14 M10 3c2.6 2.4 2.6 11.6 0 14 M10 3c-2.6 2.4-2.6 11.6 0 14';
+/** Fallback icons for document tabs in Search tabs. */
+const FILE_ICON = 'M5 2h7l4 4v12H5z M12 2v4h4';
+const IMAGE_ICON = 'M3 4h14v12H3z M6 13l3-3 2 2 3-3 2 2 M7.5 8a1 1 0 1 0 0 .01';
+const PLAN_ICON = 'M7 4h10 M7 10h10 M7 16h10 M2 4l1 1 2-2 M2 10l1 1 2-2 M2 16l1 1 2-2';
+const BRIEF_ICON = 'M5 2h7l3 3v13H5z M8 8h4 M8 11h4 M8 14h2';
 
 /** Delay before showing the overlaid file-opening pill, so fast opens do not flicker. */
 const FILE_OPENING_DELAY_MS = 250;
@@ -407,8 +427,9 @@ export interface WorkspaceFindHandle {
 
 const WORKSPACE_SCROLLER_SELECTOR = [
   ':scope > .document-body:not(p):not(.html-file-preview)',
-  ':scope > .plan-pane .document-body:not(p):not(.plan-live)',
-  ':scope > .file-editor > .document-body:not(p):not(.code-editor-live):not(.html-file-preview)',
+  ':scope > .plan-pane .document-body:not(p):not(.plan-live):not(.html-file-preview)',
+  ':scope > .reader-pane .document-body:not(p)',
+  ':scope > .file-editor .document-body:not(p):not(.code-editor-live):not(.html-file-preview)',
   ':scope > .daily',
   ':scope > .memory',
   ':scope > .changes',
@@ -531,6 +552,7 @@ export function RecordPane({
     tab.kind === 'browser'
       ? pages
       : isDocumentTab(tab) || views.some((view) => view.kind === tab.kind);
+  const restorableFromNavigation = (tab: WorkspaceTab) => offered(tab) && restorableTab(tab);
   /**
    * `state` with an offered tab active, or none. A tab whose view is off stays saved, so turning
    * the view back on brings it back, but is never the one shown.
@@ -540,16 +562,24 @@ export function RecordPane({
       ? { ...state, active: '' }
       : state;
   const navigation = useContext(NavigationContext);
-  const storageKey = `river-pilot-workspace-${thread?.id ?? 'empty'}`;
+  const threadKey = thread?.id ?? 'empty';
+  const storageKey = `river-pilot-workspace-${threadKey}`;
+  const recentlyClosedKey = `river-pilot-workspace-closed-${threadKey}`;
   const [workspace, setWorkspace] = useState<WorkspaceState>(() => {
-    const workspace = savedWorkspace(localStorage.getItem(storageKey));
+    const workspace = loadWorkspace(threadKey, localStorage.getItem(storageKey));
     const tab = navigation?.entry.location.document;
-    return tab && offered(tab)
+    return tab && restorableFromNavigation(tab)
       ? openTab(workspace, tab)
       : navigation
         ? { ...workspace, active: '' }
         : workspace;
   });
+  const [recentlyClosed, setRecentlyClosed] = useState<WorkspaceTab[]>(() => {
+    const openIds = new Set(workspace.tabs.map((tab) => tab.id));
+    return pruneClosedTabs(savedClosedTabs(localStorage.getItem(recentlyClosedKey)), openIds);
+  });
+  const [tabSearchOpen, setTabSearchOpen] = useState(false);
+  const tabSearchButtonRef = useRef<HTMLButtonElement>(null);
   const latestWorkspace = useRef(workspace);
   useLayoutEffect(() => {
     latestWorkspace.current = workspace;
@@ -558,7 +588,9 @@ export function RecordPane({
   const [handledDestination, setHandledDestination] = useState(destination);
   if (destination && destination !== handledDestination) {
     const tab = destination.location.document;
-    setWorkspace(tab && offered(tab) ? openTab(workspace, tab) : { ...workspace, active: '' });
+    setWorkspace(
+      tab && restorableFromNavigation(tab) ? openTab(workspace, tab) : { ...workspace, active: '' },
+    );
     setHandledDestination(destination);
   }
   const [viewActions, setViewActions] = useState<HTMLDivElement | null>(null);
@@ -611,7 +643,7 @@ export function RecordPane({
   const shutTab = (id: string, from: HTMLElement | null) => {
     // No motion where it is unwanted, or where there is no telling.
     if (!from || (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? true)) {
-      change((state) => closeTab(state, id));
+      closeWorkspaceTabs((state) => closeTab(state, id));
       return;
     }
     setClosingTabs((closing) => ({ ...closing, [id]: from.getBoundingClientRect().width }));
@@ -661,7 +693,12 @@ export function RecordPane({
       place();
       const tab = own();
       if (!tab) return;
-      const items = [...strip.querySelectorAll<HTMLElement>('.editor-tab')];
+      const pinned = latestWorkspace.current.tabs.find((item) => item.id === id)?.pinned === true;
+      const items = [
+        ...strip.querySelectorAll<HTMLElement>(
+          pinned ? '.editor-tab.pinned' : '.editor-tab:not(.pinned)',
+        ),
+      ];
       const at = items.indexOf(tab);
       const middle = (item: HTMLElement) => {
         const box = item.getBoundingClientRect();
@@ -771,6 +808,7 @@ export function RecordPane({
   const chatFind = useRef<ChatFindHandle>(null);
   const findViewportRef = useRef<HTMLElement | null>(null);
   const findContentRef = useRef<HTMLElement | null>(null);
+  const findFrameRef = useRef<HTMLIFrameElement | null>(null);
   const pendingEditorFindTab = useRef<string | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [findTargetRevision, setFindTargetRevision] = useState(0);
@@ -822,7 +860,9 @@ export function RecordPane({
   const activeFile = activeTab && localFilePath(activeTab);
   const resolveActiveFind = ():
     | { kind: 'none' }
+    | { kind: 'search'; input: HTMLInputElement }
     | { kind: 'editor'; editor: HTMLElement }
+    | { kind: 'frame'; frame: HTMLIFrameElement | null }
     | { kind: 'dom'; viewport: HTMLElement; content: HTMLElement } => {
     if (!visible || !activeTab || activeTab.kind === 'browser' || activeTab.kind === 'image')
       return { kind: 'none' };
@@ -830,7 +870,20 @@ export function RecordPane({
     if (!panel) return { kind: 'none' };
     const editor = visibleEditorIn(panel);
     if (editor) return { kind: 'editor', editor };
-    if (panel.querySelector('.html-file-preview')) return { kind: 'none' };
+    const searchInput = [
+      ...panel.querySelectorAll<HTMLInputElement>('.file-list-search input[type="search"]'),
+    ].find((element) => !element.closest('[hidden]'));
+    if (searchInput) return { kind: 'search', input: searchInput };
+    const htmlPreview = [...panel.querySelectorAll<HTMLElement>('.html-file-preview')].find(
+      (element) => !element.closest('[hidden]'),
+    );
+    if (htmlPreview) {
+      // The isolated-world find bridge is installed on macOS WKWebView and Linux WebKitGTK;
+      // on Windows WebView2 ordinary HTML file previews have no bridge, so don't open a dead bar.
+      return supportsRichHtmlPreview()
+        ? { kind: 'frame', frame: visibleFrameIn(htmlPreview) }
+        : { kind: 'none' };
+    }
     const scroller = [...panel.querySelectorAll<HTMLElement>(WORKSPACE_SCROLLER_SELECTOR)].find(
       (element) => !element.closest('[hidden]'),
     );
@@ -844,7 +897,7 @@ export function RecordPane({
       activeTab.kind === 'new-plan' ||
       (activeTab.kind === 'briefs' && activeTab.briefId)
     ) {
-      if (panel.querySelector('.plan-preview:not(.plan-live)')) return false;
+      if (panel.querySelector('.plan-preview:not(.plan-live), .html-file-preview')) return false;
       const artifactId =
         activeTab.kind === 'plan'
           ? activeTab.artifactId
@@ -876,10 +929,18 @@ export function RecordPane({
     if (resolved.kind === 'dom') {
       findViewportRef.current = resolved.viewport;
       findContentRef.current = resolved.content;
+      findFrameRef.current = null;
+      return;
+    }
+    if (resolved.kind === 'frame') {
+      findViewportRef.current = null;
+      findContentRef.current = null;
+      findFrameRef.current = resolved.frame;
       return;
     }
     findViewportRef.current = null;
     findContentRef.current = null;
+    findFrameRef.current = null;
     if (findOpen && visible) chatFind.current?.close(false);
   });
   useLayoutEffect(() => {
@@ -892,16 +953,33 @@ export function RecordPane({
       if (panel && !isEditorLoading(panel)) pendingEditorFindTab.current = null;
       if (
         findViewportRef.current !== resolved.viewport ||
-        findContentRef.current !== resolved.content
+        findContentRef.current !== resolved.content ||
+        findFrameRef.current !== null
       ) {
         findViewportRef.current = resolved.viewport;
         findContentRef.current = resolved.content;
+        findFrameRef.current = null;
+        setFindTargetRevision((current) => current + 1);
+      }
+      return;
+    }
+    if (resolved.kind === 'frame') {
+      pendingEditorFindTab.current = null;
+      if (
+        findViewportRef.current !== null ||
+        findContentRef.current !== null ||
+        findFrameRef.current !== resolved.frame
+      ) {
+        findViewportRef.current = null;
+        findContentRef.current = null;
+        findFrameRef.current = resolved.frame;
         setFindTargetRevision((current) => current + 1);
       }
       return;
     }
     findViewportRef.current = null;
     findContentRef.current = null;
+    findFrameRef.current = null;
     const activeEl = window.document.activeElement;
     const stillInWorkspace =
       !window.document.querySelector('dialog[open]') &&
@@ -938,6 +1016,54 @@ export function RecordPane({
     });
     return () => observer.disconnect();
   }, [findOpen, visible, workspace.active, activeBriefKey]);
+  const openActiveFind = (): boolean => {
+    const resolved = resolveActiveFind();
+    if (resolved.kind === 'editor') {
+      pendingEditorFindTab.current = null;
+      chatFind.current?.close(false);
+      return openEditorFind(resolved.editor);
+    }
+    if (resolved.kind === 'search') {
+      pendingEditorFindTab.current = null;
+      chatFind.current?.close(false);
+      resolved.input.focus();
+      resolved.input.select();
+      return true;
+    }
+    if (resolved.kind === 'frame') {
+      pendingEditorFindTab.current = null;
+      if (
+        findViewportRef.current !== null ||
+        findContentRef.current !== null ||
+        findFrameRef.current !== resolved.frame
+      ) {
+        findViewportRef.current = null;
+        findContentRef.current = null;
+        findFrameRef.current = resolved.frame;
+        setFindTargetRevision((current) => current + 1);
+      }
+      chatFind.current?.open();
+      return true;
+    }
+    if (resolved.kind === 'dom') {
+      const panel = pane.current?.querySelector<HTMLElement>('.workspace-panel:not([hidden])');
+      pendingEditorFindTab.current =
+        activeTab && panel && isEditorLoading(panel) ? activeFindKey : null;
+      if (
+        findViewportRef.current !== resolved.viewport ||
+        findContentRef.current !== resolved.content ||
+        findFrameRef.current !== null
+      ) {
+        findViewportRef.current = resolved.viewport;
+        findContentRef.current = resolved.content;
+        findFrameRef.current = null;
+        setFindTargetRevision((current) => current + 1);
+      }
+      chatFind.current?.open();
+      return true;
+    }
+    return false;
+  };
   useImperativeHandle(findRef, (): WorkspaceFindHandle => ({
     canFind() {
       return resolveActiveFind().kind !== 'none';
@@ -952,7 +1078,10 @@ export function RecordPane({
           active.matches('.cm-search input[main-field="true"]')
         );
       }
-      if (resolved.kind === 'dom') {
+      if (resolved.kind === 'search') {
+        return window.document.activeElement === resolved.input;
+      }
+      if (resolved.kind === 'dom' || resolved.kind === 'frame') {
         return (
           !!pane.current &&
           !!window.document.activeElement?.matches('.chat-find input[type="text"]') &&
@@ -961,30 +1090,7 @@ export function RecordPane({
       }
       return false;
     },
-    open() {
-      const resolved = resolveActiveFind();
-      if (resolved.kind === 'editor') {
-        pendingEditorFindTab.current = null;
-        chatFind.current?.close(false);
-        return openEditorFind(resolved.editor);
-      }
-      if (resolved.kind === 'dom') {
-        const panel = pane.current?.querySelector<HTMLElement>('.workspace-panel:not([hidden])');
-        pendingEditorFindTab.current =
-          activeTab && panel && isEditorLoading(panel) ? activeFindKey : null;
-        if (
-          findViewportRef.current !== resolved.viewport ||
-          findContentRef.current !== resolved.content
-        ) {
-          findViewportRef.current = resolved.viewport;
-          findContentRef.current = resolved.content;
-          setFindTargetRevision((current) => current + 1);
-        }
-        chatFind.current?.open();
-        return true;
-      }
-      return false;
-    },
+    open: openActiveFind,
   }));
   const revealInFinder = (path: string) => void revealItemInDir(path).catch(fail);
   /** Reveal in Finder, for the open file or from a tab's menu. */
@@ -993,7 +1099,20 @@ export function RecordPane({
   };
   /** A tab's close button, or Close tab in its menu. */
   const closeTabClicked = (id: string) => {
-    change((state) => closeTab(state, id));
+    closeWorkspaceTabs((state) => closeTab(state, id));
+  };
+  /** Closes all other visible unpinned tabs while preserving pinned and hidden tabs, activating `id`. */
+  const closeOtherTabsClicked = (id: string) => {
+    closeWorkspaceTabs((state) => closeOtherTabs(state, id, offered));
+  };
+  /** Pins or unpins a tab, keeping pinned tabs grouped at the left of the strip. */
+  const setTabPinned = (id: string, pinned: boolean) => {
+    const next = pinned
+      ? pinTab(latestWorkspace.current, id)
+      : unpinTab(latestWorkspace.current, id);
+    if (next === latestWorkspace.current) return;
+    latestWorkspace.current = next;
+    setWorkspace(next);
   };
   const planSummary = (id: string) =>
     openPlans.plan(id).summary ?? plansIndex.index?.plans.find((plan) => plan.id === id);
@@ -1016,6 +1135,7 @@ export function RecordPane({
       return plan?.title ?? (artifactKind(tab) === 'brief' ? 'Brief' : 'Plan');
     }
     if (tab.kind === 'new-plan') return 'New plan';
+    if (tab.kind === 'reader') return tab.title || 'Reader';
     if (tab.kind === 'browser') {
       if (tab.title) return tab.title;
       return tab.url ? host(tab.url) : 'New tab';
@@ -1036,9 +1156,33 @@ export function RecordPane({
     // Closing a tab never lands on one whose view is off.
     const previous = latestWorkspace.current;
     const next = settled(update(previous));
-    if (previous.active && next.active !== previous.active) {
-      editors.get(previous.active)?.current?.flushDraft?.();
+    const nextIds = new Set(next.tabs.map((tab) => tab.id));
+    for (const tab of previous.tabs) {
+      if (tab.id === previous.active ? next.active !== previous.active : !nextIds.has(tab.id)) {
+        editors.get(tab.id)?.current?.flushDraft?.();
+      }
     }
+    const removedIds = new Set(
+      previous.tabs.filter((tab) => !nextIds.has(tab.id)).map((tab) => tab.id),
+    );
+    if (removedIds.size > 0) {
+      setClosingTabs((closing) =>
+        Object.keys(closing).some((id) => removedIds.has(id))
+          ? Object.fromEntries(Object.entries(closing).filter(([id]) => !removedIds.has(id)))
+          : closing,
+      );
+      setDirty((current) =>
+        Object.keys(current).some((id) => removedIds.has(id))
+          ? Object.fromEntries(Object.entries(current).filter(([id]) => !removedIds.has(id)))
+          : current,
+      );
+      setNames((current) =>
+        Object.keys(current).some((id) => removedIds.has(id))
+          ? Object.fromEntries(Object.entries(current).filter(([id]) => !removedIds.has(id)))
+          : current,
+      );
+    }
+    setRecentlyClosed((current) => pruneClosedTabs(current, nextIds));
     latestWorkspace.current = next;
     setWorkspace(next);
     const document = next.tabs.find((tab) => tab.id === next.active);
@@ -1053,14 +1197,41 @@ export function RecordPane({
         { replace, quiet, title: document ? historyTitle(document) : undefined },
       );
   };
+  /** Applies a close update and records every tab removed by it in `recentlyClosed`. */
+  const closeWorkspaceTabs = (update: (state: WorkspaceState) => WorkspaceState) => {
+    const before = latestWorkspace.current;
+    change(update);
+    const after = latestWorkspace.current;
+    const afterIds = new Set(after.tabs.map((tab) => tab.id));
+    const removed = before.tabs.filter((tab) => !afterIds.has(tab.id));
+    if (removed.length > 0) {
+      setRecentlyClosed((current) => recordClosedTabs(current, removed));
+    }
+  };
   useEffect(() => {
+    rememberWorkspace(threadKey, workspace);
     localStorage.setItem(
       storageKey,
-      JSON.stringify(workspace, (key, value) =>
+      JSON.stringify(persistableWorkspace(workspace), (key, value) =>
         key === 'location' || key === 'briefOrder' ? undefined : value,
       ),
     );
-  }, [storageKey, workspace]);
+  }, [threadKey, storageKey, workspace]);
+  useEffect(() => {
+    const persistable = recentlyClosed.filter((tab) => tab.kind !== 'reader');
+    if (persistable.length === 0) {
+      if (localStorage.getItem(recentlyClosedKey) !== null) {
+        localStorage.removeItem?.(recentlyClosedKey);
+      }
+      return;
+    }
+    localStorage.setItem(
+      recentlyClosedKey,
+      JSON.stringify(persistable, (key, value) =>
+        key === 'location' || key === 'briefOrder' || key === 'pinned' ? undefined : value,
+      ),
+    );
+  }, [recentlyClosedKey, recentlyClosed]);
   const openWorkspaceTab = (tab: WorkspaceTab) => change((state) => openTab(state, tab));
   const [handledStatusEvent, setHandledStatusEvent] = useState(statusEvent);
   if (statusEvent && statusEvent !== handledStatusEvent) {
@@ -1157,7 +1328,9 @@ export function RecordPane({
     };
     change((state) => {
       const resetBriefs = state.tabs.map((item) =>
-        item.kind === 'briefs' ? { id: item.id, kind: 'briefs' as const } : item,
+        item.kind === 'briefs'
+          ? { id: item.id, kind: 'briefs' as const, ...(item.pinned ? { pinned: true } : {}) }
+          : item,
       );
       return openTab({ ...state, tabs: resetBriefs }, newTab);
     }, true);
@@ -1659,6 +1832,28 @@ export function RecordPane({
       }
     },
   );
+  const openReaderLinkRef = useRef((path: string) => {
+    void view(path, thread).catch(fail);
+  });
+  useLayoutEffect(() => {
+    openReaderLinkRef.current = (path: string) => {
+      void view(path, thread).catch(fail);
+    };
+  });
+  const stableOpenReaderLink = useCallback((path: string) => openReaderLinkRef.current(path), []);
+  const openReaderDocument = useEffectEvent((doc: ReaderDocument) => {
+    if (doc.threadId !== thread?.id) return;
+    reveal();
+    openWorkspaceTab({
+      id: `reader:${doc.threadId}:${doc.itemId}`,
+      kind: 'reader',
+      threadId: doc.threadId,
+      itemId: doc.itemId,
+      title: doc.title,
+      recipientId: doc.recipientId,
+      at: doc.at,
+    });
+  });
   useEffect(() => {
     const open = (event: Event) =>
       openDocument((event as CustomEvent<WorkspaceDocumentRequest>).detail);
@@ -1668,15 +1863,19 @@ export function RecordPane({
       openBrowserUrl((event as CustomEvent<WorkspaceBrowserRequest>).detail);
     const onAlternate = (event: Event) =>
       updateAlternateHost((event as CustomEvent<FileAlternateHostUpdate>).detail);
+    const openReader = (event: Event) =>
+      openReaderDocument((event as CustomEvent<ReaderDocument>).detail);
     window.addEventListener(OPEN_WORKSPACE_DOCUMENT, open);
     window.addEventListener(OPEN_MACHINE_FILE, openOnMachine);
     window.addEventListener(OPEN_WORKSPACE_BROWSER, openBrowser);
     window.addEventListener(FILE_ALTERNATE_HOST, onAlternate);
+    window.addEventListener(OPEN_READER_DOCUMENT, openReader);
     return () => {
       window.removeEventListener(OPEN_WORKSPACE_DOCUMENT, open);
       window.removeEventListener(OPEN_MACHINE_FILE, openOnMachine);
       window.removeEventListener(OPEN_WORKSPACE_BROWSER, openBrowser);
       window.removeEventListener(FILE_ALTERNATE_HOST, onAlternate);
+      window.removeEventListener(OPEN_READER_DOCUMENT, openReader);
     };
   }, []);
   // The native picker browses this Mac; a thread elsewhere reads on its host.
@@ -1746,12 +1945,24 @@ export function RecordPane({
     }
     return false;
   });
+  const toggleTabSearch = useEffectEvent(() => {
+    if (tabSearchOpen) {
+      setTabSearchOpen(false);
+      return;
+    }
+    if (!visible) reveal();
+    setTabSearchOpen(true);
+  });
+  const closeOtherActiveTabs = useEffectEvent(() => {
+    if (!thread || !latestWorkspace.current.active) return;
+    closeOtherTabsClicked(latestWorkspace.current.active);
+  });
   /** Runs Save or Close tab, of the menu or a shortcut; whether it ran, for its report. */
   const fileAction = useEffectEvent((action: string): boolean => {
     if (!thread) return false;
     if (action === 'close') {
       if (!latestWorkspace.current.active) return false;
-      change((state) => closeTab(state, state.active));
+      closeWorkspaceTabs((state) => closeTab(state, state.active));
       return true;
     }
     if (action === 'save') {
@@ -1818,6 +2029,16 @@ export function RecordPane({
       const hit = resolve(config, event);
       if (hit?.action === 'go_to_tab' && hit.n >= 1) {
         goToTab(hit.n, event);
+        return;
+      }
+      if (hit?.action === 'search_tabs') {
+        event.preventDefault();
+        toggleTabSearch();
+        return;
+      }
+      if (hit?.action === 'close_other_tabs') {
+        event.preventDefault();
+        closeOtherActiveTabs();
         return;
       }
       const view = hit && views.find((view) => view.action === hit.action);
@@ -2020,6 +2241,62 @@ export function RecordPane({
   const modifier = navigator.platform.toLowerCase().includes('mac') ? '⌘' : 'Ctrl+';
   const searchShortcut = `${modifier}P`;
   const openShortcut = `${modifier}O`;
+  const tabSearchShortcut = keyLabel(config, 'search_tabs');
+  const tabIconFor = (tab: WorkspaceTab): string => {
+    if (tab.kind === 'browser') return WEB_ICON;
+    if (tab.kind === 'reader') return 'M4 3.5h12v13H4z M7 7h6 M7 10h6 M7 13h4';
+    const view = views.find((item) => item.kind === tab.kind);
+    if (view) return view.path;
+    if (tab.kind === 'image') return IMAGE_ICON;
+    if (tab.kind === 'plan') return artifactKind(tab) === 'brief' ? BRIEF_ICON : PLAN_ICON;
+    if (tab.kind === 'new-plan') return PLAN_ICON;
+    return FILE_ICON;
+  };
+  const tabSubtitleFor = (tab: WorkspaceTab): string => {
+    if (tab.kind === 'file' || tab.kind === 'image' || tab.kind === 'external') {
+      const prefix = tab.cwd.endsWith('/') ? tab.cwd : `${tab.cwd}/`;
+      return tab.path.startsWith(prefix) ? tab.path.slice(prefix.length) : tab.path;
+    }
+    if (tab.kind === 'browser') return tab.url || 'Browser';
+    if (tab.kind === 'reader') return 'Reader';
+    if (tab.kind === 'plan') return artifactKind(tab) === 'brief' ? 'Brief' : 'Plan';
+    if (tab.kind === 'new-plan') return 'Plan';
+    if (tab.kind === 'briefs') return tab.briefId ? 'Briefs' : 'View';
+    return 'View';
+  };
+  const toTabSearchEntry = (tab: WorkspaceTab, open: boolean): TabSearchEntry => {
+    const label = tab.kind === 'briefs' && tab.briefId ? historyTitle(tab) : title(tab);
+    const subtitle = tabSubtitleFor(tab);
+    const extra: string[] = [tab.kind];
+    if ('path' in tab) extra.push(tab.path);
+    if (tab.kind === 'browser' && tab.url) extra.push(tab.url);
+    if (tab.kind === 'plan') {
+      const meta = artifactMetadata(tab.artifactId);
+      if (meta?.summary) extra.push(meta.summary);
+    } else if (tab.kind === 'briefs' && tab.briefId) {
+      const meta = artifactMetadata(tab.briefId);
+      if (meta?.summary) extra.push(meta.summary);
+    }
+    return {
+      tab,
+      title: label,
+      subtitle,
+      icon: tabIconFor(tab),
+      active: open && workspace.active === tab.id,
+      dirty: open && Boolean(dirty[tab.id]),
+      pinned: open && tab.pinned === true,
+      searchText: extra.join(' '),
+    };
+  };
+  const openTabSearchEntries = tabSearchOpen
+    ? tabs.filter((tab) => !(tab.id in closingTabs)).map((tab) => toTabSearchEntry(tab, true))
+    : [];
+  const openTabIdSet = tabSearchOpen ? new Set(workspace.tabs.map((tab) => tab.id)) : null;
+  const closedTabSearchEntries = tabSearchOpen
+    ? recentlyClosed
+        .filter((tab) => restorableFromNavigation(tab) && !openTabIdSet!.has(tab.id))
+        .map((tab) => toTabSearchEntry(tab, false))
+    : [];
   /** Opens a view's tab: its button where the pane is empty, or its item in the views menu. */
   const showView = (kind: View['kind']) => {
     // Showing already: nothing to do, and nothing to count.
@@ -2442,7 +2719,9 @@ export function RecordPane({
               const icon =
                 tab.kind === 'browser'
                   ? WEB_ICON
-                  : views.find((view) => view.kind === tab.kind)?.path;
+                  : tab.kind === 'reader'
+                    ? 'M4 3.5h12v13H4z M7 7h6 M7 10h6 M7 13h4'
+                    : views.find((view) => view.kind === tab.kind)?.path;
               const docTabClass =
                 tab.kind === 'new-plan'
                   ? 'plan-tab'
@@ -2453,9 +2732,10 @@ export function RecordPane({
                     : '';
               return (
                 <div
-                  className={`editor-tab ${shownTab === tab.id ? 'active' : ''} ${docTabClass} ${icon ? 'view-tab' : ''} ${draggedTab === tab.id ? 'dragging' : ''} ${tab.id in closingTabs ? 'closing' : settledTabs.has(tab.id) ? '' : 'opening'}`}
+                  className={`editor-tab ${shownTab === tab.id ? 'active' : ''} ${tab.pinned ? 'pinned' : ''} ${docTabClass} ${icon ? 'view-tab' : ''} ${draggedTab === tab.id ? 'dragging' : ''} ${tab.id in closingTabs ? 'closing' : settledTabs.has(tab.id) ? '' : 'opening'}`}
                   key={tab.id}
                   data-tab={tab.id}
+                  data-pinned={tab.pinned ? 'true' : undefined}
                   style={
                     tab.id in closingTabs
                       ? ({ '--tab-width': `${closingTabs[tab.id]}px` } as CSSProperties)
@@ -2467,12 +2747,12 @@ export function RecordPane({
                       setClosingTabs((closing) =>
                         Object.fromEntries(Object.entries(closing).filter(([id]) => id !== tab.id)),
                       );
-                      change((state) => closeTab(state, tab.id));
+                      closeWorkspaceTabs((state) => closeTab(state, tab.id));
                     } else setSettledTabs((settled) => new Set(settled).add(tab.id));
                   }}
                   onPointerDown={(event) => dragTab(tab.id, event)}
                   onAuxClick={(event) => {
-                    if (event.button === 1) shutTab(tab.id, event.currentTarget);
+                    if (event.button === 1 && !tab.pinned) shutTab(tab.id, event.currentTarget);
                   }}
                   onContextMenu={(event) => {
                     event.preventDefault();
@@ -2497,27 +2777,43 @@ export function RecordPane({
                       change((state) => ({ ...state, active: tab.id }));
                     }}
                   >
-                    {icon && (
+                    {icon ? (
                       <svg viewBox="0 0 20 20" aria-hidden="true">
                         <path d={icon} />
                       </svg>
-                    )}
-                    <span>{title(tab)}</span>
-                  </button>
-                  <button
-                    className={`close-tab ${dirty[tab.id] ? 'dirty' : ''}`}
-                    aria-label={`Close ${title(tab)}`}
-                    title="Close tab (unsaved drafts are kept)"
-                    onClick={(event) => shutTab(tab.id, event.currentTarget.parentElement)}
-                  >
-                    {dirty[tab.id] ? (
-                      <span aria-label="Unsaved changes">●</span>
-                    ) : (
-                      <svg viewBox="0 0 8 8" aria-hidden="true">
-                        <path d="M1 1l6 6M7 1 1 7" />
+                    ) : tab.pinned ? (
+                      <svg className="tab-pin-icon" viewBox="0 0 20 20" aria-hidden="true">
+                        <path d={PIN_ICON} />
                       </svg>
-                    )}
+                    ) : null}
+                    <span className="editor-tab-title">{title(tab)}</span>
                   </button>
+                  {tab.pinned ? (
+                    dirty[tab.id] && (
+                      <span
+                        className="pinned-dirty"
+                        aria-label="Unsaved changes"
+                        title="Unsaved changes"
+                      >
+                        ●
+                      </span>
+                    )
+                  ) : (
+                    <button
+                      className={`close-tab ${dirty[tab.id] ? 'dirty' : ''}`}
+                      aria-label={`Close ${title(tab)}`}
+                      title="Close tab (unsaved drafts are kept)"
+                      onClick={(event) => shutTab(tab.id, event.currentTarget.parentElement)}
+                    >
+                      {dirty[tab.id] ? (
+                        <span aria-label="Unsaved changes">●</span>
+                      ) : (
+                        <svg viewBox="0 0 8 8" aria-hidden="true">
+                          <path d="M1 1l6 6M7 1 1 7" />
+                        </svg>
+                      )}
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -2536,6 +2832,44 @@ export function RecordPane({
             }}
           />
           <div className="strip-tools">
+            <button
+              ref={tabSearchButtonRef}
+              type="button"
+              className="pane-menu-toggle strip-tool"
+              aria-label="Search tabs"
+              aria-haspopup="dialog"
+              aria-expanded={tabSearchOpen}
+              title={tabSearchShortcut ? `Search tabs (${tabSearchShortcut})` : 'Search tabs'}
+              onClick={() => {
+                if (tabSearchOpen) setTabSearchOpen(false);
+                else {
+                  if (!visible) reveal();
+                  setTabSearchOpen(true);
+                }
+              }}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M4 6.5 8 10.5 12 6.5" />
+              </svg>
+            </button>
+            {activeTab && activeTab.kind !== 'browser' && activeTab.kind !== 'image' && (
+              <button
+                type="button"
+                className="pane-menu-toggle strip-tool"
+                aria-label="Find in pane"
+                title={
+                  keyLabel(config, 'find_in_chat')
+                    ? `Find (${keyLabel(config, 'find_in_chat')})`
+                    : 'Find'
+                }
+                onClick={() => openActiveFind()}
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true">
+                  <circle cx="7" cy="7" r="4.25" />
+                  <path d="m10.3 10.3 3.2 3.2" />
+                </svg>
+              </button>
+            )}
             {quickOpen('pane-menu-toggle strip-tool')}
             {/* At the strip's far end, in a window with room for both: sidebar or tabs. */}
             {placePane && roomForSidebar && (
@@ -2799,6 +3133,7 @@ export function RecordPane({
                               ? () => openBriefOwner(ownerWarpCaptain.id, tab)
                               : undefined
                           }
+                          onFind={openActiveFind}
                           onReference={
                             referenceBrief && briefMeta?.kind === 'brief'
                               ? () => referenceBrief(briefMeta)
@@ -2968,6 +3303,7 @@ export function RecordPane({
                             ? () => openBriefOwner(ownerWarpCaptain.id, tab)
                             : undefined
                         }
+                        onFind={openActiveFind}
                         onReference={
                           referenceBrief && briefMeta?.kind === 'brief'
                             ? () => referenceBrief(briefMeta)
@@ -3023,17 +3359,19 @@ export function RecordPane({
                             }}
                             saved={(plan) => {
                               if (tab.kind === 'new-plan')
-                                change(
-                                  (state) =>
-                                    openTab(closeTab(state, tab.id), {
-                                      id: `plan:${plan.id}`,
-                                      kind: 'plan',
-                                      artifactId: plan.id,
-                                      threadId: plan.threadId,
-                                      artifactKind: plan.kind,
-                                    }),
-                                  true,
-                                );
+                                change((state) => {
+                                  const savedTab: WorkspaceTab = {
+                                    id: `plan:${plan.id}`,
+                                    kind: 'plan',
+                                    artifactId: plan.id,
+                                    threadId: plan.threadId,
+                                    artifactKind: plan.kind,
+                                  };
+                                  const current = state.tabs.find((item) => item.id === tab.id);
+                                  return current?.pinned
+                                    ? replaceTab(state, tab.id, savedTab, { activate: true })
+                                    : openTab(closeTab(state, tab.id), savedTab);
+                                }, true);
                             }}
                             trashed={() => change((state) => closeTab(state, tab.id))}
                           />
@@ -3048,6 +3386,18 @@ export function RecordPane({
                       />
                     )}
                   </>
+                )}
+                {tab.kind === 'reader' && (
+                  <DocumentReader
+                    threadId={tab.threadId}
+                    itemId={tab.itemId}
+                    fallbackTitle={tab.title}
+                    recipientId={tab.recipientId}
+                    at={tab.at}
+                    openDocument={stableOpenReaderLink}
+                    onBackToChat={takeover ? showChat : inSheet ? revealChat : undefined}
+                    quoteTarget={quoteTarget}
+                  />
                 )}
                 {tab.kind === 'browser' && (
                   <BrowserPage
@@ -3098,7 +3448,7 @@ export function RecordPane({
                       </button>
                       <button
                         type="button"
-                        onClick={() => change((state) => closeTab(state, tab.id))}
+                        onClick={() => closeWorkspaceTabs((state) => closeTab(state, tab.id))}
                       >
                         Cancel
                       </button>
@@ -3120,22 +3470,12 @@ export function RecordPane({
                       commands={commandsFor(tab.id)}
                       renamed={(document) =>
                         change(
-                          (state) => ({
-                            ...state,
-                            tabs: state.tabs.map((item) =>
-                              item.id === tab.id
-                                ? {
-                                    ...tab,
-                                    id: `file:${fileKey(tab.cwd, document.path, tab.host ?? undefined)}`,
-                                    path: document.path,
-                                  }
-                                : item,
-                            ),
-                            active:
-                              state.active === tab.id
-                                ? `file:${fileKey(tab.cwd, document.path, tab.host ?? undefined)}`
-                                : state.active,
-                          }),
+                          (state) =>
+                            replaceTab(state, tab.id, {
+                              ...tab,
+                              id: `file:${fileKey(tab.cwd, document.path, tab.host ?? undefined)}`,
+                              path: document.path,
+                            }),
                           true,
                         )
                       }
@@ -3167,6 +3507,7 @@ export function RecordPane({
             threadId={thread?.id ?? ''}
             viewport={findViewportRef}
             content={findContentRef}
+            frame={findFrameRef}
             handle={chatFind}
             label="Find in document"
             active={
@@ -3177,102 +3518,157 @@ export function RecordPane({
             onOpenChange={handleFindOpenChange}
           />
         </div>
+        {tabSearchOpen && (
+          <TabSearch
+            anchor={tabSearchButtonRef}
+            openTabs={openTabSearchEntries}
+            closedTabs={closedTabSearchEntries}
+            onSelectOpen={(id) => {
+              const sameActive = visible && latestWorkspace.current.active === id;
+              if (!visible) reveal();
+              change((state) => ({ ...state, active: id }));
+              if (sameActive) {
+                pane.current
+                  ?.querySelector<HTMLElement>('.workspace-panel:not([hidden]) .cm-content')
+                  ?.focus();
+              }
+            }}
+            onCloseOpen={(id) => {
+              closeTabClicked(id);
+            }}
+            onReopenClosed={(tab) => {
+              if (!visible) reveal();
+              openWorkspaceTab(tab);
+            }}
+            close={() => setTabSearchOpen(false)}
+          />
+        )}
         {tabMenu &&
-          createPortal(
-            <ContextMenu ref={tabMenuRef} x={tabMenu.x} y={tabMenu.y} className="editor-tab-menu">
-              {(tabMenu.tab.kind === 'file' ||
-                tabMenu.tab.kind === 'image' ||
-                tabMenu.tab.kind === 'external' ||
-                tabMenu.tab.kind === 'plan') && (
-                <button
-                  role="menuitem"
-                  title={
-                    tabMenu.tab.kind === 'plan'
-                      ? 'Copy path to a Markdown snapshot of the saved document'
-                      : 'Copy absolute file path'
-                  }
-                  onClick={() => {
-                    const tab = tabMenu.tab;
-                    setTabMenu(undefined);
-                    if (tab.kind === 'file' || tab.kind === 'image' || tab.kind === 'external')
-                      void copyText(tab.path).catch(fail);
-                    if (tab.kind === 'plan')
-                      void workflow<string>(tab.threadId, 'export_artifact', { id: tab.artifactId })
-                        .then(copyText)
-                        .catch(fail);
-                  }}
-                >
-                  Copy path
-                </button>
-              )}
-              {tabMenu.tab.kind === 'file' && tabMenuRemote && (
-                <button
-                  role="menuitem"
-                  onClick={() => {
-                    const remote = tabMenuRemote;
-                    setTabMenu(undefined);
-                    openLinkRemoteForge(
-                      remote.url,
-                      thread?.id,
-                      config.webLinks?.defaultBrowser === true,
-                    );
-                  }}
-                >
-                  Open on {tabMenuRemote.forge}
-                </button>
-              )}
-              {localFilePath(tabMenu.tab) && (
-                <button
-                  role="menuitem"
-                  onClick={() => {
-                    const path = localFilePath(tabMenu.tab);
-                    setTabMenu(undefined);
-                    if (path) revealClicked(path);
-                  }}
-                >
-                  Reveal in Finder
-                </button>
-              )}
-              {tabMenuCommands && (
-                <>
+          (() => {
+            const menuTab = tabs.find((item) => item.id === tabMenu.tab.id) ?? tabMenu.tab;
+            const hasOtherClosableTabs = tabs.some(
+              (item) => !(item.id in closingTabs) && !item.pinned && item.id !== menuTab.id,
+            );
+            return createPortal(
+              <ContextMenu ref={tabMenuRef} x={tabMenu.x} y={tabMenu.y} className="editor-tab-menu">
+                {(menuTab.kind === 'file' ||
+                  menuTab.kind === 'image' ||
+                  menuTab.kind === 'external' ||
+                  menuTab.kind === 'plan') && (
+                  <button
+                    role="menuitem"
+                    title={
+                      menuTab.kind === 'plan'
+                        ? 'Copy path to a Markdown snapshot of the saved document'
+                        : 'Copy absolute file path'
+                    }
+                    onClick={() => {
+                      setTabMenu(undefined);
+                      if (
+                        menuTab.kind === 'file' ||
+                        menuTab.kind === 'image' ||
+                        menuTab.kind === 'external'
+                      )
+                        void copyText(menuTab.path).catch(fail);
+                      if (menuTab.kind === 'plan')
+                        void workflow<string>(menuTab.threadId, 'export_artifact', {
+                          id: menuTab.artifactId,
+                        })
+                          .then(copyText)
+                          .catch(fail);
+                    }}
+                  >
+                    Copy path
+                  </button>
+                )}
+                {menuTab.kind === 'file' && tabMenuRemote && (
                   <button
                     role="menuitem"
                     onClick={() => {
-                      setRenameError('');
-                      setRename({ tab: tabMenu.tab, name: tabMenuCommands.name });
+                      const remote = tabMenuRemote;
                       setTabMenu(undefined);
+                      openLinkRemoteForge(
+                        remote.url,
+                        thread?.id,
+                        config.webLinks?.defaultBrowser === true,
+                      );
                     }}
                   >
-                    Rename…
+                    Open on {tabMenuRemote.forge}
                   </button>
-                  {tabMenuCommands.actions.map((action) => (
+                )}
+                {localFilePath(menuTab) && (
+                  <button
+                    role="menuitem"
+                    onClick={() => {
+                      const path = localFilePath(menuTab);
+                      setTabMenu(undefined);
+                      if (path) revealClicked(path);
+                    }}
+                  >
+                    Reveal in Finder
+                  </button>
+                )}
+                {tabMenuCommands && (
+                  <>
                     <button
-                      key={action.label}
                       role="menuitem"
-                      disabled={action.disabled}
                       onClick={() => {
-                        action.run();
+                        setRenameError('');
+                        setRename({ tab: menuTab, name: tabMenuCommands.name });
                         setTabMenu(undefined);
                       }}
                     >
-                      {action.label}
+                      Rename…
                     </button>
-                  ))}
-                  <hr />
-                </>
-              )}
-              <button
-                role="menuitem"
-                onClick={() => {
-                  closeTabClicked(tabMenu.tab.id);
-                  setTabMenu(undefined);
-                }}
-              >
-                Close tab
-              </button>
-            </ContextMenu>,
-            window.document.body,
-          )}
+                    {tabMenuCommands.actions.map((action) => (
+                      <button
+                        key={action.label}
+                        role="menuitem"
+                        disabled={action.disabled}
+                        onClick={() => {
+                          action.run();
+                          setTabMenu(undefined);
+                        }}
+                      >
+                        {action.label}
+                      </button>
+                    ))}
+                    <hr />
+                  </>
+                )}
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setTabPinned(menuTab.id, !menuTab.pinned);
+                    setTabMenu(undefined);
+                  }}
+                >
+                  {menuTab.pinned ? 'Unpin tab' : 'Pin tab'}
+                </button>
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    closeTabClicked(menuTab.id);
+                    setTabMenu(undefined);
+                  }}
+                >
+                  Close tab
+                </button>
+                <button
+                  role="menuitem"
+                  disabled={!hasOtherClosableTabs}
+                  onClick={() => {
+                    closeOtherTabsClicked(menuTab.id);
+                    setTabMenu(undefined);
+                  }}
+                >
+                  Close other tabs
+                </button>
+              </ContextMenu>,
+              window.document.body,
+            );
+          })()}
         {rename &&
           createPortal(
             <div

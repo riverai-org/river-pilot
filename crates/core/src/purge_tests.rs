@@ -460,7 +460,7 @@ fn left(core: &Core, store: &Store, kinds: &[Kind], id: &str) -> Result<Left> {
         .store
         .sites()
         .iter()
-        .filter(|(site, _)| site.contains("/purge.rs:"))
+        .filter(|(site, _)| site.contains("/purge.rs:") || site.contains("\\purge.rs:"))
         .map(|(_, site)| site.count)
         .sum();
     Ok(Left { rows, bytes, holds })
@@ -576,6 +576,7 @@ async fn purging_a_big_thread_never_holds_a_writer_off_for_long() -> Result<()> 
     ensure!(finished?, "the purge finished");
     let last = left(&core, &core.state.store.lock(), &kinds, &big)?;
     assert_eq!(last.rows, 0, "the purge left nothing");
+    assert!(last.holds > 0, "the purge must record its store-lock holds");
     // The purge records each hold after it releases the lock, so the
     // newest hold before a reading may be missing from it: one more hold
     // than counted can lie between two readings.

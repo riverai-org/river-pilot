@@ -228,8 +228,11 @@ one, and a store may hold cards threads posted while `board` and
 `notify_user` took `kind=action`. It stays until the thread resolves it with
 `resolve_need` or you dismiss it. Each PR shows
 once, preferring an undismissed item, across this daemon and its peers.
-Declaring the same item again reopens it. Items survive reloads; the sidebar
-badge counts undismissed ones, and today's **Daily** view shows the same list.
+Declaring the same item again reopens it. Items survive reloads; the badge on
+the sidebar row of each thread that acts for you counts the undismissed ones
+from that thread's host, plus those from a host where no thread acts for you
+or from an unknown host, which count on every such row; its tooltip says how
+many are on its own host. Today's **Daily** view shows the same list.
 `state` exposes the list as `needsHuman` and `read_thread` returns the thread's
 subset, both with `dismissed` on each item; the `needsHuman` thread filter
 matches only undismissed items.

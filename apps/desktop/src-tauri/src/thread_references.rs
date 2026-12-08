@@ -47,9 +47,9 @@ fn references() -> Value {
         .collect();
     json!({
         "act": actions,
-        "pull": { "turns": under("args", thread_refs::paths(&pull.1)) },
-        "compose_send": under("message", thread_refs::paths(&send.1)),
         "compose_answer": under("answer", thread_refs::paths(&answer.1)),
+        "compose_send": under("message", thread_refs::paths(&send.1)),
+        "pull": { "turns": under("args", thread_refs::paths(&pull.1)) },
     })
 }
 

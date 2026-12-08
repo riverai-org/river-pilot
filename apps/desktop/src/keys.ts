@@ -171,19 +171,63 @@ export function matches(chord: Chord, event: KeyboardEvent): number | null {
   return keys.includes(chord.key) ? 0 : null;
 }
 
+/** Whether two scopes can receive the same key event (mirrors `crates/core/src/keybindings.rs::overlap`). */
+function scopesOverlap(a: KeyScope, b: KeyScope): boolean {
+  const global = (scope: KeyScope) => scope === 'app' || scope === 'menu';
+  return a === b || global(a) || global(b);
+}
+
+function rawChords(
+  config: Config,
+  table: Record<string, string[]> | undefined,
+  action: KeyAction,
+): string[] | undefined {
+  const known = table?.[action];
+  if (known) return known.filter(Boolean);
+  const legacy = config.keys[action];
+  if (legacy !== undefined) return [legacy].filter(Boolean);
+  return undefined;
+}
+
 /**
  * The chords bound to `action`: the host's `keybindings.toml` table (its
  * `bindings`, spelled with `mod`, from a host older than `ctrl` meaning
  * Control), or, from a host that predates the file, its `keys` over the
  * built-in defaults. A built-in default the host does not know never takes a
- * chord the host binds to another action.
+ * chord the host binds to another action; on Linux and Windows, where Command
+ * and Control are the same modifier, a `yields` default also gives way to an
+ * explicit override on an overlapping action with the same platform chord.
  */
 export function chords(config: Config, action: KeyAction): string[] {
   const table = config.keybindings?.chords ?? config.keybindings?.bindings;
-  const known = table?.[action];
-  if (known) return known.filter(Boolean);
-  const legacy = config.keys[action];
-  if (legacy !== undefined) return [legacy].filter(Boolean);
+  const known = rawChords(config, table, action);
+  if (known) {
+    if (!separateControl() && REGISTRY[action].yields) {
+      const defaults = new Set(REGISTRY[action].keys.flatMap(spellings));
+      const scope = REGISTRY[action].scope as KeyScope;
+      const overrides = new Set<string>();
+      for (const [other, meta] of KEY_ACTIONS) {
+        if (other === action || !scopesOverlap(scope, meta.scope)) continue;
+        const otherChords = rawChords(config, table, other);
+        if (!otherChords) continue;
+        const otherDefaults = new Set(meta.keys.flatMap(spellings));
+        for (const chord of otherChords) {
+          const spelled = spellings(chord);
+          if (!spelled.some((each) => otherDefaults.has(each))) {
+            for (const each of spelled) overrides.add(each);
+          }
+        }
+      }
+      if (overrides.size > 0) {
+        return known.filter(
+          (chord) =>
+            !spellings(chord).some((each) => defaults.has(each)) ||
+            !spellings(chord).some((each) => overrides.has(each)),
+        );
+      }
+    }
+    return known;
+  }
   const taken = new Set(
     [...Object.values(table ?? {}).flat(), ...Object.values(config.keys)]
       .filter(Boolean)
@@ -194,11 +238,15 @@ export function chords(config: Config, action: KeyAction): string[] {
   );
 }
 
-/** Every way `text` can be pressed, as `cmd|ctrl|shift|alt|key` strings. */
+/**
+ * Every way `text` can be pressed on this platform. On macOS Command and Control
+ * are distinct; on Linux and Windows both mean Control.
+ */
 function spellings(text: string): string[] {
   const { cmd, ctrl, shift, alt, key } = parseChord(text);
+  const mod = separateControl() ? `${cmd}|${ctrl}` : `${cmd || ctrl}`;
   const other = shift ? (SHIFTED[key] ?? UNSHIFTED[key]) : undefined;
-  return [key, ...(other ? [other] : [])].map((each) => `${cmd}|${ctrl}|${shift}|${alt}|${each}`);
+  return [key, ...(other ? [other] : [])].map((each) => `${mod}|${shift}|${alt}|${each}`);
 }
 
 /**

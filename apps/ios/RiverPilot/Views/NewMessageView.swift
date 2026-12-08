@@ -7,7 +7,6 @@ import SwiftUI
 struct NewMessageView: View {
     let model: AppModel
     @Environment(\.dismiss) private var dismiss
-    @AppStorage("sidebarOrderingHost") private var orderingHost = ""
     @State private var recipient: FleetThread?
     @State private var chosenWarp: Warp?
     @State private var draft = ""
@@ -19,10 +18,7 @@ struct NewMessageView: View {
     @FocusState private var focused: Bool
 
     /// The Mac a new thread starts on: the one the root pages show.
-    private var host: HostState? {
-        let hosts = model.store.hosts.sorted { $0.id < $1.id }
-        return hosts.first { $0.id == orderingHost } ?? hosts.first
-    }
+    private var host: HostState? { model.selectedHost }
 
     /// The shown Mac starts threads the phone asks for.
     private var canStart: Bool { host?.snapshot?.capabilities?.newThreads == true && host?.online == true }

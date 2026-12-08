@@ -8,7 +8,9 @@ for builds that record `context.breakdown.prefix`, whether the harness itself
 changed the request prefix before the miss and how many signed thinking
 blocks that change unbound. Time to first token runs from the
 request (`call.requestedAt`, else the `context` event before it) to the first
-streamed item.
+streamed item. Edit causes come from the `modelItem` rows in `events`; those
+archived into `events_archive_segments` before a thread's latest compaction
+are not read, so a miss before it shows no edit cause.
 
 Usage: scripts/cache.py [--db PATH] [--since YYYY-MM-DD] [--min-input N]
 """

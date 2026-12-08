@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { browser, $ } from '@wdio/globals';
 import { describe, it } from 'mocha';
 import { seedThreadOnReload } from './navigation-fixture.mjs';
@@ -511,5 +513,145 @@ describe('Plan lifecycle', () => {
     await browser.keys('Escape');
     await task.waitForDisplayed();
     assert.equal(await task.isSelected(), true);
+  });
+
+  it('renders Build-plan tasks as a checklist matching the Plans pane (no raw JSON)', async () => {
+    const threadId = randomUUID();
+    const workflow = (operation, input = {}) => invoke('workflow', { threadId, operation, input });
+    await workflow('create', {
+      title: 'Plan build tasks rendering',
+      cwd: process.env.RIVER_PILOT_TEST_WORKSPACE,
+    });
+    const plan = await workflow('create_plan', {
+      name: 'Render plan tasks',
+      overview: 'Show Build-plan tasks as a checklist in chat',
+      plan: '# Render plan tasks\n\nVerify tasks match the Plans pane.',
+      todos: [
+        { id: 'done', content: 'Create a clean worktree from origin/main', status: 'completed' },
+        { id: 'wip', content: 'Update SettingsView, PairingView, and ThreadListView', status: 'in_progress' },
+        { id: 'fence', content: 'Preserve _underscores_ and ```json fences literally', status: 'pending' },
+      ],
+    });
+    await browser.execute(() => {
+      window.localStorage.setItem('river-pilot-pane-right', 'shown');
+    });
+    await seedThreadOnReload(threadId);
+    await browser.refresh();
+    await $('.workspace-panel:not([hidden]) .plan-preview h1').waitForDisplayed();
+    await tabAction('Build plan');
+    const tasks = $('.message.user .user-text .plan-tasks');
+    await tasks.waitForExist();
+    const toggle = $('.message.user .show-more');
+    if (await toggle.isExisting()) {
+      await toggle.click();
+      await browser.waitUntil(async () => /Show less/.test(await toggle.getText()));
+    }
+    await browser.execute(() => {
+      document.querySelector('.message.user .user-text .plan-tasks')?.scrollIntoView({
+        block: 'center',
+      });
+    });
+    assert.equal(await tasks.isDisplayed(), true);
+    assert.equal(
+      await $('.message.user .user-text .markdown-code-block pre code.language-json').isExisting(),
+      false,
+    );
+    const bubbleText = await $('.message.user .user-text').getText();
+    assert.ok(!bubbleText.includes('"status"'), `unexpected raw JSON in chat bubble:\n${bubbleText}`);
+    const headingSpans = await tasks.$$('.plan-task-heading span').map((span) => span.getText());
+    assert.deepEqual(headingSpans, ['Tasks', '1 / 3']);
+    const rows = await tasks.$$('.plan-task');
+    assert.equal(rows.length, plan.todos.length);
+    assert.equal(await rows[0].$('input[type="checkbox"]').isSelected(), true);
+    assert.equal(await rows[1].$('small').getText(), 'In progress');
+    assert.equal(
+      await rows[2].$('span').getText(),
+      'Preserve _underscores_ and ```json fences literally',
+    );
+    await browser.waitUntil(
+      async () =>
+        (await invoke('snapshot')).threads.find((t) => t.id === threadId)?.status === 'idle',
+    );
+    await browser.saveScreenshot('test-results/plan-build-tasks.png');
+  });
+
+  it('renders persisted legacy unfenced Build-plan tasks as a checklist in chat', async () => {
+    const threadId = randomUUID();
+    const workflow = (operation, input = {}) => invoke('workflow', { threadId, operation, input });
+    await workflow('create', {
+      title: 'Legacy Build-plan tasks',
+      cwd: process.env.RIVER_PILOT_TEST_WORKSPACE,
+    });
+    const todos = [
+      { id: 'app-model', content: 'Update SettingsView, PairingView, RootView, ThreadListView, and NewMessageView', status: 'pending' },
+      { id: 'docs-tests', content: 'Run unit, sim, direct, privacy, and pre-commit validation', status: 'completed' },
+    ];
+    const legacyPrompt = [
+      'Implement this reviewed plan. Keep its task statuses current with update_plan (plan ID legacy-plan-1, reviewed revision 2). Read the latest revision before each update. Do not create a replacement plan.',
+      '',
+      '# Legacy plan',
+      '',
+      'Persisted before Build-plan tasks were rendered as a checklist.',
+      '',
+      '## Steps',
+      '',
+      '1. Verify legacy transcripts render as a checklist without raw JSON.',
+      '',
+      `Tasks:\n${JSON.stringify(todos, null, 2)}`,
+    ].join('\n');
+    const db = new DatabaseSync(join(process.env.RIVER_PILOT_DATA_DIR, 'threads.sqlite'));
+    try {
+      db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+      const now = new Date().toISOString();
+      const itemId = `${threadId}-legacy-build`;
+      const seq = 20000;
+      db.prepare('INSERT INTO items(thread_id,id,body,seq) VALUES(?,?,?,?)').run(
+        threadId,
+        itemId,
+        JSON.stringify({
+          id: itemId,
+          threadId,
+          kind: 'user',
+          state: 'complete',
+          text: legacyPrompt,
+          message: { type: 'text', text: legacyPrompt },
+          at: now,
+          doneAt: now,
+        }),
+        seq,
+      );
+      db.prepare("UPDATE sqlite_sequence SET seq=max(seq,?) WHERE name='events'").run(seq + 1);
+      db.exec('COMMIT');
+    } finally {
+      db.close();
+    }
+    await seedThreadOnReload(threadId);
+    await browser.refresh();
+    const tasks = $('.message.user .user-text .plan-tasks');
+    await tasks.waitForExist();
+    const toggle = $('.message.user .show-more');
+    if (await toggle.isExisting()) {
+      await toggle.click();
+      await browser.waitUntil(async () => /Show less/.test(await toggle.getText()));
+    }
+    await browser.execute(() => {
+      document.querySelector('.message.user .user-text .plan-tasks')?.scrollIntoView({
+        block: 'center',
+      });
+    });
+    assert.equal(await tasks.isDisplayed(), true);
+    assert.equal(
+      await $('.message.user .user-text .markdown-code-block pre code.language-json').isExisting(),
+      false,
+    );
+    const bubbleText = await $('.message.user .user-text').getText();
+    assert.ok(!bubbleText.includes('"status"'), `unexpected raw JSON in legacy bubble:\n${bubbleText}`);
+    const headingSpans = await tasks.$$('.plan-task-heading span').map((span) => span.getText());
+    assert.deepEqual(headingSpans, ['Tasks', '1 / 2']);
+    const rows = await tasks.$$('.plan-task');
+    assert.equal(rows.length, todos.length);
+    assert.equal(await rows[0].$('input[type="checkbox"]').isSelected(), false);
+    assert.equal(await rows[1].$('input[type="checkbox"]').isSelected(), true);
+    await browser.saveScreenshot('test-results/plan-build-tasks-legacy.png');
   });
 });

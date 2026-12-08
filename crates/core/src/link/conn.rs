@@ -1,16 +1,22 @@
-//! One connection of a link from the client's side: the transport child,
-//! its chunked reader, and its liveness.
+//! One connection of a link from the client's side: the transport child or
+//! native QUIC stream carrying it, its chunked reader, and its liveness.
 
 use std::{
     collections::{HashMap, VecDeque},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdin, ChildStdout},
+    sync::oneshot,
+    task::JoinHandle,
 };
 
 /// Outbound `river-pilot/ssh/1` tunnel configuration for a [`Transport::Ssh`] link.
@@ -26,7 +32,8 @@ pub struct IrohProxy {
 }
 
 /// How a client reaches its daemon. Each connection of a link is one
-/// independent run of the transport, so each has its own TCP queue.
+/// independent run of the transport, so each has its own TCP queue, except
+/// over a native link, where both are streams of one QUIC connection.
 #[derive(Clone, Debug)]
 pub enum Transport {
     /// `<program> -T <destination> <link>`, where `program` is `ssh` or
@@ -40,6 +47,13 @@ pub enum Transport {
         link: String,
         attach: String,
         iroh_proxy: Option<IrohProxy>,
+        /// With `iroh_proxy`, each connection first dials the daemon at its
+        /// endpoint natively, as a `river-pilot/link/1` stream from this
+        /// process's own Iroh endpoint (`phone_endpoint`), with no ssh; a
+        /// far end that serves no `river-pilot/link/1` (a daemon from before
+        /// it) is reached through `iroh_proxy` as before. Only a daemon,
+        /// which runs that endpoint, sets it.
+        native: bool,
     },
     /// A program whose stdio is the connection; tests and isolated daemons.
     /// A trailing `attach` or `link` word of the last argument names the
@@ -56,6 +70,21 @@ impl Transport {
             Transport::Command { .. } => None,
         }
     }
+
+    /// The endpoint and `[[dial]]` host a connection dials natively over
+    /// `river-pilot/link/1` before `iroh_proxy`, when it does.
+    pub(crate) fn native(&self) -> Option<(&str, &str)> {
+        match self {
+            Transport::Ssh {
+                destination,
+                iroh_proxy: Some(proxy),
+                native: true,
+                ..
+            } => Some((&proxy.endpoint, destination)),
+            Transport::Ssh { .. } | Transport::Command { .. } => None,
+        }
+    }
+
     /// Whether a connection's hello deadline waits for `ssh::READY`. Over
     /// ssh it starts only once the remote runs the bridge: ssh's own setup
     /// (connect, key exchange, authentication, the login shell) can take
@@ -106,6 +135,7 @@ impl Transport {
                 link,
                 attach,
                 iroh_proxy,
+                ..
             } => {
                 let remote = if legacy { attach } else { link };
                 let mut command = tokio::process::Command::new(program);
@@ -174,7 +204,7 @@ impl Transport {
         legacy: bool,
         use_iroh: bool,
         strict_host_key: bool,
-    ) -> Result<(Child, ChildStdin, ChildStdout, ChildStderr)> {
+    ) -> Result<Opened> {
         let mut command = self.command(legacy, use_iroh, strict_host_key).await?;
         command
             .stdin(Stdio::piped())
@@ -193,15 +223,294 @@ impl Transport {
             .stderr
             .take()
             .context("the connection has no stderr")?;
-        Ok((child, stdin, stdout, stderr))
+        Ok(Opened::child(child, stdin, stdout, stderr))
     }
+}
+
+/// A running connection of a link: the ssh or command child carrying it, or
+/// the task moving a native `river-pilot/link/1` stream's bytes.
+#[derive(Debug)]
+pub enum Running {
+    /// Boxed: a Windows `Child` is several times the size of a `Native`.
+    Child(Box<Child>),
+    Native(Native),
+}
+
+impl Running {
+    /// Waits for the connection to end, and says how it did.
+    pub async fn wait(&mut self) -> String {
+        match self {
+            Running::Child(child) => match child.wait().await {
+                Ok(status) => format!("the connection ended with {status}"),
+                Err(error) => format!("the connection could not be waited on: {error:#}"),
+            },
+            Running::Native(native) => native.wait().await,
+        }
+    }
+
+    /// Ends the connection; `wait` then returns at once.
+    pub fn start_kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Running::Child(child) => child.start_kill(),
+            Running::Native(native) => {
+                if let Some(kill) = native.kill.take() {
+                    let _ = kill.send(());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether the far end refused this native stream's connection as a
+    /// computer it lets reach `river-pilot/ssh/1` but grants no native
+    /// links (`CloseCode::NOT_LINKED`).
+    pub fn not_linked(&self) -> bool {
+        match self {
+            Running::Child(_) => false,
+            Running::Native(native) => native.not_linked.load(Ordering::Acquire),
+        }
+    }
+
+    /// Whether this end closed this native stream's connection: this
+    /// daemon's endpoint restarting, or a warm connection evicted, which
+    /// says nothing about whether the far end can be reached.
+    pub fn closed_here(&self) -> bool {
+        match self {
+            Running::Child(_) => false,
+            Running::Native(native) => native.closed_here.load(Ordering::Acquire),
+        }
+    }
+
+    /// Whether this is a native `river-pilot/link/1` stream.
+    pub fn is_native(&self) -> bool {
+        matches!(self, Running::Native(_))
+    }
+}
+
+/// A native `river-pilot/link/1` stream's pump (`open_native`).
+#[derive(Debug)]
+pub struct Native {
+    /// Told to reset the stream both ways and end.
+    kill: Option<oneshot::Sender<()>>,
+    pump: JoinHandle<String>,
+    /// How the pump ended, once `wait` saw it.
+    ended: Option<String>,
+    /// Set by the pump when the far end closed the connection as one it
+    /// grants no native links (`Running::not_linked`).
+    not_linked: Arc<AtomicBool>,
+    /// Set by the pump when this end closed the connection
+    /// (`Running::closed_here`).
+    closed_here: Arc<AtomicBool>,
+}
+
+impl Native {
+    async fn wait(&mut self) -> String {
+        if let Some(ended) = &self.ended {
+            return ended.clone();
+        }
+        let ended = match (&mut self.pump).await {
+            Ok(ended) => ended,
+            Err(error) => format!("the link stream's task failed: {error}"),
+        };
+        self.ended = Some(ended.clone());
+        ended
+    }
+}
+
+/// One connection, opened: what runs it, and its stdio.
+pub struct Opened {
+    pub running: Running,
+    pub stdin: Box<dyn AsyncWrite + Send + Unpin>,
+    pub stdout: Box<dyn AsyncRead + Send + Unpin>,
+    /// A child's stderr, for why it gave up; a native stream has none.
+    pub stderr: Option<ChildStderr>,
+}
+
+impl Opened {
+    fn child(child: Child, stdin: ChildStdin, stdout: ChildStdout, stderr: ChildStderr) -> Self {
+        Self {
+            running: Running::Child(Box::new(child)),
+            stdin: Box::new(stdin),
+            stdout: Box::new(stdout),
+            stderr: Some(stderr),
+        }
+    }
+}
+
+/// Why a native `river-pilot/link/1` connection did not open.
+#[derive(Debug)]
+pub enum NativeFailure {
+    /// The far end serves no `river-pilot/link/1` (a daemon from before it),
+    /// or grants this computer none: it is reached through
+    /// `river-pilot/ssh/1` instead.
+    Unserved(anyhow::Error),
+    /// The far end, or this daemon's endpoint, could not be reached.
+    Failed(anyhow::Error),
+}
+
+/// The bytes a native stream's pump holds each way between the link and
+/// the stream.
+const NATIVE_PIPE: usize = 256 * 1024;
+
+/// Opens one connection of a link as a `river-pilot/link/1` stream to
+/// `endpoint` from this daemon's Iroh endpoint, with the relay and address
+/// hints `iroh-hosts.toml` names for `destination`. Every such stream to one
+/// endpoint shares one QUIC connection (`phone_endpoint::open_link_stream`).
+pub(crate) async fn open_native(
+    endpoint: &str,
+    destination: &str,
+) -> std::result::Result<Opened, NativeFailure> {
+    let target = crate::iroh_hosts::parse_endpoint_id(endpoint).map_err(NativeFailure::Failed)?;
+    let destination = destination.to_owned();
+    let (relays, addrs) = tokio::task::spawn_blocking(move || {
+        let hosts = crate::iroh_hosts::IrohHosts::load().unwrap_or_default();
+        hosts
+            .dial_for(&destination)
+            .filter(|dial| dial.endpoint == target.to_string())
+            .map(|dial| {
+                (
+                    crate::iroh_hosts::parse_relay_hints(&dial.relays).unwrap_or_default(),
+                    crate::iroh_hosts::parse_addr_hints(&dial.addrs).unwrap_or_default(),
+                )
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|error| NativeFailure::Failed(anyhow!("reading iroh-hosts.toml: {error}")))?;
+    let stream = crate::phone_endpoint::open_link_stream(target, &relays, &addrs)
+        .await
+        .map_err(|error| {
+            if river_pilot_net::alpn_unserved(&error) || not_linked(&error) {
+                NativeFailure::Unserved(error)
+            } else {
+                NativeFailure::Failed(error)
+            }
+        })?;
+    let (ours, theirs) = tokio::io::duplex(NATIVE_PIPE);
+    let (kill, killed) = oneshot::channel();
+    let not_linked = Arc::new(AtomicBool::new(false));
+    let closed_here = Arc::new(AtomicBool::new(false));
+    let pump = tokio::spawn(pump(
+        stream,
+        theirs,
+        killed,
+        Closed {
+            not_linked: not_linked.clone(),
+            here: closed_here.clone(),
+        },
+    ));
+    let (stdout, stdin) = tokio::io::split(ours);
+    Ok(Opened {
+        running: Running::Native(Native {
+            kill: Some(kill),
+            pump,
+            ended: None,
+            not_linked,
+            closed_here,
+        }),
+        stdin: Box::new(stdin),
+        stdout: Box::new(stdout),
+        stderr: None,
+    })
+}
+
+/// Whether `error` says the far end lets this computer reach
+/// `river-pilot/ssh/1` but grants it no native links.
+fn not_linked(error: &anyhow::Error) -> bool {
+    river_pilot_net::closed_with(error, river_pilot_net::CloseCode::NOT_LINKED)
+}
+
+/// How a native stream's connection closed, as its pump saw it.
+struct Closed {
+    /// The far end grants this computer no native links.
+    not_linked: Arc<AtomicBool>,
+    /// This end closed it.
+    here: Arc<AtomicBool>,
+}
+
+/// Moves a native stream's bytes between it and `link` until the far end
+/// finishes or resets it, its connection closes, this daemon's endpoint
+/// shuts down, or `killed` is told (which resets the stream both ways).
+/// Returns how it ended. Dropping `stream` here, never later, lets the
+/// endpoint shut its sockets (`OpenedSshStream`).
+async fn pump(
+    mut stream: crate::phone_endpoint::OpenedSshStream,
+    link: tokio::io::DuplexStream,
+    mut killed: oneshot::Receiver<()>,
+    closed: Closed,
+) -> String {
+    let mut shutdown = stream.shutdown.clone();
+    let (mut from_link, mut to_link) = tokio::io::split(link);
+    let mut was_killed = false;
+    let ended = {
+        let send = &mut stream.send;
+        let recv = &mut stream.recv;
+        let up = async {
+            match tokio::io::copy(&mut from_link, send).await {
+                Ok(_) => {
+                    let _ = send.finish();
+                }
+                Err(_) => {
+                    let _ = send.reset(0u32.into());
+                }
+            }
+        };
+        let down = async {
+            let copied = tokio::io::copy(recv, &mut to_link).await;
+            let _ = to_link.shutdown().await;
+            copied
+        };
+        tokio::pin!(up, down);
+        let mut up_done = false;
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut killed => {
+                    was_killed = true;
+                    break "the connection was closed".to_owned();
+                }
+                () = shutdown.wait() => {
+                    break "this daemon's Iroh endpoint is shutting down".to_owned();
+                }
+                copied = &mut down => break match copied {
+                    Ok(_) => "the far end closed the link stream".to_owned(),
+                    Err(error) => {
+                        let error = anyhow::Error::from(error);
+                        if not_linked(&error) {
+                            closed.not_linked.store(true, Ordering::Release);
+                        }
+                        format!("the link stream failed: {error:#}")
+                    }
+                },
+                () = &mut up, if !up_done => up_done = true,
+            }
+        }
+    };
+    if was_killed {
+        let _ = stream.send.reset(0u32.into());
+        let _ = stream.recv.stop(0u32.into());
+    }
+    // However the stream ended, how its connection closed says why.
+    match stream.connection.close_reason() {
+        Some(reason)
+            if river_pilot_net::CloseCode::of(&reason)
+                == Some(river_pilot_net::CloseCode::NOT_LINKED) =>
+        {
+            closed.not_linked.store(true, Ordering::Release);
+        }
+        Some(river_pilot_net::iroh::endpoint::ConnectionError::LocallyClosed) => {
+            closed.here.store(true, Ordering::Release);
+        }
+        _ => {}
+    }
+    ended
 }
 
 /// Reads `stdout` in chunks until it ends: every chunk counts as heard,
 /// even mid-line, and each complete line goes to `line`. Stops early when
 /// either returns `false`.
 pub async fn read_lines(
-    mut stdout: ChildStdout,
+    mut stdout: impl AsyncRead + Unpin,
     mut current: impl FnMut() -> bool,
     mut arriving: impl FnMut(bool),
     mut line: impl FnMut(&str) -> bool,
@@ -396,6 +705,7 @@ mod tests {
             link: "river-pilot-daemon link".into(),
             attach: "river-pilot-daemon attach".into(),
             iroh_proxy: None,
+            native: false,
         };
         let mut all = Vec::new();
         for legacy in [false, true] {
@@ -525,6 +835,7 @@ mod tests {
                 command: proxy_cmd.clone(),
                 fallback_ssh: true,
             }),
+            native: true,
         };
 
         // With use_iroh = true, strict_host_key = true: SHELL=/bin/sh is forced,

@@ -13,9 +13,10 @@ actor TurnCache {
 
     private let client: SyncClient
     private let host: String
-    private let relay: RelayClient
+    private let relay: any RelayTransport
     private var pumping = false
     private var again = false
+    private var retired = false
     private var wake: Task<Void, Never>?
     /// Counts clears, so a pump drops the result of a call made before one.
     private var clears = 0
@@ -24,7 +25,7 @@ actor TurnCache {
     /// Opens, or creates, `file` for `host`, on a link the system marks
     /// `constrained` or not, holding at most `budgetBytes` of rows until
     /// `setBudget` gives it its share.
-    init(file: URL, host: String, relay: RelayClient, constrained: Bool) throws {
+    init(file: URL, host: String, relay: any RelayTransport, constrained: Bool) throws {
         client = try SyncClient(
             path: file.path, endpoint: host,
             limits: Limits(
@@ -94,6 +95,14 @@ actor TurnCache {
         try client.clear()
     }
 
+    /// Stops future pumps and scheduled wakes for a cache whose host was forgotten.
+    func retire() {
+        retired = true
+        clears += 1
+        wake?.cancel()
+        wake = nil
+    }
+
     /// Makes the calls the cache names until it names none or the client
     /// cannot carry one, which leaves the rest to the next pump. `changed`
     /// runs after each result: any of them can add, replace or drop the
@@ -101,6 +110,7 @@ actor TurnCache {
     /// again when it ends. A pump that ends while a slow reply holds the
     /// link back pumps again when it expires.
     func pump(changed: @escaping @Sendable () async -> Void) async {
+        guard !retired else { return }
         if pumping {
             again = true
             return
@@ -109,22 +119,23 @@ actor TurnCache {
         defer { pumping = false }
         repeat {
             again = false
+            guard !retired else { return }
             do {
-                while let request = try client.nextCall() {
+                while !retired, let request = try client.nextCall() {
                     let args = try JSONCoding.decoder.decode(JSONValue.self, from: Data(request.args.utf8))
                     let result: JSONValue
                     let asked = clears
                     do {
                         result = try await relay.call(host: host, request.call, args: args)
                     } catch let error as RelayError {
-                        guard asked == clears else { continue }
+                        guard !retired, asked == clears else { continue }
                         guard case .hostError = error else { return }
                         try client.refused()
                         if request.call == "turns" { continue }
                         report("asking for `\(request.call)`", error)
                         return
                     }
-                    guard asked == clears else { continue }
+                    guard !retired, asked == clears else { continue }
                     try client.reply(result: String(decoding: try JSONCoding.encoder.encode(result), as: UTF8.self))
                     await changed()
                 }
@@ -132,8 +143,8 @@ actor TurnCache {
                 report("keeping the cache current", error)
                 return
             }
-        } while again
-        if wake == nil, let wait = client.slowForSeconds() {
+        } while again && !retired
+        if !retired, wake == nil, let wait = client.slowForSeconds() {
             wake = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(wait))
                 await self?.woke(changed: changed)

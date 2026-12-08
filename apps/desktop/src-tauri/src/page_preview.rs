@@ -71,6 +71,12 @@ const MAX_HREF_BYTES: usize = 8 * 1024;
 /// Maximum UTF-8 bytes accepted for a selection reported from a preview.
 const MAX_SELECTION_BYTES: usize = 256 * 1024;
 
+/// Maximum find matches reported from a preview (matches `MATCH_LIMIT` in `findInChat.ts`).
+const MAX_FIND_MATCHES: u32 = 2000;
+
+/// Maximum UTF-8 bytes of extracted preview text sent to the parent regex worker.
+const MAX_FIND_TEXT_BYTES: usize = 2 * 1024 * 1024;
+
 /// Image MIME types permitted when serving workspace images to a preview.
 const ALLOWED_IMAGE_MIMES: [&str; 5] = [
     "image/png",
@@ -117,6 +123,20 @@ const PREVIEW_WORLD_SCRIPT_TEMPLATE: &str = r#"(() => {
   };
   addListener.call(document, 'pointerdown', reportInteract, true);
   addListener.call(document, 'keydown', reportInteract, true);
+  addListener.call(document, 'keydown', (event) => {
+    if (
+      event.isTrusted &&
+      !event.defaultPrevented &&
+      !event.repeat &&
+      event.key === 'Escape' &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey
+    ) {
+      send({ kind: 'escape', session });
+    }
+  }, false);
 
   const isMac = /mac/i.test(navigator.platform || '');
   addListener.call(document, 'click', (event) => {
@@ -152,7 +172,9 @@ const PREVIEW_WORLD_SCRIPT_TEMPLATE: &str = r#"(() => {
   }, false);
 
   let lastSelection = '';
+  let suppressFindSelection = false;
   const reportSelection = () => {
+    if (suppressFindSelection) return;
     const sel = window.getSelection();
     const raw = sel && !sel.isCollapsed && sel.rangeCount > 0 ? sel.toString() : '';
     const trimmed = raw.trim() ? raw : '';
@@ -165,6 +187,548 @@ const PREVIEW_WORLD_SCRIPT_TEMPLATE: &str = r#"(() => {
     send({ kind: 'selection', session, text: normalized });
   };
   addListener.call(document, 'selectionchange', reportSelection, false);
+
+  const FIND_LIMIT = 2000;
+  const FIND_MARK_LIMIT = 500;
+  const FIND_TIME_BUDGET_MS = 200;
+  const MAX_FIND_TEXT_BYTES = 2 * 1024 * 1024;
+  const FIND_UNREAD = new Set([
+    'style', 'script', 'noscript', 'template', 'defs', 'title', 'desc', 'input', 'select', 'textarea',
+  ]);
+  const FIND_BLOCKS = new Set([
+    'address', 'article', 'aside', 'blockquote', 'br', 'caption', 'dd', 'details', 'div', 'dl',
+    'dt', 'figcaption', 'figure', 'footer', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr',
+    'li', 'main', 'nav', 'ol', 'p', 'pre', 'section', 'summary', 'table', 'tbody', 'td', 'text',
+    'tfoot', 'th', 'thead', 'tr', 'ul',
+  ]);
+  let findId = 0;
+  let findRanges = [];
+  let findCurrent = 0;
+  let findMore = false;
+  let findAnchor = null;
+  let findIndex = null;
+  let findIndexRev = 0;
+  let findObserver = null;
+  let activeSearch = null;
+  let findRefreshTimer = 0;
+  let findStylesInstalled = false;
+  let clearSuppressTimer = 0;
+  let usedSelectionFallback = false;
+  let savedSelectionRanges = null;
+  let lastSentRev = 0;
+  let lastSentText = '';
+  let lastSentTruncated = false;
+  let findRetryCount = 0;
+
+  const installFindStyles = () => {
+    if (findStylesInstalled) return;
+    findStylesInstalled = true;
+    const css =
+      '::highlight(river-pilot-find){background-color:rgb(245 197 66 / 45%);}' +
+      '::highlight(river-pilot-find-current){background-color:rgb(245 140 20 / 85%);color:#1c1c1c;}';
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+      return;
+    } catch {}
+    try {
+      const style = document.createElement('style');
+      style.setAttribute('data-river-pilot-find', '');
+      style.textContent = css;
+      (document.head || document.documentElement).appendChild(style);
+    } catch {}
+  };
+
+  const restoreFallbackSelection = () => {
+    if (!usedSelectionFallback) return;
+    usedSelectionFallback = false;
+    const saved = savedSelectionRanges;
+    savedSelectionRanges = null;
+    try {
+      const sel = window.getSelection();
+      if (!sel) return;
+      if (clearSuppressTimer) {
+        clearTimeout(clearSuppressTimer);
+        clearSuppressTimer = 0;
+      }
+      suppressFindSelection = true;
+      sel.removeAllRanges();
+      if (saved) {
+        for (const r of saved) {
+          try {
+            if (r.startContainer.isConnected && r.endContainer.isConnected) sel.addRange(r);
+          } catch {}
+        }
+      }
+      const raw = !sel.isCollapsed && sel.rangeCount > 0 ? sel.toString() : '';
+      const trimmed = raw.trim() ? raw : '';
+      const normalized =
+        trimmed && trimmed.length <= MAX_SELECTION_BYTES && encoder.encode(trimmed).length <= MAX_SELECTION_BYTES
+          ? trimmed
+          : '';
+      if (normalized !== lastSelection) {
+        lastSelection = normalized;
+        send({ kind: 'selection', session, text: normalized });
+      }
+      clearSuppressTimer = setTimeout(() => {
+        clearSuppressTimer = 0;
+        suppressFindSelection = false;
+      }, 0);
+    } catch {
+      suppressFindSelection = false;
+    }
+  };
+
+  const clearFindHighlights = () => {
+    try {
+      if (window.CSS && CSS.highlights) {
+        CSS.highlights.delete('river-pilot-find');
+        CSS.highlights.delete('river-pilot-find-current');
+      }
+    } catch {}
+    restoreFallbackSelection();
+    findRanges = [];
+    findCurrent = 0;
+    findMore = false;
+  };
+
+  const clearFindMarks = () => {
+    activeSearch = null;
+    if (findRefreshTimer) {
+      clearTimeout(findRefreshTimer);
+      findRefreshTimer = 0;
+    }
+    clearFindHighlights();
+    findAnchor = null;
+    findIndex = null;
+    if (findObserver) {
+      findObserver.disconnect();
+      findObserver = null;
+    }
+  };
+
+  const paintFindMarks = () => {
+    if (!findRanges.length) {
+      clearFindHighlights();
+      return;
+    }
+    const active = findRanges[findCurrent];
+    if (typeof Highlight !== 'undefined' && window.CSS && CSS.highlights) {
+      installFindStyles();
+      const total = findRanges.length;
+      const half = Math.floor(FIND_MARK_LIMIT / 2);
+      const start = Math.max(0, Math.min(findCurrent - half, total - FIND_MARK_LIMIT));
+      const end = Math.min(total, start + FIND_MARK_LIMIT);
+      const all = new Highlight();
+      all.priority = 0;
+      for (let i = start; i < end; i++) all.add(findRanges[i]);
+      const cur = new Highlight(active);
+      cur.priority = 1;
+      CSS.highlights.set('river-pilot-find', all);
+      CSS.highlights.set('river-pilot-find-current', cur);
+      return;
+    }
+    try {
+      const sel = window.getSelection();
+      if (sel && active) {
+        if (!usedSelectionFallback) {
+          savedSelectionRanges = [];
+          for (let i = 0; i < sel.rangeCount; i++) {
+            try { savedSelectionRanges.push(sel.getRangeAt(i).cloneRange()); } catch {}
+          }
+          usedSelectionFallback = true;
+        }
+        if (clearSuppressTimer) clearTimeout(clearSuppressTimer);
+        suppressFindSelection = true;
+        sel.removeAllRanges();
+        sel.addRange(active);
+        const matchText = sel.toString();
+        const normalized = matchText.trim() ? matchText : '';
+        if (normalized !== lastSelection) {
+          lastSelection = normalized;
+          send({ kind: 'selection', session, text: normalized });
+        }
+        clearSuppressTimer = setTimeout(() => {
+          clearSuppressTimer = 0;
+          suppressFindSelection = false;
+        }, 0);
+      }
+    } catch {
+      suppressFindSelection = false;
+    }
+  };
+
+  const revealFindRange = (range, cover) => {
+    for (let el = range.startContainer.parentElement; el; el = el.parentElement) {
+      if (el.localName === 'details' && !el.open) el.open = true;
+    }
+    const isScroll = (v) => v === 'auto' || v === 'scroll' || v === 'overlay';
+    for (let el = range.startContainer.parentElement; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+      const wide = el.scrollWidth > el.clientWidth;
+      const tall = el.scrollHeight > el.clientHeight;
+      if (!wide && !tall) continue;
+      const st = getComputedStyle(el);
+      const box = el.getBoundingClientRect();
+      const rect = range.getBoundingClientRect();
+      if (wide && isScroll(st.overflowX)) {
+        if (rect.left < box.left) el.scrollLeft += rect.left - box.left - 24;
+        else if (rect.right > box.right) el.scrollLeft += rect.right - box.right + 24;
+      }
+      if (tall && isScroll(st.overflowY)) {
+        if (rect.top < box.top) el.scrollTop += rect.top - box.top - 24;
+        else if (rect.bottom > box.bottom) el.scrollTop += rect.bottom - box.bottom + 24;
+      }
+    }
+    const rect = range.getBoundingClientRect();
+    const visibleTop = Math.max(0, Number.isFinite(cover) ? cover : 0);
+    const visibleBottom = window.innerHeight || document.documentElement.clientHeight || 0;
+    const visibleRight = window.innerWidth || document.documentElement.clientWidth || 0;
+    let dx = 0;
+    let dy = 0;
+    if (visibleRight > 0 && (rect.height > 0 || rect.width > 0)) {
+      if (rect.left < 0 || rect.right > visibleRight) {
+        dx = (rect.left + rect.right) / 2 - visibleRight / 2;
+      }
+    }
+    if (visibleBottom > visibleTop && (rect.height > 0 || rect.width > 0)) {
+      if (rect.top < visibleTop || rect.bottom > visibleBottom) {
+        dy = (rect.top + rect.bottom) / 2 - (visibleTop + visibleBottom) / 2;
+      }
+    }
+    if (dx !== 0 || dy !== 0) {
+      window.scrollBy(dx, dy);
+    }
+  };
+
+  const collectFindIndex = () => {
+    const parts = [];
+    const nodes = [];
+    const starts = [];
+    const lengths = [];
+    const maps = [];
+    let pos = 0;
+    let lastWasSpace = true;
+    let truncated = false;
+    let visited = 0;
+    const t0 = performance.now();
+    const pushSep = () => {
+      if (pos > 0 && parts[parts.length - 1] !== '\n') {
+        parts.push('\n');
+        pos += 1;
+        lastWasSpace = true;
+      }
+    };
+    const walk = (node, pre) => {
+      if (truncated) return;
+      if ((++visited & 255) === 0 && performance.now() - t0 > FIND_TIME_BUDGET_MS) {
+        truncated = true;
+        return;
+      }
+      if (node.nodeType === Node.TEXT_NODE) {
+        let raw = node.data || '';
+        if (!raw) return;
+        const remaining = MAX_FIND_TEXT_BYTES - pos;
+        if (remaining <= 0) {
+          truncated = true;
+          return;
+        }
+        if (raw.length > remaining) {
+          raw = raw.slice(0, remaining);
+          if (/[\ud800-\udbff]$/.test(raw)) raw = raw.slice(0, -1);
+          truncated = true;
+        }
+        if (!raw) return;
+        if (pre) {
+          nodes.push(node);
+          starts.push(pos);
+          lengths.push(raw.length);
+          maps.push(null);
+          parts.push(raw);
+          pos += raw.length;
+          lastWasSpace = /\s$/.test(raw);
+          return;
+        }
+        let out = '';
+        const map = [];
+        for (let i = 0; i < raw.length; i++) {
+          const ch = raw[i];
+          if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+            if (!lastWasSpace) {
+              map.push(i);
+              out += ' ';
+              lastWasSpace = true;
+            }
+          } else {
+            map.push(i);
+            out += ch;
+            lastWasSpace = false;
+          }
+        }
+        if (!out) return;
+        map.push(raw.length);
+        nodes.push(node);
+        starts.push(pos);
+        lengths.push(out.length);
+        maps.push(map);
+        parts.push(out);
+        pos += out.length;
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const el = node;
+      const tag = (el.localName || '').toLowerCase();
+      if (FIND_UNREAD.has(tag) || el.hasAttribute('hidden')) return;
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') return;
+      const ws = st.whiteSpace || '';
+      const childPre = ws === 'pre' || ws === 'pre-wrap' || ws === 'break-spaces';
+      const block = FIND_BLOCKS.has(tag);
+      if (block) pushSep();
+      for (let child = el.firstChild; child; child = child.nextSibling) {
+        walk(child, childPre);
+        if (truncated) return;
+      }
+      if (block) pushSep();
+    };
+    if (document.body) walk(document.body, false);
+    const text = parts.join('');
+    return { text, lower: null, nodes, starts, lengths, maps, truncated };
+  };
+
+  const ensureFindIndex = () => {
+    if (!findIndex) {
+      findIndex = collectFindIndex();
+      findIndexRev += 1;
+      if (!findObserver && document.body && typeof MutationObserver !== 'undefined') {
+        findObserver = new MutationObserver(() => {
+          findIndex = null;
+          findRanges = [];
+          if (!activeSearch) return;
+          if (!findRefreshTimer) {
+            findRefreshTimer = setTimeout(() => {
+              findRefreshTimer = 0;
+              const current = activeSearch;
+              if (!current) return;
+              if (current.mode === 'literal') {
+                runLiteralFind(current.id, current.query, current.matchCase, current.cover);
+              } else {
+                readFindText(current.id, false, current.cover);
+              }
+            }, 250);
+          }
+        });
+        findObserver.observe(document.body, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ['hidden', 'style', 'class'],
+        });
+      }
+    }
+    return findIndex;
+  };
+
+  const locateNode = (starts, lengths, offset) => {
+    let lo = 0;
+    let hi = starts.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (offset < starts[mid]) hi = mid - 1;
+      else if (offset >= starts[mid] + lengths[mid]) lo = mid + 1;
+      else return mid;
+    }
+    return -1;
+  };
+
+  const finishFrameFind = (id, idx, offsets, more, cover) => {
+    const ranges = [];
+    const pairs = Math.min(offsets.length - (offsets.length & 1), FIND_LIMIT * 2);
+    for (let i = 0; i < pairs; i += 2) {
+      const sOff = offsets[i];
+      const eOff = offsets[i + 1];
+      if (typeof sOff !== 'number' || typeof eOff !== 'number' || eOff <= sOff) continue;
+      const sIdx = locateNode(idx.starts, idx.lengths, sOff);
+      const eIdx = locateNode(idx.starts, idx.lengths, eOff - 1);
+      if (sIdx !== -1 && eIdx !== -1) {
+        const sRel = sOff - idx.starts[sIdx];
+        const eRel = eOff - idx.starts[eIdx];
+        const sMap = idx.maps[sIdx];
+        const eMap = idx.maps[eIdx];
+        const range = document.createRange();
+        range.setStart(idx.nodes[sIdx], sMap ? sMap[sRel] : sRel);
+        range.setEnd(idx.nodes[eIdx], eMap ? eMap[eRel] : eRel);
+        ranges.push(range);
+      }
+    }
+    const isMore = Boolean(more || idx.truncated);
+    if (!ranges.length) {
+      clearFindHighlights();
+      findMore = isMore;
+      send({ kind: 'find', session, id, count: 0, current: 0, more: isMore });
+      return;
+    }
+    findRanges = ranges;
+    findMore = isMore;
+    let chosen = -1;
+    if (findAnchor && findAnchor.node && findAnchor.node.isConnected) {
+      try {
+        const pt = document.createRange();
+        const len = findAnchor.node.length ?? findAnchor.node.childNodes.length;
+        pt.setStart(findAnchor.node, Math.min(findAnchor.offset, len));
+        let lo = 0;
+        let hi = ranges.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (ranges[mid].compareBoundaryPoints(Range.START_TO_START, pt) >= 0) hi = mid;
+          else lo = mid + 1;
+        }
+        chosen = Math.min(lo, ranges.length - 1);
+      } catch {}
+    }
+    if (chosen === -1) {
+      const top = Math.max(0, Number.isFinite(cover) ? cover : 0);
+      const bottom = window.innerHeight || document.documentElement.clientHeight || 0;
+      for (let i = 0; i < ranges.length; i++) {
+        const r = ranges[i].getBoundingClientRect();
+        if (r.bottom > top && r.top < bottom && (r.height > 0 || r.width > 0)) {
+          chosen = i;
+          break;
+        }
+      }
+      if (chosen === -1) chosen = 0;
+    }
+    findCurrent = chosen;
+    findAnchor = { node: ranges[chosen].startContainer, offset: ranges[chosen].startOffset };
+    paintFindMarks();
+    revealFindRange(ranges[chosen], cover);
+    send({ kind: 'find', session, id, count: ranges.length, current: findCurrent, more: findMore });
+  };
+
+  const lowerIndexOf = (idx) => {
+    if (idx.lower) return idx.lower;
+    const folded = idx.text.toLowerCase();
+    if (folded.length === idx.text.length) {
+      idx.lower = { text: folded, map: null };
+      return idx.lower;
+    }
+    // Preserve exact UTF-16 offsets when case folding changes string length (e.g. "İ" -> "i\u0307").
+    const parts = [];
+    const map = [];
+    for (let i = 0; i < idx.text.length; i++) {
+      const ch = idx.text[i];
+      const low = ch.toLowerCase();
+      parts.push(low);
+      for (let j = 0; j < low.length; j++) map.push(i);
+    }
+    map.push(idx.text.length);
+    idx.lower = { text: parts.join(''), map };
+    return idx.lower;
+  };
+
+  // Literal search uses a single linear-time forward indexOf pass (no user RegExp on the preview thread).
+  const runLiteralFind = (id, query, matchCase, cover) => {
+    findId = id;
+    if (findRefreshTimer) {
+      clearTimeout(findRefreshTimer);
+      findRefreshTimer = 0;
+    }
+    if (typeof query !== 'string' || !query || query.length > 16384) {
+      activeSearch = null;
+      clearFindHighlights();
+      send({ kind: 'find', session, id, count: 0, current: 0 });
+      return;
+    }
+    activeSearch = { mode: 'literal', id, query, matchCase: Boolean(matchCase), cover };
+    const idx = ensureFindIndex();
+    const folded = matchCase ? null : lowerIndexOf(idx);
+    const needle = matchCase ? query : query.toLowerCase();
+    const haystack = folded ? folded.text : idx.text;
+    const offsetMap = folded ? folded.map : null;
+    const offsets = [];
+    let more = false;
+    // A needle without '\n' can never span across a line break, so one forward pass suffices.
+    if (needle.length > 0 && !needle.includes('\n')) {
+      let at = haystack.indexOf(needle);
+      while (at !== -1) {
+        if (offsets.length >= FIND_LIMIT * 2) {
+          more = true;
+          break;
+        }
+        const rawStart = offsetMap ? offsetMap[at] : at;
+        const rawEnd = offsetMap ? offsetMap[at + needle.length] : at + needle.length;
+        if (rawEnd > rawStart) offsets.push(rawStart, rawEnd);
+        at = haystack.indexOf(needle, at + needle.length);
+      }
+    }
+    finishFrameFind(id, idx, offsets, more, cover);
+  };
+
+  const readFindText = (id, isRetry, cover) => {
+    if (!isRetry) findRetryCount = 0;
+    findId = id;
+    if (findRefreshTimer) {
+      clearTimeout(findRefreshTimer);
+      findRefreshTimer = 0;
+    }
+    activeSearch = { mode: 'regex', id, cover: cover ?? (activeSearch ? activeSearch.cover : 0) };
+    const idx = ensureFindIndex();
+    let text = idx.text;
+    let truncated = idx.truncated;
+    if (text.length > MAX_FIND_TEXT_BYTES || encoder.encode(text).length > MAX_FIND_TEXT_BYTES) {
+      truncated = true;
+      let hi = Math.min(text.length, MAX_FIND_TEXT_BYTES);
+      while (hi > 0 && encoder.encode(text.slice(0, hi)).length > MAX_FIND_TEXT_BYTES) {
+        hi = Math.floor(hi * 0.9);
+      }
+      text = text.slice(0, hi);
+      if (/[\ud800-\udbff]$/.test(text)) text = text.slice(0, -1);
+    }
+    lastSentRev = findIndexRev;
+    lastSentText = text;
+    lastSentTruncated = truncated;
+    send({ kind: 'find_text', session, id, revision: findIndexRev, text, truncated });
+  };
+
+  const applyFindOffsets = (id, revision, offsets, more, cover) => {
+    // Reject delayed worker replies for an older snapshot revision.
+    if (id !== findId || !Array.isArray(offsets) || revision !== lastSentRev) return;
+    if (activeSearch && activeSearch.id === id) activeSearch.cover = cover;
+    if (!findIndex || revision !== findIndexRev) {
+      const fresh = ensureFindIndex();
+      const unchanged = lastSentTruncated
+        ? fresh.text.startsWith(lastSentText)
+        : fresh.text === lastSentText;
+      if (!unchanged) {
+        if (findRetryCount < 2) {
+          findRetryCount += 1;
+          readFindText(id, true, cover);
+          return;
+        }
+        // Retries exhausted on a continuously mutating page: never apply stale offsets to changed text.
+        clearFindHighlights();
+        findMore = true;
+        send({ kind: 'find', session, id, count: 0, current: 0, more: true });
+        return;
+      }
+      finishFrameFind(id, fresh, offsets, Boolean(more), cover);
+      return;
+    }
+    finishFrameFind(id, findIndex, offsets, Boolean(more), cover);
+  };
+
+  const stepFrameFind = (id, delta, cover) => {
+    if (id !== findId || !findRanges.length) return;
+    const len = findRanges.length;
+    const step = Number.isFinite(delta) ? Math.trunc(delta) : 1;
+    findCurrent = ((findCurrent + step) % len + len) % len;
+    const active = findRanges[findCurrent];
+    findAnchor = { node: active.startContainer, offset: active.startOffset };
+    paintFindMarks();
+    revealFindRange(active, cover);
+    send({ kind: 'find', session, id, count: len, current: findCurrent, more: findMore });
+  };
 
   const hashes = [location.hash];
   let hashPos = 0;
@@ -188,12 +752,26 @@ const PREVIEW_WORLD_SCRIPT_TEMPLATE: &str = r#"(() => {
   }, false);
 
   addListener.call(window, 'message', (event) => {
-    if (event.source !== window.parent) return;
-    if (event.data && typeof event.data === 'object' && event.data.type === 'river-pilot.clearSelection') {
+    if (!event.isTrusted || event.source !== window.parent) return;
+    const data = event.data;
+    if (!data || typeof data !== 'object') return;
+    if (data.type === 'river-pilot.clearSelection') {
       const sel = window.getSelection();
       if (sel) sel.removeAllRanges();
       lastSelection = '';
       send({ kind: 'selection', session, text: '' });
+    } else if (data.type === 'river-pilot.find') {
+      if (typeof data.id === 'number') runLiteralFind(data.id, data.query, Boolean(data.matchCase), data.cover);
+    } else if (data.type === 'river-pilot.findRead') {
+      if (typeof data.id === 'number') readFindText(data.id, false, data.cover);
+    } else if (data.type === 'river-pilot.findApply') {
+      if (typeof data.id === 'number' && typeof data.revision === 'number') {
+        applyFindOffsets(data.id, data.revision, data.offsets, data.more, data.cover);
+      }
+    } else if (data.type === 'river-pilot.findStep') {
+      if (typeof data.id === 'number') stepFrameFind(data.id, data.delta, data.cover);
+    } else if (data.type === 'river-pilot.findClear') {
+      clearFindMarks();
     }
   }, false);
 })();"#;
@@ -231,6 +809,28 @@ pub enum PreviewBridgeEvent {
     Interact {
         session: String,
         at: u64,
+    },
+    /// A trusted unhandled Escape key pressed inside the preview frame.
+    Escape {
+        session: String,
+    },
+    /// Match count and active index reported by in-frame find (`river-pilot.find`).
+    Find {
+        session: String,
+        id: u32,
+        count: u32,
+        current: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
+    /// Extracted visible text reported to the parent window for cancellable worker regex search.
+    FindText {
+        session: String,
+        id: u32,
+        revision: u32,
+        text: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
     },
 }
 
@@ -811,6 +1411,48 @@ fn parse_bridge_message(raw: &str, previews: &PagePreviews) -> Option<PreviewBri
         PreviewBridgeEvent::Interact { session, at } => previews
             .contains(&session)
             .then_some(PreviewBridgeEvent::Interact { session, at }),
+        PreviewBridgeEvent::Escape { session } => previews
+            .contains(&session)
+            .then_some(PreviewBridgeEvent::Escape { session }),
+        PreviewBridgeEvent::Find {
+            session,
+            id,
+            count,
+            current,
+            more,
+        } => {
+            if !previews.contains(&session) || count > MAX_FIND_MATCHES {
+                return None;
+            }
+            if (count == 0 && current != 0) || (count > 0 && current >= count) {
+                return None;
+            }
+            Some(PreviewBridgeEvent::Find {
+                session,
+                id,
+                count,
+                current,
+                more,
+            })
+        }
+        PreviewBridgeEvent::FindText {
+            session,
+            id,
+            revision,
+            text,
+            truncated,
+        } => {
+            if !previews.contains(&session) || text.len() > MAX_FIND_TEXT_BYTES {
+                return None;
+            }
+            Some(PreviewBridgeEvent::FindText {
+                session,
+                id,
+                revision,
+                text,
+                truncated,
+            })
+        }
     }
 }
 
@@ -1427,6 +2069,108 @@ mod tests {
                 session: opened.session.clone(),
                 text: "Ship the fix".to_owned(),
             })
+        );
+
+        let find_hit = serde_json::json!({
+            "kind": "find",
+            "session": opened.session,
+            "id": 3,
+            "count": 4,
+            "current": 1,
+            "more": false
+        })
+        .to_string();
+        assert_eq!(
+            parse_bridge_message(&find_hit, &previews),
+            Some(PreviewBridgeEvent::Find {
+                session: opened.session.clone(),
+                id: 3,
+                count: 4,
+                current: 1,
+                more: false,
+            })
+        );
+        // Zero matches requires current == 0; out-of-range current or oversized count are rejected.
+        assert_eq!(
+            parse_bridge_message(
+                &serde_json::json!({"kind":"find","session":opened.session,"id":4,"count":0,"current":0})
+                    .to_string(),
+                &previews
+            ),
+            Some(PreviewBridgeEvent::Find {
+                session: opened.session.clone(),
+                id: 4,
+                count: 0,
+                current: 0,
+                more: false,
+            })
+        );
+        assert!(
+            parse_bridge_message(
+                &serde_json::json!({"kind":"find","session":opened.session,"id":5,"count":0,"current":1})
+                    .to_string(),
+                &previews
+            )
+            .is_none()
+        );
+        assert!(
+            parse_bridge_message(
+                &serde_json::json!({"kind":"find","session":opened.session,"id":6,"count":2,"current":2})
+                    .to_string(),
+                &previews
+            )
+            .is_none()
+        );
+        assert!(
+            parse_bridge_message(
+                &serde_json::json!({"kind":"find","session":opened.session,"id":7,"count":MAX_FIND_MATCHES + 1,"current":0})
+                    .to_string(),
+                &previews
+            )
+            .is_none()
+        );
+        let find_text = serde_json::json!({
+            "kind": "find_text",
+            "session": opened.session,
+            "id": 8,
+            "revision": 1,
+            "text": "Garnet report",
+            "truncated": false
+        })
+        .to_string();
+        assert_eq!(
+            parse_bridge_message(&find_text, &previews),
+            Some(PreviewBridgeEvent::FindText {
+                session: opened.session.clone(),
+                id: 8,
+                revision: 1,
+                text: "Garnet report".to_owned(),
+                truncated: false,
+            })
+        );
+        assert!(
+            parse_bridge_message(
+                &serde_json::json!({"kind":"find_text","session":"unknown","id":9,"revision":1,"text":"hi"})
+                    .to_string(),
+                &previews
+            )
+            .is_none()
+        );
+        assert_eq!(
+            parse_bridge_message(
+                &serde_json::json!({"kind":"escape","session":opened.session}).to_string(),
+                &previews
+            ),
+            Some(PreviewBridgeEvent::Escape {
+                session: opened.session.clone(),
+            })
+        );
+        assert!(
+            parse_bridge_message(
+                &serde_json::json!({"kind":"escape","session":"unknown"}).to_string(),
+                &previews
+            )
+            .is_none()
         );
 
         // Unknown session, empty href, and oversized payloads are dropped.

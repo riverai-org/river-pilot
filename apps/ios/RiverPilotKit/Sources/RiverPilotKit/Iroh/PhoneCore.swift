@@ -388,10 +388,17 @@ public protocol IrohSession: AnyObject, Sendable {
     /// Whether the connection has ended, by either side, read without
     /// waiting or reading (the library's `is_closed`).
     var hasEnded: Bool { get }
+    /// Seals the session so no new frames are read from the network while letting `recv()` drain
+    /// frames already accepted into the inbox.
+    func seal()
     /// Ends the session; pending and later calls end with `closed` or
     /// `cancelled`. (`shutdown`, not `close`, so Kotlin's `AutoCloseable`
     /// keeps its own.)
     func shutdown()
+}
+
+public extension IrohSession {
+    func seal() { shutdown() }
 }
 
 /// One dial to the daemon, from the hello to its welcome.

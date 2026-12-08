@@ -62,6 +62,7 @@ const ACTIONS: Record<KeyAction, Entry | { omit: string }> = {
   find_in_chat: { group: 'Thread', enabled: open },
   select_thread: { omit: 'It takes a number; the palette lists the threads.' },
   go_to_tab: { omit: 'It takes a number; the tab strip lists the tabs.' },
+  search_tabs: { group: 'Go' },
   move_thread_up: { group: 'Thread', enabled: live },
   move_thread_down: { group: 'Thread', enabled: live },
   navigate_back: { group: 'Go' },
@@ -103,6 +104,7 @@ const ACTIONS: Record<KeyAction, Entry | { omit: string }> = {
   quick_open: { group: 'File', enabled: open },
   save: { group: 'File', enabled: open },
   close_tab: { group: 'File', enabled: open },
+  close_other_tabs: { group: 'File', enabled: open },
   // As its key: App opens Settings, and counts it, where it is not open already.
   settings: { group: 'App' },
   refresh_thread: { group: 'App', run: (context) => context.refreshThread() },

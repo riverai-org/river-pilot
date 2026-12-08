@@ -524,6 +524,11 @@ describe('River Pilot desktop', () => {
     const builtRequest = (await $$('.message.user .user-text')).at(-1);
     assert.equal(await builtRequest.$('h1').getText(), 'Result');
     assert.ok((await builtRequest.getText()).includes('Bound the retries.'));
+    assert.equal(await builtRequest.$('.plan-tasks').isExisting(), false);
+    assert.equal(
+      await builtRequest.$('.markdown-code-block pre code.language-json').isExisting(),
+      false,
+    );
     await browser.waitUntil(async () => (await threadStatus('Thread 3')).includes('idle'));
   });
 
@@ -1694,9 +1699,15 @@ describe('River Pilot desktop', () => {
 
   it('edits config from the settings window and persists it', async () => {
     const backend = await $('button[aria-label="Model backend"]');
-    assert.match(await backend.getText(), /127\.0\.0\.1:\d+/, 'names the host requests go to');
-    assert.match(await backend.getAttribute('title'), /Responses API → 127\.0\.0\.1/);
+    // The bar names the provider; the host requests go to is the tooltip's and the popover's.
+    const named = await backend.getText();
+    assert.match(named, /^(OpenAI|ChatGPT)$/, named);
+    assert.match(await backend.getAttribute('title'), /Responses API → 127\.0\.0\.1:\d+/);
     await backend.click();
+    const popover = $('.backend-menu');
+    await popover.waitForDisplayed();
+    assert.match(await popover.$('.backend-popover-url').getText(), /127\.0\.0\.1:\d+/);
+    await popover.$('button=Manage providers…').click();
     await $('.settings-window').waitForDisplayed();
     assert.ok(await $('.settings-window').$('.provider-name=OpenAI').isDisplayed());
     await browser.keys('Escape');
@@ -2729,9 +2740,16 @@ conn.close()
     assert.equal(reviewed.todos[0].status, 'completed');
     await tabAction('Build plan');
     await browser.waitUntil(async () => (await $$('.message.user')).length === 2);
-    const sent = await (await $$('.message.user .user-text')).at(-1).getText();
+    const builtBubble = (await $$('.message.user .user-text')).at(-1);
+    const sent = await builtBubble.getText();
     assert.match(sent, /Build this reviewed version/);
     assert.match(sent, new RegExp(`reviewed revision ${reviewed.revision}`));
+    assert.equal(await builtBubble.$('.plan-tasks').isExisting(), true);
+    assert.equal(
+      await builtBubble.$('.markdown-code-block pre code.language-json').isExisting(),
+      false,
+    );
+    assert.equal(await builtBubble.$('.plan-task.completed input[type="checkbox"]').isSelected(), true);
     await browser.waitUntil(async () => (await threadStatus('Plan review')).includes('idle'));
     await reloadApp();
     await $('.workspace-panel:not([hidden]) .plan-preview h1').waitForDisplayed();

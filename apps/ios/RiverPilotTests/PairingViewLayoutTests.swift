@@ -39,8 +39,8 @@ struct PairingViewLayoutTests {
             sleep: { _ in try await Task.sleep(for: .seconds(3_600)) })
     }
 
-    private func mount(_ model: AppModel, replacing: Bool = false) -> (UIWindow, UIHostingController<AnyView>) {
-        let host = UIHostingController(rootView: AnyView(NavigationStack { PairingView(model: model, replacing: replacing) }))
+    private func mount(_ model: AppModel, adding: Bool = false) -> (UIWindow, UIHostingController<AnyView>) {
+        let host = UIHostingController(rootView: AnyView(NavigationStack { PairingView(model: model, adding: adding) }))
         let window = UIWindow(frame: Self.viewport)
         if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
             window.windowScene = scene
@@ -255,10 +255,10 @@ struct PairingViewLayoutTests {
         expectAboveFold(errorFrame, limit: limit, "pairing error row")
     }
 
-    @Test func replacingModeRendersApprovalAndFailureAtTopSectionAboveTheFold() async throws {
+    @Test func addingModeRendersApprovalAndFailureAtTopSectionAboveTheFold() async throws {
         let client = FakeClient()
         let model = makeModel(client: client)
-        let (window, host) = mount(model, replacing: true)
+        let (window, host) = mount(model, adding: true)
         defer {
             model.cancelPairing()
             window.isHidden = true

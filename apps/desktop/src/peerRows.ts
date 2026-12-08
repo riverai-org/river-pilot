@@ -31,6 +31,24 @@ export function exchangeRow(item: Item): PeerRow | undefined {
   return { kind: 'peers', id: item.id, from: thread, items: [item], shown: item, exchange };
 }
 
+/**
+ * The ID of the newest outgoing peer reply (`item.kind === 'assistant' && item.to`)
+ * in the transcript rows, so single-reply threads always start unfolded and multi-turn
+ * peer threads keep the latest deliverable open while folding earlier superseded ones.
+ */
+export function latestPeerReplyId(
+  rows: readonly (
+    Item | PeerRow | { kind: 'collapsed'; entries: readonly (Item | PeerRow | WorkRun)[] }
+  )[],
+): string | undefined {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.kind === 'collapsed' || row.kind === 'peers') continue;
+    if (peerExchange(row) === 'reply') return row.id;
+  }
+  return undefined;
+}
+
 /** The sender of an event a script posted with `river-pilot daemon send`, alone
  * or as `script:<label>` (`script_event::SENDER`); never a thread id. */
 export const SCRIPT_SENDER = 'script';

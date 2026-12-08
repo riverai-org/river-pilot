@@ -64,8 +64,8 @@ it('offers to expand a table only while it overflows its region', async () => {
   await act(async () => resize());
   const expand = container.querySelector<HTMLButtonElement>('.expand-table');
   expect(expand?.getAttribute('aria-label')).toBe('Expand table');
-  expect(expand?.textContent).toContain('Expand table');
-  expect(container.querySelector('.markdown-table-tools')?.textContent).toContain(
+  expect(expand?.textContent).toContain('Expand');
+  expect(container.querySelector('.markdown-table-tools')?.textContent).not.toContain(
     'Scroll horizontally',
   );
   expect(container.querySelector('.markdown-table-block')?.classList).toContain('is-overflowing');

@@ -120,7 +120,8 @@ describe('model route labels', () => {
     expect(route.known).toBe(true);
     expect(route.api).toBe('Interactions');
     expect(route.host).toBe('generativelanguage.googleapis.com');
-    expect(route.label).toBe('Google · generativelanguage.googleapis.com');
+    expect(route.label).toBe('Google');
+    expect(route.baseUrl).toContain('generativelanguage.googleapis.com');
     expect(route.auth).toBe('env:GEMINI_API_KEY');
   });
 
@@ -135,7 +136,8 @@ describe('model route labels', () => {
       account: 'chatgpt',
     });
     expect(route.host).toBe('relay.example');
-    expect(route.label).toBe('ChatGPT · relay.example');
+    expect(route.label).toBe('ChatGPT');
+    expect(route.baseUrl).toBe('https://relay.example/codex');
     expect(route.auth).toBe('session:chatgpt');
     expect(backendFor(defaultConfig, 'gpt-5.5').known).toBe(false);
   });
@@ -154,7 +156,8 @@ describe('model route labels', () => {
       ],
     };
     const route = backendFor(config, 'mine/vendor/model-id');
-    expect(route.label).toBe('Mine · api.example');
+    expect(route.label).toBe('Mine');
+    expect(route.host).toBe('api.example');
     expect(route.api).toBe('Chat Completions');
     expect(route.auth).toBe('token');
     expect(JSON.stringify(route)).not.toContain('secret');
@@ -177,7 +180,8 @@ describe('model route labels', () => {
       ],
     };
     const route = backendFor(config, 'hosted-messages/claude-fixture');
-    expect(route.label).toBe('Hosted · hosted.example');
+    expect(route.label).toBe('Hosted');
+    expect(route.host).toBe('hosted.example');
     expect(route.api).toBe('Messages');
     // As the host resolves a model named without its provider.
     expect(
@@ -190,7 +194,32 @@ describe('model route labels', () => {
         auth: 'session:hosted',
         account: 'hosted',
       }).label,
-    ).toBe('Hosted · hosted.example');
+    ).toBe('Hosted');
+  });
+  it('falls back to the host for a provider with no name', () => {
+    const route = backendFor(defaultConfig, 'nameless-model', {
+      provider: '',
+      providerName: '',
+      model: 'nameless-model',
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      api: 'Chat Completions',
+      auth: 'none',
+    });
+    expect(route.name).toBe('');
+    expect(route.label).toBe('127.0.0.1:8080');
+    const config = {
+      ...defaultConfig,
+      providers: [
+        {
+          id: 'custom',
+          name: '',
+          api: 'chat' as const,
+          baseUrl: 'https://models.example.net/v1',
+          credential: 'env:CUSTOM_KEY',
+        },
+      ],
+    };
+    expect(backendFor(config, 'custom/model-id').label).toBe('models.example.net');
   });
 });
 

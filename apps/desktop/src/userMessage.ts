@@ -1,4 +1,4 @@
-import type { Item, Message, PageReply } from './types';
+import type { Item, Message, PageReply, PlanTask } from './types';
 import type { MachineFileRequest } from './workspace';
 
 /**
@@ -79,6 +79,92 @@ export function answeredQuestions(item: Item, question?: Item) {
   return question?.request?.questions ?? item.request?.questions ?? [];
 }
 
+const PLAN_BUILD_PREFIX =
+  'Implement this reviewed plan. Keep its task statuses current with update_plan (';
+const PLAN_BUILD_TASKS_MARKER = '\n\nTasks:\n';
+const PLAN_TASK_STATUSES = new Set<PlanTask['status']>([
+  'pending',
+  'in_progress',
+  'completed',
+  'cancelled',
+]);
+
+export interface PlanBuildMessage {
+  /** Plan instructions, title, summary, and Markdown body before the `Tasks:` section. */
+  body: string;
+  /** Parsed task snapshot from the trailing `Tasks:` JSON array. */
+  tasks: PlanTask[];
+}
+
+function isPlanTask(entry: unknown): entry is PlanTask {
+  if (!entry || typeof entry !== 'object') return false;
+  const candidate = entry as Record<string, unknown>;
+  return (
+    typeof candidate.id === 'string' &&
+    typeof candidate.content === 'string' &&
+    typeof candidate.status === 'string' &&
+    PLAN_TASK_STATUSES.has(candidate.status as PlanTask['status'])
+  );
+}
+
+/**
+ * Splits a Build-plan prompt into its Markdown body and structured task list.
+ * Accepts both the fenced ```` ```json ```` format emitted by current daemons
+ * and the legacy unfenced `Tasks:\n[...]` format already persisted in SQLite.
+ */
+export function parsePlanBuildMessage(text: string): PlanBuildMessage | null {
+  if (!text.startsWith(PLAN_BUILD_PREFIX)) return null;
+  const markerAt = text.lastIndexOf(PLAN_BUILD_TASKS_MARKER);
+  if (markerAt === -1) return null;
+  const tail = text.slice(markerAt + PLAN_BUILD_TASKS_MARKER.length).trim();
+  let jsonText: string;
+  const fenced = /^(`{3,})(?:json)?\r?\n([\s\S]*?)\r?\n\1$/.exec(tail);
+  if (fenced) {
+    jsonText = fenced[2];
+  } else if (tail.startsWith('[')) {
+    jsonText = tail;
+  } else {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || !parsed.every(isPlanTask)) return null;
+  return {
+    body: text.slice(0, markerAt),
+    tasks: parsed,
+  };
+}
+
+/** Structured Build-plan data for a user message item, or `null` for ordinary messages. */
+export function planBuildMessage(item: Item, question?: Item): PlanBuildMessage | null {
+  const message = messageOf(item);
+  if (message.type === 'answer' || question) return null;
+  if (message.type !== 'text' || message.page) return null;
+  return parsePlanBuildMessage(message.text);
+}
+
+/** Plain Markdown representation of a Build-plan message for clipboard copy. */
+export function planBuildCopyText(planBuild: PlanBuildMessage): string {
+  if (planBuild.tasks.length === 0) return planBuild.body;
+  const lines = planBuild.tasks.map((task) => {
+    switch (task.status) {
+      case 'completed':
+        return `- [x] ${task.content}`;
+      case 'in_progress':
+        return `- [/] ${task.content}`;
+      case 'cancelled':
+        return `- [ ] ~~${task.content}~~ (cancelled)`;
+      default:
+        return `- [ ] ${task.content}`;
+    }
+  });
+  return `${planBuild.body}\n\nTasks:\n${lines.join('\n')}`;
+}
+
 /** What a user item shows; `question` is the question item an answer replies to. */
 export function userMessageText(item: Item, question?: Item): string {
   const message = messageOf(item);
@@ -95,6 +181,8 @@ export function userMessageText(item: Item, question?: Item): string {
       })
       .join('\n\n');
   }
+  const built = planBuildMessage(item, question);
+  if (built) return planBuildCopyText(built);
   if (!item.message) return item.text;
   if (message.type === 'notice')
     switch (message.notice.kind) {

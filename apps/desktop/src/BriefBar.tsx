@@ -1,5 +1,6 @@
-import type { CSSProperties } from 'react';
+import { useContext, type CSSProperties } from 'react';
 import { briefArchived, useBriefState } from './briefState';
+import { KeyConfig, label as keyLabel } from './keys';
 import { Timestamp } from './Timestamp';
 import type { Artifact, PlanSummary, Thread, Warp } from './types';
 import { warpAccent } from './warpStyle';
@@ -118,6 +119,7 @@ export interface BriefBarProps {
   onStep?(target: PlanSummary): void;
   onOpenOwner?(): void;
   onOpenWarpCaptain?(): void;
+  onFind?(): void;
   onReference?(): void;
   onToggleArchive?(archived: boolean): void;
   /** Shown when reading in-place inside the Briefs tab to move the brief into its own tab. */
@@ -144,14 +146,17 @@ export function BriefBar({
   onStep,
   onOpenOwner,
   onOpenWarpCaptain,
+  onFind,
   onReference,
   onToggleArchive,
   onMoveToNewTab,
 }: BriefBarProps) {
   useBriefState();
+  const keys = useContext(KeyConfig);
+  const findShortcut = keyLabel(keys, 'find_in_chat');
   const archived = brief ? briefArchived(brief) : false;
   const hasMeta = Boolean(warp || (owner && onOpenOwner) || brief?.at);
-  const hasActions = Boolean(onReference || (brief && onToggleArchive) || onMoveToNewTab);
+  const hasActions = Boolean(onFind || onReference || (brief && onToggleArchive) || onMoveToNewTab);
   return (
     <div className="brief-bar" role="toolbar" aria-label="Brief controls">
       <div className="brief-bar-nav">
@@ -293,6 +298,33 @@ export function BriefBar({
       )}
       {hasActions && (
         <div className="brief-bar-actions">
+          {onFind && (
+            <button
+              type="button"
+              className="brief-bar-icon"
+              aria-label="Find in brief"
+              title={findShortcut ? `Find in brief (${findShortcut})` : 'Find in brief'}
+              onClick={onFind}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <circle
+                  cx="7"
+                  cy="7"
+                  r="4.25"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                />
+                <path
+                  d="m10.3 10.3 3.2 3.2"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+          )}
           {onReference && (
             <button
               type="button"

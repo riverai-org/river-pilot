@@ -7,6 +7,8 @@
 //! change falls between the page and the tail. Every reply is bounded in
 //! bytes and says whether more waits, so no call restarts from zero.
 
+use std::collections::{BTreeSet, HashMap};
+
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
@@ -41,9 +43,37 @@ pub struct Announcer {
     sent: Option<(String, Seq)>,
     /// The seq the last look read the log through: the next reads on from it.
     seen: Seq,
+    /// For a linked hub (`peer`): the entries that move its head are this
+    /// host's own, of `PEER_HEAD_TABLES`; else those of `TABLES` and
+    /// `BY_THREAD`, any host's.
+    peer: bool,
 }
 
+/// The tables whose changes a hub's copies of this host's threads follow
+/// (`replica`), with those of its cache of this host's rows
+/// (`crate::peer_rows`): a `crate::peers::PEER_HEAD` notice goes out when
+/// one of them changes.
+pub const PEER_HEAD_TABLES: &[&str] = &[
+    "threads",
+    "queued_messages",
+    "requests",
+    "peer_inbox",
+    "warps",
+    "items",
+    crate::projector::TABLE,
+    turn_rows::TABLE,
+];
+
 impl Announcer {
+    /// The announcer of a linked hub's notices: it follows this host's own
+    /// entries of `PEER_HEAD_TABLES`.
+    pub fn peer() -> Self {
+        Self {
+            peer: true,
+            ..Self::default()
+        }
+    }
+
     /// The `river-pilot-sync` payload to send: when the head moved since the
     /// last one, and always when `repeat`, so a payload a relay dropped is
     /// sent again.
@@ -65,16 +95,29 @@ impl Announcer {
         let generation = log::generation(conn)?;
         let head = match &self.sent {
             Some((sent, head)) if *sent == generation => {
-                let newer: Option<i64> = conn.query_row(
-                    "SELECT max(seq) FROM log WHERE seq>?1 AND seq<=?2
-                        AND tbl IN (SELECT value FROM json_each(?3))",
-                    params![
-                        self.seen.0,
-                        through.0,
-                        serde_json::to_string(&[TABLES, BY_THREAD].concat())?
-                    ],
-                    |row| row.get(0),
-                )?;
+                let newer: Option<i64> = if self.peer {
+                    conn.query_row(
+                        "SELECT max(seq) FROM log INDEXED BY log_owned WHERE owned AND seq>?1 AND seq<=?2
+                            AND tbl IN (SELECT value FROM json_each(?3))",
+                        params![
+                            self.seen.0,
+                            through.0,
+                            serde_json::to_string(PEER_HEAD_TABLES)?
+                        ],
+                        |row| row.get(0),
+                    )?
+                } else {
+                    conn.query_row(
+                        "SELECT max(seq) FROM log WHERE seq>?1 AND seq<=?2
+                            AND tbl IN (SELECT value FROM json_each(?3))",
+                        params![
+                            self.seen.0,
+                            through.0,
+                            serde_json::to_string(&[TABLES, BY_THREAD].concat())?
+                        ],
+                        |row| row.get(0),
+                    )?
+                };
                 newer.map_or(*head, Seq)
             }
             _ => through,
@@ -145,6 +188,25 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
             tokio::task::spawn_blocking(move || directory(&core.state.reader.lock().conn, args))
                 .await
                 .context("joining a directory page")?
+        }
+        "sync" if args["replica"] == true => {
+            let args: ReplicaArgs = serde_json::from_value(args)?;
+            tokio::task::spawn_blocking(move || {
+                if args.full || args.boot.is_some() {
+                    crate::needs_human::reconcile(&core)?;
+                }
+                // Every event sent before this was read is covered by the
+                // reply: a hub drops one it held that says no more.
+                let emitted = core
+                    .state
+                    .emit_seq
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let mut reply = replica(&core.state.reader.lock(), &args)?;
+                reply["emitSeq"] = json!(emitted);
+                Ok(reply)
+            })
+            .await
+            .context("joining a replica read")?
         }
         "sync" => {
             let args = serde_json::from_value(args)?;
@@ -437,4 +499,530 @@ pub fn tail(conn: &Connection, args: TailArgs) -> Result<Value> {
     let mut reply = serde_json::to_value(batch)?;
     reply["more"] = json!(more);
     Ok(reply)
+}
+
+/// How far behind the log's head a hub's replica cursor may be before it
+/// takes this host's threads again from the start: about a week of a busy
+/// host's log, as a catch-up since a cursor allows (`session::SINCE_SEQS`).
+const REPLICA_SEQS: i64 = 5_000_000;
+/// The changed threads one `replica` reply reads at most.
+const REPLICA_THREADS: usize = 256;
+/// A cursor further behind than this is sent the whole of the small
+/// tables (queues, inboxes, requests and warps) rather than their changes,
+/// which would read every entry since it.
+const SMALL_SCAN: i64 = 100_000;
+/// The tables a reply sends the changed threads' state of, or the whole of.
+const SMALL_TABLES: &[&str] = &["queued_messages", "requests", "peer_inbox", "warps"];
+
+/// The `args` of a `sync` pull with `replica`: what a hub that dialed this
+/// host (`link::wire::PEER_TAIL`) asks to keep its copies of this host's
+/// threads current. With `after`, the changes after that cursor of store
+/// `generation`; with `boot`, a page of every thread of this host after
+/// the id `boot` names (empty for the first page), read at the log head
+/// `through` the first page said.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplicaArgs {
+    #[serde(default)]
+    pub generation: String,
+    #[serde(default)]
+    pub after: Option<i64>,
+    #[serde(default)]
+    pub boot: Option<String>,
+    #[serde(default)]
+    pub through: Option<i64>,
+    /// Send the whole of the small tables, the needs and the repository
+    /// URLs: the first call after a link comes up.
+    #[serde(default)]
+    pub full: bool,
+    /// Threads whose rows the hub asks for again whatever their age: its
+    /// copies something other than this host's log wrote (`replica_unconfirmed`).
+    #[serde(default)]
+    pub refresh: Vec<String>,
+    #[serde(default)]
+    pub limit_bytes: Option<usize>,
+}
+
+/// What a hub's copies of this host's threads need, as entries a peer's
+/// pull filter can withhold by thread (`session::pull_for_session` nulls the
+/// `row` of a thread the peer may not hold, and of a row whose `flags` it
+/// cannot keep):
+///
+/// - `thread`, keyed by a thread id: `thread` its row (with `closable`)
+///   and `openItems` the whole of its open items, or `gone` when this host
+///   no longer has it; `items` when its items changed. A reply with `full`
+///   names every thread with flags, which a hub may hold now and not
+///   before.
+/// - `queue` and `inbox`, by thread: its whole queue, as the `queued`
+///   entries after it, and how many peer events wait for it, when either
+///   changed. A boot page says `emptyUnnamed`: a thread of it with no
+///   `queue` or `inbox` entry has an empty one.
+/// - `request`, by request id, `thread` naming its callee and `flags` both
+///   ends' flags: every outstanding request, when `requests` says so.
+/// - `warp`, by warp id: every warp but a shared daemon's, and `dissolved`,
+///   every warp this host dissolved, when `warps` says so.
+/// - `need` and `repo`, by thread: the needs and repository URLs of this
+///   host's threads, when `needs` says so.
+///
+/// Only `thread` entries count toward a reply's bytes: the others are as
+/// small as the legacy snapshot that sent them whole every time. `queuedAll`
+/// and `inboxAll` say the reply holds every non-empty queue and inbox, so a
+/// thread it names none of has an empty one. A reply after a cursor says
+/// `through` and `more`, or `rebase` when the cursor names another store or
+/// entries the log no longer keeps; a boot page says `through` and the
+/// `next` page's id, none after the last.
+pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value> {
+    let tx = store.conn.unchecked_transaction()?;
+    let head = log::head(&tx)?;
+    let generation = log::generation(&tx)?;
+    let limit = bytes(args.limit_bytes);
+    let mut records = Records::default();
+    if let Some(boot) = &args.boot {
+        let through = match args.through {
+            None => head,
+            Some(through) if args.generation == generation => Seq(through),
+            Some(_) => return Ok(json!({"rebase": true})),
+        };
+        let ids: Vec<String> = tx
+            .prepare_cached(
+                "SELECT id FROM threads WHERE json_extract(body,'$.host')=?1 AND id>?2 ORDER BY id LIMIT ?3",
+            )?
+            .query_map(
+                params![store.host, boot, REPLICA_THREADS as i64],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        let views = views(store, &ids)?;
+        let mut next = None;
+        for id in &ids {
+            if records.bytes >= limit {
+                next = records.last.clone();
+                break;
+            }
+            records.add(store, id, views.get(id), true)?;
+            // A thread with nothing queued or waiting has no entry: a boot
+            // page says its threads with none have none (`emptyUnnamed`).
+            records.queue(store, id, false)?;
+            records.inbox(store, id, false)?;
+        }
+        if next.is_none() && ids.len() == REPLICA_THREADS {
+            next = ids.last().cloned();
+        }
+        let last = next.is_none();
+        if last {
+            records.requests(store)?;
+            records.warps(store)?;
+            records.needs(store)?;
+        }
+        return Ok(json!({
+            "entries": records.entries,
+            "generation": generation,
+            "through": through,
+            "next": next,
+            "requests": last,
+            "warps": last,
+            "needs": last,
+            "emptyUnnamed": true,
+            "boot": true,
+        }));
+    }
+    let Some(after) = args.after else {
+        bail!("a replica read names a cursor (after) or a boot page (boot)");
+    };
+    if !log::holds(&tx, &args.generation, after, head.0)? || head.0 - after > REPLICA_SEQS {
+        return Ok(json!({"rebase": true}));
+    }
+    // The changed threads, oldest change first, from the per-thread latest
+    // tables once they are filled, else from the log itself.
+    let (sql, cap) = if log::latest_backfill_done(&tx)? {
+        (
+            "SELECT seq, 0, key, owned FROM log_threads_latest WHERE seq>?1
+                UNION ALL SELECT seq, 1, thread_id, 1 FROM log_items_latest WHERE seq>?1
+                ORDER BY 1 LIMIT ?2",
+            REPLICA_THREADS,
+        )
+    } else {
+        (
+            "SELECT seq, tbl='items', iif(tbl='items',thread_id,key), owned FROM log
+                WHERE seq>?1 AND (tbl='threads' OR (tbl='items' AND owned=1 AND thread_id IS NOT NULL))
+                ORDER BY seq LIMIT ?2",
+            REPLICA_THREADS * 16,
+        )
+    };
+    let changes: Vec<(i64, bool, String, bool)> = tx
+        .prepare_cached(sql)?
+        .query_map(params![after, cap as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let cut = (changes.len() == cap)
+        .then(|| changes.last().map(|(seq, ..)| *seq))
+        .flatten();
+    let mut through = cut.unwrap_or(head.0);
+    let full = args.full || through - after > SMALL_SCAN;
+    // Each changed thread at its first change, in the order the changes
+    // came: a reply cut short by its bytes ends before the first thread it
+    // left out, so the cursor moves past every thread it sent.
+    let mut first: Vec<(i64, String)> = Vec::new();
+    let mut wanted: HashMap<String, bool> = HashMap::new();
+    for (seq, items, id, owned) in &changes {
+        if !*items && !*owned && !moved_away(&tx, id, after)? {
+            continue;
+        }
+        match wanted.get_mut(id) {
+            Some(changed) => *changed |= *items,
+            None => {
+                wanted.insert(id.clone(), *items);
+                first.push((*seq, id.clone()));
+            }
+        }
+    }
+    let mut more = cut.is_some();
+    let ids: Vec<String> = first.iter().map(|(_, id)| id.clone()).collect();
+    let changed = views(store, &ids)?;
+    for (seq, id) in &first {
+        if records.bytes >= limit {
+            through = seq - 1;
+            more = true;
+            break;
+        }
+        records.add(store, id, changed.get(id), wanted[id])?;
+    }
+    let (mut requests, mut warps) = (full, full);
+    let (mut queues, mut inboxes) = (BTreeSet::new(), BTreeSet::new());
+    if full {
+        for message in store.queued(None)? {
+            queues.insert(message.thread_id);
+        }
+        inboxes.extend(store.inbox_counts()?.into_keys());
+    } else {
+        let mut touched = tx.prepare_cached(
+            "SELECT DISTINCT tbl, thread_id FROM log INDEXED BY log_owned
+                WHERE owned AND seq>?1 AND seq<=?2 AND tbl IN (SELECT value FROM json_each(?3))",
+        )?;
+        let mut rows = touched.query(params![
+            after,
+            through,
+            serde_json::to_string(SMALL_TABLES)?
+        ])?;
+        while let Some(row) = rows.next()? {
+            let table: String = row.get(0)?;
+            let thread: Option<String> = row.get(1)?;
+            match (table.as_str(), thread) {
+                ("requests", _) => requests = true,
+                ("warps", _) => warps = true,
+                ("queued_messages", Some(thread)) => {
+                    queues.insert(thread);
+                }
+                ("peer_inbox", Some(thread)) => {
+                    inboxes.insert(thread);
+                }
+                _ => {}
+            }
+        }
+    }
+    // The threads the hub asks for again, and, at link-up, every thread with
+    // flags: one a hub could not hold under an earlier link's terms may be
+    // one it can now, with no change to name it.
+    let mut extra: BTreeSet<String> = args.refresh.iter().cloned().collect();
+    if args.full {
+        extra.extend(
+            store
+                .flagged_threads()?
+                .into_iter()
+                .filter(|(_, host, _)| *host == store.host)
+                .map(|(id, ..)| id),
+        );
+    }
+    let extra: Vec<String> = extra
+        .into_iter()
+        .filter(|id| !records.added.contains(id))
+        .collect();
+    let views_extra = views(store, &extra)?;
+    for id in &extra {
+        records.add(store, id, views_extra.get(id), false)?;
+    }
+    // A thread whose row is sent may be one the hub could not hold until now
+    // (its flags cleared): its queue, its inbox, the queues its messages wait
+    // in, and the requests are sent with it.
+    let shown: Vec<String> = records.shown.clone();
+    if !shown.is_empty() {
+        requests = true;
+        queues.extend(shown.iter().cloned());
+        inboxes.extend(shown.iter().cloned());
+        queues.extend(waiting_on(&tx, &shown)?);
+    }
+    // Every thread a queue, an inbox or a request names comes with its row,
+    // wherever its own change falls: a hub writes none of those for a
+    // thread it holds no row of.
+    let mut named: BTreeSet<String> = queues.union(&inboxes).cloned().collect();
+    if requests {
+        named.extend(
+            store
+                .outstanding_requests()?
+                .iter()
+                .filter_map(|request| request["threadId"].as_str().map(str::to_owned)),
+        );
+    }
+    let named: Vec<String> = named
+        .into_iter()
+        .filter(|id| !records.added.contains(id))
+        .collect();
+    let views_named = views(store, &named)?;
+    for id in &named {
+        if let Some(view) = views_named.get(id) {
+            records.add(store, id, Some(view), false)?;
+        }
+    }
+    // The owner's row replaces a copy the hub asked for again whatever its
+    // revision says, however the row came into the reply.
+    let asked: std::collections::HashSet<&str> = args.refresh.iter().map(String::as_str).collect();
+    for entry in &mut records.entries {
+        if entry["tbl"] == "thread" && entry["key"].as_str().is_some_and(|id| asked.contains(id)) {
+            entry["row"]["refreshed"] = json!(true);
+        }
+    }
+    for id in &queues {
+        records.queue(store, id, true)?;
+    }
+    for id in &inboxes {
+        records.inbox(store, id, true)?;
+    }
+    if requests {
+        records.requests(store)?;
+    }
+    if warps {
+        records.warps(store)?;
+    }
+    if args.full {
+        records.needs(store)?;
+    }
+    Ok(json!({
+        "entries": records.entries,
+        "generation": generation,
+        "through": through,
+        "more": more,
+        "requests": requests,
+        "warps": warps,
+        "needs": args.full,
+        "queuedAll": full,
+        "inboxAll": full,
+    }))
+}
+
+/// Whether thread `id`, whose newest change is not this host's, was this
+/// host's after `after`: it moved to another host, and a hub's copy of it
+/// as this host's is gone.
+fn moved_away(conn: &Connection, id: &str, after: i64) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM log INDEXED BY log_thread WHERE thread_id=?1 AND seq>?2 AND owned AND tbl='threads')",
+        )?
+        .query_row(params![id, after], |row| row.get(0))?)
+}
+
+/// The threads of this host with a message from one of `senders` queued.
+fn waiting_on(conn: &Connection, senders: &[String]) -> Result<Vec<String>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT DISTINCT thread_id FROM queued_messages
+                WHERE json_extract(body,'$.from') IN (SELECT value FROM json_each(?1))",
+        )?
+        .query_map([serde_json::to_string(senders)?], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn owned_thread(store: &crate::store::Store, id: &str) -> Result<Option<crate::model::Thread>> {
+    Ok(store
+        .find_thread(id)?
+        .filter(|thread| thread.host == store.host))
+}
+
+/// This host's threads among `ids` as a hub is sent them (`Store::views`),
+/// read in one pass.
+fn views(
+    store: &crate::store::Store,
+    ids: &[String],
+) -> Result<HashMap<String, crate::model::Thread>> {
+    let mut threads = Vec::new();
+    for id in ids {
+        threads.extend(owned_thread(store, id)?);
+    }
+    Ok(store
+        .views(&threads)?
+        .into_iter()
+        .map(|thread| (thread.id.clone(), thread))
+        .collect())
+}
+
+#[derive(Default)]
+struct Records {
+    entries: Vec<Value>,
+    /// The bytes of the `thread` entries.
+    bytes: usize,
+    /// The thread of the last `thread` entry.
+    last: Option<String>,
+    /// The threads with a `thread` entry.
+    added: std::collections::HashSet<String>,
+    /// The threads with a `thread` entry that carries their row.
+    shown: Vec<String>,
+}
+
+/// Every item of a thread that a catch-up asks for again (`replica.rs`'s
+/// `unfinished`), through the index of exactly those rows.
+const UNFINISHED: &str = "SELECT json_set(body,'$.seq',seq) FROM items INDEXED BY items_replica_refresh
+    WHERE thread_id=?1 AND (json_extract(body,'$.state') IN ('running','pending')
+        OR (json_extract(body,'$.kind') IN ('system','question','approval') AND json_extract(body,'$.state')!='resolved'))
+    ORDER BY seq";
+
+/// Whether `item` is open: an unresolved alert, a pending approval or
+/// question, or a pending or running tool.
+pub(crate) fn open_item(item: &Value) -> bool {
+    let (kind, state) = (
+        item["kind"].as_str().unwrap_or_default(),
+        item["state"].as_str().unwrap_or_default(),
+    );
+    match kind {
+        "system" => state != "resolved",
+        "approval" | "question" => state == "pending",
+        "tool" => matches!(state, "pending" | "running"),
+        _ => false,
+    }
+}
+
+impl Records {
+    /// A `thread` entry of thread `id`: `view`, its row as `views` read
+    /// it, with its open items, or `gone` when this host has none; `items`
+    /// says its items changed.
+    fn add(
+        &mut self,
+        store: &crate::store::Store,
+        id: &str,
+        view: Option<&crate::model::Thread>,
+        items: bool,
+    ) -> Result<()> {
+        let mut row = json!({});
+        match view {
+            Some(view) => {
+                self.shown.push(id.to_owned());
+                row["flags"] = json!(view.flags);
+                row["thread"] = json!(view);
+                if items {
+                    row["items"] = json!(true);
+                }
+                let open: Vec<Value> = crate::store::rows(&store.conn, UNFINISHED, [id])?
+                    .into_iter()
+                    .filter(open_item)
+                    .collect();
+                row["openItems"] = json!(open);
+            }
+            None => row["gone"] = json!(true),
+        }
+        let entry = json!({"tbl": "thread", "key": id, "thread": id, "row": row});
+        self.bytes += crate::peers::json_bytes(&entry);
+        self.last = Some(id.to_owned());
+        self.added.insert(id.to_owned());
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// The queue of this host's thread `id`: a `queue` entry, then one
+    /// `queued` entry per message, in order, each with the flags of the
+    /// thread that sent it, so a peer is sent none a thread it may not hold
+    /// sent. An empty queue has entries only when `empty`.
+    fn queue(&mut self, store: &crate::store::Store, id: &str, empty: bool) -> Result<()> {
+        let Some(thread) = owned_thread(store, id)? else {
+            return Ok(());
+        };
+        let queued = store.queued(Some(id))?;
+        if queued.is_empty() && !empty {
+            return Ok(());
+        }
+        self.entries
+            .push(json!({"tbl": "queue", "key": id, "thread": id, "row": {"flags": thread.flags}}));
+        for message in queued {
+            let mut message = serde_json::to_value(message)?;
+            message["flags"] = json!(
+                match message["from"].as_str() {
+                    Some(from) => store.find_thread(from)?.map(|from| from.flags),
+                    None => None,
+                }
+                .unwrap_or_default()
+            );
+            let key = message["id"].clone();
+            self.entries
+                .push(json!({"tbl": "queued", "key": key, "thread": id, "row": message}));
+        }
+        Ok(())
+    }
+
+    /// An `inbox` entry of this host's thread `id`: how many peer events
+    /// wait for it, when any do or when `empty`.
+    fn inbox(&mut self, store: &crate::store::Store, id: &str, empty: bool) -> Result<()> {
+        if owned_thread(store, id)?.is_none() {
+            return Ok(());
+        }
+        let pending = store.inbox_pending(id)?;
+        if pending > 0 || empty {
+            self.entries
+                .push(json!({"tbl": "inbox", "key": id, "thread": id, "row": pending}));
+        }
+        Ok(())
+    }
+
+    fn requests(&mut self, store: &crate::store::Store) -> Result<()> {
+        let flags = |id: &Value| -> Result<BTreeSet<String>> {
+            Ok(match id.as_str() {
+                Some(id) => store
+                    .find_thread(id)?
+                    .map(|thread| thread.flags)
+                    .unwrap_or_default(),
+                None => BTreeSet::new(),
+            })
+        };
+        for mut request in store.outstanding_requests()? {
+            let key = request["id"].as_str().unwrap_or_default().to_owned();
+            let callee = request["threadId"].clone();
+            // The pull filter withholds a row by its `flags`: either end's.
+            let mut both = flags(&callee)?;
+            both.extend(flags(&request["callerId"])?);
+            request["flags"] = json!(both);
+            self.entries
+                .push(json!({"tbl": "request", "key": key, "thread": callee, "row": request}));
+        }
+        Ok(())
+    }
+
+    fn warps(&mut self, store: &crate::store::Store) -> Result<()> {
+        for warp in store.warps()? {
+            if warp.shared_host.is_some() {
+                continue;
+            }
+            self.entries
+                .push(json!({"tbl": "warp", "key": warp.id, "row": warp}));
+        }
+        for id in store.dissolved_warps()? {
+            self.entries
+                .push(json!({"tbl": "dissolved", "key": id, "row": true}));
+        }
+        Ok(())
+    }
+
+    fn needs(&mut self, store: &crate::store::Store) -> Result<()> {
+        for (index, need) in store.listed_needs(None)?.into_iter().enumerate() {
+            let mut need = serde_json::to_value(need)?;
+            if need.get("ownerHost").is_none() {
+                need["ownerHost"] = json!(store.host);
+            }
+            let thread = need["threadId"].clone();
+            self.entries.push(
+                json!({"tbl": "need", "key": index.to_string(), "thread": thread, "row": need}),
+            );
+        }
+        for (thread, url) in store.repo_urls()? {
+            self.entries
+                .push(json!({"tbl": "repo", "key": thread, "thread": thread, "row": url}));
+        }
+        Ok(())
+    }
 }

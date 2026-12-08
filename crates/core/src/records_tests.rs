@@ -306,19 +306,40 @@ fn archive_sweep_skips_threads_whose_only_change_is_their_position() -> Result<(
         retired.push(id);
     }
     store.assign_warp(&retired[0], Some(&warp.id))?;
-    store.arrange(Placement::Retired)?;
     store.archive_changed()?;
     assert!(store.archive_changed()?.is_empty());
 
+    let positions = |store: &Store| -> Result<Vec<(String, i64)>> {
+        Ok(store
+            .threads()?
+            .into_iter()
+            .map(|thread| (thread.id, thread.position))
+            .collect())
+    };
+    let before = positions(&store)?;
     let joining = create(&mut store, data.path())?;
     store.assign_warp(&joining, Some(&warp.id))?;
     store.patch(json!({"id":joining,"placement":"retired"}))?;
-    let shifted = store.arrange(Placement::Retired)?;
+    assert!(store.arrange(Placement::Retired)?.is_empty());
+    let after = positions(&store)?;
     assert!(
-        shifted.iter().any(|thread| retired.contains(&thread.id)),
-        "joining its warp's run moves the retired threads after it"
+        before.iter().all(|position| after.contains(position)),
+        "retiring a warp member moves no other retired thread: {before:?} -> {after:?}"
     );
+    let last = before.iter().map(|(_, position)| *position).max();
+    assert!(store.thread(&joining)?.position > last.unwrap_or(-1));
     assert_eq!(store.archive_changed()?, vec![joining.clone()]);
+
+    let shifted = store.reorder(&joining, 0, Some(&warp.id))?;
+    assert_eq!(
+        shifted
+            .iter()
+            .map(|thread| thread.id.as_str())
+            .collect::<Vec<_>>(),
+        [joining.as_str()],
+        "moving a thread to the top moves only it"
+    );
+    assert!(store.archive_changed()?.is_empty());
     Ok(())
 }
 

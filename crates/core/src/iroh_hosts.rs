@@ -32,6 +32,13 @@ use crate::app::Core;
 /// Sibling settings file beside `hosts.toml` and `config.toml`.
 pub const FILE: &str = "iroh-hosts.toml";
 
+/// Sibling file of the inbound computers granted native links
+/// (`river-pilot/link/1`), beside `iroh-hosts.toml`. A file of its own, so
+/// `iroh-hosts.toml` keeps the shape older builds load, and a computer
+/// allowed by an older build is never granted more than it was: only
+/// `river-pilot/ssh/1`, behind SSH authentication.
+pub const LINKS_FILE: &str = "iroh-links.toml";
+
 /// Default loopback TCP port dialed for inbound `river-pilot/ssh/1` tunnels.
 pub const DEFAULT_SSH_PORT: u16 = 22;
 
@@ -118,6 +125,147 @@ pub struct DialHost {
     pub addrs: Vec<String>,
     #[serde(default = "default_fallback_ssh")]
     pub fallback_ssh: bool,
+}
+
+/// Contents of `iroh-links.toml`: the computers granted native links. A
+/// grant is bound to the one `[[allow]]` authorization in `iroh-hosts.toml`
+/// it was given with, by that entry's `addedAt`, and counts only while that
+/// very entry is there: a computer disallowed and allowed again, by this
+/// build or an older one that never reads this file, holds no native grant
+/// until it is granted one anew.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+pub struct IrohLinks {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<LinkGrant>,
+}
+
+/// One computer listed under `[[allow]]` in `iroh-links.toml`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct LinkGrant {
+    pub endpoint: String,
+    /// The `addedAt` of the `[[allow]]` entry in `iroh-hosts.toml` this
+    /// grant was given with.
+    pub allowed_at: String,
+    /// The host id the computer's daemon was granted native links as: its
+    /// link hello must name this host.
+    pub host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub added_at: String,
+}
+
+impl LinkGrant {
+    /// Whether `hosts` still holds the `[[allow]]` entry this grant was
+    /// given with.
+    fn holds_in(&self, hosts: &IrohHosts) -> bool {
+        !self.allowed_at.is_empty()
+            && hosts
+                .allow
+                .iter()
+                .any(|entry| entry.endpoint == self.endpoint && entry.added_at == self.allowed_at)
+    }
+}
+
+impl IrohLinks {
+    /// Validates and normalizes every endpoint in place.
+    pub fn validate_and_normalize(&mut self) -> Result<()> {
+        let mut seen = HashSet::with_capacity(self.allow.len());
+        for grant in &mut self.allow {
+            let id = parse_endpoint_id(&grant.endpoint)?;
+            ensure!(
+                seen.insert(id),
+                "Endpoint {id} is listed twice in {LINKS_FILE} [[allow]]"
+            );
+            ensure!(
+                !grant.allowed_at.trim().is_empty(),
+                "Endpoint {id} in {LINKS_FILE} [[allow]] names no allowedAt"
+            );
+            ensure!(
+                !grant.host.trim().is_empty(),
+                "Endpoint {id} in {LINKS_FILE} [[allow]] names no host"
+            );
+            grant.endpoint = id.to_string();
+        }
+        Ok(())
+    }
+
+    /// The computers whose native grant still holds in `hosts`, each with
+    /// the host id it was granted for.
+    pub fn grants_in(&self, hosts: &IrohHosts) -> HashMap<EndpointId, String> {
+        self.allow
+            .iter()
+            .filter(|grant| grant.holds_in(hosts))
+            .filter_map(|grant| {
+                let id = grant.endpoint.parse::<EndpointId>().ok()?;
+                Some((id, grant.host.clone()))
+            })
+            .collect()
+    }
+
+    /// Grants `id` native links as the daemon of `host`, bound to its
+    /// `[[allow]]` entry added at `allowed_at`; `false` when it already held
+    /// that very grant.
+    pub fn grant(&mut self, id: EndpointId, allowed_at: &str, host: &str) -> bool {
+        let canonical = id.to_string();
+        if self.allow.iter().any(|grant| {
+            grant.endpoint == canonical && grant.allowed_at == allowed_at && grant.host == host
+        }) {
+            return false;
+        }
+        self.allow.retain(|grant| grant.endpoint != canonical);
+        self.allow.push(LinkGrant {
+            endpoint: canonical,
+            allowed_at: allowed_at.to_owned(),
+            host: host.to_owned(),
+            added_at: chrono::Utc::now().to_rfc3339(),
+        });
+        true
+    }
+
+    /// Drops every grant that no longer holds in `hosts`; `true` when one
+    /// was dropped.
+    fn keep_only(&mut self, hosts: &IrohHosts) -> bool {
+        let before = self.allow.len();
+        self.allow.retain(|grant| grant.holds_in(hosts));
+        self.allow.len() != before
+    }
+
+    /// Loads `iroh-links.toml` from `path`; empty when absent.
+    pub fn load_from(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = fs_err::read_to_string(path)?;
+        let mut parsed: Self =
+            toml::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        parsed
+            .validate_and_normalize()
+            .with_context(|| format!("validating {}", path.display()))?;
+        Ok(parsed)
+    }
+
+    /// Saves `self` atomically to `path`, or removes `path` when empty.
+    pub fn save_to(&self, path: &Path) -> Result<()> {
+        let mut normalized = self.clone();
+        normalized.validate_and_normalize()?;
+        if normalized.allow.is_empty() {
+            crate::config::write_side_file_or_remove(path, None)
+        } else {
+            let text = toml::to_string_pretty(&normalized)?;
+            crate::config::write_side_file_or_remove(path, Some(&text))
+        }
+    }
+}
+
+/// Path to `iroh-links.toml` in River Pilot's settings directory.
+pub fn links_file() -> PathBuf {
+    crate::config::directory().join(LINKS_FILE)
+}
+
+/// Path to `iroh-links.toml` beside another settings file.
+pub fn links_path_beside(path: &Path) -> PathBuf {
+    path.with_file_name(LINKS_FILE)
 }
 
 /// Cleans a computer display name using `phone_pairing::clean_name`, falling
@@ -363,32 +511,64 @@ impl IrohHosts {
         core: &Core,
         edit: impl FnOnce(&mut Self) -> Result<(bool, R)>,
     ) -> Result<R> {
+        Self::update_with_links(core, |hosts, _| edit(hosts))
+    }
+
+    /// [`Self::update_for`] over `iroh-links.toml` too, which keeps grants
+    /// only for computers `iroh-hosts.toml` still allows: a disallowed
+    /// computer loses its native grant in the same update.
+    pub fn update_with_links<R>(
+        core: &Core,
+        edit: impl FnOnce(&mut Self, &mut IrohLinks) -> Result<(bool, R)>,
+    ) -> Result<R> {
         ensure!(
             !crate::config::is_closed(core),
             "River Pilot is running closed because its settings did not load; fix the settings file and restart River Pilot before changing Iroh host links"
         );
         let _guard = IROH_HOSTS_SAVES.lock();
         let path = file();
+        let links_path = links_file();
         let mut hosts = Self::load_from(&path)?;
-        let (changed, result) = edit(&mut hosts)?;
+        // An unreadable `iroh-links.toml` grants nothing (as on load), and
+        // never stands in the way of a change here, a revocation above all.
+        let mut links = IrohLinks::load_from(&links_path).unwrap_or_else(|error| {
+            tracing::warn!(error = %format!("{error:#}"), "reading {LINKS_FILE}; granting no native links");
+            IrohLinks::default()
+        });
+        let before = links.clone();
+        let (changed, result) = edit(&mut hosts, &mut links)?;
+        links.keep_only(&hosts);
+        let links_changed = links != before;
         if changed {
             hosts.save_to(&path)?;
-            sync_allowed_and_revoke(&hosts);
+        }
+        if links_changed {
+            links.save_to(&links_path)?;
+        }
+        if changed || links_changed {
+            sync_allowed_and_revoke(&hosts, &links);
         }
         Ok(result)
     }
 }
 
-/// Applies `hosts`'s allowlist and SSH port to `ssh_iroh::allowed()`,
-/// immediately revoking live `river-pilot/ssh/1` connections for every removed peer.
-fn sync_allowed_and_revoke(hosts: &IrohHosts) {
-    let removed = crate::ssh_iroh::allowed().replace(hosts.allowed_endpoints(), hosts.ssh_port);
-    if !removed.is_empty() {
-        let close = Close::new(CloseCode::REVOKED, "computer disallowed");
-        let lines = crate::ssh_iroh::lines();
-        for peer in removed {
-            lines.revoke(&peer, &close);
-        }
+/// Applies `hosts`'s allowlist and SSH port, and `links`'s native grants, to
+/// `ssh_iroh::allowed()`, immediately closing the live connections of every
+/// removed peer on both ALPNs, and the `river-pilot/link/1` ones of every
+/// peer that lost only its native grant.
+fn sync_allowed_and_revoke(hosts: &IrohHosts, links: &IrohLinks) {
+    let allowed = crate::ssh_iroh::allowed();
+    let removed = allowed.replace(hosts.allowed_endpoints(), hosts.ssh_port);
+    let unlinked = allowed.replace_links(links.grants_in(hosts));
+    let (lines, link_lines) = (crate::ssh_iroh::lines(), crate::ssh_iroh::link_lines());
+    let disallowed = Close::new(CloseCode::REVOKED, "computer disallowed");
+    for peer in &removed {
+        lines.revoke(peer, &disallowed);
+        link_lines.revoke(peer, &disallowed);
+    }
+    let not_linked = Close::new(CloseCode::NOT_LINKED, "native links withdrawn");
+    for peer in unlinked.iter().filter(|peer| !removed.contains(peer)) {
+        link_lines.revoke(peer, &not_linked);
     }
 }
 
@@ -472,6 +652,24 @@ pub trait HostReacher: Send + Sync {
         my_name: &str,
     ) -> Pin<Box<dyn Future<Output = Result<RemoteAllowed>> + Send>>;
 
+    /// Grants this computer native links (`river-pilot/link/1`) on `host`,
+    /// as the daemon whose host id is `my_host`, over direct SSH as
+    /// `allow_on_remote` reaches it, once `host_iroh_reach` has verified the
+    /// link through `river-pilot/ssh/1` and saved it: a reach that fails
+    /// leaves no native grant behind. A host whose River Pilot predates
+    /// native links keeps its SSH-only allowance.
+    ///
+    /// Defaults to `Ok(())` for in-process core unit tests.
+    fn grant_native_on_remote(
+        &self,
+        _host: &str,
+        _my_endpoint: &str,
+        _my_name: &str,
+        _my_host: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Verifies a full non-interactive SSH session (`BatchMode=yes`, host-key
     /// check, and authentication) to `host` over `river-pilot/ssh/1` BEFORE
     /// `host_iroh_reach` writes `[[dial]]` or tears down the existing link.
@@ -523,12 +721,32 @@ pub(crate) fn sync_allowed_from_disk() -> IrohHosts {
             IrohHosts::default()
         }
     };
+    let links = match IrohLinks::load_from(&links_file()) {
+        Ok(links) => links,
+        Err(error) => {
+            tracing::warn!(error = %format!("{error:#}"), "reading {LINKS_FILE}; granting no native links");
+            IrohLinks::default()
+        }
+    };
     #[cfg(test)]
     if let Some(hook) = SYNC_AFTER_LOAD_HOOK.lock().take() {
         hook();
     }
-    sync_allowed_and_revoke(&loaded);
+    sync_allowed_and_revoke(&loaded, &links);
     loaded
+}
+
+/// The computers granted native links that `hosts` also allows, as their
+/// endpoint IDs, for `host_iroh_status` and the `hosts` RPC.
+fn linked_json(hosts: &IrohHosts) -> Value {
+    let mut linked: Vec<String> = IrohLinks::load_from(&links_file())
+        .unwrap_or_default()
+        .grants_in(hosts)
+        .into_keys()
+        .map(|id| id.to_string())
+        .collect();
+    linked.sort();
+    json!(linked)
 }
 
 /// Removes a `[[dial]]` entry for `host` when `remove_host` deletes a host
@@ -584,6 +802,7 @@ pub fn hosts_summary(core: &Core) -> HostsSummary {
         "endpoint": self_endpoint,
         "sshPort": loaded.ssh_port,
         "allow": loaded.allow,
+        "linked": linked_json(&loaded),
         "dial": dial,
     });
     HostsSummary {
@@ -622,6 +841,7 @@ fn status_json(core: &Core) -> Result<Value> {
         "endpoint": endpoint,
         "sshPort": loaded.ssh_port,
         "allow": loaded.allow,
+        "linked": linked_json(&loaded),
         "dial": dial,
     }))
 }
@@ -696,13 +916,141 @@ pub(crate) fn validate_ssh_banner_bytes(bytes: &[u8]) -> Result<String> {
 
 #[derive(Clone, Debug)]
 struct ProbeOutcome {
+    /// The SSH server's identification line over `river-pilot/ssh/1`; empty
+    /// when a native link answered.
     banner: String,
+    /// The ALPN the probe reached the far end's daemon on.
+    protocol: &'static [u8],
     path: String,
     relay: Option<String>,
     addr: Option<String>,
 }
 
+fn path_parts(path: Option<PathKind>) -> (String, Option<String>, Option<String>) {
+    match path {
+        Some(PathKind::Direct(addr)) => ("direct".to_owned(), None, Some(addr.to_string())),
+        Some(PathKind::Relay(url)) => ("relayed".to_owned(), Some(url.to_string()), None),
+        None => ("unknown".to_owned(), None, None),
+    }
+}
+
+/// Probes `endpoint` for a native link (`river-pilot/link/1`), and for an
+/// SSH server through `river-pilot/ssh/1` when its daemon serves no native
+/// link or cannot reach its own control socket.
 async fn probe_endpoint(
+    core: &Core,
+    endpoint: EndpointId,
+    relays: &[RelayUrl],
+    addrs: &[SocketAddr],
+) -> Result<ProbeOutcome> {
+    ensure!(
+        !crate::config::is_closed(core),
+        "River Pilot is running closed because its settings did not load; fix the settings file and restart River Pilot before probing over Iroh"
+    );
+    ensure!(
+        !core.state.config.lock().shared_daemon.enabled,
+        "This daemon is in shared mode; outbound host links are disabled."
+    );
+    let _lease = crate::phone_endpoint::acquire_probe_lease(core);
+    let status = crate::phone_endpoint::wait_for_ready(STEP_DEADLINE).await?;
+    ensure!(
+        status.state == "ready",
+        "local Iroh endpoint is not ready ({}): {}",
+        status.state,
+        status.error.as_deref().unwrap_or("still starting")
+    );
+    match probe_link(endpoint, relays, addrs).await {
+        Ok(outcome) => Ok(outcome),
+        Err(LinkProbe::Unavailable(error)) => {
+            tracing::debug!(
+                endpoint = %endpoint.fmt_short(),
+                error = %format!("{error:#}"),
+                "no native link; probing river-pilot/ssh/1"
+            );
+            probe_ssh(core, endpoint, relays, addrs).await
+        }
+        Err(LinkProbe::Failed(error)) => Err(error),
+    }
+}
+
+/// Why a `river-pilot/link/1` probe did not reach a daemon serving links.
+enum LinkProbe {
+    /// The far end serves no native link, grants this computer none, or its
+    /// daemon could not take one: `river-pilot/ssh/1` may still reach it.
+    Unavailable(anyhow::Error),
+    /// The far end could not be reached at all.
+    Failed(anyhow::Error),
+}
+
+impl LinkProbe {
+    fn of(error: anyhow::Error) -> Self {
+        if river_pilot_net::alpn_unserved(&error)
+            || river_pilot_net::closed_with(&error, CloseCode::NOT_LINKED)
+        {
+            Self::Unavailable(error)
+        } else {
+            Self::Failed(error)
+        }
+    }
+}
+
+async fn probe_link(
+    endpoint: EndpointId,
+    relays: &[RelayUrl],
+    addrs: &[SocketAddr],
+) -> std::result::Result<ProbeOutcome, LinkProbe> {
+    let mut stream = crate::phone_endpoint::open_link_stream_unpooled(endpoint, relays, addrs)
+        .await
+        .map_err(LinkProbe::of)?;
+    let mut shutdown = stream.shutdown.clone();
+    let exchange = async {
+        stream
+            .send
+            .write_all(format!("{}\n", crate::ssh_iroh::LINK_PROBE).as_bytes())
+            .await
+            .context("sending a river-pilot/link/1 probe")?;
+        let _ = stream.send.finish();
+        let answer = stream
+            .recv
+            .read_to_end(4096)
+            .await
+            .context("reading the river-pilot/link/1 probe's answer")?;
+        serde_json::from_slice::<Value>(&answer)
+            .context("the river-pilot/link/1 probe's answer is not JSON")
+    };
+    let answer = tokio::select! {
+        biased;
+        () = shutdown.wait() => {
+            return Err(LinkProbe::Failed(anyhow::anyhow!("local Iroh endpoint shut down during probe")));
+        }
+        answer = tokio::time::timeout(STEP_DEADLINE, exchange) => answer
+            .map_err(|_| anyhow::anyhow!(
+                "timed out after {}s waiting for the river-pilot/link/1 probe's answer",
+                STEP_DEADLINE.as_secs()
+            ))
+            .and_then(|answer| answer)
+            .map_err(LinkProbe::of)?,
+    };
+    if answer["ok"] != true {
+        return Err(LinkProbe::Unavailable(anyhow::anyhow!(
+            "the far end's daemon took no native link: {}",
+            answer["error"].as_str().unwrap_or("no reason given")
+        )));
+    }
+    let (path, relay, addr) = path_parts(stream.path.clone());
+    Ok(ProbeOutcome {
+        // No SSH server answered: `protocol` says what did.
+        banner: String::new(),
+        protocol: river_pilot_net::LINK_ALPN,
+        path,
+        relay,
+        addr,
+    })
+}
+
+/// Probes `endpoint`'s SSH server through `river-pilot/ssh/1`: its banner,
+/// which `host_iroh_reach` verifies SSH against.
+async fn probe_ssh(
     core: &Core,
     endpoint: EndpointId,
     relays: &[RelayUrl],
@@ -755,13 +1103,10 @@ async fn probe_endpoint(
     };
     let path_kind = stream.path.clone();
     drop(stream);
-    let (path, relay, addr) = match path_kind {
-        Some(PathKind::Direct(addr)) => ("direct".to_owned(), None, Some(addr.to_string())),
-        Some(PathKind::Relay(url)) => ("relayed".to_owned(), Some(url.to_string()), None),
-        None => ("unknown".to_owned(), None, None),
-    };
+    let (path, relay, addr) = path_parts(path_kind);
     Ok(ProbeOutcome {
         banner,
+        protocol: crate::ssh_iroh::ALPN,
         path,
         relay,
         addr,
@@ -801,15 +1146,33 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
                 .as_str()
                 .map(clean_host_name)
                 .filter(|n| !n.is_empty());
+            // Native links only when asked for: a caller from before them
+            // grants `river-pilot/ssh/1` alone, as it always did. A native
+            // grant names the host id the computer's daemon links as.
+            let native = params["native"].as_bool().unwrap_or(false);
+            let link_host = params["linkHost"]
+                .as_str()
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned);
+            ensure!(
+                !native || link_host.is_some(),
+                "A native grant needs the host id of the computer's daemon (linkHost)"
+            );
             let core_for_save = core.clone();
-            let (entry, ssh_port) = tokio::task::spawn_blocking(move || {
-                IrohHosts::update_for(&core_for_save, |hosts| {
+            let (entry, ssh_port, linked) = tokio::task::spawn_blocking(move || {
+                IrohHosts::update_with_links(&core_for_save, |hosts, links| {
                     let canonical = id.to_string();
                     let entry = if let Some(existing) =
                         hosts.allow.iter_mut().find(|e| e.endpoint == canonical)
                     {
                         if let Some(name) = name {
                             existing.name = name;
+                        }
+                        // A native grant is bound to its entry's `addedAt`:
+                        // an entry written by hand with none gets one now.
+                        if native && existing.added_at.is_empty() {
+                            existing.added_at = chrono::Utc::now().to_rfc3339();
                         }
                         existing.clone()
                     } else {
@@ -822,7 +1185,11 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
                         entry
                     };
                     let ssh_port = hosts.ssh_port;
-                    Ok((true, (entry, ssh_port)))
+                    if let Some(link_host) = link_host.filter(|_| native) {
+                        links.grant(id, &entry.added_at, &link_host);
+                    }
+                    let linked = links.grants_in(hosts).contains_key(&id);
+                    Ok((true, (entry, ssh_port, linked)))
                 })
             })
             .await
@@ -838,6 +1205,7 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
             crate::peers::emit_hosts(core);
             Ok(json!({
                 "allowed": entry,
+                "linked": linked,
                 "sshPort": ssh_port,
                 "endpoint": endpoint,
             }))
@@ -861,8 +1229,9 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
             .context("joining host_iroh_disallow")??;
 
             // Defense-in-depth: also revoke even if the peer was not on disk.
-            crate::ssh_iroh::lines()
-                .revoke(&id, &Close::new(CloseCode::REVOKED, "computer disallowed"));
+            let disallowed = Close::new(CloseCode::REVOKED, "computer disallowed");
+            crate::ssh_iroh::lines().revoke(&id, &disallowed);
+            crate::ssh_iroh::link_lines().revoke(&id, &disallowed);
             crate::phones::configure(core);
             crate::peers::emit_hosts(core);
             let mut endpoint = crate::phone_endpoint::host_endpoint_status();
@@ -999,6 +1368,7 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
             let outcome = probe_endpoint(core, id, &relays, &addrs).await?;
             Ok(json!({
                 "ok": true,
+                "protocol": String::from_utf8_lossy(outcome.protocol),
                 "banner": outcome.banner,
                 "path": outcome.path,
                 "relay": outcome.relay,
@@ -1049,7 +1419,7 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
             //    SSH handshake & auth through the same `iroh-proxy` identity path
             //    the link will use) BEFORE mutating `iroh-hosts.toml` or touching
             //    any existing SSH link.
-            let probe = probe_endpoint(core, remote.endpoint, &remote.relays, &remote.addrs)
+            let probe = probe_ssh(core, remote.endpoint, &remote.relays, &remote.addrs)
                 .await
                 .with_context(|| {
                     format!(
@@ -1098,6 +1468,22 @@ pub async fn backend(core: &Core, method: &str, params: &Value) -> Result<Value>
             .await
             .context("joining host_iroh_reach save")??;
             drop(pending);
+
+            // Only now, verified and saved here: native links on `host` too,
+            // where its River Pilot has them, so no reach that failed leaves
+            // one behind there. The link works through `river-pilot/ssh/1`
+            // without them, so a failure here is no reason to stop.
+            let my_host = core.state.store.lock().host.clone();
+            if let Err(error) = reacher
+                .grant_native_on_remote(&host, &my_id, &my_name, &my_host)
+                .await
+            {
+                tracing::warn!(
+                    host = %host,
+                    error = %format!("{error:#}"),
+                    "granting native links on the host; linking through river-pilot/ssh/1"
+                );
+            }
 
             crate::phones::configure(core);
             let redialed = crate::peers::redial_host(core, &host)?;

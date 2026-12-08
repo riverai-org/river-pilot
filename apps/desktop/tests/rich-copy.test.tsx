@@ -530,7 +530,7 @@ describe('rich-text copy across chat, plans, files, and message buttons', () => 
     expect(html).not.toMatch(/\bclass=|\bstyle=|\bdata-/i);
   });
 
-  it('keeps Copy code pure text/plain while selected right-click yields to native Copy and unselected Copy message writes text/html + text/plain', async () => {
+  it('keeps Copy code pure text/plain while right-clicking chat text yields to native OS menu and Message Copy button writes text/html + text/plain', async () => {
     await mountChat([
       { id: 'email-1', threadId: 'thread', kind: 'assistant', state: 'complete', text: emailDraft },
     ]);
@@ -566,23 +566,24 @@ describe('rich-text copy across chat, plans, files, and message buttons', () => 
     expect(nativeCopy.data.get('text/html')).toBe('<strong>bold</strong>');
     expect(nativeCopy.data.get('text/plain')).toBe('bold');
 
-    // Right-clicking unselected prose opens Copy message and writes both HTML and raw Markdown.
+    // Right-clicking unselected prose also yields to the native OS context menu (no custom menu).
     document.getSelection()?.removeAllRanges();
+    let unselectedMenuEvent!: MouseEvent;
     await act(async () => {
-      bold.parentElement!.dispatchEvent(
-        new MouseEvent('contextmenu', {
-          bubbles: true,
-          cancelable: true,
-          clientX: 80,
-          clientY: 60,
-        }),
-      );
+      unselectedMenuEvent = new MouseEvent('contextmenu', {
+        bubbles: true,
+        cancelable: true,
+        clientX: 80,
+        clientY: 60,
+      });
+      bold.parentElement!.dispatchEvent(unselectedMenuEvent);
     });
-    const copyMessageButton = [
-      ...document.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitem"]'),
-    ].find((btn) => btn.textContent?.includes('Copy message'))!;
+    expect(unselectedMenuEvent.defaultPrevented).toBe(false);
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+
+    // The message meta Copy button still writes both clean HTML and raw Markdown.
     await act(async () => {
-      copyMessageButton.click();
+      container.querySelector<HTMLButtonElement>('.copy-message')!.click();
     });
     expect(nativeClipboard.writeHtml).toHaveBeenCalledTimes(1);
     const [msgHtml, msgPlain] = nativeClipboard.writeHtml.mock.calls[0] as unknown as [

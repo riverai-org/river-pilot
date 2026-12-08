@@ -18,7 +18,7 @@ const REACH_WAIT: Duration = Duration::from_secs(120);
 
 pub const HOSTS_ABOUT: &str = "Shows and manages host-to-host SSH links over Iroh (`river-pilot/ssh/1`).
 
-`allow` permits another computer's Iroh endpoint ID to reach this machine's local SSH server over Iroh; `disallow` revokes it immediately. `reach <host>` bootstraps an existing SSH-reachable host in one step (allowing this computer there over SSH, probing `river-pilot/ssh/1` and verifying a full non-interactive SSH session first, and only then switching `<host>` to Iroh with direct-SSH fallback).";
+`allow` permits another computer's Iroh endpoint ID to reach this machine's local SSH server over Iroh (`river-pilot/ssh/1`), and with `--native` also to link to this daemon natively (`river-pilot/link/1`, without SSH authentication); `disallow` revokes both immediately. `reach <host>` bootstraps an existing SSH-reachable host in one step (allowing this computer there over SSH, with native links where that host's River Pilot has them, probing `river-pilot/ssh/1` and verifying a full non-interactive SSH session first, and only then switching `<host>` to Iroh with direct-SSH fallback).";
 
 #[derive(Debug, clap::Args)]
 pub struct HostsArgs {
@@ -42,6 +42,14 @@ pub enum HostsCommand {
         endpoint: String,
         #[arg(long)]
         name: Option<String>,
+        /// Also grants native links (`river-pilot/link/1`), which reach this
+        /// daemon without SSH authentication, to the daemon whose host id is
+        /// `--link-host`.
+        #[arg(long, requires = "link_host")]
+        native: bool,
+        /// The host id the computer's daemon links as, for `--native`.
+        #[arg(long)]
+        link_host: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -151,9 +159,17 @@ pub fn run(dirs: &Dirs, args: HostsArgs) -> Result<()> {
         HostsCommand::Allow {
             endpoint,
             name,
+            native,
+            link_host,
             json,
         } => {
             let mut params = json!({ "endpoint": endpoint });
+            // Only when asked: a daemon from before native links refuses the
+            // parameter, and `allow` without it means what it always did.
+            if native {
+                params["native"] = json!(true);
+                params["linkHost"] = json!(link_host);
+            }
             if let Some(name) = name {
                 params["name"] = json!(name);
             }
@@ -210,7 +226,13 @@ pub fn run(dirs: &Dirs, args: HostsArgs) -> Result<()> {
             } else {
                 let banner = answer["banner"].as_str().unwrap_or("");
                 let path = answer["path"].as_str().unwrap_or("unknown");
-                println!("Reachable over Iroh ({path}): {banner}");
+                // A native link answers with no SSH banner; its protocol says it.
+                let answered = if banner.is_empty() {
+                    answer["protocol"].as_str().unwrap_or("")
+                } else {
+                    banner
+                };
+                println!("Reachable over Iroh ({path}): {answered}");
             }
             Ok(())
         }

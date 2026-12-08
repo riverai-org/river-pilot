@@ -7,9 +7,10 @@
 //!
 //! A `river_pilot_sync::Client` decides each call and `Request::Pull` carries it
 //! to the owner, one page in flight per peer, on the data connection. A
-//! pass runs after each catch-up of a peer (`peers::sync`) and when a
-//! window reads a peer thread's turns; nothing is pushed in between.
-//! Thread rows and items still arrive as they did before this cache.
+//! pass runs after each catch-up of a peer (`peers::sync`), when a window
+//! reads a peer thread's turns, and, from a peer whose log this daemon
+//! tails (`peers::tails`), after each pass its `peers::PEER_HEAD` notices
+//! start. Thread rows and items still arrive as they did before this cache.
 #![expect(
     clippy::disallowed_methods,
     reason = "it changes the disk outside the reset paths; the spawn types stay refused (clippy::disallowed_types)"
@@ -58,6 +59,9 @@ pub struct Rows {
     state: Mutex<State>,
     /// Held by the pass under way, so one peer has one call in flight.
     pass: tokio::sync::Mutex<()>,
+    /// A pass waits to start: another asked for meanwhile would read the
+    /// same changes, so none is.
+    waiting: std::sync::atomic::AtomicBool,
 }
 
 /// The cache and what a reader may trust of it, changed together.
@@ -101,6 +105,7 @@ async fn rows(core: &Core, host: &str) -> Result<Arc<Rows>> {
             fresh: false,
         }),
         pass: tokio::sync::Mutex::new(()),
+        waiting: std::sync::atomic::AtomicBool::new(false),
     });
     caches.open.lock().insert(host.to_owned(), opened.clone());
     Ok(opened)
@@ -173,7 +178,12 @@ fn current(core: &Core, host: &str) -> Option<Arc<Peer>> {
 /// before the next pass may start.
 async fn pass(core: &Core, host: &str, rows: &Arc<Rows>) -> Result<()> {
     rows.state.lock().client.behind();
+    if rows.waiting.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return Ok(());
+    }
     let _one = rows.pass.lock().await;
+    rows.waiting
+        .store(false, std::sync::atomic::Ordering::Release);
     let ended = run(core, host, rows).await;
     let completed = matches!(ended, Ok(true));
     with(rows, move |state| {

@@ -331,21 +331,27 @@ struct ReadFileArgs {
     limit: Option<usize>,
 }
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Deserialize)]
 struct EditFileArgs {
-    /// File path, absolute or relative to the workspace.
     #[serde(default)]
     path: Option<String>,
-    /// Exact text to replace. Must match exactly once unless replace_all is set.
     #[serde(default)]
     old_string: Option<String>,
-    /// Replacement text.
     #[serde(default)]
     new_string: Option<String>,
     #[serde(default)]
     replace_all: bool,
-    /// More edits, applied in order after the one above.
     #[serde(default)]
+    edits: Vec<EditArgs>,
+}
+
+/// Schema advertised to models for `edit_file`. Requiring `edits` avoids an
+/// empty `required: []` top-level object while `translate` keeps accepting
+/// legacy single-edit arguments for backwards compatibility.
+#[derive(JsonSchema)]
+struct EditFileSchema {
+    /// Ordered list of exact string replacements to apply atomically.
+    #[expect(dead_code)]
     edits: Vec<EditArgs>,
 }
 
@@ -430,8 +436,8 @@ pub fn builtin_specs() -> Vec<Spec> {
         },
         Spec {
             name: "edit_file".into(),
-            description: "Replace exact strings in files you have read; old_string must match exactly once unless replace_all is true. Put several changes, in one or more files, in edits: they apply in order, and if one fails, no file changes.".into(),
-            parameters: parameters(serde_json::to_value(schema_for!(EditFileArgs)).unwrap_or_default()),
+            description: "Replace exact strings in files you have read; old_string must match exactly once unless replace_all is true. Pass one or more changes, in one or more files, in edits: they apply in order, and if one fails, no file changes.".into(),
+            parameters: parameters(serde_json::to_value(schema_for!(EditFileSchema)).unwrap_or_default()),
             class: Class::Edit,
         },
         Spec {
@@ -765,6 +771,25 @@ mod tests {
         };
         legacy(r#"{"path":"a","old_string":"x"}"#);
         legacy(r#"{"path":"a","old_string":"x","new_string":null,"edits":null}"#);
+    }
+
+    #[test]
+    fn edit_file_schema_requires_edits_and_preserves_property_order() {
+        let specs = builtin_specs();
+        let edit_spec = specs
+            .iter()
+            .find(|spec| spec.name == "edit_file")
+            .expect("edit_file spec");
+        assert_eq!(edit_spec.parameters["required"], json!(["edits"]));
+        let item_props = edit_spec.parameters["properties"]["edits"]["items"]["properties"]
+            .as_object()
+            .or_else(|| edit_spec.parameters["$defs"]["EditArgs"]["properties"].as_object())
+            .expect("edit item properties");
+        let keys: Vec<&str> = item_props.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            vec!["path", "old_string", "new_string", "replace_all"]
+        );
     }
 
     #[test]

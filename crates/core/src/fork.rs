@@ -65,8 +65,17 @@ impl Store {
             })
             .transpose()?;
         let boundary: i64 = if let Some(id) = at_item {
-            tx.query_row("SELECT seq FROM events WHERE thread_id=?1 AND json_extract(body,'$.item.id')=?2 AND (json_extract(body,'$.kind')='notification' OR (json_extract(body,'$.kind')='modelItem' AND json_extract(body,'$.item.type')='message')) ORDER BY seq DESC LIMIT 1", params![source, id], |row| row.get(0))
-                .optional()?.with_context(|| format!("Message {id} has no saved model history to fork yet"))?
+            let hot: Option<i64> = tx.query_row("SELECT seq FROM events WHERE thread_id=?1 AND json_extract(body,'$.item.id')=?2 AND (json_extract(body,'$.kind')='notification' OR (json_extract(body,'$.kind')='modelItem' AND json_extract(body,'$.item.type')='message')) ORDER BY seq DESC LIMIT 1", params![source, id], |row| row.get(0))
+                .optional()?;
+            // The message's events may be archived (`crate::events_archive`).
+            let cold = match crate::events_archive::newest_cold_seq(&tx, source)? {
+                Some(newest) if hot.is_none_or(|hot| hot < newest) => {
+                    crate::events_archive::newest_message_seq(&tx, source, id)?
+                }
+                _ => None,
+            };
+            hot.max(cold)
+                .with_context(|| format!("Message {id} has no saved model history to fork yet"))?
         } else if thread.status == Status::Idle {
             tx.query_row(
                 "SELECT coalesce(max(seq),0) FROM events WHERE thread_id=?1",
@@ -80,8 +89,8 @@ impl Store {
         let history: i64 = tx.query_row(
             "SELECT count(*) FROM events WHERE thread_id=?1 AND seq<=?2",
             params![source, boundary],
-            |row| row.get(0),
-        )?;
+            |row| row.get::<_, i64>(0),
+        )? + crate::events_archive::count_through(&tx, source, boundary)?;
         let inherited_flags = crate::modules::inherited_thread_flags(&thread);
         thread.id = Uuid::new_v4().to_string();
         thread.title = format!("{} (fork)", thread.title);
@@ -135,8 +144,10 @@ impl Store {
         } = fork;
         let source = source.as_str();
         let tx = self.conn.transaction()?;
+        // The source's events with those archived since (`crate::events_archive`).
+        let events = crate::events_archive::fork_source(&tx, source, *boundary)?;
         let now: i64 = tx.query_row(
-            "SELECT count(*) FROM events WHERE thread_id=?1 AND seq<=?2",
+            &format!("SELECT count(*) FROM {events} WHERE thread_id=?1 AND seq<=?2"),
             params![source, boundary],
             |row| row.get(0),
         )?;
@@ -155,12 +166,12 @@ impl Store {
              DELETE FROM temp.fork_events; DELETE FROM temp.fork_items;",
         )?;
         tx.execute(
-            "WITH model_ids AS MATERIALIZED (
+            &format!("WITH model_ids AS MATERIALIZED (
                 SELECT coalesce(json_extract(body,'$.item.call_id'),json_extract(body,'$.item.id')) AS id
-                FROM events WHERE thread_id=?2 AND seq<=?3 AND json_extract(body,'$.kind')='modelItem'
+                FROM {events} WHERE thread_id=?2 AND seq<=?3 AND json_extract(body,'$.kind')='modelItem'
                 UNION ALL
                 SELECT coalesce(json_extract(body,'$.item.block.tool_use_id'),json_extract(body,'$.item.block.id'),json_extract(body,'$.item.id'))
-                FROM events WHERE thread_id=?2 AND seq<=?3 AND json_extract(body,'$.kind')='hostedItem'
+                FROM {events} WHERE thread_id=?2 AND seq<=?3 AND json_extract(body,'$.kind')='hostedItem'
              )
              INSERT INTO temp.fork_events(at,body)
              SELECT at,CASE WHEN json_extract(body,'$.kind') IN ('item','notification') THEN
@@ -169,13 +180,13 @@ impl Store {
                     '$.item.state',CASE WHEN json_extract(body,'$.item.state') IN ('running','pending')
                         THEN 'resolved' ELSE json_extract(body,'$.item.state') END)
              ELSE json_set(body,'$.threadId',?1,'$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?2)) END
-             FROM events WHERE thread_id=?2 AND seq<=?3 AND
+             FROM {events} WHERE thread_id=?2 AND seq<=?3 AND
                 (json_extract(body,'$.kind') IN ('modelItem','durableItem','memoryItem','workspaceItem','hostedItem','compaction','notification') OR
                 (json_extract(body,'$.kind')='item' AND
                     (json_extract(body,'$.item.kind')='compaction' OR
                     (json_extract(body,'$.item.kind') IN ('user','assistant','reasoning','tool') AND
                      json_extract(body,'$.item.id') IN (SELECT id FROM model_ids)))))
-             ORDER BY seq",
+             ORDER BY seq"),
             params![thread.id, source, boundary],
         )?;
         if let Some(mut item) = selected.clone() {
@@ -267,6 +278,9 @@ impl Store {
             "INSERT INTO temp.fork_events(body) VALUES(?1)",
             [json!({"kind":"status","threadId":thread.id,"status":"idle"}).to_string()],
         )?;
+        if events != "main.events" {
+            tx.execute(&format!("DELETE FROM {events}"), [])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -803,6 +817,16 @@ impl ForkConnection {
         }
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        // Production retains synchronous=FULL (see `Store::open_with`);
+        // disposable unit-test stores use synchronous=NORMAL under WAL.
+        #[cfg(test)]
+        {
+            let journal_mode: String =
+                conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+            if journal_mode.eq_ignore_ascii_case("wal") {
+                conn.pragma_update(None, "synchronous", "NORMAL")?;
+            }
+        }
         conn.pragma_update(None, "journal_size_limit", crate::store::JOURNAL_SIZE_LIMIT)?;
         Ok(Store {
             threads: ThreadCache::watch(&mut conn)?,
@@ -814,6 +838,7 @@ impl ForkConnection {
             host: self.host,
             restart: None,
             watch_outbox: Vec::new(),
+            settled_outbox: None,
             needs_outbox: Default::default(),
             nudge_after_secs: crate::config::Nudge::default().after_secs(),
             replicas: self.replicas,

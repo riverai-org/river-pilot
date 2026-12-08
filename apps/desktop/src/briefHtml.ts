@@ -164,6 +164,98 @@ export function briefMarkdownFallback(
   return htmlToMarkdownFallback(html, artifact.title, artifact.summary);
 }
 
+const SEARCH_BLOCK_TAGS = new Set([
+  'address',
+  'article',
+  'aside',
+  'blockquote',
+  'br',
+  'caption',
+  'dd',
+  'details',
+  'div',
+  'dl',
+  'dt',
+  'figcaption',
+  'figure',
+  'footer',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'header',
+  'hr',
+  'li',
+  'main',
+  'nav',
+  'ol',
+  'p',
+  'pre',
+  'section',
+  'summary',
+  'table',
+  'tbody',
+  'td',
+  'text',
+  'tfoot',
+  'th',
+  'thead',
+  'title',
+  'tr',
+  'ul',
+]);
+
+const searchBodyCache = new WeakMap<Artifact, string>();
+
+/**
+ * Extracts visible plain text from a brief artifact for full-text list search.
+ * For HTML briefs, strips `<head>`, `<style>`, `<script>`, `<noscript>`,
+ * `<template>`, `<defs>`, and HTML markup so CSS custom properties and tags
+ * never produce false-positive matches.
+ */
+export function briefSearchableBody(artifact: Pick<Artifact, 'text' | 'html'>): string {
+  const html =
+    typeof artifact.html === 'string' && artifact.html.trim().length > 0
+      ? artifact.html
+      : typeof artifact.text === 'string' && isHtmlBrief(artifact.text)
+        ? artifact.text
+        : undefined;
+  if (!html) {
+    return typeof artifact.text === 'string' ? artifact.text.replace(/\s+/g, ' ').trim() : '';
+  }
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  for (const node of [...doc.querySelectorAll('head, style, script, noscript, template, defs')]) {
+    node.remove();
+  }
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if (node.textContent) parts.push(node.textContent);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as Element;
+    const tag = el.localName.toLowerCase();
+    const block = SEARCH_BLOCK_TAGS.has(tag);
+    if (block) parts.push(' ');
+    for (const child of el.childNodes) walk(child);
+    if (block) parts.push(' ');
+  };
+  if (doc.body) walk(doc.body);
+  return parts.join('').replace(/\s+/g, ' ').trim();
+}
+
+/** Memoized `briefSearchableBody` keyed by `Artifact` object identity. */
+export function cachedBriefSearchBody(artifact: Artifact): string {
+  const hit = searchBodyCache.get(artifact);
+  if (hit !== undefined) return hit;
+  const text = briefSearchableBody(artifact);
+  searchBodyCache.set(artifact, text);
+  return text;
+}
+
 function isSafeMarkdownHref(href: string): boolean {
   const trimmed = href.trim();
   if (!trimmed || trimmed.startsWith('#')) return false;

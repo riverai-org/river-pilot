@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  closeOtherTabs,
   closeTab,
   moveTab,
+  pinTab,
+  pruneClosedTabs,
+  recordClosedTabs,
+  replaceTab,
+  savedClosedTabs,
+  savedWorkspace,
+  unpinTab,
   emptyWorkspace,
   fileTab,
   localFilePath,
@@ -239,4 +247,185 @@ it('moves a tab to another tab’s place, shifting those between, and keeps the 
   expect(moveTab(state, 'work', 'needs').active).toBe('plans');
   expect(moveTab(state, 'work', 'work')).toBe(state);
   expect(moveTab(state, 'work', 'gone')).toBe(state);
+});
+
+describe('pinned tabs, close other tabs, and recently closed history', () => {
+  const tab = (
+    kind: 'work' | 'plans' | 'needs' | 'scratchpad' | 'daily',
+    pinned?: boolean,
+  ): WorkspaceTab => ({
+    id: kind,
+    kind,
+    ...(pinned ? { pinned: true } : {}),
+  });
+  const ids = (state: WorkspaceState) => state.tabs.map((item) => item.id);
+
+  it('pins to the end of the pinned group, unpins to the first unpinned slot, and keeps new unpinned tabs after pinned ones', () => {
+    const initial: WorkspaceState = {
+      tabs: [tab('work'), tab('plans'), tab('needs')],
+      active: 'plans',
+      document: '',
+    };
+    const pinnedNeeds = pinTab(initial, 'needs');
+    expect(ids(pinnedNeeds)).toEqual(['needs', 'work', 'plans']);
+    expect(pinnedNeeds.tabs[0].pinned).toBe(true);
+    expect(pinnedNeeds.active).toBe('plans');
+    expect(pinTab(pinnedNeeds, 'needs')).toBe(pinnedNeeds);
+
+    const pinnedPlans = pinTab(pinnedNeeds, 'plans');
+    expect(ids(pinnedPlans)).toEqual(['needs', 'plans', 'work']);
+    expect(pinnedPlans.tabs.map((item) => Boolean(item.pinned))).toEqual([true, true, false]);
+
+    const withNew = openTab(pinnedPlans, tab('scratchpad'));
+    expect(ids(withNew)).toEqual(['needs', 'plans', 'work', 'scratchpad']);
+    expect(withNew.active).toBe('scratchpad');
+
+    // Updating an existing pinned tab preserves its pinned state.
+    const briefsPinned: WorkspaceState = {
+      tabs: [{ id: 'briefs', kind: 'briefs', pinned: true }, tab('work')],
+      active: 'briefs',
+      document: '',
+    };
+    const updatedBrief = openTab(briefsPinned, {
+      id: 'briefs',
+      kind: 'briefs',
+      briefId: 'b1',
+      briefThreadId: 't1',
+    });
+    expect(updatedBrief.tabs[0]).toMatchObject({ id: 'briefs', briefId: 'b1', pinned: true });
+
+    const unpinnedNeeds = unpinTab(withNew, 'needs');
+    expect(ids(unpinnedNeeds)).toEqual(['plans', 'needs', 'work', 'scratchpad']);
+    expect(unpinnedNeeds.tabs[1].pinned).toBeUndefined();
+    expect(unpinTab(unpinnedNeeds, 'needs')).toBe(unpinnedNeeds);
+
+    // Reopening an unpinned open tab via a stale history snapshot (pinned: true)
+    // preserves its current unpinned state and position in the strip.
+    const reordered = moveTab(unpinnedNeeds, 'work', 'needs');
+    expect(ids(reordered)).toEqual(['plans', 'work', 'needs', 'scratchpad']);
+    const afterHistoryBack = openTab(reordered, { ...tab('needs'), pinned: true });
+    expect(ids(afterHistoryBack)).toEqual(['plans', 'work', 'needs', 'scratchpad']);
+    expect(afterHistoryBack.tabs[2].pinned).toBeUndefined();
+    expect(afterHistoryBack.active).toBe('needs');
+
+    // Reopening a closed tab from a stale pinned history snapshot opens it unpinned at the end.
+    const closedNeeds = closeTab(reordered, 'needs');
+    const reopenedFromHistory = openTab(closedNeeds, { ...tab('needs'), pinned: true });
+    expect(ids(reopenedFromHistory)).toEqual(['plans', 'work', 'scratchpad', 'needs']);
+    expect(reopenedFromHistory.tabs[3].pinned).toBeUndefined();
+  });
+
+  it('keeps drag reordering within pinned and unpinned zones separately', () => {
+    const state: WorkspaceState = {
+      tabs: [tab('work', true), tab('plans', true), tab('needs'), tab('scratchpad')],
+      active: 'needs',
+      document: '',
+    };
+    expect(ids(moveTab(state, 'work', 'plans'))).toEqual(['plans', 'work', 'needs', 'scratchpad']);
+    expect(ids(moveTab(state, 'needs', 'scratchpad'))).toEqual([
+      'work',
+      'plans',
+      'scratchpad',
+      'needs',
+    ]);
+    // Cross-zone moves are refused.
+    expect(moveTab(state, 'work', 'needs')).toBe(state);
+    expect(moveTab(state, 'needs', 'plans')).toBe(state);
+  });
+
+  it('normalizes pin order on savedWorkspace load while keeping unpinned saved workspaces compatible', () => {
+    const legacy = JSON.stringify({
+      tabs: [tab('work'), tab('plans')],
+      active: 'plans',
+      document: '',
+    });
+    expect(savedWorkspace(legacy)).toEqual({
+      tabs: [tab('work'), tab('plans')],
+      active: 'plans',
+      document: '',
+    });
+
+    const mixed = JSON.stringify({
+      tabs: [tab('work'), tab('plans', true), tab('needs'), tab('scratchpad', true)],
+      active: 'needs',
+      document: '',
+    });
+    expect(ids(savedWorkspace(mixed))).toEqual(['plans', 'scratchpad', 'work', 'needs']);
+  });
+
+  it('closes all other closable unpinned tabs, activates the target, and preserves pinned and hidden tabs', () => {
+    const state: WorkspaceState = {
+      tabs: [tab('work', true), tab('plans'), tab('needs'), tab('daily'), tab('scratchpad')],
+      active: 'plans',
+      document: '',
+    };
+    const offered = (item: WorkspaceTab) => item.kind !== 'daily';
+    const next = closeOtherTabs(state, 'scratchpad', offered);
+    expect(ids(next)).toEqual(['work', 'daily', 'scratchpad']);
+    expect(next.active).toBe('scratchpad');
+
+    // Calling again when no other closable unpinned tabs remain is a no-op.
+    expect(closeOtherTabs(next, 'scratchpad', offered)).toBe(next);
+    // Calling on a hidden un-offered tab does nothing.
+    expect(closeOtherTabs(state, 'daily', offered)).toBe(state);
+    // Calling on a pinned tab closes all visible unpinned tabs and activates the pinned tab.
+    const fromPinned = closeOtherTabs(state, 'work', offered);
+    expect(ids(fromPinned)).toEqual(['work', 'daily']);
+    expect(fromPinned.active).toBe('work');
+  });
+
+  it('preserves pin state and strip position when replacing a saved new-plan tab', () => {
+    const newPlan: WorkspaceTab = { id: 'new-plan', kind: 'new-plan', threadId: 't1' };
+    const pinnedState = pinTab(
+      { tabs: [tab('work', true), newPlan, tab('plans')], active: 'new-plan', document: '' },
+      'new-plan',
+    );
+    expect(ids(pinnedState)).toEqual(['work', 'new-plan', 'plans']);
+    expect(pinnedState.tabs[1].pinned).toBe(true);
+
+    const saved = replaceTab(pinnedState, 'new-plan', {
+      id: 'plan:p1',
+      kind: 'plan',
+      artifactId: 'p1',
+      threadId: 't1',
+      artifactKind: 'plan',
+    });
+    expect(ids(saved)).toEqual(['work', 'plan:p1', 'plans']);
+    expect(saved.tabs[1].pinned).toBe(true);
+    expect(saved.active).toBe('plan:p1');
+
+    // The saved pinned plan stays protected from Close other tabs.
+    const afterCloseOthers = closeOtherTabs(saved, 'plans');
+    expect(ids(afterCloseOthers)).toEqual(['work', 'plan:p1', 'plans']);
+  });
+
+  it('records, deduplicates, strips transient fields from, prunes, and restores recently closed tabs', () => {
+    const pinnedFile: WorkspaceTab = {
+      id: 'file:/repo/a.ts',
+      kind: 'file',
+      path: '/repo/a.ts',
+      cwd: '/repo',
+      host: null,
+      pinned: true,
+      location: { line: 4, column: 2, request: 1 },
+    };
+    const recorded = recordClosedTabs([], [tab('plans'), pinnedFile]);
+    expect(recorded.map((item) => item.id)).toEqual(['file:/repo/a.ts', 'plans']);
+    expect(recorded[0].pinned).toBeUndefined();
+    expect('location' in recorded[0] ? recorded[0].location : undefined).toBeUndefined();
+
+    // Closing plans again moves it to the top without duplicating.
+    const deduped = recordClosedTabs(recorded, [tab('plans')]);
+    expect(deduped.map((item) => item.id)).toEqual(['plans', 'file:/repo/a.ts']);
+
+    const pruned = pruneClosedTabs(deduped, new Set(['plans']));
+    expect(pruned.map((item) => item.id)).toEqual(['file:/repo/a.ts']);
+
+    const restored = savedClosedTabs(
+      JSON.stringify([pinnedFile, { id: 'prs', kind: 'prs' }, tab('work')]),
+    );
+    expect(restored.map((item) => item.id)).toEqual(['file:/repo/a.ts', 'work']);
+    expect(restored[0].pinned).toBeUndefined();
+    expect(savedClosedTabs('not-json')).toEqual([]);
+  });
 });

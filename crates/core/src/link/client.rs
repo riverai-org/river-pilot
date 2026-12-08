@@ -32,13 +32,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     io::AsyncWriteExt,
-    process::Child,
     sync::{broadcast, mpsc, oneshot},
 };
 use tracing::{debug, error, info, warn};
 
 use super::{
-    conn::{Liveness, Transport, keep_stderr, read_lines},
+    conn::{Liveness, NativeFailure, Opened, Running, Transport, keep_stderr, read_lines},
     delta::{Decoder, Delta},
     serve::{
         Audience, DATA_WINDOW, REPLY_CACHE, Uncertain, WINDOW_MAX, as_told, forward_events,
@@ -95,6 +94,15 @@ const QUIET_AFTER: Duration = Duration::from_secs(5);
 const SLEPT_AFTER: Duration = Duration::from_secs(5);
 /// The least time between round-trip reports that change only the samples.
 const SAMPLES_EVERY: Duration = Duration::from_secs(1);
+
+/// How long after a far end said it serves no `river-pilot/link/1` its link
+/// dials `river-pilot/ssh/1` without asking again, unless asked to reconnect:
+/// a daemon updated in the meantime is linked natively from then on.
+const NATIVE_RECHECK: Duration = Duration::from_secs(10 * 60);
+
+/// Why a native connection gave way to `river-pilot/ssh/1`.
+const NOT_LINKED_RETRY: &str =
+    "reconnecting through river-pilot/ssh/1: the far end grants this computer no native links";
 
 /// How long to wait for a failing child and its stderr pipe to finish draining
 /// after stdout closes before killing/aborting, so buffered diagnostics (such
@@ -254,6 +262,9 @@ struct FallbackState {
     iroh_refused: bool,
     /// Error from the Iroh attempt that triggered direct-SSH fallback.
     iroh_error: Option<String>,
+    /// When the far end last said it serves no `river-pilot/link/1`: until
+    /// `NATIVE_RECHECK` later, Iroh attempts go through `river-pilot/ssh/1`.
+    native_unserved: Option<std::time::Instant>,
 }
 
 struct Pending {
@@ -394,6 +405,9 @@ struct Half {
     ending: tokio::sync::Notify,
     /// Whether this half's currently connected session is using direct-SSH fallback.
     connected_on_fallback: AtomicBool,
+    /// Whether this half's current connection is a native `river-pilot/link/1`
+    /// stream rather than an ssh or command child.
+    native: AtomicBool,
 }
 
 impl Half {
@@ -414,6 +428,7 @@ impl Half {
             ended: AtomicU64::new(u64::MAX),
             ending: tokio::sync::Notify::new(),
             connected_on_fallback: AtomicBool::new(false),
+            native: AtomicBool::new(false),
         }
     }
 
@@ -701,6 +716,9 @@ enum HandshakeError {
     /// An Iroh-proxied SSH attempt failed before `ssh::READY`, eligible for
     /// automatic direct-SSH fallback when `fallback_ssh` is enabled.
     IrohFailedBeforeReady(String),
+    /// The far end grants this computer no native links: connect again at
+    /// once, through `river-pilot/ssh/1`.
+    RetryOverSsh,
     Failed(anyhow::Error),
 }
 
@@ -712,6 +730,7 @@ impl std::fmt::Display for HandshakeError {
             Self::Missing => f.write_str("River Pilot is not installed on this host yet"),
             Self::RetryAsSharedClient => f.write_str("reconnecting to a shared daemon as a client"),
             Self::IrohFailedBeforeReady(reason) => f.write_str(reason),
+            Self::RetryOverSsh => f.write_str(NOT_LINKED_RETRY),
             Self::Failed(error) if f.alternate() => write!(f, "{error:#}"),
             Self::Failed(error) => write!(f, "{error}"),
         }
@@ -751,6 +770,7 @@ impl HandshakeError {
             Self::Missing => "River Pilot is not installed on this host yet".to_owned(),
             Self::RetryAsSharedClient => "reconnecting to a shared daemon as a client".to_owned(),
             Self::IrohFailedBeforeReady(reason) => reason,
+            Self::RetryOverSsh => NOT_LINKED_RETRY.to_owned(),
             Self::Failed(error) => format!("{error:#}"),
         }
     }
@@ -975,6 +995,13 @@ impl Link {
                     }
                 } else {
                     value["transport"] = json!("iroh");
+                    // Additive: which Iroh protocol carries the link.
+                    let native = self.control.native.load(Ordering::Acquire);
+                    value["irohProtocol"] = json!(String::from_utf8_lossy(if native {
+                        river_pilot_net::LINK_ALPN
+                    } else {
+                        crate::ssh_iroh::ALPN
+                    }));
                     if let Ok(ep) = proxy.endpoint.parse::<river_pilot_net::EndpointId>()
                         && let Some(peer_path) = crate::phone_endpoint::ssh_peer_path(ep)
                     {
@@ -1574,7 +1601,12 @@ impl Link {
         if self.transport.iroh_proxy().is_some() {
             let reset = {
                 let mut fb = self.fallback.lock();
-                let on_fallback = fb.use_direct
+                // Asked to reconnect: ask a far end that served no native
+                // link again, as it may have been updated since, reopening
+                // the connections it carries through `river-pilot/ssh/1`.
+                let native_unserved = fb.native_unserved.take().is_some();
+                let on_fallback = native_unserved
+                    || fb.use_direct
                     || fb.iroh_refused
                     || self.control.connected_on_fallback.load(Ordering::Acquire)
                     || self.data.connected_on_fallback.load(Ordering::Acquire);
@@ -1698,6 +1730,7 @@ impl Link {
             };
             let (error, refused, was_connected, iroh_before_ready) = match connected {
                 Ok((mut child, connected_as_unpinned_peer)) => {
+                    let native = child.is_native();
                     // Drained before `stopped` is read: a stop after this
                     // still wakes `stopping` below.
                     while restarts.try_recv().is_ok() {}
@@ -1764,6 +1797,17 @@ impl Link {
                             false
                         }
                     };
+                    // A native connection while the other is a
+                    // `river-pilot/ssh/1` one (the far end was updated
+                    // since): move it onto the native link too.
+                    let restart_other = restart_other
+                        || (native
+                            && self.up(other)
+                            && !self.half(other).native.load(Ordering::Acquire)
+                            && !self
+                                .half(other)
+                                .connected_on_fallback
+                                .load(Ordering::Acquire));
                     if restart_other {
                         // This half healed back onto Iroh while `other` is
                         // still connected on direct-SSH fallback: restart
@@ -1774,7 +1818,7 @@ impl Link {
                         .take()
                         .and_then(|since| since.elapsed().ok())
                         .map_or(0, |down| down.as_millis());
-                    info!(host = %self.label, ?role, attempts, down_ms, "connected");
+                    info!(host = %self.label, ?role, attempts, down_ms, native, "connected");
                     delay = Duration::ZERO;
                     attempts = 0;
                     let mut tick = tokio::time::interval(PING_INTERVAL);
@@ -1782,10 +1826,7 @@ impl Link {
                     let mut ticked = (std::time::SystemTime::now(), std::time::Instant::now());
                     let error = loop {
                         tokio::select! {
-                            status = child.wait() => break match status {
-                                Ok(status) => format!("the connection ended with {status}"),
-                                Err(error) => format!("the connection could not be waited on: {error:#}"),
-                            },
+                            ended = child.wait() => break ended,
                             _ = restarts.recv() => {
                                 let _ = child.start_kill();
                                 let _ = child.wait().await;
@@ -1800,6 +1841,12 @@ impl Link {
                             _ = tick.tick() => {
                                 if let Some(dead) = self.tick(role, &mut ticked, silence) {
                                     let _ = child.start_kill();
+                                    if native && role == Role::Control {
+                                        // A silent control stream says the QUIC
+                                        // connection under it is gone though QUIC
+                                        // has not given up on it yet: dial afresh.
+                                        self.evict_native();
+                                    }
                                     break dead;
                                 }
                             }
@@ -1808,11 +1855,14 @@ impl Link {
                     let _ = child.wait().await;
                     half.drain_stderr().await;
                     half.connected_on_fallback.store(false, Ordering::Release);
+                    half.native.store(false, Ordering::Release);
                     (error, false, true, false)
                 }
                 // A shared daemon takes this end as its client only: it is
                 // asked again at once, as one, and the attempt not counted.
-                Err(HandshakeError::RetryAsSharedClient) => {
+                // So is one the far end grants no native links, through
+                // `river-pilot/ssh/1` (`HandshakeError::RetryOverSsh`).
+                Err(HandshakeError::RetryAsSharedClient | HandshakeError::RetryOverSsh) => {
                     attempts = attempts.saturating_sub(1);
                     delay = Duration::ZERO;
                     continue;
@@ -2062,7 +2112,7 @@ impl Link {
     }
 
     #[cfg(test)]
-    async fn connect(self: &Arc<Self>, role: Role) -> std::result::Result<Child, HandshakeError> {
+    async fn connect(self: &Arc<Self>, role: Role) -> std::result::Result<Running, HandshakeError> {
         let has_iroh = self.transport.iroh_proxy().is_some();
         let use_iroh = has_iroh && !self.fallback.lock().use_direct;
         self.connect_with(role, use_iroh, has_iroh)
@@ -2075,7 +2125,7 @@ impl Link {
         role: Role,
         use_iroh: bool,
         strict_host_key: bool,
-    ) -> std::result::Result<(Child, bool), HandshakeError> {
+    ) -> std::result::Result<(Running, bool), HandshakeError> {
         if self.is_stopped() {
             return Err(HandshakeError::Failed(anyhow!("link stopped")));
         }
@@ -2094,30 +2144,30 @@ impl Link {
         *half.stderr_auth_or_host_key.lock() = auth_line.clone();
         let (opened, mut open) = oneshot::channel();
         *half.handshake.lock() = Some(opened);
-        let (mut child, stdin, stdout, stderr) = self
-            .transport
-            .spawn(&self.label, legacy, use_iroh, strict_host_key)
-            .await
-            .map_err(|error| {
-                if use_iroh {
-                    HandshakeError::IrohFailedBeforeReady(format!("{error:#}"))
-                } else {
-                    HandshakeError::Failed(error)
-                }
-            })?;
+        half.native.store(false, Ordering::Release);
+        let Opened {
+            running: mut child,
+            stdin,
+            stdout,
+            stderr,
+        } = self.open(role, legacy, use_iroh, strict_host_key).await?;
+        // A native stream has no `ssh::READY`: its far end runs once it opens.
+        let readies = !child.is_native() && self.transport.readies();
+        half.native.store(child.is_native(), Ordering::Release);
         // Rung by the remote's `ssh::READY`, which no decoder sees, or
         // dropped when the connection ends without one.
         let (ready, mut running) = oneshot::channel::<()>();
         let mut ready = Some(ready);
         let reached_ready = Arc::new(AtomicBool::new(false));
         let reached_ready_reader = reached_ready.clone();
-        let stderr_task = tokio::spawn(keep_stderr(
-            stderr,
-            self.label.clone(),
-            stderr_buf,
-            auth_line,
-        ));
-        *half.stderr_task.lock() = Some(stderr_task);
+        *half.stderr_task.lock() = stderr.map(|stderr| {
+            tokio::spawn(keep_stderr(
+                stderr,
+                self.label.clone(),
+                stderr_buf,
+                auth_line,
+            ))
+        });
         let excused = Arc::new(Mutex::new(Excuse::none()));
         *half.excused.lock() = excused.clone();
         let writer = spawn_writer(stdin, excused);
@@ -2445,7 +2495,7 @@ impl Link {
         // Until the far end runs, River Pilot keeps no clock of its own: ssh
         // bounds its setup. A hello before `ssh::READY`, from a bridge that
         // prints none, counts as the far end running.
-        let answered = if self.transport.readies() {
+        let answered = if readies {
             tokio::select! {
                 answered = &mut open => Some(answered),
                 _ = &mut running => None,
@@ -2457,6 +2507,16 @@ impl Link {
             Some(answered) => answered,
             None => match tokio::time::timeout(self.handshake, open).await {
                 Ok(answered) => answered,
+                Err(_) if child.is_native() => {
+                    // A QUIC connection whose far end went silent still opens
+                    // streams: dial afresh, and let Iroh count as failed.
+                    self.evict_native();
+                    return Err(HandshakeError::IrohFailedBeforeReady(format!(
+                        "{} did not answer within {}s over river-pilot/link/1",
+                        self.label,
+                        self.handshake.as_secs_f32()
+                    )));
+                }
                 Err(_) => {
                     return Err(HandshakeError::Failed(anyhow!(
                         "{} did not answer within {}s after its link command started",
@@ -2514,6 +2574,17 @@ impl Link {
                         }
                         half.drain_stderr_within(river_pilot_net::endpoint::STEP_DEADLINE)
                             .await;
+                        if let Some(retry) = self.not_linked(&child) {
+                            return Err(retry);
+                        }
+                        // This end closed it: dial natively again, as the
+                        // far end may well be there.
+                        if child.closed_here() {
+                            return Err(HandshakeError::Failed(anyhow!(
+                                "this daemon closed the native link's connection before {} answered",
+                                self.label
+                            )));
+                        }
                         return Err(HandshakeError::IrohFailedBeforeReady(error.message()));
                     }
                     // For direct SSH and post-READY failures, wait briefly for the
@@ -2550,6 +2621,17 @@ impl Link {
                         }
                         half.drain_stderr_within(river_pilot_net::endpoint::STEP_DEADLINE)
                             .await;
+                        if let Some(retry) = self.not_linked(&child) {
+                            return Err(retry);
+                        }
+                        // This end closed it: dial natively again, as the
+                        // far end may well be there.
+                        if child.closed_here() {
+                            return Err(HandshakeError::Failed(anyhow!(
+                                "this daemon closed the native link's connection before {} answered",
+                                self.label
+                            )));
+                        }
                         return Err(HandshakeError::IrohFailedBeforeReady(message.to_owned()));
                     }
                     if tokio::time::timeout(STDERR_DRAIN, child.wait())
@@ -2615,6 +2697,85 @@ impl Link {
             }
         }
         Ok((child, sent_as_peer && !hello.shared))
+    }
+
+    /// Opens one connection of `role`: over Iroh, first natively as a
+    /// `river-pilot/link/1` stream (`Transport::native`), and through
+    /// `river-pilot/ssh/1` when the far end serves no native link; otherwise,
+    /// or on direct-SSH fallback, the transport's child.
+    async fn open(
+        &self,
+        role: Role,
+        legacy: bool,
+        use_iroh: bool,
+        strict_host_key: bool,
+    ) -> std::result::Result<Opened, HandshakeError> {
+        // A shared daemon's client says hello naming no host, which a
+        // native link does not carry: it goes through `river-pilot/ssh/1`.
+        let native = self.transport.native().filter(|_| {
+            use_iroh
+                && !legacy
+                && !self.client_mode.load(Ordering::Acquire)
+                && self
+                    .fallback
+                    .lock()
+                    .native_unserved
+                    .is_none_or(|at| at.elapsed() >= NATIVE_RECHECK)
+        });
+        if let Some((endpoint, destination)) = native {
+            match super::conn::open_native(endpoint, destination).await {
+                Ok(opened) => return Ok(opened),
+                Err(NativeFailure::Unserved(error)) => {
+                    info!(
+                        host = %self.label,
+                        ?role,
+                        error = %format!("{error:#}"),
+                        "the far end serves no river-pilot/link/1; linking through river-pilot/ssh/1"
+                    );
+                    self.fallback.lock().native_unserved = Some(std::time::Instant::now());
+                }
+                Err(NativeFailure::Failed(error)) => {
+                    return Err(HandshakeError::IrohFailedBeforeReady(format!("{error:#}")));
+                }
+            }
+        }
+        self.transport
+            .spawn(&self.label, legacy, use_iroh, strict_host_key)
+            .await
+            .map_err(|error| {
+                if use_iroh {
+                    HandshakeError::IrohFailedBeforeReady(format!("{error:#}"))
+                } else {
+                    HandshakeError::Failed(error)
+                }
+            })
+    }
+
+    /// When the far end refused native connection `child` as a computer it
+    /// grants no native links: links through `river-pilot/ssh/1` from now
+    /// on (as for a far end that serves none), at once.
+    fn not_linked(&self, child: &Running) -> Option<HandshakeError> {
+        if !child.not_linked() {
+            return None;
+        }
+        info!(
+            host = %self.label,
+            "the far end grants this computer no native links; linking through river-pilot/ssh/1"
+        );
+        self.fallback.lock().native_unserved = Some(std::time::Instant::now());
+        Some(HandshakeError::RetryOverSsh)
+    }
+
+    /// Closes this link's warm native QUIC connection, so its next
+    /// connections dial afresh.
+    fn evict_native(&self) {
+        if let Some(endpoint) = self
+            .transport
+            .native()
+            .and_then(|(endpoint, _)| endpoint.parse::<river_pilot_net::EndpointId>().ok())
+        {
+            crate::phone_endpoint::evict_link_peer(endpoint);
+        }
     }
 
     /// Copies this end's own broadcast frames up the data connection for

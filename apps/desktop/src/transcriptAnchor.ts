@@ -57,16 +57,17 @@ export function revealTranscriptItem(
   }
   const shown = () =>
     row.querySelector<HTMLElement>(`[data-call-id="${CSS.escape(id)}"]`) ??
-    transcriptItemElement(row, id);
+    transcriptItemElement(row, id) ??
+    (row.matches('.peer-reply.folded') ? row : null);
   const show = (target: HTMLElement) => {
     for (let element: HTMLElement | null = target; element && element !== row;) {
       if (element instanceof HTMLDetailsElement) element.open = true;
       element = element.parentElement;
     }
-    // Command and pull request calls keep their output behind a toggle.
+    // Command, pull request, and folded peer-reply rows keep their body behind a toggle.
     target
       .querySelector<HTMLButtonElement>(
-        ':scope > [aria-expanded="false"], :scope > .pr-tool-header > [aria-expanded="false"]',
+        ':scope > [aria-expanded="false"], :scope > .pr-tool-header > [aria-expanded="false"], :scope > .peer-reply-header > .peer-reply-toggle[aria-expanded="false"]',
       )
       ?.click();
     target.scrollIntoView({ block: 'center' });

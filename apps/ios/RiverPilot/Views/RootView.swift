@@ -243,16 +243,22 @@ struct HostButton: View {
     /// Once the page's headline scrolls away and its name takes the bar's
     /// centre, only the mark and its dot stay.
     var compact = false
-    @AppStorage("sidebarOrderingHost") private var orderingHost = ""
     @State private var notice = ConnectionNotice()
 
-    private var host: HostState? {
-        let hosts = model.store.hosts.sorted { $0.id < $1.id }
-        return hosts.first { $0.id == orderingHost } ?? hosts.first
+    private var host: HostState? { model.selectedHost }
+
+    private var selectedId: String? {
+        host?.id ?? (!model.orderingHost.isEmpty ? model.orderingHost : model.pairings.first?.hostId)
+    }
+
+    private var displayName: String {
+        host?.name ?? selectedId.flatMap { model.pairing(for: $0)?.hostName } ?? "River Pilot"
     }
 
     private var available: Bool {
-        model.store.connection == .open && model.store.hosts.contains { $0.online && $0.syncGeneration > 0 && $0.error == nil }
+        guard let host else { return false }
+        return model.store.connectionState(for: host.id) == .open
+            && host.online && host.syncGeneration > 0 && host.error == nil
     }
 
     var body: some View {
@@ -280,7 +286,7 @@ struct HostButton: View {
                     if !compact {
                         // An outage shows in the dot alone; the name and chevron stay as they are.
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(host?.name ?? "River Pilot")
+                            Text(displayName)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
@@ -295,8 +301,12 @@ struct HostButton: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(offline ? "Offline. Connection settings" : "Settings")
-            .accessibilityValue(host?.name ?? "")
+            .accessibilityValue(displayName)
             .accessibilityIdentifier("settings")
+        }
+        .onChange(of: selectedId) { _, _ in
+            notice = ConnectionNotice()
+            notice.update(available: available, at: Date())
         }
         .onChange(of: available, initial: true) { _, value in
             notice.update(available: value, at: Date())

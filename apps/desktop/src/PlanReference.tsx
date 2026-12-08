@@ -1,5 +1,5 @@
 import { useContext, useRef, useState, type ReactNode } from 'react';
-import { isContextMenuOnSelection } from './ContentContextMenu';
+import { isContextMenuOnSpanningLinkSelection } from './contextMenuGuard';
 import { FileThread, OpenBrief, OpenThread, ThreadDirectory } from './hooks';
 import { copyLinkReference, shouldIgnoreLinkClick } from './linkActions';
 import { LinkContextMenu } from './LinkContextMenu';
@@ -108,7 +108,7 @@ export function PlanReference({
           activate();
         }}
         onContextMenu={(event) => {
-          if (isContextMenuOnSelection(event.nativeEvent)) return;
+          if (isContextMenuOnSpanningLinkSelection(event.currentTarget, event)) return;
           event.preventDefault();
           event.stopPropagation();
           setMenu({ x: event.clientX, y: event.clientY });

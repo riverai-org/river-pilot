@@ -1,4 +1,10 @@
-use std::{future::Future, path::Path, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    path::Path,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -8,7 +14,7 @@ use crate::{
     action::Actor,
     app::{Core, Events, Install, NoopPlatform, State, WeakCore},
     config::Config,
-    model::Workspace,
+    model::{Placement, RuntimeEvent, Status, Workspace},
     peers::Peer,
     session::{Request, handle_in},
     store::Store,
@@ -238,4 +244,217 @@ async fn a_spawn_naming_an_unlinked_host_fails_and_creates_nothing() -> Result<(
         )
     );
     Ok(())
+}
+
+fn thread_in(core: &Core, title: &str) -> Result<String> {
+    let id = Uuid::new_v4().to_string();
+    core.state.store.lock().create(
+        &id,
+        title,
+        Workspace {
+            cwd: "/tmp".into(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        },
+    )?;
+    Ok(id)
+}
+
+fn status(core: &Core, id: &str, status: Status) {
+    crate::agent::emit(
+        core,
+        id,
+        RuntimeEvent::Status {
+            status,
+            turn: status == Status::Running,
+            failed_on: None,
+        },
+    );
+}
+
+/// Waiting threads read their targets without the store's write lock and
+/// wake on the commit that settles them, not on a poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn warp_wait_reads_without_the_store_lock_and_wakes_on_commit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let mut waits = Vec::new();
+    let mut workers = Vec::new();
+    for index in 0..10 {
+        let caller = thread_in(&core, &format!("Coordinator {index}"))?;
+        let worker = thread_in(&core, &format!("Worker {index}"))?;
+        {
+            let store = core.state.store.lock();
+            let mut thread = store.thread(&caller)?;
+            thread.delegate = true;
+            store.save_thread(&thread)?;
+        }
+        status(&core, &worker, Status::Running);
+        let (waiter, target) = (core.clone(), worker.clone());
+        waits.push(tokio::spawn(async move {
+            crate::warps::execute(
+                &waiter,
+                &caller,
+                json!({"op": "wait", "threads": [target], "timeout_minutes": 1}),
+            )
+            .await
+            .map(|_| Instant::now())
+        }));
+        workers.push(worker);
+    }
+    let busy = thread_in(&core, "Unrelated")?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    core.state.store.reset();
+    for turn in 0..20 {
+        crate::agent::emit(
+            &core,
+            &busy,
+            RuntimeEvent::Item {
+                item: Box::new(serde_json::from_value(json!({
+                    "id": format!("note-{turn}"), "threadId": busy, "kind": "assistant",
+                    "state": "complete", "text": "Unrelated work",
+                }))?),
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let waiting: Vec<String> = core
+        .state
+        .store
+        .sites()
+        .into_keys()
+        .filter(|site| site.contains("warps.rs"))
+        .collect();
+    assert!(
+        waiting.is_empty(),
+        "waiting took the store lock at {waiting:?}"
+    );
+    assert!(waits.iter().all(|wait| !wait.is_finished()));
+    let mut settled = Vec::new();
+    for worker in &workers {
+        status(&core, worker, Status::Idle);
+        settled.push(Instant::now());
+    }
+    for (wait, settled) in waits.into_iter().zip(settled) {
+        let woke = tokio::time::timeout(Duration::from_secs(10), wait).await???;
+        let latency = woke.saturating_duration_since(settled);
+        assert!(
+            latency < Duration::from_millis(200),
+            "a wait woke {latency:?} after its thread settled"
+        );
+    }
+    Ok(())
+}
+
+/// Moving one Retired thread among thousands rewrites only that thread:
+/// it takes a position between its new neighbours.
+#[test]
+fn a_retired_move_rewrites_only_the_moved_thread() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let template = Uuid::new_v4().to_string();
+    store.create(
+        &template,
+        "Template",
+        Workspace {
+            cwd: "/tmp".into(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        },
+    )?;
+    store.conn.execute(
+        "WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<2849)
+         INSERT INTO threads(id,body) SELECT printf('retired-%04d',x), json_set(threads.body,'$.id',printf('retired-%04d',x),'$.placement','retired','$.position',x) FROM n, threads WHERE threads.id=?1",
+        [&template],
+    )?;
+    fn order(store: &Store) -> Result<Vec<String>> {
+        let mut retired: Vec<_> = store
+            .threads()?
+            .into_iter()
+            .filter(|thread| thread.placement == Placement::Retired)
+            .collect();
+        retired.sort_by_key(|thread| thread.position);
+        Ok(retired.into_iter().map(|thread| thread.id).collect())
+    }
+    fn moved(store: &mut Store, expected: &mut Vec<String>, id: &str, index: usize) -> Result<()> {
+        let changed: Vec<String> = store
+            .reorder(id, index, None)?
+            .into_iter()
+            .map(|thread| thread.id)
+            .collect();
+        assert_eq!(changed, [id], "moving {id} to {index}");
+        expected.retain(|other| other != id);
+        expected.insert(index, id.to_owned());
+        assert_eq!(order(store)?, *expected);
+        Ok(())
+    }
+    let mut expected = order(&store)?;
+    assert_eq!(expected.len(), 2_850);
+    moved(&mut store, &mut expected, "retired-2849", 0)?;
+    moved(&mut store, &mut expected, "retired-0000", 2_849)?;
+    moved(&mut store, &mut expected, "retired-1000", 0)?;
+    moved(&mut store, &mut expected, "retired-2000", 2_849)?;
+    moved(&mut store, &mut expected, "retired-1500", 1)?;
+    moved(&mut store, &mut expected, "retired-1600", 2_848)?;
+    let fresh = Uuid::new_v4().to_string();
+    store.create(
+        &fresh,
+        "Retiring",
+        Workspace {
+            cwd: "/tmp".into(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        },
+    )?;
+    store.patch(json!({"id": fresh, "placement": "retired"}))?;
+    expected.push(fresh.clone());
+    assert_eq!(order(&store)?, expected);
+    moved(&mut store, &mut expected, "retired-0500", 2_849)?;
+    moved(&mut store, &mut expected, &fresh, 0)?;
+    Ok(())
+}
+
+#[test]
+fn retired_slots_stay_distinct_increasing_and_within_i64() {
+    use crate::warps::retired_slots;
+    let check = |positions: &[i64], most_changed: usize| {
+        let slots = retired_slots(positions);
+        assert!(
+            slots.windows(2).all(|pair| pair[0] < pair[1]),
+            "{positions:?} -> {slots:?}"
+        );
+        let changed = slots
+            .iter()
+            .zip(positions)
+            .filter(|(slot, position)| slot != position)
+            .count();
+        assert!(changed <= most_changed, "{positions:?} -> {slots:?}");
+    };
+    check(&[i64::MAX, i64::MIN, 0], 2);
+    check(&[1, 2, i64::MIN], 1);
+    check(&[i64::MAX, i64::MIN + 1, i64::MIN + 2], 1);
+    check(&[i64::MIN + 1, i64::MIN + 2, i64::MIN], 1);
+    check(&[i64::MAX, i64::MAX - 2, i64::MAX - 1], 1);
+    check(&[i64::MIN, i64::MIN + 1, i64::MAX, i64::MAX - 1], 2);
+    check(&[5, 5, 5, 5], 3);
+    check(&[i64::MAX, i64::MAX, i64::MAX], 3);
+    check(&[0, 1, 2, 3, 9, 4, 5, 6, 7, 8], 6);
+    check(&[0, 1024, 3, 2048], 1);
+    let gapped: Vec<i64> = (0..2_850).map(|index| index * 1024).collect();
+    let mut middle = gapped.clone();
+    let last = middle.pop().unwrap_or_default();
+    middle.insert(1_400, last);
+    check(&middle, 1);
 }

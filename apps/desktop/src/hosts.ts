@@ -79,7 +79,7 @@ export interface HostLink {
   irohError?: string;
 }
 
-/** One inbound computer allowed to reach this machine's local SSH server over Iroh. */
+/** One inbound computer allowed to reach this machine's local SSH server over Iroh (and, if granted, to link natively). */
 export interface AllowedComputer {
   endpoint: string;
   name: string;
@@ -108,6 +108,8 @@ export interface IrohHostsState {
   endpoint?: string | null;
   sshPort: number;
   allow: AllowedComputer[];
+  /** Endpoints of allowed computers also granted native links; absent from older daemons. */
+  linked?: string[];
   dial: DialRoute[];
 }
 

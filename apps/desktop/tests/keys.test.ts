@@ -629,4 +629,93 @@ describe('Control elsewhere', () => {
       }
     },
   );
+
+  it.each(['Linux x86_64', 'Win32'])(
+    'yields search_tabs cmd+shift+a to an existing ctrl+shift+a override on %s',
+    (platform) => {
+      vi.stubGlobal('navigator', { platform });
+      const withHostChords = {
+        ...defaultConfig,
+        keybindings: {
+          bindings: {},
+          chords: {
+            search_tabs: ['cmd+shift+a'],
+            open_daily: ['ctrl+shift+a'],
+          },
+          errors: [],
+        },
+      };
+      const ctrlShiftA = key({
+        key: 'A',
+        code: 'KeyA',
+        metaKey: false,
+        ctrlKey: true,
+        shiftKey: true,
+        altKey: false,
+      });
+      expect(chords(withHostChords, 'search_tabs')).toEqual([]);
+      expect(label(withHostChords, 'search_tabs')).toBe('');
+      expect(resolve(withHostChords, ctrlShiftA)).toEqual({ action: 'open_daily', n: 0 });
+
+      // Non-canonically spelled default (e.g. mod+shift+a or shift+cmd+a) also yields.
+      const respelledHost = {
+        ...defaultConfig,
+        keybindings: {
+          bindings: {},
+          chords: {
+            search_tabs: ['mod+shift+a'],
+            open_daily: ['shift+ctrl+a'],
+          },
+          errors: [],
+        },
+      };
+      expect(chords(respelledHost, 'search_tabs')).toEqual([]);
+      expect(resolve(respelledHost, ctrlShiftA)).toEqual({ action: 'open_daily', n: 0 });
+
+      // Older host whose table does not list search_tabs also yields on fallback.
+      const olderHost = {
+        ...defaultConfig,
+        keybindings: {
+          bindings: { open_daily: ['ctrl+shift+a'] },
+          errors: [],
+        },
+      };
+      expect(chords(olderHost, 'search_tabs')).toEqual([]);
+      expect(resolve(olderHost, ctrlShiftA)).toEqual({ action: 'open_daily', n: 0 });
+    },
+  );
+
+  it('keeps cmd+shift+a for search_tabs and ctrl+shift+a for open_daily separate on macOS', () => {
+    vi.stubGlobal('navigator', { platform: 'MacIntel' });
+    const withHostChords = {
+      ...defaultConfig,
+      keybindings: {
+        bindings: {},
+        chords: {
+          search_tabs: ['cmd+shift+a'],
+          open_daily: ['ctrl+shift+a'],
+        },
+        errors: [],
+      },
+    };
+    const cmdShiftA = key({
+      key: 'a',
+      code: 'KeyA',
+      metaKey: true,
+      ctrlKey: false,
+      shiftKey: true,
+      altKey: false,
+    });
+    const ctrlShiftA = key({
+      key: 'a',
+      code: 'KeyA',
+      metaKey: false,
+      ctrlKey: true,
+      shiftKey: true,
+      altKey: false,
+    });
+    expect(chords(withHostChords, 'search_tabs')).toEqual(['cmd+shift+a']);
+    expect(resolve(withHostChords, cmdShiftA)).toEqual({ action: 'search_tabs', n: 0 });
+    expect(resolve(withHostChords, ctrlShiftA)).toEqual({ action: 'open_daily', n: 0 });
+  });
 });

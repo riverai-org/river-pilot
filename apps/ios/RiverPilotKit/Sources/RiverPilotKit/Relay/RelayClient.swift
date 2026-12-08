@@ -12,6 +12,9 @@ public protocol RiverPilotConnection: AnyObject, Sendable {
     func receive() async throws -> String
     /// Asks the River Pilot for an answer and returns when it comes.
     func ping() async throws
+    /// Seals the connection so no new network frames arrive while allowing already-accepted
+    /// inbox frames to drain through `receive()` before closing.
+    func seal()
     func close()
     /// Whether the connection has ended, read without waiting and without
     /// reading from it: asked of a connection waiting to be adopted.
@@ -20,6 +23,7 @@ public protocol RiverPilotConnection: AnyObject, Sendable {
 
 extension RiverPilotConnection {
     public var liveness: Liveness { .pinged }
+    public func seal() { close() }
     /// A connection that cannot tell ends where it is read.
     public var hasEnded: Bool { false }
 }
@@ -150,7 +154,7 @@ public struct RelayTiming: Sendable {
 /// takes; it fails only when its connection drops: a `.pinged` one that
 /// stops answering pings does within `pingEvery` and `pongTimeout`, a
 /// `.transport` one when its transport gives up on it.
-public actor RelayClient {
+public actor RelayClient: RelayTransport {
     /// Decoded updates waiting for the store. While full, the client stops
     /// reading the connection until the store takes one, so no update is
     /// dropped and backpressure propagates to the transport (matching Android's
@@ -182,6 +186,8 @@ public actor RelayClient {
     /// How the connection under a resume ended while the resume ran.
     private var endedWhileResuming: (any Error)?
     private var stopped = false
+    private var draining = false
+    private var drainTask: Task<Void, Never>?
     /// A connection already admitted, waiting to take the current one's
     /// place once no call is in flight (`adopt`).
     /// The connection offered to `adopt`, until it is moved onto or let go;
@@ -271,6 +277,52 @@ public actor RelayClient {
         hosts = []
         rejectAll(.closed)
         stale?.close()
+        channel.finish()
+    }
+
+    /// Seals any open or retiring connection so no new network frames are read, waits for
+    /// already-received frames (such as deletion events blocked on channel backpressure) to
+    /// enqueue into `updates`, and then closes the client and finishes `updates`.
+    public func drainAndClose() async {
+        if let existing = drainTask {
+            await existing.value
+            return
+        }
+        let task = Task {
+            await self.performDrainAndClose()
+        }
+        drainTask = task
+        await task.value
+    }
+
+    private func performDrainAndClose() async {
+        stopped = true
+        draining = true
+        endWaiting(throwing: RelayError.closed)
+        swapEnded(nil)
+        dropStandby()
+        retry?.cancel()
+        retry = nil
+        clearProbe()
+        let activeSession = session
+        let stale = socket
+        socket = nil
+        hosts = []
+        if let stale {
+            // Seal the underlying connection without cancelling `activeSession`: any frame already
+            // accepted into the native inbox or suspended in `channel.sendData` finishes draining
+            // before `receive()` returns end-of-stream and exits cleanly.
+            stale.seal()
+            await activeSession?.value
+            stale.close()
+        } else {
+            // Not yet serving an open socket (mid-connect or mid-swap before serve).
+            activeSession?.cancel()
+            await activeSession?.value
+        }
+        draining = false
+        session = nil
+        rejectAll(.closed)
         channel.finish()
     }
 
@@ -506,9 +558,9 @@ public actor RelayClient {
         while !Task.isCancelled {
             do {
                 let text = try await connection.receive()
-                guard current == self.generation, !stopped else { return }
+                guard current == self.generation, (!stopped || draining) else { return }
                 await receive(text)
-                guard current == self.generation, !stopped else { return }
+                guard current == self.generation, (!stopped || draining) else { return }
             } catch {
                 ended(generation: current, by: error)
                 return
@@ -751,24 +803,30 @@ public actor RelayClient {
 /// actor: when only stale state updates occupy the buffer they collapse to at
 /// most two entries, and when data frames occupy the buffer at most two
 /// coalesced trailing states wait behind the data before any later data frame.
-private final class UpdateChannel: @unchecked Sendable {
+internal final class UpdateChannel: @unchecked Sendable {
     let capacity: Int
     private let lock = NSLock()
     private var buffer: [RelayUpdate] = []
     private var trailingStates: [ConnectionState] = []
     private var finished = false
     private var consumer: (id: UUID, continuation: CheckedContinuation<RelayUpdate?, Never>)?
-    private var senders: [(id: UUID, update: RelayUpdate, continuation: CheckedContinuation<Void, Never>)] = []
+    private var senders: [(id: UUID, update: RelayUpdate, continuation: CheckedContinuation<Bool, Never>)] = []
+    private var hasConsumer = false
+    private var dataEnqueued: UInt64 = 0
+    private var dataDequeued: UInt64 = 0
+    private var dataCompleted: UInt64 = 0
+    private var drainWaiters: [(target: UInt64, continuation: CheckedContinuation<Void, Never>)] = []
 
     private enum SendAction {
         case resumeNow
+        case discardNow
         case deliver(CheckedContinuation<RelayUpdate?, Never>)
         case wait
     }
 
     private enum NextAction {
-        case immediate(RelayUpdate?, [CheckedContinuation<Void, Never>])
-        case wait
+        case immediate(RelayUpdate?, [CheckedContinuation<Bool, Never>], [CheckedContinuation<Void, Never>])
+        case wait([CheckedContinuation<Void, Never>])
     }
 
     init(capacity: Int) {
@@ -802,17 +860,21 @@ private final class UpdateChannel: @unchecked Sendable {
         toWake?.resume(returning: .state(next))
     }
 
-    func sendData(_ update: RelayUpdate) async {
+    @discardableResult
+    func sendData(_ update: RelayUpdate) async -> Bool {
         let id = UUID()
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 let action: SendAction = lock.withLock {
-                    if finished || Task.isCancelled { return .resumeNow }
+                    if finished || Task.isCancelled { return .discardNow }
                     if let waiter = consumer {
                         consumer = nil
+                        dataEnqueued += 1
+                        dataDequeued += 1
                         return .deliver(waiter.continuation)
                     }
                     if trailingStates.isEmpty, buffer.count < capacity {
+                        dataEnqueued += 1
                         buffer.append(update)
                         return .resumeNow
                     }
@@ -821,21 +883,23 @@ private final class UpdateChannel: @unchecked Sendable {
                 }
                 switch action {
                 case .resumeNow:
-                    continuation.resume()
+                    continuation.resume(returning: true)
+                case .discardNow:
+                    continuation.resume(returning: false)
                 case .deliver(let waiter):
                     waiter.resume(returning: update)
-                    continuation.resume()
+                    continuation.resume(returning: true)
                 case .wait:
                     break
                 }
             }
         } onCancel: { [weak self] in
             guard let self else { return }
-            let cancelled: CheckedContinuation<Void, Never>? = self.lock.withLock {
+            let cancelled: CheckedContinuation<Bool, Never>? = self.lock.withLock {
                 guard let index = self.senders.firstIndex(where: { $0.id == id }) else { return nil }
                 return self.senders.remove(at: index).continuation
             }
-            cancelled?.resume()
+            cancelled?.resume(returning: false)
         }
     }
 
@@ -844,22 +908,27 @@ private final class UpdateChannel: @unchecked Sendable {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<RelayUpdate?, Never>) in
                 let action: NextAction = lock.withLock {
+                    hasConsumer = true
+                    dataCompleted = dataDequeued
+                    let readyDrains = collectReadyDrainWaitersLocked()
                     if let item = popLocked() {
+                        if !item.isState { dataDequeued += 1 }
                         let woken = flushLocked()
-                        return .immediate(item, woken)
+                        return .immediate(item, woken, readyDrains)
                     }
                     if finished || Task.isCancelled {
-                        return .immediate(nil, [])
+                        return .immediate(nil, [], readyDrains)
                     }
                     consumer = (id: id, continuation: continuation)
-                    return .wait
+                    return .wait(readyDrains)
                 }
                 switch action {
-                case .immediate(let item, let woken):
-                    for sender in woken { sender.resume() }
+                case .immediate(let item, let woken, let drains):
+                    for drain in drains { drain.resume() }
+                    for sender in woken { sender.resume(returning: true) }
                     continuation.resume(returning: item)
-                case .wait:
-                    break
+                case .wait(let drains):
+                    for drain in drains { drain.resume() }
                 }
             }
         } onCancel: { [weak self] in
@@ -874,18 +943,56 @@ private final class UpdateChannel: @unchecked Sendable {
         }
     }
 
+    /// Waits until the single stream consumer has finished processing every data update enqueued
+    /// up to this call (and entered its next `next()` wait), or immediately if no consumer is
+    /// running or the channel is already finished.
+    func waitUntilProcessed() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumeNow = lock.withLock {
+                if finished || !hasConsumer || (dataCompleted >= dataEnqueued && senders.isEmpty) {
+                    return true
+                }
+                drainWaiters.append((target: dataEnqueued + UInt64(senders.count), continuation: continuation))
+                return false
+            }
+            if resumeNow { continuation.resume() }
+        }
+    }
+
     func finish() {
-        let (waiter, woken): (CheckedContinuation<RelayUpdate?, Never>?, [CheckedContinuation<Void, Never>]) = lock.withLock {
-            guard !finished else { return (nil, []) }
+        let (waiter, woken, drains): (
+            CheckedContinuation<RelayUpdate?, Never>?,
+            [CheckedContinuation<Bool, Never>],
+            [CheckedContinuation<Void, Never>]
+        ) = lock.withLock {
+            guard !finished else { return (nil, [], []) }
             finished = true
             let sendersToWake = senders.map(\.continuation)
             senders.removeAll()
             let consumerToWake = consumer?.continuation
             consumer = nil
-            return (consumerToWake, sendersToWake)
+            let drainsToWake = drainWaiters.map(\.continuation)
+            drainWaiters.removeAll()
+            return (consumerToWake, sendersToWake, drainsToWake)
         }
-        for sender in woken { sender.resume() }
+        for drain in drains { drain.resume() }
+        for sender in woken { sender.resume(returning: false) }
         waiter?.resume(returning: nil)
+    }
+
+    private func collectReadyDrainWaitersLocked() -> [CheckedContinuation<Void, Never>] {
+        guard !drainWaiters.isEmpty else { return [] }
+        var ready: [CheckedContinuation<Void, Never>] = []
+        var remaining: [(target: UInt64, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in drainWaiters {
+            if waiter.target <= dataCompleted {
+                ready.append(waiter.continuation)
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        drainWaiters = remaining
+        return ready
     }
 
     private func appendTrailingStateLocked(_ next: ConnectionState) {
@@ -909,13 +1016,14 @@ private final class UpdateChannel: @unchecked Sendable {
         return nil
     }
 
-    private func flushLocked() -> [CheckedContinuation<Void, Never>] {
-        var woken: [CheckedContinuation<Void, Never>] = []
+    private func flushLocked() -> [CheckedContinuation<Bool, Never>] {
+        var woken: [CheckedContinuation<Bool, Never>] = []
         while buffer.count < capacity, !trailingStates.isEmpty {
             buffer.append(.state(trailingStates.removeFirst()))
         }
         while buffer.count < capacity, trailingStates.isEmpty, !senders.isEmpty {
             let next = senders.removeFirst()
+            dataEnqueued += 1
             buffer.append(next.update)
             woken.append(next.continuation)
         }

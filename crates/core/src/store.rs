@@ -59,6 +59,9 @@ pub struct Store {
     /// Creations and warp joins not yet turned into watch digests; the
     /// caller that knows who acted flushes them with `flush_watch_outbox`.
     pub(crate) watch_outbox: Vec<(String, crate::delegation::Settled)>,
+    /// Requests settled in the open outer `atomically` transaction, announced
+    /// to modules once it commits; `None` outside one.
+    pub(crate) settled_outbox: Option<Vec<crate::delegation::SettledEntry>>,
     pub(crate) needs_outbox: RefCell<BTreeMap<(String, String), Value>>,
     /// Seconds an idle thread sits on an open task before its nudge fires;
     /// 0 disables nudging (`config.nudge`).
@@ -460,10 +463,34 @@ impl Store {
         let mut conn = connect(root.join("threads.sqlite"), OpenFlags::default(), lock)
             .context("opening thread database")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        if fresh {
+            // Before the first table: a new store returns the pages archived
+            // events leave a step at a time (`Store::reclaim_cold_pages`). An
+            // existing store keeps its mode, which only a whole `VACUUM` changes.
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
         conn.pragma_update(None, "wal_autocheckpoint", 0)?;
         conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
-            CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+        // Production retains SQLite's default synchronous=FULL so every
+        // committed `log(generation, seq)` entry and command receipt is synced
+        // before it can be observed by peers or trigger external effects;
+        // disposable unit-test databases use synchronous=NORMAL under WAL to
+        // avoid per-commit fsync barriers on CI runners.
+        #[cfg(test)]
+        {
+            let journal_mode: String =
+                conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+            if journal_mode.eq_ignore_ascii_case("wal") {
+                conn.pragma_update(None, "synchronous", "NORMAL")?;
+            }
+        }
+        #[cfg(not(test))]
+        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        {
+            let tx = conn.write_transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS directory(id TEXT PRIMARY KEY, body TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS directory_order ON directory(coalesce(json_extract(body,'$.placement')='retired',0), coalesce(json_extract(body,'$.position'),0), id);
             CREATE TABLE IF NOT EXISTS turns(thread_id TEXT NOT NULL, seq INTEGER NOT NULL, through INTEGER NOT NULL, items INTEGER NOT NULL, shown INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(thread_id,seq));
@@ -533,6 +560,9 @@ impl Store {
             CREATE INDEX IF NOT EXISTS workspaces_cwd ON workspaces(json_extract(body,'$.cwd'));
             CREATE INDEX IF NOT EXISTS events_kind_thread ON events(json_extract(body,'$.kind'),thread_id);
             CREATE INDEX IF NOT EXISTS thread_sleep_deadline ON threads(json_extract(body,'$.sleep.until')) WHERE json_extract(body,'$.sleep.pending')=0 AND json_extract(body,'$.status')='idle';
+            CREATE INDEX IF NOT EXISTS threads_sleep_until ON threads(json_extract(body,'$.sleep.until')) WHERE json_extract(body,'$.sleep.until') IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS threads_reminder_until ON threads(json_extract(body,'$.reminder.until')) WHERE json_extract(body,'$.reminder.until') IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS threads_nudge_due ON threads(json_extract(body,'$.nudge.due')) WHERE json_extract(body,'$.nudge.due') IS NOT NULL;
             CREATE INDEX IF NOT EXISTS threads_deleted ON threads(id) WHERE json_extract(body,'$.deleted')=1;
             CREATE INDEX IF NOT EXISTS threads_unread ON threads(id) WHERE json_extract(body,'$.unread')=1 AND json_extract(body,'$.placement')!='retired';
             CREATE INDEX IF NOT EXISTS threads_flagged ON threads(id) WHERE json_type(body,'$.flags')='array' AND json_array_length(body,'$.flags')>0;
@@ -541,64 +571,69 @@ impl Store {
             CREATE INDEX IF NOT EXISTS artifacts_thread ON artifacts(thread_id);
             CREATE INDEX IF NOT EXISTS milestones_thread ON milestones(thread_id);
             CREATE INDEX IF NOT EXISTS prs_thread ON prs(thread_id);
+            CREATE INDEX IF NOT EXISTS prs_lower_id ON prs(lower(id));
             CREATE INDEX IF NOT EXISTS queued_messages_thread ON queued_messages(thread_id);
-            CREATE INDEX IF NOT EXISTS team_conversations_thread ON team_conversations(thread_id);")?;
-        let (page_size, page_count, freelist_count): (i64, i64, i64) = conn.query_row(
-            "SELECT * FROM pragma_page_size, pragma_page_count, pragma_freelist_count",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        info!(
-            file_mb = page_size * page_count / 1_000_000,
-            free_mb = page_size * freelist_count / 1_000_000,
-            "thread database size"
-        );
-        watch.lap("schema");
-        Self::daily_schema(&conn)?;
-        Self::watch_schema(&conn)?;
-        Self::needs_schema(&conn)?;
-        watch.lap("daily, watch, needs schema");
-        crate::status_board::schema(&conn)?;
-        watch.lap("status board indexes");
-        crate::search::schema(&conn)?;
-        conn.execute_batch(crate::turn_rows::ITEMS_MOVED)?;
-        conn.execute_batch(crate::records::ITEMS_CHANGES)?;
-        conn.execute_batch(crate::records::THREAD_STATS_SCHEMA)?;
-        crate::records::ensure_latest_items_schema(&conn)?;
-        crate::records::seed_latest_items_backfill(&conn)?;
-        let has_stats_marker: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM maintenance WHERE task=?1)",
-            [crate::records::THREAD_STATS_BACKFILL],
-            |row| row.get(0),
-        )?;
-        if !has_stats_marker {
-            let max_seq: i64 =
-                conn.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |row| {
-                    row.get(0)
-                })?;
-            let done = i64::from(max_seq == 0);
-            conn.execute(
-                "INSERT INTO maintenance(task, through, done) VALUES(?1, ?2, ?3)",
-                params![crate::records::THREAD_STATS_BACKFILL, max_seq, done],
+            CREATE INDEX IF NOT EXISTS team_conversations_thread ON team_conversations(thread_id);",
             )?;
+            let (page_size, page_count, freelist_count): (i64, i64, i64) = tx.query_row(
+                "SELECT * FROM pragma_page_size, pragma_page_count, pragma_freelist_count",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            info!(
+                file_mb = page_size * page_count / 1_000_000,
+                free_mb = page_size * freelist_count / 1_000_000,
+                "thread database size"
+            );
+            watch.lap("schema");
+            Self::daily_schema(&tx)?;
+            Self::watch_schema(&tx)?;
+            Self::needs_schema(&tx)?;
+            watch.lap("daily, watch, needs schema");
+            crate::status_board::schema(&tx)?;
+            watch.lap("status board indexes");
+            crate::search::schema(&tx)?;
+            tx.execute_batch(crate::events_archive::SCHEMA)?;
+            tx.execute_batch(crate::turn_rows::ITEMS_MOVED)?;
+            tx.execute_batch(crate::records::ITEMS_CHANGES)?;
+            tx.execute_batch(crate::records::THREAD_STATS_SCHEMA)?;
+            crate::records::ensure_latest_items_schema(&tx)?;
+            crate::records::seed_latest_items_backfill(&tx)?;
+            let has_stats_marker: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM maintenance WHERE task=?1)",
+                [crate::records::THREAD_STATS_BACKFILL],
+                |row| row.get(0),
+            )?;
+            if !has_stats_marker {
+                let max_seq: i64 =
+                    tx.query_row("SELECT coalesce(max(seq), 0) FROM events", [], |row| {
+                        row.get(0)
+                    })?;
+                let done = i64::from(max_seq == 0);
+                tx.execute(
+                    "INSERT INTO maintenance(task, through, done) VALUES(?1, ?2, ?3)",
+                    params![crate::records::THREAD_STATS_BACKFILL, max_seq, done],
+                )?;
+            }
+            // Daily replaced warp boards. Warps lose their board switch; the
+            // board's cards (`board_cards`, `board_files`) and stored files
+            // (`<data>/boards`) stay where they were, unused, so nothing the user
+            // put on a board is lost.
+            tx.execute(
+                "UPDATE warps SET body=json_remove(body,'$.board') WHERE json_type(body,'$.board') IS NOT NULL",
+                [],
+            )?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS welcome(singleton INTEGER PRIMARY KEY CHECK(singleton=1), thread_id TEXT, initialized INTEGER NOT NULL, dismissed INTEGER NOT NULL)")?;
+            tx.execute(
+                "INSERT OR IGNORE INTO welcome VALUES(1,?1,?2,?2)",
+                params![fresh.then(|| Uuid::new_v4().to_string()), !fresh],
+            )?;
+            tx.execute(
+                "UPDATE welcome SET dismissed=1 WHERE singleton=1 AND dismissed=0 AND EXISTS(SELECT 1 FROM events WHERE json_extract(body,'$.kind')='usage' AND json_extract(body,'$.estimated')=0)",
+                [],
+            )?;
+            tx.commit()?;
         }
-        // Daily replaced warp boards. Warps lose their board switch; the
-        // board's cards (`board_cards`, `board_files`) and stored files
-        // (`<data>/boards`) stay where they were, unused, so nothing the user
-        // put on a board is lost.
-        conn.execute(
-            "UPDATE warps SET body=json_remove(body,'$.board') WHERE json_type(body,'$.board') IS NOT NULL",
-            [],
-        )?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS welcome(singleton INTEGER PRIMARY KEY CHECK(singleton=1), thread_id TEXT, initialized INTEGER NOT NULL, dismissed INTEGER NOT NULL)")?;
-        conn.execute(
-            "INSERT OR IGNORE INTO welcome VALUES(1,?1,?2,?2)",
-            params![fresh.then(|| Uuid::new_v4().to_string()), !fresh],
-        )?;
-        conn.execute(
-            "UPDATE welcome SET dismissed=1 WHERE singleton=1 AND dismissed=0 AND EXISTS(SELECT 1 FROM events WHERE json_extract(body,'$.kind')='usage' AND json_extract(body,'$.estimated')=0)",
-            [],
-        )?;
         let threads = ThreadCache::watch(&mut conn)?;
         let host = host_id(root, &conn)?;
         conn.execute("DELETE FROM local_host", [])?;
@@ -613,6 +648,7 @@ impl Store {
             host,
             restart: None,
             watch_outbox: Vec::new(),
+            settled_outbox: None,
             needs_outbox: RefCell::default(),
             nudge_after_secs: crate::config::Nudge::default().after_secs(),
             replicas: Arc::default(),
@@ -636,27 +672,26 @@ impl Store {
             .reload_flagged_threads_cache()
             .context("Loading flagged thread cache")?;
         watch.lap("startup indexes");
-        store.conn.execute(
-            "UPDATE threads SET body=json_set(body,'$.host',CASE WHEN json_extract(body,'$.movedTo.pending')=1 THEN ?1 ELSE coalesce(nullif(json_extract(body,'$.movedTo.host'),''),?1) END) WHERE coalesce(json_extract(body,'$.host'),'')=''",
-            [&store.host],
-        )?;
-        crate::log::schema(&store.conn, &store.host).context("Creating the change log")?;
-        crate::log::seed_latest_backfill(&store.conn)
-            .context("Seeding online change-log backfill")?;
-        store
-            .conn
-            .execute_batch(&crate::replica::unconfirmed_schema())?;
-        store
-            .conn
-            .execute_batch(crate::replica::GONE_UNCONFIRMED_SCHEMA)?;
-        store.conn.execute_batch(crate::replica::FETCH_SCHEMA)?;
-        store.conn.execute_batch(crate::log::MARKS_SCHEMA)?;
+        {
+            let tx = store.conn.write_transaction()?;
+            tx.execute(
+                "UPDATE threads SET body=json_set(body,'$.host',CASE WHEN json_extract(body,'$.movedTo.pending')=1 THEN ?1 ELSE coalesce(nullif(json_extract(body,'$.movedTo.host'),''),?1) END) WHERE coalesce(json_extract(body,'$.host'),'')=''",
+                [&store.host],
+            )?;
+            crate::log::schema(&tx, &store.host).context("Creating the change log")?;
+            crate::log::seed_latest_backfill(&tx).context("Seeding online change-log backfill")?;
+            tx.execute_batch(&crate::replica::unconfirmed_schema())?;
+            tx.execute_batch(crate::replica::GONE_UNCONFIRMED_SCHEMA)?;
+            tx.execute_batch(crate::replica::FETCH_SCHEMA)?;
+            tx.execute_batch(crate::log::MARKS_SCHEMA)?;
+            tx.execute_batch(crate::replica::REFRESH_SCHEMA)?;
+            tx.commit()?;
+        }
+        watch.lap("replica refresh index");
         let checkpointer = WalCheckpointer::start(root.join("threads.sqlite"), store.conn.lock())?;
         crate::log::watch_commits_with(&mut store.conn, checkpointer.notifier())?;
         store.conn.checkpointer = Some(checkpointer);
         watch.lap("change log");
-        store.conn.execute_batch(crate::replica::REFRESH_SCHEMA)?;
-        watch.lap("replica refresh index");
         store.conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS owned(id TEXT PRIMARY KEY); DELETE FROM owned;",
         )?;
@@ -935,7 +970,7 @@ impl Store {
                 tx.commit()?;
                 return Ok(());
             }
-            2 | 3 => return Ok(()),
+            2..=4 => return Ok(()),
             _ => bail!(
                 "Unsupported thread database version {version}; this River Pilot is older than the store"
             ),
@@ -1053,6 +1088,7 @@ impl Store {
             host: self.host.clone(),
             restart: None,
             watch_outbox: Vec::new(),
+            settled_outbox: None,
             needs_outbox: RefCell::default(),
             nudge_after_secs: self.nudge_after_secs,
             replicas: self.replicas.clone(),
@@ -2243,7 +2279,9 @@ impl Store {
     /// `SQLITE_BUSY` against a concurrent writer; nested calls use a savepoint
     /// so an inner error rolls back only the inner work. What `write` left in
     /// memory goes with a rollback too: `ThreadCache` (which a rollback to a
-    /// savepoint does not notify via `rollback_hook`) and queued watch digests.
+    /// savepoint does not notify via `rollback_hook`), queued watch digests,
+    /// and settled requests, which modules hear of once the outer
+    /// transaction commits.
     pub(crate) fn atomically<T>(
         &mut self,
         name: &str,
@@ -2252,14 +2290,19 @@ impl Store {
         let outer = self.conn.is_autocommit();
         if outer {
             self.conn.execute_batch("BEGIN IMMEDIATE")?;
+            self.settled_outbox = Some(Vec::new());
         } else {
             self.conn.execute_batch(&format!("SAVEPOINT {name}"))?;
         }
         let queued = self.watch_outbox.len();
+        let settled = self.settled_outbox.as_ref().map_or(0, Vec::len);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(self)));
         let rollback = |this: &mut Self| {
             this.threads.writes.fetch_add(1, Ordering::Relaxed);
             this.watch_outbox.truncate(queued);
+            if let Some(outbox) = &mut this.settled_outbox {
+                outbox.truncate(settled);
+            }
             if this.conn.is_autocommit() {
                 Ok(())
             } else if outer {
@@ -2286,9 +2329,17 @@ impl Store {
             }
             _ => rollback(self).with_context(|| format!("rolling back transaction {name}")),
         };
+        let settled = if outer {
+            self.settled_outbox.take()
+        } else {
+            None
+        };
         match outcome {
             Ok(result) => {
                 ended?;
+                if let (Some(settled), Ok(_)) = (settled, &result) {
+                    crate::delegation::announce_settled(settled);
+                }
                 result
             }
             Err(panic) => std::panic::resume_unwind(panic),
@@ -2610,14 +2661,18 @@ impl Store {
             if thread.placement == Placement::Retired {
                 thread.last_used_at = self.now()?;
             }
+            let step = if thread.placement == Placement::Retired {
+                crate::warps::RETIRED_GAP
+            } else {
+                1
+            };
             thread.position = self
                 .threads()?
                 .iter()
                 .filter(|t| t.id != id && t.placement == thread.placement)
                 .map(|t| t.position)
                 .max()
-                .unwrap_or(-1)
-                + 1;
+                .map_or(0, |last| last.saturating_add(step));
         }
         let family = if thread.placement != old.placement {
             self.family(id)?
@@ -2640,7 +2695,7 @@ impl Store {
                     child.sleep = None;
                     child.nudge = None;
                 }
-                child.position = thread.position + index as i64 + 1;
+                child.position = thread.position.saturating_add(index as i64 + 1);
             }
         }
         if self.owns(&old) {
@@ -3124,58 +3179,56 @@ impl Store {
     /// in them, or, when the compaction summarized every one away, the
     /// newest before it.
     pub fn history(&self, thread_id: &str) -> Result<river_pilot_harness::History> {
-        let mut query = self.conn.prepare(
-            "SELECT seq, body FROM events INDEXED BY events_kind_thread WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('modelItem','durableItem','memoryItem','workspaceItem','placeholderItem','hostedItem','heldMoved','compaction','toolOutputCapture')
-                AND seq>=(SELECT coalesce(max(seq),0) FROM events INDEXED BY events_kind_thread WHERE thread_id=?1 AND json_extract(body,'$.kind')='compaction') ORDER BY seq",
+        let _snapshot = self
+            .conn
+            .is_autocommit()
+            .then(|| self.conn.unchecked_transaction())
+            .transpose()?;
+        let since: i64 = self.conn.query_row(
+            "SELECT coalesce(max(seq),0) FROM events INDEXED BY events_kind_thread WHERE thread_id=?1 AND json_extract(body,'$.kind')='compaction'",
+            [thread_id],
+            |row| row.get(0),
         )?;
-        let mut events = query.query([thread_id])?;
+        let mut query = self.conn.prepare(&format!(
+            "SELECT seq, body FROM events INDEXED BY events_kind_thread WHERE thread_id=?1 AND json_extract(body,'$.kind') IN {HISTORY_KINDS}
+                AND seq>=?2 ORDER BY seq"
+        ))?;
+        let mut events = query.query(params![thread_id, since])?;
         let mut history = Indexed::default();
         let mut compacted_at = None;
-        while let Some(row) = events.next()? {
-            let mut event: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
-            match event["kind"].as_str() {
-                Some("compaction") => {
-                    let snapshot = if event["full"].is_array() {
-                        event["full"].take()
-                    } else {
-                        event["items"].take()
-                    };
-                    history = Indexed::new(
-                        serde_json::from_value(snapshot).context("decoding compaction items")?,
-                    );
-                    compacted_at = Some(row.get::<_, i64>(0)?);
+        // Archiving leaves every row from the latest compaction on in
+        // `events`; a store whose rows there were archived anyway is read
+        // from both, each row once.
+        if crate::events_archive::newest_cold_seq(&self.conn, thread_id)?
+            .is_some_and(|newest| newest >= since)
+        {
+            let mut rows = std::collections::BTreeMap::new();
+            crate::events_archive::for_each(&self.conn, thread_id, since..=i64::MAX, |row| {
+                if history_kind(&row.body)? {
+                    rows.insert(row.seq, row.body);
                 }
-                Some("toolOutputCapture") => {
-                    let item: river_pilot_harness::Item =
-                        serde_json::from_value(event["item"].take())
-                            .context("decoding tool output capture")?;
-                    let river_pilot_harness::Item::FunctionCallOutput(captured) = item else {
-                        anyhow::bail!("tool output capture is not a function call output");
-                    };
-                    history.capture(&captured);
-                }
-                Some(
-                    "modelItem" | "durableItem" | "memoryItem" | "workspaceItem"
-                    | "placeholderItem" | "hostedItem",
-                ) => {
-                    history.push(
-                        serde_json::from_value(event["item"].take())
-                            .context("decoding model item")?,
-                    );
-                }
-                Some("heldMoved") => {
-                    let held: Vec<river_pilot_harness::HeldItem> =
-                        serde_json::from_value(event["items"].take())
-                            .context("decoding held items")?;
-                    history.move_to_end(&held);
-                }
-                _ => {}
+                Ok(())
+            })?;
+            while let Some(row) = events.next()? {
+                rows.insert(row.get(0)?, row.get(1)?);
+            }
+            for (seq, body) in rows {
+                apply_history_event(seq, &body, &mut history, &mut compacted_at)?;
+            }
+        } else {
+            while let Some(row) = events.next()? {
+                apply_history_event(
+                    row.get(0)?,
+                    &row.get::<_, String>(1)?,
+                    &mut history,
+                    &mut compacted_at,
+                )?;
             }
         }
         let originals = history.items;
         let input_id = match (river_pilot_harness::History::newest_input_id(&originals), compacted_at) {
             (Some(id), _) => Some(id),
-            (None, Some(before)) => self
+            (None, Some(before)) => match self
                 .conn
                 .query_row(
                     "SELECT json_extract(body,'$.item.id') FROM events INDEXED BY events_kind_thread
@@ -3185,7 +3238,11 @@ impl Store {
                     params![thread_id, before],
                     |row| row.get(0),
                 )
-                .optional()?,
+                .optional()?
+            {
+                Some(id) => Some(id),
+                None => newest_cold_user_input(&self.conn, thread_id, before)?,
+            },
             (None, None) => None,
         };
         let mut active = originals.clone();
@@ -3317,12 +3374,37 @@ impl Store {
     }
 
     pub fn event(&mut self, event: &Value) -> Result<Option<Item>> {
+        let (completion, retire) = self.atomically("event", |store| store.write_event(event))?;
+        if let Some(actor) = retire {
+            let id = event["threadId"]
+                .as_str()
+                .context("event missing threadId")?;
+            self.retire_after_event(id, actor)?;
+        }
+        Ok(completion)
+    }
+
+    /// Retires thread `id` as `actor`, as `write_event` decided.
+    pub(crate) fn retire_after_event(&mut self, id: &str, actor: JournalActor) -> Result<()> {
+        self.with_journal_actor(actor, |store| {
+            store.patch(json!({"id":id,"placement":"retired"}))
+        })?;
+        Ok(())
+    }
+
+    /// `event`'s writes, in the caller's transaction. Returns the
+    /// completion reply and, when the event retires the thread, the actor
+    /// `retire_after_event` retires it as once the transaction commits.
+    pub(crate) fn write_event(
+        &mut self,
+        event: &Value,
+    ) -> Result<(Option<Item>, Option<JournalActor>)> {
         let id = event["threadId"]
             .as_str()
             .context("event missing threadId")?;
         self.writable(id)?;
         if event["kind"] == "item" && self.update_running_item(id, &event["item"])?.is_some() {
-            return Ok(None);
+            return Ok((None, None));
         }
         let mut event = event.clone();
         let turn_ended = event["status"] == "idle";
@@ -3522,14 +3604,14 @@ impl Store {
         }
         let at = self.now()?;
         let body = event.to_string();
-        let tx = self.conn.transaction()?;
-        tx.execute(
+        let conn = &self.conn;
+        conn.execute(
             "INSERT INTO events(at,thread_id,body) VALUES(?1,?2,?3)",
             params![at, id, body],
         )?;
-        let seq = tx.last_insert_rowid();
+        let seq = conn.last_insert_rowid();
         if event["kind"] == "usage" && event["estimated"] == false {
-            tx.execute(
+            conn.execute(
                 "UPDATE welcome SET dismissed=1 WHERE singleton=1 AND dismissed=0",
                 [],
             )?;
@@ -3538,12 +3620,12 @@ impl Store {
             && let (Some(input_id), Some(item_id)) =
                 (event["inputId"].as_str(), event["itemId"].as_str())
         {
-            let current = tx.execute(
+            let current = conn.execute(
                 "UPDATE requests SET body=json_set(body,'$.completionReplyId',?4) WHERE id=?1 AND thread_id=?2 AND json_extract(body,'$.state')='active' AND json_extract(body,'$.inputId')=?3",
                 params![thread.request_id, id, input_id, item_id],
             )?;
             if current == 1 && event["human"] == true {
-                tx.execute(
+                conn.execute(
                     "UPDATE items SET body=json_set(body,'$.reply',json('true'),'$.display','reply') WHERE thread_id=?1 AND id=?2",
                     params![id, item_id],
                 )?;
@@ -3551,7 +3633,7 @@ impl Store {
             if current == 1
                 && let Some(to) = event["to"].as_str()
             {
-                tx.execute(
+                conn.execute(
                     "UPDATE items SET body=json_set(body,'$.to',?3) WHERE thread_id=?1 AND id=?2",
                     params![id, item_id, to],
                 )?;
@@ -3564,7 +3646,7 @@ impl Store {
             let item_id = event["item"]["id"]
                 .as_str()
                 .context("Notification missing message ID")?;
-            if tx.execute(
+            if conn.execute(
                 "UPDATE requests SET body=json_set(body,'$.notificationId',?4) WHERE id=?1 AND thread_id=?2 AND json_extract(body,'$.state')='active' AND json_extract(body,'$.inputId')=?3",
                 params![thread.request_id, id, input_id, item_id],
             )? != 1 {
@@ -3574,7 +3656,7 @@ impl Store {
         if event["kind"] == "retry" {
             let discarded: Vec<String> = serde_json::from_value(event["discarded"].clone())?;
             for item in discarded {
-                tx.execute(
+                conn.execute(
                     "DELETE FROM items WHERE thread_id=?1 AND id=?2",
                     params![id, item],
                 )?;
@@ -3583,7 +3665,7 @@ impl Store {
         if event.get("status").is_some() && !thread.status.busy() {
             // A message sent into a turn that ended before it reached the
             // agent starts the next turn: it no longer joins work under way.
-            tx.execute(
+            conn.execute(
                 "UPDATE requests SET body=json_remove(body,'$.joined') WHERE thread_id=?1 AND json_extract(body,'$.state')='queued' AND json_extract(body,'$.joined')",
                 [id],
             )?;
@@ -3592,10 +3674,10 @@ impl Store {
             && event["item"]["role"] == "user"
             && let Some(message_id) = event["item"]["id"].as_str()
         {
-            if tx.execute("UPDATE requests SET body=json_set(body,'$.state','active','$.startedSeq',?3) WHERE id=?1 AND thread_id=?2", params![message_id,id,seq])? > 0 {
+            if conn.execute("UPDATE requests SET body=json_set(body,'$.state','active','$.startedSeq',?3) WHERE id=?1 AND thread_id=?2", params![message_id,id,seq])? > 0 {
                 thread.request_id = Some(message_id.to_owned());
             }
-            tx.execute(
+            conn.execute(
                 "UPDATE requests SET body=json_remove(json_set(body,'$.inputId',?3),'$.notificationId','$.completionReplyId') WHERE id=?1 AND thread_id=?2",
                 params![thread.request_id, id, message_id],
             )?;
@@ -3603,7 +3685,7 @@ impl Store {
             if thread.delegated() {
                 thread.delegation = Some(crate::model::Delegation::Working);
             }
-            let queued: Option<String> = tx
+            let queued: Option<String> = conn
                 .query_row(
                     "DELETE FROM queued_messages WHERE id=?1 AND thread_id=?2 RETURNING body",
                     params![message_id, id],
@@ -3614,13 +3696,13 @@ impl Store {
                 let message = serde_json::from_str(&queued)?;
                 let item = crate::action::user_item(&message, at.clone());
                 let user = json!({"kind":"item","threadId":id,"item":item}).to_string();
-                tx.execute(
+                conn.execute(
                     "INSERT INTO events(at,thread_id,body) VALUES(?1,?2,?3)",
                     params![at, id, user],
                 )?;
-                tx.execute(
+                conn.execute(
                     "INSERT INTO items VALUES(?1,?2,?3,?4) ON CONFLICT(thread_id,id) DO UPDATE SET body=excluded.body",
-                    params![id, item.id, serde_json::to_string(&item)?, tx.last_insert_rowid()],
+                    params![id, item.id, serde_json::to_string(&item)?, conn.last_insert_rowid()],
                 )?;
             }
         }
@@ -3630,7 +3712,7 @@ impl Store {
                 bail!("Answer thread does not match event owner");
             }
             thread.sleep = None;
-            tx.execute(
+            conn.execute(
                 "INSERT INTO queued_messages VALUES(?1,?2,?3)",
                 params![answer.id, id, serde_json::to_string(&answer)?],
             )?;
@@ -3649,7 +3731,7 @@ impl Store {
             if item["kind"] == "assistant" && item["state"] == "complete" {
                 item["completedSeq"] = json!(seq);
                 if self.viewing.as_deref() == Some(id) {
-                    tx.execute(
+                    conn.execute(
                         "UPDATE requests SET body=json_set(body,'$.readSeq',?3) WHERE id=?1 AND thread_id=?2",
                         params![thread.request_id, id, seq],
                     )?;
@@ -3657,33 +3739,27 @@ impl Store {
             }
             let item_id = item["id"].as_str().context("item missing id")?;
             if item["kind"] == "system" && item["state"] == "resolved" {
-                tx.execute(
+                conn.execute(
                     "INSERT INTO journal(thread_id,kind,text,data) SELECT ?1,'alert_dismissed','Dismissed system alert',?3 FROM items WHERE thread_id=?1 AND id=?2 AND json_extract(body,'$.kind')='system' AND json_extract(body,'$.state')!='resolved'",
                     params![id, item_id, json!({"item":item_id}).to_string()],
                 )?;
             }
-            tx.execute("INSERT INTO items VALUES(?1,?2,?3,?4) ON CONFLICT(thread_id,id) DO UPDATE SET body=json_patch(json_set(excluded.body,'$.at',coalesce(json_extract(items.body,'$.at'),json_extract(excluded.body,'$.at')),'$.doneAt',coalesce(json_extract(items.body,'$.doneAt'),json_extract(excluded.body,'$.doneAt'))),json_object('completedSeq',coalesce(json_extract(items.body,'$.completedSeq'),json_extract(excluded.body,'$.completedSeq'))))",params![id,item_id,item.to_string(),seq])?;
+            conn.execute("INSERT INTO items VALUES(?1,?2,?3,?4) ON CONFLICT(thread_id,id) DO UPDATE SET body=json_patch(json_set(excluded.body,'$.at',coalesce(json_extract(items.body,'$.at'),json_extract(excluded.body,'$.at')),'$.doneAt',coalesce(json_extract(items.body,'$.doneAt'),json_extract(excluded.body,'$.doneAt'))),json_object('completedSeq',coalesce(json_extract(items.body,'$.completedSeq'),json_extract(excluded.body,'$.completedSeq'))))",params![id,item_id,item.to_string(),seq])?;
         }
         if !thread.status.busy() {
-            tx.execute("UPDATE items INDEXED BY items_pending_approvals SET body=json_set(body,'$.state','resolved') WHERE thread_id=?1 AND json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending'",[id])?;
+            conn.execute("UPDATE items INDEXED BY items_pending_approvals SET body=json_set(body,'$.state','resolved') WHERE thread_id=?1 AND json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending'",[id])?;
         }
         if event.get("status").is_some() && !thread.status.busy() {
-            tx.execute("UPDATE items SET body=json_set(body,'$.state','complete','$.doneAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('reasoning','assistant') AND json_extract(body,'$.state')='running'",[id])?;
+            conn.execute("UPDATE items INDEXED BY items_running_messages SET body=json_set(body,'$.state','complete','$.doneAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('reasoning','assistant') AND json_extract(body,'$.state')='running'",[id])?;
         }
         let changed = serde_json::to_string(&thread)?;
         if changed != stored {
-            tx.execute(
+            conn.execute(
                 "UPDATE threads SET body=?2 WHERE id=?1",
                 params![id, changed],
             )?;
         }
-        tx.commit()?;
-        if let Some(actor) = retire.filter(|_| !thread.delegate) {
-            self.with_journal_actor(actor, |store| {
-                store.patch(json!({"id":id,"placement":"retired"}))
-            })?;
-        }
-        Ok(completion)
+        Ok((completion, retire.filter(|_| !thread.delegate)))
     }
 }
 
@@ -3802,24 +3878,38 @@ pub(crate) fn atomically_conn<T>(
     } else {
         conn.execute_batch(&format!("SAVEPOINT {name}"))?;
     }
-    match write(conn) {
-        Ok(value) => {
-            if outer {
-                conn.execute_batch("COMMIT")?;
+    let rollback = || {
+        if !conn.is_autocommit() {
+            let _ = if outer {
+                conn.execute_batch("ROLLBACK")
             } else {
-                conn.execute_batch(&format!("RELEASE SAVEPOINT {name}"))?;
+                conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
+                ))
+            };
+        }
+    };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| write(conn)));
+    match outcome {
+        Ok(Ok(value)) => {
+            let commit_sql = if outer {
+                "COMMIT".to_owned()
+            } else {
+                format!("RELEASE SAVEPOINT {name}")
+            };
+            if let Err(error) = conn.execute_batch(&commit_sql) {
+                rollback();
+                return Err(error).with_context(|| format!("committing transaction {name}"));
             }
             Ok(value)
         }
-        Err(error) => {
-            if outer {
-                let _ = conn.execute_batch("ROLLBACK");
-            } else {
-                let _ = conn.execute_batch(&format!(
-                    "ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"
-                ));
-            }
+        Ok(Err(error)) => {
+            rollback();
             Err(error)
+        }
+        Err(payload) => {
+            rollback();
+            std::panic::resume_unwind(payload);
         }
     }
 }
@@ -3923,6 +4013,7 @@ pub(crate) fn ensure_flag_schema_version_conn(
     conn: &rusqlite::Connection,
     target: i64,
 ) -> Result<()> {
+    let target = target.max(crate::events_archive::fence(conn)?);
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if current != target {
         #[cfg(test)]
@@ -3964,7 +4055,8 @@ pub(crate) fn sync_flag_schema_version_if_fenced(conn: &rusqlite::Connection) ->
 /// Sets `PRAGMA user_version` to 3 while any non-purged thread carries
 /// non-empty `flags` or any queued `peer_outbox` row carries protected
 /// `sourceFlags`, so pre-flags builds refuse to open the store and ship
-/// private-derived payloads; returns to 2 once none remain.
+/// private-derived payloads; returns to 2 once none remain. Events archived
+/// out of the database raise it to 4 (`events_archive::fence`).
 pub(crate) fn sync_flag_schema_version_conn(conn: &rusqlite::Connection) -> Result<()> {
     let has_purged: bool = conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='purged_threads')",
@@ -4072,6 +4164,92 @@ pub(crate) fn writable(conn: &Connection, id: &str) -> Result<()> {
 /// newest log seq says it is unchanged. Running items are only reasoning,
 /// assistant and tool items, each probed through its partial index.
 const SETTLED: &str = "NOT EXISTS(SELECT 1 FROM items WHERE items.thread_id=t.id AND json_extract(items.body,'$.kind') IN ('reasoning','assistant') AND json_extract(items.body,'$.state')='running') AND NOT EXISTS(SELECT 1 FROM items WHERE items.thread_id=t.id AND json_extract(items.body,'$.kind')='tool' AND json_extract(items.body,'$.state') IN ('pending','running'))";
+
+/// The event kinds `Store::history` reads.
+const HISTORY_KINDS: &str = "('modelItem','durableItem','memoryItem','workspaceItem','placeholderItem','hostedItem','heldMoved','compaction','toolOutputCapture')";
+
+fn history_kind(body: &str) -> Result<bool> {
+    let kind: Value = serde_json::from_str(body)?;
+    Ok(matches!(
+        kind["kind"].as_str(),
+        Some(
+            "modelItem"
+                | "durableItem"
+                | "memoryItem"
+                | "workspaceItem"
+                | "placeholderItem"
+                | "hostedItem"
+                | "heldMoved"
+                | "compaction"
+                | "toolOutputCapture"
+        )
+    ))
+}
+
+/// Plays one history event, `body` at `seq`, into `history`.
+fn apply_history_event(
+    seq: i64,
+    body: &str,
+    history: &mut Indexed,
+    compacted_at: &mut Option<i64>,
+) -> Result<()> {
+    let mut event: Value = serde_json::from_str(body)?;
+    match event["kind"].as_str() {
+        Some("compaction") => {
+            let snapshot = if event["full"].is_array() {
+                event["full"].take()
+            } else {
+                event["items"].take()
+            };
+            *history = Indexed::new(
+                serde_json::from_value(snapshot).context("decoding compaction items")?,
+            );
+            *compacted_at = Some(seq);
+        }
+        Some("toolOutputCapture") => {
+            let item: river_pilot_harness::Item = serde_json::from_value(event["item"].take())
+                .context("decoding tool output capture")?;
+            let river_pilot_harness::Item::FunctionCallOutput(captured) = item else {
+                anyhow::bail!("tool output capture is not a function call output");
+            };
+            history.capture(&captured);
+        }
+        Some(
+            "modelItem" | "durableItem" | "memoryItem" | "workspaceItem" | "placeholderItem"
+            | "hostedItem",
+        ) => {
+            history
+                .push(serde_json::from_value(event["item"].take()).context("decoding model item")?);
+        }
+        Some("heldMoved") => {
+            let held: Vec<river_pilot_harness::HeldItem> =
+                serde_json::from_value(event["items"].take()).context("decoding held items")?;
+            history.move_to_end(&held);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The newest archived user message of `thread` before `before`: the input
+/// `Store::history` names when a compaction summarized every one away and
+/// `events` no longer holds it.
+fn newest_cold_user_input(conn: &Connection, thread: &str, before: i64) -> Result<Option<String>> {
+    let newest = crate::events_archive::newest(conn, thread, 0..=before - 1, |body| {
+        body["kind"] == "modelItem"
+            && body["item"]["role"] == "user"
+            && body["item"]["id"].is_string()
+    })?;
+    newest
+        .map(|row| -> Result<String> {
+            let body: Value = serde_json::from_str(&row.body)?;
+            body["item"]["id"]
+                .as_str()
+                .map(str::to_owned)
+                .context("an archived input has no id")
+        })
+        .transpose()
+}
 
 pub(crate) fn rows(conn: &Connection, sql: &str, params: impl Params) -> Result<Vec<Value>> {
     let mut query = conn.prepare(sql)?;

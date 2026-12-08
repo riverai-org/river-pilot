@@ -84,7 +84,13 @@ describe('ChatGPT account controls', () => {
     await browser.refresh();
     const route = $('button[aria-label="Model backend"]');
     await route.waitForDisplayed();
+    // A route not yet known opens Settings at once; a known one opens its popover.
+    await browser.waitUntil(async () => /API → /.test((await route.getAttribute('title')) ?? ''), {
+      timeoutMsg: 'the model route never resolved',
+    });
     await route.click();
+    // The route's popover offers the providers.
+    await $('.backend-menu').$('button=Manage providers…').click();
     // Settings opens on Models, whose providers are rows that open to show
     // their settings: ChatGPT's holds its account.
     const chatgpt = $('[data-provider="chatgpt"] .provider-summary');
@@ -156,7 +162,8 @@ describe('ChatGPT account controls', () => {
       await emitAccount();
       await $(account).$('button=Sign out').waitForEnabled();
       assert.match(await $(account).$('[role="status"]').getText(), /engineer@example.invalid/);
-      assert.match(await route.getText(), /127\.0\.0\.1:/);
+      // The route still says where requests go, in its tooltip.
+      assert.match(await route.getAttribute('title'), /API → 127\.0\.0\.1:/);
       assert.doesNotMatch(await route.getText(), /ChatGPT seat/);
 
       await browser.execute(() => {

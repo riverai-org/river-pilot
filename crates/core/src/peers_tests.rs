@@ -4371,9 +4371,8 @@ async fn shared_host_create_reply_sanitizes_foreign_dependencies() -> Result<()>
     assert_eq!(stored.warp, None);
     {
         let store = core.state.store.lock();
-        let all = store.threads()?;
         assert!(
-            !store.unresolved_work_in(&personal_tid, &all)?,
+            !store.unresolved_work(&personal_tid)?,
             "forged create reply must not inject unresolved work onto personal thread"
         );
     }

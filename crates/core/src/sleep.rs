@@ -24,6 +24,23 @@ const TICK_REMINDER: &str = "tick";
 /// Most a tick waits past its interval (`tick_delay`).
 const MAX_TICK_PHASE: Duration = Duration::from_secs(10 * 60);
 
+/// Persistent threads whose reminder is due at `?1`, on host `?2`. Each
+/// `DUE_` query searches a deadline index: `check_due` runs them after
+/// every status change.
+pub(crate) const DUE_REMINDERS: &str = "SELECT body FROM threads INDEXED BY threads_reminder_until WHERE json_extract(body,'$.reminder.until') IS NOT NULL AND json_extract(body,'$.reminder.until')<=?1 AND json_extract(body,'$.persistent') IS NOT NULL AND json_extract(body,'$.placement')!='retired' AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2 AND json_extract(body,'$.status') IN ('idle','delegating','failed','killed')";
+
+/// Threads whose sleep or tick is due at `?1`, on host `?2`.
+pub(crate) const DUE_SLEEPS: &str = "SELECT body FROM threads INDEXED BY threads_sleep_until WHERE json_extract(body,'$.sleep.until') IS NOT NULL AND json_extract(body,'$.sleep.until')<=?1 AND json_extract(body,'$.sleep.pending')=0 AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2 AND (json_extract(body,'$.status')='idle' OR (json_extract(body,'$.persistent') IS NOT NULL AND json_extract(body,'$.status') IN ('failed','disconnected','killed') AND json_extract(body,'$.sleep.tick')=1))";
+
+/// Idle non-persistent threads whose reminder is due at `?1`, on host `?2`.
+pub(crate) const DUE_IDLE_REMINDERS: &str = "SELECT body FROM threads INDEXED BY thread_sleep_deadline WHERE json_extract(body,'$.sleep.pending')=0 AND json_extract(body,'$.status')='idle' AND json_extract(body,'$.persistent') IS NULL AND json_extract(body,'$.sleep.until')<=?1 AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2 AND json_extract(body,'$.deleted') IS NOT 1";
+
+/// Whether thread `?1` has a pending approval or an active tool (other than
+/// `sleep_thread` itself while `?2` arms a sleep). One `EXISTS` per partial
+/// index: SQLite cannot use either index across an `OR` of their filters.
+pub(crate) const SLEEP_BLOCKING_ITEMS: &str = "SELECT EXISTS(SELECT 1 FROM items INDEXED BY items_pending_approvals WHERE thread_id=?1 AND json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending')
+    OR EXISTS(SELECT 1 FROM items INDEXED BY items_active_tools WHERE thread_id=?1 AND json_extract(body,'$.kind')='tool' AND json_extract(body,'$.state') IN ('pending','running') AND (?2=0 OR coalesce(json_extract(body,'$.tool.name'),'')!='sleep_thread'))";
+
 /// What a launch found when it reopened the store.
 #[derive(Clone, Debug)]
 pub struct Restart {
@@ -232,11 +249,11 @@ impl Store {
                     .requests(id, RequestState::Active)?
                     .iter()
                     .all(|request| matches!(request.caller, Caller::Thread { .. })))
-            && !self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM items WHERE thread_id=?1 AND ((json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending') OR (json_extract(body,'$.kind')='tool' AND json_extract(body,'$.state') IN ('pending','running') AND (?2=0 OR coalesce(json_extract(body,'$.tool.name'),'')!='sleep_thread'))))",
-                params![id, arming],
-                |row| row.get::<_, bool>(0),
-            )?)
+            && !self
+                .conn
+                .query_row(SLEEP_BLOCKING_ITEMS, params![id, arming], |row| {
+                    row.get::<_, bool>(0)
+                })?)
     }
 
     /// Cancels the sleep and a persistent thread's reminder. An idle thread
@@ -366,11 +383,7 @@ impl Store {
             .with_timezone(&Utc)
             .to_rfc3339_opts(SecondsFormat::Millis, true);
         let mut woke = Vec::new();
-        let reminders = rows(
-            &self.conn,
-            "SELECT body FROM threads WHERE json_extract(body,'$.reminder.until')<=?1 AND json_extract(body,'$.persistent') IS NOT NULL AND json_extract(body,'$.placement')!='retired' AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2 AND json_extract(body,'$.status') IN ('idle','delegating','failed','killed')",
-            [&now, &self.host],
-        )?;
+        let reminders = rows(&self.conn, DUE_REMINDERS, [&now, &self.host])?;
         for value in reminders {
             let mut thread: Thread = serde_json::from_value(value)?;
             let reminder = thread
@@ -386,11 +399,7 @@ impl Store {
             )?;
             woke.push((self.thread(&thread.id)?, message));
         }
-        let candidates = rows(
-            &self.conn,
-            "SELECT body FROM threads WHERE json_extract(body,'$.sleep.until')<=?1 AND json_extract(body,'$.sleep.pending')=0 AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2 AND (json_extract(body,'$.status')='idle' OR (json_extract(body,'$.persistent') IS NOT NULL AND json_extract(body,'$.status') IN ('failed','disconnected','killed') AND json_extract(body,'$.sleep.tick')=1))",
-            [&now, &self.host],
-        )?;
+        let candidates = rows(&self.conn, DUE_SLEEPS, [&now, &self.host])?;
         for value in candidates {
             let thread: Thread = serde_json::from_value(value)?;
             let sleep = thread
@@ -435,15 +444,14 @@ impl Store {
             .with_timezone(&Utc)
             .to_rfc3339_opts(SecondsFormat::Millis, true);
         let mut candidates = Vec::new();
-        for value in rows(
-            &self.conn,
-            "SELECT body FROM threads WHERE json_extract(body,'$.persistent') IS NULL AND json_extract(body,'$.sleep.until')<=?1 AND json_extract(body,'$.sleep.pending')=0 AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2 AND json_extract(body,'$.status')='idle' AND json_extract(body,'$.deleted') IS NOT 1",
-            [&now, &self.host],
-        )? {
+        for value in rows(&self.conn, DUE_IDLE_REMINDERS, [&now, &self.host])? {
             let thread: Thread = serde_json::from_value(value)?;
             if !self.sleep_resumes(&thread.id)? {
                 candidates.push(thread);
             }
+        }
+        if candidates.is_empty() {
+            return Ok(Vec::new());
         }
         let tx = self
             .conn

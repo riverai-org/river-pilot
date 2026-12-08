@@ -45,6 +45,7 @@ public final class DashboardStore {
         while !Task.isCancelled {
             let key = RefreshKey(
                 connection: store.connection,
+                hostConnections: store.hostConnections,
                 revision: store.dashboardRevision,
                 loading: loading,
                 hosts: store.hosts.map { HostRevision(id: $0.id, online: $0.online, generation: $0.syncGeneration) })
@@ -59,6 +60,7 @@ public final class DashboardStore {
 
     private struct RefreshKey: Equatable {
         let connection: ConnectionState
+        let hostConnections: [String: ConnectionState]
         let revision: Int
         let loading: Set<String>
         let hosts: [HostRevision]
@@ -80,8 +82,10 @@ public final class DashboardStore {
             let open = openURLs
             if let asked, open.isSubset(of: asked) { return }
             asked = open
-            guard store.connection == .open else { return }
-            let hosts = store.hosts.filter { $0.online && $0.snapshot?.capabilities?.dashboard == true }
+            let hosts = store.hosts.filter {
+                store.connectionState(for: $0.id) == .open && $0.online && $0.snapshot?.capabilities?.dashboard == true
+            }
+            guard !hosts.isEmpty else { return }
             let urls = open.sorted()
             let batches = stride(from: 0, to: max(urls.count, 1), by: 1000).map { start in
                 Array(urls[start..<min(start + 1000, urls.count)])

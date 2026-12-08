@@ -42,7 +42,7 @@ use crate::{
     app::Core,
     phone_feed::Feed,
     phone_iroh::{PhoneProtocol, PhoneSession, Reach, Sessions},
-    ssh_iroh::SshProtocol,
+    ssh_iroh::{LinkProtocol, SshProtocol},
 };
 
 /// The endpoint as Settings shows it.
@@ -322,6 +322,8 @@ pub struct OpenedSshStream {
     pub recv: river_pilot_net::iroh::endpoint::RecvStream,
     pub path: Option<PathKind>,
     pub shutdown: ShutdownSignal,
+    /// The QUIC connection the stream is on, for why it closed.
+    pub connection: river_pilot_net::iroh::endpoint::Connection,
     _unpooled_conn: Option<CloseOnDrop>,
     _guard: InFlightGuard,
 }
@@ -338,14 +340,19 @@ impl Drop for PooledConn {
     }
 }
 
-/// Active endpoint dialer and warm outbound `river-pilot/ssh/1` connection pool.
+/// A warm outbound host connection's key: the peer, and the ALPN it was
+/// dialed on (`river-pilot/link/1` or `river-pilot/ssh/1`).
+type PoolKey = (EndpointId, &'static [u8]);
+
+/// Active endpoint dialer and warm outbound host connection pool, one QUIC
+/// connection per peer and ALPN whose streams every caller shares.
 /// Torn down in [`begin_shutdown`] BEFORE `endpoint.shut(close).await` so
 /// restarts and shutdowns never leak sockets.
 struct ActiveEndpoint {
     core: Core,
     dialer: Mutex<Option<Dialer>>,
-    pool: Mutex<HashMap<EndpointId, PooledConn>>,
-    dialing: Mutex<HashMap<EndpointId, Arc<tokio::sync::Mutex<()>>>>,
+    pool: Mutex<HashMap<PoolKey, PooledConn>>,
+    dialing: Mutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
     /// Level-triggered shutdown channel (`false` -> `true`).
     shutdown: watch::Sender<bool>,
     in_flight: AtomicUsize,
@@ -373,10 +380,10 @@ impl ActiveEndpoint {
         ShutdownSignal(self.shutdown.subscribe())
     }
 
-    fn peer_lock(&self, target: EndpointId) -> Arc<tokio::sync::Mutex<()>> {
+    fn peer_lock(&self, key: PoolKey) -> Arc<tokio::sync::Mutex<()>> {
         self.dialing
             .lock()
-            .entry(target)
+            .entry(key)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
@@ -416,21 +423,32 @@ impl ActiveEndpoint {
         let _ = timeout(max_wait, waiting).await;
     }
 
+    /// Closes and forgets the warm connections to `target` on every ALPN.
     fn evict(&self, target: EndpointId) {
-        if let Some(entry) = self.pool.lock().remove(&target) {
+        for alpn in [river_pilot_net::LINK_ALPN, crate::ssh_iroh::ALPN] {
+            self.evict_on(target, alpn);
+        }
+    }
+
+    /// Closes and forgets the warm connection to `target` on `alpn`.
+    fn evict_on(&self, target: EndpointId, alpn: &'static [u8]) {
+        let removed = self.pool.lock().remove(&(target, alpn));
+        if let Some(entry) = removed {
             Close::restarting().apply(&entry.connection);
             drop(entry);
         }
         self.prune_idle_dialing();
     }
 
+    /// The path of the live warm connection to `target`, a native link's
+    /// before an SSH tunnel's.
     fn peer_path(&self, target: EndpointId) -> Option<SshPeerPath> {
         let pool = self.pool.lock();
-        let entry = pool.get(&target)?;
-        if entry.connection.close_reason().is_some() {
-            return None;
-        }
-        let kind = entry.path.borrow().clone()?;
+        let kind = [river_pilot_net::LINK_ALPN, crate::ssh_iroh::ALPN]
+            .into_iter()
+            .filter_map(|alpn| pool.get(&(target, alpn)))
+            .filter(|entry| entry.connection.close_reason().is_none())
+            .find_map(|entry| entry.path.borrow().clone())?;
         Some(match kind {
             PathKind::Direct(addr) => SshPeerPath {
                 path: "direct".to_owned(),
@@ -814,7 +832,8 @@ pub async fn wait_for_ready_with_relay(wait: Duration) -> Result<HostEndpointSta
 }
 
 /// Live network path (`direct` or `relayed`) of the warm outbound
-/// `river-pilot/ssh/1` QUIC connection to `target`, if currently open.
+/// `river-pilot/link/1` or `river-pilot/ssh/1` QUIC connection to `target`,
+/// if currently open.
 pub fn ssh_peer_path(target: EndpointId) -> Option<SshPeerPath> {
     CONTROL
         .active
@@ -823,10 +842,20 @@ pub fn ssh_peer_path(target: EndpointId) -> Option<SshPeerPath> {
         .and_then(|active| active.peer_path(target))
 }
 
-/// Evicts any cached warm outbound `river-pilot/ssh/1` QUIC connection for `target`.
+/// Evicts any cached warm outbound `river-pilot/link/1` or
+/// `river-pilot/ssh/1` QUIC connection for `target`.
 pub fn evict_ssh_peer(target: EndpointId) {
     if let Some(active) = CONTROL.active.lock().clone() {
         active.evict(target);
+    }
+}
+
+/// Closes the cached warm outbound `river-pilot/link/1` QUIC connection to
+/// `target`, if any, so the next link stream to it dials afresh: for a link
+/// whose connection went silent though QUIC has not yet given up on it.
+pub fn evict_link_peer(target: EndpointId) {
+    if let Some(active) = CONTROL.active.lock().clone() {
+        active.evict_on(target, river_pilot_net::LINK_ALPN);
     }
 }
 
@@ -834,12 +863,12 @@ pub fn evict_ssh_peer(target: EndpointId) {
 /// is not in `keep`.
 pub(crate) fn evict_ssh_peers_not_in(keep: &std::collections::HashSet<EndpointId>) {
     if let Some(active) = CONTROL.active.lock().clone() {
-        let stale: Vec<EndpointId> = active
+        let stale: std::collections::HashSet<EndpointId> = active
             .pool
             .lock()
             .keys()
-            .filter(|id| !keep.contains(*id))
-            .copied()
+            .map(|(id, _)| *id)
+            .filter(|id| !keep.contains(id))
             .collect();
         for id in stale {
             active.evict(id);
@@ -874,6 +903,34 @@ pub async fn open_ssh_stream(
     hint_relays: &[RelayUrl],
     hint_addrs: &[SocketAddr],
 ) -> Result<OpenedSshStream> {
+    open_pooled_stream(crate::ssh_iroh::ALPN, target, hint_relays, hint_addrs).await
+}
+
+/// Opens a bidirectional `river-pilot/link/1` stream to `target` over the
+/// daemon's unified Iroh endpoint: one connection of a link. Every link
+/// stream to `target` shares one warm QUIC connection, so a link's control
+/// and data connections are two streams of it. A far end that serves no
+/// `river-pilot/link/1` fails this with an error
+/// [`river_pilot_net::alpn_unserved`] names.
+pub async fn open_link_stream(
+    target: EndpointId,
+    hint_relays: &[RelayUrl],
+    hint_addrs: &[SocketAddr],
+) -> Result<OpenedSshStream> {
+    open_pooled_stream(river_pilot_net::LINK_ALPN, target, hint_relays, hint_addrs).await
+}
+
+/// Opens a bidirectional stream to `target` on `alpn`, reusing the warm
+/// pooled QUIC connection for that peer and ALPN when alive and redialing
+/// once if a cached connection died.
+async fn open_pooled_stream(
+    alpn: &'static [u8],
+    target: EndpointId,
+    hint_relays: &[RelayUrl],
+    hint_addrs: &[SocketAddr],
+) -> Result<OpenedSshStream> {
+    let name = String::from_utf8_lossy(alpn);
+    let key = (target, alpn);
     let active = active_endpoint_for_ssh().await?;
     // Enter in_flight BEFORE cloning any Connection or Dialer, and re-check
     // shutdown after entering so `begin_shutdown` + `wait_in_flight` can never
@@ -884,7 +941,7 @@ pub async fn open_ssh_stream(
         bail!("Iroh endpoint is shutting down");
     }
 
-    let peer_lock = active.peer_lock(target);
+    let peer_lock = active.peer_lock(key);
     let _peer_guard = tokio::select! {
         biased;
         () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
@@ -897,7 +954,7 @@ pub async fn open_ssh_stream(
     // 1. Reuse cached warm QUIC connection if still alive.
     let cached = {
         let pool = active.pool.lock();
-        pool.get(&target)
+        pool.get(&key)
             .filter(|entry| entry.connection.close_reason().is_none())
             .map(|entry| (entry.connection.clone(), entry.path.clone()))
     };
@@ -909,12 +966,12 @@ pub async fn open_ssh_stream(
         };
         match opened {
             Ok(Ok((send, recv))) => {
-                drop(conn);
                 return Ok(OpenedSshStream {
                     send,
                     recv,
                     path: path_rx.borrow().clone(),
                     shutdown,
+                    connection: conn,
                     _unpooled_conn: None,
                     _guard: in_flight,
                 });
@@ -923,12 +980,12 @@ pub async fn open_ssh_stream(
                 drop(conn);
                 // Connection died or stalled between cache lookup and open_bi:
                 // evict once and redial fresh.
-                active.evict(target);
+                active.evict_on(target, alpn);
             }
         }
     }
 
-    // 2. Dial a fresh `river-pilot/ssh/1` QUIC connection and cache it.
+    // 2. Dial a fresh QUIC connection on `alpn` and cache it.
     let dialer = active
         .dialer
         .lock()
@@ -948,11 +1005,11 @@ pub async fn open_ssh_stream(
         () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
         connected = timeout(
             river_pilot_net::endpoint::STEP_DEADLINE,
-            dialer.connect(addr, crate::ssh_iroh::ALPN),
+            dialer.connect(addr, alpn),
         ) => {
             connected
                 .map_err(|_| anyhow!(
-                    "timed out after {}s dialing {} over river-pilot/ssh/1",
+                    "timed out after {}s dialing {} over {name}",
                     river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
                     target.fmt_short()
                 ))??
@@ -994,7 +1051,7 @@ pub async fn open_ssh_stream(
             bail!("Iroh endpoint is shutting down");
         }
         pool.insert(
-            target,
+            key,
             PooledConn {
                 connection: conn.clone(),
                 path: path_rx.clone(),
@@ -1012,19 +1069,19 @@ pub async fn open_ssh_stream(
         opened = timeout(river_pilot_net::endpoint::STEP_DEADLINE, conn.open_bi()) => {
             opened
                 .map_err(|_| anyhow!(
-                    "timed out after {}s opening river-pilot/ssh/1 stream to {}",
+                    "timed out after {}s opening {name} stream to {}",
                     river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
                     target.fmt_short()
                 ))?
-                .with_context(|| format!("opening river-pilot/ssh/1 stream to {}", target.fmt_short()))?
+                .with_context(|| format!("opening {name} stream to {}", target.fmt_short()))?
         }
     };
-    drop(conn);
     Ok(OpenedSshStream {
         send,
         recv,
         path: path_rx.borrow().clone(),
         shutdown,
+        connection: conn,
         _unpooled_conn: None,
         _guard: in_flight,
     })
@@ -1038,6 +1095,26 @@ pub async fn open_ssh_stream_unpooled(
     hint_relays: &[RelayUrl],
     hint_addrs: &[SocketAddr],
 ) -> Result<OpenedSshStream> {
+    open_unpooled_stream(crate::ssh_iroh::ALPN, target, hint_relays, hint_addrs).await
+}
+
+/// Opens a one-shot unpooled `river-pilot/link/1` stream for `host_iroh_probe`,
+/// as [`open_ssh_stream_unpooled`] does on `river-pilot/ssh/1`.
+pub async fn open_link_stream_unpooled(
+    target: EndpointId,
+    hint_relays: &[RelayUrl],
+    hint_addrs: &[SocketAddr],
+) -> Result<OpenedSshStream> {
+    open_unpooled_stream(river_pilot_net::LINK_ALPN, target, hint_relays, hint_addrs).await
+}
+
+async fn open_unpooled_stream(
+    alpn: &'static [u8],
+    target: EndpointId,
+    hint_relays: &[RelayUrl],
+    hint_addrs: &[SocketAddr],
+) -> Result<OpenedSshStream> {
+    let name = String::from_utf8_lossy(alpn);
     let active = active_endpoint_for_ssh().await?;
     let in_flight = InFlightGuard::enter(&active);
     let mut shutdown = active.shutdown_signal();
@@ -1063,11 +1140,11 @@ pub async fn open_ssh_stream_unpooled(
         () = shutdown.wait() => bail!("Iroh endpoint is shutting down"),
         connected = timeout(
             river_pilot_net::endpoint::STEP_DEADLINE,
-            dialer.connect(addr, crate::ssh_iroh::ALPN),
+            dialer.connect(addr, alpn),
         ) => {
             connected
                 .map_err(|_| anyhow!(
-                    "timed out after {}s dialing {} over river-pilot/ssh/1",
+                    "timed out after {}s dialing {} over {name}",
                     river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
                     target.fmt_short()
                 ))??
@@ -1086,11 +1163,11 @@ pub async fn open_ssh_stream_unpooled(
         opened = timeout(river_pilot_net::endpoint::STEP_DEADLINE, conn.0.open_bi()) => {
             opened
                 .map_err(|_| anyhow!(
-                    "timed out after {}s opening river-pilot/ssh/1 stream to {}",
+                    "timed out after {}s opening {name} stream to {}",
                     river_pilot_net::endpoint::STEP_DEADLINE.as_secs(),
                     target.fmt_short()
                 ))?
-                .with_context(|| format!("opening river-pilot/ssh/1 stream to {}", target.fmt_short()))?
+                .with_context(|| format!("opening {name} stream to {}", target.fmt_short()))?
         }
     };
     Ok(OpenedSshStream {
@@ -1098,6 +1175,7 @@ pub async fn open_ssh_stream_unpooled(
         recv,
         path,
         shutdown,
+        connection: conn.0.clone(),
         _unpooled_conn: Some(conn),
         _guard: in_flight,
     })
@@ -1515,8 +1593,8 @@ pub(crate) static TEST_RELAY_ROOT: parking_lot::Mutex<Option<Vec<u8>>> =
     parking_lot::Mutex::new(None);
 
 /// Binds the unified endpoint for `needs` at `revision`, with this daemon's
-/// key, registering `river-pilot/phone/1` ONLY when `needs.phones` and
-/// `river-pilot/ssh/1` ONLY when `needs.ssh_inbound`.
+/// key, registering `river-pilot/phone/1` ONLY when `needs.phones`, and
+/// `river-pilot/ssh/1` and `river-pilot/link/1` ONLY when `needs.ssh_inbound`.
 async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endpoint> {
     let settings = &needs.settings;
     #[cfg(test)]
@@ -1581,6 +1659,14 @@ async fn start(core: &Core, needs: &EndpointNeeds, revision: u64) -> Result<Endp
     if needs.ssh_inbound {
         let ssh_protocol = SshProtocol::new(crate::ssh_iroh::allowed(), crate::ssh_iroh::lines());
         options = options.protocol(ssh_protocol);
+        // Native links go to this daemon's own control socket, read as each
+        // arrives: the daemon names it as it starts, alongside this endpoint.
+        let state = Arc::downgrade(&core.state);
+        options = options.protocol(LinkProtocol::new(
+            crate::ssh_iroh::allowed(),
+            crate::ssh_iroh::link_lines(),
+            move || state.upgrade()?.control_socket.lock().clone(),
+        ));
     }
     #[cfg(test)]
     let options = match TEST_RELAY_ROOT.lock().clone() {

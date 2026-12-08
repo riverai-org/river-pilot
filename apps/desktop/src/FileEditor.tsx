@@ -21,6 +21,7 @@ import {
   type DocumentMode,
 } from './DocumentView';
 import { Markdown } from './Markdown';
+import { DocumentReaderLayout } from './DocumentOutline';
 import { listen } from '@tauri-apps/api/event';
 import { basicSetup, EditorView } from 'codemirror';
 import { SearchQuery, openSearchPanel, setSearchQuery } from '@codemirror/search';
@@ -69,7 +70,6 @@ import {
   savesWaiting,
   useDocumentSaves,
 } from './liveSave';
-import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { copyRichSelection } from './richCopy';
 import { KeyConfig, pressed } from './keys';
 import { DocumentQuote, type QuoteTarget } from './QuoteSelection';
@@ -189,7 +189,6 @@ export default function FileEditor({
   const generation = useRef(0);
   const editor = useRef<EditorView | null>(null);
   const rendered = useRef<HTMLDivElement>(null);
-  const contentMenu = useRef<ContentContextMenuHandle>(null);
   const dirty = !!buffer && (!!buffer.retainText || buffer.text !== buffer.base.content);
   const conflict =
     !!buffer && (buffer.base.hash !== buffer.disk.hash || buffer.base.path !== buffer.disk.path);
@@ -216,7 +215,9 @@ export default function FileEditor({
     }
     if (showSource && editor.current) {
       editor.current.requestMeasure();
-      editor.current.focus();
+      if (!document.activeElement?.closest('[role="dialog"], dialog[open]')) {
+        editor.current.focus();
+      }
     }
   }, [active, location, loaded, revalidated, showSource, setMode]);
   const notifyDirty = useEffectEvent(dirtyChanged);
@@ -620,24 +621,27 @@ export default function FileEditor({
           )}
           {!showSource && preview === 'markdown' && (
             <>
-              <div
-                className="document-body file-preview"
-                tabIndex={0}
-                ref={rendered}
-                onCopy={copyRichSelection}
-                onContextMenu={(event) => contentMenu.current?.handleContextMenu(event)}
+              <DocumentReaderLayout
+                scroller={rendered}
+                contentKey={`${path}:${buffer.text.length}`}
               >
-                <div className="markdown">
-                  <Markdown
-                    text={buffer.text}
-                    cwd={onMachineOf(cwd, directory)}
-                    host={host}
-                    openDocument={openRelative}
-                  />
+                <div
+                  className="document-body file-preview"
+                  tabIndex={0}
+                  ref={rendered}
+                  onCopy={copyRichSelection}
+                >
+                  <div className="markdown">
+                    <Markdown
+                      text={buffer.text}
+                      cwd={onMachineOf(cwd, directory)}
+                      host={host}
+                      openDocument={openRelative}
+                    />
+                  </div>
                 </div>
-              </div>
+              </DocumentReaderLayout>
               <DocumentQuote scroller={rendered} target={quoteTarget} />
-              <ContentContextMenu ref={contentMenu} scroller={rendered} label="Document actions" />
             </>
           )}
         </>

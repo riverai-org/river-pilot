@@ -85,6 +85,12 @@ const LEGACY_ACTIONS: &[&str] = &[
     "open_search",
 ];
 
+/// Actions added after clients started reading `chords` (so builds that fall
+/// back to `bindings` do not recognize them). Leaving them empty in
+/// `legacy_bindings()` ensures they never reserve a `mod` slot and displace an
+/// older client's existing `ctrl` override.
+const CHORDS_ONLY_ACTIONS: &[&str] = &["search_tabs", "close_other_tabs"];
+
 const NAMED_KEYS: &[&str] = &[
     "enter",
     "tab",
@@ -171,6 +177,9 @@ impl Keybindings {
             for (action, keys) in &self.bindings {
                 let scope = ACTIONS[action].scope;
                 let spelled = bindings.entry(action.clone()).or_default();
+                if CHORDS_ONLY_ACTIONS.contains(&action.as_str()) {
+                    continue;
+                }
                 for chord in keys.iter().filter(|chord| control(chord) == ctrl) {
                     let chord = legacy_spelling(chord);
                     let pressed = spellings(&chord);

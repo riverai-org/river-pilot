@@ -579,7 +579,7 @@ impl ProtectedDirs {
             .any(|dir| path_starts_with_mode(resolved, dir, case_insensitive))
     }
 
-    fn is_credential_path(&self, resolved: &Path) -> bool {
+    pub(crate) fn is_credential_path(&self, resolved: &Path) -> bool {
         self.is_credential_path_mode(resolved, CASE_INSENSITIVE_FS)
     }
 

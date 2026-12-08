@@ -27,8 +27,8 @@ use crate::{
     },
     close::{Close, CloseCode},
     endpoint::{
-        BEFORE_WELCOME_WINDOW, Endpoint, Metered, Options, Protocol, RETRY_TOKEN_LIFETIME,
-        Unwelcomed, Welcomed,
+        BEFORE_WELCOME_WINDOW, Endpoint, LINK_ALPN, Metered, Options, Protocol,
+        RETRY_TOKEN_LIFETIME, Unwelcomed, Welcomed, alpn_unserved,
     },
     frame::{read_frame, write_frame},
     paths::PathKind,
@@ -1151,6 +1151,47 @@ async fn each_alpn_reaches_its_protocol_and_no_other_is_taken() {
 }
 
 #[tokio::test]
+async fn only_an_alpn_the_far_end_does_not_serve_is_named_unserved() {
+    let mut server = daemon(Mode::Hold).await;
+    let client = daemon(Mode::Hello).await;
+
+    // The far end serves `ALPN` but not `LINK_ALPN`: its handshake says so,
+    // through the context a dialer adds.
+    let unserved = within(client.endpoint.connect(server.direct(), LINK_ALPN))
+        .await
+        .expect_err("an ALPN nothing serves fails the handshake");
+    assert!(alpn_unserved(&unserved), "{unserved:#}");
+    let phone = phone().await;
+    let unserved = within(phone.connect(server.direct(), OTHER_ALPN))
+        .await
+        .map(|_| ())
+        .map_err(anyhow::Error::from)
+        .expect_err("an ALPN nothing serves fails the handshake");
+    assert!(alpn_unserved(&unserved), "{unserved:#}");
+
+    // A served ALPN whose protocol refuses the connection is not unserved.
+    let refused = within(client.endpoint.connect(server.direct(), ALPN))
+        .await
+        .expect("a served ALPN connects");
+    let (_, _, decide) = server.held().await;
+    decide
+        .send(Decision::Refuse(Close::new(
+            CloseCode::REVOKED,
+            "not allowed",
+        )))
+        .ok();
+    let closed = anyhow::Error::from(within(refused.closed()).await);
+    assert!(!alpn_unserved(&closed), "{closed:#}");
+
+    // Nor is an endpoint that cannot be reached at all.
+    let nowhere = EndpointAddr::new(SecretKey::generate().public());
+    let unreachable = within(client.endpoint.connect(nowhere, LINK_ALPN))
+        .await
+        .expect_err("an endpoint with no address cannot be dialed");
+    assert!(!alpn_unserved(&unreachable), "{unreachable:#}");
+}
+
+#[tokio::test]
 async fn closing_the_endpoint_tells_every_connection_it_is_restarting() {
     let mut daemon = daemon(Mode::Hold).await;
     let phone = phone().await;
@@ -1780,6 +1821,7 @@ fn only_three_codes_carry_reason_tokens() {
         CloseCode::PHONES_OFF,
         CloseCode::RESTARTING,
         CloseCode::REVOKED,
+        CloseCode::NOT_LINKED,
         CloseCode::RETRY,
         CloseCode::RESYNC,
     ] {

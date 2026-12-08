@@ -15,6 +15,8 @@ import { createPortal } from 'react-dom';
 import type { EditorCommands } from './editorCommands';
 import { workflow } from './api';
 import { DocumentMarkdown } from './DocumentMarkdown';
+import { DocumentReaderLayout } from './DocumentOutline';
+import { PlanTasks } from './PlanTasks';
 import {
   autosaveDelay,
   documentViewActions,
@@ -40,7 +42,6 @@ import { FileThread } from './hooks';
 import { useOwnerSupports } from './HostChip';
 import { registerPlanDraft } from './planDrafts';
 import { rememberSavedPlan } from './planStore';
-import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { copyRichSelection } from './richCopy';
 import { KeyConfig, pressed } from './keys';
 import { DocumentQuote, type QuoteTarget } from './QuoteSelection';
@@ -165,7 +166,6 @@ function PlanSession({
   const showEditor = mode !== 'preview';
   const isPlan = !plan || plan.kind === 'plan';
   const preview = useRef<HTMLDivElement>(null);
-  const contentMenu = useRef<ContentContextMenuHandle>(null);
   const [renderedText, setRenderedText] = useState<string>();
   const restorePreviewScroll = useCallback(() => {
     if (preview.current)
@@ -632,27 +632,11 @@ function PlanSession({
   const summary = editing ? draft.overview : latest?.summary;
   const overview = summary && <p className="plan-overview">{summary}</p>;
   const taskList = isPlan && tasks.length > 0 && (
-    <div className="plan-tasks">
-      <div className="plan-task-heading">
-        <span>Tasks</span>
-        <span>
-          {tasks.filter((task) => task.status === 'completed').length} / {tasks.length}
-        </span>
-      </div>
-      {tasks.map((task) => (
-        <div className={`plan-task ${task.status}`} key={task.id}>
-          <input
-            type="checkbox"
-            aria-label={`Complete ${task.content}`}
-            checked={task.status === 'completed'}
-            disabled={busy || dirty || completed || task.status === 'cancelled'}
-            onChange={() => void toggleTask(task)}
-          />
-          <span>{task.content}</span>
-          {task.status === 'in_progress' && <small>In progress</small>}
-        </div>
-      ))}
-    </div>
+    <PlanTasks
+      tasks={tasks}
+      disabled={busy || dirty || completed}
+      onToggle={(task) => void toggleTask(task)}
+    />
   );
   return (
     <div
@@ -778,40 +762,41 @@ function PlanSession({
           />
         </div>
       ) : (
-        <div
-          className="document-body plan-preview"
-          ref={preview}
-          onCopy={copyRichSelection}
-          onContextMenu={(event) => contentMenu.current?.handleContextMenu(event)}
-          onScroll={(event) =>
-            localStorage.setItem(`${storageKey}-scroll`, String(event.currentTarget.scrollTop))
-          }
+        <DocumentReaderLayout
+          scroller={preview}
+          contentKey={`${latest?.id ?? 'new'}:${latest?.revision ?? 0}:${currentSource.length}`}
         >
-          {overview}
-          <div className="markdown">
-            <DocumentMarkdown
-              text={
-                renderHtmlInline && latest
-                  ? briefMarkdownFallback(latest, editing ? draft.plan : undefined)
-                  : currentSource
-              }
-              cwd={workspacePath(thread)}
-              host={fileHost(thread) ?? null}
-              openDocument={view}
-              onReady={(text) => {
-                setRenderedText(text);
-                restorePreviewScroll();
-              }}
-            />
+          <div
+            className="document-body plan-preview"
+            ref={preview}
+            onCopy={copyRichSelection}
+            onScroll={(event) =>
+              localStorage.setItem(`${storageKey}-scroll`, String(event.currentTarget.scrollTop))
+            }
+          >
+            {overview}
+            <div className="markdown">
+              <DocumentMarkdown
+                text={
+                  renderHtmlInline && latest
+                    ? briefMarkdownFallback(latest, editing ? draft.plan : undefined)
+                    : currentSource
+                }
+                cwd={workspacePath(thread)}
+                host={fileHost(thread) ?? null}
+                openDocument={view}
+                onReady={(text) => {
+                  setRenderedText(text);
+                  restorePreviewScroll();
+                }}
+              />
+            </div>
+            {taskList}
           </div>
-          {taskList}
-        </div>
+        </DocumentReaderLayout>
       )}
       {!showEditor && !canRenderInlineHtml && (
-        <>
-          <DocumentQuote scroller={preview} target={quoteTarget} />
-          <ContentContextMenu ref={contentMenu} scroller={preview} label="Document actions" />
-        </>
+        <DocumentQuote scroller={preview} target={quoteTarget} />
       )}
     </div>
   );

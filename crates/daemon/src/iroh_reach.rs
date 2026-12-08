@@ -39,88 +39,31 @@ impl HostReacher for Reacher {
         let host = host.to_owned();
         let my_endpoint = my_endpoint.to_owned();
         let my_name = my_name.to_owned();
+        Box::pin(async move { allow_once(&host, &my_endpoint, &my_name, None).await })
+    }
+
+    fn grant_native_on_remote(
+        &self,
+        host: &str,
+        my_endpoint: &str,
+        my_name: &str,
+        my_host: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> {
+        let host = host.to_owned();
+        let my_endpoint = my_endpoint.to_owned();
+        let my_name = my_name.to_owned();
+        let my_host = my_host.to_owned();
         Box::pin(async move {
-            let flavor = river_pilot_core::flavor::current().installer;
-            let daemon = flavor.daemon_name;
-            let cli = flavor.executable_name;
-            let my_id = parse_endpoint_id(&my_endpoint)?.to_string();
-            let target = direct_link_target(&host)?;
-            let name_flag = format!("--name={my_name}");
-            let args = format!("hosts allow {} {} --json", quote(&my_id), quote(&name_flag));
-            let script = crate::install::daemon_script_no_fallback(&args);
-            let mut child = ssh(&target, &river_pilot_core::ssh::ready(&script)).await?;
-            let stderr = Arc::new(Mutex::new(String::new()));
-            tail_stderr(&target.name, child.take_stderr(), stderr.clone());
-            // Drop stdin immediately so the remote command never waits for input.
-            drop(child.take_stdin());
-            let mut stdout =
-                BufReader::new(child.take_stdout().context("ssh stdout is not piped")?);
-            let _ = read_ready(&mut stdout).await?;
-            // Bound post-READY remote output to MAX_EVENT_BYTES and
-            // DEFAULT_CONNECT_TIMEOUT (30s, matching `hosts.rs::WAIT` so a
-            // remote `host_iroh_allow` waiting up to STEP_DEADLINE for a home
-            // relay on a firewalled LAN never races this timeout).
-            let (output, status) = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, async {
-                let mut raw = Vec::new();
-                stdout
-                    .take(MAX_EVENT_BYTES as u64 + 1)
-                    .read_to_end(&mut raw)
-                    .await
-                    .with_context(|| format!("reading hosts allow output from {host}"))?;
-                ensure!(
-                    raw.len() <= MAX_EVENT_BYTES,
-                    "`{daemon} hosts allow` on {host} exceeded {MAX_EVENT_BYTES} bytes of output"
-                );
-                let output = String::from_utf8(raw)
-                    .with_context(|| format!("non-UTF-8 hosts allow output from {host}"))?;
-                let status = child
-                    .wait()
-                    .await
-                    .with_context(|| format!("waiting for ssh to {host}"))?;
-                Ok::<_, anyhow::Error>((output, status))
-            })
-            .await
-            .map_err(|_| {
-                anyhow::anyhow!(
-                    "`{daemon} hosts allow` on {host} timed out after {}s",
-                    DEFAULT_CONNECT_TIMEOUT.as_secs()
-                )
-            })??;
-            let stderr_text = stderr.lock().clone();
-            if output.trim() == "RIVER_PILOT_MISSING" {
-                bail!(
-                    "{daemon} is not installed on {host}; install it with `{cli} daemon install {host}`"
-                );
-            }
-            if !status.success() {
-                if stderr_text.contains("unrecognized subcommand")
-                    || stderr_text.contains(&format!("usage: {cli} daemon"))
-                    || stderr_text.contains("usage: river-pilot daemon")
-                {
-                    bail!(
-                        "{daemon} on {host} does not support `hosts allow` yet; update it with `{cli} daemon install {host}`"
-                    );
+            match allow_once(&host, &my_endpoint, &my_name, Some(&my_host)).await {
+                Ok(_) => Ok(()),
+                // A River Pilot from before native links refuses `--native`:
+                // it keeps the SSH-only allowance it just gave.
+                Err(error) if error.is::<RemoteRefused>() => {
+                    debug!(%host, error = %format!("{error:#}"), "the host grants no native links");
+                    Ok(())
                 }
-                let detail = stderr_text
-                    .lines()
-                    .rev()
-                    .find(|line| !line.trim().is_empty())
-                    .unwrap_or("ssh command failed");
-                bail!("`{daemon} hosts allow` on {host} failed ({status}): {detail}");
+                Err(error) => Err(error),
             }
-            let json_line = output
-                .lines()
-                .rev()
-                .find(|line| line.trim_start().starts_with('{'))
-                .with_context(|| {
-                    format!(
-                        "unexpected output from `{daemon} hosts allow` on {host}: {:?}",
-                        output.trim()
-                    )
-                })?;
-            let parsed: Value = serde_json::from_str(json_line)
-                .with_context(|| format!("decoding hosts allow JSON from {host}: {json_line:?}"))?;
-            parse_remote_allowed(&host, &parsed)
         })
     }
 
@@ -226,6 +169,123 @@ impl HostReacher for Reacher {
             );
         })
     }
+}
+
+/// `hosts allow` ran on the far host and refused: an older daemon, for one,
+/// refuses `--native`.
+#[derive(Debug)]
+struct RemoteRefused;
+
+impl std::fmt::Display for RemoteRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the far host refused `hosts allow`")
+    }
+}
+
+/// Runs `<daemon> hosts allow <my-id> --name=<my-name> --json` on `host`
+/// once, as [`Reacher::allow_on_remote`] describes, with `--native
+/// --link-host=<host id>` when `native` names this daemon's host id.
+async fn allow_once(
+    host: &str,
+    my_endpoint: &str,
+    my_name: &str,
+    native: Option<&str>,
+) -> Result<RemoteAllowed> {
+    let flavor = river_pilot_core::flavor::current().installer;
+    let daemon = flavor.daemon_name;
+    let cli = flavor.executable_name;
+    let my_id = parse_endpoint_id(my_endpoint)?.to_string();
+    let target = direct_link_target(host)?;
+    let name_flag = format!("--name={my_name}");
+    let native_flag = native.map_or_else(String::new, |my_host| {
+        format!(" --native {}", quote(&format!("--link-host={my_host}")))
+    });
+    let args = format!(
+        "hosts allow {} {}{native_flag} --json",
+        quote(&my_id),
+        quote(&name_flag)
+    );
+    let script = crate::install::daemon_script_no_fallback(&args);
+    let mut child = ssh(&target, &river_pilot_core::ssh::ready(&script)).await?;
+    let stderr = Arc::new(Mutex::new(String::new()));
+    tail_stderr(&target.name, child.take_stderr(), stderr.clone());
+    // Drop stdin immediately so the remote command never waits for input.
+    drop(child.take_stdin());
+    let mut stdout = BufReader::new(child.take_stdout().context("ssh stdout is not piped")?);
+    let _ = read_ready(&mut stdout).await?;
+    // Bound post-READY remote output to MAX_EVENT_BYTES and
+    // DEFAULT_CONNECT_TIMEOUT (30s, matching `hosts.rs::WAIT` so a
+    // remote `host_iroh_allow` waiting up to STEP_DEADLINE for a home
+    // relay on a firewalled LAN never races this timeout).
+    let (output, status) = tokio::time::timeout(DEFAULT_CONNECT_TIMEOUT, async {
+        let mut raw = Vec::new();
+        stdout
+            .take(MAX_EVENT_BYTES as u64 + 1)
+            .read_to_end(&mut raw)
+            .await
+            .with_context(|| format!("reading hosts allow output from {host}"))?;
+        ensure!(
+            raw.len() <= MAX_EVENT_BYTES,
+            "`{daemon} hosts allow` on {host} exceeded {MAX_EVENT_BYTES} bytes of output"
+        );
+        let output = String::from_utf8(raw)
+            .with_context(|| format!("non-UTF-8 hosts allow output from {host}"))?;
+        let status = child
+            .wait()
+            .await
+            .with_context(|| format!("waiting for ssh to {host}"))?;
+        Ok::<_, anyhow::Error>((output, status))
+    })
+    .await
+    .map_err(|_| {
+        anyhow::anyhow!(
+            "`{daemon} hosts allow` on {host} timed out after {}s",
+            DEFAULT_CONNECT_TIMEOUT.as_secs()
+        )
+    })??;
+    let stderr_text = stderr.lock().clone();
+    if output.trim() == "RIVER_PILOT_MISSING" {
+        bail!("{daemon} is not installed on {host}; install it with `{cli} daemon install {host}`");
+    }
+    if !status.success() {
+        let detail = stderr_text
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("ssh command failed");
+        // The command ran there and refused (ssh's own failures exit 255):
+        // an older daemon, for one, takes no `--native`.
+        // Exit 2 is a usage error: an older daemon refusing `--native`.
+        // Any other failure there is an error of its own.
+        if native.is_some() && status.code() == Some(2) {
+            return Err(anyhow::anyhow!(
+                "`{daemon} hosts allow --native` on {host} failed ({status}): {detail}"
+            )
+            .context(RemoteRefused));
+        }
+        if stderr_text.contains("unrecognized subcommand")
+            || stderr_text.contains(&format!("usage: {cli} daemon"))
+            || stderr_text.contains("usage: river-pilot daemon")
+        {
+            bail!(
+                "{daemon} on {host} does not support `hosts allow` yet; update it with `{cli} daemon install {host}`"
+            );
+        }
+        bail!("`{daemon} hosts allow` on {host} failed ({status}): {detail}");
+    }
+    let json_line = output
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with('{'))
+        .with_context(|| {
+            format!(
+                "unexpected output from `{daemon} hosts allow` on {host}: {:?}",
+                output.trim()
+            )
+        })?;
+    let parsed: Value = serde_json::from_str(json_line)
+        .with_context(|| format!("decoding hosts allow JSON from {host}: {json_line:?}"))?;
+    parse_remote_allowed(host, &parsed)
 }
 
 /// Builds a direct SSH [`Target`] matching the live peer link

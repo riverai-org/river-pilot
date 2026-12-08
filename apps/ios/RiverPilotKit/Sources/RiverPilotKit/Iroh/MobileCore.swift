@@ -372,6 +372,8 @@ final class MobileSession: IrohSession {
 
     var hasEnded: Bool { session.isClosed() }
 
+    func seal() { session.seal() }
+
     func shutdown() { session.shutdown() }
 }
 

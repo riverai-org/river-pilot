@@ -107,17 +107,34 @@ destinations are added there over ordinary `ssh`.
 ### Reaching hosts over Iroh
 
 Host links use direct SSH by default. You can opt a dialed personal host into
-SSH over Iroh (`river-pilot/ssh/1`) so two computers can reach each other even
-across NATs or changing networks, without opening an inbound firewall port.
+Iroh so two computers can reach each other even across NATs or changing
+networks, without opening an inbound firewall port.
 
-Iroh is only the network path to the remote machine's local SSH server
-(`127.0.0.1:22`, or `sshPort` in `iroh-hosts.toml`). SSH still verifies the
-host's key against your `known_hosts` and authenticates with your own SSH keys;
-Iroh never bypasses SSH or exposes an unauthenticated shell. Because loopback
-connections to `127.0.0.1` reach the remote machine's local `sshd` directly,
-Tailscale SSH alone does not authenticate Iroh host links — standard SSH key
-authentication (such as `~/.ssh/authorized_keys`) and a trusted host key for the
-local `sshd` are required.
+Over Iroh, a link is native (`river-pilot/link/1`) where the far end grants
+this computer native links: its control and data connections are two streams
+of one end-to-end encrypted QUIC connection between the two daemons, with no
+`ssh`, `sshd` or login shell in between. Each side proves its Iroh endpoint
+key, and the far end takes only a peer daemon's link, as the host it was
+granted for: a stream that does not start with that host's hello never
+reaches its daemon. **A native grant lets that
+computer link to this daemon as a peer without SSH authentication:** revoking
+an SSH key does not withdraw it — **Revoke** does. **Reach over Iroh** asks for
+the grant over SSH (`hosts allow --native`) once it has verified SSH over
+Iroh, so only a computer that could already sign in there gets one, and a
+reach that fails leaves none; a computer allowed before native links keeps its
+SSH-only access until it is reached again.
+
+A far end whose River Pilot predates native links, or that grants this computer
+none, is reached as before, through SSH over Iroh (`river-pilot/ssh/1`): Iroh
+is then only the network path to its
+local SSH server (`127.0.0.1:22`, or `sshPort` in `iroh-hosts.toml`). SSH still
+verifies the host's key against your `known_hosts` and authenticates with your
+own SSH keys; Iroh never bypasses SSH or exposes an unauthenticated shell.
+Because loopback connections to `127.0.0.1` reach the remote machine's local
+`sshd` directly, Tailscale SSH alone does not authenticate these links —
+standard SSH key authentication (such as `~/.ssh/authorized_keys`) and a
+trusted host key for the local `sshd` are required. **Reach over Iroh** checks
+that path before it switches a host, so fallback keeps working.
 
 - **Switch a host in Settings:** in **Settings → Connections → Hosts**, choose
   **Reach over Iroh** on a dialed personal host. River Pilot allows this
@@ -138,13 +155,18 @@ local `sshd` are required.
   **Reconnect** or **Use direct SSH**.
 - **Allowed computers and revocation:** computers allowed to reach this
   machine's SSH server over `river-pilot/ssh/1` are kept in `iroh-hosts.toml`
-  beside `hosts.toml` (leaving `hosts.toml` unchanged for rollback safety) and
-  shown under **Allowed computers** in **Settings → Connections → Hosts**.
-  **Revoke** removes a computer and closes its live `river-pilot/ssh/1`
-  connections immediately. Shared daemons cannot dial outbound Iroh host links.
+  beside `hosts.toml` (leaving `hosts.toml` unchanged for rollback safety), and
+  those of them also granted native links (`river-pilot/link/1`) in
+  `iroh-links.toml`, which older builds never read. A native grant is bound to
+  the allowance it was given with: a computer disallowed and allowed again,
+  even by an older River Pilot, holds none until it is granted one anew. Both
+  show under **Allowed computers** in **Settings → Connections → Hosts**,
+  computers with a native grant marked *Native link*. **Revoke** removes a
+  computer from both and closes its live connections on both immediately.
+  Shared daemons cannot dial outbound Iroh host links.
 - **From a terminal:** `river-pilot daemon hosts` (or `river-pilot-daemon hosts`
   on a server) provides `status`, `reach <host>`, `disable <host>`,
-  `allow <endpoint>`, `disallow <endpoint>`, `probe <endpoint>`, and
+  `allow <endpoint> [--native]`, `disallow <endpoint>`, `probe <endpoint>`, and
   `enable <host> --endpoint <id>`.
 
 See [Privacy](privacy.md#host-links-over-iroh) for relay and lookup visibility.

@@ -793,11 +793,14 @@ impl Agent {
                 id,
                 true,
                 |_| true,
-                RuntimeEvent::Status {
-                    status: Status::Idle,
-                    turn: false,
-                    failed_on: None,
-                },
+                Prepared::new(
+                    id,
+                    RuntimeEvent::Status {
+                        status: Status::Idle,
+                        turn: false,
+                        failed_on: None,
+                    },
+                ),
             )
         });
         match written {
@@ -1147,16 +1150,19 @@ impl Agent {
                 id,
                 false,
                 |_| true,
-                RuntimeEvent::Item {
-                    item: plain_item(
-                        id,
-                        format!("error-{}", uuid::Uuid::new_v4()),
-                        ItemKind::Error,
-                        text,
-                        ItemState::Complete,
-                    )
-                    .into(),
-                },
+                Prepared::new(
+                    id,
+                    RuntimeEvent::Item {
+                        item: plain_item(
+                            id,
+                            format!("error-{}", uuid::Uuid::new_v4()),
+                            ItemKind::Error,
+                            text,
+                            ItemState::Complete,
+                        )
+                        .into(),
+                    },
+                ),
             )?;
             let failed = record_locked(
                 core,
@@ -1164,11 +1170,14 @@ impl Agent {
                 id,
                 false,
                 settles,
-                RuntimeEvent::Status {
-                    status: Status::Failed,
-                    turn: false,
-                    failed_on: None,
-                },
+                Prepared::new(
+                    id,
+                    RuntimeEvent::Status {
+                        status: Status::Failed,
+                        turn: false,
+                        failed_on: None,
+                    },
+                ),
             )?;
             Ok(Ok((error, failed)))
         })?;
@@ -1321,7 +1330,7 @@ impl Agent {
             host_instructions,
             thread_instructions: thread.instructions.clone(),
             scratchpad: thread.scratchpad.clone(),
-            global_agents_md: Some(crate::config::directory().join("AGENTS.md")),
+            global_agents_md: Some(crate::user_context::agents_md()),
             window,
             compaction_threshold: config.harness.compaction_threshold,
             compaction_keep_tokens,
@@ -1342,7 +1351,7 @@ impl Agent {
                 &thread.id,
                 river_pilot_harness::ops::LocalExecutor::new(
                     core.state.root.join("captures").join(&thread.id),
-                    river_pilot_harness::ops::LocalExecutor::home_skill_roots(),
+                    crate::user_context::skill_roots(),
                     vec![(
                         river_pilot_harness::ops::THREAD_ENV.to_owned(),
                         thread.id.clone(),
@@ -3717,11 +3726,14 @@ async fn finish_session(core: &Core, thread_id: &str, session: u64, epoch: u64, 
                         thread_id,
                         true,
                         Status::busy,
-                        RuntimeEvent::Status {
-                            status: Status::Disconnected,
-                            turn: false,
-                            failed_on: None,
-                        },
+                        Prepared::new(
+                            thread_id,
+                            RuntimeEvent::Status {
+                                status: Status::Disconnected,
+                                turn: false,
+                                failed_on: None,
+                            },
+                        ),
                     )
                 });
         let recorded = match result {
@@ -4528,6 +4540,7 @@ pub(crate) fn emit_when(
     when: fn(Status) -> bool,
     event: RuntimeEvent,
 ) -> bool {
+    let event = Prepared::new(thread_id, event);
     let store = core.state.store.lock();
     match record_event(core, store, thread_id, true, when, event) {
         Ok(recorded) => recorded,
@@ -4558,6 +4571,7 @@ pub(crate) fn emit_unless_stopped(
     stops: u64,
     event: RuntimeEvent,
 ) -> bool {
+    let event = Prepared::new(thread_id, event);
     let store = core.state.store.lock();
     if core.state.agent.stop_epoch(thread_id) != stops
         || store
@@ -4582,6 +4596,7 @@ pub(crate) fn emit_unless_stopped(
 }
 
 pub(crate) fn try_emit(core: &Core, thread_id: &str, event: RuntimeEvent) -> Result<()> {
+    let event = Prepared::new(thread_id, event);
     let store = core.state.store.lock();
     record_event(core, store, thread_id, true, |_| true, event)?;
     Ok(())
@@ -4595,7 +4610,14 @@ pub(crate) fn emit_locked(
     thread_id: &str,
     event: RuntimeEvent,
 ) -> Result<()> {
-    record_event(core, store, thread_id, false, |_| true, event)?;
+    record_event(
+        core,
+        store,
+        thread_id,
+        false,
+        |_| true,
+        Prepared::new(thread_id, event),
+    )?;
     Ok(())
 }
 
@@ -4617,7 +4639,7 @@ fn record_event(
     thread_id: &str,
     fenced: bool,
     when: fn(Status) -> bool,
-    event: RuntimeEvent,
+    event: Prepared,
 ) -> Result<bool> {
     let Some(recorded) = record_locked(core, &mut store, thread_id, fenced, when, event)? else {
         return Ok(false);
@@ -4625,6 +4647,26 @@ fn record_event(
     drop(store);
     publish_recorded(core, thread_id, recorded);
     Ok(true)
+}
+
+/// A runtime event and its JSON, serialized before the store's lock is
+/// taken: an item can be large.
+pub(crate) struct Prepared {
+    event: RuntimeEvent,
+    value: Value,
+}
+
+impl Prepared {
+    pub(crate) fn new(thread_id: &str, mut event: RuntimeEvent) -> Self {
+        if let RuntimeEvent::Item { item } | RuntimeEvent::Notification { item, .. } = &mut event
+            && (item.reply || item.notification)
+        {
+            item.display = crate::model::ItemDisplay::Reply;
+        }
+        let mut value = serde_json::to_value(&event).expect("runtime event serializes");
+        value["threadId"] = json!(thread_id);
+        Self { event, value }
+    }
 }
 
 /// What `record_locked` recorded, for `publish_recorded` to publish once
@@ -4649,8 +4691,12 @@ fn record_locked(
     thread_id: &str,
     fenced: bool,
     when: fn(Status) -> bool,
-    mut event: RuntimeEvent,
+    prepared: Prepared,
 ) -> Result<Option<Recorded>> {
+    let Prepared {
+        mut event,
+        mut value,
+    } = prepared;
     let state = &core.state;
     if fenced
         && !matches!(event, RuntimeEvent::Call { .. })
@@ -4684,14 +4730,8 @@ fn record_locked(
         && state.agent.awaits_approval(thread_id)
     {
         *status = Status::Waiting;
+        value["status"] = json!(Status::Waiting);
     }
-    if let RuntimeEvent::Item { item } | RuntimeEvent::Notification { item, .. } = &mut event
-        && (item.reply || item.notification)
-    {
-        item.display = crate::model::ItemDisplay::Reply;
-    }
-    let mut value = serde_json::to_value(&event).expect("runtime event serializes");
-    value["threadId"] = json!(thread_id);
     if let RuntimeEvent::Item { item } | RuntimeEvent::Notification { item, .. } = &event {
         let now = store.now().unwrap_or_default();
         value["item"]["at"] = json!(item.at.clone().unwrap_or_else(|| now.clone()));
@@ -4739,19 +4779,31 @@ fn record_locked(
     } else {
         Vec::new()
     };
-    let completion = store.event(&value).context("Persisting runtime event")?;
+    let (completion, retire, digests) = store.atomically("record_event", |store| {
+        let (completion, retire) = store
+            .write_event(&value)
+            .context("Persisting runtime event")?;
+        if retire.is_some() {
+            return Ok((completion, retire, None));
+        }
+        let digests = watch_recorded(store, thread_id, before.status, &mut event)?;
+        Ok((completion, None, Some(digests)))
+    })?;
+    if let Some(actor) = retire {
+        store.retire_after_event(thread_id, actor)?;
+    }
+    let mut digests = match digests {
+        Some(digests) => digests,
+        None => watch_recorded(store, thread_id, before.status, &mut event)?,
+    };
     let after = store.thread(thread_id)?;
-    if let RuntimeEvent::Status { status, .. } = &mut event {
-        *status = after.status;
+    if let RuntimeEvent::Status { status, .. } = &event {
         value["status"] = json!(*status);
     }
     let settled = store.settled_by(thread_id, &unsettled)?;
     if value.get("status").is_some() && value["items"].is_null() {
         value["items"] = json!(settled);
     }
-    let mut digests = store
-        .watch_event(thread_id, before.status, &event)
-        .context("Recording the transition for watchers")?;
     let retired = before.placement != crate::model::Placement::Retired
         && after.placement == crate::model::Placement::Retired;
     if retired {
@@ -4821,6 +4873,22 @@ fn record_locked(
         completion,
         display_failed,
     }))
+}
+
+/// Sets a status `event` to the status `store` recorded, then stores the
+/// digests the transition owes watchers.
+fn watch_recorded(
+    store: &mut crate::store::Store,
+    thread_id: &str,
+    before: Status,
+    event: &mut RuntimeEvent,
+) -> Result<Vec<(String, crate::delegation::PeerEvent)>> {
+    if let RuntimeEvent::Status { status, .. } = event {
+        *status = store.thread(thread_id)?.status;
+    }
+    store
+        .watch_event(thread_id, before, event)
+        .context("Recording the transition for watchers")
 }
 
 /// Publishes what `record_locked` recorded, outside the store's lock.

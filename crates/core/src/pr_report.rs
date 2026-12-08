@@ -21,6 +21,10 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 const KEEP: TimeDelta = TimeDelta::minutes(10);
 const FAILED_NAMES: usize = 60;
 const ERROR_CHARS: usize = 200;
+/// The stored status of PR `?1`, whatever the case of its URL: the row
+/// spelled exactly so first. `prs_lower_id` answers it.
+pub(crate) const FRESHEST: &str =
+    "SELECT body FROM prs WHERE lower(id)=lower(?1) ORDER BY id=?1 DESC LIMIT 1";
 
 static PR_URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)")
@@ -132,13 +136,7 @@ impl Store {
     }
 
     fn freshest(&self, url: &str) -> anyhow::Result<Option<Checked>> {
-        let stored = rows(
-            &self.conn,
-            "SELECT body FROM prs WHERE lower(id)=lower(?1) LIMIT 1",
-            [url],
-        )?
-        .pop()
-        .and_then(|record| {
+        let stored = rows(&self.conn, FRESHEST, [url])?.pop().and_then(|record| {
             let at = DateTime::parse_from_rfc3339(record["lastCheckedAt"].as_str()?).ok()?;
             Some(Checked {
                 at: at.with_timezone(&Utc),

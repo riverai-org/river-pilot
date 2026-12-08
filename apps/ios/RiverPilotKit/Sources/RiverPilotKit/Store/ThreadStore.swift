@@ -18,6 +18,23 @@ public struct HostState: Identifiable, Hashable, Sendable {
     /// generation is reloaded.
     public var syncGeneration: Int
 
+    public init(
+        id: String, name: String, online: Bool, lastSeen: Date, snapshot: Snapshot? = nil,
+        warps: [Warp] = [], questionBatches: Bool = false, questionDismiss: Bool = false,
+        error: String? = nil, syncGeneration: Int = 0
+    ) {
+        self.id = id
+        self.name = name
+        self.online = online
+        self.lastSeen = lastSeen
+        self.snapshot = snapshot
+        self.warps = warps
+        self.questionBatches = questionBatches
+        self.questionDismiss = questionDismiss
+        self.error = error
+        self.syncGeneration = syncGeneration
+    }
+
     /// A thread's row; for a retired thread the snapshot sent as a title,
     /// which the host sends only for a read thread, a retired, read, idle
     /// row with that title.
@@ -149,14 +166,17 @@ public struct ThreadKey: Hashable, Sendable {
 @Observable
 public final class ThreadStore {
     public private(set) var connection: ConnectionState = .connecting
+    public private(set) var hostConnections: [String: ConnectionState] = [:]
     public private(set) var hosts: [HostState] = []
     public private(set) var transcripts: [ThreadKey: TranscriptState] = [:]
     public private(set) var pending: [ThreadKey: [PendingSend]] = [:]
     public var error: String?
     public private(set) var dashboardRevision = 0
+    /// Invoked on `@MainActor` whenever a host finishes loading a snapshot.
+    public var onHostSynced: ((String) -> Void)?
     private var stopped = false
 
-    private let relay: RelayClient
+    private let relay: any RelayTransport
     private let now: @Sendable () -> Date
     /// Where each host's `TurnCache` file lives; `nil` keeps nothing on disk.
     private let cacheDirectory: URL?
@@ -177,6 +197,15 @@ public final class ThreadStore {
     /// while a task still holds it.
     private var openedCaches: [(host: String, cache: WeakTurnCache)] = []
     private var budgetGeneration = 0
+    /// Monotonic per-host cache generation bumped on `forgetHosts` and `turnCache` creation so
+    /// asynchronous file cleanup never unlinks a replacement database and stale pumps are ignored.
+    private var cacheGenerations: [String: Int] = [:]
+    /// Hosts whose forgotten `TurnCache` is currently retiring/clearing; `turnCache(_:)` defers
+    /// reopening the same filename until teardown finishes.
+    private var pendingCacheClears: Set<String> = []
+    /// Test hook invoked inside `forgetHosts` after retiring/clearing live caches and before
+    /// unlinking / clearing `pendingCacheClears`.
+    var beforeForgetCacheFinish: (@Sendable () async -> Void)?
     /// The ids of the items an unloaded transcript took from its host's
     /// cache and nothing has written since. The cache's next answer
     /// replaces exactly these.
@@ -199,6 +228,12 @@ public final class ThreadStore {
     private var bufferedTranscriptEvents: [ThreadKey: [RuntimeEvent]] = [:]
     private var deletedThreads: Set<String> = []
     private var pump: Task<Void, Never>?
+    private var hostConnectionPump: Task<Void, Never>?
+    /// Hosts currently suppressed while an asynchronous `MultiRelay.removePairing` and its
+    /// buffered-update drain complete, keyed by monotonic suppression generation so a re-pairing
+    /// or newer suppression is never cleared by an older forget completion.
+    private var suppressedHosts: [String: UInt64] = [:]
+    private var suppressionGeneration: UInt64 = 0
 
     private final class Sync {
         var ready = false
@@ -216,7 +251,7 @@ public final class ThreadStore {
     /// the outbox file: the new store never waits on the old one's writes,
     /// which still land before any it makes.
     public init(
-        relay: RelayClient, cacheDirectory: URL? = nil, outbox: Outbox? = nil, handover: OutboxHandover? = nil,
+        relay: any RelayTransport, cacheDirectory: URL? = nil, outbox: Outbox? = nil, handover: OutboxHandover? = nil,
         commandRetry: Duration = .seconds(5), now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.commandRetry = commandRetry
@@ -271,6 +306,13 @@ public final class ThreadStore {
     public func start() {
         guard pump == nil else { return }
         let updates = relay.updates
+        let connections = relay.hostConnections
+        hostConnectionPump = Task { [weak self] in
+            for await map in connections {
+                guard let self else { return }
+                self.hostConnections = map
+            }
+        }
         pump = Task { [weak self] in
             await self?.relay.start()
             for await update in updates {
@@ -294,6 +336,8 @@ public final class ThreadStore {
         stopped = true
         pump?.cancel()
         pump = nil
+        hostConnectionPump?.cancel()
+        hostConnectionPump = nil
         Task { await relay.close() }
     }
 
@@ -301,16 +345,138 @@ public final class ThreadStore {
         Task { await relay.reconnectNow() }
     }
 
+    /// Live connection state for a specific host: uses per-host state when provided by
+    /// `MultiRelay`, falling back to aggregate `connection` for single-connection transports.
+    public func connectionState(for hostId: String) -> ConnectionState {
+        hostConnections[hostId] ?? connection
+    }
+
     /// Moves the connection onto `connection`, already admitted, once no
     /// call is in flight (`RelayClient.adopt`); whether it moved.
     public func adopt(_ connection: any RiverPilotConnection) async -> AdoptOutcome {
-        await relay.adopt(connection)
+        guard let client = relay as? RelayClient else {
+            connection.close()
+            return .notAdopted
+        }
+        return await client.adopt(connection)
     }
 
     /// Whether a connection offered to `adopt` waits for the calls in
     /// flight, for tests.
     public func hasConnectionWaitingToMove() async -> Bool {
-        await relay.hasStandby
+        if let client = relay as? RelayClient { return await client.hasStandby }
+        if let multi = relay as? MultiRelay { return await multi.hasAnyStandby() }
+        return false
+    }
+
+    /// Writes every host's sidebar to disk and waits until the serial sidebar writer finishes
+    /// persisting those writes (used before ending a background pause task).
+    public func saveSidebarsAndWait() async {
+        saveSidebars()
+        await SavedSidebar.drain()
+    }
+
+    /// Removes forgotten or obsolete hosts from in-memory state and disk cache immediately.
+    /// Open SQLite caches are cleared through their live connections rather than unlinked under
+    /// open file descriptors, and disk file deletion is serialized against cache reopening via
+    /// per-host `cacheGenerations`. Unsent outbox entries are left untouched.
+    public func forgetHosts(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        var targetGenerations: [String: Int] = [:]
+        for id in ids {
+            syncs.removeValue(forKey: id)
+            hostConnections.removeValue(forKey: id)
+            let nextGen = cacheGenerations[id, default: 0] + 1
+            cacheGenerations[id] = nextGen
+            targetGenerations[id] = nextGen
+        }
+        hosts.removeAll { ids.contains($0.id) }
+        for key in Array(loads.keys) where ids.contains(key.host) { cancelTranscriptLoad(key) }
+        for key in Array(activeTranscripts) where ids.contains(key.host) { activeTranscripts.remove(key) }
+        for key in Array(transcripts.keys) where ids.contains(key.host) {
+            transcripts.removeValue(forKey: key)
+            cachedItems.removeValue(forKey: key)
+            cachedOrder.removeAll { $0 == key }
+            cachedBytes.removeValue(forKey: key)
+            bufferedTranscriptEvents.removeValue(forKey: key)
+            deferredReloads.remove(key)
+        }
+        for id in ids {
+            _ = turnCaches.removeValue(forKey: id)
+        }
+        openedCaches.removeAll { $0.cache.cache == nil }
+        let liveForForgotten: [(host: String, cache: TurnCache)] = openedCaches.compactMap { entry in
+            guard ids.contains(entry.host), let cache = entry.cache.cache else { return nil }
+            return (entry.host, cache)
+        }
+        if !turnCaches.isEmpty {
+            budgetGeneration += 1
+            let share = Self.cacheBudget / Int64(turnCaches.count)
+            for each in turnCaches.values {
+                Task { [budgetGeneration] in await each.setBudget(share, generation: budgetGeneration) }
+            }
+        }
+        guard let cacheDirectory else { return }
+        pendingCacheClears.formUnion(ids)
+        for id in ids {
+            SavedSidebar.delete(hostId: id, in: cacheDirectory)
+        }
+        let hook = beforeForgetCacheFinish
+        Task { [weak self] in
+            for entry in liveForForgotten {
+                await entry.cache.retire()
+                try? await entry.cache.clear()
+            }
+            if let hook { await hook() }
+            await SavedSidebar.drain()
+            guard let self else { return }
+            self.openedCaches.removeAll { $0.cache.cache == nil }
+            let stillOpen = Set(self.openedCaches.compactMap { $0.cache.cache != nil ? $0.host : nil })
+            for id in ids {
+                guard self.cacheGenerations[id, default: 0] == targetGenerations[id] else { continue }
+                if self.turnCaches[id] == nil && !stillOpen.contains(id) && UUID(uuidString: id) != nil {
+                    for suffix in ["", "-wal", "-shm"] {
+                        let file = cacheDirectory.appendingPathComponent("\(id).sqlite\(suffix)")
+                        try? FileManager.default.removeItem(at: file)
+                    }
+                }
+                self.pendingCacheClears.remove(id)
+                if self.host(id)?.online == true, self.syncs[id]?.ready == true, let reopened = self.turnCache(id) {
+                    Task {
+                        await reopened.behind()
+                        await self.pump(reopened, host: id)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Suppresses `id` from buffered `.hosts` and `.event` updates while its asynchronous relay
+    /// removal drains, and immediately clears its in-memory state and disk cache. Returns a
+    /// generation token to pass to `unsuppressHost(_:generation:)` once the removal barrier drains.
+    @discardableResult
+    public func suppressHost(_ id: String) -> UInt64 {
+        suppressionGeneration += 1
+        let gen = suppressionGeneration
+        suppressedHosts[id] = gen
+        forgetHosts([id])
+        return gen
+    }
+
+    /// Lifts host suppression for `id` if `generation` is `nil` (explicit re-pair) or still
+    /// matches the active suppression generation.
+    public func unsuppressHost(_ id: String, generation: UInt64?) {
+        if let generation {
+            guard suppressedHosts[id] == generation else { return }
+        }
+        suppressedHosts.removeValue(forKey: id)
+    }
+
+    /// Drops cached offline hosts that have never synced in this session and are neither in
+    /// `keepHostIds` nor currently online (e.g. leftovers from an earlier single-pairing cache).
+    public func pruneUnownedCachedHosts(keeping keepHostIds: Set<String>) {
+        let stale = Set(hosts.filter { !$0.online && $0.syncGeneration == 0 && !keepHostIds.contains($0.id) }.map(\.id))
+        if !stale.isEmpty { forgetHosts(stale) }
     }
 
     /// Reloads every online host's snapshot; on foreground, in case events
@@ -343,7 +509,8 @@ public final class ThreadStore {
                 for key in Array(loads.keys) { cancelTranscriptLoad(key) }
             }
             connection = state
-        case .hosts(let online):
+        case .hosts(let incoming):
+            let online = incoming.filter { suppressedHosts[$0.id] == nil }
             let onlineIds = Dictionary(online.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             let known = Set(hosts.map(\.id))
             let at = now()
@@ -373,6 +540,7 @@ public final class ThreadStore {
     }
 
     private func receive(host id: String, event: String, payload: JSONValue) {
+        guard suppressedHosts[id] == nil else { return }
         if event == "river-pilot-changed" { dashboardRevision += 1 }
         if event == "river-pilot-sync" {
             guard let cache = turnCache(id), let generation = payload["generation"]?.stringValue,
@@ -481,6 +649,7 @@ public final class ThreadStore {
                     host.syncGeneration += 1
                 }
                 if let cacheDirectory, let host = host(id) { SavedSidebar.save(host, in: cacheDirectory, at: now()) }
+                onHostSynced?(id)
                 for key in pending.keys where key.host == id {
                     prunePending(key)
                 }
@@ -639,7 +808,7 @@ public final class ThreadStore {
     private func joinsNow(_ key: ThreadKey, delivery: Delivery, others: [PendingSend]) -> Bool {
         delivery == .steer
             && others.allSatisfy { $0.command == nil }
-            && connection == .open
+            && connectionState(for: key.host) == .open
             && syncs[key.host]?.ready == true
             && host(key.host)?.online == true
             && host(key.host)?.snapshot?.capabilities?.steers == true
@@ -800,7 +969,8 @@ public final class ThreadStore {
             guard let command = send.command, now().timeIntervalSince(command.at) >= SendCommand.lifetime else { continue }
             change(key, send.id) { $0.error = "Not delivered within 24 hours" }
         }
-        guard pump != nil, connection == .open, delivering[key] == nil, let send = pending[key]?.first(where: { $0.command != nil }),
+        guard pump != nil, connectionState(for: key.host) == .open, delivering[key] == nil,
+            let send = pending[key]?.first(where: { $0.command != nil }),
             let command = send.command, send.error == nil, !unsaved.contains(command.id), host(key.host)?.online == true,
             syncs[key.host]?.ready == true
         else { return Task {} }
@@ -924,7 +1094,7 @@ public final class ThreadStore {
     /// `HostState.hasCurrentSnapshot`: what a pending request's buttons need
     /// before an answer can reach the computer that asked.
     public func hasCurrentSnapshot(_ id: String) -> Bool {
-        guard connection == .open, let host = host(id) else { return false }
+        guard connectionState(for: id) == .open, let host = host(id) else { return false }
         return host.online && host.error == nil && host.syncGeneration > 0 && host.snapshot != nil && syncs[id]?.ready == true
     }
 
@@ -953,6 +1123,7 @@ public final class ThreadStore {
     /// that served them before, and its threads load as they did before
     /// the cache.
     private func turnCache(_ id: String) -> TurnCache? {
+        guard !pendingCacheClears.contains(id) else { return nil }
         let capabilities = host(id)?.snapshot?.capabilities
         guard let cacheDirectory, capabilities?.sync == true, capabilities?.turns == true, UUID(uuidString: id) != nil
         else {
@@ -961,6 +1132,7 @@ public final class ThreadStore {
         }
         if let cache = turnCaches[id] { return cache }
         do {
+            cacheGenerations[id, default: 0] += 1
             let cache = try TurnCache(
                 file: cacheDirectory.appendingPathComponent("\(id).sqlite"), host: id, relay: relay, constrained: linkConstrained)
             turnCaches[id] = cache

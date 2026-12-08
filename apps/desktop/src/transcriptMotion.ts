@@ -203,6 +203,15 @@ export function transcriptMotion(
     const reflowing =
       reset || width !== viewport.clientWidth || contentWidth !== content.clientWidth;
     const style = getComputedStyle(viewport);
+    if (first || width !== viewport.clientWidth) {
+      const innerWidth = Math.max(
+        0,
+        viewport.clientWidth -
+          (parseFloat(style.paddingLeft) || 0) -
+          (parseFloat(style.paddingRight) || 0),
+      );
+      if (innerWidth > 0) viewport.style.setProperty?.('--transcript-width', `${innerWidth}px`);
+    }
     const padding = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
     const contentHeight = contentBounds.height;
     extent = Math.max(

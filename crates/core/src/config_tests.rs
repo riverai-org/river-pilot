@@ -422,12 +422,12 @@ fn full_width_chat_tables_live_apart_from_chat_typography() {
     let setting = dir.path().join("chat-tables.toml");
     fs_err::write(&path, "defaultModel = \"gpt-5.5\"\n").unwrap();
     fs_err::write(&typography, "fontSize = 16.0\n").unwrap();
-    assert!(!load(&path).unwrap().chat_tables.full_width);
-
-    let config = patch_file(&path, json!({"chatTables": {"fullWidth": true}})).unwrap();
-    assert!(config.chat_tables.full_width);
-    assert_eq!(json!(config)["chatTables"]["fullWidth"], true);
     assert!(load(&path).unwrap().chat_tables.full_width);
+
+    let config = patch_file(&path, json!({"chatTables": {"fullWidth": false}})).unwrap();
+    assert!(!config.chat_tables.full_width);
+    assert_eq!(json!(config)["chatTables"]["fullWidth"], false);
+    assert!(!load(&path).unwrap().chat_tables.full_width);
     // Builds that reject unknown keys in `config.toml` and `chat.toml` still
     // read both unchanged after a rollback.
     assert_eq!(
@@ -441,12 +441,12 @@ fn full_width_chat_tables_live_apart_from_chat_typography() {
     assert_eq!(config.chat.font_size, 16.0);
     assert_eq!(
         fs_err::read_to_string(&setting).unwrap(),
-        "fullWidth = true\n"
+        "fullWidth = false\n"
     );
 
     for patch in [json!({"fullWidth": "yes"}), json!({"fontSize": 18})] {
         assert!(patch_file(&path, json!({"chatTables": patch})).is_err());
-        assert!(load(&path).unwrap().chat_tables.full_width);
+        assert!(!load(&path).unwrap().chat_tables.full_width);
     }
     fs_err::write(&setting, "fullWidth = 1\n").unwrap();
     let error = format!("{:#}", load(&path).unwrap_err());

@@ -4,7 +4,10 @@
 //! served by the daemon's own session loop. Either way the link is
 //! symmetric: both ends call each other, each applies the other's events
 //! to its replicas, and each syncs the other's threads when the link
-//! opens.
+//! opens. Over a link this daemon dialed to a peer that runs
+//! `link::wire::PEER_TAIL` (`tails`), the copies of the peer's threads
+//! follow the peer's change log (`crate::sync::replica`) instead of its
+//! snapshots and broadcast, woken by its `PEER_HEAD` notices.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -218,6 +221,11 @@ pub struct Peer {
     /// When the peer was listed under its host. Its hello may have waited
     /// in `Peers::admit`, so its link's silence counts from here.
     listed: Mutex<tokio::time::Instant>,
+    /// Over a link that tails the peer's log (`tails`): a `PEER_HEAD`
+    /// notice came that no pass has read since.
+    tail_dirty: std::sync::atomic::AtomicBool,
+    /// A task runs the passes notices ask for (`refresh`).
+    tail_running: std::sync::atomic::AtomicBool,
 }
 
 /// Events held for a catch-up to apply after it. A streaming item carries
@@ -388,6 +396,12 @@ impl Held {
         std::mem::take(&mut self.dropped)
     }
 
+    /// A pass over a caught-up peer's log begins: what arrives from now on
+    /// is held for it, and nothing held before is dropped.
+    pub fn hold(&mut self) {
+        self.running = true;
+    }
+
     /// Whether a catch-up runs and holds what arrives.
     pub fn running(&self) -> bool {
         self.running
@@ -449,6 +463,8 @@ impl Peer {
             retry: Mutex::new(Backoff::default()),
             fetching: Mutex::new(std::collections::HashSet::new()),
             listed: Mutex::new(tokio::time::Instant::now()),
+            tail_dirty: std::sync::atomic::AtomicBool::new(false),
+            tail_running: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -489,6 +505,36 @@ impl Peer {
                 cu
             };
             deferred.insert(id, kept);
+        }
+    }
+
+    /// Defers the item catch-ups of `entries` to their next read
+    /// (`replica::complete_before_read`), merged with a catch-up already
+    /// deferred: the earlier cursor stays, with every item either names.
+    pub(crate) fn defer(&self, entries: Vec<(String, replica::CatchUp)>) {
+        let mut deferred = self.deferred_cursors.lock();
+        for (id, cu) in entries {
+            // A thread deferred again keeps the cursor it had: its copy has
+            // been incomplete since, so a cursor read now would be whole.
+            match deferred.get_mut(&id) {
+                Some(held) if !held.full() && !cu.full() => {
+                    held.after_seq = held.after_seq.min(cu.after_seq);
+                    for item in cu.refresh {
+                        if !held.refresh.contains(&item) {
+                            held.refresh.push(item);
+                        }
+                    }
+                    for item in cu.confirm {
+                        if !held.confirm.contains(&item) {
+                            held.confirm.push(item);
+                        }
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    deferred.insert(id, cu);
+                }
+            }
         }
     }
 
@@ -1385,9 +1431,10 @@ pub fn dial_all(
 
 /// How a host in `hosts.toml` is reached: `ssh` (or `RIVER_PILOT_SSH`) to its
 /// name running `remote`, the bridge to its daemon's socket
-/// (`crate::ssh::bridge`), with `iroh_proxy` attached when `iroh-hosts.toml`
-/// names a `[[dial]]` route for it (and this daemon is not shared), or its
-/// own command.
+/// (`crate::ssh::bridge`), with `iroh_proxy` attached and a native
+/// `river-pilot/link/1` dial tried first when `iroh-hosts.toml` names a
+/// `[[dial]]` route for it (and this daemon is not shared), or its own
+/// command.
 fn transport(core: &Core, host: &crate::config::Host, remote: &str) -> link::Transport {
     if host.command.is_empty() {
         let iroh_proxy =
@@ -1432,6 +1479,9 @@ fn transport(core: &Core, host: &crate::config::Host, remote: &str) -> link::Tra
             destination: host.name.clone(),
             link: remote.to_owned(),
             attach: remote.to_owned(),
+            // A routed host is linked natively over `river-pilot/link/1`
+            // first, through `iroh_proxy` when it serves none.
+            native: iroh_proxy.is_some(),
             iroh_proxy,
         }
     } else {
@@ -1445,6 +1495,15 @@ fn transport(core: &Core, host: &crate::config::Host, remote: &str) -> link::Tra
 /// shown, every other dialed host that none of its threads is.
 pub fn selection_changed(core: &Core, thread: Option<&str>) {
     let owner = thread.and_then(|id| core.state.store.lock().replicas.lock().get(id).cloned());
+    // A tailing owner sent none of the thread's items while it was not
+    // shown: its next read brings them, even before a notice says so.
+    if let (Some(id), Some(owner)) = (thread, owner.as_deref())
+        && let Some(peer) = core.state.peers.get(owner)
+        && tails(core, &peer)
+        && let Err(error) = defer_items(core, &peer, &[id.to_owned()])
+    {
+        debug!(thread = %id, error = %format!("{error:#}"), "deferring a shown thread's items");
+    }
     for peer in core.state.peers.all() {
         let Some(client) = core.state.peers.client(&peer.name) else {
             continue;
@@ -1730,6 +1789,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::COMMAND_SET_TITLE,
     link::COMMAND_SET_PLACEMENT,
     link::PULL,
+    link::wire::PEER_TAIL,
     link::wire::THREAD_HANDOFF,
     link::wire::THREAD_FLAGS,
     link::HOST_RUN,
@@ -2709,6 +2769,10 @@ pub fn receive(core: &Core, host: &str, event: &str, payload: &Value) -> Result<
             spawn_sync(core, host);
             Ok(())
         }
+        PEER_HEAD => {
+            notice(core, host);
+            Ok(())
+        }
         // Its sign-in changed: it may need signing in again, and what it
         // serves may have changed with it.
         "river-pilot-sign-in" => {
@@ -2750,7 +2814,9 @@ fn resolve_live_event(core: &Core, host: &str, event: &str, payload: Value) -> V
     let fetching = payload["threadId"]
         .as_str()
         .is_some_and(|thread| peer.fetching.lock().contains(thread));
-    if fetching || (!peer.synced() && held.running()) {
+    // A catch-up holds what arrives while it runs, and so does a pass over a
+    // caught-up peer's log (`Held::hold`).
+    if fetching || held.running() {
         held.push(event, &payload);
         return Vec::new();
     }
@@ -3229,7 +3295,11 @@ fn start_sync(core: &Core, peer: Arc<Peer>) {
             peer: &peer,
             _syncing: one_at_a_time,
         };
-        match sync(&core, &peer, generation).await {
+        let caught_up = match tails(&core, &peer) {
+            true => tail_sync(&core, &peer, generation).await,
+            false => sync(&core, &peer, generation).await,
+        };
+        match caught_up {
             Ok(()) => crate::peer_rows::pull(&core, &peer),
             Err(error) => {
                 warn!(host = %peer.host, error = %format!("{error:#}"), "syncing a peer's threads; trying again from a fresh snapshot");
@@ -3810,6 +3880,846 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
     info!(%host, threads, items, ms = started.elapsed().as_millis(), "peer synced");
     if let Some(woke) = peer.session.woke() {
         info!(%host, ms = woke.as_millis(), "woke→synced");
+    }
+    Ok(())
+}
+
+/// The notice a daemon sends a hub that tails its log (`link::wire::PEER_TAIL`)
+/// whenever the rows the hub follows change: `{generation, head}`, as
+/// `sync::Announcer` reads them.
+pub const PEER_HEAD: &str = "river-pilot-peer-head";
+
+/// The bytes a hub asks for in one reply of `sync::replica`.
+const TAIL_PAGE: usize = 60 * 1024;
+/// The most calls one pass makes before it stops; the next notice goes on.
+const TAIL_CALLS: usize = 4096;
+/// The most copies written by something other than the owner's log that a
+/// catch-up asks for again by id; past it, it takes every thread again.
+const TAIL_REFRESH: usize = 256;
+
+/// Whether this daemon keeps its copies of `peer`'s threads current from
+/// the peer's log (`link::wire::PEER_TAIL`): both run it, this daemon
+/// dialed the link, so the peer filters what it broadcasts here, and
+/// neither end is a shared daemon, whose links keep the snapshots.
+pub fn tails(core: &Core, peer: &Peer) -> bool {
+    peer.runs(link::wire::PEER_TAIL)
+        && peer.session.silent_for().is_none()
+        && !peer.is_shared()
+        && !core.state.peers.is_shared()
+}
+
+/// `host` said its log moved (`PEER_HEAD`): once its threads are caught
+/// up, a pass reads what changed. Notices that come while one runs make
+/// one more.
+pub fn notice(core: &Core, host: &str) {
+    let Some(peer) = core.state.peers.get(host) else {
+        return;
+    };
+    if !tails(core, &peer) {
+        return;
+    }
+    peer.tail_dirty
+        .store(true, std::sync::atomic::Ordering::Release);
+    refresh(core, &peer);
+}
+
+/// Runs the passes `notice` asked for, one task per peer at a time, while
+/// the peer's threads are caught up; a catch-up under way reads them.
+fn refresh(core: &Core, peer: &Arc<Peer>) {
+    use std::sync::atomic::Ordering;
+    if !peer.synced() || peer.tail_running.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (core, peer) = (core.clone(), peer.clone());
+    core.runtime().clone().spawn(async move {
+        loop {
+            while peer.tail_dirty.swap(false, Ordering::AcqRel) {
+                let _one_at_a_time = peer.syncing.lock().await;
+                if !listed(&core, &peer) || !peer.synced() {
+                    break;
+                }
+                // Events that arrive while the pass reads wait for it: one the
+                // owner sent before it read, held up behind the reply, says
+                // nothing the pass did not write, and must not undo it.
+                peer.held.lock().hold();
+                match tail_pass(&core, &peer, false).await {
+                    Ok(tailed) => {
+                        let released = {
+                            let (core, peer, fence) = (core.clone(), peer.clone(), tailed.fence);
+                            tokio::task::spawn_blocking(move || release_held(&core, &peer, fence))
+                                .await
+                        };
+                        if let Err(error) = released {
+                            warn!(host = %peer.host, error = %format!("{error:#}"), "applying the events a log pass held");
+                        }
+                        crate::peer_rows::pull(&core, &peer);
+                    }
+                    // Pages it wrote before it failed may have settled what a held
+                    // event would undo, with no fence for them: the held events
+                    // go, and a catch-up from the cursor, after the backoff
+                    // failures earn, reads what they said.
+                    Err(error) => {
+                        warn!(host = %peer.host, error = %format!("{error:#}"), "reading a peer's log changes; catching up again");
+                        {
+                            let mut held = peer.held.lock();
+                            held.clear();
+                            peer.synced.store(false, Ordering::Relaxed);
+                        }
+                        retry_sync(&core, &peer);
+                        break;
+                    }
+                }
+            }
+            peer.tail_running.store(false, Ordering::Release);
+            // A notice that came after the last pass checked, while this
+            // task still ran, found it running and left the pass to it.
+            if !peer.tail_dirty.load(Ordering::Acquire)
+                || !peer.synced()
+                || peer.tail_running.swap(true, Ordering::AcqRel)
+            {
+                return;
+            }
+        }
+    });
+}
+
+/// Ends what a steady-state pass held: the event fence moves up to what the
+/// pass read (`fence`), and the events held meanwhile are applied unless
+/// the pass already wrote what they say, all under the held lock, so no
+/// event slips between the two.
+pub(crate) fn release_held(core: &Core, peer: &Arc<Peer>, fence: u64) {
+    use std::sync::atomic::Ordering;
+    let mut held = peer.held.lock();
+    if !held.running() {
+        return;
+    }
+    let fence = peer
+        .snapshot_emit_seq
+        .fetch_max(fence, Ordering::AcqRel)
+        .max(fence);
+    let thread_fences = peer.thread_item_fences.lock().clone();
+    let events: Vec<(String, Value)> = held
+        .drain()
+        .flat_map(|(event, payload)| {
+            filter_fenced_events(
+                &event,
+                payload,
+                (fence > 0).then_some(fence),
+                &thread_fences,
+                true,
+            )
+            .into_iter()
+            .map(|effective| (event.clone(), effective))
+            .collect::<Vec<_>>()
+        })
+        .collect();
+    for (event, result) in replica::apply_all(core, &peer.host, events) {
+        if let Err(error) = result {
+            warn!(host = %peer.host, event, error = %format!("{error:#}"), "applying an event a log pass held");
+        }
+    }
+    held.clear();
+}
+
+/// What one pass over a peer's log changes brought.
+#[derive(Default)]
+pub(crate) struct Tailed {
+    /// Calls made, and the bytes of their replies.
+    pub(crate) calls: usize,
+    pub(crate) bytes: usize,
+    /// Threads whose rows were written, and whose items were deferred.
+    pub(crate) threads: usize,
+    pub(crate) deferred: usize,
+    /// Whether the pass took every thread from the start.
+    pub(crate) booted: bool,
+    /// The peer's `emitSeq` before its last read: every event it sent up
+    /// to it says nothing the pass did not write.
+    pub(crate) fence: u64,
+}
+
+/// Brings this daemon's copies of `peer`'s threads up to the peer's log
+/// head from the cursor this store keeps (`peer_cursors`), or from every
+/// thread when it keeps none the peer still serves. `full` asks for the
+/// whole of the small tables, the needs and the repository URLs: the
+/// first pass after the link comes up.
+pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Result<Tailed> {
+    let host = peer.host.clone();
+    let mut tailed = Tailed::default();
+    let mut full = full;
+    loop {
+        let (cursor, unconfirmed) = {
+            let store = core.state.store.lock();
+            (store.peer_cursor(&host)?, store.unconfirmed(&host)?)
+        };
+        // Copies something other than the owner's log wrote (an event, a
+        // build before this one) are read again at link-up: by id, or, when
+        // there are too many to name, with every thread.
+        let (cursor, refresh) = match (full, unconfirmed.len() > TAIL_REFRESH) {
+            (false, _) => (cursor, Vec::new()),
+            (true, false) => (cursor, unconfirmed),
+            (true, true) => (None, Vec::new()),
+        };
+        let Some((generation, after)) = cursor else {
+            boot(core, peer, &mut tailed).await?;
+            full = false;
+            continue;
+        };
+        let reply = tail_call(
+            peer,
+            &mut tailed,
+            json!({
+                "replica": true,
+                "generation": generation,
+                "after": after,
+                "full": full,
+                "refresh": refresh,
+                "limitBytes": TAIL_PAGE,
+            }),
+        )
+        .await?;
+        if reply["rebase"] == true {
+            info!(%host, "the peer no longer serves this cursor; taking its threads again");
+            core.state
+                .store
+                .lock()
+                .conn
+                .execute("DELETE FROM peer_cursors WHERE host=?1", [&host])?;
+            continue;
+        }
+        full = false;
+        let through = reply["through"]
+            .as_i64()
+            .context("a replica reply names no cursor")?;
+        let generation = reply["generation"]
+            .as_str()
+            .context("a replica reply names no generation")?
+            .to_owned();
+        apply_tail(core, &host, reply.clone(), &mut tailed).await?;
+        save_cursor(core, &host, &generation, through)?;
+        if reply["more"] != true {
+            return Ok(tailed);
+        }
+    }
+}
+
+async fn tail_call(peer: &Peer, tailed: &mut Tailed, args: Value) -> Result<Value> {
+    tailed.calls += 1;
+    if tailed.calls > TAIL_CALLS {
+        bail!(
+            "a pass over {}'s log made {TAIL_CALLS} calls and stopped",
+            peer.name
+        );
+    }
+    let reply = peer
+        .call(Request::Pull {
+            call: "sync".to_owned(),
+            args,
+            bulk: true,
+        })
+        .await?;
+    tailed.bytes += json_bytes(&reply);
+    if let Some(fence) = reply["emitSeq"].as_u64() {
+        tailed.fence = tailed.fence.max(fence);
+    }
+    Ok(reply)
+}
+
+fn save_cursor(core: &Core, host: &str, generation: &str, through: i64) -> Result<()> {
+    core.state.store.lock().conn.execute(
+        "INSERT INTO peer_cursors(host,generation,seq) VALUES(?1,?2,?3)
+            ON CONFLICT(host) DO UPDATE SET generation=excluded.generation, seq=excluded.seq",
+        rusqlite::params![host, generation, through],
+    )?;
+    Ok(())
+}
+
+/// Takes every thread of `peer` again, page by page, then drops the copies
+/// held from before that the pages no longer list, and keeps the log head
+/// the first page was read at as the cursor.
+async fn boot(core: &Core, peer: &Arc<Peer>, tailed: &mut Tailed) -> Result<()> {
+    let host = peer.host.clone();
+    tailed.booted = true;
+    let before: HashSet<String> = core
+        .state
+        .store
+        .lock()
+        .replicas_of(&host)?
+        .into_iter()
+        .map(|thread| thread.id)
+        .collect();
+    let (mut next, mut through, mut generation) = (String::new(), None::<i64>, String::new());
+    let mut listed = HashSet::new();
+    loop {
+        let reply = tail_call(
+            peer,
+            tailed,
+            json!({
+                "replica": true,
+                "boot": next,
+                "through": through,
+                "generation": generation,
+                "limitBytes": TAIL_PAGE,
+            }),
+        )
+        .await?;
+        if reply["rebase"] == true {
+            bail!(
+                "{} started another store while its threads were taken",
+                peer.name
+            );
+        }
+        through = reply["through"].as_i64();
+        generation = reply["generation"].as_str().unwrap_or_default().to_owned();
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            if entry["tbl"] == "thread"
+                && entry["row"]["thread"].is_object()
+                && let Some(id) = entry["key"].as_str()
+            {
+                listed.insert(id.to_owned());
+            }
+        }
+        let last = reply["next"].as_str().map(str::to_owned);
+        apply_tail(core, &host, reply, tailed).await?;
+        match last {
+            Some(last) => next = last,
+            None => break,
+        }
+    }
+    let gone: Vec<String> = {
+        let mut store = core.state.store.lock();
+        let keep: Vec<String> = store
+            .replicas_of(&host)?
+            .into_iter()
+            .map(|thread| thread.id)
+            .filter(|id| !before.contains(id) || listed.contains(id))
+            .collect();
+        store.replica_retain(&host, &keep)?
+    };
+    for id in gone {
+        core.emit_from(
+            &host,
+            "river-pilot-event",
+            json!({"kind": "threadDeleted", "threadId": id}),
+        )?;
+    }
+    let through = through.context("a boot page names no log head")?;
+    save_cursor(core, &host, &generation, through)
+}
+
+/// Writes one `sync::replica` reply into this daemon's copies of `host`'s
+/// threads, as the runtime events that would have said the same, so each
+/// write is shown to the windows as a live event is.
+async fn apply_tail(core: &Core, host: &str, reply: Value, tailed: &mut Tailed) -> Result<()> {
+    let (core, host) = (core.clone(), host.to_owned());
+    let (threads, deferred) =
+        tokio::task::spawn_blocking(move || apply_tail_blocking(&core, &host, &reply))
+            .await
+            .context("joining a peer log apply")??;
+    tailed.threads += threads;
+    tailed.deferred += deferred;
+    Ok(())
+}
+
+fn apply_tail_blocking(core: &Core, host: &str, reply: &Value) -> Result<(usize, usize)> {
+    let entries: &[Value] = reply["entries"].as_array().map_or(&[], Vec::as_slice);
+    let of = |table: &'static str| {
+        entries
+            .iter()
+            .filter(move |entry| entry["tbl"] == table)
+            .filter_map(|entry| Some((entry["key"].as_str()?, &entry["row"])))
+    };
+    // Which threads here are copies of `host`'s, read once.
+    let replicas: HashSet<String> = {
+        let store = core.state.store.lock();
+        let owners = store.replicas.lock();
+        owners
+            .iter()
+            .filter(|(_, owner)| *owner == host)
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    let mut payloads = Vec::new();
+    let mut written = Vec::new();
+    let mut items: Vec<(String, Vec<Value>, bool)> = Vec::new();
+    for (id, row) in of("thread") {
+        // A row withheld (a thread whose flags this daemon cannot keep) is gone.
+        if row.is_null() || row["gone"] == true {
+            if replicas.contains(id) {
+                payloads.push(json!({"kind": "threadDeleted", "threadId": id}));
+            }
+            continue;
+        }
+        if row["thread"].is_object() {
+            let mut payload = json!({"kind": "thread", "threadId": id, "thread": row["thread"]});
+            // A later row never loses to an older copy (`emitSeq` makes the
+            // write compare revisions), but a boot's rows, from a store whose
+            // revisions may start again, and the rows asked for again over
+            // copies something else wrote, are the owner's whole truth.
+            if reply["boot"] != true && row["refreshed"] != true {
+                payload["emitSeq"] = json!(0);
+            }
+            payloads.push(payload);
+            written.push(id.to_owned());
+        }
+        // Every row carries its thread's open items, so a thread a hub could
+        // not hold before (its flags) comes with its questions and approvals.
+        if let Some(open) = row["openItems"].as_array() {
+            for item in open {
+                payloads.push(json!({"kind": "item", "threadId": id, "item": item}));
+            }
+            items.push((id.to_owned(), open.clone(), row["items"] == true));
+        }
+    }
+    // Each queue is its `queue` entry and the `queued` entries of its
+    // thread after it; a message withheld (its sender's flags) is left out.
+    let mut queues: Vec<(String, Vec<Value>)> = Vec::new();
+    for entry in entries {
+        let (Some(id), row) = (entry["thread"].as_str(), &entry["row"]) else {
+            continue;
+        };
+        match entry["tbl"].as_str() {
+            Some("queue") if !row.is_null() => queues.push((id.to_owned(), Vec::new())),
+            Some("queued") if row.is_object() => {
+                if let Some((_, queued)) = queues.last_mut().filter(|(queue, _)| queue == id) {
+                    let mut message = row.clone();
+                    if let Some(fields) = message.as_object_mut() {
+                        fields.remove("flags");
+                    }
+                    queued.push(message);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut named_queues: HashSet<String> = HashSet::new();
+    for (id, queued) in queues {
+        payloads.push(json!({"kind": "queue", "threadId": id, "queued": queued}));
+        named_queues.insert(id);
+    }
+    let mut named_inboxes = HashSet::new();
+    for (id, row) in of("inbox") {
+        if let Some(pending) = row.as_i64() {
+            named_inboxes.insert(id.to_owned());
+            payloads.push(json!({"kind": "inbox", "threadId": id, "pending": pending}));
+        }
+    }
+    // A boot page's threads that it names no queue or inbox of have none.
+    if reply["emptyUnnamed"] == true {
+        let store = core.state.store.lock();
+        for (id, row) in of("thread") {
+            if !replicas.contains(id) || !row["thread"].is_object() {
+                continue;
+            }
+            if !named_queues.contains(id) && !store.queued(Some(id))?.is_empty() {
+                payloads.push(json!({"kind": "queue", "threadId": id, "queued": []}));
+            }
+            let pending: i64 = store.conn.query_row(
+                "SELECT coalesce((SELECT pending FROM replica_inbox WHERE thread_id=?1),0)",
+                [id],
+                |row| row.get(0),
+            )?;
+            if !named_inboxes.contains(id) && pending > 0 {
+                payloads.push(json!({"kind": "inbox", "threadId": id, "pending": 0}));
+            }
+        }
+    }
+    // A whole set names every queue and inbox that is not empty: the copies
+    // of those it leaves out are emptied, read in one query each.
+    if reply["queuedAll"] == true || reply["inboxAll"] == true {
+        let store = core.state.store.lock();
+        if reply["queuedAll"] == true {
+            let queued: HashSet<String> = store
+                .queued(None)?
+                .into_iter()
+                .map(|message| message.thread_id)
+                .collect();
+            for id in queued {
+                if replicas.contains(&id) && !named_queues.contains(&id) {
+                    payloads.push(json!({"kind": "queue", "threadId": id, "queued": []}));
+                }
+            }
+        }
+        if reply["inboxAll"] == true {
+            let pending: Vec<String> = crate::store::rows(
+                &store.conn,
+                "SELECT json_quote(thread_id) FROM replica_inbox WHERE pending>0",
+                [],
+            )?
+            .into_iter()
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect();
+            for id in pending {
+                if replicas.contains(&id) && !named_inboxes.contains(&id) {
+                    payloads.push(json!({"kind": "inbox", "threadId": id, "pending": 0}));
+                }
+            }
+        }
+    }
+    // A thread this daemon owns is never a copy, whatever a peer's log says
+    // of it (as a snapshot keeps the local copy): nothing of it is written.
+    let own: HashSet<String> = {
+        let store = core.state.store.lock();
+        let mut own = HashSet::new();
+        for payload in &payloads {
+            if let Some(id) = payload["threadId"].as_str()
+                && store
+                    .find_thread(id)?
+                    .is_some_and(|thread| store.owns(&thread))
+            {
+                own.insert(id.to_owned());
+            }
+        }
+        own
+    };
+    if !own.is_empty() {
+        warn!(%host, threads = ?own, "a peer's log names threads this daemon owns; keeping the local copies");
+        payloads.retain(|payload| {
+            payload["threadId"]
+                .as_str()
+                .is_none_or(|id| !own.contains(id))
+        });
+        items.retain(|(id, ..)| !own.contains(id));
+        written.retain(|id| !own.contains(id));
+    }
+    // A row that failed to write fails the page, whose cursor is then not
+    // kept: the next pass reads it again.
+    for (result, payload) in replica::apply_runtime(core, host, payloads.clone())
+        .into_iter()
+        .zip(&payloads)
+    {
+        result.with_context(|| {
+            format!(
+                "writing {}'s {} row of thread {}",
+                host, payload["kind"], payload["threadId"]
+            )
+        })?;
+    }
+    let deferred = defer_open(core, host, items)?;
+    // The owner's own rows: a catch-up from a build before this one need
+    // not ask for them again.
+    core.state.store.lock().conn.execute(
+        "DELETE FROM replica_unconfirmed WHERE thread_id IN (SELECT value FROM json_each(?1))",
+        [serde_json::to_string(&written)?],
+    )?;
+    if reply["requests"] == true {
+        let requests: Vec<Value> = of("request")
+            .filter(|(_, row)| row.is_object())
+            .map(|(_, row)| {
+                let mut request = row.clone();
+                if let Some(fields) = request.as_object_mut() {
+                    fields.remove("flags");
+                }
+                request
+            })
+            .collect();
+        let (outstanding, shown) = {
+            let mut store = core.state.store.lock();
+            store.replica_put_requests(host, &requests)?;
+            // Shown with a thread the requests name, else one the reply changed.
+            let thread = requests
+                .iter()
+                .filter_map(|request| request["threadId"].as_str())
+                .chain(written.iter().map(String::as_str))
+                .chain(replicas.iter().map(String::as_str))
+                .find(|id| {
+                    store
+                        .find_thread(id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|thread| thread.host == host && !thread.deleted)
+                })
+                .map(str::to_owned);
+            let shown = match thread {
+                Some(id) => Some((id.clone(), store.queued(Some(&id))?)),
+                None => None,
+            };
+            (store.outstanding_requests()?, shown)
+        };
+        if let Some((id, queued)) = shown {
+            core.emit_from(
+                host,
+                "river-pilot-event",
+                json!({"kind": "queue", "threadId": id, "queued": queued, "outstandingRequests": outstanding}),
+            )?;
+        }
+    }
+    if reply["warps"] == true {
+        let dissolved: Vec<&str> = of("dissolved").map(|(id, _)| id).collect();
+        if !dissolved.is_empty() {
+            replica::apply(core, host, crate::warps::DISSOLVED_WARPS, &json!(dissolved))?;
+        }
+        let warps: Vec<crate::warps::Warp> = serde_json::from_value(Value::Array(
+            of("warp")
+                .filter(|(_, row)| row.is_object())
+                .map(|(_, row)| row.clone())
+                .collect(),
+        ))?;
+        // Only the warps that differ are written: a write is logged as this
+        // host's own, and would send them on to its own hubs, and from
+        // there, around a ring of hosts, back here forever.
+        let merged = {
+            let mut store = core.state.store.lock();
+            let changed: Vec<crate::warps::Warp> = warps
+                .into_iter()
+                .filter(|warp| {
+                    store.warp(&warp.id).ok().is_none_or(|held| {
+                        serde_json::to_value(&held).ok() != serde_json::to_value(warp).ok()
+                    })
+                })
+                .collect();
+            if changed.is_empty() {
+                None
+            } else {
+                store.replica_put_warps(&changed)?;
+                Some(store.warps()?)
+            }
+        };
+        if let Some(merged) = merged {
+            core.emit_from(host, "river-pilot-warps", json!(merged))?;
+        }
+    }
+    if reply["needs"] == true {
+        let needs: Vec<Value> = of("need")
+            .filter(|(_, row)| row.is_object())
+            .map(|(_, row)| row.clone())
+            .collect();
+        receive(core, host, "river-pilot-needs-human", &Value::Array(needs))?;
+        let repos: serde_json::Map<String, Value> = of("repo")
+            .filter(|(_, row)| !row.is_null())
+            .map(|(id, row)| (id.to_owned(), row.clone()))
+            .collect();
+        receive(core, host, "river-pilot-repo-urls", &Value::Object(repos))?;
+    }
+    Ok((written.len(), deferred))
+}
+
+/// For each thread a reply carries the open items of: its copy's open items
+/// become the owner's (`open`). When its items changed, or the copy held
+/// open items the owner has settled, the rest waits for the thread's next
+/// read, which catches up from where its copy was complete.
+fn defer_open(core: &Core, host: &str, items: Vec<(String, Vec<Value>, bool)>) -> Result<usize> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let Some(peer) = core.state.peers.get(host) else {
+        return Ok(0);
+    };
+    let mut deferred = Vec::new();
+    let mut discarded = Vec::new();
+    let selected = core.state.view.lock().selected.clone();
+    {
+        let store = core.state.store.lock();
+        for (id, open, changed) in items {
+            if !store
+                .find_thread(&id)?
+                .is_some_and(|thread| thread.host == host && !thread.deleted)
+            {
+                continue;
+            }
+            let keep: Vec<&str> = open.iter().filter_map(|item| item["id"].as_str()).collect();
+            let stale: Vec<String> = crate::store::rows(
+                &store.conn,
+                &replica::RECONCILE_OPEN_ITEMS_DELETE.replacen(
+                    "DELETE FROM",
+                    "SELECT json_quote(id) FROM",
+                    1,
+                ),
+                rusqlite::params![id, serde_json::to_string(&keep)?],
+            )?
+            .into_iter()
+            .filter_map(|id| id.as_str().map(str::to_owned))
+            .collect();
+            if !changed && stale.is_empty() {
+                continue;
+            }
+            // Read before the stale open items go, so the read refreshes them.
+            let catch_up = store.replica_catch_up(&id)?;
+            store.replica_clear_complete(&id)?;
+            // The shown thread's own events keep its open items current.
+            if !stale.is_empty() && selected.as_deref() != Some(id.as_str()) {
+                discarded.push((id.clone(), stale));
+            }
+            deferred.push((id, catch_up));
+        }
+    }
+    let count = deferred.len();
+    peer.defer(deferred);
+    // Settled on the owner: windows drop them until the read brings them back as they are.
+    let payloads: Vec<Value> = discarded
+        .into_iter()
+        .map(|(id, stale)| json!({"kind": "retry", "threadId": id, "discarded": stale}))
+        .collect();
+    // As a row that failed to write, a removal that failed fails the page.
+    for result in replica::apply_runtime(core, host, payloads) {
+        result.with_context(|| format!("dropping {host}'s settled open items"))?;
+    }
+    Ok(count)
+}
+
+/// Defers the item catch-ups of `threads`, copies of `peer`'s threads, to
+/// their next read.
+fn defer_items(core: &Core, peer: &Peer, threads: &[String]) -> Result<()> {
+    let mut deferred = Vec::new();
+    {
+        let store = core.state.store.lock();
+        for id in threads {
+            if !store
+                .find_thread(id)?
+                .is_some_and(|thread| thread.host == peer.host && !thread.deleted)
+            {
+                continue;
+            }
+            let catch_up = store.replica_catch_up(id)?;
+            store.replica_clear_complete(id)?;
+            deferred.push((id.clone(), catch_up));
+        }
+    }
+    peer.defer(deferred);
+    Ok(())
+}
+
+/// `sync`, for a peer whose log this daemon tails (`tails`): no snapshot,
+/// only the rows that changed since this store's cursor, then the events
+/// that came meanwhile, and the peer counts as caught up.
+pub(crate) async fn tail_sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Result<()> {
+    let host = peer.host.as_str();
+    let started = std::time::Instant::now();
+    let superseded = || {
+        !listed(core, peer)
+            || peer.generation.load(std::sync::atomic::Ordering::Relaxed) != generation
+    };
+    // Every notice from here on is read by this catch-up or after it.
+    peer.tail_dirty
+        .store(false, std::sync::atomic::Ordering::Release);
+    let tailed = tail_pass(core, peer, true).await?;
+    // A running item's text is rewritten in place without a log entry: a
+    // copy that ran while the link was down is read again, whole or not.
+    let running: Vec<String> = {
+        let store = core.state.store.lock();
+        let ids: Vec<String> = store
+            .conn
+            .prepare(replica::UNFINISHED_ITEM_THREADS)?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        ids.into_iter()
+            .filter(|id| {
+                store
+                    .replicas
+                    .lock()
+                    .get(id)
+                    .is_some_and(|owner| owner == host)
+            })
+            .collect()
+    };
+    defer_items(core, peer, &running)?;
+    if superseded() {
+        peer.held.lock().clear();
+        info!(%host, "a newer resync superseded this catch-up");
+        retry_sync(core, peer);
+        return Ok(());
+    }
+    let fence = (tailed.fence > 0).then_some(tailed.fence);
+    // What came while the pass read is applied unless the pass wrote newer:
+    // most of it off the held lock, the last few under it as `synced` flips.
+    const MAX_OFF_LOCK_PASSES: usize = 8;
+    const TAIL_LIMIT: usize = 32;
+    let fenced = move |events: Vec<(String, Value)>| -> Vec<(String, Value)> {
+        events
+            .into_iter()
+            .flat_map(|(event, payload)| {
+                filter_fenced_events(&event, payload, fence, &HashMap::new(), true)
+                    .into_iter()
+                    .map(move |effective| (event.clone(), effective))
+            })
+            .collect()
+    };
+    for _ in 0..MAX_OFF_LOCK_PASSES {
+        let batch: Vec<(String, Value)> = {
+            let mut held = peer.held.lock();
+            if superseded() {
+                held.clear();
+                drop(held);
+                info!(%host, "a newer resync superseded this catch-up");
+                retry_sync(core, peer);
+                return Ok(());
+            }
+            if held.events.len() <= TAIL_LIMIT {
+                break;
+            }
+            held.drain().collect()
+        };
+        let (applying, applied_host) = (core.clone(), host.to_owned());
+        let results = tokio::task::spawn_blocking(move || {
+            replica::apply_all(&applying, &applied_host, fenced(batch))
+        })
+        .await
+        .context("joining held events apply")?;
+        for (event, result) in results {
+            if let Err(error) = result {
+                warn!(%host, event, error = %format!("{error:#}"), "applying an event held during the catch-up");
+            }
+        }
+    }
+    let flipped = {
+        let (core, peer) = (core.clone(), peer.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut held = peer.held.lock();
+            if !listed(&core, &peer)
+                || peer.generation.load(std::sync::atomic::Ordering::Relaxed) != generation
+            {
+                held.clear();
+                return false;
+            }
+            let events = fenced(held.drain().collect());
+            for (event, result) in replica::apply_all(&core, &peer.host, events) {
+                if let Err(error) = result {
+                    warn!(host = %peer.host, event, error = %format!("{error:#}"), "applying an event held during the catch-up");
+                }
+            }
+            held.clear();
+            peer.thread_item_fences.lock().clear();
+            peer.snapshot_open_items
+                .store(true, std::sync::atomic::Ordering::Release);
+            peer.snapshot_emit_seq
+                .store(fence.unwrap_or(0), std::sync::atomic::Ordering::Release);
+            peer.synced
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            peer.retry.lock().reset();
+            true
+        })
+        .await
+        .context("joining the held events of a log catch-up")?
+    };
+    if !flipped {
+        info!(%host, "a newer resync superseded this catch-up");
+        retry_sync(core, peer);
+        return Ok(());
+    }
+    if core.state.store.lock().resend_watches(host)? {
+        outbox_changed(core);
+    }
+    core.state.peers.outbox.notify_one();
+    if tailed.booted {
+        core.emit_from(host, crate::session::RESYNC, Value::Null)?;
+    }
+    core.emit_from(host, "river-pilot-peer-synced", json!({"host": host}))?;
+    emit_hosts(core);
+    crate::linked_sign_in::linked(core, peer);
+    info!(
+        %host,
+        threads = tailed.threads,
+        deferred = tailed.deferred,
+        calls = tailed.calls,
+        bytes = tailed.bytes,
+        booted = tailed.booted,
+        ms = started.elapsed().as_millis(),
+        "peer synced from its log"
+    );
+    if let Some(woke) = peer.session.woke() {
+        info!(%host, ms = woke.as_millis(), "woke→synced");
+    }
+    if peer.tail_dirty.load(std::sync::atomic::Ordering::Acquire) {
+        refresh(core, peer);
     }
     Ok(())
 }

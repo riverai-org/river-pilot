@@ -283,6 +283,7 @@ export function HostsSettings({
   );
   const suggestions = [...new Set([...known, ...unmigratedProfiles.map((p) => p.destination)])];
   const allowedComputers = hosts.irohHosts?.allow ?? [];
+  const linkedComputers = new Set(hosts.irohHosts?.linked ?? []);
   return (
     <>
       {isShared && (
@@ -592,7 +593,10 @@ export function HostsSettings({
       {allowedComputers.length > 0 && (
         <section className="hosts-allowed" aria-label="Allowed computers">
           <h4>Allowed computers</h4>
-          <p className="muted">Computers allowed to reach this machine’s SSH server over Iroh.</p>
+          <p className="muted">
+            Computers allowed to reach this machine’s SSH server over Iroh. Those granted native
+            links may also link to its River Pilot without SSH sign-in.
+          </p>
           <ul className="hosts-allowed-list">
             {allowedComputers.map((entry) => {
               const displayName = cleanLabel(entry.name) || shortEndpoint(entry.endpoint);
@@ -612,6 +616,14 @@ export function HostsSettings({
                         </code>
                         {entry.addedAt && (
                           <span title={entry.addedAt}>Added {day(entry.addedAt)}</span>
+                        )}
+                        {linkedComputers.has(entry.endpoint) && (
+                          <span
+                            data-native-link
+                            title="Links to this machine’s River Pilot without SSH sign-in"
+                          >
+                            Native link
+                          </span>
                         )}
                       </div>
                     </div>

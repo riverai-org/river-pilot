@@ -248,79 +248,225 @@ public struct DirectPairing: Codable, Sendable, Equatable {
 }
 
 public protocol DirectPairingStore: Sendable {
+    func loadAll() throws -> [DirectPairing]
+    func saveAll(_ pairings: [DirectPairing]) throws
     func load() throws -> DirectPairing?
     func save(_ pairing: DirectPairing) throws
     func clear() throws
 }
 
+public extension DirectPairingStore {
+    func load() throws -> DirectPairing? {
+        try loadAll().last
+    }
+
+    func save(_ pairing: DirectPairing) throws {
+        let updated = try loadAll().filter { $0.hostId != pairing.hostId } + [pairing]
+        try saveAll(updated)
+    }
+
+    func clear() throws {
+        try saveAll([])
+    }
+}
+
+/// Persists multiple directly paired River Pilot computers alongside the legacy
+/// single-pairing item so upgrades migrate seamlessly and downgrades that clear
+/// or replace the legacy key reconcile cleanly upon re-upgrade.
 public struct KeychainDirectPairingStore: DirectPairingStore {
-    private let item: KeychainItem
+    private let legacyItem: KeychainItem
+    private let listItem: KeychainItem
+    private let legacySnapshotItem: KeychainItem
 
     public init(service: String = "ai.river.pilot") {
-        item = KeychainItem(service: service, account: "direct-pairing")
+        legacyItem = KeychainItem(service: service, account: "direct-pairing")
+        listItem = KeychainItem(service: service, account: "direct-pairings")
+        legacySnapshotItem = KeychainItem(service: service, account: "direct-pairing-legacy-snapshot")
     }
 
-    public func load() throws -> DirectPairing? {
-        guard let data = try item.read() else { return nil }
-        return try JSONDecoder().decode(DirectPairing.self, from: data)
+    public func loadAll() throws -> [DirectPairing] {
+        try DirectPairingStorage.loadAll(
+            readList: { try listItem.read() },
+            readLegacy: { try legacyItem.read() },
+            readLegacySnapshot: { try legacySnapshotItem.read() },
+            writeAll: { try saveAll($0) })
     }
 
-    public func save(_ pairing: DirectPairing) throws {
-        try item.write(try JSONEncoder().encode(pairing))
+    public func saveAll(_ pairings: [DirectPairing]) throws {
+        try DirectPairingStorage.saveAll(
+            pairings,
+            writeList: { try listItem.write($0) },
+            deleteList: { try listItem.delete() },
+            writeLegacy: { try legacyItem.write($0) },
+            deleteLegacy: { try legacyItem.delete() },
+            writeLegacySnapshot: { try legacySnapshotItem.write($0) },
+            deleteLegacySnapshot: { try legacySnapshotItem.delete() })
+    }
+}
+
+/// Shared upgrade-migration and downgrade-reconciliation logic for pairing storage,
+/// decoupled from Keychain APIs so unit tests can exercise every transition directly.
+public enum DirectPairingStorage {
+    public static func deduplicated(_ pairings: [DirectPairing]) -> [DirectPairing] {
+        var seen: Set<String> = []
+        var result: [DirectPairing] = []
+        for pairing in pairings where seen.insert(pairing.hostId).inserted {
+            result.append(pairing)
+        }
+        return result
     }
 
-    public func clear() throws {
-        try item.delete()
+    public static func loadAll(
+        readList: () throws -> Data?,
+        readLegacy: () throws -> Data?,
+        readLegacySnapshot: () throws -> Data?,
+        writeAll: ([DirectPairing]) throws -> Void
+    ) throws -> [DirectPairing] {
+        if let listData = try readList() {
+            let saved = deduplicated(try JSONDecoder().decode([DirectPairing].self, from: listData))
+            let reconciled = try reconcileLegacyChange(
+                saved: saved,
+                readLegacy: readLegacy,
+                readLegacySnapshot: readLegacySnapshot)
+            if reconciled != saved {
+                try writeAll(reconciled)
+            }
+            return reconciled
+        }
+        guard let legacyData = try readLegacy() else { return [] }
+        return [try JSONDecoder().decode(DirectPairing.self, from: legacyData)]
+    }
+
+    public static func saveAll(
+        _ pairings: [DirectPairing],
+        writeList: (Data) throws -> Void,
+        deleteList: () throws -> Void,
+        writeLegacy: (Data) throws -> Void,
+        deleteLegacy: () throws -> Void,
+        writeLegacySnapshot: (Data) throws -> Void,
+        deleteLegacySnapshot: () throws -> Void
+    ) throws {
+        let unique = deduplicated(pairings)
+        if unique.isEmpty {
+            try deleteList()
+            try deleteLegacy()
+            try deleteLegacySnapshot()
+            return
+        }
+        let encoder = JSONEncoder()
+        let listData = try encoder.encode(unique)
+        let legacyData = try encoder.encode(unique[0])
+        try writeList(listData)
+        try writeLegacy(legacyData)
+        try writeLegacySnapshot(legacyData)
+    }
+
+    private static func reconcileLegacyChange(
+        saved: [DirectPairing],
+        readLegacy: () throws -> Data?,
+        readLegacySnapshot: () throws -> Data?
+    ) throws -> [DirectPairing] {
+        guard let lastWritten = try readLegacySnapshot() else { return saved }
+        let currentRaw = try readLegacy()
+        if currentRaw == lastWritten { return saved }
+        let decoder = JSONDecoder()
+        let previousLegacy = try? decoder.decode(DirectPairing.self, from: lastWritten)
+        let withoutOldLegacy = previousLegacy.map { prev in saved.filter { $0.hostId != prev.hostId } } ?? saved
+        guard let currentRaw else { return withoutOldLegacy }
+        guard let currentLegacy = try? decoder.decode(DirectPairing.self, from: currentRaw) else {
+            return withoutOldLegacy
+        }
+        return withoutOldLegacy.filter { $0.hostId != currentLegacy.hostId } + [currentLegacy]
     }
 }
 
 public final class InMemoryDirectPairingStore: DirectPairingStore, @unchecked Sendable {
     private let lock = NSLock()
-    private var pairing: DirectPairing?
+    private var pairings: [DirectPairing]
 
     public init(_ pairing: DirectPairing? = nil) {
-        self.pairing = pairing
+        self.pairings = pairing.map { [$0] } ?? []
     }
 
-    public func load() throws -> DirectPairing? { lock.withLock { pairing } }
-    public func save(_ pairing: DirectPairing) throws { lock.withLock { self.pairing = pairing } }
-    public func clear() throws { lock.withLock { pairing = nil } }
+    public init(_ pairings: [DirectPairing]) {
+        self.pairings = DirectPairingStorage.deduplicated(pairings)
+    }
+
+    public func loadAll() throws -> [DirectPairing] {
+        lock.withLock { pairings }
+    }
+
+    public func saveAll(_ pairings: [DirectPairing]) throws {
+        lock.withLock { self.pairings = DirectPairingStorage.deduplicated(pairings) }
+    }
 }
 
-/// This phone's Iroh transport key (Ed25519): only lets the daemon tell its
-/// paired phones from strangers before the hello. On its own it opens
-/// nothing; the device key authorizes every connection.
+/// This phone's Iroh transport keys (Ed25519), one per paired daemon endpoint:
+/// only lets each daemon tell its paired phones from strangers before the hello.
+/// On its own it opens nothing; the device key authorizes every connection.
 public protocol TransportKeyStore: Sendable {
     func load() throws -> Data?
     func save(_ secret: Data) throws
     func clear() throws
+    func load(endpointId: String) throws -> Data?
+    func save(_ secret: Data, endpointId: String) throws
+    func clear(endpointId: String) throws
 }
 
-/// The transport key in the data-protection Keychain, readable after the
-/// first unlock, on this device only. It lives as long as the pairing.
+public extension TransportKeyStore {
+    func load(endpointId: String) throws -> Data? { try load() }
+    func save(_ secret: Data, endpointId: String) throws { try save(secret) }
+    func clear(endpointId: String) throws { try clear() }
+}
+
+/// Transport keys in the data-protection Keychain, readable after the first
+/// unlock, on this device only. Each lives as long as its pairing.
 public struct KeychainTransportKeyStore: TransportKeyStore {
-    private let item: KeychainItem
+    private let service: String
+    private let legacyItem: KeychainItem
 
     public init(service: String = "ai.river.pilot") {
-        item = KeychainItem(service: service, account: "iroh-transport-key", dataProtection: true)
+        self.service = service
+        legacyItem = KeychainItem(service: service, account: "iroh-transport-key", dataProtection: true)
     }
 
-    public func load() throws -> Data? { try item.read() }
-    public func save(_ secret: Data) throws { try item.write(secret) }
-    public func clear() throws { try item.delete() }
+    public static func slot(for endpointId: String) -> String {
+        SHA256.hash(data: Data(endpointId.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func item(for endpointId: String) -> KeychainItem {
+        KeychainItem(service: service, account: "iroh-transport-key-\(Self.slot(for: endpointId))", dataProtection: true)
+    }
+
+    public func load() throws -> Data? { try legacyItem.read() }
+    public func save(_ secret: Data) throws { try legacyItem.write(secret) }
+    public func clear() throws { try legacyItem.delete() }
+
+    public func load(endpointId: String) throws -> Data? { try item(for: endpointId).read() }
+    public func save(_ secret: Data, endpointId: String) throws { try item(for: endpointId).write(secret) }
+    public func clear(endpointId: String) throws { try item(for: endpointId).delete() }
 }
 
 public final class InMemoryTransportKeyStore: TransportKeyStore, @unchecked Sendable {
     private let lock = NSLock()
-    private var secret: Data?
+    private var legacySecret: Data?
+    private var secretsByEndpoint: [String: Data] = [:]
 
     public init(_ secret: Data? = nil) {
-        self.secret = secret
+        self.legacySecret = secret
     }
 
-    public func load() throws -> Data? { lock.withLock { secret } }
-    public func save(_ secret: Data) throws { lock.withLock { self.secret = secret } }
-    public func clear() throws { lock.withLock { secret = nil } }
+    public init(byEndpoint: [String: Data]) {
+        self.secretsByEndpoint = byEndpoint
+    }
+
+    public func load() throws -> Data? { lock.withLock { legacySecret } }
+    public func save(_ secret: Data) throws { lock.withLock { self.legacySecret = secret } }
+    public func clear() throws { lock.withLock { legacySecret = nil } }
+
+    public func load(endpointId: String) throws -> Data? { lock.withLock { secretsByEndpoint[endpointId] } }
+    public func save(_ secret: Data, endpointId: String) throws { lock.withLock { secretsByEndpoint[endpointId] = secret } }
+    public func clear(endpointId: String) throws { _ = lock.withLock { secretsByEndpoint.removeValue(forKey: endpointId) } }
 }
 
 /// A River Pilot this phone forgot while it could not tell it: the pairing, and

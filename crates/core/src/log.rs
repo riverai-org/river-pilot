@@ -97,6 +97,10 @@ pub const LOCAL: &[&str] = &[
     // Ids of dissolved warps: a peer learns them from `river-pilot-dissolved-warps`
     // and the snapshot, never from the log.
     "dissolved_warps",
+    // Which of this host's thread events moved to `archive/events`, and how
+    // far each thread's were considered (`crate::events_archive`).
+    "events_archive_segments",
+    "events_archive_threads",
     // Receipts of `kill_request`s this host ran, so a repeat runs no kill.
     "kill_receipts",
     "maintenance",
@@ -295,89 +299,89 @@ pub fn schema(conn: &Connection, host: &str) -> Result<()> {
         conn.execute("DELETE FROM log_applying", [])?;
         return Ok(());
     }
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS log(seq INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, key TEXT NOT NULL, thread_id TEXT, owned INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS log_owned ON log(seq) WHERE owned;
-        CREATE INDEX IF NOT EXISTS log_thread ON log(thread_id, seq);
-        CREATE TABLE IF NOT EXISTS log_threads_latest(key TEXT PRIMARY KEY, seq INTEGER NOT NULL, owned INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS log_threads_latest_seq ON log_threads_latest(seq);
-        CREATE TABLE IF NOT EXISTS log_items_latest(thread_id TEXT PRIMARY KEY, seq INTEGER NOT NULL);
-        CREATE INDEX IF NOT EXISTS log_items_latest_seq ON log_items_latest(seq);
-        CREATE TABLE IF NOT EXISTS log_self(singleton INTEGER PRIMARY KEY CHECK(singleton=1), host TEXT NOT NULL, generation TEXT NOT NULL, schema TEXT NOT NULL DEFAULT '');
-        CREATE TABLE IF NOT EXISTS log_applying(origin TEXT NOT NULL);
-        DELETE FROM log_applying;",
-    )?;
-    for (name, sql) in [
-        (
-            "log_threads_latest_insert",
-            "CREATE TRIGGER log_threads_latest_insert AFTER INSERT ON log
-            WHEN NEW.tbl='threads' BEGIN
-                INSERT INTO log_threads_latest(key, seq, owned) VALUES(NEW.key, NEW.seq, NEW.owned)
-                ON CONFLICT(key) DO UPDATE SET seq=excluded.seq, owned=excluded.owned
-                WHERE excluded.seq >= log_threads_latest.seq;
-            END",
-        ),
-        (
-            "log_items_latest_insert",
-            "CREATE TRIGGER log_items_latest_insert AFTER INSERT ON log
-            WHEN NEW.tbl='items' AND NEW.owned=1 AND NEW.thread_id IS NOT NULL BEGIN
-                INSERT INTO log_items_latest(thread_id, seq) VALUES(NEW.thread_id, NEW.seq)
-                ON CONFLICT(thread_id) DO UPDATE SET seq=excluded.seq
-                WHERE excluded.seq > log_items_latest.seq;
-            END",
-        ),
-        (
-            "log_latest_forget",
-            "CREATE TRIGGER log_latest_forget AFTER UPDATE OF generation ON log_self
-            WHEN OLD.generation IS NOT NEW.generation BEGIN
-                DELETE FROM log_threads_latest;
-                DELETE FROM log_items_latest;
-                INSERT INTO maintenance(task, through, done) VALUES('log_latest_backfill', 0, 1)
-                ON CONFLICT(task) DO UPDATE SET through=0, done=1;
-            END",
-        ),
-    ] {
-        let current: Option<String> = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
-                [name],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if current.as_deref() != Some(sql) {
-            conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}; {sql};"))?;
+    crate::store::atomically_conn(conn, "log_schema", |conn| {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS log(seq INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, key TEXT NOT NULL, thread_id TEXT, owned INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS log_owned ON log(seq) WHERE owned;
+            CREATE INDEX IF NOT EXISTS log_thread ON log(thread_id, seq);
+            CREATE TABLE IF NOT EXISTS log_threads_latest(key TEXT PRIMARY KEY, seq INTEGER NOT NULL, owned INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS log_threads_latest_seq ON log_threads_latest(seq);
+            CREATE TABLE IF NOT EXISTS log_items_latest(thread_id TEXT PRIMARY KEY, seq INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS log_items_latest_seq ON log_items_latest(seq);
+            CREATE TABLE IF NOT EXISTS log_self(singleton INTEGER PRIMARY KEY CHECK(singleton=1), host TEXT NOT NULL, generation TEXT NOT NULL, schema TEXT NOT NULL DEFAULT '');
+            CREATE TABLE IF NOT EXISTS log_applying(origin TEXT NOT NULL);
+            DELETE FROM log_applying;",
+        )?;
+        for (name, sql) in [
+            (
+                "log_threads_latest_insert",
+                "CREATE TRIGGER log_threads_latest_insert AFTER INSERT ON log
+                WHEN NEW.tbl='threads' BEGIN
+                    INSERT INTO log_threads_latest(key, seq, owned) VALUES(NEW.key, NEW.seq, NEW.owned)
+                    ON CONFLICT(key) DO UPDATE SET seq=excluded.seq, owned=excluded.owned
+                    WHERE excluded.seq >= log_threads_latest.seq;
+                END",
+            ),
+            (
+                "log_items_latest_insert",
+                "CREATE TRIGGER log_items_latest_insert AFTER INSERT ON log
+                WHEN NEW.tbl='items' AND NEW.owned=1 AND NEW.thread_id IS NOT NULL BEGIN
+                    INSERT INTO log_items_latest(thread_id, seq) VALUES(NEW.thread_id, NEW.seq)
+                    ON CONFLICT(thread_id) DO UPDATE SET seq=excluded.seq
+                    WHERE excluded.seq > log_items_latest.seq;
+                END",
+            ),
+            (
+                "log_latest_forget",
+                "CREATE TRIGGER log_latest_forget AFTER UPDATE OF generation ON log_self
+                WHEN OLD.generation IS NOT NEW.generation BEGIN
+                    DELETE FROM log_threads_latest;
+                    DELETE FROM log_items_latest;
+                    INSERT INTO maintenance(task, through, done) VALUES('log_latest_backfill', 0, 1)
+                    ON CONFLICT(task) DO UPDATE SET through=0, done=1;
+                END",
+            ),
+        ] {
+            let current: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if current.as_deref() != Some(sql) {
+                conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {name}; {sql};"))?;
+            }
         }
-    }
-    conn.execute(
-        "INSERT INTO log_self(singleton,host,generation) VALUES(1,?1,?2) ON CONFLICT(singleton) DO UPDATE SET host=excluded.host",
-        params![host, uuid::Uuid::new_v4().to_string()],
-    )?;
-    let mut shapes = HashMap::new();
-    for table in TABLES {
-        let mut shape = Shape::read(conn, table.name)?;
-        if shape.local_id && !shape.has_origin {
-            conn.execute_batch(&format!(
-                "ALTER TABLE {name} ADD COLUMN origin TEXT; ALTER TABLE {name} ADD COLUMN origin_key INTEGER;",
-                name = table.name
-            ))?;
-            shape.has_origin = true;
+        conn.execute(
+            "INSERT INTO log_self(singleton,host,generation) VALUES(1,?1,?2) ON CONFLICT(singleton) DO UPDATE SET host=excluded.host",
+            params![host, uuid::Uuid::new_v4().to_string()],
+        )?;
+        let mut shapes = HashMap::new();
+        for table in TABLES {
+            let mut shape = Shape::read(conn, table.name)?;
+            if shape.local_id && !shape.has_origin {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {name} ADD COLUMN origin TEXT; ALTER TABLE {name} ADD COLUMN origin_key INTEGER;",
+                    name = table.name
+                ))?;
+                shape.has_origin = true;
+            }
+            if shape.local_id {
+                conn.execute_batch(&format!(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS {name}_origin ON {name}(origin, origin_key)",
+                    name = table.name
+                ))?;
+            }
+            shapes.insert(table.name, shape);
         }
-        if shape.local_id {
-            conn.execute_batch(&format!(
-                "CREATE UNIQUE INDEX IF NOT EXISTS {name}_origin ON {name}(origin, origin_key)",
-                name = table.name
-            ))?;
+        for table in TABLES {
+            triggers(conn, table, &shapes[table.name])
+                .with_context(|| format!("creating log triggers on {}", table.name))?;
         }
-        shapes.insert(table.name, shape);
-    }
-    let tx = conn.unchecked_transaction()?;
-    for table in TABLES {
-        triggers(&tx, table, &shapes[table.name])
-            .with_context(|| format!("creating log triggers on {}", table.name))?;
-    }
-    tx.execute("UPDATE log_self SET schema=?1", [fingerprint(&tx, host)?])?;
-    tx.commit()?;
-    Ok(())
+        conn.execute("UPDATE log_self SET schema=?1", [fingerprint(conn, host)?])?;
+        Ok(())
+    })
 }
 
 /// What the log's triggers are made from: this module's code, the host,

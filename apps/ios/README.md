@@ -65,12 +65,14 @@ connects, and a thread opened before shows its cached turns.
 TestFlight is the release channel. After the Apple setup below, each dispatch
 of `river-pilot-ios.yml` on `main` builds and uploads to TestFlight.
 
-The app connects straight to your River Pilot over a network you set up: the same Wi-Fi, Tailscale or WireGuard ([docs/phones.md](../../docs/phones.md)).
+The app connects straight to your River Pilot computers over Iroh or a network you set up: the same Wi-Fi, Tailscale or WireGuard ([docs/phones.md](../../docs/phones.md)).
 To pair, open River Pilot's Settings → Connections → Phones on your computer, turn on **Allow
-phones to connect**, choose an address this phone can reach, and choose **Pair
-a phone**. Scan the code with the Camera app and open it in River Pilot, or paste
-the link on the app's first screen. Settings in the app shows the River Pilot it is
-paired with, and offers to pair with another one or to forget this one.
+phones to connect**, and choose **Pair a phone**. Scan the code with the Camera app and open it in
+River Pilot, or paste the link on the app's first screen. You can pair multiple computers at once
+from **Settings → Computers → Add a computer**; every paired computer connects simultaneously,
+while **Threads** follows the sidebar order of the selected computer. **Settings → Computers** lets
+you switch the selected computer or **Forget** any paired computer individually, and
+**Settings → Advanced** shows per-computer connection paths and diagnostics.
 
 What the app trusts and stores: [SECURITY.md](SECURITY.md).
 

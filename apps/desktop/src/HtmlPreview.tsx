@@ -9,6 +9,8 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import { textMatcher, type FindStatus, type TextIndex } from './findInChat';
+import { registerFrameFind } from './frameFind';
 import { onFrameKey } from './frameKeys';
 import { DaemonCapabilities, FileHost, FileThread } from './hooks';
 import { useOwnerSupports } from './HostChip';
@@ -47,7 +49,7 @@ import {
   RollingRateLimiter,
   setValidatedPageState,
 } from './pageState';
-import { onPagePreview } from './pagePreview';
+import { onPagePreview, WORKSPACE_FRAME_INTERACT } from './pagePreview';
 import { submit as submitOutbox } from './outbox';
 import { quotePreviewSelection, type QuoteTarget } from './QuoteSelection';
 import { report } from './report';
@@ -204,6 +206,28 @@ export function HtmlPreview({
   const frame = useRef<HTMLIFrameElement>(null);
   const selection = useRef('');
   const activeSession = useRef<string | null>(null);
+  const findSeq = useRef(0);
+  const regexMatcher = useRef<ReturnType<typeof textMatcher> | null>(null);
+  const activeFind = useRef<
+    | {
+        id: number;
+        mode: 'literal';
+        query: string;
+        matchCase: boolean;
+        cover: number;
+        answered: boolean;
+        onStatus: (status: FindStatus) => void;
+      }
+    | {
+        id: number;
+        mode: 'regex';
+        pattern: RegExp;
+        cover: number;
+        answered: boolean;
+        onStatus: (status: FindStatus) => void;
+      }
+    | null
+  >(null);
   /** Pairs each page message with the trusted gesture in the frame that authorizes it. */
   const [gate] = useState(() => new GestureGate<ParsedPageMessage>());
   /** Per-session write/read flood protection for the host-held page-state channel. */
@@ -481,8 +505,149 @@ export function HtmlPreview({
     return onPagePreview(shown.session, (event) => {
       if (event.kind === 'link') handleLink(event.href, event.external === true);
       else if (event.kind === 'selection') selection.current = event.text;
-      else if (event.kind === 'interact') gestured(event.session, event.at);
+      else if (event.kind === 'interact') {
+        if (frame.current?.closest('.document-pane')) {
+          window.dispatchEvent(new Event(WORKSPACE_FRAME_INTERACT));
+        }
+        gestured(event.session, event.at);
+      } else if (event.kind === 'escape') {
+        if (frame.current && document.activeElement === frame.current) {
+          window.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+          );
+        }
+      } else if (event.kind === 'find') {
+        const current = activeFind.current;
+        if (current && current.id === event.id) {
+          current.answered = true;
+          current.onStatus({
+            count: event.count,
+            current: event.current,
+            more: event.more === true,
+          });
+        }
+      } else if (event.kind === 'find_text') {
+        const current = activeFind.current;
+        if (!current || current.mode !== 'regex' || current.id !== event.id) return;
+        const matcher = (regexMatcher.current ??= textMatcher());
+        const textIndex = {
+          text: event.text,
+          nodes: [],
+          starts: [],
+          lengths: [],
+          data: [],
+          maps: [],
+        } satisfies TextIndex;
+        void matcher.find(current.pattern, [{ key: event.revision, index: textIndex }]).then(
+          (outcome) => {
+            if (activeFind.current !== current) return;
+            if (!outcome) return;
+            if ('error' in outcome) {
+              current.answered = true;
+              if (activeSession.current === shown.session) {
+                frame.current?.contentWindow?.postMessage({ type: 'river-pilot.findClear' }, '*');
+              }
+              current.onStatus(outcome);
+              return;
+            }
+            const first = outcome[0];
+            if (activeSession.current !== shown.session) return;
+            frame.current?.contentWindow?.postMessage(
+              {
+                type: 'river-pilot.findApply',
+                id: current.id,
+                revision: event.revision,
+                offsets: first?.offsets ?? [],
+                more: Boolean(first?.more) || event.truncated === true,
+                cover: current.cover,
+              },
+              '*',
+            );
+          },
+          (error: unknown) => {
+            if (activeFind.current !== current) return;
+            current.answered = true;
+            current.onStatus({ error: 'Find failed' });
+            void report(error);
+          },
+        );
+      }
     });
+  }, [shown]);
+
+  useLayoutEffect(() => {
+    const targetFrame = frame.current;
+    if (!targetFrame || !shown) return;
+    activeFind.current = null;
+    const post = (message: Record<string, unknown>) => {
+      if (activeSession.current !== shown.session || frame.current !== targetFrame) return;
+      targetFrame.contentWindow?.postMessage(message, '*');
+    };
+    const clear = () => {
+      activeFind.current = null;
+      regexMatcher.current?.dispose();
+      regexMatcher.current = null;
+      post({ type: 'river-pilot.findClear' });
+    };
+    const unregister = registerFrameFind(targetFrame, {
+      search(query, options, pattern, { cover }, onStatus) {
+        const id = ++findSeq.current;
+        if (!options.regex) {
+          regexMatcher.current?.dispose();
+          regexMatcher.current = null;
+          const entry = {
+            id,
+            mode: 'literal' as const,
+            query,
+            matchCase: options.matchCase,
+            cover,
+            answered: false,
+            onStatus,
+          };
+          activeFind.current = entry;
+          post({
+            type: 'river-pilot.find',
+            id,
+            query,
+            matchCase: options.matchCase,
+            cover,
+          });
+          return () => {
+            if (activeFind.current === entry) activeFind.current = null;
+          };
+        }
+        const entry = {
+          id,
+          mode: 'regex' as const,
+          pattern,
+          cover,
+          answered: false,
+          onStatus,
+        };
+        activeFind.current = entry;
+        post({ type: 'river-pilot.findRead', id, cover });
+        return () => {
+          if (activeFind.current === entry) {
+            activeFind.current = null;
+            regexMatcher.current?.dispose();
+            regexMatcher.current = null;
+          }
+        };
+      },
+      step(delta, { cover }) {
+        const current = activeFind.current;
+        if (!current) return;
+        current.cover = cover;
+        post({ type: 'river-pilot.findStep', id: current.id, delta, cover });
+      },
+      clear,
+    });
+    return () => {
+      unregister();
+      activeFind.current = null;
+      regexMatcher.current?.dispose();
+      regexMatcher.current = null;
+    };
   }, [shown]);
 
   const pressed = useEffectEvent((event: KeyboardEvent, targetFrame: HTMLIFrameElement) =>
@@ -577,10 +742,34 @@ export function HtmlPreview({
   }, [shown, pageStateAllowed]);
 
   const handleFrameLoad = () => {
-    if (!pageStateAllowed) return;
     const targetFrame = frame.current;
     if (!targetFrame || !targetFrame.isConnected || !shown) return;
     if (activeSession.current !== shown.session) return;
+    const pendingFind = activeFind.current;
+    if (pendingFind && !pendingFind.answered) {
+      if (pendingFind.mode === 'literal') {
+        targetFrame.contentWindow?.postMessage(
+          {
+            type: 'river-pilot.find',
+            id: pendingFind.id,
+            query: pendingFind.query,
+            matchCase: pendingFind.matchCase,
+            cover: pendingFind.cover,
+          },
+          '*',
+        );
+      } else {
+        targetFrame.contentWindow?.postMessage(
+          {
+            type: 'river-pilot.findRead',
+            id: pendingFind.id,
+            cover: pendingFind.cover,
+          },
+          '*',
+        );
+      }
+    }
+    if (!pageStateAllowed) return;
     if (!stateThreadId || !shown.nonEmptyHtml) return;
     reconcilePageState(
       { threadId: stateThreadId, host: shown.host, path: shown.statePath },

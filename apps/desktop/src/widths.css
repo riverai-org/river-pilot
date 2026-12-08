@@ -140,11 +140,20 @@
 .app[data-pane='takeover']
   .workspace-panel
   > :is(.document-body, .status-board):not(.html-file-preview, .brief-list)
+  > *,
+.app[data-pane='takeover']
+  .workspace-panel
+  :is(.plan-preview, .file-preview:not(.html-file-preview), .reader-preview)
   > * {
   width: 100%;
   max-width: var(--page-width);
   margin-right: auto;
   margin-left: auto;
+}
+.app[data-pane='takeover']
+  .workspace-panel
+  :is(.plan-preview, .file-preview:not(.html-file-preview), .reader-preview) {
+  --doc-col: var(--page-width);
 }
 /* The chat is one layer, so nothing of it (its composer) rises over the pane in its place. */
 .app[data-pane='takeover'] > .conversation {

@@ -169,6 +169,13 @@ pub trait ExtensionModule: Send + Sync + 'static {
         None
     }
 
+    /// Config folders of other distributions, named as under the platform
+    /// config directory, whose `skills` and `AGENTS.md` this build reads after
+    /// its own ([`crate::user_context`]).
+    fn shared_config_folders(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+
     /// Non-sensitive UI metadata exposed to desktop clients.
     fn ui_info(&self) -> ModuleUiInfo {
         ModuleUiInfo {
@@ -454,6 +461,13 @@ pub fn ui_metadata() -> ExtensionMetadata {
 
 fn registered_modules() -> Vec<Arc<dyn ExtensionModule>> {
     registry().read().modules.clone()
+}
+
+pub(crate) fn shared_config_folders() -> Vec<&'static str> {
+    registered_modules()
+        .into_iter()
+        .flat_map(|module| module.shared_config_folders())
+        .collect()
 }
 
 pub(crate) fn on_before_store_open(root: &Path) -> Result<()> {

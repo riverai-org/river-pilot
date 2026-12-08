@@ -44,7 +44,7 @@ impl Events for Recorder {
     }
 }
 
-fn cpu_seconds() -> Result<f64> {
+pub(crate) fn cpu_seconds() -> Result<f64> {
     let output = std::process::Command::new("ps")
         .args(["-o", "time=", "-p", &std::process::id().to_string()])
         .output()?;

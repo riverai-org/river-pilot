@@ -40,6 +40,48 @@ fn request() -> Request {
     }
 }
 
+#[test]
+fn function_call_preserves_argument_insertion_order() {
+    use crate::item::{FunctionCall, FunctionCallOutput, FunctionCallOutputTag, FunctionCallTag};
+    let raw_args =
+        r#"{"path":"src/main.rs","old_string":"foo","new_string":"bar","replace_all":false}"#;
+    let items = vec![
+        Item::user_text("edit the file"),
+        Item::FunctionCall(FunctionCall {
+            kind: FunctionCallTag::FunctionCall,
+            native_step: None,
+            call_id: "call_1".into(),
+            name: "edit_file".into(),
+            arguments: raw_args.into(),
+            id: Some("call_1".into()),
+        }),
+        Item::FunctionCallOutput(FunctionCallOutput {
+            kind: FunctionCallOutputTag::FunctionCallOutput,
+            is_error: false,
+            call_id: "call_1".into(),
+            output: "ok".into(),
+            capture: None,
+            exit_code: None,
+        }),
+    ];
+    let steps = input(&items).expect("build Gemini input");
+    let fn_call = steps
+        .iter()
+        .find(|step| step["type"] == "function_call")
+        .expect("function_call step");
+    let args = &fn_call["arguments"];
+    let keys: Vec<&str> = args
+        .as_object()
+        .expect("function_call arguments object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["path", "old_string", "new_string", "replace_all"]
+    );
+}
+
 fn events(tool_calls: bool) -> Vec<Value> {
     let mut events = vec![
         json!({"event_type":"interaction.created","interaction":{"id":"interaction_1","status":"in_progress"}}),
@@ -569,15 +611,15 @@ async fn gemini_only_history_is_sent_unchanged() {
     assert_eq!(
         serde_json::to_string(&sent["input"]).unwrap(),
         concat!(
-            r#"[{"content":[{"text":"Run the tool","type":"text"}],"type":"user_input"},"#,
-            r#"{"signature":"opaque-signature","summary":[{"text":"Check files.","type":"text"}],"type":"thought"},"#,
-            r#"{"arguments":{"path":"one"},"id":"call_a","name":"read_file","type":"function_call"},"#,
-            r#"{"arguments":{"path":"two"},"id":"call_b","name":"read_file","type":"function_call"},"#,
-            r#"{"call_id":"call_a","is_error":false,"name":"read_file","result":"a","type":"function_result"},"#,
-            r#"{"call_id":"call_b","is_error":true,"name":"read_file","result":"b failed","type":"function_result"},"#,
-            r#"{"signature":"opaque-signature","summary":[{"text":"Check files.","type":"text"}],"type":"thought"},"#,
-            r#"{"content":[{"text":"Réponse reçue","type":"text"}],"type":"model_output"},"#,
-            r#"{"content":[{"text":"Thanks","type":"text"}],"type":"user_input"}]"#,
+            r#"[{"type":"user_input","content":[{"type":"text","text":"Run the tool"}]},"#,
+            r#"{"type":"thought","summary":[{"type":"text","text":"Check files."}],"signature":"opaque-signature"},"#,
+            r#"{"type":"function_call","id":"call_a","name":"read_file","arguments":{"path":"one"}},"#,
+            r#"{"type":"function_call","id":"call_b","name":"read_file","arguments":{"path":"two"}},"#,
+            r#"{"type":"function_result","call_id":"call_a","name":"read_file","result":"a","is_error":false},"#,
+            r#"{"type":"function_result","call_id":"call_b","name":"read_file","result":"b failed","is_error":true},"#,
+            r#"{"type":"thought","summary":[{"type":"text","text":"Check files."}],"signature":"opaque-signature"},"#,
+            r#"{"type":"model_output","content":[{"type":"text","text":"Réponse reçue"}]},"#,
+            r#"{"type":"user_input","content":[{"type":"text","text":"Thanks"}]}]"#,
         )
     );
 }
@@ -774,21 +816,21 @@ async fn signed_gemini_steps_get_no_dummy_wherever_the_signature_is() {
     assert_eq!(
         serde_json::to_string(&sent["input"]).unwrap(),
         concat!(
-            r#"[{"content":[{"text":"Run the tool","type":"text"}],"type":"user_input"},"#,
-            r#"{"signature":"signature-1","summary":[{"text":"One first.","type":"text"}],"type":"thought"},"#,
-            r#"{"content":[{"text":"Reading one.","type":"text"}],"type":"model_output"},"#,
-            r#"{"arguments":{"path":"one"},"id":"call_a","name":"read_file","type":"function_call"},"#,
-            r#"{"call_id":"call_a","is_error":false,"name":"read_file","result":"call_a result","type":"function_result"},"#,
-            r#"{"arguments":{"path":"two"},"id":"call_b","name":"read_file","signature":"signature-2","type":"function_call"},"#,
-            r#"{"call_id":"call_b","is_error":false,"name":"read_file","result":"call_b result","type":"function_result"},"#,
-            r#"{"signature":"signature-3","summary":[],"type":"thought"},"#,
-            r#"{"arguments":{"path":"three"},"id":"call_c","name":"read_file","type":"function_call"},"#,
-            r#"{"arguments":{"path":"four"},"id":"call_d","name":"read_file","type":"function_call"},"#,
-            r#"{"call_id":"call_d","is_error":false,"name":"read_file","result":"call_d result","type":"function_result"},"#,
-            r#"{"call_id":"call_c","is_error":false,"name":"read_file","result":"call_c result","type":"function_result"},"#,
-            r#"{"signature":"signature-4","summary":[],"type":"thought"},"#,
-            r#"{"content":[{"text":"Done.","type":"text"}],"type":"model_output"},"#,
-            r#"{"content":[{"text":"Thanks","type":"text"}],"type":"user_input"}]"#,
+            r#"[{"type":"user_input","content":[{"type":"text","text":"Run the tool"}]},"#,
+            r#"{"type":"thought","signature":"signature-1","summary":[{"type":"text","text":"One first."}]},"#,
+            r#"{"type":"model_output","content":[{"type":"text","text":"Reading one."}]},"#,
+            r#"{"type":"function_call","id":"call_a","name":"read_file","arguments":{"path":"one"}},"#,
+            r#"{"type":"function_result","call_id":"call_a","name":"read_file","result":"call_a result","is_error":false},"#,
+            r#"{"type":"function_call","id":"call_b","name":"read_file","arguments":{"path":"two"},"signature":"signature-2"},"#,
+            r#"{"type":"function_result","call_id":"call_b","name":"read_file","result":"call_b result","is_error":false},"#,
+            r#"{"type":"thought","signature":"signature-3","summary":[]},"#,
+            r#"{"type":"function_call","id":"call_c","name":"read_file","arguments":{"path":"three"}},"#,
+            r#"{"type":"function_call","id":"call_d","name":"read_file","arguments":{"path":"four"}},"#,
+            r#"{"type":"function_result","call_id":"call_d","name":"read_file","result":"call_d result","is_error":false},"#,
+            r#"{"type":"function_result","call_id":"call_c","name":"read_file","result":"call_c result","is_error":false},"#,
+            r#"{"type":"thought","signature":"signature-4","summary":[]},"#,
+            r#"{"type":"model_output","content":[{"type":"text","text":"Done."}]},"#,
+            r#"{"type":"user_input","content":[{"type":"text","text":"Thanks"}]}]"#,
         )
     );
 }

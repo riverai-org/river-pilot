@@ -75,6 +75,8 @@ final class IrohConnection: RiverPilotConnection, @unchecked Sendable {
         }
     }
 
+    func seal() { session.seal() }
+
     func close() { session.shutdown() }
 
     private func lift(_ error: any Error) -> any Error {

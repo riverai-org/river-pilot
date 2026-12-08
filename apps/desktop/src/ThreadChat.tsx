@@ -46,7 +46,6 @@ import {
   useDraftSuggestionDebug,
 } from './draftSuggestion';
 import { ChatFontSize } from './chatTypography';
-import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { PeerExchange, PeerMessage } from './PeerMessage';
 import { copyRichSelection } from './richCopy';
 import { QuoteSelection, quoteText, useInsertRequests, useQuoteRequests } from './QuoteSelection';
@@ -54,7 +53,8 @@ import { briefArchived, useBriefState } from './briefState';
 import { useBriefSummaries } from './planStore';
 import { rememberable } from './Memory';
 import { RememberDialog } from './RememberDialog';
-import { groupPeers, peerExchange, type PeerRow } from './peerRows';
+import { groupPeers, latestPeerReplyId, peerExchange, type PeerRow } from './peerRows';
+import { openInReader, readerTitle } from './readerStore';
 import {
   attachmentMediaType,
   dropPreview,
@@ -211,10 +211,12 @@ import { NotCreated, confirmedLatest } from './provisional';
 import { useTurns } from './useTurns';
 import { mergeItems, type TranscriptCache } from './transcripts';
 import { MessageAttachments } from './MessageAttachments';
+import { PlanTasks } from './PlanTasks';
 import {
   answeredQuestions,
   interruptedSince,
   messageOf,
+  planBuildMessage,
   questionCopyText,
   questionReplies,
   pageReplySource,
@@ -538,6 +540,29 @@ export function ThreadChat({
     },
     [thread.id],
   );
+  const threadForReader = useRef(thread);
+  const referencesForReader = useRef(references);
+  useLayoutEffect(() => {
+    threadForReader.current = thread;
+    referencesForReader.current = references;
+  }, [thread, references]);
+  const openReplyInReader = useCallback((item: Item) => {
+    const current = threadForReader.current;
+    const refs = referencesForReader.current;
+    openInReader({
+      threadId: current.id,
+      itemId: item.id,
+      title: readerTitle(item.text, current.title || 'Reply'),
+      text: item.text,
+      at: item.at,
+      recipientId: item.to,
+      cwd: workspacePath(current),
+      host: fileHost(current) ?? null,
+      repoUrl: refs.repoUrl,
+      repositories: refs.repositories,
+      listed: refs.listed,
+    });
+  }, []);
   const heldAnswers = useHeldAnswers(thread.id);
   const reportOverComposer = useReportOverComposer();
   const pendingApprovals = useMemo(
@@ -1018,7 +1043,6 @@ export function ThreadChat({
     [fileDrop, fail],
   );
   const list = useRef<HTMLDivElement>(null);
-  const contentMenu = useRef<ContentContextMenuHandle>(null);
   const runningTools = thread.runningTools;
   const runningCalls = useMemo(
     () => ({
@@ -1530,7 +1554,6 @@ export function ThreadChat({
           data-image-gallery=""
           ref={list}
           onCopy={copyRichSelection}
-          onContextMenu={(event) => contentMenu.current?.handleContextMenu(event)}
           onScroll={(event) => {
             const position = event.currentTarget.scrollTop;
             const upwards = position < observedScroll.current;
@@ -1618,6 +1641,7 @@ export function ThreadChat({
                           threadId={thread.id}
                           status={thread.status}
                           openDocument={openDocument}
+                          openInReader={openReplyInReader}
                           fail={fail}
                           fork={fork}
                           pending={pending}
@@ -1659,7 +1683,6 @@ export function ThreadChat({
           }
           disabled={composerLocked}
         />
-        <ContentContextMenu ref={contentMenu} scroller={list} fail={fail} label="Chat actions" />
         {remembering && (
           <RememberDialog
             threadId={thread.id}
@@ -2280,6 +2303,7 @@ export const Transcript = memo(function Transcript({
   threadId,
   status,
   openDocument,
+  openInReader,
   fail,
   fork,
   pending = [],
@@ -2294,6 +2318,7 @@ export const Transcript = memo(function Transcript({
   threadId: string;
   status: Thread['status'];
   openDocument(document: string): void;
+  openInReader?(item: Item): void;
   fail: ThreadProps['fail'];
   fork: ThreadProps['fork'];
   /** Sends not in `items` yet; each keeps its row when its item arrives. */
@@ -2406,6 +2431,7 @@ export const Transcript = memo(function Transcript({
         pending,
       )
     : collapseUpdates(entries, busy);
+  const latestReply = latestPeerReplyId(rows);
   const links = answerLinks(rows);
   const answeredBy = (id: string) => {
     const link = links.questions.get(id);
@@ -2430,6 +2456,8 @@ export const Transcript = memo(function Transcript({
         item={entry}
         cwd={cwd}
         openDocument={openDocument}
+        openInReader={openInReader}
+        defaultExpanded={entry.id === latestReply}
         fail={fail}
         fork={fork}
       />
@@ -2548,6 +2576,7 @@ export const Transcript = memo(function Transcript({
           item={entry}
           text={entry.kind === 'question' ? questionCopyText(entry) : entry.text}
           forkAt={shownAnswers.get(entry.id)?.at(-1)}
+          openInReader={openInReader}
           fail={fail}
           fork={fork}
         />
@@ -3106,6 +3135,7 @@ export const UserMessage = memo(function UserMessage({
   };
   const isAnswer = !!question || message.type === 'answer';
   const body = userMessageText(item, question);
+  const planBuild = planBuildMessage(item, question);
   const answers = isAnswer
     ? answeredQuestions(item, question).filter((entry) => entry.answer)
     : undefined;
@@ -3217,7 +3247,14 @@ export const UserMessage = memo(function UserMessage({
           </div>
         ) : (
           <div className="user-text markdown" ref={text} data-find-reveal="">
-            <Markdown text={body} at={item.at} breaks cwd={cwd} openDocument={openDocument} />
+            <Markdown
+              text={planBuild ? planBuild.body : body}
+              at={item.at}
+              breaks
+              cwd={cwd}
+              openDocument={openDocument}
+            />
+            {planBuild && <PlanTasks tasks={planBuild.tasks} />}
           </div>
         )}
         {pageReply?.data !== undefined && (

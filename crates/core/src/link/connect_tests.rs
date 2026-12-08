@@ -109,6 +109,7 @@ fn over_ssh(program: PathBuf, destination: &str, far: &str) -> Arc<Link> {
             link: bridge.clone(),
             attach: bridge,
             iroh_proxy: None,
+            native: false,
         },
         side(),
         HANDSHAKE,

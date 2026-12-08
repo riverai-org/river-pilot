@@ -453,3 +453,31 @@ fn go_to_tab_and_open_briefs_rebind_without_changing_other_defaults() {
     );
     assert!(rejected.bindings["go_to_tab"].is_empty());
 }
+
+/// ⇧⌘A arrived after people could bind it themselves, so their binding wins.
+#[test]
+fn search_tabs_default_yields_and_close_other_tabs_rebinds() {
+    let (_dir, _path, keybindings) = with_file("");
+    assert_eq!(keybindings.bindings["search_tabs"], ["cmd+shift+a"]);
+    assert!(keybindings.bindings["close_other_tabs"].is_empty());
+
+    let (_dir, _path, keybindings) =
+        with_file("open_daily = \"cmd+shift+a\"\nclose_other_tabs = \"cmd+alt+shift+w\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    assert_eq!(keybindings.bindings["open_daily"], ["cmd+shift+a"]);
+    assert!(keybindings.bindings["search_tabs"].is_empty());
+    assert_eq!(
+        keybindings.bindings["close_other_tabs"],
+        ["cmd+shift+alt+w"]
+    );
+
+    // An existing ctrl+shift+a override keeps its legacy mod+shift+a binding for
+    // older clients that do not know search_tabs, while newer clients keep both.
+    let (_dir, _path, keybindings) = with_file("open_daily = \"ctrl+shift+a\"\n");
+    assert!(keybindings.errors.is_empty(), "{:?}", keybindings.errors);
+    assert_eq!(keybindings.bindings["open_daily"], ["ctrl+shift+a"]);
+    assert_eq!(keybindings.bindings["search_tabs"], ["cmd+shift+a"]);
+    let legacy = keybindings.legacy_bindings();
+    assert_eq!(legacy["open_daily"], ["mod+shift+a"]);
+    assert!(legacy["search_tabs"].is_empty());
+}

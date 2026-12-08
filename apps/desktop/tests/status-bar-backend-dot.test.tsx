@@ -147,7 +147,8 @@ it('shows a route the host resolved green, and says so', async () => {
     label: 'Route resolved',
     title: 'Route resolved',
   });
-  expect(button().textContent).toBe('ChatGPT · relay.example');
+  expect(button().textContent).toBe('ChatGPT');
+  expect(button().title).toContain('Responses API → relay.example');
 });
 
 it('names a linked host’s grouped provider by its group, as that host names it', async () => {
@@ -166,8 +167,8 @@ it('names a linked host’s grouped provider by its group, as that host names it
   });
   await renderBar('claude-fixture', defaultConfig, 'vm');
   expect(backend).toHaveBeenCalledWith('model_route', { model: 'claude-fixture', host: 'vm' });
-  expect(button().textContent).toBe('Hosted · hosted.example');
-  expect(button().title).toMatch(/^Messages API → hosted\.example · session:hosted\./);
+  expect(button().textContent).toBe('Hosted');
+  expect(button().title).toMatch(/^Hosted · Messages API → hosted\.example · session:hosted\./);
 });
 
 it('shows a known provider green at once, without asking the host', async () => {
@@ -179,7 +180,8 @@ it('shows a known provider green at once, without asking the host', async () => 
     label: 'Route resolved',
     title: 'Route resolved',
   });
-  expect(button().textContent).toBe('Google · generativelanguage.googleapis.com');
+  expect(button().textContent).toBe('Google');
+  expect(button().title).toContain('API → generativelanguage.googleapis.com');
 });
 
 it('shows a backend that is not set up grey, and says so', async () => {
@@ -220,7 +222,7 @@ it('waits until a reconnecting linked host has control and data up before callin
   });
   answerRoute = async () => HOSTED_ROUTE;
   await renderBar('reconnect-fixture-gap', defaultConfig, 'vm');
-  expect(button().textContent).toBe('Hosted · hosted.example');
+  expect(button().textContent).toBe('Hosted');
   expect(dot().className).toBe('status-dot connected');
 
   // Drop into reconnecting, then control-up while data is still down:
@@ -234,7 +236,7 @@ it('waits until a reconnecting linked host has control and data up before callin
     }),
   );
   expect(backend).not.toHaveBeenCalledWith('model_route', expect.anything());
-  expect(button().textContent).toBe('Hosted · hosted.example');
+  expect(button().textContent).toBe('Hosted');
   expect(dot().className).toBe('status-dot connected');
 
   await act(async () =>
@@ -276,7 +278,7 @@ it('waits until a reconnecting linked host has control and data up before callin
     model: 'reconnect-fixture-gap',
     host: 'vm',
   });
-  expect(button().textContent).toBe('Hosted · hosted.example');
+  expect(button().textContent).toBe('Hosted');
   expect(dot().className).toBe('status-dot connected');
 });
 
@@ -332,7 +334,7 @@ it('clears Route unavailable and recovers when a linked host upgrades or reconne
   );
   expect(backend).toHaveBeenCalledWith('model_route', { model: 'upgrade-fixture', host: 'vm' });
   expect(dot().className).toBe('status-dot connected');
-  expect(button().textContent).toBe('Hosted · hosted.example');
+  expect(button().textContent).toBe('Hosted');
 });
 
 it('recovers from Route unavailable across a fast restart batched into one render', async () => {
@@ -382,7 +384,7 @@ it('recovers from Route unavailable across a fast restart batched into one rende
     host: 'vm',
   });
   expect(dot().className).toBe('status-dot connected');
-  expect(button().textContent).toBe('Hosted · hosted.example');
+  expect(button().textContent).toBe('Hosted');
 });
 
 it('recovers from Route unavailable on peer-synced even without an observed state drop', async () => {
@@ -421,7 +423,7 @@ it('recovers from Route unavailable on peer-synced even without an observed stat
   answerRoute = async () => HOSTED_ROUTE;
   await act(async () => emitEvent('river-pilot-peer-synced', { host: 'vm' }));
   expect(dot().className).toBe('status-dot connected');
-  expect(button().textContent).toBe('Hosted · hosted.example');
+  expect(button().textContent).toBe('Hosted');
 });
 
 it('re-resolves and clears Route unavailable when a connected host gains capabilities', async () => {
@@ -462,7 +464,7 @@ it('re-resolves and clears Route unavailable when a connected host gains capabil
   );
   expect(backend).toHaveBeenCalledWith('model_route', { model: 'cap-change-fixture', host: 'vm' });
   expect(dot().className).toBe('status-dot connected');
-  expect(button().textContent).toBe('Hosted · hosted.example');
+  expect(button().textContent).toBe('Hosted');
 });
 
 it('gates linked-host model_route on the window attach link as well as the peer link', async () => {
@@ -516,5 +518,5 @@ it('gates linked-host model_route on the window attach link as well as the peer 
   });
   expect(backend).toHaveBeenCalledWith('model_route', { model: 'attach-drop-fixture', host: 'vm' });
   expect(dot().className).toBe('status-dot connected');
-  expect(button().textContent).toBe('Hosted · hosted.example');
+  expect(button().textContent).toBe('Hosted');
 });

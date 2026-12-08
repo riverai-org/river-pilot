@@ -4203,7 +4203,10 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
     ("host_install", &["host", "id"]),
     ("host_install_cancel", &["host", "id"]),
     ("host_iroh_status", &[]),
-    ("host_iroh_allow", &["endpoint", "name"]),
+    (
+        "host_iroh_allow",
+        &["endpoint", "name", "native", "linkHost"],
+    ),
     ("host_iroh_disallow", &["endpoint"]),
     (
         "host_iroh_enable",
@@ -5173,14 +5176,14 @@ async fn thread_context(core: &Core, params: &Value) -> Result<Value> {
     let optional = crate::tools::optional_skills(&core.state.config.lock());
     let executor = river_pilot_harness::ops::LocalExecutor::new(
         core.state.root.join("captures").join(thread_id),
-        river_pilot_harness::ops::LocalExecutor::home_skill_roots(),
+        crate::user_context::skill_roots(),
         Vec::new(),
     );
     let discovery =
         river_pilot_harness::ops::Executor::discover(&executor, Path::new(&thread.cwd)).await?;
     let skills = river_pilot_harness::skills::with_optional(discovery.skills, &optional)?;
     let docs: Vec<Value> = river_pilot_harness::context::with_global(
-        Some(&crate::config::directory().join("AGENTS.md")),
+        Some(&crate::user_context::agents_md()),
         discovery.docs,
     )
     .into_iter()

@@ -4,9 +4,9 @@
   --scrollbar-size: 8px;
   /* The one reading column: the transcript, its panels, the composer and documents share it. */
   --column-inset: 40px;
-  --column-width: 760px;
+  --column-width: 880px;
   /* The most a view's content spreads where it has the window's width. */
-  --page-width: 960px;
+  --page-width: 1040px;
   --scrollbar-inset: 2px;
   --scrollbar-inset-hover: 1.5px;
   --canvas: #fafaf9;
@@ -1306,7 +1306,8 @@ nav {
   transition: opacity 120ms;
 }
 .message.assistant > .message-meta,
-.message.user > .message-meta {
+.message.user > .message-meta,
+.message.peer.peer-reply > .message-meta {
   left: auto;
   right: 0;
 }
@@ -1318,7 +1319,8 @@ nav {
   margin-right: 4px;
 }
 .message-meta .copy-message,
-.message-meta .fork-message {
+.message-meta .fork-message,
+.message-meta .open-reader-meta {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1331,7 +1333,8 @@ nav {
   line-height: 0;
 }
 .message-meta .copy-message:hover,
-.message-meta .fork-message:hover {
+.message-meta .fork-message:hover,
+.message-meta .open-reader-meta:hover {
   color: var(--text);
 }
 .message.error,
@@ -1886,16 +1889,29 @@ nav {
   font-size: 24px;
   line-height: 1.35;
   font-weight: 600;
+  letter-spacing: -0.015em;
 }
 .markdown h2 {
   font-size: 18px;
   margin-top: 1.8em;
+  letter-spacing: -0.01em;
+}
+:is(.messages, .reader-preview) .markdown h2 {
+  padding-bottom: 0.25em;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
 }
 .markdown h3 {
   font-size: 15px;
 }
 .markdown p {
   margin: 10px 0;
+}
+/* Keeps the 2px vertical footprint matched to Live preview's `.cm-lp-rule`. */
+.markdown hr {
+  box-sizing: border-box;
+  height: 2px;
+  border: 0;
+  border-top: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
 }
 .markdown a {
   color: var(--accent);
@@ -2041,31 +2057,76 @@ code.markdown-math-block {
 }
 .markdown :not(pre) > code {
   background: var(--surface);
-  padding: 2px 4px;
-  border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  padding: 1px 5px;
+  border-radius: 4px;
 }
 .markdown blockquote {
-  border-left: 2px solid var(--accent);
+  border-left: 2px solid color-mix(in srgb, var(--accent) 55%, var(--border));
   padding-left: 14px;
   margin-left: 0;
   color: var(--muted);
 }
 .markdown-table-block {
-  margin: 1em 0;
+  margin: 1.45em 0;
 }
+.markdown-table-frame {
+  position: relative;
+  border-radius: 8px;
+  box-shadow: 0 0 0 1px var(--border);
+  background: var(--canvas);
+}
+/* Clips overflowing thead/tbody corners to the 8px frame without creating a scroll
+   container, so WebKitGTK keeps position: sticky table cells working. */
+.markdown-table-clip {
+  border-radius: 8px;
+  overflow: clip;
+}
+/* Subtle right-edge fade hints at offscreen columns without noisy banners. */
+.markdown-table-frame[data-scroll-right]::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 28px;
+  border-radius: 0 8px 8px 0;
+  background: linear-gradient(
+    to right,
+    transparent,
+    color-mix(in srgb, var(--canvas) 92%, transparent)
+  );
+  pointer-events: none;
+  z-index: 2;
+}
+/* Keep border-radius off the scroll box itself so WebKitGTK preserves position: sticky cells. */
 .markdown-table {
   max-width: 100%;
   overflow-x: auto;
 }
+/* Perched above the top-right edge so controls never occlude header cells or add resting noise;
+   padding-bottom bridges the hover gap continuously, and pointer-events stay off at rest so
+   nothing above the table has clicks stolen. */
 .markdown-table-tools {
+  position: absolute;
+  bottom: 100%;
+  right: 0;
+  z-index: 3;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 4px 12px;
-  margin-bottom: 6px;
+  gap: 4px;
+  padding-bottom: 4px;
   color: var(--muted);
   font-size: 11px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 130ms ease;
+}
+.markdown-table-frame:hover > .markdown-table-tools,
+.markdown-table-frame:focus-within > .markdown-table-tools,
+.markdown-table-tools[data-open='true'] {
+  opacity: 1;
+  pointer-events: auto;
 }
 .markdown-table-actions {
   display: flex;
@@ -2076,12 +2137,14 @@ code.markdown-math-block {
 .expand-table {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 6px;
-  border: 0;
-  border-radius: 4px;
+  gap: 5px;
+  padding: 2.5px 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
   background: var(--panel);
   color: var(--muted);
+  font-size: 11px;
+  line-height: 1.3;
   cursor: pointer;
 }
 .copy-table:hover,
@@ -2105,15 +2168,41 @@ code.markdown-math-block {
   min-width: 100%;
   overflow-wrap: anywhere;
   word-break: normal;
-  font-size: 11px;
+  font-size: 12.5px;
+  line-height: 1.5;
 }
 .markdown th,
 .markdown td {
-  max-width: 40ch;
-  border-bottom: 1px solid var(--border);
+  max-width: 38ch;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
   text-align: left;
   vertical-align: top;
-  padding: 6px 8px;
+  padding: 8px 11px;
+}
+.markdown thead th {
+  background: var(--panel);
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 0.92em;
+  border-bottom: 1px solid var(--border);
+}
+.markdown thead tr:first-child th:first-child {
+  border-top-left-radius: 8px;
+}
+.markdown thead tr:first-child th:last-child {
+  border-top-right-radius: 8px;
+}
+.markdown tbody tr:last-child td {
+  border-bottom: 0;
+}
+.markdown tbody tr:last-child td:first-child {
+  border-bottom-left-radius: 8px;
+}
+.markdown tbody tr:last-child td:last-child {
+  border-bottom-right-radius: 8px;
+}
+.markdown tbody tr:hover td {
+  background: color-mix(in srgb, var(--hover) 45%, transparent);
 }
 .markdown-table-block.is-overflowing .markdown-table tr > :first-child,
 .table-lightbox-content tr > :first-child {
@@ -2123,6 +2212,14 @@ code.markdown-math-block {
   background: var(--canvas);
   border-right: 1px solid var(--border);
 }
+.markdown-table-block.is-overflowing .markdown-table thead tr > :first-child,
+.table-lightbox-content thead tr > :first-child {
+  background: var(--panel);
+}
+.markdown-table-block.is-overflowing .markdown-table tbody tr:hover > :first-child,
+.table-lightbox-content tbody tr:hover > :first-child {
+  background: color-mix(in srgb, var(--hover) 45%, var(--canvas));
+}
 .table-lightbox-content table {
   font-size: 12px;
 }
@@ -2130,44 +2227,62 @@ code.markdown-math-block {
 .table-lightbox-content td {
   max-width: 60ch;
 }
-/* Brief and plan previews keep prose in the reading column while wide Markdown
-   tables expand across the full available pane/window width instead of clipping. */
-.plan-preview {
-  container-type: inline-size;
+/* Brief, plan, Markdown file, and Reader previews keep prose in the reading column while wide
+   Markdown tables expand across the full available pane/window width instead of clipping.
+   Avoids `container-type: inline-size` on scroll ancestors so WebKitGTK keeps `position: sticky`
+   working on table cells (`--doc-available-width` is kept current by `DocumentReaderLayout`). */
+.plan-preview,
+.file-preview,
+.reader-preview {
+  --doc-col: var(--column-width);
 }
-.plan-preview .markdown > div > .markdown-table-block {
+.plan-preview .markdown > div > .markdown-table-block,
+.file-preview > .markdown > .markdown-table-block,
+.reader-preview > .markdown > .markdown-table-block {
   display: flex;
   justify-content: center;
-  width: 100cqw;
-  margin-left: calc(-1 * max(0px, (100cqw - var(--column-width)) / 2));
+  width: var(--doc-available-width, 100%);
+  margin-left: calc(
+    -1 * max(0px, (var(--doc-available-width, var(--doc-col)) - var(--doc-col)) / 2)
+  );
 }
-.plan-preview .markdown > div > .markdown-table-block > .markdown-table-frame {
+.plan-preview .markdown > div > .markdown-table-block > .markdown-table-frame,
+.file-preview > .markdown > .markdown-table-block > .markdown-table-frame,
+.reader-preview > .markdown > .markdown-table-block > .markdown-table-frame {
   flex: none;
   width: max-content;
-  min-width: min(var(--column-width), 100cqw);
+  min-width: min(var(--doc-col), 100%);
   max-width: 100%;
 }
-/* Settings → Chat → Full-width tables. A table in a reply's own text may leave
-   the text column for the whole transcript. It stays centered on the column,
+/* Settings → Chat → Full-width tables. A table in an assistant or peer reply's own text
+   may leave the text column for the whole transcript. It stays centered on the column,
    growing equally to both sides until it meets an edge of the transcript, and
    scrolls once it is wider than the transcript; a table that fits the column
-   does not move. */
-.messages.full-width-tables {
-  container-type: inline-size;
-}
-.full-width-tables .messages-content > .message.assistant > .markdown > .markdown-table-block {
+   does not move. Uses `--transcript-width` from `transcriptMotion` instead of
+   `container-type: inline-size` so WebKitGTK keeps scroll-follow and sticky cells intact. */
+.full-width-tables
+  .messages-content
+  > .message:is(.assistant, .peer.peer-reply)
+  > .markdown
+  > .markdown-table-block {
   display: flex;
   justify-content: center;
-  width: 100cqw;
+  width: var(--transcript-width, 100%);
   /* Back to the transcript's left edge: the space beside the centered floor,
      plus the reply's indent. */
-  margin-left: calc(-1 * (max(0px, (100cqw - var(--column-width)) / 2) + var(--assistant-indent)));
+  margin-left: calc(
+    -1 *
+      (
+        max(0px, (var(--transcript-width, var(--column-width)) - var(--column-width)) / 2) +
+          var(--assistant-indent)
+      )
+  );
 }
 /* Centered with the table, the reply's indent puts the table's center on the
    column's; it gives way first when the table meets the right edge. */
 .full-width-tables
   .messages-content
-  > .message.assistant
+  > .message:is(.assistant, .peer.peer-reply)
   > .markdown
   > .markdown-table-block::before {
   content: '';
@@ -2175,13 +2290,13 @@ code.markdown-math-block {
 }
 .full-width-tables
   .messages-content
-  > .message.assistant
+  > .message:is(.assistant, .peer.peer-reply)
   > .markdown
   > .markdown-table-block
   > .markdown-table-frame {
   flex: none;
   width: max-content;
-  min-width: calc(min(var(--column-width), 100cqw) - var(--assistant-indent));
+  min-width: calc(min(var(--column-width), 100%) - var(--assistant-indent));
   max-width: 100%;
 }
 .needs-human {
@@ -3245,11 +3360,117 @@ a.pr-status-token:hover {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* Outgoing peer replies sit directly on the canvas like assistant replies,
+   headed by a quiet attribution hairline instead of a collapsed speech bubble. */
+.message.peer.peer-reply {
+  display: block;
+  --assistant-indent: 16px;
+  padding-left: var(--assistant-indent);
+}
+.message.peer.peer-reply > .markdown > :first-child {
+  margin-top: 0;
+}
+.message.peer.peer-reply > .markdown > .markdown-table-block:first-child {
+  margin-top: 24px;
+}
+.message.peer.peer-reply > .markdown > :last-child {
+  margin-bottom: 0;
+}
+.peer-reply-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-bottom: 10px;
+  color: var(--subtle);
+  font-size: 11.5px;
+}
+.message.peer.peer-reply.folded .peer-reply-header {
+  margin-bottom: 0;
+}
+.peer-reply-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--subtle);
+  cursor: pointer;
+}
+.peer-reply-toggle:hover,
+.peer-reply-toggle:focus-visible {
+  background: var(--hover);
+  color: var(--text);
+}
+.peer-reply-header .message-from {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  margin-bottom: 0;
+  color: var(--muted);
+}
+.peer-reply-header .message-from .message-reference {
+  padding: 1.5px 8px;
+  border-radius: 999px;
+  background: var(--panel);
+  border-color: color-mix(in srgb, var(--border) 85%, transparent);
+}
+.peer-reply-excerpt {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+}
+.peer-reply-excerpt:hover {
+  color: var(--text);
+}
+.open-reader-button {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2.5px 8px;
+  border: 1px solid color-mix(in srgb, var(--border) 85%, transparent);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    border-color 120ms ease;
+}
+.open-reader-button:hover,
+.open-reader-button:focus-visible {
+  background: var(--hover);
+  color: var(--text);
+  border-color: var(--control);
+}
 .message.peer .peer-row {
   width: 100%;
 }
 .peer-row > summary {
   align-items: center;
+}
+.peer-row[open] > summary .tool-subject {
+  display: none;
 }
 .peer-row > summary .message-from {
   flex: none;
@@ -3262,6 +3483,7 @@ a.pr-status-token:hover {
 }
 .peer-row .bubble {
   margin-top: 6px;
+  max-width: 100%;
 }
 .peer-pr-status {
   margin: 8px 0 0;
@@ -4211,12 +4433,211 @@ a.pr-status-token:hover {
   overflow: auto;
   scrollbar-gutter: stable;
   flex: 1;
+  min-width: 0;
   font-size: 12px;
 }
 .document-body > * {
   max-width: var(--column-width);
   margin-left: auto;
   margin-right: auto;
+}
+/* Unified Document Reader shell + responsive auto-outline rail (Plans, Briefs,
+   Markdown files, and opened replies). */
+.reader-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+.reader-header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+  min-width: 0;
+}
+.reader-header-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+.reader-header-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reader-header-recipient {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+}
+.reader-header-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--subtle);
+}
+.reader-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.reader-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.reader-action:hover,
+.reader-action:focus-visible {
+  background: var(--hover);
+  color: var(--text);
+}
+.document-reader-shell {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.document-outline {
+  display: none;
+  flex: none;
+  width: 200px;
+  overflow-y: auto;
+  padding: 16px 10px 24px 14px;
+  border-right: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  background: color-mix(in srgb, var(--panel) 55%, var(--canvas));
+}
+.document-outline-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding: 0 6px;
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--subtle);
+}
+.document-outline-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--subtle);
+  cursor: pointer;
+}
+.document-outline-toggle:hover,
+.document-outline-toggle:focus-visible {
+  background: var(--hover);
+  color: var(--text);
+}
+.document-outline-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.document-outline-list li[data-depth='1'] {
+  padding-left: 10px;
+}
+.document-outline-list li[data-depth='2'] {
+  padding-left: 20px;
+}
+.document-outline-list button {
+  display: block;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: 0 5px 5px 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.document-outline-list button:hover,
+.document-outline-list button:focus-visible {
+  background: var(--hover);
+  color: var(--text);
+}
+.document-outline-list button.active {
+  border-left-color: var(--unread);
+  background: color-mix(in srgb, var(--unread) 10%, transparent);
+  color: var(--text);
+  font-weight: 600;
+}
+.document-outline-rail {
+  display: none;
+  flex: none;
+  width: 36px;
+  padding-top: 12px;
+  justify-content: center;
+  align-items: flex-start;
+  border-right: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+  background: color-mix(in srgb, var(--panel) 40%, var(--canvas));
+}
+.document-outline-reopen {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--muted);
+  cursor: pointer;
+}
+.document-outline-reopen:hover,
+.document-outline-reopen:focus-visible {
+  background: var(--hover);
+  color: var(--text);
+}
+.document-reader-shell[data-wide].outline-open > .document-outline {
+  display: block;
+}
+.document-reader-shell[data-wide].outline-open > .document-body {
+  padding-left: 28px;
+  padding-right: calc(28px - var(--scrollbar-size));
+}
+.document-reader-shell[data-wide].has-outline:not(.outline-open) > .document-outline-rail {
+  display: flex;
 }
 .document-empty {
   flex: 1;
@@ -5838,9 +6259,77 @@ body,
   padding: 0 4px;
   border-radius: 4px;
 }
-.status-bar .backend:hover {
+.status-bar .backend:hover,
+.status-bar .backend[aria-expanded='true'] {
   color: var(--text);
   background: var(--hover);
+}
+/* The model backend's popover (`ModelBackendWidget` in StatusBar.tsx): where requests go. */
+.context-menu.backend-menu {
+  width: 320px;
+  max-width: calc(100vw - 16px);
+  padding: 0;
+  font-size: 12px;
+}
+.backend-popover-body {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+}
+.backend-popover-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.backend-popover-head strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.backend-popover-sub {
+  margin-left: auto;
+  flex: none;
+  font-size: 11px;
+  color: var(--muted);
+}
+.backend-popover-error {
+  margin: 0;
+  color: var(--error);
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.backend-popover-details {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+}
+.backend-popover-details dt {
+  color: var(--muted);
+}
+.backend-popover-details dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.backend-popover-url {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.context-menu.backend-menu .backend-popover-footer {
+  border-top: 1px solid var(--border);
+  padding: 4px;
+}
+.context-menu.backend-menu .backend-popover-footer button {
+  padding: 5px 10px;
 }
 .status-bar .setup {
   display: inline-flex;
@@ -7101,13 +7590,11 @@ body,
 .context-menu button .status-dot {
   margin-right: 6px;
 }
-.content-context-menu [role='menuitem'],
 .custom-header-menu [role='menuitem'] {
   display: flex;
   align-items: center;
   gap: 16px;
 }
-.content-context-menu kbd,
 .custom-header-menu kbd {
   margin-left: auto;
   color: var(--subtle);
@@ -7234,6 +7721,15 @@ body,
 }
 .plan-tasks {
   margin-top: 24px;
+}
+.message:is(.user, .peer) .user-text .plan-tasks {
+  margin-top: 16px;
+  padding: 0;
+  max-height: none;
+  overflow: visible;
+}
+.plan-tasks.readonly input[type='checkbox'] {
+  pointer-events: none;
 }
 .created-plan {
   padding: 14px;
@@ -7717,6 +8213,232 @@ body,
   stroke-linecap: round;
   stroke-linejoin: round;
 }
+/* Pinned tabs sit compactly at the far left; view tabs show only their icon, document tabs a pin + short name. */
+.editor-tab.pinned {
+  max-width: 112px;
+}
+.editor-tab.pinned [role='tab'] {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+}
+.editor-tab.pinned.view-tab [role='tab'] {
+  gap: 0;
+  padding: 0 8px;
+}
+.editor-tab.pinned.view-tab .editor-tab-title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.editor-tab.pinned .tab-pin-icon {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.72;
+}
+.editor-tab.pinned .pinned-dirty {
+  flex: none;
+  margin-right: 6px;
+  font-size: 9px;
+  line-height: 1;
+  color: var(--accent);
+}
+.editor-tab.pinned + .editor-tab:not(.pinned)::before {
+  top: 6px;
+  bottom: 6px;
+  background: color-mix(in srgb, var(--text) 18%, transparent);
+}
+/* Chrome-style Search Tabs popover anchored to the tab strip. */
+.tab-search {
+  position: fixed;
+  z-index: 60;
+  width: 340px;
+  max-width: calc(100vw - 16px);
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px var(--overlay);
+  overflow: hidden;
+}
+.tab-search-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 40px;
+  padding: 0 10px 0 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+}
+.tab-search-input svg {
+  flex: none;
+}
+.tab-search-input input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+}
+.tab-search-input input::placeholder {
+  color: var(--subtle);
+}
+.tab-search-input kbd {
+  flex: none;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--canvas);
+  color: var(--muted);
+  font:
+    500 10px/1.3 var(--mono),
+    monospace;
+}
+.tab-search-list {
+  flex: 1;
+  min-height: 0;
+  max-height: min(52vh, 420px);
+  overflow-y: auto;
+  padding: 4px;
+}
+.tab-search-heading {
+  padding: 6px 8px 3px;
+  color: var(--subtle);
+  font-size: 11px;
+  font-weight: 600;
+}
+.tab-search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  color: var(--text);
+}
+.tab-search-row[aria-selected='true'] {
+  background: var(--hover);
+}
+.tab-search-row.active .tab-search-title {
+  font-weight: 600;
+}
+.tab-search-row.closed {
+  color: var(--muted);
+}
+.tab-search-icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  color: var(--muted);
+}
+.tab-search-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.tab-search-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.3;
+}
+.tab-search-title > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tab-search-dirty {
+  flex: none;
+  font-size: 9px;
+  color: var(--accent);
+}
+.tab-search-subtitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--subtle);
+}
+.tab-search-pin {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  color: var(--muted);
+}
+.tab-search-pin svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.tab-search-close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  opacity: 0.7;
+}
+.tab-search-row:not(:hover):not([aria-selected='true']) .tab-search-close {
+  opacity: 0;
+}
+.tab-search-close:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+  opacity: 1;
+}
+.tab-search-close svg {
+  width: 8px;
+  height: 8px;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+}
+.tab-search-empty {
+  margin: 0;
+  padding: 16px 12px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+}
 /* A web page: the address bar, and the frame the host lays the page over. */
 .browser-page {
   flex: 1;
@@ -7824,6 +8546,9 @@ body,
   min-height: 0;
   min-width: 0;
   overflow: hidden;
+}
+.workspace-panels:has(> .workspace-panel:not([hidden]) > .brief-bar) > .chat-find {
+  top: 44px;
 }
 .workspace-panel {
   /* Holds a document's quote-selection layer. */
@@ -8740,9 +9465,11 @@ body,
 .cm-editor.cm-live-preview .cm-line.cm-lp-h1 {
   font-size: 24px;
   line-height: 1.35;
+  letter-spacing: -0.015em;
 }
 .cm-editor.cm-live-preview .cm-line.cm-lp-h2 {
   font-size: 18px;
+  letter-spacing: -0.01em;
 }
 .cm-editor.cm-live-preview .cm-line.cm-lp-h3 {
   font-size: 15px;
@@ -8769,8 +9496,9 @@ body,
 }
 .cm-editor.cm-live-preview .cm-lp-inline-code {
   font-size: 0.9em;
-  padding: 2px 4px;
-  border-radius: 3px;
+  padding: 1px 5px;
+  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  border-radius: 4px;
   background: var(--surface);
 }
 .cm-editor.cm-live-preview .cm-line.cm-lp-code {
@@ -8808,7 +9536,7 @@ body,
 }
 .cm-editor.cm-live-preview .cm-line.cm-lp-quote {
   padding-left: 14px;
-  border-left: 2px solid var(--accent);
+  border-left: 2px solid color-mix(in srgb, var(--accent) 55%, var(--border));
   color: var(--muted);
 }
 .cm-editor.cm-live-preview .cm-line.cm-lp-list {
@@ -10636,7 +11364,6 @@ button.attachment-file:hover {
     .run-command,
     .run-output,
     .markdown pre,
-    .markdown table,
     .markdown-table-tools,
     .pr-merge-state,
     .need-thread,
@@ -10656,6 +11383,13 @@ button.attachment-file:hover {
     .slash-completer small
   ) {
   font-size: calc(11 * var(--chat-unit));
+}
+
+.app
+  :is(.messages, .question-panel-body, .after-turn, .composer-input, .composer > .tray)
+  .markdown
+  table {
+  font-size: calc(12.5 * var(--chat-unit));
 }
 
 .app

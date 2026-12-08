@@ -88,7 +88,8 @@ pub struct Written {
 /// `out` as a zstd-compressed tar: a checkpointed, vacuumed copy of
 /// `threads.sqlite`, `attachments/`, `captures/`, `daily/`, the
 /// `config.toml` at `config`, and `snapshot.json` (which carries the
-/// `keybindings.toml` beside it). Identity files and the
+/// `keybindings.toml` beside it). Archived events go back into the copied
+/// database's `events`. Identity files and the
 /// derived archive stay behind; the restored host mints its own.
 #[expect(clippy::too_many_arguments)]
 pub fn write(
@@ -117,13 +118,20 @@ pub fn write(
         [database.to_str().context("snapshot path is not UTF-8")?],
     )
     .context("VACUUM INTO the snapshot database")?;
-    let threads: i64 = {
+    let (threads, schema): (i64, i64) = {
         let copy = Connection::open(&database).context("opening the snapshot database")?;
         crate::fork::remove_partial(&copy, host)
             .context("leaving half-copied forks out of the snapshot")?;
-        copy.query_row("SELECT count(*) FROM threads", [], |row| row.get(0))?
+        // A restore, also by a build that does not read the archive, finds
+        // every event in the database.
+        crate::events_archive::rehydrate_copy(&copy)
+            .context("putting archived events into the snapshot database")?;
+        let threads = copy.query_row("SELECT count(*) FROM threads", [], |row| row.get(0))?;
+        (
+            threads,
+            copy.query_row("PRAGMA user_version", [], |row| row.get(0))?,
+        )
     };
-    let schema: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let database_bytes = fs_err::metadata(&database)?.len();
     info!(
         bytes = database_bytes,
@@ -2315,7 +2323,7 @@ fn rewrite_json_rooted_paths(
     }
 }
 
-fn relocate_attachments(conn: &Connection, from: &Path, to: &Path) -> Result<()> {
+pub(crate) fn relocate_attachments(conn: &Connection, from: &Path, to: &Path) -> Result<()> {
     if from == to {
         return Ok(());
     }
@@ -2326,6 +2334,10 @@ fn relocate_attachments(conn: &Connection, from: &Path, to: &Path) -> Result<()>
     if from_trimmed.is_empty() || to_trimmed.is_empty() || from_trimmed == to_trimmed {
         return Ok(());
     }
+    // Archived events (a snapshot an earlier build took of an archived store
+    // holds them) go back first, so their paths are rewritten too.
+    crate::events_archive::rehydrate_copy(conn)
+        .context("putting archived events back before relocating paths")?;
     let mut rewritten = 0usize;
     let rewrite_table = |table: &str, dirs: &[&str]| -> Result<usize> {
         const PAGE_SIZE: usize = 256;

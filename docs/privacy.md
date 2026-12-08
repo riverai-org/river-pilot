@@ -143,16 +143,23 @@ phone deletes its row and everything about it.
 
 ## Host links over Iroh
 
-Host-to-host SSH links over Iroh (`river-pilot/ssh/1`) are off by default.
+Host-to-host links over Iroh (`river-pilot/link/1`, and `river-pilot/ssh/1`
+to an older River Pilot) are off by default.
 Until you enable an outbound Iroh route (**Reach over Iroh** in Settings →
 Connections → Hosts, or `river-pilot daemon hosts reach <host>`) or allow an
 inbound computer (`river-pilot daemon hosts allow <endpoint>`), River Pilot
 starts no Iroh endpoint for host links and contacts no relay or lookup service.
 
-When enabled, Iroh is only the network path to the remote computer's local SSH
-server (`127.0.0.1:22`, or `sshPort` in `iroh-hosts.toml`). SSH still checks
-host keys against your `known_hosts` and authenticates with your own SSH keys;
-the SSH stream travels inside an end-to-end encrypted Iroh QUIC connection.
+When enabled, a link to a computer that grants this one native links travels
+as two streams of one end-to-end encrypted Iroh QUIC connection straight
+between the two daemons. Each computer proves its Iroh endpoint key, and a
+daemon takes a native link only from a peer daemon you granted one (over SSH,
+by **Reach over Iroh** or `hosts allow --native`): that grant lets it link to
+your daemon without SSH authentication, until you revoke it. Otherwise, and to
+an older computer, Iroh is only the network path to its local SSH server
+(`127.0.0.1:22`, or `sshPort` in `iroh-hosts.toml`): SSH still checks host keys
+against your `known_hosts` and authenticates with your own SSH keys, and the
+SSH stream travels inside the encrypted Iroh QUIC connection.
 Direct-SSH fallback is enabled by default (`fallbackSsh = true`): if Iroh fails
 before the link becomes ready, River Pilot falls back to direct SSH
 automatically without bypassing SSH host-key or authentication failures.
@@ -163,16 +170,17 @@ can; otherwise their traffic goes through a relay (n0.computer's public relays
 by default, your own `iroh-relay`, or none, as configured in `connections.toml`,
 or in Settings → Connections → Phones when phones are allowed). A relay and
 anyone on the path see the same metadata as for phones — both computers' IP
-addresses and endpoint ids, connection timing, and packet sizes — never the SSH
-stream or thread content. With lookup on, a computer with allowed inbound
+addresses and endpoint ids, connection timing, and packet sizes — never the
+link's or SSH stream's content. With lookup on, a computer with allowed inbound
 computers or outbound Iroh routes publishes which relay it is on, never its IP
 addresses.
 
-Allowed computers and outbound Iroh routes stay on this computer in
-`iroh-hosts.toml` beside `hosts.toml`; they are never replicated to linked
+Allowed computers, their native grants and outbound Iroh routes stay on this
+computer in `iroh-hosts.toml` and `iroh-links.toml` beside `hosts.toml`; they are never replicated to linked
 hosts or sent anywhere else. Revoking an allowed computer removes its
-entry and closes its live `river-pilot/ssh/1` connections immediately, and
-**Full reset** removes `iroh-hosts.toml`.
+entry and closes its live `river-pilot/link/1` and `river-pilot/ssh/1`
+connections immediately, and
+**Full reset** removes `iroh-hosts.toml` and `iroh-links.toml`.
 
 ## Update checks
 

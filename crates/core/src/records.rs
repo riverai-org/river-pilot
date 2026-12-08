@@ -3870,6 +3870,25 @@ pub(crate) fn delete_thread_rows(conn: &rusqlite::Connection, id: &str) -> Resul
         if has_thread_latest_items {
             conn.execute("DELETE FROM thread_latest_items WHERE thread_id=?1", [id])?;
         }
+        // Its archived events (`crate::events_archive`) are no longer its
+        // history: a thread imported under the same id starts without them,
+        // and the files go at the archive's next garbage collection.
+        let has_events_archive: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='events_archive_segments')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_events_archive
+            && conn.execute(
+                "DELETE FROM events_archive_segments WHERE thread_id=?1",
+                [id],
+            )? + conn.execute(
+                "DELETE FROM events_archive_threads WHERE thread_id=?1",
+                [id],
+            )? > 0
+        {
+            crate::store::sync_flag_schema_version_conn(conn)?;
+        }
         crate::store::sync_flag_schema_version_for_change(conn, was_flagged, false)?;
         if let Some(host) = owner_host {
             crate::store::clear_flagged_thread(&host, id);

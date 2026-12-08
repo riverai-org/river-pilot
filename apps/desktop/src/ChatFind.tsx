@@ -10,6 +10,7 @@ import {
   type RefObject,
 } from 'react';
 import { findPattern, findSession, type FindOptions, type FindStatus } from './findInChat';
+import { getFrameFind } from './frameFind';
 import { claimEscape, useEscapeOverlay } from './hooks';
 import { imeKey } from './keys';
 import { report } from './report';
@@ -61,6 +62,7 @@ export const ChatFind = memo(function ChatFind({
   threadId,
   viewport,
   content,
+  frame,
   handle,
   label = 'Find in conversation',
   active = true,
@@ -71,6 +73,8 @@ export const ChatFind = memo(function ChatFind({
   threadId: string;
   viewport: RefObject<HTMLElement | null>;
   content: RefObject<HTMLElement | null>;
+  /** Sandboxed preview iframe searched via `frameFind` instead of DOM nodes. */
+  frame?: RefObject<HTMLIFrameElement | null>;
   handle?: RefObject<ChatFindHandle | null>;
   label?: string;
   active?: boolean;
@@ -173,14 +177,22 @@ export const ChatFind = memo(function ChatFind({
   // element, which moves the rows themselves. Only the matches near what the
   // chat shows are marked, so its own scrolling moves them.
   useEffect(() => {
+    const targetFrame = frame?.current;
+    if (!open || !active || !targetFrame) return;
+    return () => {
+      getFrameFind(targetFrame)?.clear();
+    };
+  }, [open, active, frame, targetKey]);
+
+  useEffect(() => {
     const root = content.current;
     const scroller = viewport.current;
-    if (!open || !active || !root || !scroller) {
+    if (!open || !active || frame?.current || !root || !scroller) {
       session.clear();
       return;
     }
     let timer = 0;
-    let frame = 0;
+    let frameHandle = 0;
     const refresh = () => {
       timer ||= window.setTimeout(() => {
         timer = 0;
@@ -196,8 +208,8 @@ export const ChatFind = memo(function ChatFind({
         if (event.target instanceof Node) session.moved(root, event.target);
         return refresh();
       }
-      frame ||= requestAnimationFrame(() => {
-        frame = 0;
+      frameHandle ||= requestAnimationFrame(() => {
+        frameHandle = 0;
         session.scrolled();
       });
     };
@@ -233,13 +245,36 @@ export const ChatFind = memo(function ChatFind({
       resized.disconnect();
       scroller.removeEventListener('scroll', scrolled, { capture: true });
       window.clearTimeout(timer);
-      cancelAnimationFrame(frame);
+      cancelAnimationFrame(frameHandle);
       session.forget();
       session.clear();
     };
-  }, [open, active, content, viewport, targetKey, session]);
+  }, [open, active, content, viewport, frame, targetKey, session]);
 
   useEffect(() => {
+    const targetFrame = frame?.current;
+    if (targetFrame) {
+      session.clear();
+      const controller = getFrameFind(targetFrame);
+      if (!open || !active || !controller || !(pattern instanceof RegExp)) {
+        controller?.clear();
+        return;
+      }
+      let live = true;
+      const cancel = controller.search(
+        query,
+        options,
+        pattern,
+        { cover: cover(targetFrame, bar.current) },
+        (nextStatus) => {
+          if (live) setResult({ pattern, targetKey, status: nextStatus });
+        },
+      );
+      return () => {
+        live = false;
+        cancel();
+      };
+    }
     const root = content.current;
     const scroller = viewport.current;
     if (!open || !active || !root || !scroller || !(pattern instanceof RegExp)) {
@@ -262,12 +297,30 @@ export const ChatFind = memo(function ChatFind({
     return () => {
       live = false;
     };
-  }, [open, active, pattern, revision, content, viewport, targetKey, session]);
+  }, [
+    open,
+    active,
+    query,
+    options,
+    pattern,
+    revision,
+    content,
+    viewport,
+    frame,
+    targetKey,
+    session,
+  ]);
 
   const found = status && 'count' in status && status.count > 0 ? status : undefined;
   const step = (delta: number) => {
+    if (!found || !(pattern instanceof RegExp)) return;
+    const targetFrame = frame?.current;
+    if (targetFrame) {
+      getFrameFind(targetFrame)?.step(delta, { cover: cover(targetFrame, bar.current) });
+      return;
+    }
     const scroller = viewport.current;
-    if (!found || !scroller || !(pattern instanceof RegExp)) return;
+    if (!scroller) return;
     const current = session.step(delta, {
       viewport: scroller,
       cover: () => cover(scroller, bar.current),
@@ -301,7 +354,7 @@ export const ChatFind = memo(function ChatFind({
       const chatOpen = !!document.querySelector('.conversation:not([inert]) .chat-find');
       const workspaceOpen = !!document.querySelector('.document-pane .chat-find');
       const here =
-        target === document.body || target === document.documentElement
+        target === null || target === document.body || target === document.documentElement
           ? pane?.matches('.thread-pane')
             ? pane.hasAttribute('data-focused') && !(workspaceOpen && activeSurface === 'workspace')
             : pane?.matches('.document-pane')
@@ -374,7 +427,9 @@ export const ChatFind = memo(function ChatFind({
           : status && 'count' in status
             ? status.count
               ? `${status.current + 1} of ${status.count}${status.more ? '+' : ''}`
-              : 'No results'
+              : status.more
+                ? '0+ results'
+                : 'No results'
             : ''}
       </span>
       <button

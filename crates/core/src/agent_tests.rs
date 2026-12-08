@@ -1903,3 +1903,120 @@ async fn published_threads_get_zero_host_tools_and_cannot_escape_read_only() -> 
     assert!(after.instructions_file.is_none());
     Ok(())
 }
+
+/// An idle status that settles a thread caller's request and tells a
+/// watcher stores all of it in one commit, under one hold of the lock, or,
+/// when any part fails, none of it.
+#[tokio::test]
+async fn an_idle_status_settles_and_tells_watchers_in_one_commit() -> Result<()> {
+    struct Quiet;
+    impl Events for Quiet {
+        fn emit(&self, _: &str, _: Value) -> Result<()> {
+            Ok(())
+        }
+    }
+    let (root, mut store, worker) = store()?;
+    let caller = uuid::Uuid::new_v4().to_string();
+    store.create(
+        &caller,
+        "Caller",
+        Workspace {
+            cwd: root.path().to_string_lossy().into_owned(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        },
+    )?;
+    store.conn.execute(
+        "INSERT INTO requests VALUES('request',?1,json_object('id','request','threadId',?1,'caller',json_object('kind','thread','thread',?2),'state','active'))",
+        [&worker, &caller],
+    )?;
+    store.conn.execute(
+        "INSERT INTO watches VALUES(?1,'thread',?2)",
+        [&caller, &worker],
+    )?;
+    let state = Arc::new(State::new(
+        Install {
+            root: root.path().into(),
+            resource_dir: root.path().into(),
+            system_config_dir: root.path().into(),
+            version: "test".into(),
+        },
+        store,
+        Config::default(),
+        None,
+    )?);
+    let core = Core::new(state, Arc::new(Quiet), Arc::new(NoopPlatform));
+    emit(
+        &core,
+        &worker,
+        RuntimeEvent::Status {
+            status: crate::model::Status::Running,
+            turn: true,
+            failed_on: None,
+        },
+    );
+    let mut reply: UiItem = serde_json::from_value(json!({
+        "id":"reply","threadId":worker,"kind":"assistant","state":"complete","text":"Done."
+    }))?;
+    reply.reply = true;
+    emit(
+        &core,
+        &worker,
+        RuntimeEvent::Item {
+            item: Box::new(reply),
+        },
+    );
+    core.state.store.lock().conn.execute_batch(
+        "CREATE TEMP TRIGGER reject_watch BEFORE INSERT ON peer_inbox
+            WHEN json_extract(NEW.body,'$.kind')='watch'
+            BEGIN SELECT RAISE(ABORT,'watch blocked'); END;",
+    )?;
+    let idle = || RuntimeEvent::Status {
+        status: crate::model::Status::Idle,
+        turn: false,
+        failed_on: None,
+    };
+    let error = crate::agent::emit_locked(&core, core.state.store.lock(), &worker, idle())
+        .expect_err("the watch digest fails");
+    assert!(format!("{error:#}").contains("watch blocked"), "{error:#}");
+    {
+        let store = core.state.store.lock();
+        assert_eq!(
+            store.thread(&worker)?.status,
+            crate::model::Status::Running,
+            "the failed idle left no trace"
+        );
+        assert_eq!(store.requests(&worker, RequestState::Active)?.len(), 1);
+        let inbox: i64 = store.conn.query_row(
+            "SELECT count(*) FROM peer_inbox WHERE recipient=?1",
+            [&caller],
+            |row| row.get(0),
+        )?;
+        assert_eq!(inbox, 0);
+        assert!(store.settled_outbox.is_none());
+        store.conn.execute_batch("DROP TRIGGER reject_watch;")?;
+    }
+    core.state.store.reset();
+    crate::agent::emit_locked(&core, core.state.store.lock(), &worker, idle())?;
+    let sites = core.state.store.sites();
+    let (_, hold) = sites
+        .iter()
+        .find(|(site, _)| site.contains("agent_tests.rs"))
+        .expect("the idle status's hold");
+    assert_eq!((hold.count, hold.commits), (1, 1));
+    let store = core.state.store.lock();
+    assert!(store.requests(&worker, RequestState::Active)?.is_empty());
+    let kinds: Vec<String> = store
+        .conn
+        .prepare(
+            "SELECT json_extract(body,'$.kind') FROM peer_inbox WHERE recipient=?1 ORDER BY seq",
+        )?
+        .query_map([&caller], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(kinds, ["result", "watch"]);
+    Ok(())
+}

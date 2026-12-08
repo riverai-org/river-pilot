@@ -328,12 +328,6 @@ impl LocalExecutor {
         self
     }
 
-    /// `~/.agents/skills` and `~/.claude/skills` of this process's user.
-    pub fn home_skill_roots() -> Vec<PathBuf> {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        vec![home.join(".agents/skills"), home.join(".claude/skills")]
-    }
-
     pub async fn run(&self, cwd: &Path, call_id: &str, operation: Operation) -> Outcome {
         let running = {
             let mut calls = self.activity.calls.lock();

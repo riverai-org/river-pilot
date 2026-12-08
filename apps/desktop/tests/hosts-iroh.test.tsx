@@ -785,6 +785,7 @@ it('hides Allowed computers when empty, sanitizes names in <bdi>, styles danger 
             name: '\u202e\x07\u200b',
           },
         ],
+        linked: [ENDPOINT_B],
         dial: [],
       },
     };
@@ -828,6 +829,11 @@ it('hides Allowed computers when empty, sanitizes names in <bdi>, styles danger 
     const code = firstItem.querySelector<HTMLElement>('code.hosts-allowed-id')!;
     expect(code.textContent).toBe(`${ENDPOINT_A.slice(0, 10)}…`);
     expect(code.title).toBe(ENDPOINT_A);
+    // Only a computer granted native links is marked as one.
+    expect(firstItem.querySelector('[data-native-link]')).toBeNull();
+    expect(
+      section!.querySelector(`li[data-allowed-endpoint="${ENDPOINT_B}"] [data-native-link]`),
+    ).not.toBeNull();
     expect(firstItem.textContent).toContain('Added ');
 
     // A name that becomes empty after stripping control/bidi chars falls back to the short endpoint ID.

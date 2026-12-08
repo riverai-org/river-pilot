@@ -920,3 +920,215 @@ async fn a_sync_folds_a_wanted_thread_a_write_left_cut_short() -> Result<()> {
     core.state.agent.shutdown();
     Ok(())
 }
+
+/// A linked hub's announcer (`Announcer::peer`) moves on this host's own
+/// rows, the threads' among them, and never on a copy of another host's.
+#[tokio::test]
+async fn a_peer_announcer_moves_on_this_hosts_rows_alone() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let id = thread(&core, "Mine")?;
+    let mut announcer = Announcer::peer();
+    let mut due = |repeat| announcer.due(&core.state.reader.lock().conn, repeat);
+    due(false)?.expect("the first look announces");
+    assert_eq!(due(false)?, None);
+
+    let mut other = core.state.store.lock().thread(&id)?;
+    other.id = "copy-of-another-hosts-thread".into();
+    other.host = "another-host".into();
+    core.state.store.lock().replica_put_thread(&other)?;
+    assert_eq!(due(false)?, None, "a replica's row is not this host's");
+
+    core.state
+        .store
+        .lock()
+        .patch(json!({"id": id, "draft": "a hub follows every field of a thread row"}))?;
+    due(false)?.expect("a thread row of this host changed");
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// What a hub that tails this host reads: a boot page of its threads, then
+/// only what changed after the cursor, with a thread that left marked gone
+/// and a cursor of another store refused.
+#[tokio::test]
+async fn a_replica_read_boots_then_tails_from_its_cursor() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let (a, b) = (thread(&core, "A")?, thread(&core, "B")?);
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let threads = |reply: &Value| -> Vec<String> {
+        reply["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["tbl"] == "thread")
+            .filter_map(|entry| entry["key"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let boot = read(json!({"boot": ""}))?;
+    let mut listed = threads(&boot);
+    listed.sort();
+    let mut both = vec![a.clone(), b.clone()];
+    both.sort();
+    assert_eq!(listed, both);
+    assert!(boot["next"].is_null(), "two threads fit one page");
+    assert_eq!(boot["requests"], true);
+    let (generation, through) = (boot["generation"].clone(), boot["through"].clone());
+    let row = &boot["entries"][0]["row"];
+    assert!(row["thread"].is_object() && row["items"] == true);
+    assert_eq!(boot["emptyUnnamed"], true, "empty queues have no entries");
+
+    let quiet = read(json!({"generation": generation, "after": through}))?;
+    assert_eq!(threads(&quiet), Vec::<String>::new(), "nothing changed");
+    assert_eq!(quiet["more"], false);
+
+    core.state
+        .store
+        .lock()
+        .patch(json!({"id": a, "title": "Renamed"}))?;
+    // Purged: its row is gone, as `crate::purge` leaves it.
+    crate::records::delete_thread_rows(&core.state.store.lock().conn, &b)?;
+    let changed = read(json!({"generation": generation, "after": quiet["through"]}))?;
+    let mut changed_keys = threads(&changed);
+    changed_keys.sort();
+    assert_eq!(changed_keys, both);
+    for entry in changed["entries"].as_array().into_iter().flatten() {
+        if entry["tbl"] != "thread" {
+            continue;
+        }
+        match entry["key"].as_str() {
+            Some(id) if id == a => assert_eq!(entry["row"]["thread"]["title"], "Renamed"),
+            _ => assert_eq!(entry["row"]["gone"], true),
+        }
+    }
+
+    let other = read(json!({"generation": "another store", "after": 0}))?;
+    assert_eq!(other["rebase"], true);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// A reply cut short by its bytes moves the cursor past every thread it
+/// sent and stops before the first it left out, whatever order their ids
+/// sort in, so paging always ends; and a reply that holds every queue
+/// holds the queue of a thread whose row it cut.
+#[tokio::test]
+async fn a_replica_read_cut_by_its_bytes_always_moves_on() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let long = "a title long enough that one thread fills a page ".repeat(30);
+    // Made in the order their ids sort backwards: the first change has the last id.
+    let mut made = Vec::new();
+    let (last, middle, first) = (
+        "f0000000-0000-4000-8000-000000000000",
+        "80000000-0000-4000-8000-000000000000",
+        "00000000-0000-4000-8000-000000000000",
+    );
+    for id in [last, middle, first] {
+        core.state.store.lock().create(
+            id,
+            &long,
+            crate::model::Workspace {
+                cwd: "/tmp".into(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        made.push(id.to_owned());
+    }
+    core.state
+        .store
+        .lock()
+        .enqueue(last, "waiting".into(), Vec::new(), Vec::new())?;
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let (mut after, mut seen, mut pages) = (0, Vec::new(), 0);
+    let mut queued_in_first = false;
+    loop {
+        let reply = read(json!({
+            "generation": generation,
+            "after": after,
+            "full": pages == 0,
+            "limitBytes": 1024,
+        }))?;
+        pages += 1;
+        ensure!(pages < 10, "paging did not end");
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            if entry["tbl"] == "thread" {
+                seen.push(entry["key"].as_str().unwrap_or_default().to_owned());
+            }
+            if pages == 1 && entry["tbl"] == "queue" && entry["key"] == last {
+                queued_in_first = true;
+            }
+        }
+        let through = reply["through"].as_i64().context("a cursor")?;
+        if reply["more"] != true {
+            break;
+        }
+        ensure!(through > after, "a page that says more moved the cursor");
+        after = through;
+    }
+    assert!(pages >= 3, "one thread a page: {pages}");
+    for id in &made {
+        assert!(seen.contains(id), "{id} never came");
+    }
+    assert!(
+        queued_in_first,
+        "a whole page names every queue, cut rows or not"
+    );
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Every thread a queue entry names comes with its row in the same reply,
+/// however the reply is cut: a hub writes no queue of a thread it has no
+/// row of.
+#[tokio::test]
+async fn a_replica_read_sends_the_rows_its_queues_need() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let long = "a title long enough that one thread fills a page ".repeat(30);
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let after = log::head(&core.state.reader.lock().conn)?.0;
+    let queued = thread(&core, "Queued")?;
+    core.state
+        .store
+        .lock()
+        .enqueue(&queued, "waiting".into(), Vec::new(), Vec::new())?;
+    for _ in 0..3 {
+        let other = thread(&core, "Other")?;
+        core.state
+            .store
+            .lock()
+            .patch(json!({"id": other, "title": long}))?;
+    }
+    core.state
+        .store
+        .lock()
+        .patch(json!({"id": queued, "title": long}))?;
+    let reply = read(json!({"generation": generation, "after": after, "limitBytes": 1024}))?;
+    assert_eq!(reply["more"], true, "the reply was cut");
+    let entries = reply["entries"].as_array().context("entries")?;
+    for entry in entries.iter().filter(|entry| entry["tbl"] == "queue") {
+        assert!(
+            entries
+                .iter()
+                .any(|row| row["tbl"] == "thread" && row["key"] == entry["key"]),
+            "a queue came without its thread's row: {entry}"
+        );
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}

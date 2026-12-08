@@ -100,6 +100,7 @@ fn make_item(thread_id: &str, id: &str, text: &str, state: ItemState) -> Runtime
 }
 
 type ItemsHook = Box<dyn Fn(&str) + Send + Sync>;
+type ReplyHook = Box<dyn Fn(&mut Value) + Send + Sync>;
 
 struct LiveSession {
     remote: Core,
@@ -107,25 +108,58 @@ struct LiveSession {
     connected: AtomicBool,
     capabilities: Vec<String>,
     items_since_calls: AtomicUsize,
+    /// `Snapshot` and `SnapshotSince` calls, and `sync` pulls with `replica`.
+    snapshot_calls: AtomicUsize,
+    since_calls: AtomicUsize,
+    replica_calls: AtomicUsize,
     reply_bytes: AtomicUsize,
     simulated_rtt: Mutex<Duration>,
     items_gate: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     snapshot_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Runs as each replica read reaches the owner, before it answers.
+    tail_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// The replica read, counted from 1, that fails as a dropped link does.
+    fail_replica: AtomicUsize,
+    /// What the hub said it keeps of flagged threads, as its link's hello would.
+    policy: Mutex<crate::session::CallPolicy>,
+    /// Rewrites each replica reply on its way back, as a damaged one would be.
+    reply_hook: Mutex<Option<ReplyHook>>,
     items_hook: Mutex<Option<ItemsHook>>,
 }
 
 impl LiveSession {
+    /// A link to a daemon from before `PEER_TAIL`: the hub catches up from
+    /// snapshots and the broadcast.
     fn new(remote: Core, hub_host: String) -> Arc<Self> {
+        Self::with(remote, hub_host, false)
+    }
+
+    /// A link both ends of which tail each other's log (`PEER_TAIL`).
+    fn tailing(remote: Core, hub_host: String) -> Arc<Self> {
+        Self::with(remote, hub_host, true)
+    }
+
+    fn with(remote: Core, hub_host: String, tails: bool) -> Arc<Self> {
         Arc::new(Self {
             remote,
             hub_host,
             connected: AtomicBool::new(true),
-            capabilities: crate::peers::dial_capabilities(),
+            capabilities: crate::peers::dial_capabilities()
+                .into_iter()
+                .filter(|capability| tails || capability != crate::link::wire::PEER_TAIL)
+                .collect(),
             items_since_calls: AtomicUsize::new(0),
+            snapshot_calls: AtomicUsize::new(0),
+            since_calls: AtomicUsize::new(0),
+            replica_calls: AtomicUsize::new(0),
             reply_bytes: AtomicUsize::new(0),
             simulated_rtt: Mutex::new(Duration::ZERO),
             items_gate: Mutex::new(None),
             snapshot_hook: Mutex::new(None),
+            tail_hook: Mutex::new(None),
+            fail_replica: AtomicUsize::new(0),
+            policy: Mutex::new(crate::session::CallPolicy::default()),
+            reply_hook: Mutex::new(None),
             items_hook: Mutex::new(None),
         })
     }
@@ -141,7 +175,27 @@ impl Session for LiveSession {
                 bail!("{}remote offline", crate::link::LINK_ERROR);
             }
             match &request {
+                Request::Pull { args, .. } if args["replica"] == true => {
+                    let read = self.replica_calls.load(Ordering::Relaxed) + 1;
+                    if read == self.fail_replica.load(Ordering::Relaxed) {
+                        self.replica_calls.fetch_add(1, Ordering::Relaxed);
+                        bail!("{}the link dropped mid-pass", crate::link::LINK_ERROR);
+                    }
+                    // The first read of a log catch-up is where its snapshot would be asked for.
+                    if self.replica_calls.fetch_add(1, Ordering::Relaxed) == 0
+                        && let Some(hook) = self.snapshot_hook.lock().take()
+                    {
+                        hook();
+                    }
+                    if let Some(hook) = self.tail_hook.lock().as_ref() {
+                        hook();
+                    }
+                }
                 Request::Snapshot | Request::SnapshotSince { .. } => {
+                    self.snapshot_calls.fetch_add(1, Ordering::Relaxed);
+                    if matches!(request, Request::SnapshotSince { .. }) {
+                        self.since_calls.fetch_add(1, Ordering::Relaxed);
+                    }
                     if let Some(hook) = self.snapshot_hook.lock().take() {
                         hook();
                     }
@@ -162,13 +216,19 @@ impl Session for LiveSession {
             if !rtt.is_zero() {
                 tokio::time::sleep(rtt).await;
             }
-            let reply = handle_in(
+            let policy = self.policy.lock().clone();
+            let replica = matches!(&request, Request::Pull { args, .. } if args["replica"] == true);
+            let mut reply = crate::session::handle_in_with_policy(
                 &self.remote,
                 Actor::Peer(self.hub_host.clone()),
                 request,
                 None,
+                policy,
             )
             .await?;
+            if replica && let Some(hook) = self.reply_hook.lock().as_ref() {
+                hook(&mut reply);
+            }
             self.reply_bytes
                 .fetch_add(crate::peers::json_bytes(&reply), Ordering::Relaxed);
             Ok(reply)
@@ -196,12 +256,18 @@ impl Session for LiveSession {
 }
 
 async fn wait_synced(core: &Core, host: &str) -> Result<()> {
+    wait_synced_within(core, host, Duration::from_secs(45)).await
+}
+
+/// `wait_synced`, for at most `wait`: a catch-up of thousands of threads
+/// on a busy machine takes longer.
+async fn wait_synced_within(core: &Core, host: &str, wait: Duration) -> Result<()> {
     let peer = core
         .state
         .peers
         .get(host)
         .ok_or_else(|| anyhow::anyhow!("peer {host} not registered"))?;
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + wait;
     while !peer.synced() {
         anyhow::ensure!(
             Instant::now() < deadline,
@@ -1582,10 +1648,17 @@ async fn mixed_version_peer_without_agent_reads_marks_unsynced_stale_and_preserv
         connected: AtomicBool::new(true),
         capabilities: vec![crate::link::SNAPSHOT_SINCE.to_owned()],
         items_since_calls: AtomicUsize::new(0),
+        snapshot_calls: AtomicUsize::new(0),
+        since_calls: AtomicUsize::new(0),
+        replica_calls: AtomicUsize::new(0),
         reply_bytes: AtomicUsize::new(0),
         simulated_rtt: Mutex::new(Duration::ZERO),
         items_gate: Mutex::new(None),
         snapshot_hook: Mutex::new(None),
+        tail_hook: Mutex::new(None),
+        fail_replica: AtomicUsize::new(0),
+        policy: Mutex::new(crate::session::CallPolicy::default()),
+        reply_hook: Mutex::new(None),
         items_hook: Mutex::new(None),
     });
     let peer = Arc::new(Peer::new(
@@ -4393,5 +4466,1543 @@ async fn deferred_open_reconciliation_clears_replica_complete_for_rollback_safet
         );
         assert!(store.item(&bg_tid, "open-12")?.is_some());
     }
+    Ok(())
+}
+
+// ---- PEER_TAIL: a hub that tails its owner's log ---------------------------
+
+fn control_item(thread_id: &str, id: &str, kind: ItemKind, state: ItemState) -> RuntimeEvent {
+    let RuntimeEvent::Item { mut item } = make_item(thread_id, id, "Which one?", state) else {
+        unreachable!("make_item makes an item event");
+    };
+    item.kind = kind;
+    RuntimeEvent::Item { item }
+}
+
+/// Waits until `check` holds, for at most 20 seconds.
+async fn until(what: &str, mut check: impl FnMut() -> Result<bool>) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if check()? {
+            return Ok(());
+        }
+        anyhow::ensure!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Registers `remote` as a peer of `hub` over `session` and waits for its
+/// catch-up.
+async fn link(hub: &Core, remote: &Core, session: Arc<LiveSession>) -> Result<Arc<Peer>> {
+    link_within(hub, remote, session, Duration::from_secs(45)).await
+}
+
+async fn link_within(
+    hub: &Core,
+    remote: &Core,
+    session: Arc<LiveSession>,
+    wait: Duration,
+) -> Result<Arc<Peer>> {
+    let host = remote.state.host.clone();
+    let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session));
+    hub.state.peers.register(peer.clone())?;
+    crate::peers::spawn_sync(hub, &host);
+    wait_synced_within(hub, &host, wait).await?;
+    Ok(peer)
+}
+
+/// A core over `root` whose store holds the store's lock, so a test can
+/// reopen it as the next launch does (`stop_all_tests::reopen_with`).
+fn locked_core(root: &Path) -> Result<Core> {
+    let state = State::new(
+        Install {
+            root: root.to_path_buf(),
+            resource_dir: root.to_path_buf(),
+            system_config_dir: root.to_path_buf(),
+            version: "test".into(),
+        },
+        crate::stop_all_tests::locked_store(root)?,
+        Config::default(),
+        None,
+    )?;
+    Ok(Core::new(
+        Arc::new(state),
+        Arc::new(Capture::default()),
+        Arc::new(NoopPlatform),
+    ))
+}
+
+/// `PEER_TAIL` hub ↔ `PEER_TAIL` owner: a link-up of 300 threads takes no
+/// snapshot, only pages of the owner's log; a reconnect reads only what
+/// changed since its cursor; a thread's items arrive on its first read.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_link_up_takes_no_snapshot_and_reconnects_from_its_cursor() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let mut ids = Vec::new();
+    {
+        let mut store = remote.state.store.lock();
+        for n in 0..300 {
+            let id = Uuid::new_v4().to_string();
+            store.create(&id, &format!("Remote {n}"), ws("/work", None, None))?;
+            ids.push(id);
+        }
+    }
+    for (n, id) in ids.iter().take(30).enumerate() {
+        crate::agent::emit(
+            &remote,
+            id,
+            make_item(id, "a1", &format!("answer {n}"), ItemState::Complete),
+        );
+    }
+    crate::agent::emit(
+        &remote,
+        &ids[1],
+        control_item(&ids[1], "ask", ItemKind::Question, ItemState::Pending),
+    );
+
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let started = Instant::now();
+    let peer = link(&hub, &remote, session.clone()).await?;
+    let link_up = started.elapsed();
+    assert!(crate::peers::tails(&hub, &peer));
+    assert_eq!(session.snapshot_calls.load(Ordering::Relaxed), 0);
+    let boot_calls = session.replica_calls.load(Ordering::Relaxed);
+    let boot_bytes = session.reply_bytes.load(Ordering::Relaxed);
+    assert!(boot_calls >= 1);
+    {
+        let store = hub.state.store.lock();
+        assert_eq!(store.replicas_of(&host)?.len(), 300);
+        assert_eq!(store.thread(&ids[7])?.title, "Remote 7");
+        assert!(store.peer_cursor(&host)?.is_some());
+        // An open question is held at once; the rest of a transcript waits for its read.
+        assert!(store.item(&ids[1], "ask")?.is_some());
+        assert!(store.item(&ids[0], "a1")?.is_none());
+    }
+    crate::replica::complete_before_read(&hub, &ids[0]).await?;
+    let item = hub
+        .state
+        .store
+        .lock()
+        .item(&ids[0], "a1")?
+        .expect("a1 read");
+    assert_eq!(item["text"], "answer 0");
+
+    // A reconnect after changes reads them from its cursor.
+    remote
+        .state
+        .store
+        .lock()
+        .patch(json!({"id": ids[9], "title": "Renamed"}))?;
+    let (calls, bytes) = (
+        session.replica_calls.load(Ordering::Relaxed),
+        session.reply_bytes.load(Ordering::Relaxed),
+    );
+    let again = Instant::now();
+    crate::peers::spawn_sync(&hub, &host);
+    wait_synced(&hub, &host).await?;
+    let reconnect = again.elapsed();
+    let reconnect_calls = session.replica_calls.load(Ordering::Relaxed) - calls;
+    let reconnect_bytes = session.reply_bytes.load(Ordering::Relaxed) - bytes;
+    assert_eq!(session.snapshot_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(reconnect_calls, 1, "a reconnect is one page of changes");
+    assert_eq!(hub.state.store.lock().thread(&ids[9])?.title, "Renamed");
+    eprintln!(
+        "peer tail: link-up of 300 threads {boot_calls} calls {boot_bytes} B {} ms; \
+         reconnect {reconnect_calls} call {reconnect_bytes} B {} ms",
+        link_up.as_millis(),
+        reconnect.as_millis()
+    );
+    Ok(())
+}
+
+/// Steady state: what changes on the owner reaches the hub's copies with a
+/// `PEER_HEAD` notice, new threads, renames, queues, approvals and their
+/// settling, deletions, all without a snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_notices_bring_each_change() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let (a, b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&a, "A", ws("/work", None, None))?;
+        store.create(&b, "B", ws("/work", None, None))?;
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = link(&hub, &remote, session.clone()).await?;
+
+    let c = Uuid::new_v4().to_string();
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&c, "C", ws("/work", None, None))?;
+        store.patch(json!({"id": a, "title": "A renamed"}))?;
+        store.enqueue(&b, "queued prompt".into(), Vec::new(), Vec::new())?;
+    }
+    crate::agent::emit(
+        &remote,
+        &a,
+        control_item(&a, "q1", ItemKind::Question, ItemState::Pending),
+    );
+    crate::agent::emit(
+        &remote,
+        &a,
+        make_item(&a, "r1", "a reply", ItemState::Complete),
+    );
+    crate::peers::notice(&hub, &host);
+    until("the changes", || {
+        let store = hub.state.store.lock();
+        Ok(store.find_thread(&c)?.is_some()
+            && store.thread(&a)?.title == "A renamed"
+            && store.queued(Some(&b))?.len() == 1
+            && store.item(&a, "q1")?.is_some())
+    })
+    .await?;
+    assert!(
+        peer.is_deferred(&a),
+        "a thread whose items changed waits for its read"
+    );
+    assert!(hub.state.store.lock().item(&a, "r1")?.is_none());
+
+    // The question settles and a thread goes: both reach the hub.
+    crate::agent::emit(
+        &remote,
+        &a,
+        control_item(&a, "q1", ItemKind::Question, ItemState::Resolved),
+    );
+    remote.state.store.lock().mark_deleted(&b)?;
+    crate::peers::notice(&hub, &host);
+    until("the settling and the deletion", || {
+        let store = hub.state.store.lock();
+        Ok(store.item(&a, "q1")?.is_none() && store.deleted(&b)?)
+    })
+    .await?;
+    crate::replica::complete_before_read(&hub, &a).await?;
+    let settled = hub.state.store.lock().item(&a, "q1")?.expect("q1 read");
+    assert_eq!(settled["state"], "resolved");
+    assert!(hub.state.store.lock().item(&a, "r1")?.is_some());
+    assert_eq!(session.snapshot_calls.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+/// `PEER_TAIL` hub ↔ owner from before it: the hub falls back to snapshots.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_hub_falls_back_to_snapshots_for_an_older_owner() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Legacy", ws("/work", None, None))?;
+    let session = LiveSession::new(remote.clone(), hub.state.host.clone());
+    let peer = link(&hub, &remote, session.clone()).await?;
+    assert!(!crate::peers::tails(&hub, &peer));
+    assert!(session.snapshot_calls.load(Ordering::Relaxed) >= 1);
+    assert_eq!(session.replica_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(hub.state.store.lock().thread(&id)?.title, "Legacy");
+    Ok(())
+}
+
+/// Rollback: a hub that tailed its owner's log, then runs a build from
+/// before `PEER_TAIL` (or links to one), catches up from the same cursor
+/// with `SnapshotSince` instead of a whole snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_cursor_serves_a_snapshot_since_after_rollback() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Before", ws("/work", None, None))?;
+    link(
+        &hub,
+        &remote,
+        LiveSession::tailing(remote.clone(), hub.state.host.clone()),
+    )
+    .await?;
+    hub.state
+        .peers
+        .unregister(&host, &hub.state.peers.get(&host).expect("linked").session);
+    remote
+        .state
+        .store
+        .lock()
+        .patch(json!({"id": id, "title": "After"}))?;
+    let legacy = LiveSession::new(remote.clone(), hub.state.host.clone());
+    link(&hub, &remote, legacy.clone()).await?;
+    assert_eq!(
+        legacy.since_calls.load(Ordering::Relaxed),
+        legacy.snapshot_calls.load(Ordering::Relaxed),
+        "the catch-up after a rollback is since the tail's cursor, never whole"
+    );
+    assert_eq!(legacy.since_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(hub.state.store.lock().thread(&id)?.title, "After");
+    assert!(
+        hub.state.store.lock().peer_cursor(&host)?.is_some(),
+        "the catch-up since the tail's cursor keeps a cursor"
+    );
+    Ok(())
+}
+
+/// The owner's side over real `serve::data` framing: a hub that tails its
+/// log is sent none of the transcript of the threads it does not show, the
+/// whole of the one it shows, and `PEER_HEAD` notices; a hub from before
+/// `PEER_TAIL` is sent every thread's.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_owner_sends_only_the_shown_threads_transcript() -> Result<()> {
+    let (tail_unshown, tail_shown, tail_heads) = owner_feed(true).await?;
+    let (legacy_unshown, legacy_shown, legacy_heads) = owner_feed(false).await?;
+    eprintln!(
+        "owner feed, 20 threads x 5 chunks: unshown transcript bytes {tail_unshown} (peer tail) vs {legacy_unshown} (legacy); shown {tail_shown} vs {legacy_shown}"
+    );
+    assert_eq!(tail_unshown, 0);
+    assert!(tail_shown > 0);
+    assert!(tail_heads > 0);
+    assert!(legacy_unshown > 0);
+    assert!(legacy_shown > 0);
+    assert_eq!(legacy_heads, 0);
+    Ok(())
+}
+
+/// Runs one owner's data connection to a hub that shows one of 20 busy
+/// threads, which tails the owner's log when `tails`; answers the bytes of
+/// item frames of the other threads and of the shown one, and how many
+/// `PEER_HEAD` notices came.
+async fn owner_feed(tails: bool) -> Result<(usize, usize, usize)> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let remote_root = tempfile::tempdir()?;
+    let broadcast = Arc::new(Broadcast::default());
+    let remote = core_with(remote_root.path(), broadcast.clone())?;
+    let mut ids = Vec::new();
+    {
+        let mut store = remote.state.store.lock();
+        for n in 0..20 {
+            let id = Uuid::new_v4().to_string();
+            store.create(&id, &format!("Busy {n}"), ws("/work", None, None))?;
+            ids.push(id);
+        }
+    }
+    let shown = ids[0].clone();
+    let clients = Arc::new(Clients::default());
+    let client = ClientId::fresh();
+    clients.show_for_test(&client, Some(shown.clone()));
+    let calls = Arc::new(crate::link::serve::Calls::new("hub".into()));
+    if tails {
+        calls.set_capabilities(&crate::peers::dial_capabilities());
+    }
+    let (daemon_end, client_end) = tokio::io::duplex(1 << 20);
+    let (daemon_read, daemon_write) = tokio::io::split(daemon_end);
+    let hello = Hello {
+        role: Role::Data,
+        client,
+        protocol: PROTOCOL,
+        host: "hub".into(),
+        name: "hub".into(),
+        version: "test".into(),
+        instance: "hub-inst".into(),
+        capabilities: Vec::new(),
+        link_level: LINK_LEVEL,
+        shared: false,
+        os: None,
+        home: None,
+    };
+    let events = broadcast.subscribe();
+    let (serve_remote, serve_clients) = (remote.clone(), clients.clone());
+    let server = tokio::spawn(async move {
+        let mut inbound = Inbound::peer("hub", calls);
+        inbound.delta_rev = true;
+        inbound.peer_supports_windows_paths = true;
+        let _ = data(
+            BufReader::new(daemon_read).lines(),
+            daemon_write,
+            hello,
+            &serve_remote,
+            &serve_clients,
+            &inbound,
+            events,
+            Feed::Events {
+                selected: |_: &str| false,
+            },
+            || {},
+        )
+        .await;
+    });
+    let (client_read, mut client_write) = tokio::io::split(client_end);
+    let mut lines = BufReader::new(client_read).lines();
+    if tails {
+        // A tailing hub's first read of the owner's log, which turns the
+        // feed down; the test waits for its reply before the threads work.
+        use tokio::io::AsyncWriteExt;
+        let call = encode(&Line::Msg(DataMsg::Call {
+            id: crate::link::wire::CallId(1),
+            request: Request::Pull {
+                call: "sync".into(),
+                args: json!({"replica": true, "boot": ""}),
+                bulk: true,
+            },
+        }));
+        client_write
+            .write_all(format!("{call}\n").as_bytes())
+            .await?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "the replica read was never answered"
+            );
+            let Ok(Ok(Some(line))) =
+                tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
+            else {
+                continue;
+            };
+            if matches!(
+                serde_json::from_str::<Line<DataMsg>>(&line),
+                Ok(Line::Msg(DataMsg::Reply { .. }))
+            ) {
+                break;
+            }
+        }
+    }
+    for chunk in 0..5 {
+        for id in &ids {
+            crate::agent::emit(
+                &remote,
+                id,
+                make_item(
+                    id,
+                    "r",
+                    &"word ".repeat(40 * (chunk + 1)),
+                    ItemState::Running,
+                ),
+            );
+        }
+    }
+    for id in &ids {
+        crate::agent::emit(&remote, id, make_item(id, "r", "done", ItemState::Complete));
+    }
+    // The shown thread's last item ends the transcript this test reads.
+    crate::agent::emit(
+        &remote,
+        &shown,
+        make_item(&shown, "end", "end", ItemState::Complete),
+    );
+    let (mut unshown, mut shown_bytes, mut heads) = (0, 0, 0);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut ended = false;
+    while !ended || (tails && heads == 0) {
+        anyhow::ensure!(Instant::now() < deadline, "the owner's feed did not end");
+        let Ok(Ok(Some(line))) =
+            tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await
+        else {
+            continue;
+        };
+        let thread = match serde_json::from_str::<Line<DataMsg>>(&line) {
+            Ok(Line::Msg(DataMsg::Event { name, payload })) => {
+                if name == crate::peers::PEER_HEAD {
+                    heads += 1;
+                    continue;
+                }
+                let payload: Value = serde_json::from_str(payload.get())?;
+                if payload["kind"] != "item" {
+                    continue;
+                }
+                if payload["item"]["id"] == "end" {
+                    ended = true;
+                }
+                payload["threadId"].as_str().map(str::to_owned)
+            }
+            Ok(Line::Msg(DataMsg::Delta { thread, .. })) => Some(thread),
+            _ => None,
+        };
+        match thread {
+            Some(thread) if thread == shown => shown_bytes += line.len(),
+            Some(_) => unshown += line.len(),
+            None => {}
+        }
+    }
+    server.abort();
+    Ok((unshown, shown_bytes, heads))
+}
+
+/// Which broadcast frames a tailing hub is sent: the shown thread's every
+/// event, another thread's tools, compacting, deletion and control items,
+/// and every frame that is not a thread's row; never another thread's
+/// transcript or status, nor the warps it reads from the log.
+#[test]
+fn peer_tail_frames_a_tailing_hub_is_sent() {
+    let wants = |line: Value| {
+        crate::link::serve::tail_peer_wants(&line.to_string(), |thread| thread == "shown")
+    };
+    let event = |payload: Value| json!({"event": "river-pilot-event", "payload": payload});
+    assert!(wants(event(
+        json!({"kind": "item", "threadId": "shown", "item": {"kind": "assistant"}})
+    )));
+    assert!(!wants(event(
+        json!({"kind": "item", "threadId": "other", "item": {"kind": "assistant", "text": "x"}})
+    )));
+    assert!(!wants(event(
+        json!({"kind": "status", "threadId": "other", "status": "running"})
+    )));
+    assert!(!wants(event(json!({"kind": "reply", "threadId": "other"}))));
+    for kind in ["approval", "question", "system"] {
+        assert!(wants(event(
+            json!({"kind": "item", "threadId": "other", "item": {"kind": kind}})
+        )));
+    }
+    for kind in ["tools", "compacting", "threadDeleted"] {
+        assert!(wants(event(json!({"kind": kind, "threadId": "other"}))));
+    }
+    assert!(wants(event(json!({"kind": "sidebar"}))));
+    assert!(wants(
+        json!({"event": "river-pilot-needs-human", "payload": []})
+    ));
+    assert!(wants(
+        json!({"event": "river-pilot-changed", "payload": {"threadId": "other"}})
+    ));
+    assert!(!wants(json!({"event": "river-pilot-warps", "payload": []})));
+}
+
+/// The stale-event regression of the snapshot catch-up, on the log's: an
+/// owner's events from before the first read, held by the hub while it
+/// reads, never rewind the newer rows that read wrote, nor a transcript
+/// its next read completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_held_events_do_not_clobber_newer_rows() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote_capture = Arc::new(Capture::default());
+    let remote = core_with(remote_root.path(), remote_capture.clone())?;
+    let host = remote.state.host.clone();
+    let thread_id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&thread_id, "Worker A", ws("/tmp", None, None))?;
+    let status = |status| RuntimeEvent::Status {
+        status,
+        turn: true,
+        failed_on: None,
+    };
+    let tools = |running: Vec<String>| RuntimeEvent::Tools {
+        waiting: !running.is_empty(),
+        running,
+    };
+    crate::agent::emit(&remote, &thread_id, status(Status::Running));
+    crate::agent::emit(&remote, &thread_id, tools(vec!["bash".into()]));
+    crate::agent::emit(
+        &remote,
+        &thread_id,
+        make_item(&thread_id, "reply1", "partial", ItemState::Running),
+    );
+    crate::agent::emit(
+        &remote,
+        &thread_id,
+        RuntimeEvent::Compacting { compacting: true },
+    );
+    let early: Vec<(String, Value)> = remote_capture.events.lock().clone();
+    crate::agent::emit(
+        &remote,
+        &thread_id,
+        make_item(&thread_id, "reply1", "final answer", ItemState::Complete),
+    );
+    crate::agent::emit(&remote, &thread_id, tools(Vec::new()));
+    crate::agent::emit(
+        &remote,
+        &thread_id,
+        RuntimeEvent::Compacting { compacting: false },
+    );
+    crate::agent::emit(&remote, &thread_id, status(Status::Idle));
+
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    {
+        let (hub, host) = (hub.clone(), host.clone());
+        *session.snapshot_hook.lock() = Some(Box::new(move || {
+            for (name, payload) in &early {
+                if name == "river-pilot-event" {
+                    let _ = crate::peers::receive(&hub, &host, name, payload);
+                }
+            }
+        }));
+    }
+    hub.state.view.lock().selected = Some(thread_id.clone());
+    link(&hub, &remote, session.clone()).await?;
+    assert_eq!(session.snapshot_calls.load(Ordering::Relaxed), 0);
+    let replica = hub.state.store.lock().thread(&thread_id)?;
+    assert_eq!(replica.status, Status::Idle, "held status rewound the row");
+    assert!(replica.running_tools.is_empty(), "held tools came back");
+    assert!(!replica.compacting, "held compacting came back");
+    crate::replica::complete_before_read(&hub, &thread_id).await?;
+    let item = hub
+        .state
+        .store
+        .lock()
+        .item(&thread_id, "reply1")?
+        .expect("reply1 read");
+    assert_eq!(item["state"], "complete", "{item}");
+    assert_eq!(item["text"], "final answer", "{item}");
+    Ok(())
+}
+
+/// A hub that cannot keep a thread's flags is sent nothing of it through
+/// the log: not its row, its queue, nor a request either end of which it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_withholds_flagged_threads_and_their_requests() -> Result<()> {
+    let remote_root = tempfile::tempdir()?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let (public, private, other) = (
+        Uuid::new_v4().to_string(),
+        Uuid::new_v4().to_string(),
+        Uuid::new_v4().to_string(),
+    );
+    {
+        let mut store = remote.state.store.lock();
+        for id in [&public, &private, &other] {
+            store.create(id, "Thread", ws("/work", None, None))?;
+        }
+        let mut flagged = store.thread(&private)?;
+        flagged.flags.insert("private".into());
+        store.save_thread(&flagged)?;
+        store.enqueue(&private, "SECRET_QUEUED".into(), Vec::new(), Vec::new())?;
+        let caller = |thread: &str| crate::delegation::Caller::Thread {
+            thread: thread.to_owned(),
+        };
+        store.enqueue_request(
+            &private,
+            "SECRET_TO_PRIVATE".into(),
+            Vec::new(),
+            Vec::new(),
+            caller(&public),
+            None,
+        )?;
+        store.enqueue_request(
+            &other,
+            "SECRET_FROM_PRIVATE".into(),
+            Vec::new(),
+            Vec::new(),
+            caller(&private),
+            None,
+        )?;
+        store.enqueue_request(
+            &other,
+            "public request".into(),
+            Vec::new(),
+            Vec::new(),
+            caller(&public),
+            None,
+        )?;
+    }
+    let pull = |args: Value| {
+        handle_in(
+            &remote,
+            Actor::Peer("hub".into()),
+            Request::Pull {
+                call: "sync".into(),
+                args,
+                bulk: true,
+            },
+            None,
+        )
+    };
+    let boot = pull(json!({"replica": true, "boot": ""})).await?;
+    let text = boot.to_string();
+    assert!(!text.contains("SECRET"), "a withheld thread leaked: {text}");
+    assert!(text.contains("public request"));
+    let row = boot["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| entry["tbl"] == "thread" && entry["key"] == json!(private))
+        .map(|entry| entry["row"].clone());
+    assert_eq!(row, Some(Value::Null), "the withheld thread reads as gone");
+    let tail = pull(json!({
+        "replica": true,
+        "generation": boot["generation"],
+        "after": 0,
+        "full": true,
+    }))
+    .await?;
+    let text = tail.to_string();
+    assert!(!text.contains("SECRET"), "a withheld thread leaked: {text}");
+    Ok(())
+}
+
+/// A warp dissolved on the owner while the link was down is dissolved on
+/// the hub at its next catch-up from the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_brings_a_warp_dissolved_while_away() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    let warp = {
+        let mut store = remote.state.store.lock();
+        store.create(&id, "Member", ws("/work", None, None))?;
+        let warp = store.create_warp("Team")?.id;
+        store.assign_warp(&id, Some(&warp))?;
+        warp
+    };
+    link(
+        &hub,
+        &remote,
+        LiveSession::tailing(remote.clone(), hub.state.host.clone()),
+    )
+    .await?;
+    assert!(hub.state.store.lock().warp(&warp).is_ok());
+    assert_eq!(
+        hub.state.store.lock().thread(&id)?.warp.as_deref(),
+        Some(warp.as_str())
+    );
+    remote.state.store.lock().delete_warp(&warp)?;
+    crate::peers::spawn_sync(&hub, &host);
+    wait_synced(&hub, &host).await?;
+    assert!(hub.state.store.lock().warp(&warp).is_err());
+    assert!(hub.state.store.lock().dissolved_warps()?.contains(&warp));
+    assert_eq!(hub.state.store.lock().thread(&id)?.warp, None);
+    Ok(())
+}
+
+/// End to end over real `serve::data` framing: the owner's `PEER_HEAD`
+/// notices alone bring its changes to the hub, with no snapshot and no call
+/// to `notice` from the test.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_head_notices_over_serve_data_converge() -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let broadcast = Arc::new(Broadcast::default());
+    let remote = core_with(remote_root.path(), broadcast.clone())?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Before", ws("/work", None, None))?;
+    let calls = Arc::new(crate::link::serve::Calls::new("hub".into()));
+    calls.set_capabilities(&crate::peers::dial_capabilities());
+    let (daemon_end, client_end) = tokio::io::duplex(1 << 20);
+    let (daemon_read, daemon_write) = tokio::io::split(daemon_end);
+    let hello = Hello {
+        role: Role::Data,
+        client: ClientId::fresh(),
+        protocol: PROTOCOL,
+        host: hub.state.host.clone(),
+        name: "hub".into(),
+        version: "test".into(),
+        instance: "hub-inst".into(),
+        capabilities: Vec::new(),
+        link_level: LINK_LEVEL,
+        shared: false,
+        os: None,
+        home: None,
+    };
+    let events = broadcast.subscribe();
+    let (serve_remote, clients) = (remote.clone(), Arc::new(Clients::default()));
+    let server = tokio::spawn(async move {
+        let inbound = Inbound::peer("hub", calls);
+        let _ = data(
+            BufReader::new(daemon_read).lines(),
+            daemon_write,
+            hello,
+            &serve_remote,
+            &clients,
+            &inbound,
+            events,
+            Feed::Events {
+                selected: |_: &str| false,
+            },
+            || {},
+        )
+        .await;
+    });
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    link(&hub, &remote, session.clone()).await?;
+    let (reading_hub, reading_host) = (hub.clone(), host.clone());
+    let reader = tokio::spawn(async move {
+        let (client_read, _client_write) = tokio::io::split(client_end);
+        let mut lines = BufReader::new(client_read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Ok(Line::Msg(DataMsg::Event { name, payload })) =
+                serde_json::from_str::<Line<DataMsg>>(&line)
+                && let Ok(payload) = serde_json::from_str::<Value>(payload.get())
+            {
+                let _ =
+                    crate::peers::receive_all(&reading_hub, &reading_host, vec![(name, payload)]);
+            }
+        }
+    });
+    let made = Uuid::new_v4().to_string();
+    {
+        let mut store = remote.state.store.lock();
+        store.patch(json!({"id": id, "title": "After"}))?;
+        store.create(&made, "Made", ws("/work", None, None))?;
+    }
+    until("the notices' changes", || {
+        let store = hub.state.store.lock();
+        Ok(store.thread(&id)?.title == "After" && store.find_thread(&made)?.is_some())
+    })
+    .await?;
+    assert_eq!(session.snapshot_calls.load(Ordering::Relaxed), 0);
+    server.abort();
+    reader.abort();
+    Ok(())
+}
+
+/// Rollback on disk: a hub that tailed its owner, restarted on a build
+/// that only snapshots, catches up from the cursor it saved, since that
+/// cursor.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_cursor_survives_a_restart_into_snapshot_since() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Before", ws("/work", None, None))?;
+    let hub = locked_core(hub_root.path())?;
+    link(
+        &hub,
+        &remote,
+        LiveSession::tailing(remote.clone(), hub.state.host.clone()),
+    )
+    .await?;
+    remote
+        .state
+        .store
+        .lock()
+        .patch(json!({"id": id, "title": "After"}))?;
+    let hub = crate::stop_all_tests::reopen_with(hub, || locked_core(hub_root.path())).await?;
+    assert!(hub.state.store.lock().peer_cursor(&host)?.is_some());
+    assert_eq!(hub.state.store.lock().thread(&id)?.title, "Before");
+    let legacy = LiveSession::new(remote.clone(), hub.state.host.clone());
+    link(&hub, &remote, legacy.clone()).await?;
+    assert_eq!(legacy.snapshot_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(legacy.since_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(hub.state.store.lock().thread(&id)?.title, "After");
+    Ok(())
+}
+
+/// Scale: 3,000 threads, as a busy host holds. Measures a link-up from the
+/// log against a whole snapshot, a reconnect, and a pass a notice starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_scale_3000_threads() -> Result<()> {
+    let remote_root = tempfile::tempdir()?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let mut ids = Vec::new();
+    {
+        let mut store = remote.state.store.lock();
+        for n in 0..3000 {
+            let id = Uuid::new_v4().to_string();
+            store.create(&id, &format!("Remote {n}"), ws("/work", None, None))?;
+            ids.push(id);
+        }
+    }
+    let measure = |tails: bool| {
+        let remote = remote.clone();
+        async move {
+            let hub_root = tempfile::tempdir()?;
+            let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+            let session = LiveSession::with(remote.clone(), hub.state.host.clone(), tails);
+            let started = Instant::now();
+            link_within(&hub, &remote, session.clone(), Duration::from_secs(600)).await?;
+            let up = started.elapsed();
+            anyhow::ensure!(
+                hub.state
+                    .store
+                    .lock()
+                    .replicas_of(&remote.state.host)?
+                    .len()
+                    == 3000
+            );
+            let bytes = session.reply_bytes.load(Ordering::Relaxed);
+            let started = Instant::now();
+            crate::peers::spawn_sync(&hub, &remote.state.host);
+            wait_synced_within(&hub, &remote.state.host, Duration::from_secs(600)).await?;
+            let again = (
+                started.elapsed(),
+                session.reply_bytes.load(Ordering::Relaxed) - bytes,
+            );
+            let snapshots = session.snapshot_calls.load(Ordering::Relaxed);
+            hub.state.agent.shutdown();
+            Ok::<_, anyhow::Error>((up, bytes, again, snapshots, hub_root, hub))
+        }
+    };
+    let (tail_up, tail_bytes, tail_again, tail_snapshots, _tail_root, hub) = measure(true).await?;
+    let (legacy_up, legacy_bytes, legacy_again, _, _legacy_root, _legacy) = measure(false).await?;
+    assert_eq!(tail_snapshots, 0);
+    // One thread changes; the pass its notice starts reads that one.
+    remote
+        .state
+        .store
+        .lock()
+        .patch(json!({"id": ids[17], "title": "Renamed"}))?;
+    let peer = hub.state.peers.get(&host).expect("linked");
+    let started = Instant::now();
+    let tailed = crate::peers::tail_pass(&hub, &peer, false).await?;
+    let pass = started.elapsed();
+    assert_eq!(tailed.threads, 1);
+    assert_eq!(hub.state.store.lock().thread(&ids[17])?.title, "Renamed");
+    eprintln!(
+        "3000 threads: link-up from the log {} ms {tail_bytes} B vs whole snapshot {} ms {legacy_bytes} B; \
+         reconnect {} ms {} B vs {} ms {} B; one change's pass {} ms {} B",
+        tail_up.as_millis(),
+        legacy_up.as_millis(),
+        tail_again.0.as_millis(),
+        tail_again.1,
+        legacy_again.0.as_millis(),
+        legacy_again.1,
+        pass.as_millis(),
+        tailed.bytes,
+    );
+    Ok(())
+}
+
+/// A delayed event the owner sent before a steady-state pass read its log
+/// never brings back what that pass settled.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_a_delayed_event_does_not_undo_a_pass() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote_capture = Arc::new(Capture::default());
+    let remote = core_with(remote_root.path(), remote_capture.clone())?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Asks", ws("/work", None, None))?;
+    link(
+        &hub,
+        &remote,
+        LiveSession::tailing(remote.clone(), hub.state.host.clone()),
+    )
+    .await?;
+    crate::agent::emit(
+        &remote,
+        &id,
+        control_item(&id, "q", ItemKind::Question, ItemState::Pending),
+    );
+    let asked = remote_capture
+        .events
+        .lock()
+        .iter()
+        .rev()
+        .find(|(name, payload)| name == "river-pilot-event" && payload["item"]["id"] == "q")
+        .cloned()
+        .expect("the question's event");
+    crate::agent::emit(
+        &remote,
+        &id,
+        control_item(&id, "q", ItemKind::Question, ItemState::Resolved),
+    );
+    crate::peers::notice(&hub, &host);
+    until("the settled question", || {
+        Ok(hub.state.store.lock().item(&id, "q")?.is_none()
+            && hub
+                .state
+                .peers
+                .get(&host)
+                .is_some_and(|peer| peer.is_deferred(&id)))
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    crate::peers::receive(&hub, &host, &asked.0, &asked.1)?;
+    assert!(
+        hub.state.store.lock().item(&id, "q")?.is_none(),
+        "a delayed pending question came back after the pass settled it"
+    );
+    Ok(())
+}
+
+/// The same delayed event, arriving while a pass reads (after the owner
+/// answered, before the pass wrote), is held and dropped with the pass's
+/// fence, never applied over what the pass settles.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_an_event_during_a_pass_does_not_undo_it() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote_capture = Arc::new(Capture::default());
+    let remote = core_with(remote_root.path(), remote_capture.clone())?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Asks", ws("/work", None, None))?;
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    link(&hub, &remote, session.clone()).await?;
+    crate::agent::emit(
+        &remote,
+        &id,
+        control_item(&id, "q", ItemKind::Question, ItemState::Pending),
+    );
+    let asked = remote_capture
+        .events
+        .lock()
+        .iter()
+        .rev()
+        .find(|(name, payload)| name == "river-pilot-event" && payload["item"]["id"] == "q")
+        .cloned()
+        .expect("the question's event");
+    crate::agent::emit(
+        &remote,
+        &id,
+        control_item(&id, "q", ItemKind::Question, ItemState::Resolved),
+    );
+    {
+        let (hub, host) = (hub.clone(), host.clone());
+        *session.tail_hook.lock() = Some(Box::new(move || {
+            let _ = crate::peers::receive(&hub, &host, &asked.0, &asked.1);
+        }));
+    }
+    crate::peers::notice(&hub, &host);
+    until("the pass", || {
+        Ok(hub
+            .state
+            .peers
+            .get(&host)
+            .is_some_and(|peer| peer.is_deferred(&id)))
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        hub.state.store.lock().item(&id, "q")?.is_none(),
+        "a question held during the pass came back over what it settled"
+    );
+    Ok(())
+}
+
+/// More copies to read again than a catch-up names by id: it takes every
+/// thread instead, and ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_too_many_unconfirmed_copies_take_a_boot() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    {
+        let mut store = remote.state.store.lock();
+        for n in 0..300 {
+            store.create(
+                &Uuid::new_v4().to_string(),
+                &format!("T{n}"),
+                ws("/work", None, None),
+            )?;
+        }
+    }
+    link(
+        &hub,
+        &remote,
+        LiveSession::tailing(remote.clone(), hub.state.host.clone()),
+    )
+    .await?;
+    hub.state.store.lock().conn.execute(
+        "INSERT OR IGNORE INTO replica_unconfirmed(thread_id) SELECT id FROM threads WHERE json_extract(body,'$.host')=?1",
+        [&host],
+    )?;
+    assert!(hub.state.store.lock().unconfirmed(&host)?.len() > 256);
+    crate::peers::spawn_sync(&hub, &host);
+    wait_synced(&hub, &host).await?;
+    assert!(hub.state.store.lock().unconfirmed(&host)?.is_empty());
+    assert!(hub.state.store.lock().peer_cursor(&host)?.is_some());
+    Ok(())
+}
+
+/// Warps a hub already holds as the owner sends them are not written
+/// again: a write is this hub's own, would move its head, and around a ring
+/// of hubs would come back forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_unchanged_warps_move_no_head() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    remote.state.store.lock().create_warp("Ring")?;
+    link(
+        &hub,
+        &remote,
+        LiveSession::tailing(remote.clone(), hub.state.host.clone()),
+    )
+    .await?;
+    let mut announcer = crate::sync::Announcer::peer();
+    announcer.due(&hub.state.reader.lock().conn, false)?;
+    crate::peers::spawn_sync(&hub, &host);
+    wait_synced(&hub, &host).await?;
+    assert_eq!(
+        announcer.due(&hub.state.reader.lock().conn, false)?,
+        None,
+        "the hub's own head moved on warps it already held"
+    );
+    Ok(())
+}
+
+/// A boot after the owner's store started again (a restored backup) writes
+/// the owner's rows over the hub's copies whatever their revisions, and a
+/// copy something else wrote is read again at the next link-up.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_boot_and_refresh_replace_stale_copies() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let (a, b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&a, "Owner A", ws("/work", None, None))?;
+        store.create(&b, "Owner B", ws("/work", None, None))?;
+    }
+    link(
+        &hub,
+        &remote,
+        LiveSession::tailing(remote.clone(), hub.state.host.clone()),
+    )
+    .await?;
+    let stale = |id: &str, title: &str| -> Result<()> {
+        let mut store = hub.state.store.lock();
+        let mut copy = store.thread(id)?;
+        copy.title = title.into();
+        copy.rev += 1_000_000;
+        store.replica_put_thread(&copy)?;
+        Ok(())
+    };
+    // A copy an event wrote: read again by id at the next link-up, though
+    // the owner changed the thread too.
+    stale(&a, "Written here")?;
+    remote
+        .state
+        .store
+        .lock()
+        .patch(json!({"id": a, "title": "Owner A again"}))?;
+    crate::peers::spawn_sync(&hub, &host);
+    wait_synced(&hub, &host).await?;
+    assert_eq!(hub.state.store.lock().thread(&a)?.title, "Owner A again");
+    assert!(hub.state.store.lock().unconfirmed(&host)?.is_empty());
+    // A newer-looking copy, unflagged, against a store that started again: the boot wins.
+    stale(&b, "From before the restore")?;
+    {
+        let store = hub.state.store.lock();
+        store.conn.execute("DELETE FROM replica_unconfirmed", [])?;
+        store.conn.execute("DELETE FROM peer_cursors", [])?;
+    }
+    crate::peers::spawn_sync(&hub, &host);
+    wait_synced(&hub, &host).await?;
+    assert_eq!(hub.state.store.lock().thread(&b)?.title, "Owner B");
+    Ok(())
+}
+
+/// A running item's text is rewritten in place with no log entry: after a
+/// link comes back, its thread's next read brings what was written while
+/// it was down.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_reconnect_reads_running_items_again() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Streams", ws("/work", None, None))?;
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(&id, "r", "the start", ItemState::Running),
+    );
+    let peer = link(
+        &hub,
+        &remote,
+        LiveSession::tailing(remote.clone(), hub.state.host.clone()),
+    )
+    .await?;
+    crate::replica::complete_before_read(&hub, &id).await?;
+    assert_eq!(
+        hub.state.store.lock().item(&id, "r")?.expect("r")["text"],
+        "the start"
+    );
+    assert!(!peer.is_deferred(&id));
+    // While the link is down the item streams on, in place.
+    peer.synced.store(false, Ordering::Relaxed);
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(&id, "r", "the start and more", ItemState::Running),
+    );
+    crate::peers::spawn_sync(&hub, &host);
+    wait_synced(&hub, &host).await?;
+    assert!(peer.is_deferred(&id), "a running copy waits for its read");
+    crate::replica::complete_before_read(&hub, &id).await?;
+    assert_eq!(
+        hub.state.store.lock().item(&id, "r")?.expect("r")["text"],
+        "the start and more"
+    );
+    Ok(())
+}
+
+/// A thread deferred twice keeps the incremental cursor of its first
+/// deferral: its copy has been incomplete since, and a cursor read then
+/// would fetch it whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_a_second_deferral_keeps_the_first_cursor() -> Result<()> {
+    let remote_root = tempfile::tempdir()?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let peer = Peer::new(
+        remote.state.host.clone(),
+        "remote-vm".into(),
+        LiveSession::tailing(remote.clone(), "hub".into()),
+    );
+    let incremental = crate::replica::CatchUp {
+        after_seq: 7,
+        refresh: vec!["a".into()],
+        gone_after: Some(("g".into(), 3)),
+        confirm: Vec::new(),
+    };
+    peer.defer(vec![("t".into(), incremental.clone())]);
+    peer.defer(vec![("t".into(), crate::replica::CatchUp::default())]);
+    assert_eq!(peer.deferred_cursor("t"), Some(incremental.clone()));
+    peer.defer(vec![(
+        "t".into(),
+        crate::replica::CatchUp {
+            after_seq: 9,
+            refresh: vec!["b".into()],
+            ..incremental.clone()
+        },
+    )]);
+    let merged = peer.deferred_cursor("t").expect("deferred");
+    assert_eq!(merged.after_seq, 7);
+    assert_eq!(merged.refresh, ["a", "b"]);
+    Ok(())
+}
+
+/// A steady-state pass whose first page settles a question and whose
+/// second page fails: the events it held are dropped, not replayed against
+/// no fence, and a catch-up from the cursor reads what they said.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_a_pass_that_fails_late_replays_nothing() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote_capture = Arc::new(Capture::default());
+    let remote = core_with(remote_root.path(), remote_capture.clone())?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    let mut others = Vec::new();
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&id, "Asks", ws("/work", None, None))?;
+        for n in 0..300 {
+            let other = Uuid::new_v4().to_string();
+            store.create(&other, &format!("O{n}"), ws("/work", None, None))?;
+            others.push(other);
+        }
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    link(&hub, &remote, session.clone()).await?;
+    crate::agent::emit(
+        &remote,
+        &id,
+        control_item(&id, "q", ItemKind::Question, ItemState::Pending),
+    );
+    let asked = remote_capture
+        .events
+        .lock()
+        .iter()
+        .rev()
+        .find(|(name, payload)| name == "river-pilot-event" && payload["item"]["id"] == "q")
+        .cloned()
+        .expect("the question's event");
+    crate::agent::emit(
+        &remote,
+        &id,
+        control_item(&id, "q", ItemKind::Question, ItemState::Resolved),
+    );
+    // Enough changes after the question's that the pass reads two pages.
+    for other in &others {
+        remote
+            .state
+            .store
+            .lock()
+            .patch(json!({"id": other, "title": "Renamed"}))?;
+    }
+    let reads = session.replica_calls.load(Ordering::Relaxed);
+    session.fail_replica.store(reads + 2, Ordering::Relaxed);
+    {
+        let (hub, host) = (hub.clone(), host.clone());
+        *session.tail_hook.lock() = Some(Box::new(move || {
+            let _ = crate::peers::receive(&hub, &host, &asked.0, &asked.1);
+        }));
+    }
+    crate::peers::notice(&hub, &host);
+    until("the failed pass", || {
+        Ok(session.replica_calls.load(Ordering::Relaxed) >= reads + 2)
+    })
+    .await?;
+    *session.tail_hook.lock() = None;
+    wait_synced(&hub, &host).await?;
+    assert!(
+        hub.state.store.lock().item(&id, "q")?.is_none(),
+        "a question held through a failed pass came back"
+    );
+    until("every rename", || {
+        let store = hub.state.store.lock();
+        Ok(others.iter().all(|other| {
+            store
+                .thread(other)
+                .is_ok_and(|thread| thread.title == "Renamed")
+        }))
+    })
+    .await?;
+    wait_synced(&hub, &host).await?;
+    assert!(
+        hub.state.store.lock().item(&id, "q")?.is_none(),
+        "the catch-up after the failed pass brought the question back"
+    );
+    Ok(())
+}
+
+/// Events held during a steady-state pass are filtered by each thread's
+/// transcript fence too, as live events are: a completed item a fetch
+/// already covered does not come back.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_held_events_respect_transcript_fences() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Fenced", ws("/work", None, None))?;
+    let peer = link(
+        &hub,
+        &remote,
+        LiveSession::tailing(remote.clone(), hub.state.host.clone()),
+    )
+    .await?;
+    peer.record_thread_item_fence(&id, 100);
+    peer.held.lock().hold();
+    let RuntimeEvent::Item { item } = make_item(&id, "gone", "deleted since", ItemState::Complete)
+    else {
+        unreachable!("make_item makes an item event");
+    };
+    let mut item = serde_json::to_value(*item)?;
+    item["seq"] = json!(5);
+    crate::peers::receive(
+        &hub,
+        &host,
+        "river-pilot-event",
+        &json!({"kind": "item", "threadId": id, "item": item, "emitSeq": 50}),
+    )?;
+    crate::peers::release_held(&hub, &peer, 0);
+    assert!(
+        hub.state.store.lock().item(&id, "gone")?.is_none(),
+        "a held item its thread's fence covers was written"
+    );
+    assert!(!peer.held.lock().running());
+    Ok(())
+}
+
+/// A thread a hub could not hold (its flags) becomes one it can, with no
+/// other change on the owner: when its flag is cleared, it comes with its
+/// open question; when the hub's link newly keeps the flag, at its next
+/// link-up.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_a_thread_that_becomes_holdable_comes_whole() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let (cleared, kept) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    {
+        let mut store = remote.state.store.lock();
+        for id in [&cleared, &kept] {
+            store.create(id, "Private", ws("/work", None, None))?;
+            let mut flagged = store.thread(id)?;
+            flagged.flags.insert("private".into());
+            store.save_thread(&flagged)?;
+        }
+    }
+    crate::agent::emit(
+        &remote,
+        &cleared,
+        control_item(&cleared, "q", ItemKind::Question, ItemState::Pending),
+    );
+    // What waits on it, and what it waits on: its own queue, a request to it
+    // from a public thread, and its message in a public thread's queue.
+    let (public, waiting) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&public, "Public", ws("/work", None, None))?;
+        store.create(&waiting, "Waiting", ws("/work", None, None))?;
+        let caller = |thread: &str| crate::delegation::Caller::Thread {
+            thread: thread.to_owned(),
+        };
+        store.enqueue(&cleared, "its own".into(), Vec::new(), Vec::new())?;
+        store.enqueue_request(
+            &cleared,
+            "asked of it".into(),
+            Vec::new(),
+            Vec::new(),
+            caller(&public),
+            None,
+        )?;
+        store.enqueue_request(
+            &waiting,
+            "from it".into(),
+            Vec::new(),
+            Vec::new(),
+            caller(&cleared),
+            None,
+        )?;
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    link(&hub, &remote, session.clone()).await?;
+    assert!(hub.state.store.lock().find_thread(&cleared)?.is_none());
+    assert!(
+        hub.state
+            .store
+            .lock()
+            .queued(Some(&waiting))?
+            .iter()
+            .all(|message| message.prompt != "from it"),
+        "a withheld thread's message reached the hub"
+    );
+    assert!(hub.state.store.lock().find_thread(&kept)?.is_none());
+
+    // Its flag cleared: one thread row changes, and brings its question.
+    {
+        let store = remote.state.store.lock();
+        let mut public = store.thread(&cleared)?;
+        public.flags.clear();
+        store.save_thread(&public)?;
+    }
+    crate::peers::notice(&hub, &host);
+    until("the thread made public, whole", || {
+        let store = hub.state.store.lock();
+        let prompts = |id: &str| -> Result<Vec<String>> {
+            Ok(store
+                .queued(Some(id))?
+                .into_iter()
+                .map(|message| message.prompt)
+                .collect())
+        };
+        let requests = store.outstanding_requests()?;
+        Ok(store.find_thread(&cleared)?.is_some()
+            && store.item(&cleared, "q")?.is_some()
+            && prompts(&cleared)?.len() == 2
+            && prompts(&waiting)?.iter().any(|prompt| prompt == "from it")
+            && requests
+                .iter()
+                .any(|request| request["threadId"] == json!(cleared)))
+    })
+    .await?;
+
+    // The hub's link now keeps the flag: the next link-up brings the other.
+    *session.policy.lock() = crate::session::CallPolicy {
+        peer_supports_thread_flags: true,
+        peer_supported_flags: ["private".to_owned()].into(),
+        ..Default::default()
+    };
+    crate::peers::spawn_sync(&hub, &host);
+    wait_synced(&hub, &host).await?;
+    assert!(
+        hub.state.store.lock().find_thread(&kept)?.is_some(),
+        "a flagged thread the link may now hold never came"
+    );
+    Ok(())
+}
+
+/// A row that fails to write fails its page: the cursor stays where it was,
+/// and the page is read and written again by the catch-up that follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_a_row_that_fails_to_write_is_read_again() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Before", ws("/work", None, None))?;
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    link(&hub, &remote, session.clone()).await?;
+    let cursor = hub.state.store.lock().peer_cursor(&host)?;
+    *session.reply_hook.lock() = Some(Box::new(|reply: &mut Value| {
+        for entry in reply["entries"].as_array_mut().into_iter().flatten() {
+            if entry["tbl"] == "thread" && entry["row"]["thread"].is_object() {
+                // A row this hub cannot read as a thread.
+                entry["row"]["thread"]["status"] = json!(["not", "a", "status"]);
+            }
+        }
+    }));
+    remote
+        .state
+        .store
+        .lock()
+        .patch(json!({"id": id, "title": "After"}))?;
+    let reads = session.replica_calls.load(Ordering::Relaxed);
+    crate::peers::notice(&hub, &host);
+    until("the failed page", || {
+        Ok(session.replica_calls.load(Ordering::Relaxed) > reads)
+    })
+    .await?;
+    until("the pass to give up", || {
+        Ok(!hub.state.peers.get(&host).is_some_and(|peer| peer.synced()))
+    })
+    .await?;
+    assert_eq!(
+        hub.state.store.lock().peer_cursor(&host)?,
+        cursor,
+        "a page that failed to write moved the cursor"
+    );
+    assert_eq!(hub.state.store.lock().thread(&id)?.title, "Before");
+    *session.reply_hook.lock() = None;
+    until("the catch-up that follows", || {
+        Ok(hub.state.store.lock().thread(&id)?.title == "After")
+    })
+    .await?;
     Ok(())
 }

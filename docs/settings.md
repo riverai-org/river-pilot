@@ -35,6 +35,7 @@ after a rollback.
 | `memory.toml`, `memory-agent.toml` | Agent memory ([Memory](memory.md)) |
 | `themes/` | Your own themes, read on the machine the window runs on ([Appearance](appearance.md#your-own-theme)) |
 | `AGENTS.md` | Global instructions every thread reads |
+| `skills/` | Your own agent skills, one folder with a `SKILL.md` each. A skill here shadows one of the same name in `~/.agents/skills`, then `~/.claude/skills`; a skill reached twice through symlinks is listed once |
 
 Threads, transcripts, attachments and sign-ins live in the data directory,
 `~/.local/share/river-pilot/`.

@@ -376,38 +376,83 @@ struct AppModelTests {
         url: URL(string: "wss://old-mac.tail1234.ts.net:8722/client")!, pin: Data(repeating: 0x11, count: 32), hostId: "h0",
         hostName: "Old Mac", device: "d0")
 
-    @Test func aLateRefusalFromTheRiverPilotPairedBeforeLeavesTheNewPairing() async throws {
-        // The old River Pilot's handshake is still waiting for its challenge when the new one pairs.
+    @Test func aLateRefusalFromAReplacedSlotLeavesTheNewPairingAndDistinctHostsIsolateRefusals() async throws {
+        // Re-pairing the same host (h1) advances its slot token: a late 4001 from the replaced
+        // slot changes nothing and leaves no notice.
+        let sameHostSaved = DirectPairing(
+            url: URL(string: "wss://ada-mac.tail1234.ts.net:8722/client")!, pin: pin, hostId: "h1",
+            hostName: "Ada's Mac", device: "d1")
+        let old = DaemonSocket([], honoursClose: false)
+        let transport = DaemonTransport([old, DaemonSocket([challenge, welcome]), DaemonSocket([challenge, welcome, hosts])])
+        let model = model(transport, pairings: InMemoryDirectPairingStore(sameHostSaved))
+        model.start()
+        #expect(await until { transport.opened.count == 1 })
+        model.pair(link: link)
+        #expect(await until { model.pairingCompletions == 1 })
+        let handled = model.refusalsHandled
+        old.release(WebSocketClosed(code: Direct.closeNotPaired, reason: "Removed."))
+        #expect(await until { model.refusalsHandled == handled + 1 }, "the model saw the replaced slot's refusal")
+        #expect(model.pairing?.hostId == "h1", "a refusal from a slot already replaced changes nothing")
+        #expect(model.notice == nil)
+    }
+
+    @Test func aRefusalOnOneComputerLeavesOtherPairedComputersConnected() async throws {
+        // Pairing h1 alongside h0 keeps both; a 4001 on h0 forgets only h0 while h1 stays paired.
         let old = DaemonSocket([], honoursClose: false)
         let transport = DaemonTransport([old, DaemonSocket([challenge, welcome]), DaemonSocket([challenge, welcome, hosts])])
         let model = model(transport, pairings: InMemoryDirectPairingStore(Self.saved))
         model.start()
         #expect(await until { transport.opened.count == 1 })
         model.pair(link: link)
-        #expect(await until { model.pairing?.hostId == "h1" })
+        #expect(await until { model.pairings.map(\.hostId) == ["h0", "h1"] })
         let handled = model.refusalsHandled
         old.release(WebSocketClosed(code: Direct.closeNotPaired, reason: "Removed."))
-        #expect(await until { model.refusalsHandled == handled + 1 }, "the model saw the old River Pilot's refusal")
-        #expect(model.pairing?.hostId == "h1", "a refusal from a store already replaced changes nothing")
-        #expect(model.notice == nil)
+        #expect(await until { model.refusalsHandled == handled + 1 })
+        #expect(await until { model.pairings.map(\.hostId) == ["h1"] })
+        #expect(model.notice == "Old Mac removed this phone. Pair again to reconnect.")
     }
 
-    @Test func forgettingTheRiverPilotPairedBeforeLeavesOneThatPairedMeanwhile() async throws {
+    @Test func forgettingARiverPilotLeavesOneThatRePairedMeanwhile() async throws {
+        // Re-pairing the same host (h1) while `unpair` is unanswered replaces the old slot,
+        // closing its socket and leaving the new h1 pairing intact.
+        let sameHostSaved = DirectPairing(
+            url: URL(string: "wss://ada-mac.tail1234.ts.net:8722/client")!, pin: pin, hostId: "h1",
+            hostName: "Ada's Mac", device: "d1")
         let transport = DaemonTransport([
             DaemonSocket([challenge, welcome, hosts]), DaemonSocket([challenge, welcome]), DaemonSocket([challenge, welcome, hosts]),
+        ])
+        let pairings = InMemoryDirectPairingStore(sameHostSaved)
+        let model = model(transport, pairings: pairings)
+        model.start()
+        #expect(await until { model.store.connection == .open })
+        let forgetting = Task { await model.forget(hostId: "h1") }
+        #expect(await until { transport.opened.first?.sent.contains { $0.contains("unpair") } == true })
+        model.pair(link: link)
+        #expect(await until { model.pairingCompletions == 1 })
+        await forgetting.value
+        #expect(model.pairing?.hostId == "h1")
+        #expect(try pairings.load()?.hostId == "h1")
+    }
+
+    @Test func forgettingOneComputerLeavesAnotherPairedMeanwhile() async throws {
+        let oldSocket = DaemonSocket([challenge, welcome, hosts])
+        let transport = DaemonTransport([
+            oldSocket, DaemonSocket([challenge, welcome]), DaemonSocket([challenge, welcome, hosts]),
         ])
         let pairings = InMemoryDirectPairingStore(Self.saved)
         let model = model(transport, pairings: pairings)
         model.start()
         #expect(await until { model.store.connection == .open })
-        // `unpair` goes unanswered until the new River Pilot has replaced the old one.
-        let forgetting = Task { await model.forget() }
-        #expect(await until { transport.opened.first?.sent.contains { $0.contains("unpair") } == true })
+        let forgetting = Task { await model.forget(hostId: "h0") }
+        #expect(await until { oldSocket.sent.contains { $0.contains("unpair") } })
         model.pair(link: link)
-        #expect(await until { model.pairing?.hostId == "h1" })
+        #expect(await until { model.pairings.map(\.hostId) == ["h0", "h1"] })
+        // Drop oldSocket so the unanswered unpair fails and finishes forgetting h0 locally.
+        oldSocket.close()
         await forgetting.value
+        #expect(model.pairings.map(\.hostId) == ["h1"])
         #expect(model.pairing?.hostId == "h1")
-        #expect(try pairings.load()?.hostId == "h1")
+        #expect(try pairings.loadAll().map(\.hostId) == ["h1"])
     }
 
     @Test func aMalformedLinkSaysWhy() {

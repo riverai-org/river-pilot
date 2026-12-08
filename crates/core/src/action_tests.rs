@@ -1040,7 +1040,7 @@ async fn retiring_a_thread_announces_it_and_not_every_retired_thread() {
 }
 
 #[tokio::test]
-async fn retiring_a_thread_announces_the_retired_threads_its_arrangement_moved() {
+async fn retiring_a_thread_announces_no_retired_warp_member() {
     let root = tempfile::tempdir().unwrap();
     let mut store = Store::open(root.path()).unwrap();
     let retired: Vec<String> = (0..3)
@@ -1053,11 +1053,98 @@ async fn retiring_a_thread_announces_the_retired_threads_its_arrangement_moved()
         store.save_thread(&thread).unwrap();
     }
     let retiring = kept_thread(&mut store, root.path());
+    store.assign_warp(&retiring, Some(&warp.id)).unwrap();
     assert_eq!(
         retire_announcing(root.path(), store, &retiring).await,
-        BTreeSet::from([retired[1].clone(), retired[2].clone(), retiring]),
-        "the warp pulls its second thread above the unwarped one; the first and the retiring thread keep their positions"
+        BTreeSet::from([retiring]),
+        "retired warp members stay where they are"
     );
+}
+
+/// Retiring warp members appends each after every retired thread, however
+/// many there are: no other retired row is rewritten or announced.
+#[tokio::test]
+async fn retiring_warp_members_rewrites_and_announces_only_them() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let warp = store.create_warp("Archive")?;
+    let template = kept_thread(&mut store, root.path());
+    store.conn.execute(
+        "WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<1999)
+         INSERT INTO threads(id,body) SELECT 'retired-'||x, json_set(threads.body,'$.id','retired-'||x,'$.placement','retired','$.position',x,'$.warp',CASE WHEN x BETWEEN 500 AND 999 THEN ?2 END) FROM n, threads WHERE threads.id=?1",
+        rusqlite::params![template, warp.id],
+    )?;
+    let retiring: Vec<String> = (0..20)
+        .map(|_| kept_thread(&mut store, root.path()))
+        .collect();
+    for id in &retiring {
+        store.assign_warp(id, Some(&warp.id))?;
+    }
+    let bodies = |store: &Store| -> anyhow::Result<Vec<(String, String)>> {
+        Ok(crate::store::rows(
+            &store.conn,
+            "SELECT json_array(id, body) FROM threads WHERE id LIKE 'retired-%' ORDER BY id",
+            [],
+        )?
+        .into_iter()
+        .map(|row| (row[0].to_string(), row[1].to_string()))
+        .collect())
+    };
+    let before = bodies(&store)?;
+    assert_eq!(before.len(), 2_000);
+    let (core, events) = collecting_core(root.path(), store);
+    let started = std::time::Instant::now();
+    for id in &retiring {
+        retire(&core, id).await?;
+    }
+    let elapsed = started.elapsed();
+    let mut store = core.state.store.lock();
+    assert_eq!(
+        bodies(&store)?,
+        before,
+        "no earlier retired row was rewritten"
+    );
+    let announced: Vec<String> = events
+        .0
+        .lock()
+        .iter()
+        .filter(|event| event["kind"] == "thread")
+        .filter_map(|event| event["threadId"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        announced.iter().cloned().collect::<BTreeSet<_>>(),
+        retiring.iter().cloned().collect::<BTreeSet<_>>()
+    );
+    assert!(
+        announced.len() <= 2 * retiring.len(),
+        "each retirement announces its thread and its queue's lineage, nothing more: {announced:?}"
+    );
+    let mut last = 1_999;
+    for id in &retiring {
+        let thread = store.thread(id)?;
+        assert_eq!(thread.placement, Placement::Retired);
+        assert!(
+            thread.position > last,
+            "{id} appended after every retired thread"
+        );
+        last = thread.position;
+    }
+    eprintln!(
+        "retired {} warp members among 2,000 retired threads in {elapsed:?}",
+        retiring.len()
+    );
+
+    let moved: BTreeSet<String> = store
+        .reorder("retired-1000", 1005, None)?
+        .into_iter()
+        .map(|thread| thread.id)
+        .collect();
+    assert_eq!(
+        moved,
+        (1000..=1005).map(|n| format!("retired-{n}")).collect(),
+        "a move in Retired rewrites only the threads it passes"
+    );
+    Ok(())
 }
 
 /// A thread waiting on a question its caller's request is blocked on.

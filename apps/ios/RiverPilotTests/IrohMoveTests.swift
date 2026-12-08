@@ -749,18 +749,19 @@ struct IrohMoveTests {
 
     // MARK: Another target
 
-    @Test func aVersion1PairingWhileOnIrohEndsTheOldEndpointAndForgetsItsTransportKey() async throws {
+    @Test func aVersion1PairingAddsSecondComputerWithoutEndingTheFirstIrohEndpoint() async throws {
         let (model, session) = try await connectedOverIroh()
-        let old = try #require(endpoints.client(0))
+        let firstEndpoint = try #require(endpoints.client(0))
         let bob = WssSocket([challenge, bobWelcome, hosts])
         bob.responder = answersCalls
         wss.enqueue(bob)
         model.pair(link: bobLink)
-        #expect(await until { model.pairing?.hostId == "h2" })
-        #expect(await until { session.isClosed }, "the old River Pilot's session ends")
-        #expect(await until { old.isClosed }, "and its endpoint")
-        #expect(try transportKeys.load() == nil, "the old pairing's transport key goes with it")
-        #expect(model.pairing?.iroh == nil)
+        #expect(await until { model.pairings.map(\.hostId) == ["h1", "h2"] })
+        #expect(model.pairing?.hostId == "h2")
+        #expect(!session.isClosed, "the existing Iroh computer stays connected alongside the new v1 computer")
+        #expect(!firstEndpoint.isClosed)
+        #expect(try transportKeys.load(endpointId: fakeDaemon.endpointId) == secret)
+        #expect(model.pairing(for: "h2")?.iroh == nil)
     }
 
     /// A moved pairing, connected over Iroh on the first endpoint.
@@ -776,23 +777,22 @@ struct IrohMoveTests {
         return (model, session)
     }
 
-    @Test func pairingAnotherRiverPilotEndsTheConnectionToTheOldOneAndItsEndpoint() async throws {
+    @Test func pairingAnotherRiverPilotKeepsBothConnectedSimultaneously() async throws {
         let (model, session) = try await connectedOverIroh()
-        let old = try #require(endpoints.client(0))
+        let firstEndpoint = try #require(endpoints.client(0))
         model.pair(link: otherLink)
         let pairing = try await irohDial(1)
         #expect(pairing.claim?.code == otherCode)
-        #expect(!session.isClosed, "the River Pilot paired with stays until the new one welcomes the phone")
+        #expect(!session.isClosed, "the River Pilot paired with stays connected while adding another")
         pairing.give(.welcomed(session: FakeSession(), welcome: otherWelcome))
 
-        #expect(await until { model.pairing?.hostId == "h2" })
-        #expect(await until { session.isClosed }, "the old River Pilot's session ends")
-        #expect(old.isClosed, "and its endpoint")
-        model.foregrounded()
-        #expect(await until(.milliseconds(300)) { old.raceCount > 0 } == false, "no race on the old River Pilot's session")
-        let store = try await irohDial(2)
-        #expect(store.daemon.endpointId == otherEndpoint, "the store dials the new River Pilot only")
-        #expect(store.claim == nil)
+        #expect(await until { model.pairings.map(\.hostId) == ["h1", "h2"] })
+        #expect(model.pairing?.hostId == "h2")
+        #expect(!session.isClosed, "both paired computers stay connected simultaneously")
+        #expect(!firstEndpoint.isClosed)
+        let secondStore = try await irohDial(2)
+        #expect(secondStore.daemon.endpointId == otherEndpoint)
+        #expect(secondStore.claim == nil)
     }
 
     @Test func forgettingTheRiverPilotEndsItsConnectionAndEndpoint() async throws {

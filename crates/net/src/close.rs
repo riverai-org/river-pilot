@@ -38,6 +38,10 @@ impl CloseCode {
     /// The computer is not allowed to reach this daemon's `river-pilot/ssh/1`
     /// tunnel, or was disallowed.
     pub const REVOKED: Self = Self(4008);
+    /// The computer may reach this daemon's `river-pilot/ssh/1` tunnel but
+    /// was not granted native `river-pilot/link/1` links, or that grant was
+    /// withdrawn: it links through `river-pilot/ssh/1` instead.
+    pub const NOT_LINKED: Self = Self(4009);
     /// Try again later: the phone retries on its usual backoff. Given when
     /// a pool of connections waiting for their hello is full.
     pub const RETRY: Self = Self(1011);

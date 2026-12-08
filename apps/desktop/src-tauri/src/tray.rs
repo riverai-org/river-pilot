@@ -17,14 +17,14 @@ use tauri::{
 use tracing::{debug, error};
 
 /// Monochrome black + alpha River Pilot mark (`72×72`, `4×` of macOS's `18pt`
-/// status-item height), rendered with `icon_as_template(true)` on macOS so the
-/// menu bar tints it automatically for light, dark, and translucent bars.
-const MACOS_TEMPLATE_ICON: &[u8] = include_bytes!("../icons/tray-template.png");
-
-/// Crisp `64×64` RGBA River Pilot mark on the rounded navy badge, used on
-/// Windows notification areas and Linux `StatusNotifierItem` panels so the icon
-/// stays legible against both light and dark taskbars.
-const COLOR_TRAY_ICON: &[u8] = include_bytes!("../icons/tray.png");
+/// status-item height), shared across macOS, Windows, and Linux.
+///
+/// macOS passes it with `icon_as_template(true)` so AppKit tints it
+/// automatically; Windows and Linux render the same monochrome mark as white
+/// with a subtle dark hairline outline on a transparent background so it
+/// matches macOS without a colored box while staying legible across dark,
+/// light, translucent, accent-colored, and high-contrast taskbars and panels.
+const TRAY_TEMPLATE_ICON: &[u8] = include_bytes!("../icons/tray-template.png");
 
 const SHOW_ID: &str = "tray:show";
 const NEW_THREAD_ID: &str = "tray:new-thread";
@@ -117,16 +117,75 @@ pub(crate) fn should_focus_on_tray_event(macos: bool, event: &TrayIconEvent) -> 
         )
 }
 
-fn icon_bytes(macos: bool) -> &'static [u8] {
-    if macos {
-        MACOS_TEMPLATE_ICON
-    } else {
-        COLOR_TRAY_ICON
+/// Renders the monochrome template mark as pure white over a subtle dark
+/// hairline halo (`3 px` radius at `72×72`, `85%` opacity) on a transparent
+/// background so it stays crisp and legible on dark, light, translucent,
+/// accent-colored, and high-contrast Windows/Linux taskbars and panels.
+fn outline_template_icon(image: &Image<'_>) -> Image<'static> {
+    const RADIUS: i32 = 3;
+    const RADIUS_SQ: i32 = RADIUS * RADIUS;
+    const HALO_NUMERATOR: u32 = 17;
+    const HALO_DENOMINATOR: u32 = 20;
+
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let src = image.rgba();
+    let mut out = vec![0u8; src.len()];
+
+    for y in 0..height {
+        for x in 0..width {
+            let idx = (y * width + x) * 4;
+            let fg_alpha = src[idx + 3];
+            let mut max_neighbor_alpha = fg_alpha;
+            for dy in -RADIUS..=RADIUS {
+                let ny = y as i32 + dy;
+                if ny < 0 || ny >= height as i32 {
+                    continue;
+                }
+                for dx in -RADIUS..=RADIUS {
+                    if dx * dx + dy * dy > RADIUS_SQ {
+                        continue;
+                    }
+                    let nx = x as i32 + dx;
+                    if nx < 0 || nx >= width as i32 {
+                        continue;
+                    }
+                    let neighbor_alpha = src[(ny as usize * width + nx as usize) * 4 + 3];
+                    if neighbor_alpha > max_neighbor_alpha {
+                        max_neighbor_alpha = neighbor_alpha;
+                    }
+                }
+            }
+            if max_neighbor_alpha == 0 {
+                continue;
+            }
+            // Composite straight-alpha white foreground over an 85%-opacity black halo.
+            let fa = f32::from(fg_alpha) / 255.0;
+            let ba = f32::from(
+                ((u32::from(max_neighbor_alpha) * HALO_NUMERATOR) / HALO_DENOMINATOR) as u8,
+            ) / 255.0;
+            let out_alpha = fa + ba * (1.0 - fa);
+            if out_alpha > 0.0 {
+                let gray = (255.0 * fa / out_alpha).round().clamp(0.0, 255.0) as u8;
+                out[idx] = gray;
+                out[idx + 1] = gray;
+                out[idx + 2] = gray;
+                out[idx + 3] = (out_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
     }
+
+    Image::new_owned(out, image.width(), image.height())
 }
 
 fn decode_icon(macos: bool) -> Result<Image<'static>> {
-    Image::from_bytes(icon_bytes(macos)).context("Decoding embedded system tray icon")
+    let template =
+        Image::from_bytes(TRAY_TEMPLATE_ICON).context("Decoding embedded system tray icon")?;
+    if macos {
+        Ok(template)
+    } else {
+        Ok(outline_template_icon(&template))
+    }
 }
 
 /// Records the resolved identity for this process's tray icon during `setup`.
@@ -291,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_macos_template_and_color_tray_icons_decode_cleanly() {
+    fn monochrome_tray_icons_decode_cleanly_for_macos_and_windows_linux() {
         let template = decode_icon(true).expect("macOS template tray PNG must decode");
         assert_eq!(template.width(), 72);
         assert_eq!(template.height(), 72);
@@ -305,27 +364,57 @@ mod tests {
                 .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0),
             "macOS template icon must use pure black RGB channels with alpha mask"
         );
-        let opaque_template_pixels = template
+        let opaque_pixels = template
             .rgba()
             .chunks_exact(4)
             .filter(|px| px[3] > 200)
             .count();
         assert!(
-            opaque_template_pixels > 400,
-            "template mark must have crisp visible coverage, got {opaque_template_pixels}"
+            opaque_pixels > 400,
+            "template mark must have crisp visible coverage, got {opaque_pixels}"
         );
 
-        let color = decode_icon(false).expect("Windows/Linux color tray PNG must decode");
-        assert_eq!(color.width(), 64);
-        assert_eq!(color.height(), 64);
-        assert_eq!(color.rgba().len(), 64 * 64 * 4);
-        // Rounded badge leaves outer corner transparent and center opaque.
-        assert_eq!(color.rgba()[3], 0, "top-left corner outside rounded badge");
-        let center_idx = (32 * 64 + 32) * 4;
-        assert_eq!(
-            color.rgba()[center_idx + 3],
-            255,
-            "badge interior is opaque"
+        let outlined = decode_icon(false).expect("Windows/Linux monochrome tray icon must decode");
+        assert_eq!(outlined.width(), 72);
+        assert_eq!(outlined.height(), 72);
+        assert_eq!(outlined.rgba().len(), template.rgba().len());
+        // Outer corners stay transparent (no colored badge background).
+        assert_eq!(&outlined.rgba()[0..4], &[0, 0, 0, 0]);
+        let last = outlined.rgba().len() - 4;
+        assert_eq!(&outlined.rgba()[last..], &[0, 0, 0, 0]);
+
+        let mut white_core_pixels = 0usize;
+        let mut dark_halo_pixels = 0usize;
+        for (src_px, out_px) in template
+            .rgba()
+            .chunks_exact(4)
+            .zip(outlined.rgba().chunks_exact(4))
+        {
+            assert_eq!(out_px[0], out_px[1], "outlined mark must stay monochrome");
+            assert_eq!(out_px[1], out_px[2], "outlined mark must stay monochrome");
+            if src_px[3] == 255 {
+                assert_eq!(
+                    out_px,
+                    &[255, 255, 255, 255],
+                    "opaque mark interior must be pure white"
+                );
+                white_core_pixels += 1;
+            } else if src_px[3] == 0 && out_px[3] > 0 {
+                assert_eq!(
+                    &out_px[0..3],
+                    &[0, 0, 0],
+                    "halo pixels outside the mark must be dark for light-bar contrast"
+                );
+                dark_halo_pixels += 1;
+            }
+        }
+        assert!(
+            white_core_pixels > 400,
+            "outlined mark must preserve crisp white core, got {white_core_pixels}"
+        );
+        assert!(
+            dark_halo_pixels > 200,
+            "outlined mark must include a dark contrast halo, got {dark_halo_pixels}"
         );
     }
 

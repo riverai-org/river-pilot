@@ -5025,6 +5025,8 @@ fn plans_preserve_tasks_reject_stale_edits_and_build_only_reviewed_idle_work() -
     assert!(prompt.contains("Retry three times."));
     assert!(prompt.contains(id));
     assert!(prompt.contains("Bound retries"));
+    assert!(prompt.contains("\n\nTasks:\n\n```json\n[\n"));
+    assert!(prompt.ends_with("\n```"));
     assert!(store.update_plan(&owner, json!({"id":id,"revision":2,"todos":[{"id":"x","content":"X"},{"id":"x","content":"Y"}]})).is_err());
     assert!(
         store
@@ -5047,6 +5049,38 @@ fn plans_preserve_tasks_reject_stale_edits_and_build_only_reviewed_idle_work() -
     store.enqueue(&owner, "Another request".to_owned(), Vec::new(), Vec::new())?;
     assert!(store.plan_build_prompt(&owner, id, 3).is_err());
     assert_eq!(store.revisions(&owner, id)?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn plan_build_prompt_fences_task_json_and_escapes_embedded_backticks() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let owner = create(&mut store, root.path())?;
+    let plan = store.create_plan(
+        &owner,
+        json!({
+            "name": "Fence check",
+            "overview": "Verify fenced JSON",
+            "plan": "# Fence check\n\nBody.",
+            "todos": [
+                { "id": "fence", "content": "Wrap ```json blocks safely" }
+            ]
+        }),
+    )?;
+    let id = plan["id"].as_str().unwrap();
+    let prompt = store.plan_build_prompt(&owner, id, 1)?;
+    let (_, tasks_section) = prompt
+        .rsplit_once("\n\nTasks:\n\n")
+        .context("missing Tasks section")?;
+    let body = tasks_section
+        .strip_prefix("````json\n")
+        .and_then(|rest| rest.strip_suffix("\n````"))
+        .context("expected 4-backtick json fence around task containing triple backticks")?;
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed[0]["id"], "fence");
+    assert_eq!(parsed[0]["content"], "Wrap ```json blocks safely");
+    assert_eq!(parsed[0]["status"], "pending");
     Ok(())
 }
 
@@ -6875,5 +6909,274 @@ fn a_host_that_turns_shared_takes_only_its_own_warps_and_gives_them_back_when_tr
         |row| row.get(0),
     )?;
     assert_eq!(left, 0);
+    Ok(())
+}
+
+#[test]
+fn store_open_uses_test_wal_normal_sync_and_batches_subschemas_into_one_transaction() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let id = {
+        let mut store = Store::open(root.path())?;
+        let mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        let sync: i64 = store
+            .conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        assert!(mode.eq_ignore_ascii_case("wal"), "expected WAL, got {mode}");
+        assert_eq!(
+            sync, 1,
+            "unit-test WAL store should use synchronous=NORMAL (1)"
+        );
+        create(&mut store, root.path())?
+    };
+
+    // Reopening preserves committed rows and keeps WAL + synchronous=NORMAL in unit tests.
+    let mut reopened = Store::open(root.path())?;
+    assert_eq!(reopened.thread(&id)?.id, id);
+    let sync: i64 = reopened
+        .conn
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+    assert_eq!(sync, 1);
+
+    // Sub-module schema upgrades nest inside an outer transaction with a
+    // single commit instead of starting nested transactions or autocommitting
+    // each DDL statement.
+    let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = commits.clone();
+    reopened.conn.commit_hook(Some(move || {
+        counted.fetch_add(1, Ordering::Relaxed);
+        false
+    }))?;
+    reopened
+        .conn
+        .execute("UPDATE log_self SET schema='stale'", [])?;
+    commits.store(0, Ordering::Relaxed);
+    {
+        let tx = reopened.conn.write_transaction()?;
+        Store::needs_schema(&tx)?;
+        crate::status_board::schema(&tx)?;
+        crate::log::schema(&tx, &reopened.host)?;
+        tx.commit()?;
+    }
+    assert_eq!(
+        commits.load(Ordering::Relaxed),
+        1,
+        "needs_schema, status_board::schema, and log::schema must commit once inside an outer transaction"
+    );
+
+    // Calling log::schema standalone also commits in one atomic transaction.
+    reopened
+        .conn
+        .execute("UPDATE log_self SET schema='stale-standalone'", [])?;
+    commits.store(0, Ordering::Relaxed);
+    crate::log::schema(&reopened.conn, &reopened.host)?;
+    assert_eq!(
+        commits.load(Ordering::Relaxed),
+        1,
+        "standalone log::schema must commit once"
+    );
+    reopened.conn.commit_hook(None::<fn() -> bool>)?;
+    Ok(())
+}
+
+#[test]
+fn atomically_conn_rolls_back_errors_and_panics_for_outer_and_nested_savepoints() -> Result<()> {
+    let conn = rusqlite::Connection::open_in_memory()?;
+    conn.execute_batch("CREATE TABLE t(v TEXT PRIMARY KEY)")?;
+
+    // Outer error rolls back cleanly.
+    let err: Result<()> = crate::store::atomically_conn(&conn, "outer_err", |c| {
+        c.execute("INSERT INTO t VALUES('outer-err')", [])?;
+        anyhow::bail!("boom")
+    });
+    assert!(err.is_err());
+    assert!(conn.is_autocommit());
+
+    // Outer panic rolls back cleanly.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = crate::store::atomically_conn(&conn, "outer_panic", |c| -> Result<()> {
+            c.execute("INSERT INTO t VALUES('outer-panic')", [])?;
+            panic!("outer boom");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert!(conn.is_autocommit());
+
+    // Nested error and nested panic roll back only their savepoint while the
+    // outer transaction keeps its own writes and commits cleanly.
+    crate::store::atomically_conn(&conn, "outer_ok", |c| {
+        c.execute("INSERT INTO t VALUES('kept')", [])?;
+        let inner_err: Result<()> = crate::store::atomically_conn(c, "inner_err", |inner| {
+            inner.execute("INSERT INTO t VALUES('inner-err')", [])?;
+            anyhow::bail!("inner fail")
+        });
+        assert!(inner_err.is_err());
+        assert!(!c.is_autocommit());
+
+        let inner_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = crate::store::atomically_conn(c, "inner_panic", |inner| -> Result<()> {
+                inner.execute("INSERT INTO t VALUES('inner-panic')", [])?;
+                panic!("inner boom");
+            });
+        }));
+        assert!(inner_panic.is_err());
+        assert!(!c.is_autocommit());
+
+        crate::store::atomically_conn(c, "inner_ok", |inner| {
+            inner.execute("INSERT INTO t VALUES('nested-ok')", [])?;
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+    assert!(conn.is_autocommit());
+
+    let mut rows = conn.prepare("SELECT v FROM t ORDER BY v")?;
+    let values: Vec<String> = rows
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(values, vec!["kept".to_owned(), "nested-ok".to_owned()]);
+    Ok(())
+}
+
+fn query_plan(store: &Store, sql: &str) -> Result<String> {
+    Ok(store
+        .conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+        .query_map([], |row| row.get::<_, String>(3))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .join("\n"))
+}
+
+/// The queries every status change runs under the store's lock search
+/// their partial or expression indexes, never scanning a thread's items,
+/// every thread, or every PR.
+#[test]
+fn turn_end_queries_search_their_indexes() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+    store.conn.execute(
+        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<5000)
+        INSERT INTO items SELECT ?1,cast(x AS TEXT),json_object('id',cast(x AS TEXT),'threadId',?1,'kind','tool','state','complete','text',?2),x FROM n",
+        params![id, "x".repeat(256)],
+    )?;
+    for (sql, uses, never) in [
+        (
+            crate::sleep::SLEEP_BLOCKING_ITEMS.replace("?1", "'t'").replace("?2", "1"),
+            &["items_pending_approvals", "items_active_tools"][..],
+            &["items_thread_seq", "SCAN items"][..],
+        ),
+        (
+            crate::delegation::UNRESOLVED_WORK.replace("?1", "'t'"),
+            &["threads_parent", "requests_outstanding_peers"][..],
+            &["threads_position", "SCAN threads", "TEMP B-TREE"][..],
+        ),
+        (
+            crate::pr_report::FRESHEST.replace("?1", "'t'"),
+            &["prs_lower_id"][..],
+            &["SCAN prs"][..],
+        ),
+        (
+            crate::sleep::DUE_REMINDERS.replace("?1", "'z'").replace("?2", "'h'"),
+            &["threads_reminder_until"][..],
+            &["SCAN threads", "threads_host"][..],
+        ),
+        (
+            crate::sleep::DUE_SLEEPS.replace("?1", "'z'").replace("?2", "'h'"),
+            &["threads_sleep_until"][..],
+            &["SCAN threads", "threads_host"][..],
+        ),
+        (
+            crate::sleep::DUE_IDLE_REMINDERS.replace("?1", "'z'").replace("?2", "'h'"),
+            &["thread_sleep_deadline"][..],
+            &["SCAN threads", "threads_host"][..],
+        ),
+        (
+            crate::nudge::DUE_NUDGES.replace("?1", "'z'").replace("?2", "'h'"),
+            &["threads_nudge_due"][..],
+            &["SCAN threads", "threads_host"][..],
+        ),
+        (
+            "UPDATE items INDEXED BY items_running_messages SET body=json_set(body,'$.state','complete') WHERE thread_id='t' AND json_extract(body,'$.kind') IN ('reasoning','assistant') AND json_extract(body,'$.state')='running'".to_owned(),
+            &["items_running_messages"][..],
+            &["SCAN items", "sqlite_autoindex_items_1"][..],
+        ),
+    ] {
+        let plan = query_plan(&store, &sql)?;
+        for index in uses {
+            assert!(plan.contains(index), "{sql}\n{plan}");
+        }
+        for scan in never {
+            assert!(!plan.contains(scan), "{sql}\n{plan}");
+        }
+    }
+    let mut blocking = store.conn.prepare(crate::sleep::SLEEP_BLOCKING_ITEMS)?;
+    assert!(!blocking.query_row(params![id, false], |row| row.get::<_, bool>(0))?);
+    assert!(blocking.get_status(StatementStatus::VmStep) < 100);
+    Ok(())
+}
+
+/// `unresolved_work` counts a delegated child whose delegation is unset,
+/// working, or awaiting review, and a thread caller's open request; never a
+/// finished or published child.
+#[test]
+fn unresolved_work_counts_unfinished_children_and_open_requests() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let parent = create(&mut store, root.path())?;
+    let child = create(&mut store, root.path())?;
+    assert!(!store.unresolved_work(&parent)?);
+    for (delegation, published, unresolved) in [
+        (None, false, true),
+        (Some(Delegation::Working), false, true),
+        (Some(Delegation::ResultReady), false, true),
+        (Some(Delegation::Finished), false, false),
+        (Some(Delegation::Working), true, false),
+    ] {
+        let mut thread = store.thread(&child)?;
+        thread.parent = Some(parent.clone());
+        thread.delegation = delegation;
+        store.save_thread(&thread)?;
+        if published {
+            store.conn.execute(
+                "UPDATE threads SET body=json_set(body,'$.published',json('{\"agent\":\"a\",\"conversation\":\"c\",\"caller\":{\"login\":\"l\",\"host\":\"h\",\"hostName\":\"n\"}}')) WHERE id=?1",
+                [&child],
+            )?;
+        }
+        assert_eq!(
+            store.unresolved_work(&parent)?,
+            unresolved,
+            "{delegation:?} published={published}"
+        );
+        assert_eq!(
+            store.unresolved_work(&parent)?,
+            store.threads()?.iter().any(|thread| {
+                thread.parent.as_deref() == Some(parent.as_str())
+                    && thread.delegated()
+                    && thread.delegation != Some(Delegation::Finished)
+            }),
+            "matches `Thread::delegated` over every thread"
+        );
+        store.conn.execute(
+            "UPDATE threads SET body=json_remove(body,'$.published') WHERE id=?1",
+            [&child],
+        )?;
+    }
+    let mut thread = store.thread(&child)?;
+    thread.parent = None;
+    thread.delegation = None;
+    store.save_thread(&thread)?;
+    store.conn.execute(
+        "INSERT INTO requests VALUES('r',?1,json_object('id','r','threadId',?1,'caller',json_object('kind','thread','thread',?2),'state','active'))",
+        [&child, &parent],
+    )?;
+    assert!(store.unresolved_work(&parent)?);
+    store.conn.execute(
+        "UPDATE requests SET body=json_set(body,'$.state','completed') WHERE id='r'",
+        [],
+    )?;
+    assert!(!store.unresolved_work(&parent)?);
     Ok(())
 }

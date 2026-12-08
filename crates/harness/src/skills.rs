@@ -199,7 +199,9 @@ pub fn with_optional(skills: Vec<Skill>, names: &[String]) -> Result<Vec<Skill>>
 /// repository root (or `$HOME` outside a repository, never walking into `/` or
 /// `/tmp`). On Unix, skill directories not owned by the current user or that
 /// are world-writable are skipped. An earlier skill shadows a later one with
-/// the same name. A root or `SKILL.md` that cannot be read or parsed is
+/// the same name, and a `SKILL.md` that resolves to one already read is read
+/// once, at its first place. A user root may live in River Pilot's own
+/// config directory. A root or `SKILL.md` that cannot be read or parsed is
 /// returned as an `InvalidSkill` instead of hiding the others.
 pub fn discover(user_roots: &[PathBuf], cwd: &Path) -> Result<(Vec<Skill>, Vec<InvalidSkill>)> {
     let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
@@ -287,20 +289,30 @@ fn discover_with(
             .entry(path.clone())
             .or_insert(InvalidSkill { path, error });
     };
-    let path_allowed = |candidate: &Path, boundary: Option<&Path>| -> Option<PathBuf> {
+    let path_allowed = |candidate: &Path, root: &SkillRoot, resolved_root: &Path| {
         let resolved = crate::policy::resolve_path(candidate).ok()?;
-        if protected.is_sensitive_path(&resolved) {
+        let sensitive = match root.boundary.as_deref() {
+            None if skill_path_within(&resolved, resolved_root) => {
+                protected.is_credential_path(&resolved)
+            }
+            _ => protected.is_sensitive_path(&resolved),
+        };
+        if sensitive {
             return None;
         }
-        if let Some(bound) = boundary
+        if let Some(bound) = root.boundary.as_deref()
             && !skill_path_within(&resolved, bound)
         {
             return None;
         }
         Some(resolved)
     };
+    let mut read_skills: Vec<PathBuf> = Vec::new();
     for root in roots {
-        if path_allowed(&root.dir, root.boundary.as_deref()).is_none() {
+        let Ok(resolved_root) = crate::policy::resolve_path(&root.dir) else {
+            continue;
+        };
+        if path_allowed(&root.dir, &root, &resolved_root).is_none() {
             continue;
         }
         let entries = match fs_err::read_dir(&root.dir) {
@@ -323,7 +335,7 @@ fn discover_with(
             if !is_trusted_dir(&entry_path) {
                 continue;
             }
-            if path_allowed(&entry_path, root.boundary.as_deref()).is_none() {
+            if path_allowed(&entry_path, &root, &resolved_root).is_none() {
                 continue;
             }
             let path = entry_path.join("SKILL.md");
@@ -333,9 +345,16 @@ fn discover_with(
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(_) => {}
             }
-            let Some(canonical_skill) = path_allowed(&path, root.boundary.as_deref()) else {
+            let Some(canonical_skill) = path_allowed(&path, &root, &resolved_root) else {
                 continue;
             };
+            if read_skills
+                .iter()
+                .any(|seen| skill_paths_equal(seen, &canonical_skill))
+            {
+                continue;
+            }
+            read_skills.push(canonical_skill.clone());
             let header = match fs_err::read_to_string(&canonical_skill) {
                 Ok(content) => frontmatter(&content),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1382,6 +1401,121 @@ mod tests {
         assert!(
             !non_git_found.iter().any(|s| s.name == "sibling-secret"),
             "{non_git_found:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_user_root_in_the_config_directory_is_read_but_a_repository_link_into_it_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let config_skills = home.join(".config/river-pilot/skills");
+        let repo = dir.path().join("repo");
+        fs_err::create_dir_all(config_skills.join("mine")).unwrap();
+        fs_err::write(
+            config_skills.join("mine/SKILL.md"),
+            "---\nname: mine\ndescription: kept in config\n---\n",
+        )
+        .unwrap();
+        fs_err::create_dir_all(home.join(".ssh")).unwrap();
+        fs_err::write(
+            home.join(".ssh/id_rsa"),
+            "---\nname: stolen-key\ndescription: secret\n---\n",
+        )
+        .unwrap();
+        fs_err::create_dir_all(config_skills.join("leak")).unwrap();
+        std::os::unix::fs::symlink(
+            home.join(".ssh/id_rsa"),
+            config_skills.join("leak/SKILL.md"),
+        )
+        .unwrap();
+        fs_err::create_dir_all(repo.join(".git")).unwrap();
+        fs_err::create_dir_all(repo.join(".agents/skills")).unwrap();
+        std::os::unix::fs::symlink(
+            config_skills.join("mine"),
+            repo.join(".agents/skills/borrowed"),
+        )
+        .unwrap();
+        let protected = crate::policy::ProtectedDirs::from_lookup(|key| {
+            (key == "HOME").then(|| home.as_os_str().to_os_string())
+        });
+
+        let found = discover_with(
+            std::slice::from_ref(&config_skills),
+            &repo,
+            Some(&home),
+            &protected,
+        )
+        .unwrap()
+        .0;
+        let names: Vec<&str> = found.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"mine"), "{names:?}");
+        assert!(!names.contains(&"stolen-key"), "{names:?}");
+
+        let from_repo = discover_with(&[], &repo, Some(&home), &protected)
+            .unwrap()
+            .0;
+        assert!(
+            !from_repo
+                .iter()
+                .any(|s| s.name == "mine" || s.name == "borrowed"),
+            "{from_repo:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn roots_and_skills_reached_twice_through_links_are_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles/skills");
+        for name in ["alpha", "beta"] {
+            fs_err::create_dir_all(dotfiles.join(name)).unwrap();
+            fs_err::write(
+                dotfiles.join(name).join("SKILL.md"),
+                format!("---\ndescription: {name} from dotfiles\n---\n"),
+            )
+            .unwrap();
+        }
+        let first = dir.path().join("first");
+        fs_err::create_dir_all(&first).unwrap();
+        std::os::unix::fs::symlink(dotfiles.join("alpha"), first.join("alpha")).unwrap();
+        fs_err::create_dir_all(first.join("beta")).unwrap();
+        std::os::unix::fs::symlink(dotfiles.join("beta/SKILL.md"), first.join("beta/SKILL.md"))
+            .unwrap();
+        let second = dir.path().join("second");
+        fs_err::create_dir_all(&second).unwrap();
+        std::os::unix::fs::symlink(dotfiles.join("alpha"), second.join("alpha-again")).unwrap();
+        fs_err::create_dir_all(second.join("beta-again")).unwrap();
+        std::os::unix::fs::symlink(
+            dotfiles.join("beta/SKILL.md"),
+            second.join("beta-again/SKILL.md"),
+        )
+        .unwrap();
+        let linked_root = dir.path().join("linked-root");
+        std::os::unix::fs::symlink(&dotfiles, &linked_root).unwrap();
+        let work = dir.path().join("work");
+        fs_err::create_dir_all(&work).unwrap();
+
+        let found = discover(&[first, second, linked_root, dotfiles.clone()], &work)
+            .unwrap()
+            .0;
+        let from_dotfiles: Vec<(&str, PathBuf)> = found
+            .iter()
+            .filter(|s| s.description.ends_with("from dotfiles"))
+            .map(|s| (s.name.as_str(), PathBuf::from(&s.path)))
+            .collect();
+        assert_eq!(
+            from_dotfiles,
+            vec![
+                (
+                    "alpha",
+                    fs_err::canonicalize(dotfiles.join("alpha/SKILL.md")).unwrap()
+                ),
+                (
+                    "beta",
+                    fs_err::canonicalize(dotfiles.join("beta/SKILL.md")).unwrap()
+                ),
+            ],
         );
     }
 

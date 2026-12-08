@@ -43,6 +43,9 @@ const BATCH: Limits = Limits {
 /// threads reach the app as they did before it tailed rows: its
 /// `river-pilot-event` and `river-pilot-changed`, streaming items as deltas, while the
 /// app's rows are this host's own and every warp, replicated ones included.
+/// A peer whose log this daemon tails (`peers::tails`) is no different
+/// here: each row its log brings is written to the replica as the runtime
+/// event that says the same, and re-emitted as one.
 const PASSED: &[&str] = &[
     "river-pilot-hosts",
     "river-pilot-peer-synced",

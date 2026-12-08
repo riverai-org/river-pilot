@@ -146,12 +146,25 @@ fn full_reset_removes_iroh_hosts_toml() -> Result<()> {
     }
     .save_to(&iroh_path)?;
     assert!(iroh_path.exists());
+    let links_path = crate::iroh_hosts::links_path_beside(&iroh_path);
+    let mut links = crate::iroh_hosts::IrohLinks::default();
+    links.grant(
+        SecretKey::generate().public(),
+        "2026-12-02T10:00:00Z",
+        "laptop-host",
+    );
+    links.save_to(&links_path)?;
+    assert!(links_path.exists());
 
     let resolved = fs_err::canonicalize(&settings)?;
     crate::local_history::clear_settings_for_test(&resolved, &root, &home)?;
     assert!(
         !iroh_path.exists(),
         "full reset must remove iroh-hosts.toml"
+    );
+    assert!(
+        !links_path.exists(),
+        "full reset must remove iroh-links.toml"
     );
     Ok(())
 }
@@ -1151,6 +1164,7 @@ async fn link_falls_back_to_direct_ssh_when_iroh_fails_before_ready_and_retries_
                 command: "'river-pilot-daemon' iroh-proxy --endpoint fake".into(),
                 fallback_ssh: true,
             }),
+            native: false,
         },
         test_side(),
         &tokio::runtime::Handle::current(),
@@ -1218,6 +1232,7 @@ async fn link_never_falls_back_to_direct_ssh_when_fallback_ssh_is_false() -> Res
                 command: "'river-pilot-daemon' iroh-proxy --endpoint fake".into(),
                 fallback_ssh: false,
             }),
+            native: false,
         },
         test_side(),
         &tokio::runtime::Handle::current(),
@@ -1695,6 +1710,7 @@ async fn link_falls_back_to_trusted_direct_ssh_and_holds_iroh_refused_on_host_ke
                     command: "'river-pilot-daemon' iroh-proxy --endpoint fake".into(),
                     fallback_ssh: true,
                 }),
+                native: false,
             },
             test_side(),
             &tokio::runtime::Handle::current(),
@@ -1812,6 +1828,7 @@ async fn link_falls_back_to_trusted_direct_ssh_and_holds_iroh_refused_on_host_ke
                     command: "'river-pilot-daemon' iroh-proxy --endpoint fake".into(),
                     fallback_ssh: false,
                 }),
+                native: false,
             },
             test_side(),
             &tokio::runtime::Handle::current(),
@@ -1901,6 +1918,7 @@ while IFS= read -r req; do :; done
                     command: "'river-pilot-daemon' iroh-proxy --endpoint fake".into(),
                     fallback_ssh: true,
                 }),
+                native: false,
             },
             test_side(),
             &tokio::runtime::Handle::current(),
@@ -1995,6 +2013,7 @@ while IFS= read -r req; do :; done
             link: "river-pilot-daemon link".into(),
             attach: "river-pilot-daemon attach".into(),
             iroh_proxy: None,
+            native: false,
         },
         test_side(),
         &tokio::runtime::Handle::current(),
@@ -2042,6 +2061,7 @@ async fn link_fallback_preserves_exponential_backoff_when_both_paths_fail() -> R
                 command: "'river-pilot-daemon' iroh-proxy --endpoint fake".into(),
                 fallback_ssh: true,
             }),
+            native: false,
         },
         test_side(),
         &tokio::runtime::Handle::current(),
@@ -2139,6 +2159,7 @@ while IFS= read -r req; do :; done
                 command: "'river-pilot-daemon' iroh-proxy --endpoint fake".into(),
                 fallback_ssh: true,
             }),
+            native: false,
         },
         side,
         &tokio::runtime::Handle::current(),
@@ -2285,6 +2306,7 @@ while IFS= read -r req; do :; done
                 command: "'river-pilot-daemon' iroh-proxy --endpoint fake".into(),
                 fallback_ssh: true,
             }),
+            native: false,
         },
         test_side(),
         &tokio::runtime::Handle::current(),
@@ -2336,5 +2358,796 @@ while IFS= read -r req; do :; done
 
     link.stop();
     link.ended().await;
+    Ok(())
+}
+
+/// An ssh that logs `iroh` (with a `ProxyCommand`) or `direct` to
+/// `log_file` and then serves the link as a daemon's bridge would.
+fn write_link_fake_ssh(dir: &Path, log_file: &Path) -> Result<PathBuf> {
+    let script = dir.join("fake-link-ssh");
+    let body = format!(
+        r#"#!/bin/sh
+how=direct
+for arg in "$@"; do
+  case "$arg" in
+    ProxyCommand=*) how=iroh ;;
+    -G) exit 1 ;;
+  esac
+done
+echo "$how" >> '{log}'
+printf '\nRIVER_PILOT_READY\n'
+IFS= read -r line || exit 0
+case "$line" in
+  *'"role":"data"'*) role="data" ;;
+  *) role="control" ;;
+esac
+printf '{{"hello":{{"role":"%s","client":"c","protocol":1,"host":"peer-1","name":"peer-box","version":"test","instance":"inst-1","capabilities":["hosts"],"link_level":2,"shared":false}}}}\n' "$role"
+while IFS= read -r req; do
+  case "$req" in
+    *'"ping":'*)
+      seq=$(printf '%s' "$req" | sed -n 's/.*"ping":{{"seq":\([0-9]*\)}}.*/\1/p')
+      if [ -n "$seq" ]; then
+        printf '{{"pong":{{"seq":%s}}}}\n' "$seq"
+      fi
+      ;;
+  esac
+done
+"#,
+        log = log_file.display(),
+    );
+    fs_err::write(&script, body)?;
+    fs_err::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    Ok(script)
+}
+
+fn loopback_only(port: u16) -> Connections {
+    Connections {
+        phones: false,
+        relays: Relays::None,
+        lookup: Some(Lookup::None),
+        listen: Listen::Addresses(vec![Ipv4Addr::LOCALHOST.into()]),
+        port,
+        port_mapping: Some(false),
+    }
+}
+
+/// Routes `host` to `endpoint` (at `addrs`) with `host_iroh_enable`, which
+/// starts this daemon's endpoint, and returns the endpoint's id.
+async fn route(
+    core: &Core,
+    host: &str,
+    endpoint: river_pilot_net::EndpointId,
+    addrs: &[SocketAddr],
+) -> Result<river_pilot_net::EndpointId> {
+    let addrs: Vec<String> = addrs.iter().map(ToString::to_string).collect();
+    let enabled = handle_in(
+        core,
+        Actor::User,
+        Request::Backend {
+            method: "host_iroh_enable".into(),
+            params: json!({ "host": host, "endpoint": endpoint.to_string(), "addrs": addrs }),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(enabled["endpoint"]["state"], "ready", "{enabled}");
+    Ok(enabled["endpoint"]["id"].as_str().unwrap().parse()?)
+}
+
+/// A link to `host` routed over Iroh to `endpoint`, trying
+/// `river-pilot/link/1` first, through the fake `ssh`.
+fn routed_link(ssh: &Path, endpoint: river_pilot_net::EndpointId) -> Arc<Link> {
+    Link::start(
+        "peer-box".into(),
+        Transport::Ssh {
+            program: ssh.as_os_str().to_owned(),
+            destination: "peer-box".into(),
+            link: "river-pilot-daemon link".into(),
+            attach: "river-pilot-daemon attach".into(),
+            iroh_proxy: Some(IrohProxy {
+                endpoint: endpoint.to_string(),
+                command: "'river-pilot-daemon' iroh-proxy --endpoint fake".into(),
+                fallback_ssh: true,
+            }),
+            native: true,
+        },
+        test_side(),
+        &tokio::runtime::Handle::current(),
+    )
+}
+
+/// Waits until both of `link`'s connections are up.
+async fn both_up(link: &Link) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !(link.up(crate::link::wire::Role::Control) && link.up(crate::link::wire::Role::Data)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the link never came up: {}",
+            link.state()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn logged(log_file: &Path) -> Vec<String> {
+    fs_err::read_to_string(log_file)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_link_runs_control_and_data_natively_on_one_quic_connection_without_ssh()
+-> Result<()> {
+    use crate::ssh_iroh_tests::link::{client_hello, fake_daemon};
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir()?;
+    let core = test_core(dir.path())?;
+    core.state.config.lock().connections = Some(loopback_only(0));
+    let _sup = spawn_supervised(core.clone());
+
+    let daemon = fake_daemon()?;
+    let remote_allowed = Arc::new(AllowedHosts::default());
+    let remote_lines = Arc::new(SshLines::default());
+    let remote = Endpoint::bind(
+        Options::new(loopback_only(0), SecretKey::generate())
+            .protocol(SshProtocol::new(
+                remote_allowed.clone(),
+                remote_lines.clone(),
+            ))
+            .protocol(crate::ssh_iroh::LinkProtocol::new(
+                remote_allowed.clone(),
+                remote_lines.clone(),
+                {
+                    let socket = daemon.socket.clone();
+                    move || Some(socket.clone())
+                },
+            )),
+    )
+    .await?;
+    let remote_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, remote.port()));
+    let daemon_id = route(&core, "peer-box", remote.id(), &[remote_addr]).await?;
+    remote_allowed.insert(daemon_id);
+    remote_allowed.grant_link(daemon_id, "local-host");
+
+    let log_file = dir.path().join("ssh.log");
+    let ssh = write_link_fake_ssh(dir.path(), &log_file)?;
+    let started = std::time::Instant::now();
+    let link = routed_link(&ssh, remote.id());
+    both_up(&link).await;
+    let took = started.elapsed();
+    eprintln!(
+        "river-pilot/link/1 link-up (control + data, loopback, cold QUIC dial): {:.1} ms",
+        took.as_secs_f64() * 1e3
+    );
+
+    let state = link.state();
+    assert_eq!(state["transport"], "iroh", "{state}");
+    assert_eq!(state["irohProtocol"], "river-pilot/link/1", "{state}");
+    assert!(
+        logged(&log_file).is_empty(),
+        "no ssh runs: {:?}",
+        logged(&log_file)
+    );
+    assert_eq!(
+        remote_lines.live_count(&daemon_id),
+        1,
+        "control and data share one QUIC connection"
+    );
+    assert_eq!(daemon.accepted(), 2);
+    let mut roles: Vec<String> = daemon
+        .first_lines
+        .lock()
+        .iter()
+        .map(|line| {
+            assert!(line.starts_with(r#"{"hello":"#), "{line}");
+            serde_json::from_str::<Value>(line).unwrap()["hello"]["role"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    roles.sort();
+    assert_eq!(roles, ["control", "data"]);
+    // The fake daemon's helper hello is the same shape the link sends.
+    assert!(client_hello("control").starts_with(r#"{"hello":"#));
+
+    // Pings flow on both streams for a few rounds.
+    let (before, _) = link.pongs();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while link.pongs().0 < before + 2 {
+        assert!(tokio::time::Instant::now() < deadline, "no pongs");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Revoking this computer on the far end closes both at once; with the
+    // far end refusing, the link falls back to direct SSH.
+    remote_allowed.remove(&daemon_id);
+    remote_lines.revoke(
+        &daemon_id,
+        &Close::new(river_pilot_net::CloseCode::REVOKED, "computer disallowed"),
+    );
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while link.state()["transport"] != "ssh_fallback" || !link.connected() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never fell back: {}",
+            link.state()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(logged(&log_file).iter().all(|how| how == "direct"));
+
+    link.stop();
+    link.ended().await;
+    remote.shut(Close::restarting()).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_link_goes_through_river_pilot_ssh_to_an_older_daemon_and_natively_once_updated()
+-> Result<()> {
+    use crate::ssh_iroh_tests::link::fake_daemon;
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir()?;
+    let core = test_core(dir.path())?;
+    core.state.config.lock().connections = Some(loopback_only(0));
+    let _sup = spawn_supervised(core.clone());
+
+    // An older daemon serves `river-pilot/ssh/1` alone.
+    let remote_key = SecretKey::generate();
+    let remote_allowed = Arc::new(AllowedHosts::default());
+    let remote = Endpoint::bind(
+        Options::new(loopback_only(0), remote_key.clone())
+            .protocol(SshProtocol::new(remote_allowed.clone(), Arc::default())),
+    )
+    .await?;
+    let remote_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, remote.port()));
+    let daemon_id = route(&core, "peer-box", remote.id(), &[remote_addr]).await?;
+    remote_allowed.insert(daemon_id);
+    remote_allowed.grant_link(daemon_id, "local-host");
+
+    let log_file = dir.path().join("ssh.log");
+    let ssh = write_link_fake_ssh(dir.path(), &log_file)?;
+    let started = std::time::Instant::now();
+    let link = routed_link(&ssh, remote.id());
+    both_up(&link).await;
+    eprintln!(
+        "river-pilot/ssh/1 fallback link-up (stand-in ssh, after the native refusal): {:.1} ms",
+        started.elapsed().as_secs_f64() * 1e3
+    );
+    let state = link.state();
+    assert_eq!(state["transport"], "iroh", "{state}");
+    assert_eq!(state["irohProtocol"], "river-pilot/ssh/1", "{state}");
+    assert_eq!(
+        logged(&log_file),
+        ["iroh", "iroh"],
+        "both through iroh-proxy"
+    );
+
+    // The far end is updated in place: same key, same port, now serving
+    // native links. Reconnect moves both connections onto one at once.
+    let port = remote.port();
+    remote.shut(Close::restarting()).await;
+    let daemon = fake_daemon()?;
+    let lines = Arc::new(SshLines::default());
+    let updated_options = || {
+        let socket = daemon.socket.clone();
+        Options::new(loopback_only(port), remote_key.clone())
+            .protocol(SshProtocol::new(remote_allowed.clone(), lines.clone()))
+            .protocol(crate::ssh_iroh::LinkProtocol::new(
+                remote_allowed.clone(),
+                lines.clone(),
+                move || Some(socket.clone()),
+            ))
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let updated = loop {
+        match Endpoint::bind(updated_options()).await {
+            Ok(updated) => break updated,
+            Err(error) if tokio::time::Instant::now() < deadline => {
+                tracing::debug!(error = %format!("{error:#}"), "rebinding the updated far end");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    link.reconnect_now();
+    daemon.accepted_reaches(2).await?;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while link.state()["irohProtocol"] != "river-pilot/link/1"
+        || !link.up(crate::link::wire::Role::Data)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never moved onto the native link: {}",
+            link.state()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(lines.live_count(&daemon_id), 1, "one QUIC connection");
+    assert_eq!(
+        logged(&log_file),
+        ["iroh", "iroh"],
+        "no ssh runs after the update"
+    );
+
+    link.stop();
+    link.ended().await;
+    updated.shut(Close::restarting()).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_link_a_daemon_grants_no_native_link_goes_through_river_pilot_ssh() -> Result<()> {
+    use crate::ssh_iroh_tests::link::fake_daemon;
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir()?;
+    let core = test_core(dir.path())?;
+    core.state.config.lock().connections = Some(loopback_only(0));
+    let _sup = spawn_supervised(core.clone());
+
+    // An updated daemon that allows this computer as an older build did:
+    // `river-pilot/ssh/1` alone.
+    let daemon = fake_daemon()?;
+    let remote_allowed = Arc::new(AllowedHosts::default());
+    let remote = Endpoint::bind(
+        Options::new(loopback_only(0), SecretKey::generate())
+            .protocol(SshProtocol::new(remote_allowed.clone(), Arc::default()))
+            .protocol(crate::ssh_iroh::LinkProtocol::new(
+                remote_allowed.clone(),
+                Arc::default(),
+                {
+                    let socket = daemon.socket.clone();
+                    move || Some(socket.clone())
+                },
+            )),
+    )
+    .await?;
+    let remote_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, remote.port()));
+    let daemon_id = route(&core, "peer-box", remote.id(), &[remote_addr]).await?;
+    remote_allowed.insert(daemon_id);
+
+    let log_file = dir.path().join("ssh.log");
+    let ssh = write_link_fake_ssh(dir.path(), &log_file)?;
+    let link = routed_link(&ssh, remote.id());
+    both_up(&link).await;
+    let state = link.state();
+    assert_eq!(state["transport"], "iroh", "{state}");
+    assert_eq!(state["irohProtocol"], "river-pilot/ssh/1", "{state}");
+    assert_eq!(
+        logged(&log_file),
+        ["iroh", "iroh"],
+        "both through iroh-proxy"
+    );
+    assert_eq!(daemon.accepted(), 0, "nothing reached the daemon natively");
+
+    link.stop();
+    link.ended().await;
+    remote.shut(Close::restarting()).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routed_link_iroh_cannot_reach_falls_back_to_direct_ssh_without_iroh_proxy() -> Result<()>
+{
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir()?;
+    let core = test_core(dir.path())?;
+    core.state.config.lock().connections = Some(loopback_only(0));
+    let _sup = spawn_supervised(core.clone());
+
+    // Routed to an endpoint nobody runs, with no address to find it at.
+    let nowhere = SecretKey::generate().public();
+    route(&core, "peer-box", nowhere, &[]).await?;
+
+    let log_file = dir.path().join("ssh.log");
+    let ssh = write_link_fake_ssh(dir.path(), &log_file)?;
+    let link = routed_link(&ssh, nowhere);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !link.connected() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never fell back: {}",
+            link.state()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let state = link.state();
+    assert_eq!(state["transport"], "ssh_fallback", "{state}");
+    assert!(state["irohError"].as_str().is_some(), "{state}");
+    let log = logged(&log_file);
+    assert!(log.iter().any(|how| how == "direct"), "{log:?}");
+    assert!(
+        !log.iter().any(|how| how == "iroh"),
+        "a peer Iroh cannot reach is not dialed again through iroh-proxy: {log:?}"
+    );
+
+    link.stop();
+    link.ended().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_native_grant_links_natively_and_host_iroh_disallow_withdraws_both() -> Result<()> {
+    use crate::ssh_iroh_tests::link::{client_hello, fake_daemon, read_line};
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir()?;
+    let core = test_core(dir.path())?;
+    core.state.config.lock().connections = Some(loopback_only(0));
+    let daemon = fake_daemon()?;
+    *core.state.control_socket.lock() = Some(daemon.socket.clone());
+    let _sup = spawn_supervised(core.clone());
+
+    let client = Endpoint::bind(Options::new(loopback_only(0), SecretKey::generate())).await?;
+    let allow = |native: bool| {
+        handle_in(
+            &core,
+            Actor::User,
+            Request::Backend {
+                method: "host_iroh_allow".into(),
+                params: json!({
+                    "endpoint": client.id().to_string(),
+                    "name": "laptop",
+                    "native": native,
+                    "linkHost": "hub-1",
+                }),
+            },
+            None,
+        )
+    };
+    // Allowed as before native links: `river-pilot/ssh/1` alone.
+    let allowed = allow(false).await?;
+    assert_eq!(allowed["endpoint"]["state"], "ready", "{allowed}");
+    assert_eq!(allowed["linked"], false, "{allowed}");
+    assert!(!crate::iroh_hosts::links_file().exists());
+    let server_id: river_pilot_net::EndpointId =
+        allowed["endpoint"]["id"].as_str().unwrap().parse()?;
+    let server_port = allowed["endpoint"]["port"].as_u64().unwrap() as u16;
+    let server_addr = EndpointAddr::new(server_id)
+        .with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, server_port)));
+
+    let refused = timeout(
+        WAIT,
+        client.connect(server_addr.clone(), crate::ssh_iroh::LINK_ALPN),
+    )
+    .await??;
+    let err = timeout(WAIT, refused.closed()).await?;
+    assert_eq!(
+        river_pilot_net::CloseCode::of(&err),
+        Some(river_pilot_net::CloseCode::NOT_LINKED),
+        "{err:?}"
+    );
+    assert_eq!(daemon.accepted(), 0);
+
+    // Granted native links, it links natively.
+    let granted = allow(true).await?;
+    assert_eq!(granted["linked"], true, "{granted}");
+    assert!(crate::iroh_hosts::links_file().exists());
+    let conn = timeout(
+        WAIT,
+        client.connect(server_addr, crate::ssh_iroh::LINK_ALPN),
+    )
+    .await??;
+    let (mut send, mut recv) = timeout(WAIT, conn.open_bi()).await??;
+    send.write_all(format!("{}\n", client_hello("control")).as_bytes())
+        .await?;
+    let hello: Value = serde_json::from_str(&read_line(&mut recv).await?)?;
+    assert_eq!(hello["hello"]["role"], "control");
+    assert_eq!(daemon.accepted(), 1);
+
+    handle_in(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "host_iroh_disallow".into(),
+            params: json!({ "endpoint": client.id().to_string() }),
+        },
+        None,
+    )
+    .await?;
+    let err = timeout(WAIT, conn.closed()).await?;
+    assert_eq!(
+        river_pilot_net::CloseCode::of(&err),
+        Some(river_pilot_net::CloseCode::REVOKED),
+        "{err:?}"
+    );
+    assert!(
+        !crate::iroh_hosts::links_file().exists(),
+        "disallowing withdraws the native grant too"
+    );
+
+    drop((send, recv, conn, refused));
+    client.shut(Close::restarting()).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_iroh_probe_asks_for_a_native_link_and_falls_back_to_the_ssh_banner() -> Result<()> {
+    use crate::ssh_iroh_tests::link::fake_daemon;
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir()?;
+    let core = test_core(dir.path())?;
+    core.state.config.lock().connections = Some(loopback_only(0));
+    let _sup = spawn_supervised(core.clone());
+    // The key the probe's endpoint will run with, made now to allow it.
+    crate::iroh_key::load_or_create(&core.state.root, &core.state.store.lock().host.clone())?;
+    let daemon_id: river_pilot_net::EndpointId = crate::iroh_hosts::existing_endpoint_id(&core)
+        .expect("the key exists")
+        .parse()?;
+
+    let probe = |endpoint: river_pilot_net::EndpointId, addr: SocketAddr| {
+        let core = core.clone();
+        async move {
+            handle_in(
+                &core,
+                Actor::User,
+                Request::Backend {
+                    method: "host_iroh_probe".into(),
+                    params: json!({
+                        "endpoint": endpoint.to_string(),
+                        "addrs": [addr.to_string()],
+                    }),
+                },
+                None,
+            )
+            .await
+        }
+    };
+
+    // A daemon serving native links answers the probe on `river-pilot/link/1`.
+    let daemon = fake_daemon()?;
+    let allowed = Arc::new(AllowedHosts::new(
+        std::collections::HashSet::from([daemon_id]),
+        DEFAULT_SSH_PORT,
+    ));
+    allowed.grant_link(daemon_id, "local-host");
+    let native = Endpoint::bind(
+        Options::new(loopback_only(0), SecretKey::generate())
+            .protocol(SshProtocol::new(allowed.clone(), Arc::default()))
+            .protocol(crate::ssh_iroh::LinkProtocol::new(
+                allowed,
+                Arc::default(),
+                {
+                    let socket = daemon.socket.clone();
+                    move || Some(socket.clone())
+                },
+            )),
+    )
+    .await?;
+    let answer = probe(
+        native.id(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, native.port())),
+    )
+    .await?;
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["protocol"], "river-pilot/link/1", "{answer}");
+    assert_eq!(answer["path"], "direct", "{answer}");
+    assert_eq!(answer["banner"], "", "no SSH server answered: {answer}");
+
+    // An older daemon serves `river-pilot/ssh/1` alone: its sshd's banner.
+    let tcp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let tcp_port = tcp_listener.local_addr()?.port();
+    let tcp_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = tcp_listener.accept().await {
+            let _ = stream.write_all(b"SSH-2.0-OpenSSH_9.6 probe\r\n").await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    });
+    let older = Endpoint::bind(
+        Options::new(loopback_only(0), SecretKey::generate()).protocol(SshProtocol::new(
+            Arc::new(AllowedHosts::new(
+                std::collections::HashSet::from([daemon_id]),
+                tcp_port,
+            )),
+            Arc::default(),
+        )),
+    )
+    .await?;
+    let answer = probe(
+        older.id(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, older.port())),
+    )
+    .await?;
+    assert_eq!(answer["protocol"], "river-pilot/ssh/1", "{answer}");
+    assert_eq!(answer["banner"], "SSH-2.0-OpenSSH_9.6 probe", "{answer}");
+
+    // A daemon serving native links that grants this computer none: its
+    // sshd's banner too.
+    let ssh_only = Arc::new(AllowedHosts::new(
+        std::collections::HashSet::from([daemon_id]),
+        tcp_port,
+    ));
+    let ungranted = Endpoint::bind(
+        Options::new(loopback_only(0), SecretKey::generate())
+            .protocol(SshProtocol::new(ssh_only.clone(), Arc::default()))
+            .protocol(crate::ssh_iroh::LinkProtocol::new(
+                ssh_only,
+                Arc::default(),
+                {
+                    let socket = daemon.socket.clone();
+                    move || Some(socket.clone())
+                },
+            )),
+    )
+    .await?;
+    let answer = probe(
+        ungranted.id(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, ungranted.port())),
+    )
+    .await?;
+    assert_eq!(answer["protocol"], "river-pilot/ssh/1", "{answer}");
+    assert_eq!(answer["banner"], "SSH-2.0-OpenSSH_9.6 probe", "{answer}");
+    assert_eq!(daemon.accepted(), 1, "only the granted probe reached it");
+
+    tcp_task.abort();
+    native.shut(Close::restarting()).await;
+    older.shut(Close::restarting()).await;
+    ungranted.shut(Close::restarting()).await;
+    Ok(())
+}
+
+#[test]
+fn iroh_links_round_trips_rejects_unknown_fields_and_leaves_iroh_hosts_alone() -> Result<()> {
+    use crate::iroh_hosts::{IrohLinks, LINKS_FILE, links_path_beside};
+    let dir = tempfile::tempdir()?;
+    let hosts_path = dir.path().join(crate::iroh_hosts::FILE);
+    let links_path = links_path_beside(&hosts_path);
+    assert_eq!(links_path.file_name().unwrap(), LINKS_FILE);
+
+    let id = SecretKey::generate().public();
+    let allowed_at = "2026-12-07T20:00:00.123456789+00:00";
+    let hosts = IrohHosts {
+        allow: vec![AllowedHost {
+            endpoint: id.to_string(),
+            name: "laptop".into(),
+            added_at: allowed_at.into(),
+        }],
+        ..IrohHosts::default()
+    };
+    let mut links = IrohLinks::default();
+    assert!(links.grant(id, allowed_at, "laptop-host"));
+    assert!(!links.grant(id, allowed_at, "laptop-host"), "granted once");
+    links.save_to(&links_path)?;
+    assert!(
+        !hosts_path.exists(),
+        "a native grant never writes iroh-hosts.toml"
+    );
+    let loaded = IrohLinks::load_from(&links_path)?;
+    assert_eq!(
+        loaded.grants_in(&hosts),
+        std::collections::HashMap::from([(id, "laptop-host".to_owned())])
+    );
+
+    // Bound to that very authorization: the same computer allowed again
+    // (by any build) holds no native grant.
+    let mut again = hosts.clone();
+    again.allow[0].added_at = "2026-12-08T09:00:00.000000001+00:00".into();
+    assert!(loaded.grants_in(&again).is_empty());
+    assert!(loaded.grants_in(&IrohHosts::default()).is_empty());
+
+    fs_err::write(
+        &links_path,
+        format!(
+            "[[allow]]\nendpoint = \"{id}\"\nallowedAt = \"{allowed_at}\"\nhost = \"h\"\nscope = \"all\"\n"
+        ),
+    )?;
+    assert!(IrohLinks::load_from(&links_path).is_err(), "unknown field");
+    fs_err::write(&links_path, format!("[[allow]]\nendpoint = \"{id}\"\n"))?;
+    assert!(IrohLinks::load_from(&links_path).is_err(), "unbound grant");
+    fs_err::write(
+        &links_path,
+        format!("[[allow]]\nendpoint = \"{id}\"\nallowedAt = \"{allowed_at}\"\nhost = \" \"\n"),
+    )?;
+    assert!(
+        IrohLinks::load_from(&links_path).is_err(),
+        "a grant for no host"
+    );
+    fs_err::write(
+        &links_path,
+        format!(
+            "[[allow]]\nendpoint = \"{id}\"\nallowedAt = \"{allowed_at}\"\nhost = \"h\"\n[[allow]]\nendpoint = \"{id}\"\nallowedAt = \"{allowed_at}\"\nhost = \"h\"\n"
+        ),
+    )?;
+    assert!(IrohLinks::load_from(&links_path).is_err(), "listed twice");
+
+    IrohLinks::default().save_to(&links_path)?;
+    assert!(!links_path.exists(), "no grants, no file");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_native_grant_does_not_survive_a_disallow_and_allow_by_an_older_build() -> Result<()> {
+    use crate::ssh_iroh_tests::link::{client_hello, fake_daemon, read_line};
+    let _guard = crate::phones::lock_for_test().await;
+    crate::phone_endpoint::DIRECT_ONLY.store(true, Ordering::SeqCst);
+    let dir = tempfile::tempdir()?;
+    let core = test_core(dir.path())?;
+    core.state.config.lock().connections = Some(loopback_only(0));
+    let daemon = fake_daemon()?;
+    *core.state.control_socket.lock() = Some(daemon.socket.clone());
+    let _sup = spawn_supervised(core.clone());
+
+    let client = Endpoint::bind(Options::new(loopback_only(0), SecretKey::generate())).await?;
+    let granted = handle_in(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "host_iroh_allow".into(),
+            params: json!({
+                "endpoint": client.id().to_string(),
+                "native": true,
+                "linkHost": "hub-1",
+            }),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(granted["linked"], true, "{granted}");
+    let server_id: river_pilot_net::EndpointId =
+        granted["endpoint"]["id"].as_str().unwrap().parse()?;
+    let server_port = granted["endpoint"]["port"].as_u64().unwrap() as u16;
+    let server_addr = EndpointAddr::new(server_id)
+        .with_ip_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, server_port)));
+    let conn = timeout(
+        WAIT,
+        client.connect(server_addr.clone(), crate::ssh_iroh::LINK_ALPN),
+    )
+    .await??;
+    let (mut send, mut recv) = timeout(WAIT, conn.open_bi()).await??;
+    send.write_all(format!("{}\n", client_hello("control")).as_bytes())
+        .await?;
+    read_line(&mut recv).await?;
+
+    // Rolled back, an older build disallows the computer and allows it
+    // again: a new `[[allow]]` entry, and `iroh-links.toml` untouched, as
+    // that build never reads it. Back on this build, the file is read again.
+    let path = crate::iroh_hosts::file();
+    let mut hosts = IrohHosts::load_from(&path)?;
+    hosts.allow[0].added_at = chrono::Utc::now().to_rfc3339();
+    hosts.save_to(&path)?;
+    assert!(crate::iroh_hosts::links_file().exists());
+    crate::iroh_hosts::sync_allowed_from_disk();
+
+    // The SSH-only authorization is the one that holds: the native link
+    // closes as not linked, and a new one is refused.
+    let err = timeout(WAIT, conn.closed()).await?;
+    assert_eq!(
+        river_pilot_net::CloseCode::of(&err),
+        Some(river_pilot_net::CloseCode::NOT_LINKED),
+        "{err:?}"
+    );
+    let again = timeout(
+        WAIT,
+        client.connect(server_addr, crate::ssh_iroh::LINK_ALPN),
+    )
+    .await??;
+    let err = timeout(WAIT, again.closed()).await?;
+    assert_eq!(
+        river_pilot_net::CloseCode::of(&err),
+        Some(river_pilot_net::CloseCode::NOT_LINKED),
+        "{err:?}"
+    );
+    let status = handle_in(
+        &core,
+        Actor::User,
+        Request::Backend {
+            method: "host_iroh_status".into(),
+            params: json!({}),
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(status["linked"], json!([]), "{status}");
+
+    drop((send, recv, conn, again));
+    client.shut(Close::restarting()).await;
     Ok(())
 }

@@ -585,6 +585,12 @@ impl Session {
         self.0.is_closed()
     }
 
+    /// Seals the session so no new frames are read from the network while
+    /// letting `recv()` drain frames already accepted into the inbox. Never blocks.
+    pub fn seal(&self) {
+        self.0.seal();
+    }
+
     /// Never blocks; nothing more happens once it returns.
     pub fn shutdown(&self) {
         self.0.shutdown();

@@ -88,41 +88,42 @@ pub const PEER_HISTORY_ROWS: usize = 20;
 const PEER_TEXT_CHARS: usize = 500;
 
 pub(crate) fn schema(conn: &Connection) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    for (name, target, filter) in [
-        (
-            "journal_status_board",
-            "journal(julianday(at),id)",
-            JOURNAL_FILTER,
-        ),
-        (
-            "items_status_board",
-            "items(julianday(json_extract(body,'$.at')),seq)",
-            ITEM_FILTER,
-        ),
-        (
-            "journal_status_creators",
-            "journal(thread_id,id)",
-            CREATOR_FILTER,
-        ),
-        ("journal_status_warps", "journal(thread_id,id)", WARP_FILTER),
-    ] {
-        let sql = format!("CREATE INDEX {name} ON {target} WHERE {filter}");
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type='index' AND name=?1",
-                [name],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if existing.as_deref() != Some(&sql) {
-            tx.execute_batch(&format!("DROP INDEX IF EXISTS {name}; {sql}"))
-                .with_context(|| format!("Creating status board index {name}"))?;
+    crate::store::atomically_conn(conn, "status_board_schema", |tx| {
+        for (name, target, filter) in [
+            (
+                "journal_status_board",
+                "journal(julianday(at),id)",
+                JOURNAL_FILTER,
+            ),
+            (
+                "items_status_board",
+                "items(julianday(json_extract(body,'$.at')),seq)",
+                ITEM_FILTER,
+            ),
+            (
+                "journal_status_creators",
+                "journal(thread_id,id)",
+                CREATOR_FILTER,
+            ),
+            ("journal_status_warps", "journal(thread_id,id)", WARP_FILTER),
+        ] {
+            let sql = format!("CREATE INDEX {name} ON {target} WHERE {filter}");
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='index' AND name=?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing.as_deref() != Some(&sql) {
+                tx.execute_batch(&format!("DROP INDEX IF EXISTS {name}; {sql}"))
+                    .with_context(|| format!("Creating status board index {name}"))?;
+            }
         }
-    }
-    crate::journal::schema(&tx)?;
-    tx.commit().context("Saving status board schema")?;
-    Ok(())
+        crate::journal::schema(tx)?;
+        Ok(())
+    })
+    .context("Saving status board schema")
 }
 
 pub fn read(root: &Path, host: &str, query: &Query) -> Result<Value> {

@@ -1,29 +1,34 @@
-import RiverPilotKit
 import Foundation
 import Network
 import Observation
+import RiverPilotKit
 import UIKit
 
-/// The one object the views share: the store, the route, the River Pilot this
-/// phone is paired with, and the network plumbing that drives them.
+/// The one object the views share: the store, the route, the River Pilot computers
+/// this phone is paired with, and the network plumbing that drives them.
 @MainActor
 @Observable
 final class AppModel {
     private(set) var store: ThreadStore
-    /// The PRs and History of the store's hosts; a new one with each store.
+    /// The PRs and History of the store's hosts.
     private(set) var dashboard = DashboardStore()
-    /// The River Pilot this phone connects to; `nil` until it pairs.
-    private(set) var pairing: DirectPairing?
+    /// Every River Pilot computer this phone is directly paired with.
+    private(set) var pairings: [DirectPairing]
     /// Pairing from a link now, or how the last attempt ended.
     private(set) var pairingState = PairingState.idle
-    /// Why this phone is no longer paired, for the pairing screen to say.
+    /// Incremented whenever a pairing completes so forms clear consumed links even on re-pairing.
+    private(set) var pairingCompletions = 0
+    /// Why a computer was removed, for the pairing screen or Settings to say.
     private(set) var notice: String?
     /// A pairing link another app opened River Pilot with, waiting for the user to
     /// confirm it: a web page could open one that names someone else's River Pilot.
     var offeredLink: AnyPairingLink?
-    /// The path the Iroh connection takes now, for Settings; `nil` on the
-    /// `wss://` path or with no connection.
-    private(set) var connectionPath: IrohPath?
+    /// Live connection status per directly paired `hostId`.
+    private(set) var pairingStatuses: [String: PairingConnectionStatus] = [:]
+    /// Live Iroh connection path per directly paired `hostId`.
+    private(set) var connectionPaths: [String: IrohPath] = [:]
+    /// The computer whose sidebar order Threads shows; persisted in `UserDefaults`.
+    private(set) var orderingHost: String
     var selectedTab = AppTab.threads
     /// Each tab's stack of pushed pages; a tab with none shows its root and the tab bar.
     var paths: [AppTab: [Route]] = [:]
@@ -53,12 +58,94 @@ final class AppModel {
         }
     }
 
-    /// Whether the app has somewhere to connect: a paired River Pilot.
-    var connects: Bool { pairing != nil }
+    /// The currently selected paired computer (or the most recently paired), or `nil` until paired.
+    var pairing: DirectPairing? {
+        pairings.first { $0.hostId == orderingHost } ?? pairings.last
+    }
 
+    /// The path the selected pairing's Iroh connection takes now; `nil` on `wss://` or disconnected.
+    var connectionPath: IrohPath? {
+        pairing.flatMap { connectionPaths[$0.hostId] }
+    }
+
+    /// What the selected pairing's Iroh endpoint says about itself, for compatibility and tests.
+    var endpointDiagnostics: IrohDiagnostics? {
+        pairing.flatMap { endpointDiagnostics(for: $0.hostId) }
+    }
+
+    /// Whether the app has at least one paired River Pilot computer.
+    var connects: Bool { !pairings.isEmpty }
+
+    func isDirectlyPaired(_ hostId: String) -> Bool {
+        pairings.contains { $0.hostId == hostId }
+    }
+
+    func pairing(for hostId: String) -> DirectPairing? {
+        pairings.first { $0.hostId == hostId }
+    }
+
+    /// The host currently shown across root pages: `orderingHost` if known, else first online,
+    /// else first known host.
+    var selectedHost: HostState? {
+        let hosts = store.hosts.sorted { $0.id < $1.id }
+        if !orderingHost.isEmpty, let matched = hosts.first(where: { $0.id == orderingHost }) {
+            return matched
+        }
+        return hosts.first { $0.online } ?? hosts.first
+    }
+
+    /// Selects the computer whose sidebar order Threads displays. If the newly chosen paired
+    /// computer is currently offline or suspended, triggers a targeted reconnect for it.
+    func chooseOrderingHost(_ hostId: String) {
+        guard orderingHost != hostId else { return }
+        orderingHost = hostId
+        defaults.set(hostId, forKey: Self.orderingHostKey)
+        guard !hostId.isEmpty, isDirectlyPaired(hostId) else { return }
+        let suspended = pairingStatuses[hostId]?.suspended == true
+        let offline: Bool
+        if case .offline = store.connectionState(for: hostId) {
+            offline = true
+        } else {
+            offline = store.host(hostId)?.online == false
+        }
+        if suspended || offline {
+            reconnect(hostId: hostId)
+        }
+    }
+
+    /// Per-pairing connection, move, and suspension state owned by `AppModel`.
+    @MainActor
+    private final class PairingSession {
+        let token: UInt64
+        let hostId: String
+        let daemon: Shared<IrohDaemonAddress?>
+        let irohFirst: Shared<Bool>
+        let irohFailed = Shared<Bool>(false)
+        let irohPath = Shared<IrohConnector?>(nil)
+        let olderPathConnector = Shared<(any RiverPilotConnector)?>(nil)
+        var olderPathFor: (details: WssDetails?, key: any DeviceKey)?
+        var moveTask: Task<Void, Never>?
+        var moveAttempt = 0
+        var offerLive = false
+        var moveFailed = false
+        var suspended = false
+
+        init(token: UInt64, pairing: DirectPairing) {
+            self.token = token
+            self.hostId = pairing.hostId
+            self.daemon = Shared(pairing.iroh)
+            self.irohFirst = Shared(pairing.movedToIroh)
+        }
+
+        func cancelMove() {
+            moveAttempt += 1
+            moveTask?.cancel()
+            moveTask = nil
+        }
+    }
 
     private let keys: any DeviceKeyStore
-    private let pairings: any DirectPairingStore
+    private let pairingsStore: any DirectPairingStore
     private let transportKeys: any TransportKeyStore
     /// River Pilot instances this phone forgot while it could not tell them.
     private let removals: any PendingRemovalStore
@@ -70,69 +157,63 @@ final class AppModel {
     private let transport: @Sendable (ServerTrust) -> any WebSocketOpener
     /// How long a pairing attempt may take to connect, and the waits between attempts.
     private let pairingTiming: RelayTiming
-    /// How a pairing attempt waits; a test's own clock in tests.
+    /// How a pairing attempt or background pause waits; a test's own clock in tests.
     private let sleep: @Sendable (Duration) async throws -> Void
+    private let defaults: UserDefaults
+    private let backgroundPauseDelay: Duration
+    private let onForgetTransportKey: (@Sendable (String) -> Void)?
     private let caches: URL?
     private let outbox: Outbox
-    /// The socket spending a pairing code, until its River Pilot welcomes it. The
-    /// store keeps the River Pilot paired before meanwhile: only one store ever
-    /// owns the outbox.
+
+    /// Running Iroh endpoints (one per paired daemon endpoint ID), with path tracking and
+    /// thread-safe `NWPathMonitor` fan-out.
+    private let irohEndpoints: IrohEndpoints
+    /// Multi-computer connection multiplexer backing `store`.
+    let multiRelay: MultiRelay
+    /// Active sessions by `hostId`.
+    private var sessions: [String: PairingSession] = [:]
+    /// Saved pairings whose sessions could not be created at launch (e.g. locked Keychain);
+    /// retried on start, foreground, and network change without discarding the pairing.
+    private var failedSessionHostIds: Set<String> = []
+    /// Observes `multiRelay.statusUpdates` for per-slot states and settled host pruning.
+    private var statusPump: Task<Void, Never>?
+    /// Every host ID seen from any open slot during this session (never pruned while active).
+    private var seenHostIds: Set<String> = []
+    /// Most recent `settledHostIds` published by `MultiRelay`, or `nil` while any slot is unsettled.
+    private var lastSettledHostIds: Set<String>?
+
+    /// The task spending a pairing code, until its River Pilot welcomes it.
     private var pairingTask: Task<Void, Never>?
-    /// The endpoint of a pairing over Iroh under way, with its new
-    /// transport key; it becomes `client` once the River Pilot welcomes it.
+    /// The endpoint of a pairing over Iroh under way, with its new transport key; adopted into
+    /// `irohEndpoints` once the River Pilot welcomes it.
     private var pairingClient: (any IrohClient)?
+    /// Iroh endpoint currently being dialed by an in-flight pairing attempt (must not be torn down).
+    private var pendingPairingEndpoint: String?
+    /// Endpoints whose transport-key deletion was deferred while a replacement pairing or
+    /// in-flight promotion owned them.
+    private var deferredForgottenEndpoints: Set<String> = []
     private var attempt = 0
-    /// The Iroh endpoint of the pairing, one per transport key.
-    private var client: (any IrohClient)?
-    /// The saved pairing's store could not be made (the Keychain or the
-    /// Secure Enclave would not answer yet, say): it is made again at the
-    /// next launch step, coming to the front or network change, never
-    /// taken as a pairing that cannot work.
-    private var storeNeedsRebuild = false
-    /// What each Iroh dial of the current store asks for: the paired
-    /// daemon, with the relays and lookup of its latest welcome.
-    private let daemon = Shared<IrohDaemonAddress?>(nil)
-    /// The endpoint the path monitor tells of network changes, from its own queue.
-    private let networkListener = Shared<(any IrohClient)?>(nil)
-    /// The endpoint of a pairing under way, told of them too.
-    private let pairingListener = Shared<(any IrohClient)?>(nil)
-    /// The current store's Iroh path, once it has an endpoint.
-    private let irohPath = Shared<IrohConnector?>(nil)
-    /// The current store's pinned `wss://` path, made again when the
-    /// pairing's older path changes (`olderPathFor`).
-    private let olderPathConnector = Shared<(any RiverPilotConnector)?>(nil)
-    /// The details `olderPathConnector` was made for, and what it needs to
-    /// be made again: the device key and the store's generation.
-    private var olderPathFor: (details: WssDetails?, key: any DeviceKey, generation: Int)?
-    /// Whether the current store dials Iroh first.
-    private let irohFirst = Shared<Bool>(false)
-    /// Set when a dial found no path over Iroh and fell back to `wss://`,
-    /// until that path's welcome reads it.
-    private let irohFailed = Shared<Bool>(false)
-    /// The dial over Iroh beside a `wss://` session, until the session moves
-    /// there or the dial ends; one at a time.
-    private var moveTask: Task<Void, Never>?
-    /// Which move `moveTask` is: one ended or cancelled meanwhile reports
-    /// nothing.
-    private var moveAttempt = 0
-    /// Whether the latest `wss://` welcome offered the saved endpoint: a
-    /// computer rolled back to a build before Iroh offers none, and the
-    /// phone then stays on `wss://` until one does.
-    private var offerLive = false
-    /// Iroh failed this launch: a move that did not get through, or a dial
-    /// that fell back. A `wss://` reconnect then does not try Iroh again; a
-    /// network change does, and a rollback clears the mark.
-    private var moveFailed = false
-    /// Which store a refusal came from: one from a store already replaced
-    /// changes nothing.
-    private var generation = 0
-    /// Phones were turned off on the River Pilot, or its certificate changed: the
-    /// app reconnects when the user brings it back, not on network changes.
-    private var suspended = false
+
+    /// Grace-period pause timer and active drain/teardown task when entering the background.
+    private var pauseTask: Task<Void, Never>?
+    private var activePauseCleanup: Task<Void, Never>?
+    private var backgroundEpoch: UInt64 = 0
+    private var currentBackgroundTaskBox: Shared<UIBackgroundTaskIdentifier>?
+    /// Optional test hook invoked when `activePauseCleanup` finishes and ends its background task.
+    var onBackgroundCleanupEnded: (() -> Void)?
+
     private let monitor = NWPathMonitor()
     private var lastPathStatus: NWPath.Status?
     private var lastPath: NWPath?
     private var started = false
+    private let selfBox = WeakModelBox()
+    private let teardownTasks = Shared<[Task<Void, Never>]>([])
+
+    /// Refusals handled, stale ones included: what a test waits on before
+    /// checking that a stale one changed nothing.
+    private(set) var refusalsHandled = 0
+
+    private static let orderingHostKey = "sidebarOrderingHost"
 
     init(
         keys: any DeviceKeyStore = KeychainDeviceKeyStore(),
@@ -143,10 +224,14 @@ final class AppModel {
         device: PhoneDeviceInfo = DeviceDescription.current(),
         transport: @escaping @Sendable (ServerTrust) -> any WebSocketOpener = { AppModel.opener(for: $0) },
         pairingTiming: RelayTiming = RelayTiming(),
-        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        defaults: UserDefaults = .standard,
+        backgroundPauseDelay: Duration = .seconds(5),
+        cacheDirectory: URL? = nil,
+        onForgetTransportKey: (@Sendable (String) -> Void)? = nil
     ) {
         self.keys = keys
-        self.pairings = pairings
+        self.pairingsStore = pairings
         self.transportKeys = transportKeys
         self.removals = removals
         self.core = core
@@ -154,8 +239,15 @@ final class AppModel {
         self.transport = transport
         self.pairingTiming = pairingTiming
         self.sleep = sleep
-        let folder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("river-pilot-sync", isDirectory: true)
+        self.defaults = defaults
+        self.backgroundPauseDelay = backgroundPauseDelay
+        self.onForgetTransportKey = onForgetTransportKey
+        self.orderingHost = defaults.string(forKey: Self.orderingHostKey) ?? ""
+
+        let folder =
+            cacheDirectory
+            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("river-pilot-sync", isDirectory: true)
         var caches: URL? = folder
         var problems: [String] = []
         do {
@@ -166,25 +258,79 @@ final class AppModel {
         }
         self.caches = caches
         outbox = Outbox(
-            file: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("river-pilot-outbox.json"))
-        var saved: DirectPairing?
+            file: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("river-pilot-outbox.json"))
+
+        var saved: [DirectPairing] = []
         do {
-            saved = try pairings.load()
+            saved = try pairings.loadAll()
         } catch {
-            problems.append("Could not read this phone’s pairing: \(error.localizedDescription)")
+            problems.append("Could not read this phone’s pairings: \(error.localizedDescription)")
         }
-        pairing = saved
-        // A placeholder until a store has somewhere to connect; it is never started.
-        store = ThreadStore(relay: Self.unpairedClient, cacheDirectory: caches, outbox: outbox)
-        do {
-            if let saved {
-                store = try makeStore(for: saved)
+        self.pairings = saved
+
+        // One-time upgrade migration: if an existing single-pairing user has a legacy transport key
+        // and no per-endpoint key yet, copy it to that pairing's endpoint slot so it is never
+        // attributed to a second computer.
+        Self.migrateLegacyTransportKeyIfNeeded(for: saved, transportKeys: transportKeys)
+
+        let box = selfBox
+        let endpoints = IrohEndpoints(
+            core: core, transportKeys: transportKeys, device: device,
+            onPathsChanged: { paths in
+                Task { @MainActor in box.model?.syncConnectionPaths(from: paths) }
+            })
+        self.irohEndpoints = endpoints
+
+        var initialSessions: [String: PairingSession] = [:]
+        var failedHosts: Set<String> = []
+        let allocator = SlotTokenAllocator()
+        var specs: [InitialSlotSpec] = []
+        for savedPairing in saved {
+            let token = allocator.allocate(hostId: savedPairing.hostId, endpointId: savedPairing.iroh?.endpointId)
+            do {
+                let (session, connector) = try Self.buildSession(
+                    token: token, pairing: savedPairing, keys: keys,
+                    irohEndpoints: endpoints, transport: transport, box: box)
+                initialSessions[savedPairing.hostId] = session
+                specs.append(
+                    InitialSlotSpec(
+                        token: token, hostId: savedPairing.hostId,
+                        endpointId: savedPairing.iroh?.endpointId, connector: connector))
+            } catch {
+                allocator.release(hostId: savedPairing.hostId, token: token)
+                problems.append(error.localizedDescription)
+                failedHosts.insert(savedPairing.hostId)
             }
-        } catch {
-            problems.append(error.localizedDescription)
-            storeNeedsRebuild = saved != nil
         }
-        startupError = problems.isEmpty ? nil : problems.joined(separator: "\n")
+        let relay = MultiRelay(
+            onSlotPaused: { endpointId in
+                Task { @MainActor in box.model?.releaseEndpointIfIdle(endpointId) }
+            },
+            allocator: allocator,
+            initialSlots: specs)
+        self.multiRelay = relay
+        self.sessions = initialSessions
+        self.failedSessionHostIds = failedHosts
+        self.store = ThreadStore(relay: relay, cacheDirectory: caches, outbox: outbox)
+        self.startupError = problems.isEmpty ? nil : problems.joined(separator: "\n")
+        box.model = self
+        self.store.onHostSynced = { [weak self] hostId in
+            self?.seenHostIds.insert(hostId)
+            self?.pruneUnownedCacheIfSettled()
+        }
+        syncLegacyTransportKey()
+    }
+
+    deinit {
+        monitor.cancel()
+        for task in teardownTasks.exchange([]) { task.cancel() }
+        let relay = multiRelay
+        let endpoints = irohEndpoints
+        Task {
+            await relay.close()
+            endpoints.releaseAll()
+        }
     }
 
     /// The socket the app opens for `trust`. A River Pilot's own certificate goes
@@ -206,173 +352,194 @@ final class AppModel {
         try FileManager.default.setAttributes(protection, ofItemAtPath: caches.path)
     }
 
-    private static let unpairedClient = RelayClient(connector: Unpaired())
+    // MARK: - Per-pairing sessions & connectors
 
-    /// A store connected to the River Pilot `pairing` names, admitted with this
-    /// phone's key alone: over Iroh for a pairing made there, else straight
-    /// over `wss://`.
-    private func makeStore(for pairing: DirectPairing, handover: ThreadStore.OutboxHandover? = nil) throws -> ThreadStore {
+    private static func buildSession(
+        token: UInt64,
+        pairing: DirectPairing,
+        keys: any DeviceKeyStore,
+        irohEndpoints: IrohEndpoints,
+        transport: @escaping @Sendable (ServerTrust) -> any WebSocketOpener,
+        box: WeakModelBox
+    ) throws -> (PairingSession, PairedConnector) {
         let key = try keys.loadOrCreate()
-        let generation = self.generation
         guard pairing.iroh != nil || pairing.olderPath != nil else {
             throw PhoneCoreError.invalidInput("This phone’s pairing names no way to reach its River Pilot. Pair again.")
         }
-        daemon.value = pairing.iroh
-        irohFirst.value = pairing.movedToIroh
-        irohFailed.value = false
-        offerLive = false
-        moveFailed = false
-        irohPath.value = nil
-        if pairing.movedToIroh { _ = try irohConnector(key: key, for: pairing) }
-        let failed = irohFailed
-        olderPathFor = nil
-        try makeOlderPath(pairing.olderPath, key: key, generation: generation)
-        let (route, iroh, older) = (irohFirst, irohPath, olderPathConnector)
+        let session = PairingSession(token: token, pairing: pairing)
+        if pairing.movedToIroh {
+            _ = try makeIrohConnector(
+                session: session, key: key, pairing: pairing, irohEndpoints: irohEndpoints, box: box)
+        }
+        try makeOlderPath(
+            pairing.olderPath, session: session, key: key, transport: transport, box: box)
+        let (route, iroh, older, failed) = (
+            session.irohFirst, session.irohPath, session.olderPathConnector, session.irohFailed
+        )
+        let hostId = pairing.hostId
+        let device = pairing.device
+        let token = session.token
+        let daemon = session.daemon
+        let fallback = pairing.iroh
         let connector = PairedConnector(
-            route: { route.value ? .irohFirst : .wss }, iroh: { iroh.value }, olderPath: { older.value },
+            route: { route.value ? .irohFirst : .wss },
+            iroh: {
+                if let existing = iroh.value { return existing }
+                guard let addr = daemon.value ?? fallback,
+                    let client = try? irohEndpoints.endpoint(for: addr.endpointId, key: key)
+                else { return nil }
+                let rebuilt = IrohConnector(
+                    client: client,
+                    daemon: { daemon.value ?? addr },
+                    accepts: { $0.hostId == hostId && $0.device == device },
+                    welcomed: { welcome in
+                        Task { @MainActor in box.model?.welcomed(welcome, hostId: hostId, token: token) }
+                    },
+                    refused: { refusal in
+                        Task { @MainActor in box.model?.refused(refusal, hostId: hostId, token: token) }
+                    },
+                    events: { event in
+                        Task { @MainActor in box.model?.sessionEvent(event, hostId: hostId, token: token) }
+                    })
+                iroh.value = rebuilt
+                return rebuilt
+            },
+            olderPath: { older.value },
             fellBack: { failed.value = true })
-        return ThreadStore(relay: RelayClient(connector: connector), cacheDirectory: caches, outbox: outbox, handover: handover)
+        return (session, connector)
     }
 
-    /// Makes the current store's pinned `wss://` path for `details`: the
-    /// path served now, or the rollback fallback. Its welcome is read as the
-    /// older path's (`welcomedOverWss`).
-    private func makeOlderPath(_ details: WssDetails?, key: any DeviceKey, generation: Int) throws {
-        olderPathFor = (details, key, generation)
-        let failed = irohFailed
-        olderPathConnector.value = try details.map { wss in
+    private static func makeOlderPath(
+        _ details: WssDetails?,
+        session: PairingSession,
+        key: any DeviceKey,
+        transport: @escaping @Sendable (ServerTrust) -> any WebSocketOpener,
+        box: WeakModelBox
+    ) throws {
+        session.olderPathFor = (details, key)
+        let failed = session.irohFailed
+        let (hostId, token) = (session.hostId, session.token)
+        session.olderPathConnector.value = try details.map { wss in
             try DirectOpener(
                 url: wss.url, transport: transport(.certificate(pin: wss.pin)), key: key, pin: wss.pin,
-                welcomed: { [weak self] welcome in
+                welcomed: { welcome in
                     let afterIrohFailed = failed.exchange(false)
-                    Task { @MainActor in self?.welcomedOverWss(welcome, afterIrohFailed: afterIrohFailed, generation: generation) }
+                    Task { @MainActor in
+                        box.model?.welcomedOverWss(
+                            welcome, afterIrohFailed: afterIrohFailed, hostId: hostId, token: token)
+                    }
                 },
-                refused: refusedHandler(generation))
+                refused: { refusal in
+                    Task { @MainActor in box.model?.refused(refusal, hostId: hostId, token: token) }
+                })
         }
     }
 
-    private func refusedHandler(_ generation: Int) -> @Sendable (DirectRefusal) -> Void {
-        { [weak self] refusal in
-            Task { @MainActor in self?.refused(refusal, generation: generation) }
+    private static func makeIrohConnector(
+        session: PairingSession,
+        key: any DeviceKey,
+        pairing: DirectPairing,
+        irohEndpoints: IrohEndpoints,
+        box: WeakModelBox
+    ) throws -> IrohConnector {
+        if let existing = session.irohPath.value { return existing }
+        guard let fallback = pairing.iroh else {
+            throw PhoneCoreError.invalidInput("This phone’s pairing names no Iroh endpoint.")
         }
-    }
-
-    /// The current store's Iroh path, made with the pairing's endpoint the
-    /// first time it is needed: at launch for a pairing that moved, or for
-    /// the dial that moves one.
-    private func irohConnector(key: any DeviceKey, for pairing: DirectPairing) throws -> IrohConnector {
-        if let existing = irohPath.value { return existing }
-        let generation = self.generation
-        let client = try self.client ?? restoreClient(key: key)
-        self.client = client
-        networkListener.value = client
-        let daemon = self.daemon
-        // The pairing the store is made for, which may not be `self.pairing`
-        // yet: a new pairing's store is made before it becomes the app's.
-        let fallback = pairing.iroh
-        let (hostId, device) = (pairing.hostId, pairing.device)
+        let client = try irohEndpoints.endpoint(for: fallback.endpointId, key: key)
+        let daemon = session.daemon
+        let (hostId, device, token) = (pairing.hostId, pairing.device, session.token)
         let connector = IrohConnector(
             client: client,
-            daemon: { daemon.value ?? fallback ?? IrohDaemonAddress(endpointId: "", relays: [], lookup: .none, addrs: []) },
-            // The pairing's computer and this phone's device there: a
-            // welcome for another ends the dial, and Iroh waits.
+            daemon: { daemon.value ?? fallback },
             accepts: { $0.hostId == hostId && $0.device == device },
-            welcomed: { [weak self] welcome in
-                Task { @MainActor in self?.welcomed(welcome, generation: generation) }
+            welcomed: { welcome in
+                Task { @MainActor in box.model?.welcomed(welcome, hostId: hostId, token: token) }
             },
-            refused: refusedHandler(generation),
-            events: { [weak self] event in
-                Task { @MainActor in self?.sessionEvent(event, generation: generation) }
+            refused: { refusal in
+                Task { @MainActor in box.model?.refused(refusal, hostId: hostId, token: token) }
+            },
+            events: { event in
+                Task { @MainActor in box.model?.sessionEvent(event, hostId: hostId, token: token) }
             })
-        irohPath.value = connector
+        session.irohPath.value = connector
         return connector
     }
 
-    /// A welcome over `wss://`.
-    /// - One a dial fell back to, Iroh having reached nothing, makes the
-    ///   older path come first again and marks Iroh as failed.
-    /// - No offer: a computer from before Iroh, or rolled back to before it.
-    ///   The older path comes first, the failed mark clears, and the phone
-    ///   stays there until a welcome offers Iroh again.
-    /// - An offer this app cannot read changes nothing.
-    /// - An offer of the saved endpoint, or a first one, is kept, and the
-    ///   phone dials it beside the session unless Iroh is marked failed: a
-    ///   reconnect over `wss://` is not a retry, a network change is. An
-    ///   offer of another endpoint never re-points the pairing; that takes
-    ///   pairing again.
-    private func welcomedOverWss(_ welcome: DirectHandshake.Welcome, afterIrohFailed: Bool, generation: Int) {
-        guard generation == self.generation, var current = pairing else { return }
-        // The store is on the older path now: no Iroh path to show.
-        connectionPath = nil
-        if afterIrohFailed { moveFailed = true }
+    /// A welcome over `wss://` for one paired computer.
+    private func welcomedOverWss(
+        _ welcome: DirectHandshake.Welcome, afterIrohFailed: Bool, hostId: String, token: UInt64
+    ) {
+        guard let session = sessions[hostId], session.token == token,
+            multiRelay.currentSlotToken(for: hostId) == token,
+            var current = pairing(for: hostId)
+        else { return }
+        connectionPaths[hostId] = nil
+        if let ep = current.iroh?.endpointId { irohEndpoints.leftIroh(endpointId: ep) }
+        if afterIrohFailed { session.moveFailed = true }
         func olderPathFirst() {
-            // Only a path served now comes first: the rollback fallback is
-            // dialled only when Iroh reaches nothing, and a computer updated
-            // again does not serve it.
             guard current.irohPrimary == true, current.wss != nil else { return }
             current.irohPrimary = false
-            irohFirst.value = false
-            save(current)
-            releaseIrohEndpoint()
+            session.irohFirst.value = false
+            savePairing(current, expectedToken: token)
+            releaseIrohEndpoint(for: hostId, expectedToken: token)
         }
         if afterIrohFailed { olderPathFirst() }
         switch welcome.iroh {
         case .unreadable:
             return
         case .absent:
-            offerLive = false
-            moveFailed = false
+            session.offerLive = false
+            session.moveFailed = false
             olderPathFirst()
-            // Unless Iroh still comes first (a pairing whose only older path
-            // is the rollback fallback): no dial waits on a computer without
-            // Iroh, and no endpoint stays bound for it. The move makes one
-            // again from the saved transport key once Iroh is offered again.
-            if pairing?.movedToIroh != true {
-                cancelMove()
-                releaseIrohEndpoint()
+            if pairing(for: hostId)?.movedToIroh != true {
+                session.cancelMove()
+                releaseIrohEndpoint(for: hostId, expectedToken: token)
             }
         case .endpoint(let offer):
             if let known = current.iroh, known.endpointId != offer.endpointId {
-                offerLive = false
-                startupError = "\(current.hostName) offers another connection key than the one this phone knows. Pair again to use it."
-                // As with no offer: no move goes on to an endpoint this
-                // computer no longer offers, and none stays bound for it.
-                cancelMove()
-                releaseIrohEndpoint()
+                session.offerLive = false
+                startupError =
+                    "\(current.hostName) offers another connection key than the one this phone knows. Pair again to use it."
+                session.cancelMove()
+                releaseIrohEndpoint(for: hostId, expectedToken: token)
                 return
             }
-            offerLive = true
+            session.offerLive = true
             current.iroh = offer
-            save(current)
-            if !moveFailed { startMove() }
+            savePairing(current, expectedToken: token)
+            Task { await multiRelay.updateEndpoint(offer.endpointId, for: hostId, expectedToken: token) }
+            if !session.moveFailed { startMove(hostId: hostId) }
         }
     }
 
-    /// Dials the saved Iroh endpoint beside the `wss://` session, with the key
-    /// alone, and moves the session there once no call is in flight. The
-    /// Iroh welcome must name the paired computer and this phone's device,
-    /// or nothing moves. One that fails marks Iroh as failed: the next try
-    /// comes at a network change, never on a timer.
-    private func startMove() {
-        guard moveTask == nil, let current = pairing, !current.movedToIroh, current.iroh != nil else { return }
-        let generation = self.generation
+    /// Dials the saved Iroh endpoint beside the `wss://` session for `hostId`, with the key alone,
+    /// and moves that slot's session there once no call is in flight.
+    private func startMove(hostId: String) {
+        guard let session = sessions[hostId], session.moveTask == nil,
+            let current = pairing(for: hostId), !current.movedToIroh, current.iroh != nil
+        else { return }
+        let token = session.token
         let connector: IrohConnector
         do {
-            connector = try irohConnector(key: keys.loadOrCreate(), for: current)
+            connector = try Self.makeIrohConnector(
+                session: session, key: try keys.loadOrCreate(), pairing: current,
+                irohEndpoints: irohEndpoints, box: selfBox)
+            syncLegacyTransportKey()
         } catch {
             startupError = "Could not start the move to the new connection: \(error.localizedDescription)"
             return
         }
-        let store = self.store
-        let (hostId, device) = (current.hostId, current.device)
-        moveAttempt += 1
-        let move = moveAttempt
-        moveTask = Task { [weak self] in
+        let relay = multiRelay
+        let (expectedHostId, device) = (current.hostId, current.device)
+        session.moveAttempt += 1
+        let move = session.moveAttempt
+        session.moveTask = Task { [weak self] in
             let outcome: AdoptOutcome
             do {
                 let (connection, welcome) = try await connector.dial()
-                if welcome.hostId == hostId, welcome.device == device {
-                    outcome = await store.adopt(connection)
+                if welcome.hostId == expectedHostId, welcome.device == device {
+                    outcome = await relay.adopt(connection, for: expectedHostId, expectedToken: token)
                 } else {
                     connection.close()
                     outcome = .notAdopted
@@ -380,67 +547,37 @@ final class AppModel {
             } catch {
                 outcome = .notAdopted
             }
-            self?.moveEnded(outcome, generation: generation, move: move)
+            self?.moveEnded(outcome, hostId: expectedHostId, token: token, move: move)
         }
     }
 
-    /// Ends the move under way, if one is, so that it reports nothing.
-    private func cancelMove() {
-        moveAttempt += 1
-        moveTask?.cancel()
-        moveTask = nil
-    }
-
-    /// The session moved to Iroh, which comes first from now on. The
-    /// `wss://` address and pin stay, for a computer rolled back.
-    /// - One that ended while calls in flight held it back is no failure of
-    ///   Iroh (the computer may close a connection nobody reads): the phone
-    ///   is idle now, and dials beside `wss://` again at once. Each such
-    ///   dial needs a session that waited, so this never loops.
-    /// - Anything else that did not move, one already ended when it was
-    ///   offered included, marks Iroh as failed until the next network
-    ///   change.
-    private func moveEnded(_ outcome: AdoptOutcome, generation: Int, move: Int) {
-        guard generation == self.generation, move == moveAttempt else { return }
-        moveTask = nil
+    private func moveEnded(_ outcome: AdoptOutcome, hostId: String, token: UInt64, move: Int) {
+        guard let session = sessions[hostId], session.token == token, session.moveAttempt == move else { return }
+        session.moveTask = nil
         if outcome == .endedWhileWaiting {
-            // Again only while the computer still offers Iroh.
-            if offerLive { startMove() } else { releaseIrohEndpoint() }
+            if session.offerLive { startMove(hostId: hostId) } else { releaseIrohEndpoint(for: hostId, expectedToken: token) }
             return
         }
         let adopted = outcome == .adopted
-        moveFailed = !adopted
+        session.moveFailed = !adopted
         guard adopted else {
-            // Nothing dials Iroh until the next network change, which makes
-            // the endpoint again from the saved transport key.
-            releaseIrohEndpoint()
+            releaseIrohEndpoint(for: hostId, expectedToken: token)
             return
         }
-        guard var current = pairing, current.iroh != nil else { return }
+        guard var current = pairing(for: hostId), current.iroh != nil else { return }
         current.irohPrimary = true
-        irohFirst.value = true
-        save(current)
+        session.irohFirst.value = true
+        savePairing(current, expectedToken: token)
+        syncLegacyTransportKey()
     }
 
-    /// The endpoint of the saved pairing, from its transport key; a key the
-    /// Keychain lost is made again, and the session registers it with the
-    /// River Pilot after the welcome.
-    private func restoreClient(key: any DeviceKey) throws -> any IrohClient {
-        let secret: Data
-        if let saved = try transportKeys.load() {
-            secret = saved
-        } else {
-            secret = core.newTransportSecret()
-            try transportKeys.save(secret)
-        }
-        return try core.makeClient(secret, key, device)
-    }
-
-    /// An Iroh welcome of the current store: the daemon's relays, lookup and
-    /// direct addresses, and its `wss://` details, replace the saved ones.
-    private func welcomed(_ welcome: IrohWelcome, generation: Int) {
-        guard generation == self.generation, var current = pairing, var iroh = current.iroh else { return }
-        // A welcome for another computer or device changes nothing here.
+    /// An Iroh welcome for one paired computer: replaces its saved relays, lookup, direct
+    /// addresses, `wss://` details, and fallback.
+    private func welcomed(_ welcome: IrohWelcome, hostId: String, token: UInt64) {
+        guard let session = sessions[hostId], session.token == token,
+            multiRelay.currentSlotToken(for: hostId) == token,
+            var current = pairing(for: hostId), var iroh = current.iroh
+        else { return }
         guard welcome.hostId == current.hostId, welcome.device == current.device else { return }
         iroh.relays = IrohDaemonAddress.sanitize(relays: welcome.relays)
         iroh.lookup = IrohDaemonAddress.sanitize(lookup: welcome.lookup)
@@ -451,90 +588,144 @@ final class AppModel {
             current.url = wss.url
             current.pin = wss.pin
         }
-        // Each welcome's fallback replaces the one before; a welcome
-        // without one leaves it as it was.
         if let fallback = welcome.fallback, fallback.isPinnedWss { current.fallback = fallback }
-        save(current)
+        savePairing(current, expectedToken: token)
     }
 
-    /// A path or settings change on the current store's Iroh session.
-    private func sessionEvent(_ event: IrohSessionEvent, generation: Int) {
-        guard generation == self.generation else { return }
+    /// A path or settings change on one paired computer's Iroh session.
+    private func sessionEvent(_ event: IrohSessionEvent, hostId: String, token: UInt64) {
+        guard let session = sessions[hostId], session.token == token,
+            multiRelay.currentSlotToken(for: hostId) == token,
+            var current = pairing(for: hostId)
+        else { return }
         switch event {
         case .frame:
             break
         case .pathChanged(let path):
-            connectionPath = path
+            connectionPaths[hostId] = path
+            if let ep = current.iroh?.endpointId {
+                irohEndpoints.recordPath(path, for: ep)
+            }
         case .settingsChanged(let relays, let lookup, let addrs):
-            guard var current = pairing, var iroh = current.iroh else { return }
+            guard var iroh = current.iroh else { return }
             iroh.relays = IrohDaemonAddress.sanitize(relays: relays)
             iroh.lookup = IrohDaemonAddress.sanitize(lookup: lookup)
             iroh.addrs = IrohDaemonAddress.sanitize(addrs: addrs)
             current.iroh = iroh
-            save(current)
+            savePairing(current, expectedToken: token)
         }
     }
 
-    /// What the Iroh endpoint says about itself, for Settings.
-    var endpointDiagnostics: IrohDiagnostics? { client?.diagnostics() }
+    private func syncConnectionPaths(from pathsByEndpoint: [String: IrohPath]) {
+        var updated: [String: IrohPath] = [:]
+        for paired in pairings {
+            if let ep = paired.iroh?.endpointId, let path = pathsByEndpoint[ep] {
+                updated[paired.hostId] = path
+            }
+        }
+        connectionPaths = updated
+    }
 
-    /// The connection's state in words a support request can carry: public
-    /// ids, the path and the last errors, never a key, code or signature.
+    /// What one paired computer's Iroh endpoint says about itself, for Settings.
+    func endpointDiagnostics(for hostId: String) -> IrohDiagnostics? {
+        guard let ep = pairing(for: hostId)?.iroh?.endpointId else { return nil }
+        return irohEndpoints.diagnostics(for: ep)
+    }
+
+    /// Every paired computer's connection state in words a support request can carry: public
+    /// ids, paths and last errors, never a key, code or signature.
     func diagnosticsReport() -> String {
         var lines = ["River Pilot for iPhone \(device.appVersion), \(device.model), \(device.os)"]
-        if let pairing {
-            lines.append("Paired with: \(pairing.hostName) (\(pairing.hostId))")
-            if let iroh = pairing.iroh {
-                lines.append("Computer id: \(iroh.endpointId)")
-                lines.append("Relays: \(iroh.relays.isEmpty ? "none" : iroh.relays.map(\.absoluteString).joined(separator: ", "))")
-                lines.append("Direct addresses: \(iroh.addrs.isEmpty ? "none" : iroh.addrs.joined(separator: ", "))")
-            }
-            if let url = pairing.url { lines.append("Older path: \(url.absoluteString)") }
-        } else {
+        if pairings.isEmpty {
             lines.append("Not paired")
-        }
-        if let pairing { lines.append("Iroh first: \(pairing.movedToIroh ? "yes" : "no")") }
-        if let path = connectionPath { lines.append("Path: \(path.kind) \(path.remote)") }
-        if let diagnostics = endpointDiagnostics {
-            lines.append("Transport id: \(diagnostics.transportId)")
-            lines.append("Home relay: \(diagnostics.homeRelay ?? "none")")
-            if let error = diagnostics.lastError { lines.append("Endpoint error: \(error)") }
-        }
-        switch store.connection {
-        case .connecting: lines.append("Connection: connecting")
-        case .open: lines.append("Connection: connected")
-        case .offline(let reason): lines.append("Connection: offline, \(reason)")
+        } else {
+            for paired in pairings {
+                lines.append("Paired with: \(paired.hostName) (\(paired.hostId))")
+                if let iroh = paired.iroh {
+                    lines.append("Computer id: \(iroh.endpointId)")
+                    lines.append(
+                        "Relays: \(iroh.relays.isEmpty ? "none" : iroh.relays.map(\.absoluteString).joined(separator: ", "))")
+                    lines.append("Direct addresses: \(iroh.addrs.isEmpty ? "none" : iroh.addrs.joined(separator: ", "))")
+                }
+                if let url = paired.url { lines.append("Older path: \(url.absoluteString)") }
+                lines.append("Iroh first: \(paired.movedToIroh ? "yes" : "no")")
+                if let path = connectionPaths[paired.hostId] {
+                    lines.append("Path: \(path.kind) \(path.remote)")
+                }
+                if let diagnostics = endpointDiagnostics(for: paired.hostId) {
+                    lines.append("Transport id: \(diagnostics.transportId)")
+                    lines.append("Home relay: \(diagnostics.homeRelay ?? "none")")
+                    if let error = diagnostics.lastError { lines.append("Endpoint error: \(error)") }
+                }
+                let state = pairingStatuses[paired.hostId]?.state ?? store.connectionState(for: paired.hostId)
+                switch state {
+                case .connecting: lines.append("Connection: connecting")
+                case .open: lines.append("Connection: connected")
+                case .offline(let reason): lines.append("Connection: offline, \(reason)")
+                }
+                if let failure = pairingStatuses[paired.hostId]?.lastFailure {
+                    lines.append("Last failure: \(failure.reason)")
+                }
+            }
         }
         if let startupError { lines.append("Error: \(startupError)") }
         return lines.joined(separator: "\n")
     }
 
-    /// Keeps `changed` as the pairing, here and in the Keychain.
-    private func save(_ changed: DirectPairing) {
-        guard changed != pairing else { return }
-        pairing = changed
-        daemon.value = changed.iroh
-        // A welcome named another `wss://` path, or the first: the next
-        // dial that needs it uses it, with no new store.
-        if let made = olderPathFor, made.generation == generation, made.details != changed.olderPath {
+    /// Updates an existing pairing in memory and in the Keychain, only if `expectedToken` still
+    /// owns its slot and the `(hostId, device)` identity matches (never resurrecting a forgotten
+    /// pairing).
+    private func savePairing(_ changed: DirectPairing, expectedToken: UInt64) {
+        guard let session = sessions[changed.hostId], session.token == expectedToken,
+            multiRelay.currentSlotToken(for: changed.hostId) == expectedToken,
+            let index = pairings.firstIndex(where: { $0.hostId == changed.hostId && $0.device == changed.device })
+        else { return }
+        guard pairings[index] != changed else { return }
+        pairings[index] = changed
+        session.daemon.value = changed.iroh
+        if let made = session.olderPathFor, made.details != changed.olderPath {
             do {
-                try makeOlderPath(changed.olderPath, key: made.key, generation: made.generation)
+                try Self.makeOlderPath(
+                    changed.olderPath, session: session, key: made.key, transport: transport, box: selfBox)
             } catch {
                 startupError = error.localizedDescription
             }
         }
         do {
-            try pairings.save(changed)
+            try pairingsStore.saveAll(pairings)
         } catch {
-            startupError = "Could not save this phone’s pairing: \(error.localizedDescription)"
+            startupError = "Could not save this phone’s pairings: \(error.localizedDescription)"
         }
     }
+
+    /// Keeps the legacy single `"iroh-transport-key"` item mirrored to the primary pairing's
+    /// endpoint secret so downgrades to a single-pairing build retain their transport key.
+    private func syncLegacyTransportKey() {
+        if let primaryEndpoint = pairings.first?.iroh?.endpointId,
+            let secret = try? transportKeys.load(endpointId: primaryEndpoint)
+        {
+            try? transportKeys.save(secret)
+        } else {
+            try? transportKeys.clear()
+        }
+    }
+
+    // MARK: - App lifecycle & network monitoring
 
     func start() {
         guard !started else { return }
         started = true
-        if connects { store.start() }
-        rebuildStoreIfNeeded()
+        let statuses = multiRelay.statusUpdates
+        let pump = Task { [weak self] in
+            for await status in statuses {
+                guard let self else { return }
+                self.applyRelayStatus(status)
+            }
+        }
+        statusPump = pump
+        teardownTasks.value.append(pump)
+        store.start()
+        rebuildSessionsIfNeeded()
         tellForgottenRiverPilots()
         #if DEBUG
             let arguments = CommandLine.arguments
@@ -549,8 +740,6 @@ final class AppModel {
         let tell = endpointsHearANetworkChange
         let last = Shared<NWPath?>(nil)
         monitor.pathUpdateHandler = { [weak self] path in
-            // Every change of path, also one that stays satisfied (Wi-Fi to
-            // cellular), goes to the endpoints at once, from this queue.
             if last.value != path {
                 last.value = path
                 tell()
@@ -560,14 +749,46 @@ final class AppModel {
         monitor.start(queue: DispatchQueue(label: "ai.river.pilot.network-path"))
     }
 
-    /// Tells the endpoints of a network change, from the path monitor's
-    /// queue: the pairing's, and the one of a pairing under way.
-    nonisolated var endpointsHearANetworkChange: @Sendable () -> Void {
-        let (listener, pairingListener) = (networkListener, pairingListener)
-        return {
-            listener.value?.networkChange()
-            pairingListener.value?.networkChange()
+    private func applyRelayStatus(_ status: MultiRelayStatus) {
+        pairingStatuses = status.slotStates
+        for (hostId, state) in status.hostConnections where state == .open {
+            seenHostIds.insert(hostId)
         }
+        lastSettledHostIds = status.settledHostIds
+        pruneUnownedCacheIfSettled()
+    }
+
+    /// Prunes truly unowned cached hosts (leftovers from earlier forgotten pairings) only once
+    /// every paired computer has an active session, is online, and has loaded its initial snapshot
+    /// so offline linked peers referenced in `sidebarThreads` and retry-pending pairings are never
+    /// wiped.
+    private func pruneUnownedCacheIfSettled() {
+        guard failedSessionHostIds.isEmpty, !pairings.isEmpty, let settled = lastSettledHostIds else { return }
+        guard pairings.allSatisfy({ (store.host($0.hostId)?.syncGeneration ?? 0) > 0 }) else { return }
+        var keep = settled
+        keep.formUnion(pairings.map(\.hostId))
+        keep.formUnion(seenHostIds)
+        for host in store.hosts where host.online {
+            if let rows = host.snapshot?.sidebarThreads {
+                keep.formUnion(rows.map(\.host))
+            }
+        }
+        store.pruneUnownedCachedHosts(keeping: keep)
+        if !orderingHost.isEmpty && !keep.contains(orderingHost) {
+            let fallback =
+                store.hosts.first { $0.online && keep.contains($0.id) }?.id
+                ?? pairings.first?.hostId
+                ?? ""
+            orderingHost = fallback
+            defaults.set(fallback, forKey: Self.orderingHostKey)
+        }
+    }
+
+    /// Tells every active Iroh endpoint (all settled slots plus any pairing under way) of a
+    /// network change, directly from `NWPathMonitor`'s queue.
+    nonisolated var endpointsHearANetworkChange: @Sendable () -> Void {
+        let endpoints = irohEndpoints
+        return { endpoints.networkChange() }
     }
 
     private func pathChanged(_ path: NWPath) {
@@ -576,42 +797,173 @@ final class AppModel {
             lastPath = path
         }
         store.linkChanged(constrained: path.isConstrained)
-        // The first path the monitor reports is the launch's, which tried already.
         if lastPath != nil, path != lastPath, path.status == .satisfied { networkChanged() }
         guard path.status == .satisfied, lastPathStatus != .satisfied, lastPathStatus != nil else { return }
-        guard !suspended else { return }
-        store.reconnectNow()
+        let hasUnsuspended = sessions.values.contains { !$0.suspended }
+        guard hasUnsuspended else { return }
+        Task { await multiRelay.reconnectOfflineIfUnsuspended() }
     }
 
     /// The phone joined another network, or a path it had changed.
     func networkChanged() {
         tellForgottenRiverPilots()
-        rebuildStoreIfNeeded()
-        // A store that stopped trying (Iroh welcomed it as another
-        // computer's or device's) tries again now, once.
-        if connects, !suspended, case .offline = store.connection { store.reconnectNow() }
-        if offerLive { startMove() }
+        rebuildSessionsIfNeeded()
+        if connects {
+            Task { await multiRelay.reconnectOfflineIfUnsuspended() }
+        }
+        for (hostId, session) in sessions where session.offerLive && !session.suspended {
+            startMove(hostId: hostId)
+        }
     }
 
-    /// The app went to the background. A pairing waiting for Allow stays
-    /// under way: only the user's Cancel ends it, since ending the dial
-    /// would close the attempt on the computer.
+    /// Unsuspends and reconnects one paired computer (or all computers when `hostId` is `nil`).
+    func reconnect(hostId: String? = nil) {
+        let pendingCleanup = cancelPendingPauseAndReturnActiveCleanup()
+        let resumeEpoch = backgroundEpoch
+        if let hostId {
+            sessions[hostId]?.suspended = false
+            Task { [weak self] in
+                await pendingCleanup?.value
+                guard let self, self.backgroundEpoch == resumeEpoch else { return }
+                await self.multiRelay.reconnectHost(hostId)
+            }
+        } else {
+            for session in sessions.values { session.suspended = false }
+            Task { [weak self] in
+                await pendingCleanup?.value
+                guard let self, self.backgroundEpoch == resumeEpoch else { return }
+                await self.multiRelay.reconnectNow()
+            }
+        }
+    }
+
+    /// The app went to the background. Saves sidebars immediately and, after a short grace period
+    /// (or when iOS expires the background task), pauses settled computer connections by sealing
+    /// and draining buffered frames before releasing their Iroh endpoints. Active pairing attempts
+    /// waiting for Allow stay under way: only the user's Cancel ends them.
     func backgrounded() {
         store.saveSidebars()
+        _ = cancelPendingPauseAndReturnActiveCleanup()
+        guard connects else { return }
+        backgroundEpoch += 1
+        let epoch = backgroundEpoch
+        let taskIdBox = Shared<UIBackgroundTaskIdentifier>(.invalid)
+        currentBackgroundTaskBox = taskIdBox
+        let bgId = UIApplication.shared.beginBackgroundTask(withName: "river-pilot-pause") { [weak self] in
+            Task { @MainActor in
+                guard let self else {
+                    Self.endBackgroundTask(in: taskIdBox)
+                    return
+                }
+                guard self.backgroundEpoch == epoch else {
+                    Self.endBackgroundTask(in: taskIdBox)
+                    return
+                }
+                self.startPauseCleanupIfNeeded(epoch: epoch, taskIdBox: taskIdBox)
+            }
+        }
+        taskIdBox.value = bgId
+        let sleep = self.sleep
+        let delay = self.backgroundPauseDelay
+        pauseTask = Task { [weak self] in
+            do {
+                if delay > .zero {
+                    try await sleep(delay)
+                }
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self, self.backgroundEpoch == epoch else { return }
+            self.startPauseCleanupIfNeeded(epoch: epoch, taskIdBox: taskIdBox)
+        }
+    }
+
+    /// Runs drain, sidebar save, connector invalidation, and endpoint release inside a single
+    /// tracked `activePauseCleanup` task so foreground resume / reconnect always awaits the entire
+    /// teardown before restarting slots.
+    private func startPauseCleanupIfNeeded(epoch: UInt64, taskIdBox: Shared<UIBackgroundTaskIdentifier>) {
+        pauseTask?.cancel()
+        pauseTask = nil
+        if let existing = activePauseCleanup {
+            Task { @MainActor [weak self] in
+                await existing.value
+                guard let self, self.backgroundEpoch == epoch else {
+                    Self.endBackgroundTask(in: taskIdBox)
+                    return
+                }
+                self.startPauseCleanupIfNeeded(epoch: epoch, taskIdBox: taskIdBox)
+            }
+            return
+        }
+        activePauseCleanup = Task { @MainActor [weak self] in
+            defer {
+                Self.endBackgroundTask(in: taskIdBox)
+                if let self {
+                    if self.currentBackgroundTaskBox === taskIdBox {
+                        self.currentBackgroundTaskBox = nil
+                    }
+                    self.activePauseCleanup = nil
+                    self.onBackgroundCleanupEnded?()
+                }
+            }
+            guard let self, self.backgroundEpoch == epoch, !self.pairingState.isPairing else { return }
+            if await self.multiRelay.pause() {
+                // Wait for ThreadStore to apply every drained update (e.g. threadDeleted) and
+                // finish writing updated sidebars to disk before ending the iOS background task.
+                await self.multiRelay.waitUntilUpdatesProcessed()
+                await self.store.saveSidebarsAndWait()
+                let keeping = self.multiRelay.activePairingEndpoints()
+                for (hostId, session) in self.sessions {
+                    if let ep = self.pairing(for: hostId)?.iroh?.endpointId, !keeping.contains(ep) {
+                        session.irohPath.value = nil
+                    }
+                }
+                self.irohEndpoints.releaseAll(keeping: keeping)
+            }
+        }
+    }
+
+    /// Cancels any pending background grace timer and invalidates stale expiration callbacks,
+    /// returning any already-started `activePauseCleanup` task so callers can await its completion
+    /// before resuming connections.
+    @discardableResult
+    private func cancelPendingPauseAndReturnActiveCleanup() -> Task<Void, Never>? {
+        backgroundEpoch += 1
+        pauseTask?.cancel()
+        pauseTask = nil
+        let cleanup = activePauseCleanup
+        if cleanup == nil, let box = currentBackgroundTaskBox {
+            currentBackgroundTaskBox = nil
+            Self.endBackgroundTask(in: box)
+        }
+        return cleanup
+    }
+
+    private static func endBackgroundTask(in box: Shared<UIBackgroundTaskIdentifier>) {
+        let id = box.exchange(.invalid)
+        guard id != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(id)
     }
 
     func foregrounded() {
+        let pendingCleanup = cancelPendingPauseAndReturnActiveCleanup()
+        let resumeEpoch = backgroundEpoch
         tellForgottenRiverPilots()
-        rebuildStoreIfNeeded()
-        // A pairing under way, waiting for Allow, may come back on another
-        // network.
-        pairingClient?.networkChange()
+        rebuildSessionsIfNeeded()
+        if pendingCleanup == nil {
+            irohEndpoints.networkChange()
+        }
         guard connects else { return }
-        suspended = false
-        client?.networkChange()
-        store.reconnectNow()
-        if store.connection == .open {
-            store.resync()
+        for session in sessions.values { session.suspended = false }
+        Task { [weak self] in
+            await pendingCleanup?.value
+            guard let self, self.backgroundEpoch == resumeEpoch else { return }
+            if pendingCleanup != nil { self.irohEndpoints.networkChange() }
+            await self.multiRelay.resume()
+            guard self.backgroundEpoch == resumeEpoch else { return }
+            if self.store.connection == .open {
+                self.store.resync()
+            }
         }
     }
 
@@ -638,15 +990,14 @@ final class AppModel {
 
     /// The Chief of Staff pinned atop Threads: on the Mac the app shows, if it has one.
     var chief: ThreadKey? {
-        Fleet.chief(hosts: store.hosts, preferring: UserDefaults.standard.string(forKey: "sidebarOrderingHost"))
+        let preferred = selectedHost?.id ?? (orderingHost.isEmpty ? nil : orderingHost)
+        return Fleet.chief(hosts: store.hosts, preferring: preferred)
     }
 
-    // MARK: Pairing
+    // MARK: - Pairing
 
     /// A link the system opened the app with: `river-pilot://pair?…`. Any app or
     /// web page can open one, so it pairs only once the user confirms it.
-    /// While one is being confirmed, another is ignored: the alert keeps
-    /// showing the first, and must not pair a link it never showed.
     func handle(url: URL) {
         guard offeredLink == nil else { return }
         do {
@@ -664,8 +1015,8 @@ final class AppModel {
         pair(link: link)
     }
 
-    /// Pairs with the River Pilot a pairing link names. The River Pilot this phone was
-    /// paired with stays until the new one welcomes it.
+    /// Pairs with an additional (or re-paired) River Pilot computer without interrupting any
+    /// computers already connected.
     func pair(link text: String) {
         do {
             pair(link: try core.parseLink(text))
@@ -675,10 +1026,21 @@ final class AppModel {
     }
 
     private func pair(link: AnyPairingLink) {
+        _ = cancelPendingPauseAndReturnActiveCleanup()
         endPairingAttempt()
-        // Why the pairing before ended ("removed this phone") is told; a new
-        // attempt's own outcome, Deny or Cancel included, replaces it.
         notice = nil
+        let previousEndpoint = pendingPairingEndpoint
+        let nextEndpoint: String? =
+            switch link {
+            case .v1: nil
+            case .v2(let v2): v2.daemon.endpointId
+            }
+        pendingPairingEndpoint = nextEndpoint
+        multiRelay.setPairingAttemptEndpoint(nextEndpoint)
+        if let previousEndpoint, previousEndpoint != nextEndpoint {
+            finishPairingEndpoint(previousEndpoint)
+        }
+
         attempt += 1
         let attempt = self.attempt
         let name = link.displayName
@@ -686,6 +1048,9 @@ final class AppModel {
         do {
             key = try keys.loadOrCreate()
         } catch {
+            pendingPairingEndpoint = nil
+            multiRelay.setPairingAttemptEndpoint(nil)
+            finishPairingEndpoint(nextEndpoint)
             pairingState = .failed(error.localizedDescription)
             return
         }
@@ -702,16 +1067,13 @@ final class AppModel {
     /// The name the computer's list shows for this phone until renamed there.
     private var claimName: String { DeviceDescription.claimName(model: device.model) }
 
-    /// `after`: removals of the same River Pilot, cancelled, which end before the
-    /// first dial.
-    private func pairOverWss(_ link: PairingLink, name: String, key: any DeviceKey, attempt: Int, after superseded: [Task<Void, Never>]) {
+    private func pairOverWss(
+        _ link: PairingLink, name: String, key: any DeviceKey, attempt: Int, after superseded: [Task<Void, Never>]
+    ) {
         pairingState = .pairing(name: name)
         let claim = PairingClaim(code: link.code, name: claimName)
         let transport = transport(.certificate(pin: link.pin))
         let (timing, sleep) = (pairingTiming, sleep)
-        // Tries until the River Pilot answers, the user cancels, or another link
-        // takes this one's place: an attempt that cannot reach the River Pilot
-        // says why and is tried again, as a connection is.
         pairingTask = Task { [weak self] in
             for removal in superseded { await removal.value }
             var failures = 0
@@ -726,9 +1088,6 @@ final class AppModel {
                 } catch is CancellationError {
                     return
                 } catch let refusal as DirectRefusal {
-                    // An attempt that got no answer may still have spent the
-                    // code, its welcome lost on the way: the River Pilot then knows
-                    // this phone's key, and admits it by the key alone.
                     if claim != nil, failures > 0, refusal.code == Direct.closeCodeRefused {
                         claim = nil
                         codeRefused = refusal
@@ -751,22 +1110,22 @@ final class AppModel {
         }
     }
 
-    /// Pairs over Iroh: dials the endpoint the link names with a new
-    /// transport key, presents the code, and waits, with no deadline of its
-    /// own, for the computer's Allow, showing the digits it shows. A drop
-    /// meanwhile dials again, on the backoff, with the same code and key,
-    /// which reattaches to the approval with new digits.
-    private func pairOverIroh(_ link: IrohPairingLink, name: String, key: any DeviceKey, attempt: Int, after superseded: [Task<Void, Never>]) {
+    private func pairOverIroh(
+        _ link: IrohPairingLink, name: String, key: any DeviceKey, attempt: Int, after superseded: [Task<Void, Never>]
+    ) {
         let secret = core.newTransportSecret()
         let client: any IrohClient
         do {
             client = try core.makeClient(secret, key, device)
         } catch {
+            pendingPairingEndpoint = nil
+            multiRelay.setPairingAttemptEndpoint(nil)
+            finishPairingEndpoint(link.daemon.endpointId)
             pairingState = .failed(error.localizedDescription)
             return
         }
         pairingClient = client
-        pairingListener.value = client
+        irohEndpoints.setPairingClient(client)
         pairingState = .pairing(name: name)
         let claim = IrohClaim(code: link.code, name: claimName)
         let (timing, sleep) = (pairingTiming, sleep)
@@ -791,7 +1150,7 @@ final class AppModel {
                                 return
                             }
                         case .welcomed(let session, let welcome):
-                            // The store dials again with the key alone, as after a `wss://` pairing.
+                            // The slot dials again with the key alone, as after a `wss://` pairing.
                             session.shutdown()
                             self?.paired(welcome, link: link, secret: secret, client: client, attempt: attempt)
                             return
@@ -802,8 +1161,6 @@ final class AppModel {
                     case is CancellationError:
                         return
                     case let refusal as DirectRefusal:
-                        // As over `wss://`: an attempt that got no answer may
-                        // have spent the code, its welcome lost on the way.
                         if claim != nil, failures > 0, refusal.code == Direct.closeCodeRefused {
                             claim = nil
                             codeRefused = refusal
@@ -827,27 +1184,20 @@ final class AppModel {
         }
     }
 
-    /// The computer shows `digits` and waits for its user; this phone shows
-    /// them too. False once this attempt is no longer the one under way.
     private func awaitingApproval(_ digits: String, name: String, attempt: Int) -> Bool {
         guard attempt == self.attempt, pairingState.isPairing else { return false }
         pairingState = .awaitingApproval(name: name, digits: digits)
         return true
     }
 
-    /// Ends the pairing attempt under way, and closes its endpoint.
     private func endPairingAttempt() {
         pairingTask?.cancel()
         pairingTask = nil
         pairingClient?.shutdown()
         pairingClient = nil
-        pairingListener.value = nil
+        irohEndpoints.setPairingClient(nil)
     }
 
-    /// Opens one socket to the River Pilot a link names and spends its code there,
-    /// or with no `claim` proves this phone's key alone: the handshake's
-    /// answer, or `RelayError.connectTimedOut` when it does not come within
-    /// `limit`.
     private nonisolated static func spend(
         _ claim: PairingClaim?, on link: PairingLink, key: any DeviceKey, transport: any WebSocketOpener,
         within limit: Duration, sleep: @escaping @Sendable (Duration) async throws -> Void
@@ -858,7 +1208,9 @@ final class AppModel {
                 do {
                     connection = try await transport.open(URLRequest(url: link.url))
                 } catch RelayError.certificateRejected {
-                    throw DirectRefusal(code: Direct.certificateChanged, reason: "That River Pilot’s certificate doesn’t match the code. Make a new code and try again.")
+                    throw DirectRefusal(
+                        code: Direct.certificateChanged,
+                        reason: "That River Pilot’s certificate doesn’t match the code. Make a new code and try again.")
                 }
                 defer { connection.close() }
                 return try await DirectHandshake.run(on: connection, key: key, pin: link.pin, claim: claim)
@@ -872,12 +1224,15 @@ final class AppModel {
         }
     }
 
-    /// Stops pairing from a link. A code already sent may still have
-    /// paired: Settings → Phones on the computer shows it.
+    /// Stops pairing from a link without disturbing already-paired computers.
     func cancelPairing() {
+        let previousEndpoint = pendingPairingEndpoint
+        pendingPairingEndpoint = nil
+        multiRelay.setPairingAttemptEndpoint(nil)
         endPairingAttempt()
         attempt += 1
         pairingState = .idle
+        finishPairingEndpoint(previousEndpoint)
     }
 
     /// Clears a pairing attempt's failure once the user has read it.
@@ -887,7 +1242,11 @@ final class AppModel {
 
     private func pairingRefused(_ refusal: DirectRefusal, name: String, attempt: Int) {
         guard attempt == self.attempt else { return }
+        let previousEndpoint = pendingPairingEndpoint
+        pendingPairingEndpoint = nil
+        multiRelay.setPairingAttemptEndpoint(nil)
         endPairingAttempt()
+        finishPairingEndpoint(previousEndpoint)
         if refusal.code == Direct.closeDenied, refusal.reason == Direct.Reason.denied {
             pairingState = .failed("Refused on \(name).")
         } else {
@@ -895,8 +1254,6 @@ final class AppModel {
         }
     }
 
-    /// An attempt did not reach the River Pilot: pairing goes on, saying why.
-    /// False once this attempt is no longer the one under way.
     private func pairingOffline(_ error: any Error, name: String, attempt: Int) -> Bool {
         guard attempt == self.attempt, pairingState.isPairing else { return false }
         let reason = (error as? RelayError)?.errorDescription ?? error.localizedDescription
@@ -904,51 +1261,37 @@ final class AppModel {
         return true
     }
 
-    /// The River Pilot a link named welcomed this phone: it becomes the one this
-    /// phone connects to, and the store of the one before goes.
+    /// A `v=1` (`wss://`) pairing succeeded: adds or replaces that computer's slot without
+    /// disrupting any other paired computer.
     private func paired(_ welcome: DirectHandshake.Welcome, link: PairingLink, attempt: Int) {
         guard attempt == self.attempt else { return }
+        let previousPending = pendingPairingEndpoint
+        pendingPairingEndpoint = nil
+        multiRelay.setPairingAttemptEndpoint(nil)
         pairingTask = nil
+
         let paired = DirectPairing(
             url: link.url, pin: link.pin, hostId: welcome.host.id, hostName: welcome.host.name, device: welcome.device)
         _ = supersedeRemovals(hostId: paired.hostId, endpointId: nil, pin: link.pin)
-        do {
-            try pairings.save(paired)
-        } catch {
-            startupError = "Paired with \(welcome.host.name), but could not save it: \(error.localizedDescription)"
-        }
-        // The pairing before's transport key goes with it: the move to Iroh
-        // makes this River Pilot one of its own.
-        do {
-            try transportKeys.clear()
-        } catch {
-            startupError = "Could not forget the connection key of the River Pilot paired before: \(error.localizedDescription)"
-        }
-        // The new River Pilot's store replaces the old one's: an Iroh endpoint
-        // of the old pairing goes with it.
-        let old = takeClient()
-        replaceStore { handover in
-            try makeStore(for: paired, handover: handover)
-        }
-        old?.shutdown()
-        pairing = paired
-        pairingState = .idle
-        notice = nil
-        suspended = false
-        paths = [:]
-        if started { store.start() }
+        promotePairedComputer(paired, adoptedClient: nil, secret: nil, previousPendingEndpoint: previousPending)
     }
 
-    /// The River Pilot a v2 link named welcomed this phone over Iroh: its
-    /// endpoint and transport key become the pairing's.
-    private func paired(_ welcome: IrohWelcome, link: IrohPairingLink, secret: Data, client: any IrohClient, attempt: Int) {
+    /// A `v=2` (Iroh) pairing succeeded: saves its per-endpoint transport key, adopts its
+    /// `IrohClient`, and adds or replaces that computer's slot without disrupting other computers.
+    private func paired(
+        _ welcome: IrohWelcome, link: IrohPairingLink, secret: Data, client: any IrohClient, attempt: Int
+    ) {
         guard attempt == self.attempt else {
             client.shutdown()
             return
         }
+        let previousPending = pendingPairingEndpoint
+        pendingPairingEndpoint = nil
+        multiRelay.setPairingAttemptEndpoint(nil)
         pairingTask = nil
         pairingClient = nil
-        pairingListener.value = nil
+        irohEndpoints.setPairingClient(nil)
+
         var paired = DirectPairing(
             iroh: IrohDaemonAddress(
                 endpointId: link.daemon.endpointId, relays: welcome.relays, lookup: welcome.lookup, addrs: welcome.addrs
@@ -957,111 +1300,252 @@ final class AppModel {
             device: welcome.device)
         paired.fallback = welcome.fallback.flatMap { $0.isPinnedWss ? $0 : nil }
         _ = supersedeRemovals(hostId: paired.hostId, endpointId: link.daemon.endpointId, pin: welcome.wss?.pin)
+        promotePairedComputer(paired, adoptedClient: client, secret: secret, previousPendingEndpoint: previousPending)
+    }
+
+    /// Shared non-disruptive promotion for both `v=1` and `v=2` pairings:
+    /// synchronously reserves the new slot token & endpoint ownership before persisting and
+    /// launching async replacement-slot drain so late callbacks or concurrent Cancel can never
+    /// delete the replacement pairing, endpoint, or transport key.
+    private func promotePairedComputer(
+        _ paired: DirectPairing,
+        adoptedClient: (any IrohClient)?,
+        secret: Data?,
+        previousPendingEndpoint: String?
+    ) {
+        let welcomedEndpoint = paired.iroh?.endpointId
+        let token = multiRelay.reserveSlotToken(for: paired.hostId, endpointId: welcomedEndpoint)
+        if let welcomedEndpoint {
+            deferredForgottenEndpoints.remove(welcomedEndpoint)
+        }
+
+        if let secret, let welcomedEndpoint {
+            do {
+                try transportKeys.save(secret, endpointId: welcomedEndpoint)
+            } catch {
+                startupError = "Paired with \(paired.hostName), but could not save its connection key: \(error.localizedDescription)"
+            }
+        }
+
+        let replacedPairing = pairing(for: paired.hostId)
+        let oldEndpointClient: (any IrohClient)?
+        if let adoptedClient, let welcomedEndpoint {
+            oldEndpointClient = irohEndpoints.adopt(adoptedClient, for: welcomedEndpoint)
+        } else {
+            oldEndpointClient = nil
+        }
+
+        if let index = pairings.firstIndex(where: { $0.hostId == paired.hostId }) {
+            pairings[index] = paired
+        } else {
+            pairings.append(paired)
+        }
         do {
-            try transportKeys.save(secret)
-            try pairings.save(paired)
+            try pairingsStore.saveAll(pairings)
         } catch {
-            startupError = "Paired with \(welcome.hostName), but could not save it: \(error.localizedDescription)"
+            startupError = "Paired with \(paired.hostName), but could not save it: \(error.localizedDescription)"
         }
-        let old = takeClient()
-        self.client = client
-        replaceStore { handover in
-            try makeStore(for: paired, handover: handover)
-        }
-        old?.shutdown()
-        pairing = paired
-        pairingState = .idle
-        notice = nil
-        suspended = false
-        paths = [:]
-        if started { store.start() }
-    }
+        syncLegacyTransportKey()
 
-    /// Hands over the current pairing's Iroh endpoint, if it has one, for
-    /// the caller to close once its store is gone.
-    private func takeClient() -> (any IrohClient)? {
-        defer {
-            client = nil
-            irohPath.value = nil
-            networkListener.value = nil
-            daemon.value = nil
-            connectionPath = nil
-        }
-        return client
-    }
+        sessions[paired.hostId]?.cancelMove()
+        failedSessionHostIds.remove(paired.hostId)
 
-    /// Stops the current store and starts the next from its unsent sends,
-    /// in memory: the two never write the outbox in turn, and nothing waits
-    /// for the file on the main actor. Starts a new dashboard with it.
-    private func replaceStore(_ next: (ThreadStore.OutboxHandover) throws -> ThreadStore) {
-        let handover = store.stopHandingOver()
-        generation += 1
-        cancelMove()
-        dashboard = DashboardStore()
+        let connector: PairedConnector
         do {
-            store = try next(handover)
-            storeNeedsRebuild = false
+            let (session, builtConnector) = try Self.buildSession(
+                token: token, pairing: paired, keys: keys,
+                irohEndpoints: irohEndpoints, transport: transport, box: selfBox)
+            sessions[paired.hostId] = session
+            connector = builtConnector
         } catch {
             startupError = error.localizedDescription
-            store = ThreadStore(relay: Self.unpairedClient, cacheDirectory: caches, outbox: outbox, handover: handover)
-            storeNeedsRebuild = pairing != nil
+            failedSessionHostIds.insert(paired.hostId)
+            oldEndpointClient?.shutdown()
+            multiRelay.abandonReservation(for: paired.hostId, token: token)
+            Task { await multiRelay.removePairing(hostId: paired.hostId, expectedToken: token) }
+            if let ep = welcomedEndpoint { flushDeferredTransportKeyIfUnused(ep) }
+            pairingCompletions += 1
+            pairingState = .idle
+            notice = nil
+            return
+        }
+
+        pairingCompletions += 1
+        pairingState = .idle
+        notice = nil
+        orderingHost = paired.hostId
+        defaults.set(paired.hostId, forKey: Self.orderingHostKey)
+        store.unsuppressHost(paired.hostId, generation: nil)
+
+        if let previousPendingEndpoint, previousPendingEndpoint != welcomedEndpoint {
+            finishPairingEndpoint(previousPendingEndpoint)
+        }
+
+        let replacedEndpointId = replacedPairing?.iroh?.endpointId
+        let shouldCleanReplacedEndpoint = replacedEndpointId != nil && replacedEndpointId != welcomedEndpoint
+        let box = selfBox
+        Task {
+            _ = await multiRelay.promoteSlot(
+                token: token,
+                hostId: paired.hostId,
+                endpointId: welcomedEndpoint,
+                connector: connector,
+                onReplacedClosed: {
+                    oldEndpointClient?.shutdown()
+                    if shouldCleanReplacedEndpoint, let ep = replacedEndpointId {
+                        Task { @MainActor in
+                            box.model?.forgetOrDeferTransportKey(ep)
+                        }
+                    }
+                })
+            await MainActor.run {
+                guard let model = box.model else { return }
+                if let ep = welcomedEndpoint { model.flushDeferredTransportKeyIfUnused(ep) }
+                if shouldCleanReplacedEndpoint, let ep = replacedEndpointId {
+                    model.flushDeferredTransportKeyIfUnused(ep)
+                }
+            }
         }
     }
 
-    /// Makes the saved pairing's store again, if it could not be made before.
-    private func rebuildStoreIfNeeded() {
-        guard storeNeedsRebuild, let current = pairing else { return }
-        let old = takeClient()
-        replaceStore { handover in
-            try makeStore(for: current, handover: handover)
+    /// Rebuilds sessions for any saved pairings that could not be created at launch (e.g. Keychain
+    /// locked before first unlock).
+    private func rebuildSessionsIfNeeded() {
+        guard !failedSessionHostIds.isEmpty else { return }
+        Self.migrateLegacyTransportKeyIfNeeded(for: pairings, transportKeys: transportKeys)
+        var remainingFailures: Set<String> = []
+        for hostId in Array(failedSessionHostIds) {
+            guard let current = pairing(for: hostId) else { continue }
+            let token = multiRelay.reserveSlotToken(for: hostId, endpointId: current.iroh?.endpointId)
+            do {
+                let (session, connector) = try Self.buildSession(
+                    token: token, pairing: current, keys: keys,
+                    irohEndpoints: irohEndpoints, transport: transport, box: selfBox)
+                sessions[hostId] = session
+                let ep = current.iroh?.endpointId
+                let box = selfBox
+                Task {
+                    _ = await multiRelay.promoteSlot(
+                        token: token, hostId: hostId, endpointId: ep, connector: connector)
+                    if let ep {
+                        await MainActor.run { box.model?.flushDeferredTransportKeyIfUnused(ep) }
+                    }
+                }
+            } catch {
+                multiRelay.abandonReservation(for: hostId, token: token)
+                if let ep = current.iroh?.endpointId { flushDeferredTransportKeyIfUnused(ep) }
+                remainingFailures.insert(hostId)
+            }
         }
-        old?.shutdown()
-        if !storeNeedsRebuild { startupError = nil }
-        if started { store.start() }
+        failedSessionHostIds = remainingFailures
+        if remainingFailures.isEmpty { startupError = nil }
+        syncLegacyTransportKey()
     }
 
-    /// The endpoint of a pairing that is back on the older path: shut down
-    /// until the computer offers Iroh again, so no socket stays bound for
-    /// nothing. The move makes it again from the saved transport key.
-    private func releaseIrohEndpoint() {
-        guard let endpoint = client else { return }
-        client = nil
-        irohPath.value = nil
-        networkListener.value = nil
-        connectionPath = nil
-        endpoint.shutdown()
+    private static func migrateLegacyTransportKeyIfNeeded(
+        for saved: [DirectPairing], transportKeys: any TransportKeyStore
+    ) {
+        guard saved.count == 1, let endpointId = saved[0].iroh?.endpointId else { return }
+        if (try? transportKeys.load(endpointId: endpointId)) != nil { return }
+        if let legacy = try? transportKeys.load() {
+            try? transportKeys.save(legacy, endpointId: endpointId)
+        }
     }
 
-    /// Refusals handled, stale ones included: what a test waits on before
-    /// checking that a stale one changed nothing.
-    private(set) var refusalsHandled = 0
+    private func releaseIrohEndpoint(for hostId: String, expectedToken: UInt64) {
+        guard let session = sessions[hostId], session.token == expectedToken else { return }
+        session.irohPath.value = nil
+        connectionPaths[hostId] = nil
+        if let ep = pairing(for: hostId)?.iroh?.endpointId, !endpointInUseByPairing(ep, excludingHostId: hostId) {
+            irohEndpoints.release(endpointId: ep)
+        }
+    }
 
-    private func refused(_ refusal: DirectRefusal, generation: Int) {
+    private func releaseEndpointIfIdle(_ endpointId: String) {
+        guard !endpointInUseByPairing(endpointId) else { return }
+        for (hostId, session) in sessions where pairing(for: hostId)?.iroh?.endpointId == endpointId {
+            session.irohPath.value = nil
+        }
+        irohEndpoints.release(endpointId: endpointId)
+    }
+
+    private func endpointInUseByPairing(_ endpointId: String, excludingHostId: String? = nil) -> Bool {
+        if endpointId == pendingPairingEndpoint { return true }
+        if excludingHostId == nil {
+            if multiRelay.ownsEndpoint(endpointId) { return true }
+        } else {
+            if multiRelay.activePairingEndpoints().contains(endpointId) { return true }
+            if pairings.contains(where: { $0.hostId != excludingHostId && $0.iroh?.endpointId == endpointId }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func forgetOrDeferTransportKey(_ endpointId: String) {
+        if endpointInUseByPairing(endpointId) {
+            deferredForgottenEndpoints.insert(endpointId)
+            return
+        }
+        if pairings.contains(where: { $0.iroh?.endpointId == endpointId }) { return }
+        deferredForgottenEndpoints.remove(endpointId)
+        onForgetTransportKey?(endpointId)
+        try? irohEndpoints.forget(endpointId: endpointId)
+        syncLegacyTransportKey()
+    }
+
+    private func finishPairingEndpoint(_ endpointId: String?) {
+        guard let endpointId else { return }
+        if deferredForgottenEndpoints.remove(endpointId) != nil {
+            forgetOrDeferTransportKey(endpointId)
+        }
+    }
+
+    /// Re-checks deferred transport-key deletion (or endpoint release) once a slot removal or
+    /// promotion finishes releasing ownership of `endpointId`.
+    private func flushDeferredTransportKeyIfUnused(_ endpointId: String) {
+        if deferredForgottenEndpoints.contains(endpointId) {
+            forgetOrDeferTransportKey(endpointId)
+        } else if !endpointInUseByPairing(endpointId) {
+            irohEndpoints.release(endpointId: endpointId)
+        }
+    }
+
+    // MARK: - Refusals & forgetting
+
+    private func refused(_ refusal: DirectRefusal, hostId: String, token: UInt64) {
         refusalsHandled += 1
-        guard generation == self.generation, let current = pairing else { return }
+        guard let session = sessions[hostId], session.token == token,
+            multiRelay.currentSlotToken(for: hostId) == token,
+            let current = pairing(for: hostId)
+        else { return }
         switch refusal.code {
         case Direct.closeNotPaired where refusal.reason == Direct.Reason.reset:
-            // Every phone was unpaired with the computer's connection key.
-            forgetLocally()
+            forgetLocally(hostId: hostId, expectedToken: token)
             notice = "River Pilot on \(current.hostName) reset its connection key. Pair again."
         case Direct.closeNotPaired:
-            // Removed on the desktop: this pairing is gone for good.
-            forgetLocally()
+            forgetLocally(hostId: hostId, expectedToken: token)
             notice = "\(current.hostName) removed this phone. Pair again to reconnect."
         case Direct.closeOff, Direct.certificateChanged:
-            suspended = true
+            session.suspended = true
+            Task { await multiRelay.markSuspended(hostId: hostId, expectedToken: token) }
         default:
             break
         }
     }
 
-    /// Unpairs from the River Pilot: asks it to forget this phone, then forgets it
-    /// here, whether or not the River Pilot could be reached. One that did not
-    /// hear it keeps a mark, with the pairing and its transport key, until
-    /// it does (`tellForgottenRiverPilots`); the phone shows it as gone at once.
+    /// Unpairs from the currently selected River Pilot computer (compatibility helper).
     func forget() async {
-        guard let current = pairing else { return }
-        let generation = self.generation
+        guard let target = pairing else { return }
+        await forget(hostId: target.hostId)
+    }
+
+    /// Unpairs from one paired River Pilot computer: asks it to forget this phone, then forgets
+    /// it locally and prunes its cached host state. Other paired computers stay connected.
+    func forget(hostId: String) async {
+        guard let current = pairing(for: hostId) else { return }
+        let slotToken = sessions[hostId]?.token
+        let transportSecret = current.iroh.flatMap { try? transportKeys.load(endpointId: $0.endpointId) }
         let told: Bool
         do {
             _ = try await store.call(host: current.hostId, "unpair")
@@ -1069,11 +1553,11 @@ final class AppModel {
         } catch {
             told = false
         }
-        // Another pairing that replaced this one meanwhile stays; a 4001
-        // meanwhile already forgot it, and the River Pilot knows.
-        guard generation == self.generation else { return }
+        // A replacement pairing for the same hostId stays; a 4001 meanwhile already forgot it.
+        guard let activePairing = pairing(for: hostId), activePairing.device == current.device else { return }
+        if let slotToken, sessions[hostId]?.token != slotToken { return }
         if !told {
-            let mark = PendingRemoval(pairing: current, transportSecret: try? transportKeys.load())
+            let mark = PendingRemoval(pairing: current, transportSecret: transportSecret)
             var marks = (try? removals.load()) ?? []
             marks.removeAll { $0.names(hostId: current.hostId, endpointId: current.iroh?.endpointId, pin: current.pin) }
             marks.append(mark)
@@ -1083,14 +1567,12 @@ final class AppModel {
                 startupError = "\(current.hostName) could not be told this phone is gone: \(error.localizedDescription)"
             }
         }
-        forgetLocally()
+        forgetLocally(hostId: hostId, expectedToken: slotToken)
     }
 
     /// Tells each River Pilot forgotten out of reach that this phone is gone: one
     /// dial with the key alone, then `unpair`, on each launch, coming to the
-    /// front and network change. An attempt that gets nowhere waits for the
-    /// next of those; there is no timer and no retry of its own. The River Pilot
-    /// answering, or refusing the phone as not paired, ends the mark.
+    /// front and network change.
     private func tellForgottenRiverPilots() {
         let marks: [PendingRemoval]
         do {
@@ -1109,7 +1591,6 @@ final class AppModel {
                 let key = try keys.loadOrCreate()
                 var irohPath: IrohConnector?
                 if mark.pairing.movedToIroh, let iroh = mark.pairing.iroh {
-                    // Its own endpoint, for the mark's own transport key.
                     let client = try core.makeClient(mark.transportSecret ?? core.newTransportSecret(), key, device)
                     endpoint = client
                     let (hostId, device) = (mark.pairing.hostId, mark.pairing.device)
@@ -1118,19 +1599,18 @@ final class AppModel {
                         refused: refused)
                 }
                 let wss = try mark.pairing.olderPath.map {
-                    try DirectOpener(url: $0.url, transport: transport(.certificate(pin: $0.pin)), key: key, pin: $0.pin, refused: refused)
+                    try DirectOpener(
+                        url: $0.url, transport: transport(.certificate(pin: $0.pin)), key: key, pin: $0.pin,
+                        refused: refused)
                 }
                 guard irohPath != nil || wss != nil else {
                     dropRemovals { $0.pairing.hostId == host }
                     continue
                 }
-                // Iroh first for a pairing that moved, and the older path when
-                // Iroh reaches nothing and the pairing still has it.
                 let route: PairedConnector.Route = irohPath != nil ? .irohFirst : .wss
                 let iroh = irohPath
                 connector = PairedConnector(route: { route }, iroh: { iroh }, wss: wss)
             } catch {
-                // Ended, not only released: an endpoint ends when told to.
                 endpoint?.shutdown()
                 continue
             }
@@ -1148,10 +1628,6 @@ final class AppModel {
         if told { dropRemovals { $0.pairing.hostId == host } }
     }
 
-    /// Ends the marks for the River Pilot a new pairing names: their `unpair`
-    /// would remove that pairing, which shares this phone's device key.
-    /// Returns their attempts under way, cancelled, for the pairing to wait
-    /// out before it dials.
     private func supersedeRemovals(hostId: String, endpointId: String?, pin: Data?) -> [Task<Void, Never>] {
         var cancelled: [Task<Void, Never>] = []
         let marks = (try? removals.load()) ?? []
@@ -1175,17 +1651,74 @@ final class AppModel {
         }
     }
 
-    /// Forgets the pairing and its transport key. The device key stays: it
-    /// is this phone's, and a later pairing uses it again.
-    private func forgetLocally() {
-        try? pairings.clear()
-        try? transportKeys.clear()
-        let old = takeClient()
-        replaceStore { ThreadStore(relay: Self.unpairedClient, cacheDirectory: caches, outbox: outbox, handover: $0) }
-        old?.shutdown()
-        pairing = nil
-        paths = [:]
+    /// Forgets one pairing and its per-endpoint transport key locally while leaving all other
+    /// paired computers connected. The shared device key stays.
+    private func forgetLocally(hostId: String, expectedToken: UInt64?) {
+        guard let removed = pairing(for: hostId) else { return }
+        if let expectedToken, let activeSession = sessions[hostId], activeSession.token != expectedToken { return }
+        sessions.removeValue(forKey: hostId)?.cancelMove()
+        failedSessionHostIds.remove(hostId)
+        connectionPaths.removeValue(forKey: hostId)
+        if let expectedToken {
+            _ = multiRelay.clearSlotToken(for: hostId, expectedToken: expectedToken)
+        }
+        pairings.removeAll { $0.hostId == hostId }
+        try? pairingsStore.saveAll(pairings)
+
+        // Delete the per-endpoint transport key immediately if no remaining pairing, pending
+        // pairing attempt, or in-flight promotion owns that endpoint; otherwise defer until it ends.
+        seenHostIds.remove(hostId)
+        let removedEndpoint = removed.iroh?.endpointId
+        if let ep = removedEndpoint {
+            if endpointInUseByPairing(ep, excludingHostId: hostId) {
+                deferredForgottenEndpoints.insert(ep)
+            } else {
+                onForgetTransportKey?(ep)
+                try? transportKeys.clear(endpointId: ep)
+            }
+        }
+        syncLegacyTransportKey()
+
+        let suppression = store.suppressHost(hostId)
+        pruneRoutes(for: hostId)
+        if orderingHost == hostId {
+            let nextHost =
+                store.hosts.first { $0.online && $0.id != hostId }?.id
+                ?? pairings.first?.hostId
+                ?? ""
+            orderingHost = nextHost
+            defaults.set(nextHost, forKey: Self.orderingHostKey)
+        }
+
+        let relay = multiRelay
+        let box = selfBox
+        Task {
+            await relay.removePairing(hostId: hostId, expectedToken: expectedToken)
+            await relay.waitUntilUpdatesProcessed()
+            await MainActor.run {
+                box.model?.store.unsuppressHost(hostId, generation: suppression)
+                if let ep = removedEndpoint {
+                    box.model?.flushDeferredTransportKeyIfUnused(ep)
+                }
+            }
+        }
     }
+
+    private func pruneRoutes(for hostId: String) {
+        for tab in Array(paths.keys) {
+            paths[tab] = (paths[tab] ?? []).filter { route in
+                switch route {
+                case .thread(let key): key.host != hostId
+                }
+            }
+        }
+    }
+}
+
+/// Weak reference box allowing closures constructed during `AppModel.init` to reach `AppModel`
+/// after all stored properties are initialized.
+private final class WeakModelBox: @unchecked Sendable {
+    @MainActor weak var model: AppModel?
 }
 
 /// A value read and written from any thread.
@@ -1208,12 +1741,5 @@ nonisolated final class Shared<Value: Sendable>: @unchecked Sendable {
             defer { held = next }
             return held
         }
-    }
-}
-
-/// The connector of a phone that is not paired: it never connects.
-nonisolated private struct Unpaired: RiverPilotConnector {
-    func connect() async throws -> any RiverPilotConnection {
-        throw DirectRefusal(code: Direct.closeNotPaired, reason: "This phone isn’t paired with a River Pilot yet.")
     }
 }

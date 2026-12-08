@@ -296,11 +296,11 @@ it('saves full-width chat tables and hides the toggle for a host that cannot sto
         '[aria-label="Tables in a reply"] [role="radio"]',
       ),
     ].find((tile) => tile.textContent === name);
-  expect(tile('Text column')!.getAttribute('aria-checked')).toBe('true');
-  await act(async () => tile('Full width')!.click());
+  expect(tile('Full width')!.getAttribute('aria-checked')).toBe('true');
+  await act(async () => tile('Text column')!.click());
   expect(action).toHaveBeenCalledExactlyOnceWith({
     action: 'set_config',
-    patch: { chatTables: { fullWidth: true } },
+    patch: { chatTables: { fullWidth: false } },
   });
   await act(async () =>
     root.render(

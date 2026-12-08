@@ -68,6 +68,13 @@
     "numbered": true,
     "opens": true
   },
+  "search_tabs": {
+    "scope": "app",
+    "label": "Search tabs",
+    "keys": ["cmd+shift+a"],
+    "yields": true,
+    "opens": true
+  },
   "move_thread_up": {
     "scope": "app",
     "label": "Move thread up",
@@ -323,6 +330,12 @@
     "keys": ["cmd+w"],
     "opens": false,
     "repeats": true
+  },
+  "close_other_tabs": {
+    "scope": "app",
+    "label": "Close other tabs",
+    "keys": [],
+    "opens": false
   },
   "settings": {
     "scope": "menu",

@@ -1,5 +1,6 @@
-import { memo, useCallback, useContext, useLayoutEffect, useRef, type ReactNode } from 'react';
-import { copyMessageClicked, registerMessageCopy } from './ContentContextMenu';
+import { memo, useCallback, useContext, useRef, type ReactNode } from 'react';
+import { copyShownRichText } from './contentActions';
+import { shouldOfferReader } from './readerStore';
 import { elementRichHtml, markdownToRichHtml, messageMarkdownBody } from './richCopy';
 import { CutText } from './transcriptView';
 import { Timestamp } from './Timestamp';
@@ -11,6 +12,7 @@ export const MessageMeta = memo(function MessageMeta({
   forkAt,
   fail,
   fork,
+  openInReader,
   mark,
 }: {
   item: Item;
@@ -21,6 +23,7 @@ export const MessageMeta = memo(function MessageMeta({
   forkAt?: string;
   fail(error: unknown): void;
   fork?(threadId: string, item: string, from?: Element): Promise<void>;
+  openInReader?(item: Item): void;
 }) {
   const cut = useContext(CutText);
   const meta = useRef<HTMLDivElement>(null);
@@ -41,17 +44,17 @@ export const MessageMeta = memo(function MessageMeta({
     }
     return markdownToRichHtml(text, { breaks: item.kind === 'user' || item.kind === 'peer' });
   }, [item.kind, text]);
-  useLayoutEffect(() => {
-    if (cut || !text.trim()) return;
-    const article = meta.current?.closest('article.message');
-    if (!article) return;
-    return registerMessageCopy(article, { text, html: messageHtml, fail });
-  }, [cut, text, messageHtml, fail]);
   const forkFrom =
     forkAt ??
     (item.state === 'complete' && (item.kind === 'user' || item.kind === 'assistant')
       ? item.id
       : undefined);
+  const canOpenReader =
+    !cut &&
+    !!openInReader &&
+    item.kind === 'assistant' &&
+    item.state === 'complete' &&
+    shouldOfferReader(text);
   return (
     // Hidden until hovered, all but its mark, and not the message: find skips it.
     <div className="message-meta" data-find-skip="" ref={meta}>
@@ -62,7 +65,7 @@ export const MessageMeta = memo(function MessageMeta({
           aria-label="Copy message"
           title="Copy"
           onClick={(event) => {
-            copyMessageClicked(text, event.currentTarget, fail, messageHtml());
+            copyShownRichText(text, messageHtml(), event.currentTarget, fail);
           }}
         >
           <CopyIcon />
@@ -92,6 +95,29 @@ export const MessageMeta = memo(function MessageMeta({
             <circle cx="4" cy="2.5" r="1.5" />
             <circle cx="10" cy="2.5" r="1.5" />
             <circle cx="4" cy="11.5" r="1.5" />
+          </svg>
+        </button>
+      )}
+      {canOpenReader && (
+        <button
+          type="button"
+          className="open-reader-meta"
+          aria-label="Open in Reader"
+          title="Open in Reader"
+          onClick={() => openInReader(item)}
+        >
+          <svg
+            viewBox="0 0 14 14"
+            width="12"
+            height="12"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M8.5 2H12v3.5M12 2 7.5 6.5M5.5 12H2V8.5M2 12l4.5-4.5" />
           </svg>
         </button>
       )}

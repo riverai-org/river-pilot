@@ -62,9 +62,11 @@ cp "$icon_build/Sortie.icns" Sortie.icns
 
 ## System tray and menu bar icons
 
-`tray-template.png` (`72×72` monochrome black + alpha) and `tray.png` (`64×64`
-white mark on the rounded `#1A3778`–`#080E30` badge) are rasterized from
-`Pilot.icon/Assets/Mark.svg` (`src/tray.rs`). macOS uses `tray-template.png` as
-a template `NSImage` (`18×18 pt`) so the menu bar tints it automatically;
-Windows and Linux (`StatusNotifierItem`) use `tray.png` so the icon stays
-legible against both light and dark taskbars.
+`tray-template.png` (`72×72` monochrome black + alpha) is rasterized from
+`Pilot.icon/Assets/Mark.svg` and shared across all three desktop platforms
+(`src/tray.rs`). macOS uses it directly as a template `NSImage` (`18×18 pt`) so
+the menu bar tints it automatically; Windows and Linux (`StatusNotifierItem`)
+render the same monochrome mark as white with a subtle dark hairline outline on
+a transparent background so it matches the macOS style without a colored box
+while staying legible on dark, light, translucent, accent-colored, and
+high-contrast taskbars and panels.

@@ -443,7 +443,11 @@ it('sends as before on a linked host that serves the model, or when this daemon 
   }
 });
 
-async function renderStatusBar(thread: Thread, capabilities: string[]) {
+async function renderStatusBar(
+  thread: Thread,
+  capabilities: string[],
+  openEndpoints: () => void = () => {},
+) {
   await act(async () =>
     root.render(
       <DaemonCapabilities value={capabilities}>
@@ -456,7 +460,7 @@ async function renderStatusBar(thread: Thread, capabilities: string[]) {
           config={config}
           home=""
           fail={fail}
-          openEndpoints={() => {}}
+          openEndpoints={openEndpoints}
         />
       </DaemonCapabilities>,
     ),
@@ -473,13 +477,29 @@ it('routes a linked-host thread’s model on that host, a reference included', a
   expect(modelBackend().textContent).toBe('Route unavailable');
   expect(modelBackend().title).toContain(ROUTE_ERROR);
   await renderStatusBar(linkedThread('hosted/hosted-model'), ['host_models']);
-  expect(modelBackend().textContent).toBe('Hosted · vm.hosted.example');
+  // The bar names the provider; where it goes is the tooltip's and the popover's.
+  expect(modelBackend().textContent).toBe('Hosted');
+  expect(modelBackend().title).toContain('Responses API → vm.hosted.example');
+  const openSettings = vi.fn();
+  await renderStatusBar(linkedThread('hosted/hosted-model'), ['host_models'], openSettings);
+  await act(async () => modelBackend().click());
+  // A click says which host routes the model, not this computer's Settings at once.
+  expect(openSettings).not.toHaveBeenCalled();
+  const popover = document.querySelector<HTMLElement>('.backend-menu')!;
+  expect(popover.textContent).toContain('https://vm.hosted.example/v1');
+  expect(popover.textContent).toContain('vm-ada');
+  // Its action says whose providers Settings holds.
+  expect(popover.querySelector('[role="menuitem"]')!.textContent).toContain('this computer');
+  await act(async () => popover.querySelector<HTMLButtonElement>('[role="menuitem"]')!.click());
+  expect(openSettings).toHaveBeenCalledTimes(1);
+  expect(document.querySelector('.backend-menu')).toBeNull();
 });
 
 it('names this computer’s provider for its own thread at once', async () => {
   await renderStatusBar({ ...linkedThread(ASTRA), host: 'mac-host' }, ['host_models']);
   expect(backend).not.toHaveBeenCalledWith('model_route', expect.anything());
-  expect(modelBackend().textContent).toBe('ChatGPT · chatgpt.com');
+  expect(modelBackend().textContent).toBe('ChatGPT');
+  expect(modelBackend().title).toContain('chatgpt.com');
 });
 
 it('keeps each host’s efforts apart, though their providers share an id', async () => {
@@ -549,7 +569,7 @@ it('routes the model again once the linked host is back', async () => {
       hosts: [{ id: 'vm-host', name: 'vm-ada', state: 'connected', data: 'up' }],
     }),
   );
-  expect(modelBackend().textContent).toBe('Hosted · vm.hosted.example');
+  expect(modelBackend().textContent).toBe('Hosted');
 });
 
 function deferred<T>() {

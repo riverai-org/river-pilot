@@ -33,9 +33,9 @@ use iroh::{
     },
     dns::{DnsResolver, FallbackMode},
     endpoint::{
-        AfterHandshakeOutcome, BindOpts, ConnectingError, Connection, EndpointHooks, Incoming,
-        IncomingAddr, PortmapperConfig, QuicTransportConfig, RecvStream, SendStream, Side, VarInt,
-        presets,
+        AfterHandshakeOutcome, BindOpts, ConnectError, ConnectingError, Connection,
+        ConnectionError, EndpointHooks, Incoming, IncomingAddr, PortmapperConfig,
+        QuicTransportConfig, RecvStream, SendStream, Side, TransportErrorCode, VarInt, presets,
     },
 };
 use parking_lot::Mutex;
@@ -69,6 +69,76 @@ use crate::{
 /// connection not yet welcomed cannot hold its place for ever. Covering the
 /// handshake too: confirmed by the maintainer, 2026-11-30.
 pub const STEP_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The ALPN of a native host-to-host link: one QUIC connection between two
+/// daemons whose bidirectional streams each carry one connection of a link
+/// (its control and its data connection) as the newline-delimited lines the
+/// link speaks, with nothing between the stream and the daemon.
+pub const LINK_ALPN: &[u8] = b"river-pilot/link/1";
+
+/// The TLS alert a server ends its handshake with when it serves none of the
+/// ALPNs the client offered (RFC 7301 §3.2, `no_application_protocol`).
+const NO_APPLICATION_PROTOCOL: u8 = 120;
+
+/// Whether `error`, from dialing an endpoint on one ALPN, says that endpoint
+/// serves nothing on that ALPN: its TLS handshake ended with
+/// `no_application_protocol`. A caller with an older protocol to fall back
+/// on dials that one instead. Any other failure (unreachable, refused, timed
+/// out) says nothing about which protocols the far end serves.
+pub fn alpn_unserved(error: &anyhow::Error) -> bool {
+    let unserved = TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL);
+    error.chain().any(|cause| match connection_error(cause) {
+        Some(ConnectionError::ConnectionClosed(close)) => close.error_code == unserved,
+        Some(ConnectionError::TransportError(error)) => error.code == unserved,
+        _ => false,
+    })
+}
+
+/// Whether `error` says the far end closed the connection with `code`.
+pub fn closed_with(error: &anyhow::Error, code: CloseCode) -> bool {
+    error
+        .chain()
+        .any(|cause| connection_error(cause).and_then(CloseCode::of) == Some(code))
+}
+
+/// The QUIC connection error `cause` is or wraps, if any: through a dial's
+/// error, or a stream's read or write error, also as an `io::Error`.
+fn connection_error<'a>(
+    cause: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a ConnectionError> {
+    let cause = cause
+        .downcast_ref::<io::Error>()
+        .and_then(io::Error::get_ref)
+        .map_or(cause, |inner| inner as &(dyn std::error::Error + 'static));
+    if let Some(iroh::endpoint::ReadError::ConnectionLost(error)) =
+        cause.downcast_ref::<iroh::endpoint::ReadError>()
+    {
+        return Some(error);
+    }
+    if let Some(iroh::endpoint::WriteError::ConnectionLost(error)) =
+        cause.downcast_ref::<iroh::endpoint::WriteError>()
+    {
+        return Some(error);
+    }
+    connection_error_of(cause)
+}
+
+/// The QUIC connection error `cause` is, or a dial's error wraps.
+fn connection_error_of<'a>(
+    cause: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a ConnectionError> {
+    if let Some(error) = cause.downcast_ref::<ConnectionError>() {
+        return Some(error);
+    }
+    match cause.downcast_ref::<ConnectError>()? {
+        ConnectError::Connecting {
+            source: ConnectingError::ConnectionError { source, .. },
+            ..
+        }
+        | ConnectError::Connection { source, .. } => Some(source),
+        _ => None,
+    }
+}
 
 /// Bidirectional streams a connection may have open before its welcome.
 /// QUIC refuses a second one.

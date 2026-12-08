@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { revealItemInDir } from '@tauri-apps/plugin-opener';
 import { copyText } from './clipboard';
-import { isEditableTarget } from './ContentContextMenu';
+import { isEditableTarget } from './contextMenuGuard';
 import { fileReference } from './fileReference';
 import { ownerSupports } from './HostChip';
 import { fileArgs, hostsSnapshot } from './hosts';

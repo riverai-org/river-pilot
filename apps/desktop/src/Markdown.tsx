@@ -19,11 +19,7 @@ import { errorText, report } from './report';
 import type { Thread } from './types';
 import { copyText } from './clipboard';
 import { ActionMenu, below, type MenuPlace } from './ActionMenu';
-import {
-  copyCodeClicked,
-  isContextMenuOnSelection,
-  registerCodeBlockCopy,
-} from './ContentContextMenu';
+import { isContextMenuOnSpanningLinkSelection } from './contextMenuGuard';
 import { copyShownText, CopyIcon, saveShown } from './contentActions';
 import { csvTable, markdownTable, tableCells, tsvTable } from './tableExport';
 import { ChatMarkdown, DaemonCapabilities, FileHost, FileThread, Files, useDismiss } from './hooks';
@@ -475,7 +471,8 @@ function WebLink({
           }
         }}
         onContextMenu={(event) => {
-          if (!menuTarget || isContextMenuOnSelection(event.nativeEvent)) return;
+          if (!menuTarget || isContextMenuOnSpanningLinkSelection(event.currentTarget, event))
+            return;
           event.preventDefault();
           setMenu({ x: event.clientX, y: event.clientY });
         }}
@@ -539,7 +536,7 @@ function CommitLink({
           open(url, { externalBrowser: isExternalBrowserClick(event.nativeEvent) });
         }}
         onContextMenu={(event) => {
-          if (isContextMenuOnSelection(event.nativeEvent)) return;
+          if (isContextMenuOnSpanningLinkSelection(event.currentTarget, event)) return;
           event.preventDefault();
           setMenu({ x: event.clientX, y: event.clientY });
         }}
@@ -976,7 +973,7 @@ function LocalPathChip({
           void classify();
         }}
         onContextMenu={(event) => {
-          if (isContextMenuOnSelection(event.nativeEvent)) return;
+          if (isContextMenuOnSpanningLinkSelection(event.currentTarget, event)) return;
           event.preventDefault();
           setMissing(undefined);
           setMenu({ x: event.clientX, y: event.clientY });
@@ -1202,6 +1199,7 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
   const fontSize = useContext(ChatFontSize);
   const region = useRef<HTMLDivElement>(null);
   const [overflowing, setOverflowing] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [menu, setMenu] = useState<MenuPlace>();
   const copyButton = useRef<HTMLButtonElement>(null);
@@ -1209,34 +1207,47 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
   const cells = () => tableCells(region.current!.querySelector('table')!);
   useEffect(() => {
     const element = region.current!;
-    const measure = () => setOverflowing(element.scrollWidth > element.clientWidth + 1);
+    const measure = () => {
+      const over = element.scrollWidth > element.clientWidth + 1;
+      setOverflowing(over);
+      setCanScrollRight(over && element.scrollLeft + element.clientWidth < element.scrollWidth - 1);
+    };
+    const onScroll = () => {
+      const over = element.scrollWidth > element.clientWidth + 1;
+      setCanScrollRight(over && element.scrollLeft + element.clientWidth < element.scrollWidth - 1);
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(element);
     observer.observe(element.firstElementChild!);
-    return () => observer.disconnect();
+    element.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      observer.disconnect();
+      element.removeEventListener('scroll', onScroll);
+    };
   }, []);
   return (
     <div className={`markdown-table-block${overflowing ? ' is-overflowing' : ''}`}>
       {/* The table and its tools, placed together where chat lets tables leave the text column. */}
-      <div className="markdown-table-frame">
+      <div className="markdown-table-frame" data-scroll-right={canScrollRight ? '' : undefined}>
         {(overflowing || !cut) && (
-          <div className="markdown-table-tools">
-            <span>{overflowing && 'Scroll horizontally to see all columns'}</span>
+          <div className="markdown-table-tools" data-open={menu ? 'true' : undefined}>
             <span className="markdown-table-actions">
               {!cut && (
                 <button
                   ref={copyButton}
                   type="button"
                   className="copy-table"
+                  aria-label="Copy table"
+                  title="Copy table"
                   aria-haspopup="menu"
                   aria-expanded={!!menu}
                   onClick={(event) => {
                     setMenu(below(event.currentTarget));
                   }}
                 >
-                  <CopyIcon size={13} />
-                  Copy table
+                  <CopyIcon size={12} />
+                  Copy
                 </button>
               )}
               {overflowing && (
@@ -1251,8 +1262,8 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
                 >
                   <svg
                     viewBox="0 0 16 16"
-                    width="14"
-                    height="14"
+                    width="13"
+                    height="13"
                     fill="none"
                     stroke="currentColor"
                     strokeWidth="1.3"
@@ -1261,7 +1272,7 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
                   >
                     <path d="M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9" />
                   </svg>
-                  Expand table
+                  Expand
                 </button>
               )}
             </span>
@@ -1288,8 +1299,16 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
             close={() => setMenu(undefined)}
           />
         )}
-        <div ref={region} className="markdown-table" role="region" aria-label="Table" tabIndex={0}>
-          <table>{children}</table>
+        <div className="markdown-table-clip">
+          <div
+            ref={region}
+            className="markdown-table"
+            role="region"
+            aria-label="Table"
+            tabIndex={0}
+          >
+            <table>{children}</table>
+          </div>
         </div>
       </div>
       {expanded && (
@@ -1312,20 +1331,12 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
 function CodeBlock({ children, node }: ComponentProps<'pre'> & ExtraProps) {
   const diagram = fencedSource(node, 'mermaid');
   const math = fencedSource(node, 'math');
-  const block = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLPreElement>(null);
   const reset = useRef<ReturnType<typeof setTimeout>>(undefined);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
   const cut = useContext(CutText);
   useEffect(() => () => clearTimeout(reset.current), []);
-  useLayoutEffect(() => {
-    if (cut || !block.current) return;
-    return registerCodeBlockCopy(
-      block.current,
-      () => diagram ?? math ?? content.current?.querySelector('code')?.textContent ?? '',
-    );
-  }, [cut, diagram, math]);
 
   async function copy() {
     try {
@@ -1341,7 +1352,7 @@ function CodeBlock({ children, node }: ComponentProps<'pre'> & ExtraProps) {
   }
 
   return (
-    <div className="markdown-code-block" ref={block}>
+    <div className="markdown-code-block">
       {diagram !== undefined ? (
         <MermaidDiagram text={diagram} />
       ) : math !== undefined ? (
@@ -1356,7 +1367,7 @@ function CodeBlock({ children, node }: ComponentProps<'pre'> & ExtraProps) {
           aria-label={copied ? 'Code copied' : 'Copy code'}
           title={copied ? 'Copied' : 'Copy code'}
           onClick={() => {
-            copyCodeClicked(() => void copy());
+            void copy();
           }}
         >
           <svg

@@ -8,7 +8,7 @@ import {
   type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { isContextMenuOnSelection } from './ContentContextMenu';
+import { isContextMenuOnSpanningLinkSelection } from './contextMenuGuard';
 import {
   copyLinkUrl,
   externalBrowserClickLabel,
@@ -137,7 +137,7 @@ export function PrLink({
           open(href, { externalBrowser: isExternalBrowserClick(event.nativeEvent) });
         }}
         onContextMenu={(event) => {
-          if (isContextMenuOnSelection(event.nativeEvent)) return;
+          if (isContextMenuOnSpanningLinkSelection(event.currentTarget, event)) return;
           event.preventDefault();
           hide();
           setMenu({

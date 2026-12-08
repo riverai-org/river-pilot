@@ -295,28 +295,14 @@ describe('Full-width chat tables', () => {
     );
   });
 
-  it('keeps every table in the text column while the setting is off', async () => {
-    const off = await reply();
-    console.log('Tables in the column:', JSON.stringify(off));
-    assert.equal(off.enabled, false);
-    assert.ok(inColumn(off), 'a table left the text column');
-    assert.ok(off.tables.slice(0, 3).every((table) => near(table.left, off.column.left)));
-    assert.ok(near(off.tables[0].width, off.column.width));
-    assert.deepEqual(
-      off.tables.map((table) => table.overflowing),
-      [false, true, true, true],
-    );
-  });
-
-  it('widens only tables in the reply text, as far as the transcript, and scrolls the rest', async () => {
-    await setFullWidth(true);
+  it('widens only tables in the reply text by default, as far as the transcript, and scrolls the rest', async () => {
     let on;
     await browser
       .waitUntil(
         async () => {
           on = await reply();
           // The overflow controls follow the region's resize a render later.
-          return !on.tables[1].overflowing && !on.tables[1].expandable;
+          return on.enabled && !on.tables[1].overflowing && !on.tables[1].expandable;
         },
         { timeoutMsg: 'the medium table still scrolls inside the full-width transcript' },
       )
@@ -343,10 +329,31 @@ describe('Full-width chat tables', () => {
     assert.ok(listed.overflowing);
   });
 
-  it('returns the tables to the text column when the setting turns off', async () => {
+  it('returns the tables to the text column when the setting turns off and restores them when turned back on', async () => {
     await setFullWidth(false);
-    await browser.waitUntil(async () => inColumn(await reply()), {
-      timeoutMsg: 'a table stayed outside the text column',
-    });
+    let off;
+    await browser.waitUntil(
+      async () => {
+        off = await reply();
+        return !off.enabled && inColumn(off);
+      },
+      { timeoutMsg: 'a table stayed outside the text column' },
+    );
+    console.log('Tables in the column:', JSON.stringify(off));
+    assert.ok(off.tables.slice(0, 3).every((table) => near(table.left, off.column.left)));
+    assert.ok(near(off.tables[0].width, off.column.width));
+    assert.deepEqual(
+      off.tables.map((table) => table.overflowing),
+      [false, true, true, true],
+    );
+
+    await setFullWidth(true);
+    await browser.waitUntil(
+      async () => {
+        const back = await reply();
+        return back.enabled && !back.tables[1].overflowing && !back.tables[1].expandable;
+      },
+      { timeoutMsg: 'the medium table did not widen again when full-width returned' },
+    );
   });
 });

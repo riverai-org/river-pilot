@@ -445,7 +445,7 @@ fn peer_skills(core: &Core, id: &str) -> Result<Vec<Skill>> {
     let optional = crate::tools::optional_skills(&state.config.lock());
     let executor = river_pilot_harness::ops::LocalExecutor::new(
         state.root.join("captures").join(id),
-        river_pilot_harness::ops::LocalExecutor::home_skill_roots(),
+        crate::user_context::skill_roots(),
         Vec::new(),
     );
     let discovery = executor.discover_sync(std::path::Path::new(&thread.cwd))?;
@@ -1353,14 +1353,20 @@ impl Store {
         let Some(seq) = disconnected_seq else {
             return Ok(false);
         };
-        let previous: Option<String> = self
+        let hot: Option<(i64, String)> = self
             .conn
             .query_row(
-                "SELECT body FROM events WHERE thread_id=?1 AND seq<?2 AND json_extract(body,'$.kind') IN ('status','item') ORDER BY seq DESC LIMIT 1",
+                "SELECT seq, body FROM events WHERE thread_id=?1 AND seq<?2 AND json_extract(body,'$.kind') IN ('status','item') ORDER BY seq DESC LIMIT 1",
                 params![id, seq],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
+        // An `item` row since may be archived (`crate::events_archive`).
+        let after = hot.as_ref().map_or(0, |(hot, _)| hot + 1);
+        let cold = crate::events_archive::newest(&self.conn, id, after..=seq - 1, |body| {
+            body["kind"] == "item"
+        })?;
+        let previous = cold.map(|row| row.body).or(hot.map(|(_, body)| body));
         let Some(previous) = previous else {
             return Ok(false);
         };

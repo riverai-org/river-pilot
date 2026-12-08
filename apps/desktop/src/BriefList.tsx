@@ -1,4 +1,4 @@
-import { useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useEffectEvent, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   briefArchived,
   briefUnread,
@@ -8,7 +8,7 @@ import {
   type BriefTarget,
 } from './briefState';
 import { FileList, type FileColumn } from './FileList';
-import type { PlanIndex } from './planStore';
+import { prefetchBriefs, useBriefSearchBodies, type PlanIndex } from './planStore';
 import { Timestamp } from './Timestamp';
 import type { PlanSummary } from './types';
 import { warpAccent } from './warpStyle';
@@ -48,6 +48,7 @@ export function BriefList({
   const [filter, setFilter] = useState<BriefFilter>('all');
   const [lastActiveFilter, setLastActiveFilter] = useState<'all' | 'unread'>('all');
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [searchQuery, setSearchQuery] = useState('');
   const listRef = useRef<HTMLElement>(null);
   const restoreFocus = () => {
     const root = listRef.current;
@@ -103,6 +104,40 @@ export function BriefList({
     if (item.archived) return false;
     return filter === 'unread' ? item.unread : true;
   });
+  const searchActive = !hidden && Boolean(searchQuery);
+  const scopedBriefs = useMemo(
+    () =>
+      index?.plans.filter((plan) => plan.kind === 'brief' && (all || plan.threadId === threadId)) ??
+      [],
+    [index?.plans, all, threadId],
+  );
+  const { bodies: bodyTextById, recovery: bodyRecovery } = useBriefSearchBodies(
+    scopedBriefs,
+    searchActive,
+  );
+  const missingBodyTargets = searchActive
+    ? rows
+        .filter(({ brief }) => {
+          const indexed = bodyTextById.get(brief.id);
+          return !indexed || indexed.revision < brief.revision;
+        })
+        .map(({ brief }) => ({
+          id: brief.id,
+          revision: brief.revision,
+          threadId: brief.threadId,
+          allowLegacyFallback: true,
+        }))
+    : [];
+  const missingBodyKey = missingBodyTargets
+    .map((item) => `${item.id}:${item.revision}:${item.threadId}`)
+    .join('\n');
+  const queueMissingBodies = useEffectEvent(() => {
+    if (missingBodyTargets.length > 0) prefetchBriefs(missingBodyTargets);
+  });
+  useEffect(() => {
+    if (!missingBodyKey) return;
+    queueMissingBodies();
+  }, [missingBodyKey, bodyRecovery]);
   type BriefRow = (typeof scoped)[number];
   // Intersect selection with currently visible rows so switching filters or thread scope
   // can never bulk-mutate hidden briefs.
@@ -271,6 +306,11 @@ export function BriefList({
           searchText={({ brief }) =>
             [brief.title, brief.summary, owner(brief), warpOf(brief)?.name].join(' ')
           }
+          bodySearchLower={({ brief }) => {
+            const indexed = bodyTextById.get(brief.id);
+            return indexed && indexed.revision >= brief.revision ? indexed.lower : undefined;
+          }}
+          onQueryChange={setSearchQuery}
           open={({ brief }, ordered, options) => {
             const ids = ordered.map((entry) => entry.brief.id);
             if (options?.newTab && openInNewTab) {

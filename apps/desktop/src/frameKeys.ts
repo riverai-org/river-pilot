@@ -6,10 +6,10 @@ import { report } from './report';
 /**
  * A key pressed while the keyboard may be in a preview frame, as the host
  * hears it from the web view (`frame_keys.rs`) once the page has had it:
- * only one with the modifiers of a chord bound to `quote_selection`, as
- * `KeyboardEvent` fields. `code` is a letter or digit key's place on the
- * keyboard, which an Alt chord is matched by (`keys.ts`), and empty for
- * any other key.
+ * only one with the modifiers of a chord bound to `quote_selection` or
+ * `find_in_chat` (plus displaced menu chords off macOS), as `KeyboardEvent`
+ * fields. `code` is a letter or digit key's place on the keyboard, which an
+ * Alt chord is matched by (`keys.ts`), and empty for any other key.
  */
 export const FRAME_PRESS_EVENT = 'river-pilot-frame-key';
 
@@ -71,9 +71,9 @@ export function deliverFrameKey(
   const take = frame instanceof HTMLIFrameElement && frames.get(frame);
   if (take) {
     take(event);
-    // On Linux and Windows there is no native OS menu bar to intercept accelerators while
-    // an HTML preview iframe has focus, so displaced menu shortcuts route to window.
-    if (!event.defaultPrevented && hasCustomHeader() && (key.handled || shouldForward?.(event))) {
+    // Forward approved chords (such as `find_in_chat`, plus displaced menu shortcuts
+    // on Linux/Windows where there is no native OS menu bar) up to window listeners.
+    if (!event.defaultPrevented && (shouldForward?.(event) || (hasCustomHeader() && key.handled))) {
       window.dispatchEvent(event);
     }
     return true;

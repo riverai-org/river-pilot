@@ -16,6 +16,39 @@ use crate::{
 };
 
 const BATCH_SIZE: i64 = 32;
+
+/// A request `settle_requests` settled, for modules to hear of once its
+/// transaction commits (`announce_settled`).
+pub(crate) struct SettledEntry {
+    host: String,
+    thread_id: String,
+    request_id: String,
+    caller: Caller,
+    text: String,
+    failed: bool,
+}
+
+/// Tells modules of requests whose settlement committed.
+pub(crate) fn announce_settled(settled: Vec<SettledEntry>) {
+    let settled: Vec<crate::modules::SettledRequest<'_>> = settled
+        .iter()
+        .map(|entry| crate::modules::SettledRequest {
+            host: &entry.host,
+            thread_id: &entry.thread_id,
+            request_id: &entry.request_id,
+            caller: &entry.caller,
+            text: &entry.text,
+            failed: entry.failed,
+        })
+        .collect();
+    crate::modules::on_requests_settled(&settled);
+}
+
+/// `Store::unresolved_work`: a delegated child (`Thread::delegated`) whose
+/// delegation is not finished, through `threads_parent`, or a thread
+/// caller's open request, through `requests_outstanding_peers`.
+pub(crate) const UNRESOLVED_WORK: &str = "SELECT EXISTS(SELECT 1 FROM threads INDEXED BY threads_parent WHERE json_extract(body,'$.parent')=?1 AND json_extract(body,'$.published') IS NULL AND coalesce(json_extract(body,'$.delegation'),'')!='finished')
+    OR EXISTS(SELECT 1 FROM requests INDEXED BY requests_outstanding_peers WHERE json_extract(body,'$.caller.thread')=?1 AND json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.state')!='completed')";
 /// The largest peer event, in bytes.
 pub const MAX_EVENT_BYTES: usize = 64 * 1024;
 
@@ -421,20 +454,20 @@ impl Store {
         event: &PeerEvent,
     ) -> Result<()> {
         self.writable(recipient)?;
-        let tx = self.conn.write_transaction()?;
-        if moving(&tx, recipient)? {
-            bail!(MOVING);
-        }
-        tx.execute(
-            "UPDATE threads SET body=json_remove(body,'$.sleep') WHERE id=?1 AND json_extract(body,'$.sleep.pending')=1",
-            [recipient],
-        )?;
-        if event.kind == PeerKind::Progress {
-            tx.execute("DELETE FROM peer_inbox WHERE recipient=?1 AND consumed=0 AND json_extract(body,'$.from')=?2 AND json_extract(body,'$.requestId')=?3 AND json_extract(body,'$.kind')='progress' AND json_extract(body,'$.id')!=?4", params![recipient,from,event.request_id,event.id])?;
-        }
-        insert_peer(&tx, &self.host, recipient, event)?;
-        tx.commit()?;
-        Ok(())
+        self.atomically("insert_peer_event", |store| {
+            let conn = &store.conn;
+            if moving(conn, recipient)? {
+                bail!(MOVING);
+            }
+            conn.execute(
+                "UPDATE threads SET body=json_remove(body,'$.sleep') WHERE id=?1 AND json_extract(body,'$.sleep.pending')=1",
+                [recipient],
+            )?;
+            if event.kind == PeerKind::Progress {
+                conn.execute("DELETE FROM peer_inbox WHERE recipient=?1 AND consumed=0 AND json_extract(body,'$.from')=?2 AND json_extract(body,'$.requestId')=?3 AND json_extract(body,'$.kind')='progress' AND json_extract(body,'$.id')!=?4", params![recipient,from,event.request_id,event.id])?;
+            }
+            insert_peer(conn, &store.host, recipient, event)
+        })
     }
 
     /// Settles outbox row `row`, whose event `dropped` from `from` the host
@@ -729,12 +762,14 @@ impl Store {
             || self.has_pending_answers(id)?)
     }
 
+    /// Whether `owner` has a delegated child it has not finished, or an
+    /// open request it sent to another thread.
     pub fn unresolved_work(&self, owner: &str) -> Result<bool> {
-        self.unresolved_work_in(owner, &self.threads()?)
-    }
-
-    pub(crate) fn unresolved_work_in(&self, owner: &str, threads: &[Thread]) -> Result<bool> {
-        self.unresolved_work_for(owner, threads, None, false)
+        // COMPAT(cached requests): a remote callee's cached rows count here; removed with outgoing_requests.
+        Ok(self
+            .conn
+            .prepare_cached(UNRESOLVED_WORK)?
+            .query_row([owner], |row| row.get::<_, bool>(0))?)
     }
 
     pub(crate) fn unresolved_work_for(
@@ -744,18 +779,19 @@ impl Store {
         caller: Option<&str>,
         restricted_remote: bool,
     ) -> Result<bool> {
+        if caller.is_none() && !restricted_remote {
+            return self.unresolved_work(owner);
+        }
         let can_read = |target: &str| {
             if let Some(caller) = caller {
                 crate::modules::allow_thread_read(self, caller, target).is_ok()
-            } else if restricted_remote {
+            } else {
                 self.find_thread(target)
                     .ok()
                     .flatten()
                     .is_some_and(|thread| {
                         crate::modules::allow_restricted_flags(&thread.flags).is_ok()
                     })
-            } else {
-                true
             }
         };
         let children = threads.iter().any(|thread| {
@@ -766,14 +802,6 @@ impl Store {
         });
         if children {
             return Ok(true);
-        }
-        // COMPAT(cached requests): a remote callee's cached rows count here; removed with outgoing_requests.
-        if caller.is_none() && !restricted_remote {
-            return Ok(self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM requests WHERE json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.caller.thread')=?1 AND json_extract(body,'$.state')!='completed')",
-                [owner],
-                |row| row.get::<_, bool>(0),
-            )?);
         }
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT coalesce(json_extract(body,'$.threadId'), thread_id) FROM requests WHERE json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.caller.thread')=?1 AND json_extract(body,'$.state')!='completed'",
@@ -1216,6 +1244,19 @@ impl Store {
         settlement: Settlement,
         callers: Callers,
     ) -> Result<Vec<(String, String)>> {
+        self.atomically("settle_requests", |store| {
+            store.settle_requests_in(id, status, held, settlement, callers)
+        })
+    }
+
+    fn settle_requests_in(
+        &mut self,
+        id: &str,
+        status: Status,
+        held: Option<&str>,
+        settlement: Settlement,
+        callers: Callers,
+    ) -> Result<Vec<(String, String)>> {
         if self.deleted(id)? {
             return Ok(Vec::new());
         }
@@ -1310,10 +1351,10 @@ impl Store {
             _ => "failed",
         };
         let mut answered = Vec::new();
-        let tx = self.conn.transaction()?;
+        let conn = &self.conn;
         for (request, delivery) in requests.iter().zip(deliveries) {
             if let Some((recipient, exists)) = delivery {
-                tx.execute("DELETE FROM peer_inbox WHERE recipient=?1 AND consumed=0 AND json_extract(body,'$.from')=?2 AND json_extract(body,'$.requestId')=?3 AND json_extract(body,'$.kind')='progress'",params![recipient,id,request.id])?;
+                conn.execute("DELETE FROM peer_inbox WHERE recipient=?1 AND consumed=0 AND json_extract(body,'$.from')=?2 AND json_extract(body,'$.requestId')=?3 AND json_extract(body,'$.kind')='progress'",params![recipient,id,request.id])?;
                 if exists && settlement == Settlement::Withhold {
                     settled.push((recipient, request.id.clone()));
                 } else if exists && answered.contains(&recipient) {
@@ -1337,7 +1378,7 @@ impl Store {
                             delegate: thread.delegate,
                             pr_status: pr_status.clone().filter(|_| index + 1 == chunks.len()),
                         };
-                        insert_peer(&tx, &self.host, &recipient, &event)?;
+                        insert_peer(conn, &self.host, &recipient, &event)?;
                     }
                     settled.push((recipient, request.id.clone()));
                 } else {
@@ -1346,14 +1387,14 @@ impl Store {
                         request.id
                     );
                     thread.raise_unread();
-                    tx.execute(
+                    conn.execute(
                         "UPDATE requests SET body=json_set(body,'$.deliveryError',?2) WHERE id=?1",
                         params![request.id, error],
                     )?;
-                    tx.execute("INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'delivery_error',?2,?3)",params![id,error,serde_json::to_string(request)?])?;
+                    conn.execute("INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'delivery_error',?2,?3)",params![id,error,serde_json::to_string(request)?])?;
                 }
             }
-            tx.execute(
+            conn.execute(
                 "UPDATE requests SET body=json_set(body,'$.state','completed','$.completionGroup',?2,'$.outcome',?3,'$.replyId',?4) WHERE id=?1",
                 params![request.id,completion_group,outcome,reply_id],
             )?;
@@ -1376,28 +1417,26 @@ impl Store {
             if idle {
                 data["idle"] = json!(true);
             }
-            tx.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO journal(thread_id,kind,text,data,source) VALUES(?1,'replied',?2,?3,?4)",
                 params![id, summary, data.to_string(), format!("replied:{}", first.id)],
             )?;
         }
-        tx.execute(
+        conn.execute(
             "UPDATE threads SET body=?2 WHERE id=?1",
             params![id, serde_json::to_string(&thread)?],
         )?;
-        tx.commit()?;
-        let settled_events: Vec<crate::modules::SettledRequest<'_>> = requests
-            .iter()
-            .map(|request| crate::modules::SettledRequest {
-                host: &self.host,
-                thread_id: id,
-                request_id: &request.id,
-                caller: &request.caller,
-                text: &text,
+        self.settled_outbox
+            .as_mut()
+            .context("Settling requests inside a transaction `Store::atomically` does not manage")?
+            .extend(requests.into_iter().map(|request| SettledEntry {
+                host: self.host.clone(),
+                thread_id: id.to_owned(),
+                request_id: request.id,
+                caller: request.caller,
+                text: text.clone(),
                 failed,
-            })
-            .collect();
-        crate::modules::on_requests_settled(&settled_events);
+            }));
         Ok(settled)
     }
 
@@ -1904,7 +1943,7 @@ pub(crate) fn flags_of_row(conn: &rusqlite::Connection, id: &str) -> Result<Vec<
 /// gets it through that host's outbox instead, which inserts it there as
 /// its own; the event id keeps a repeated delivery from adding anything.
 pub(crate) fn insert_peer(
-    tx: &Transaction<'_>,
+    tx: &rusqlite::Connection,
     own: &str,
     recipient: &str,
     event: &PeerEvent,
@@ -2311,9 +2350,12 @@ impl Store {
 
     /// Drops the retired thread's own watches and tells its watchers.
     pub fn watch_retired(&mut self, id: &str) -> Result<Vec<(String, PeerEvent)>> {
-        self.conn
-            .execute("DELETE FROM watches WHERE subscriber=?1", [id])?;
-        self.watch_digest(id, Settled::Retired)
+        self.atomically("watch_retired", |store| {
+            store
+                .conn
+                .execute("DELETE FROM watches WHERE subscriber=?1", [id])?;
+            store.watch_digest(id, Settled::Retired)
+        })
     }
 
     /// Tells `id`'s watchers that an attached PR left the open state.
@@ -2386,8 +2428,9 @@ impl Store {
         }
         let at = self.now()?;
         let mut digests = Vec::with_capacity(allowed_watchers.len());
-        let tx = self.conn.transaction()?;
-        for subscriber in allowed_watchers {
+        self.atomically("digest", |store| {
+            let conn = &store.conn;
+            for subscriber in allowed_watchers {
             let event = PeerEvent {
                 id: Uuid::new_v4().to_string(),
                 from: id.to_owned(),
@@ -2400,15 +2443,16 @@ impl Store {
                 delegate: thread.delegate,
                 pr_status: pr_status.clone(),
             };
-            tx.execute("DELETE FROM peer_inbox WHERE recipient=?1 AND consumed=0 AND json_extract(body,'$.from')=?2 AND json_extract(body,'$.kind')='watch'", params![subscriber, id])?;
-            tx.execute(
+            conn.execute("DELETE FROM peer_inbox WHERE recipient=?1 AND consumed=0 AND json_extract(body,'$.from')=?2 AND json_extract(body,'$.kind')='watch'", params![subscriber, id])?;
+            conn.execute(
                 "UPDATE threads SET body=json_remove(body,'$.sleep') WHERE id=?1 AND json_extract(body,'$.sleep.pending')=1",
                 [&subscriber],
             )?;
-            insert_peer(&tx, &self.host, &subscriber, &event)?;
+            insert_peer(conn, &store.host, &subscriber, &event)?;
             digests.push((subscriber, event));
-        }
-        tx.commit()?;
+            }
+            Ok(())
+        })?;
         Ok(digests)
     }
 

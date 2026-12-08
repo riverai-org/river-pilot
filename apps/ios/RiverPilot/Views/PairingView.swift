@@ -6,15 +6,15 @@ import SwiftUI
 /// the link here.
 struct PairingView: View {
     let model: AppModel
-    /// Shown inside Settings to pair with another River Pilot; the first-run screen
-    /// otherwise.
-    var replacing = false
+    /// Shown inside Settings to add another computer; the first-run screen otherwise.
+    var adding = false
+    @Environment(\.dismiss) private var dismiss
     @State private var link = ""
 
     var body: some View {
         ScrollViewReader { proxy in
             Form {
-                if !replacing {
+                if !adding {
                     Section {
                         Text("Connect to your River Pilot")
                             .font(.title2.bold())
@@ -56,11 +56,15 @@ struct PairingView: View {
             }
             .onChange(of: model.pairingState) { _, state in
                 if state != .idle {
-                    proxy.scrollTo(replacing ? "pairing-status" : "pairing-top", anchor: .top)
+                    proxy.scrollTo(adding ? "pairing-status" : "pairing-top", anchor: .top)
                 }
             }
+            .onChange(of: model.pairingCompletions) { _, _ in
+                link = ""
+                if adding { dismiss() }
+            }
         }
-        .navigationTitle(replacing ? "Pair with another River Pilot" : "")
+        .navigationTitle(adding ? "Add a computer" : "")
     }
 
     private var pairing: Bool { model.pairingState.isPairing }

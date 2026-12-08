@@ -73,4 +73,19 @@ struct SavedSidebar: Codable, Sendable {
             }
         }
     }
+
+    /// Removes `hostId`'s saved sidebar on the writer queue so a queued save
+    /// cannot recreate it after deletion.
+    static func delete(hostId: String, in folder: URL) {
+        guard UUID(uuidString: hostId) != nil else { return }
+        let file = folder.appendingPathComponent(hostId + suffix)
+        writer.async {
+            do {
+                try FileManager.default.removeItem(at: file)
+            } catch CocoaError.fileNoSuchFile {
+            } catch {
+                TurnCache.log.error("removing \(file.path, privacy: .public): \(String(describing: error), privacy: .public)")
+            }
+        }
+    }
 }

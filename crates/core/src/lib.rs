@@ -36,6 +36,8 @@ pub mod app;
 #[cfg(test)]
 mod approval_grant_tests;
 pub mod badge;
+#[cfg(test)]
+mod big_host_load_tests;
 pub mod board;
 #[cfg(test)]
 mod board_tests;
@@ -68,6 +70,9 @@ mod delete_tests;
 pub mod errors;
 #[cfg(all(test, unix))]
 mod errors_tests;
+pub mod events_archive;
+#[cfg(test)]
+mod events_archive_tests;
 pub mod files;
 #[cfg(all(test, unix))]
 mod files_tests;
@@ -372,6 +377,9 @@ mod turns_tests;
 pub mod update_setting;
 #[cfg(all(test, unix))]
 mod update_setting_tests;
+pub mod user_context;
+#[cfg(all(test, unix))]
+mod user_context_tests;
 pub mod warps;
 #[cfg(test)]
 mod warps_tests;

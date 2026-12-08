@@ -85,21 +85,22 @@ path's protocol is in `crates/relay-protocol/src/direct.rs`, which
    never sends or reuses the code, and a revoked phone's key is refused with
    4001, which shows the code's refusal and pairs nothing.
 8. **Revocation.** Settings → Phones lists paired phones; Revoke deletes the
-   phone's row and closes its connections, on both paths, at once. "Forget
-   this River Pilot" on the phone asks the daemon to remove it (`unpair`) and then
-   forgets the pairing and its transport key. A River Pilot that cannot be reached
-   just then shows as gone at once, and the phone keeps a mark for it: it
-   tells that River Pilot on each launch, return to the front and network change,
-   with one dial with its key alone and then `unpair`, until the River Pilot
-   answers or refuses the phone as not paired. A failed try waits for the
-   next of those events, never for a timer. A new pairing with the same
-   River Pilot drops its mark first, since that late `unpair` would remove the new
-   pairing, which shares the device key. So the computer's list never keeps
-   a phone that is gone. "Unpair every phone" on the
-   desktop closes every phone the same way; no key changes. "Reset
-   connection key" makes a new endpoint key and unpairs every phone: they
-   hear 4001 with the reason `reset`, forget the pairing and say "River Pilot on
-   Ada's Mac reset its connection key. Pair again."
+   phone's row and closes its connections, on both paths, at once. **Forget**
+   on a paired computer in **Settings → Computers** asks that daemon to remove
+   this phone (`unpair`) and then forgets only that computer's pairing,
+   per-endpoint transport key, and cached host state while leaving every other
+   paired computer connected. A River Pilot that cannot be reached just then
+   shows as gone at once, and the phone keeps a mark for it: it tells that
+   River Pilot on each launch, return to the front and network change, with one
+   dial with its key alone and then `unpair`, until the River Pilot answers or
+   refuses the phone as not paired. A failed try waits for the next of those
+   events, never for a timer. A new pairing with the same River Pilot drops its
+   mark first, since that late `unpair` would remove the new pairing, which
+   shares the device key. So the computer's list never keeps a phone that is
+   gone. "Unpair every phone" on the desktop closes every phone the same way;
+   no key changes. "Reset connection key" makes a new endpoint key and unpairs
+   every phone: they hear 4001 with the reason `reset`, forget that pairing and
+   say "River Pilot on Ada's Mac reset its connection key. Pair again."
 
 ## Moving from `wss://` to Iroh
 
@@ -161,15 +162,22 @@ A phone paired before Iroh moves by itself, and nobody pairs again:
   signature from that phone's Secure Enclave.
 - **A stolen, unlocked phone** is still the user. Revoke it in Settings →
   Phones. Nothing in the app asks for Face ID.
-- **Turning phones off** closes every phone with 4004. The app stops
-  retrying, also on network changes, until it comes to the front again.
+- **Turning phones off** closes every phone with 4004. The app suspends only
+  that computer's slot and stops retrying it, also on network changes, until
+  the user selects it, taps **Try again**, or brings the app to the front
+  again; other paired computers stay connected.
 - **A River Pilot restarting or updating** closes with 4006; the app redials at
   once, and waits its backoff only if that fails.
-- **Pairing with another River Pilot** dials with a new transport key. The River Pilot
-  paired before keeps its store until the new one welcomes the phone; then
-  that store stops before the new one reads the outbox, so only one store
-  writes it, and its endpoint closes. A refusal from a store already
-  replaced changes nothing.
+- **Adding or re-pairing a River Pilot** dials with a new transport key on an
+  independent pairing attempt without disturbing existing paired computers.
+  Once welcomed, it promotes into `MultiRelay` with a monotonic slot token;
+  when re-pairing the same computer, the replaced slot drains any buffered
+  updates before closing, and delayed callbacks from the replaced slot are
+  ignored.
+- **Background pause:** after a short grace period in the background (or when
+  iOS expires the background task), settled connections are sealed and drained
+  before releasing their Iroh endpoints so multiple computers do not spin while
+  backgrounded; an active pairing attempt waiting for Allow stays undisturbed.
 
 ## What the app stores
 
@@ -177,17 +185,24 @@ A phone paired before Iroh moves by itself, and nobody pairs again:
   sealed blob, which only this phone's Secure Enclave can use; on the
   simulator, the raw key. Both use
   `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`: never in a backup,
-  never on another device. It is the phone's, not the pairing's: forgetting
-  a River Pilot keeps it, and a later pairing uses it again.
-- **The transport key:** 32 bytes, in the data-protection Keychain with the
-  same protection, for the life of the pairing. The library holds it in
-  memory only while the endpoint runs, and it is never logged.
-- **The pairing:** the daemon's endpoint id, with the relays, lookup and
-  direct addresses of its latest welcome; on the older path, the address and
-  the pin; and the daemon's id and name. It is the Keychain item a pairing
-  made before Iroh used, with the Iroh section added, under the same
-  protection. None of it is secret. It is kept beside the keys so that a
-  backup restored on another phone carries no pairing without them.
+  never on another device. It is the phone's, shared across all paired
+  computers: forgetting a River Pilot keeps it, and later pairings use it
+  again.
+- **The transport keys:** 32 bytes per paired daemon endpoint
+  (`iroh-transport-key-<sha256(endpointId)>`), in the data-protection Keychain
+  with the same protection, each living as long as its pairing (with the
+  primary pairing's key mirrored to legacy `iroh-transport-key` for clean
+  downgrade compatibility). The library holds each key in memory only while its
+  endpoint runs, and none is ever logged.
+- **The pairings:** the list of paired computers (`direct-pairings`) alongside
+  a mirrored legacy single-pairing record (`direct-pairing`) and reconciliation
+  snapshot (`direct-pairing-legacy-snapshot`) so downgrades that clear or
+  replace the legacy entry reconcile cleanly on re-upgrade. Each entry holds
+  its daemon endpoint id, relays, lookup and direct addresses of its latest
+  welcome; on the older path, the address and pin; and the daemon's id and
+  name. None of it is secret. It is kept beside the keys under the same
+  protection so a backup restored on another phone carries no pairing without
+  them.
 - **A River Pilot forgotten while out of reach:** its pairing and transport key,
   moved into one mark under the same protection, until that River Pilot hears it.
 - **No pairing code,** and no secret the daemon could replay: losing the

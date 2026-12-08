@@ -2,7 +2,13 @@ import { createContext } from 'react';
 import type { Destination } from './destinations';
 import { flushAllPlanDrafts } from './planDrafts';
 import type { ActivityEvent } from './types';
-import { retiredTab, savedTabNamesHost, type WorkspaceState, type WorkspaceTab } from './workspace';
+import {
+  loadWorkspace,
+  restorableTab,
+  retiredTab,
+  type WorkspaceState,
+  type WorkspaceTab,
+} from './workspace';
 
 export type Location = {
   thread?: string;
@@ -86,11 +92,12 @@ export function createNavigation(
       const { activity, ...location } = entry.location as Location & { activity?: boolean };
       entry.location = activity ? { ...location, destination: 'history' } : location;
       const document = entry.location.document;
-      if (document && !savedTabNamesHost(document)) delete entry.location.document;
       // The pane's retired PRs view is the sidebar's Pull requests page.
       if (document && retiredTab(document)) {
         delete entry.location.document;
         entry.location.destination ??= 'prs';
+      } else if (document && !restorableTab(document)) {
+        delete entry.location.document;
       }
     }
     if (state.current.location.document?.kind === 'file')
@@ -328,14 +335,13 @@ export function captureNavigationView(): NavigationView {
 }
 
 export function savedThreadLocation(thread: string): Location {
-  const saved = localStorage.getItem(`river-pilot-workspace-${thread || 'empty'}`);
-  const workspace = saved
-    ? (JSON.parse(saved) as { active: string; tabs: WorkspaceTab[] })
-    : undefined;
-  const document = workspace?.tabs.find((tab) => tab.id === workspace.active);
+  const key = thread || 'empty';
+  const saved = localStorage.getItem(`river-pilot-workspace-${key}`);
+  const workspace = loadWorkspace(key, saved);
+  const document = workspace.tabs.find((tab) => tab.id === workspace.active);
   return {
     thread: thread || undefined,
-    document: document && !retiredTab(document) ? document : undefined,
+    document: document && restorableTab(document) ? document : undefined,
   };
 }
 

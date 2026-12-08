@@ -18,6 +18,13 @@ use crate::{
 };
 
 const COLORS: u8 = 14;
+/// Longest `warp wait` goes without re-reading its threads when no commit
+/// on the store's write connection wakes it (`log::COMMITTED`).
+const WAIT_RECHECK: Duration = Duration::from_secs(5);
+/// Least time between two reads of a `warp wait`'s threads: the commits of
+/// a streaming turn come every few milliseconds, and one read covers all
+/// that came before it.
+const WAIT_COALESCE: Duration = Duration::from_millis(25);
 
 /// A named group of threads. Membership is `Thread::warp`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -653,7 +660,12 @@ impl Store {
     }
 
     /// Renumbers one placement's threads, keeping each warp's threads together.
+    /// Retired is left as it is: `Store::patch` appends each thread that
+    /// retires after every other, so retiring one rewrites no other row.
     pub fn arrange(&mut self, placement: Placement) -> Result<Vec<Thread>> {
+        if placement == Placement::Retired {
+            return Ok(Vec::new());
+        }
         let list = self
             .threads()?
             .into_iter()
@@ -662,8 +674,12 @@ impl Store {
         self.write_order(list, Vec::new(), None)
     }
 
-    /// Stores `list` as one placement's order. A warp's threads are pulled up
-    /// to its first thread in the list, so every warp is one contiguous run.
+    /// Stores `list` as one placement's order. Outside Retired, a warp's
+    /// threads are pulled up to its first thread in the list, so every warp
+    /// is one contiguous run, and positions count from 0. Retired, which the
+    /// sidebar shows by recency, not by warp, keeps the positions its threads
+    /// hold and gives the moved ones positions between their new neighbours
+    /// (`retired_slots`), so a move rewrites only the threads it moved.
     /// Returns the threads of `list` whose position changed.
     pub(crate) fn write_order(
         &mut self,
@@ -671,10 +687,13 @@ impl Store {
         moved: Vec<Thread>,
         vacated_warp: Option<&str>,
     ) -> Result<Vec<Thread>> {
+        let runs = list
+            .first()
+            .is_some_and(|thread| thread.placement != Placement::Retired);
         let mut ordered = Vec::with_capacity(list.len());
         let mut placed = HashSet::new();
         for (index, thread) in list.iter().enumerate() {
-            match &thread.warp {
+            match thread.warp.as_ref().filter(|_| runs) {
                 None => ordered.push(thread.clone()),
                 Some(warp) if placed.insert(warp.clone()) => ordered.extend(
                     list[index..]
@@ -702,9 +721,25 @@ impl Store {
             }
             append_family(root, &ordered, &mut emitted, &mut family_order);
         }
+        let slots = if runs {
+            (0..family_order.len() as i64).collect()
+        } else {
+            retired_slots(
+                &family_order
+                    .iter()
+                    .map(|thread| thread.position)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let listed: HashSet<&str> = family_order
+            .iter()
+            .chain(&moved)
+            .map(|thread| thread.id.as_str())
+            .collect();
         let held: HashMap<String, (Thread, String)> = self
             .threads()?
             .into_iter()
+            .filter(|thread| listed.contains(thread.id.as_str()))
             .map(|thread| {
                 let body = serde_json::to_string(&thread)?;
                 Ok((thread.id.clone(), (thread, body)))
@@ -732,8 +767,7 @@ impl Store {
             write(thread)?;
         }
         let mut reordered = Vec::new();
-        for (index, mut thread) in family_order.into_iter().enumerate() {
-            let position = index as i64;
+        for (mut thread, position) in family_order.into_iter().zip(slots) {
             let shifted = thread.position != position;
             thread.position = position;
             write(&thread)?;
@@ -791,6 +825,133 @@ impl Store {
             "milestones": milestones,
         }))
     }
+}
+
+/// Spacing between Retired positions that `retired_slots` and
+/// `Store::patch` leave where they can, so a later move lands in a gap.
+pub(crate) const RETIRED_GAP: i64 = 1024;
+
+/// New positions for Retired threads whose current `positions` are listed
+/// in their new order: distinct, increasing, and changing as few as either
+/// `spaced_slots` or the current positions sorted into the new order do.
+pub(crate) fn retired_slots(positions: &[i64]) -> Vec<i64> {
+    let spaced = spaced_slots(positions);
+    let mut sorted = positions.to_vec();
+    sorted.sort_unstable();
+    for index in 1..sorted.len() {
+        sorted[index] = sorted[index].max(sorted[index - 1].saturating_add(1));
+    }
+    let changed = |slots: &[i64]| {
+        slots
+            .iter()
+            .zip(positions)
+            .filter(|(slot, position)| slot != position)
+            .count()
+    };
+    if changed(&sorted) < changed(&spaced) && sorted.windows(2).all(|pair| pair[0] < pair[1]) {
+        sorted
+    } else {
+        spaced
+    }
+}
+
+/// The longest increasing run of current positions stays; each run of the
+/// others takes positions in the gap between the kept neighbours around
+/// it, widened over neighbours until the gap is wide enough.
+fn spaced_slots(positions: &[i64]) -> Vec<i64> {
+    let count = positions.len();
+    let mut kept = vec![false; count];
+    for index in longest_increasing(positions) {
+        kept[index] = true;
+    }
+    let mut slots = positions.to_vec();
+    let mut start = 0;
+    while start < count {
+        if kept[start] {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        while end < count && !kept[end] {
+            end += 1;
+        }
+        let mut grow_left = true;
+        loop {
+            let low = start.checked_sub(1).map(|index| slots[index]);
+            let high = (end < count).then(|| positions[end]);
+            if room(low, high) >= (end - start) as i128 {
+                place(&mut slots[start..end], low, high);
+                break;
+            }
+            if (grow_left && start > 0) || end == count {
+                start -= 1;
+            } else {
+                end += 1;
+                while end < count && !kept[end] {
+                    end += 1;
+                }
+            }
+            grow_left = !grow_left;
+        }
+        start = end;
+    }
+    slots
+}
+
+/// How many positions lie strictly between `low` and `high`, either of
+/// which may be open.
+fn room(low: Option<i64>, high: Option<i64>) -> i128 {
+    let low = low.map_or(i128::from(i64::MIN) - 1, i128::from);
+    let high = high.map_or(i128::from(i64::MAX) + 1, i128::from);
+    high - low - 1
+}
+
+/// Fills `slots` with increasing positions strictly between `low` and
+/// `high`, `RETIRED_GAP` apart when the room allows, else spread evenly.
+fn place(slots: &mut [i64], low: Option<i64>, high: Option<i64>) {
+    let count = slots.len() as i128;
+    let gap = i128::from(RETIRED_GAP);
+    let (first, step) = match (low, high) {
+        (None, None) => (0, gap),
+        (Some(low), None) if room(Some(low), None) >= count * gap => (i128::from(low) + gap, gap),
+        (None, Some(high)) if room(None, Some(high)) >= count * gap => {
+            (i128::from(high) - count * gap, gap)
+        }
+        _ => {
+            let low = low.map_or(i128::from(i64::MIN) - 1, i128::from);
+            let high = high.map_or(i128::from(i64::MAX) + 1, i128::from);
+            let step = (high - low) / (count + 1);
+            (low + step, step)
+        }
+    };
+    for (index, slot) in slots.iter_mut().enumerate() {
+        *slot = i64::try_from(first + step * index as i128).expect("position within i64");
+    }
+}
+
+/// The indexes of one longest strictly increasing subsequence of `values`.
+fn longest_increasing(values: &[i64]) -> Vec<usize> {
+    let mut tails: Vec<usize> = Vec::new();
+    let mut previous = vec![usize::MAX; values.len()];
+    for (index, value) in values.iter().enumerate() {
+        let at = tails.partition_point(|&tail| values[tail] < *value);
+        if at > 0 {
+            previous[index] = tails[at - 1];
+        }
+        if at == tails.len() {
+            tails.push(index);
+        } else {
+            tails[at] = index;
+        }
+    }
+    let mut sequence = Vec::with_capacity(tails.len());
+    let mut at = tails.last().copied();
+    while let Some(index) = at {
+        sequence.push(index);
+        at = Some(previous[index]).filter(|&index| index != usize::MAX);
+    }
+    sequence.reverse();
+    sequence
 }
 
 fn append_family(
@@ -1882,17 +2043,22 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
             let deadline =
                 Instant::now() + Duration::from_secs(timeout_minutes.unwrap_or(30).min(360) * 60);
             loop {
+                let mut committed = std::pin::pin!(crate::log::COMMITTED.notified());
+                committed.as_mut().enable();
                 let settled = {
-                    let store = state.store.lock();
+                    let reader = state.reader.lock();
+                    let _snapshot = reader.conn.unchecked_transaction()?;
                     threads
                         .iter()
-                        .map(|id| store.settled(id))
+                        .map(|id| reader.settled(id))
                         .collect::<Result<Vec<_>>>()?
                 };
-                if settled.into_iter().all(|done| done) || Instant::now() >= deadline {
+                let read = Instant::now();
+                if settled.into_iter().all(|done| done) || read >= deadline {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                let _ = tokio::time::timeout((deadline - read).min(WAIT_RECHECK), committed).await;
+                tokio::time::sleep_until((read + WAIT_COALESCE).min(deadline)).await;
             }
             let mut store = state.store.lock();
             let report = threads

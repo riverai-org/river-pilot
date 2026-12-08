@@ -88,6 +88,8 @@ const OWNED: &[Owned] = &[
     Owned::Decisions,
     keyed("prs", "thread_id", BODY),
     keyed("events", "thread_id", BODY),
+    keyed("events_archive_segments", "thread_id", "stored"),
+    keyed("events_archive_threads", "thread_id", "8"),
     keyed(
         "thread_edit_files",
         "thread_id",

@@ -1900,6 +1900,36 @@ mod tests {
         })
     }
 
+    #[test]
+    fn tool_use_preserves_argument_insertion_order() {
+        let raw_args =
+            r#"{"path":"src/main.rs","old_string":"foo","new_string":"bar","replace_all":false}"#;
+        let items = vec![
+            Item::user_text("edit the file"),
+            Item::FunctionCall(FunctionCall {
+                kind: FunctionCallTag::FunctionCall,
+                native_step: None,
+                call_id: "call_1".into(),
+                name: "edit_file".into(),
+                arguments: raw_args.into(),
+                id: Some("call_1".into()),
+            }),
+            output("call_1", "ok"),
+        ];
+        let messages = messages(&items);
+        let input = &messages[1]["content"][0]["input"];
+        let keys: Vec<&str> = input
+            .as_object()
+            .expect("tool_use input object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["path", "old_string", "new_string", "replace_all"]
+        );
+    }
+
     fn output(id: &str, text: &str) -> Item {
         Item::FunctionCallOutput(crate::item::FunctionCallOutput {
             kind: FunctionCallOutputTag::FunctionCallOutput,

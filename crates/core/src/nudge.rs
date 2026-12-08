@@ -76,6 +76,10 @@ fn excerpt(text: &str, chars: usize) -> String {
     }
 }
 
+/// Idle threads whose nudge is due at `?1`, on host `?2`, through the
+/// `threads_nudge_due` index.
+pub(crate) const DUE_NUDGES: &str = "SELECT body FROM threads INDEXED BY threads_nudge_due WHERE json_extract(body,'$.nudge.due') IS NOT NULL AND json_extract(body,'$.nudge.due')<=?1 AND json_extract(body,'$.status')='idle' AND json_extract(body,'$.persistent') IS NULL AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2";
+
 impl Store {
     pub(crate) fn set_nudge_after_secs(&mut self, after_secs: u64) -> Result<()> {
         if after_secs == 0 {
@@ -288,11 +292,7 @@ impl Store {
             .context("Invalid nudge check timestamp")?
             .with_timezone(&Utc)
             .to_rfc3339_opts(SecondsFormat::Millis, true);
-        let candidates = rows(
-            &self.conn,
-            "SELECT body FROM threads WHERE json_extract(body,'$.nudge.due')<=?1 AND json_extract(body,'$.status')='idle' AND json_extract(body,'$.persistent') IS NULL AND json_extract(body,'$.movedTo') IS NULL AND json_extract(body,'$.host')=?2",
-            [&now, &self.host],
-        )?;
+        let candidates = rows(&self.conn, DUE_NUDGES, [&now, &self.host])?;
         let mut woke = Vec::new();
         for value in candidates {
             let thread: Thread = serde_json::from_value(value)?;

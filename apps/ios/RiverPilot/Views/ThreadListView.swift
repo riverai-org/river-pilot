@@ -6,7 +6,6 @@ import SwiftUI
 /// doing, since a phone has no hover to ask.
 struct ThreadListView: View {
     let model: AppModel
-    @AppStorage("sidebarOrderingHost") private var orderingHost = ""
     @AppStorage("threadFocus") private var focus = ThreadFocus.all
     @State private var placement: Placement = .active
     @State private var unfolded: Set<String> = []
@@ -14,17 +13,21 @@ struct ThreadListView: View {
     /// The host and placement whose warps the arrange sheet shows.
     @State private var arranging: WarpArrangement?
 
-    private var host: HostState? {
-        let hosts = model.store.hosts.sorted { $0.id < $1.id }
-        if !orderingHost.isEmpty { return hosts.first { $0.id == orderingHost } }
-        return hosts.first
+    private var host: HostState? { model.selectedHost }
+
+    private var orderingBinding: Binding<String> {
+        Binding(
+            get: { host?.id ?? model.orderingHost },
+            set: { model.chooseOrderingHost($0) })
     }
 
     var body: some View {
         let store = model.store
         let chief = placement == .active ? model.chief : nil
         // The Chief of Staff is pinned above the list and keeps its row in it, as on the desktop.
-        let sections = ThreadGrouping.byWarp(hosts: store.hosts, orderingHost: orderingHost.isEmpty ? host?.id : orderingHost, placement: placement)
+        let sections = ThreadGrouping.byWarp(
+            hosts: store.hosts, orderingHost: host?.id,
+            placement: placement)
         let families = sections.map { SidebarFocus.families($0.rows) }
         let rows = sections.flatMap(\.rows)
         let count = FleetCount(rows.map { row in
@@ -138,7 +141,7 @@ struct ThreadListView: View {
                 .presentationDetents([.medium, .large])
         }
         .onChange(of: store.hosts.map(\.id), initial: true) { _, ids in
-            if orderingHost.isEmpty, let first = ids.sorted().first { orderingHost = first }
+            if model.orderingHost.isEmpty, let first = ids.sorted().first { model.chooseOrderingHost(first) }
         }
         .refreshable { store.resync(host: host?.id) }
     }
@@ -146,9 +149,9 @@ struct ThreadListView: View {
     @ViewBuilder
     private var sidebarOptions: some View {
         let store = model.store
-        if store.hosts.count > 1 || (!orderingHost.isEmpty && host == nil) {
-            Picker("Sidebar on", selection: $orderingHost) {
-                if !orderingHost.isEmpty && host == nil { Text("Saved sidebar").tag(orderingHost) }
+        if store.hosts.count > 1 || (!model.orderingHost.isEmpty && host == nil) {
+            Picker("Sidebar on", selection: orderingBinding) {
+                if !model.orderingHost.isEmpty && host == nil { Text("Saved sidebar").tag(model.orderingHost) }
                 ForEach(store.hosts.sorted { $0.id < $1.id }) { host in
                     Text(host.name).tag(host.id)
                 }

@@ -1060,12 +1060,18 @@ impl Chat {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct ChatTables {
     /// A table in an agent's reply may span the whole transcript, not only
     /// the text column; a wider one still scrolls.
     pub full_width: bool,
+}
+
+impl Default for ChatTables {
+    fn default() -> Self {
+        Self { full_width: true }
+    }
 }
 
 impl ChatTables {
@@ -2064,30 +2070,41 @@ pub fn folder(dev: bool) -> &'static str {
 }
 
 pub fn directory() -> PathBuf {
+    overridden_directory().unwrap_or_else(|| platform_directory(folder(dev_build())))
+}
+
+/// The config directory an environment variable, an instance, or a test
+/// points this process at, in place of the platform's.
+pub(crate) fn overridden_directory() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("RIVER_PILOT_HOME").filter(|value| !value.is_empty()) {
-        return PathBuf::from(path).join("config");
+        return Some(PathBuf::from(path).join("config"));
     }
     if let Some(path) = std::env::var_os("RIVER_PILOT_CONFIG_DIR") {
-        return PathBuf::from(path);
+        return Some(PathBuf::from(path));
     }
     if let Some(path) = std::env::var_os("RIVER_PILOT_TEST_MODE")
         .filter(|v| v == "1")
         .and(std::env::var_os("RIVER_PILOT_DATA_DIR"))
     {
-        return PathBuf::from(path).join("config");
+        return Some(PathBuf::from(path).join("config"));
     }
     if let Some(path) =
         std::env::var_os(crate::instance::INSTANCE_HOME_ENV).filter(|value| !value.is_empty())
     {
-        return PathBuf::from(path).join("config");
+        return Some(PathBuf::from(path).join("config"));
     }
     if cfg!(test) {
-        return std::env::temp_dir().join(format!(
+        return Some(std::env::temp_dir().join(format!(
             "river-pilot-core-test-config-{}",
             std::process::id()
-        ));
+        )));
     }
-    let folder = folder(dev_build());
+    None
+}
+
+/// `folder` under the platform's config directory: `%APPDATA%` on Windows,
+/// otherwise `$XDG_CONFIG_HOME` or `~/.config`.
+pub(crate) fn platform_directory(folder: &str) -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(app_data) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
@@ -4268,6 +4285,7 @@ impl WatchedSettings {
                 Phones::path(path),
                 connections_path(path),
                 crate::iroh_hosts::path_beside(path),
+                crate::iroh_hosts::links_path_beside(path),
                 Steering::path(path),
             ] {
                 if let Some(name) = file.file_name() {

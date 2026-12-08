@@ -438,6 +438,133 @@ pub fn wanted(line: &str, audience: Audience) -> bool {
     own()
 }
 
+/// How often a hub that tails this daemon's log hears its head even when
+/// it did not move, so a notice lost on the way is never the last.
+const PEER_HEAD_REPEAT: Duration = Duration::from_secs(30);
+/// How long commits gather before the next notice.
+const PEER_HEAD_SETTLE: Duration = Duration::from_millis(50);
+/// How long commits gather after a look that found nothing to announce:
+/// most commits are rows of other hosts' threads, which move no head here.
+const PEER_HEAD_IDLE: Duration = Duration::from_millis(250);
+
+#[derive(Deserialize)]
+struct TailHead<'a> {
+    #[serde(borrow)]
+    payload: Option<TailPayload<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TailPayload<'a> {
+    #[serde(borrow)]
+    thread_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    item: Option<TailItem<'a>>,
+}
+
+#[derive(Deserialize)]
+struct TailItem<'a> {
+    #[serde(borrow)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// Whether a hub that tails this daemon's log (`link::wire::PEER_TAIL`) is
+/// sent broadcast frame `line`. It reads the threads and warps from the
+/// log, so it is sent the runtime events of the thread its window `shows`
+/// alone, and of every other thread only what no row holds (its running
+/// tools, whether it compacts) and the questions, approvals and alerts the
+/// user may answer at once. Every frame that is not a thread's row passes.
+pub(crate) fn tail_peer_wants(line: &str, shows: impl Fn(&str) -> bool) -> bool {
+    if line.starts_with(r#"{"event":"river-pilot-warps""#) {
+        return false;
+    }
+    if !line.starts_with(r#"{"event":"river-pilot-event""#) {
+        return true;
+    }
+    let Ok(TailHead {
+        payload: Some(payload),
+    }) = serde_json::from_str::<TailHead>(line)
+    else {
+        return true;
+    };
+    let Some(thread) = payload.thread_id else {
+        return true;
+    };
+    if shows(&thread) {
+        return true;
+    }
+    match payload.kind.as_deref() {
+        Some("tools" | "compacting" | "threadDeleted") => true,
+        Some("item") => payload
+            .item
+            .and_then(|item| item.kind)
+            .is_some_and(|kind| matches!(&*kind, "approval" | "question" | "system")),
+        _ => false,
+    }
+}
+
+/// Sends a hub that tails this daemon's log a `peers::PEER_HEAD` notice
+/// each time this daemon's own rows it follows change, and every
+/// `PEER_HEAD_REPEAT` regardless, for as long as its data connection lasts.
+async fn peer_heads(core: Core, frames: mpsc::Sender<Arc<str>>) {
+    let mut announcer = Some(crate::sync::Announcer::peer());
+    let mut repeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + PEER_HEAD_REPEAT,
+        PEER_HEAD_REPEAT,
+    );
+    repeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut again = true;
+    loop {
+        let wake = crate::log::COMMITTED.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        let Some(mut looking) = announcer.take() else {
+            return;
+        };
+        let reading = core.clone();
+        let looked = core
+            .runtime()
+            .spawn_blocking(move || {
+                let due = looking.due(&reading.state.reader.lock().conn, again);
+                (looking, due)
+            })
+            .await;
+        let Ok((looked, due)) = looked else {
+            return;
+        };
+        announcer = Some(looked);
+        let settle = match &due {
+            Ok(Some(_)) => PEER_HEAD_SETTLE,
+            _ => PEER_HEAD_IDLE,
+        };
+        match due {
+            Ok(Some(payload)) => {
+                let Ok(payload) = serde_json::value::to_raw_value(&payload) else {
+                    return;
+                };
+                let line = encode(&Line::Msg(DataMsg::Event {
+                    name: crate::peers::PEER_HEAD.to_owned(),
+                    payload,
+                }));
+                if frames.send(line.into()).await.is_err() {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                debug!(error = %format!("{error:#}"), "reading the log head for a linked hub")
+            }
+        }
+        again = tokio::select! {
+            () = &mut wake => false,
+            _ = repeat.tick() => true,
+        };
+        tokio::time::sleep(settle).await;
+    }
+}
+
 /// A daemon that dialed this one, reached over the connections it opened:
 /// this daemon's calls go down control and their replies come back by id.
 /// A call whose `Request::lane` is data goes down the data connection
@@ -1160,6 +1287,13 @@ impl Clients {
             .clone()
     }
 
+    /// Control connection `connection` says the window shows `thread`, as a
+    /// test's peer link would say it.
+    #[cfg(test)]
+    pub(crate) fn show_for_test(&self, client: &ClientId, thread: Option<String>) {
+        self.show(client, 0, thread);
+    }
+
     /// Control connection `connection` says the window shows `thread`. A
     /// connection older than the client's newest is not heard.
     fn show(&self, client: &ClientId, connection: u64, thread: Option<String>) {
@@ -1573,9 +1707,29 @@ where
         writer.shutdown().await
     });
     let (cursor, cursor_changes) = watch::channel(None);
+    // A hub that dialed this daemon and tails its log (`PEER_TAIL`) hears the
+    // log's head as it moves, so it pulls the rows that changed.
+    let peer_tail = matches!(inbound.actor, Actor::Peer(_))
+        && inbound.audience == Audience::Peer
+        && !core.state.peers.is_shared()
+        && inbound
+            .calls
+            .as_ref()
+            .is_some_and(|calls| calls.can(crate::link::wire::PEER_TAIL));
+    let heads = (peer_tail && matches!(feed, Feed::Events { .. }))
+        .then(|| tokio::spawn(peer_heads(core.clone(), frames.clone())));
+    // The broadcast is cut down only once the hub reads the log on this
+    // connection: a hub that never does (`peers::tails` said no) keeps
+    // hearing every thread.
+    let tailing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tails = tailing.clone();
     let mut forwarder = match feed {
         Feed::Events { selected } => {
             let (shown, client) = (clients.clone(), client.clone());
+            let shows = {
+                let (shown, client) = (shown.clone(), client.clone());
+                move |thread: &str| shown.shows(&client, thread)
+            };
             let selected = move |thread: &str| selected(thread) || shown.shows(&client, thread);
             let mut encoder = Encoder::new(inbound.delta_rev, inbound.delta_tool);
             let audience = inbound.audience;
@@ -1589,6 +1743,9 @@ where
                 forward_events(events, frames, selected, move |line| {
                     if !wanted(&line, audience)
                         || !allow_platform_frame(core.state.peers.is_shared(), &line)
+                        || (peer_tail
+                            && tails.load(std::sync::atomic::Ordering::Acquire)
+                            && !tail_peer_wants(&line, &shows))
                     {
                         return None;
                     }
@@ -1670,6 +1827,11 @@ where
                         None => debug!(id = id.0, "a reply to a call this daemon never sent on data"),
                     },
                     Ok(Line::Msg(DataMsg::Call { id, request })) => {
+                        if peer_tail
+                            && matches!(&request, Request::Pull { args, .. } if args["replica"] == true)
+                        {
+                            tailing.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         if stats_enabled {
                             reply_labels.lock().insert(id.0, call_label(&request));
                         }
@@ -1757,6 +1919,9 @@ where
     }
     calls.abort_all();
     forwarder.abort();
+    if let Some(heads) = heads {
+        heads.abort();
+    }
     drop((pongs, replies, credits));
     writing.abort();
     let released = (core.clone(), clients.clone());
@@ -2312,7 +2477,9 @@ const CATCH_UP: Duration = Duration::from_secs(10);
 /// for the rest, holding only the newest copy in between; a thread's held
 /// copies go out before that thread's next other frame. Frames that carry
 /// a whole state (usage, context, tools, Needs you, warps, badges, ...)
-/// replace an older queued copy in place. Every other frame waits in order.
+/// replace an older queued copy in place, as does a thread's row (`kind:
+/// thread` without `items`) while it is the last frame of that thread queued. Every
+/// other frame waits in order.
 /// Only a queue past `COALESCE_LIMIT` asks the client to resync. `encode`
 /// turns each frame into the line this session's client reads.
 pub async fn forward_events(
@@ -2372,6 +2539,19 @@ struct Outbox {
     /// never collides with still-queued pre-delete keys if the ID reappears.
     epochs: HashMap<String, u64>,
     next_epoch: u64,
+    /// Per thread, the key in `latest` of its row and what a newer row must
+    /// share to replace it, while no other frame of that thread was queued
+    /// after it.
+    snapshots: HashMap<String, (String, Snapshot)>,
+}
+
+/// What a thread row may replace a queued row of the same thread across:
+/// the host it came from (`from`), and the threads and warp it names, which
+/// a peer that has not stored them yet drops (`sanitize_shared_thread_links`).
+#[derive(PartialEq)]
+struct Snapshot {
+    from: String,
+    links: LinksHead,
 }
 
 enum Queued {
@@ -2413,6 +2593,7 @@ impl Outbox {
             }
             Class::Latest(key) => self.enqueue(Some(key), line),
             Class::ThreadState { thread, key } => {
+                self.snapshots.remove(&thread);
                 let key = self.epoch_key(&thread, &key);
                 self.enqueue(Some(key), line);
             }
@@ -2420,7 +2601,9 @@ impl Outbox {
                 thread,
                 item,
                 deleted,
+                snapshot,
             } => {
+                let tail = self.snapshots.remove(&thread);
                 // The item's final copy supersedes its held streaming copy;
                 // one still queued takes the newest text in place.
                 if let Some(key) = item
@@ -2437,11 +2620,26 @@ impl Outbox {
                     .filter(|(_, held)| held.thread == thread)
                     .map(|(key, _)| key.clone())
                     .collect();
+                if let Some((tail, queued_snapshot)) = tail
+                    && snapshot.as_ref() == Some(&queued_snapshot)
+                    && waiting.is_empty()
+                    && let Some(queued) = self.latest.get_mut(&tail)
+                {
+                    *queued = line;
+                    self.snapshots.insert(thread, (tail, queued_snapshot));
+                    return;
+                }
                 for key in waiting {
                     let held = self.held.remove(&key).expect("a held key");
                     self.release(&thread, key, held.line, now);
                 }
-                self.enqueue(None, line);
+                if let Some(snapshot) = snapshot {
+                    let key = self.epoch_key(&thread, &format!("thread\0{thread}"));
+                    self.enqueue(Some(key.clone()), line);
+                    self.snapshots.insert(thread.clone(), (key, snapshot));
+                } else {
+                    self.enqueue(None, line);
+                }
                 if deleted {
                     self.epochs.remove(&thread);
                 } else {
@@ -2454,6 +2652,7 @@ impl Outbox {
     }
 
     fn release(&mut self, thread: &str, key: String, line: Arc<str>, now: Instant) {
+        self.snapshots.remove(thread);
         let queued = self.epoch_key(thread, &key);
         self.released.insert(key, now);
         self.enqueue(Some(queued), line);
@@ -2531,6 +2730,7 @@ impl Outbox {
         self.latest.clear();
         self.held.clear();
         self.epochs.clear();
+        self.snapshots.clear();
         self.queue.push_back(Queued::Line(resync_line()));
         self.catching_up_until = Some(Instant::now() + CATCH_UP);
     }
@@ -2765,11 +2965,14 @@ enum Class {
         thread: String,
         key: String,
     },
-    /// Any other frame about one thread; `item` keys a finished item.
+    /// Any other frame about one thread; `item` keys a finished item, and
+    /// `snapshot` is set for the thread's whole row (`kind: thread` without
+    /// `items`, which also resets the transcript).
     Thread {
         thread: String,
         item: Option<String>,
         deleted: bool,
+        snapshot: Option<Snapshot>,
     },
     Other,
 }
@@ -2795,6 +2998,8 @@ struct EventHead {
     event: String,
     #[serde(default)]
     payload: Option<PayloadHead>,
+    #[serde(default)]
+    from: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2809,7 +3014,17 @@ struct PayloadHead {
     kind: Option<String>,
     thread_id: Option<String>,
     item: Option<ItemHead>,
+    thread: Option<LinksHead>,
+    items: Option<serde::de::IgnoredAny>,
     estimated: Option<bool>,
+}
+
+#[derive(serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct LinksHead {
+    parent: Option<String>,
+    reports_to: Option<String>,
+    warp: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2840,6 +3055,7 @@ fn classify(line: &str) -> Class {
     }
     let Ok(EventHead {
         payload: Some(payload),
+        from,
         ..
     }) = serde_json::from_str::<EventHead>(line)
     else {
@@ -2862,6 +3078,7 @@ fn classify(line: &str) -> Class {
                     thread,
                     item: Some(key),
                     deleted: false,
+                    snapshot: None,
                 }
             }
         }
@@ -2871,6 +3088,13 @@ fn classify(line: &str) -> Class {
         },
         None => Class::Thread {
             deleted: kind == "threadDeleted",
+            snapshot: payload
+                .thread
+                .filter(|_| kind == "thread" && payload.items.is_none())
+                .map(|links| Snapshot {
+                    from: from.unwrap_or_default(),
+                    links,
+                }),
             thread,
             item: None,
         },
@@ -3031,8 +3255,6 @@ mod forward_tests {
 
     use super::*;
 
-    const BROADCAST_CAPACITY: usize = 4096;
-
     const STREAM_TICK: Duration = Duration::from_millis(33);
 
     fn item_frame(thread: &str, id: &str, text: &str, state: &str) -> Arc<str> {
@@ -3186,6 +3408,193 @@ mod forward_tests {
         assert!(tool_order[0].contains("\"running\":[\"call-A\"]"));
         assert!(tool_order[1].contains("\"runningTools\":[\"call-A\"]"));
         assert!(tool_order[2].contains("\"running\":[]"));
+    }
+
+    #[test]
+    fn a_thread_row_replaces_its_queued_copy_only_while_it_is_the_threads_last_frame() {
+        let mut outbox = Outbox::default();
+        let now = Instant::now();
+        let none = |_: &str| false;
+        let row = |thread: &str, title: &str| {
+            event(
+                json!({"kind": "thread", "threadId": thread, "thread": {"id": thread, "title": title}}),
+            )
+        };
+        for line in [
+            row("a", "a1"),
+            row("b", "b1"),
+            row("a", "a2"),
+            item_frame("b", "i", "done", "complete"),
+            row("b", "b2"),
+            event(json!({"kind": "tools", "threadId": "a", "running": []})),
+            row("a", "a3"),
+            event(json!({"kind": "threadDeleted", "threadId": "b"})),
+            row("b", "b3"),
+            row("b", "b4"),
+        ] {
+            outbox.push(line, now, &none);
+        }
+        let mut drained = Vec::new();
+        while let Some(line) = outbox.pop() {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            let payload = &frame["payload"];
+            drained.push(match payload["kind"].as_str().unwrap() {
+                "thread" => payload["thread"]["title"].as_str().unwrap().to_owned(),
+                kind => format!("{kind} {}", payload["threadId"].as_str().unwrap()),
+            });
+        }
+        assert_eq!(
+            drained,
+            [
+                "a2",
+                "b1",
+                "item b",
+                "b2",
+                "tools a",
+                "a3",
+                "threadDeleted b",
+                "b4"
+            ],
+        );
+    }
+
+    /// A peer drops rows relayed from another host (`wanted`), so a row
+    /// never replaces a queued row that came from another host.
+    #[test]
+    fn a_thread_row_replaces_only_a_queued_row_from_the_same_host() {
+        let mut outbox = Outbox::default();
+        let now = Instant::now();
+        let none = |_: &str| false;
+        let row = |from: Option<&str>, title: &str| -> Arc<str> {
+            serde_json::to_string(&Frame::Event {
+                event: "river-pilot-event".to_owned(),
+                payload: json!({"kind": "thread", "threadId": "t", "thread": {"id": "t", "title": title}}),
+                from: from.map(str::to_owned),
+            })
+            .unwrap()
+            .into()
+        };
+        for line in [
+            row(None, "own 1"),
+            row(Some("peer"), "relayed 1"),
+            row(Some("peer"), "relayed 2"),
+            row(None, "own 2"),
+            row(None, "own 3"),
+        ] {
+            outbox.push(line, now, &none);
+        }
+        let mut drained = Vec::new();
+        while let Some(line) = outbox.pop() {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            drained.push(
+                frame["payload"]["thread"]["title"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        assert_eq!(drained, ["own 1", "relayed 2", "own 3"]);
+    }
+
+    /// A peer drops a row's reference to a thread it has not stored yet, so
+    /// a row that names other threads differently from its queued copy never
+    /// moves ahead of the rows that create them.
+    #[test]
+    fn a_thread_row_that_changes_its_links_stays_behind_the_threads_it_names() {
+        let mut outbox = Outbox::default();
+        let now = Instant::now();
+        let none = |_: &str| false;
+        let row = |thread: &str, title: &str, links: Value| {
+            let mut row = json!({"id": thread, "title": title});
+            row.as_object_mut()
+                .unwrap()
+                .extend(links.as_object().unwrap().clone());
+            event(json!({"kind": "thread", "threadId": thread, "thread": row}))
+        };
+        for line in [
+            row("a", "a1", json!({})),
+            row("b", "b created", json!({})),
+            row("a", "a2", json!({"reportsTo": "b"})),
+            row("a", "a3", json!({"reportsTo": "b"})),
+            row("c", "c created", json!({})),
+            row("a", "a4", json!({"reportsTo": "b", "parent": "c"})),
+            row(
+                "a",
+                "a5",
+                json!({"reportsTo": "b", "parent": "c", "warp": "w"}),
+            ),
+        ] {
+            outbox.push(line, now, &none);
+        }
+        let mut drained = Vec::new();
+        while let Some(line) = outbox.pop() {
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            drained.push(
+                frame["payload"]["thread"]["title"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        assert_eq!(drained, ["a1", "b created", "a3", "c created", "a4", "a5"]);
+    }
+
+    /// A burst of thread rows larger than `COALESCE_LIMIT` reaches a client
+    /// that reads nothing meanwhile as each thread's newest row, with no
+    /// resync.
+    #[tokio::test]
+    async fn a_burst_of_thread_rows_coalesces_without_a_resync() {
+        const THREADS: usize = 2_500;
+        const ROUNDS: usize = 10;
+        const { assert!(THREADS * ROUNDS > COALESCE_LIMIT) };
+        let (events, receiver) = broadcast::channel::<Arc<str>>(BROADCAST_CAPACITY);
+        let (out, mut lines) = mpsc::channel::<Arc<str>>(1);
+        let forwarder = tokio::spawn(forward_events(receiver, out, |_: &str| false, Some));
+        for round in 0..ROUNDS {
+            for thread in 0..THREADS {
+                let id = format!("t{thread}");
+                events
+                    .send(event(
+                        json!({"kind": "thread", "threadId": id, "thread": {"id": id, "round": round}}),
+                    ))
+                    .unwrap();
+                while events.len() >= BROADCAST_CAPACITY / 2 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+        while !events.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        drop(events);
+        let drain = tokio::spawn(async move {
+            let mut received = Vec::new();
+            while let Some(line) = lines.recv().await {
+                received.push(line);
+            }
+            received
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), forwarder)
+            .await
+            .unwrap()
+            .unwrap();
+        let received = tokio::time::timeout(std::time::Duration::from_secs(30), drain)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!received.iter().any(|line| line.contains(RESYNC)));
+        let mut newest = HashMap::new();
+        for line in &received {
+            let frame: Value = serde_json::from_str(line).unwrap();
+            let thread = &frame["payload"]["thread"];
+            newest.insert(
+                thread["id"].as_str().unwrap().to_owned(),
+                thread["round"].as_u64().unwrap(),
+            );
+        }
+        assert_eq!(newest.len(), THREADS);
+        assert!(newest.values().all(|round| *round == ROUNDS as u64 - 1));
+        assert!(received.len() < 2 * THREADS, "{} frames", received.len());
     }
 
     #[test]

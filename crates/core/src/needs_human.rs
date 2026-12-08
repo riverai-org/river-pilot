@@ -423,9 +423,9 @@ impl NeedsHuman {
 
 impl Store {
     pub(crate) fn needs_schema(conn: &Connection) -> Result<()> {
-        conn.execute_batch(
-            "BEGIN;
-            CREATE INDEX IF NOT EXISTS human_decisions_item ON human_decisions(thread_id,json_extract(body,'$.itemId'));
+        crate::store::atomically_conn(conn, "needs_schema", |conn| {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS human_decisions_item ON human_decisions(thread_id,json_extract(body,'$.itemId'));
             CREATE TABLE IF NOT EXISTS dismissed_needs(kind TEXT NOT NULL, id TEXT NOT NULL, version TEXT NOT NULL, PRIMARY KEY(kind,id,version));
             INSERT OR IGNORE INTO dismissed_needs SELECT 'decision',id,'' FROM human_decisions WHERE json_extract(body,'$.dismissedAt') IS NOT NULL;
             UPDATE human_decisions SET body=json_remove(body,'$.dismissedAt') WHERE json_extract(body,'$.dismissedAt') IS NOT NULL;
@@ -463,9 +463,10 @@ impl Store {
             DROP INDEX IF EXISTS human_decisions_memory;
             DROP INDEX IF EXISTS human_decisions_memory_open;
             DROP INDEX IF EXISTS human_decisions_memory2;
-            DROP INDEX IF EXISTS human_decisions_memory_open2;
-            COMMIT;",
-        )?;
+            DROP INDEX IF EXISTS human_decisions_memory_open2;",
+            )?;
+            Ok(())
+        })?;
         for need in rows(
             conn,
             "SELECT body FROM human_decisions WHERE json_extract(body,'$.prUrl') IS NULL AND json_extract(body,'$.url') LIKE 'https://github.com/%'",
@@ -1371,58 +1372,61 @@ fn restore_dropped_decisions(conn: &Connection) -> Result<()> {
         let reason = need["resolution"]
             .as_str()
             .context("Need resolution missing")?;
-        let tx = conn.unchecked_transaction()?;
-        if let Some(question) = need["questionId"].as_str() {
-            let Some(mut item) = rows(
-                &tx,
-                "SELECT body FROM items WHERE thread_id=?1 AND id=?2",
-                params![thread, question],
-            )?
-            .pop() else {
-                continue;
-            };
-            if item["state"] != "resolved"
-                || item["request"]["skipReason"] != json!(format!("Needs you: {reason}"))
-            {
-                continue;
-            }
-            item["state"] = json!("pending");
-            let body = item
-                .as_object_mut()
-                .context("Question item is not an object")?;
-            body.remove("doneAt");
-            let request = body["request"]
-                .as_object_mut()
-                .context("Question data is missing")?;
-            request.remove("skipReason");
-            for question in request
-                .get_mut("questions")
-                .and_then(Value::as_array_mut)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(question) = question.as_object_mut() {
-                    question.remove("answer");
+        let restored = crate::store::atomically_conn(conn, "restore_dropped_decision", |tx| {
+            if let Some(question) = need["questionId"].as_str() {
+                let Some(mut item) = rows(
+                    tx,
+                    "SELECT body FROM items WHERE thread_id=?1 AND id=?2",
+                    params![thread, question],
+                )?
+                .pop() else {
+                    return Ok(false);
+                };
+                if item["state"] != "resolved"
+                    || item["request"]["skipReason"] != json!(format!("Needs you: {reason}"))
+                {
+                    return Ok(false);
                 }
+                item["state"] = json!("pending");
+                let body = item
+                    .as_object_mut()
+                    .context("Question item is not an object")?;
+                body.remove("doneAt");
+                let request = body["request"]
+                    .as_object_mut()
+                    .context("Question data is missing")?;
+                request.remove("skipReason");
+                for question in request
+                    .get_mut("questions")
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(question) = question.as_object_mut() {
+                        question.remove("answer");
+                    }
+                }
+                tx.execute(
+                    "INSERT INTO events(at,thread_id,body) VALUES(strftime('%Y-%m-%dT%H:%M:%fZ','now'),?1,?2)",
+                    params![
+                        thread,
+                        json!({"kind":"item","threadId":thread,"item":item}).to_string()
+                    ],
+                )?;
+                tx.execute(
+                    "UPDATE items SET body=?3 WHERE thread_id=?1 AND id=?2",
+                    params![thread, question, item.to_string()],
+                )?;
             }
             tx.execute(
-                "INSERT INTO events(at,thread_id,body) VALUES(strftime('%Y-%m-%dT%H:%M:%fZ','now'),?1,?2)",
-                params![
-                    thread,
-                    json!({"kind":"item","threadId":thread,"item":item}).to_string()
-                ],
+                "UPDATE human_decisions SET body=json_remove(body,'$.resolved','$.resolvedAt','$.resolution') WHERE id=?1",
+                [id],
             )?;
-            tx.execute(
-                "UPDATE items SET body=?3 WHERE thread_id=?1 AND id=?2",
-                params![thread, question, item.to_string()],
-            )?;
+            Ok(true)
+        })?;
+        if restored {
+            tracing::info!(%id, %thread, %reason, "restored a Needs you item the removed sweep resolved");
         }
-        tx.execute(
-            "UPDATE human_decisions SET body=json_remove(body,'$.resolved','$.resolvedAt','$.resolution') WHERE id=?1",
-            [id],
-        )?;
-        tx.commit()?;
-        tracing::info!(%id, %thread, %reason, "restored a Needs you item the removed sweep resolved");
     }
     Ok(())
 }

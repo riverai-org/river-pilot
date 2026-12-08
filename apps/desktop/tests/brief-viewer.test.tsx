@@ -1258,3 +1258,87 @@ it('keeps a stable BriefBar shell and brief-specific loading copy when opening a
   expect(container.textContent).toContain('Loading brief…');
   expect(container.textContent).not.toContain('Loading plan…');
 });
+
+it('preserves Briefs tab pin state and bulk-close protection when clicking Move to new tab', async () => {
+  vi.mocked(workflow).mockImplementation((_threadId, operation, input) => {
+    const id = (input as { id?: string } | undefined)?.id;
+    if (operation === 'plans') {
+      return Promise.resolve({ plans: [brief1].map(briefSummaryOf) });
+    }
+    if (operation === 'plan' && id === brief1.id) {
+      return Promise.resolve({ ...brief1 });
+    }
+    if (operation === 'set_brief_state') return Promise.resolve({});
+    return new Promise(() => {});
+  });
+
+  localStorage.setItem(
+    `river-pilot-workspace-${chief.id}`,
+    JSON.stringify({
+      tabs: [
+        {
+          id: 'briefs',
+          kind: 'briefs',
+          briefId: brief1.id,
+          briefThreadId: brief1.threadId,
+          pinned: true,
+        },
+        { id: 'work', kind: 'work', pinned: true },
+        { id: 'plans', kind: 'plans' },
+      ],
+      active: 'briefs',
+      document: '',
+    }),
+  );
+
+  await act(async () =>
+    root.render(
+      <RecordPane
+        save={vi.fn()}
+        finish={vi.fn()}
+        actionsTarget={document.body as HTMLDivElement}
+        config={defaultConfig}
+        warps={[warp]}
+        threads={[chief, worker]}
+        reveal={() => {}}
+        thread={chief}
+        openPalette={() => {}}
+        fail={() => {}}
+        select={() => {}}
+        dates={{ from: '', to: '' }}
+        setDates={() => {}}
+      />,
+    ),
+  );
+
+  await act(async () =>
+    container
+      .querySelector<HTMLButtonElement>('.brief-bar button[aria-label="Move to new tab"]')!
+      .click(),
+  );
+
+  const tabs = [...container.querySelectorAll<HTMLElement>('.editor-tab')];
+  expect(tabs.map((el) => el.dataset.tab)).toEqual([
+    'briefs',
+    'work',
+    'plans',
+    `plan:${brief1.id}`,
+  ]);
+  expect(tabs[0].classList.contains('pinned')).toBe(true);
+  expect(tabs[1].classList.contains('pinned')).toBe(true);
+  expect(tabs[3].classList.contains('pinned')).toBe(false);
+
+  // Close other tabs from the new standalone brief tab must keep pinned Briefs and Work Log open.
+  await act(async () => {
+    tabs[3].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+  });
+  const closeOthers = [
+    ...document.querySelectorAll<HTMLButtonElement>('.editor-tab-menu [role="menuitem"]'),
+  ].find((button) => button.textContent?.trim() === 'Close other tabs')!;
+  expect(closeOthers.disabled).toBe(false);
+  await act(async () => closeOthers.click());
+
+  const remaining = [...container.querySelectorAll<HTMLElement>('.editor-tab')];
+  expect(remaining.map((el) => el.dataset.tab)).toEqual(['briefs', 'work', `plan:${brief1.id}`]);
+  expect(remaining[0].classList.contains('pinned')).toBe(true);
+});

@@ -104,9 +104,40 @@ export function markSeen(
   return new Set([...[...seen].filter((key) => kept.has(key)), ...fresh]);
 }
 
-/** What waits on the user: every Needs-you item not dismissed. The sidebar's badge counts these. */
+/** What waits on the user: every Needs-you item not dismissed. */
 export function openNeeds(needs: readonly NeedsHuman[]): HumanNeed[] {
   return needs.filter((need): need is HumanNeed => !need.dismissed && isHumanNeed(need));
+}
+
+/**
+ * What the sidebar badge of a delegate on `host` counts, `self` being this window's host: `here`,
+ * the open needs that host's daemon owns, and `all`, those plus the ones no live delegate's host
+ * owns or whose owner is unknown, which every delegate counts so none goes unbadged. A need with
+ * no `ownerHost` belongs to its thread's host, and a thread with no host to `self`.
+ */
+export function delegateNeedCounts(
+  needs: readonly NeedsHuman[],
+  threads: readonly Thread[],
+  self: string,
+): (host: string | undefined) => { here: number; all: number } {
+  const threadHost = new Map(threads.map((thread) => [thread.id, thread.host || self]));
+  const delegateHosts = new Set(
+    threads
+      .filter((thread) => thread.delegate && !thread.deleted && thread.placement !== 'retired')
+      .map((thread) => thread.host || self),
+  );
+  const owned = new Map<string, number>();
+  let unclaimed = 0;
+  for (const need of openNeeds(needs)) {
+    const owner = need.ownerHost || threadHost.get(need.threadId);
+    if (owner !== undefined && delegateHosts.has(owner))
+      owned.set(owner, (owned.get(owner) ?? 0) + 1);
+    else unclaimed += 1;
+  }
+  return (host) => {
+    const here = owned.get(host || self) ?? 0;
+    return { here, all: here + unclaimed };
+  };
 }
 
 export function threadNeeds(needs: NeedsHuman[], thread: Thread, threads: Thread[]): NeedsHuman[] {

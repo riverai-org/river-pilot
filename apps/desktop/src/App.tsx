@@ -32,7 +32,7 @@ import { attachUiZoom } from './uiZoom';
 import { replayTouchpadPinches } from './touchpadPinch';
 import { replayLinuxFileDrops } from './linuxFileDrop';
 import { attachFrameKeys } from './frameKeys';
-import { attachPagePreviews, onPreviewHistory } from './pagePreview';
+import { attachPagePreviews, onPreviewHistory, WORKSPACE_FRAME_INTERACT } from './pagePreview';
 import { revokeThreadPageGrants } from './pageBridge';
 import { deleteThreadPageState } from './pageState';
 
@@ -215,6 +215,7 @@ import {
   isDisplacedMenuShortcut,
   label,
   openPlace,
+  pressed,
   resolve,
 } from './keys';
 import { ThreadChat, flushDrafts } from './ThreadChat';
@@ -269,7 +270,15 @@ import { DestinationNav, DestinationPage } from './DestinationPage';
 import { CONVERSATION_MIN, layoutMode, useLayoutMode, useSheets } from './layoutMode';
 import { destinationName, inboxCounts, type Destination } from './destinations';
 import { shownNeed } from './citationMarkers';
-import { NeedsShown, markSeen, openNeeds, readSeenNeeds, saveSeenNeeds, seenKey } from './NeedsYou';
+import {
+  NeedsShown,
+  delegateNeedCounts,
+  markSeen,
+  openNeeds,
+  readSeenNeeds,
+  saveSeenNeeds,
+  seenKey,
+} from './NeedsYou';
 import {
   OPEN_FILE_FINDER,
   OPEN_WORKSPACE_VIEW,
@@ -865,13 +874,24 @@ export function App() {
         setSurface('chat');
       }
     };
+    const trackFrameFocus = () => {
+      const active = document.activeElement;
+      if (active instanceof HTMLIFrameElement && active.closest('.document-pane')) {
+        setSurface('workspace');
+      }
+    };
+    const trackWorkspaceFrame = () => setSurface('workspace');
     window.addEventListener('pointerdown', track, true);
     window.addEventListener('click', track, true);
     window.addEventListener('focus', track, true);
+    window.addEventListener('blur', trackFrameFocus);
+    window.addEventListener(WORKSPACE_FRAME_INTERACT, trackWorkspaceFrame);
     return () => {
       window.removeEventListener('pointerdown', track, true);
       window.removeEventListener('click', track, true);
       window.removeEventListener('focus', track, true);
+      window.removeEventListener('blur', trackFrameFocus);
+      window.removeEventListener(WORKSPACE_FRAME_INTERACT, trackWorkspaceFrame);
     };
   }, [setSurface]);
   const {
@@ -992,7 +1012,12 @@ export function App() {
   /** Shows `threadId`'s workspace pane: its column, or its sheet in a narrower window. */
   const revealWorkspace = useCallback(
     (threadId: string) => {
-      if (!document.activeElement?.closest('.conversation')) setSurface('workspace');
+      if (
+        !document.activeElement?.closest(
+          '.conversation textarea, .conversation input, .conversation [contenteditable]:not([contenteditable="false"])',
+        )
+      )
+        setSurface('workspace');
       if (paneStored) {
         workspacePanes.set(threadId, true);
         // A document opened in the thread on screen comes in front of the chat.
@@ -1043,6 +1068,10 @@ export function App() {
   const agentSimulatorCalls = useMemo(
     () => agentSimulatorActivity(state.items, state.threads, selfHost),
     [state.items, state.threads, selfHost],
+  );
+  const delegateNeeds = useMemo(
+    () => delegateNeedCounts(state.needsHuman ?? [], state.threads, selfHost),
+    [state.needsHuman, state.threads, selfHost],
   );
   const controlItems = useMemo(
     () => state.items.filter((item) => item.threadId === selected && item.state !== 'resolved'),
@@ -1140,8 +1169,10 @@ export function App() {
   // Local file drops on Linux, which WebKitGTK strips from DOM drag events (`file_drop.rs`).
   useEffect(() => replayLinuxFileDrops(), []);
   // A key pressed in an HTML preview, which the host hears for the page (`frame_keys.rs`).
-  const forwardFrameKey = useEffectEvent((event: KeyboardEvent) =>
-    isDisplacedMenuShortcut(config, event),
+  const forwardFrameKey = useEffectEvent(
+    (event: KeyboardEvent) =>
+      pressed(config, 'find_in_chat', event) ||
+      (hasCustomHeader() && isDisplacedMenuShortcut(config, event)),
   );
   useEffect(() => attachFrameKeys(forwardFrameKey), []);
   // Trusted link clicks and selection updates from isolated `river-pilot-page:` preview frames.
@@ -1964,9 +1995,14 @@ export function App() {
         plan: 'Plan',
         'new-plan': 'New plan',
         browser: 'Web page',
+        reader: 'Reader',
       };
       return withThread(
-        tab.kind === 'plan' && tab.artifactKind === 'brief' ? 'Brief' : labels[tab.kind],
+        tab.kind === 'plan' && tab.artifactKind === 'brief'
+          ? 'Brief'
+          : tab.kind === 'reader' && tab.title
+            ? tab.title
+            : labels[tab.kind],
       );
     }
     return threadTitle ?? 'Threads';
@@ -3857,13 +3893,16 @@ export function App() {
           if (activity || settings || palette || e.defaultPrevented) break;
           const workspaceFind = workspaceFindRef.current;
           const workspaceOnly = chatCovered || sheet === 'workspace';
+          const activeEl = document.activeElement;
+          const activeFrameInWorkspace =
+            activeEl instanceof HTMLIFrameElement && !!activeEl.closest('.document-pane');
           const target: 'workspace' | 'chat' | null = workspaceOnly
             ? 'workspace'
             : !rightVisible
               ? local
                 ? 'chat'
                 : null
-              : lastSurface.current === 'workspace'
+              : activeFrameInWorkspace || lastSurface.current === 'workspace'
                 ? 'workspace'
                 : local
                   ? 'chat'
@@ -4745,6 +4784,10 @@ export function App() {
                                   ? `paused · ${inboxPending} waiting`
                                   : t.status;
                   const edits = state.activity[t.id];
+                  const needs = t.delegate ? delegateNeeds(t.host) : undefined;
+                  const needsLabel =
+                    needs &&
+                    `${needs.all} need you${needs.here === needs.all ? '' : `, ${needs.here}`} on this host · Open Needs you`;
                   const indicator = {
                     status: t.status,
                     working: workingLabel(t),
@@ -4832,18 +4875,18 @@ export function App() {
                           onClick={renaming?.id === t.id ? undefined : () => openFromSidebar(t.id)}
                         />
                       )}
-                      {t.delegate && activeNeeds > 0 && (
+                      {needs && needs.all > 0 && (
                         <button
                           className="thread-needs-human"
-                          title={`${activeNeeds} need you · Open Needs you`}
-                          aria-label={`${activeNeeds} need you · Open Needs you`}
+                          title={needsLabel}
+                          aria-label={needsLabel}
                           onClick={() => {
                             window.dispatchEvent(
                               new CustomEvent(OPEN_WORKSPACE_VIEW, { detail: 'needs' }),
                             );
                           }}
                         >
-                          {activeNeeds}
+                          {needs.all}
                         </button>
                       )}
                       <ThreadPullRequests threadId={t.id} />

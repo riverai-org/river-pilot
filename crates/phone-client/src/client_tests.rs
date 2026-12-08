@@ -1771,6 +1771,41 @@ async fn a_flood_of_path_changes_is_told_once_as_the_latest() {
     phone.shutdown();
 }
 
+/// Sealing a backpressured session closes the transport so no new frames arrive,
+/// while letting `recv()` drain both the queued inbox frame and the frame held
+/// in hand before ending with `Cancelled`.
+#[tokio::test(flavor = "multi_thread")]
+async fn sealing_drains_accepted_frames_before_ending_recv() {
+    let mut daemon = Daemon::new(Answer::Welcome {
+        transport_known: true,
+    })
+    .await;
+    let phone = client(CountingSigner::new());
+    let dial = phone.connect(daemon.address(), None);
+    let (session, _) = welcomed(&dial).await;
+    daemon.hello().await;
+    daemon.stand_in.push_raw(b"first-accepted");
+    daemon.stand_in.push_raw(b"second-held");
+    within(session.reader_waits()).await;
+    assert_eq!(session.frames_held(), 2);
+
+    session.seal();
+    assert!(session.is_closed());
+
+    let mut received = Vec::new();
+    loop {
+        match within(session.recv()).await {
+            Ok(SessionEvent::Frame { text }) => received.push(text),
+            Ok(SessionEvent::PathChanged { .. } | SessionEvent::SettingsChanged { .. }) => {}
+            Err(PhoneError::Cancelled) => break,
+            Err(other) => panic!("expected Cancelled after draining sealed inbox, got {other:?}"),
+        }
+    }
+    assert_eq!(received, vec!["first-accepted", "second-held"]);
+    session.shutdown();
+    phone.shutdown();
+}
+
 /// The phone takes no stream the computer opens: QUIC holds the computer
 /// to the phone's limit of none, so its open waits for credit that never
 /// comes, and all it can send is on the phone's own stream, which the

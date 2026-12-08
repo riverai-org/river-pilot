@@ -1486,7 +1486,52 @@ it('keeps a needs update that arrives while a peer sync reads the snapshot', asy
       needsHuman: [],
     }),
   );
-  expect(container.querySelector('[aria-label="1 need you · Open Needs you"]')).not.toBeNull();
+  expect(
+    container.querySelector('[aria-label="1 need you on this host · Open Needs you"]'),
+  ).not.toBeNull();
+});
+
+it("shows on each host's Chief of Staff only that host's needs, and a need of no known host on both", async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () =>
+    pending.complete(undefined, undefined, [
+      thread('selected'),
+      { ...thread('eda-chief'), host: 'eda', title: 'EDA Chief of Staff', delegate: true },
+      { ...thread('vm-chief'), host: 'vm', title: 'VM Chief of Staff', delegate: true },
+    ]),
+  );
+  const need = (id: string, threadId: string, ownerHost?: string): NeedsHuman => ({
+    id,
+    dismissed: false,
+    version: '1',
+    kind: 'decision',
+    title: id,
+    url: '',
+    threadId,
+    threadTitle: threadId,
+    ownerHost,
+    since: '2026-12-07T00:00:00Z',
+  });
+  await act(async () =>
+    native.listeners.get('river-pilot-needs-human')!({
+      payload: [
+        need('eda-1', 'eda-chief', 'eda'),
+        need('eda-2', 'eda-worker', 'eda'),
+        need('eda-3', 'eda-worker', 'eda'),
+        need('vm-1', 'vm-chief'),
+        { ...need('vm-dismissed', 'vm-chief', 'vm'), dismissed: true },
+        need('nowhere', 'unknown-thread'),
+        need('here', 'selected'),
+      ],
+    }),
+  );
+  const badge = (id: string) =>
+    container.querySelector(`[data-thread="${id}"] .thread-needs-human`)?.getAttribute('title');
+  // `nowhere` has no known host, and no delegate is on `selected`'s host: both count everywhere.
+  expect(badge('eda-chief')).toBe('5 need you, 3 on this host · Open Needs you');
+  expect(badge('vm-chief')).toBe('3 need you, 1 on this host · Open Needs you');
+  expect(container.querySelector('[data-thread="selected"] .thread-needs-human')).toBeNull();
 });
 
 it('docks a decision a peer sync lists in the open thread before Needs you lists it, without leaving the thread', async () => {
