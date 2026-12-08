@@ -153,7 +153,17 @@ pub async fn compose_save_draft(app: AppHandle, draft: Draft) -> Result<bool, St
 /// deleting local history does, and takes new ones again.
 #[tauri::command]
 pub async fn compose_clear(app: AppHandle) -> Result<(), String> {
-    blocking(app, |compose| compose.clear_all()).await
+    let clear_app = app.clone();
+    blocking(app, move |compose| {
+        let preview_result = clear_app
+            .try_state::<crate::page_preview::PagePreviews>()
+            .map(|previews| previews.clear_storage())
+            .transpose();
+        let compose_result = compose.clear_all();
+        preview_result?;
+        compose_result
+    })
+    .await
 }
 
 /// Refuses new drafts, messages and answers while local history is being

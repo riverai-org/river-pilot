@@ -178,3 +178,49 @@ fn a_secret_the_cut_would_split_is_redacted_whole() -> Result<()> {
     assert!(!read.to_string().contains(secret));
     Ok(())
 }
+
+#[test]
+fn mobile_needs_carries_and_redacts_multiple_recommendations() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let owner = create(&mut store, root.path())?;
+    let secret = "sample-pass-9876";
+    let credentials = format!("https://alice:{secret}@example.invalid/path");
+    let mut need: DeclaredNeed = serde_json::from_value(json!({
+        "kind": "decision",
+        "url": format!("thread:{owner}"),
+        "title": "File notes?",
+        "question": "Which notes?",
+        "blocked_on": "Choose notes",
+        "context": "All three are ready.",
+        "options": ["Note A", "Note B", "Note C"],
+        "multiple": true,
+        "recommendations": ["Note A", "Note B", "Note C"]
+    }))?;
+    store.declare_needs(&owner, Some("note"), &[need.clone()])?;
+    let read = mobile_needs::read(&store)?;
+    let row = &read["needs"][0];
+    assert_eq!(row["recommendation"], json!("Note A"));
+    assert_eq!(
+        row["recommendations"],
+        json!(["Note A", "Note B", "Note C"])
+    );
+
+    // Free-text multiple recommendations with secrets are redacted and clipped.
+    need.options.clear();
+    need.title = "Secret recs".into();
+    need.question = Some("Secret recs?".into());
+    need.recommendation = Some("Keep".into());
+    need.recommendations = vec!["Keep".into(), credentials];
+    store.declare_needs(&owner, Some("note2"), &[need])?;
+    let read = mobile_needs::read(&store)?;
+    assert!(!read.to_string().contains(secret));
+    let secret_row = read["needs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["title"] == "Secret recs")
+        .unwrap();
+    assert_eq!(secret_row["recommendations"].as_array().unwrap().len(), 2);
+    Ok(())
+}

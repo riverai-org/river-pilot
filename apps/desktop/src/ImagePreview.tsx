@@ -176,9 +176,17 @@ export function ImagePreview({
     throw new Error(`Unsupported image source: ${src}`);
   }, [src, cwd, host, files]);
   const image = usePeerRead(host, load);
+  // An image the window still holds shows while it is read again, and while its host is away.
+  const held =
+    image.value === undefined && image.error !== 'failed' && path !== undefined
+      ? files.heldImage?.(path, cwd ?? '', host)
+      : undefined;
+  const read = image.value ?? held;
   // An image already in hand shows in the first frame, not after a read.
-  const url = imageUrl(src) ?? image.value?.url;
-  const error = image.error ?? (url !== undefined && broken === url ? 'failed' : undefined);
+  const url = imageUrl(src) ?? read?.url;
+  const error =
+    (held ? undefined : image.error) ??
+    (url !== undefined && broken === url ? 'failed' : undefined);
   // An image written into the text is its own source: too long to keep as a key.
   const sizeKey = /^data:/i.test(src) ? undefined : `${host ?? ''}\n${cwd ?? ''}\n${src}`;
   const natural =
@@ -187,7 +195,7 @@ export function ImagePreview({
   // leaves no band beneath it.
   const sized = error ? undefined : natural;
   // The file the image was read from, on this machine; a peer's path names a file elsewhere.
-  const localPath = files.local && host === null ? image.value?.path : undefined;
+  const localPath = files.local && host === null ? read?.path : undefined;
   const saveName = file || alt || 'image';
   const copy = (anchor: HTMLElement | null) => url && copyShownImage(url, anchor);
   const save = (anchor: HTMLElement | null) => url && saveShownImage(url, saveName, anchor);

@@ -2,7 +2,7 @@ import { useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { fileArgs } from './hosts';
 import type { FileMatch } from './fileSearch';
-import { setWorkspaceFilesForTest } from './workspaceFiles';
+import { cachedWorkspaceFiles, ensureWorkspaceFiles } from './workspaceFiles';
 
 /** How long typing must pause before an absolute path is looked up on its host. */
 const PATH_CHECK_MS = 120;
@@ -16,12 +16,18 @@ export interface FileMatches {
   error: string;
 }
 
-/** What one workspace's listing and search produced; it holds only while that workspace is asked for. */
+/** What one workspace's listing produced; it holds only while that workspace is asked for. */
 interface Found {
   workspace: string;
   paths?: string[];
-  matches?: FileMatches['matches'];
   error: string;
+}
+
+/** What the worker answered, and the listing it searched: it holds only while that listing does. */
+interface Searched {
+  paths: string[];
+  matches?: FileMatches['matches'];
+  error?: string;
 }
 
 /** Whether the absolute `path` a query names is a file on the workspace's host. */
@@ -47,14 +53,19 @@ export function useFileMatches(
   const workspace = cwd ? `${host ?? ''}\0${cwd}` : '';
   const [found, setFound] = useState<Found>({ workspace: '', error: '' });
   const current = found.workspace === workspace && workspace !== '' ? found : undefined;
-  const paths = current?.paths;
+  // The files last listed show at once while their host is asked whether they changed.
+  const paths = current?.paths ?? (cwd ? cachedWorkspaceFiles(cwd, host) : undefined);
+  const [searched, setSearched] = useState<Searched>();
+  const answered = searched?.paths === paths ? searched : undefined;
   const worker = useRef<Worker>(null);
-  const receiveMatches = useEffectEvent((result: { query: string; results: FileMatch[] }) => {
-    if (result.query !== query) return;
-    setFound((held) => (held.workspace === workspace ? { ...held, matches: result } : held));
-  });
-  const failSearch = useEffectEvent((message: string) =>
-    setFound((held) => (held.workspace === workspace ? { ...held, error: message } : held)),
+  const receiveMatches = useEffectEvent(
+    (listing: string[], result: { query: string; results: FileMatch[] }) => {
+      if (result.query !== query) return;
+      setSearched({ paths: listing, matches: result });
+    },
+  );
+  const failSearch = useEffectEvent((listing: string[], message: string) =>
+    setSearched({ paths: listing, error: message }),
   );
   // One worker per listing: a new workspace, or none, ends the previous one.
   useEffect(() => {
@@ -63,8 +74,8 @@ export function useFileMatches(
       type: 'module',
     });
     worker.current = search;
-    search.onmessage = ({ data }) => receiveMatches(data);
-    search.onerror = (event) => failSearch(`File search failed: ${event.message}`);
+    search.onmessage = ({ data }) => receiveMatches(paths, data);
+    search.onerror = (event) => failSearch(paths, `File search failed: ${event.message}`);
     search.postMessage({ paths });
     return () => {
       search.terminate();
@@ -78,14 +89,10 @@ export function useFileMatches(
     if (!cwd) return;
     let active = true;
     const asked = `${host ?? ''}\0${cwd}`;
-    void invoke<string[]>('list_workspace_files', fileArgs(cwd, host === null ? null : { host }))
-      .then((listed) => {
-        if (Array.isArray(listed)) setWorkspaceFilesForTest(cwd, host, listed);
-        if (active) setFound({ workspace: asked, paths: listed, error: '' });
-      })
-      .catch((error) => {
-        if (active) setFound({ workspace: asked, error: String(error) });
-      });
+    void ensureWorkspaceFiles(cwd, host, true).then(({ paths, error }) => {
+      if (active)
+        setFound({ workspace: asked, paths: error ? undefined : paths, error: error ?? '' });
+    });
     return () => {
       active = false;
     };
@@ -114,7 +121,7 @@ export function useFileMatches(
       window.clearTimeout(timer);
     };
   }, [cwd, host, absolute]);
-  const listed = current?.matches;
+  const listed = answered?.matches;
   const exact = checked?.workspace === workspace && checked.path === absolute ? checked : undefined;
   // An absolute query is answered once its path is looked up and the
   // worker, if it has files to search, has answered too.
@@ -129,5 +136,5 @@ export function useFileMatches(
         : searched,
     };
   }, [absolute, exact, paths, listed, query]);
-  return { paths, matches, error: current?.error ?? '' };
+  return { paths, matches, error: current?.error || answered?.error || '' };
 }

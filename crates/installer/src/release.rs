@@ -2999,4 +2999,79 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn compare_commits_retries_with_token_on_429_and_never_leaks_token_on_error() {
+        const TOKEN: &str = "ghp_compare_test";
+        let github = MockServer::start(|_, _| MockReply::status(404, "unused"));
+        let api = MockServer::start(|path, auth| {
+            let base = path.split('?').next().unwrap_or(path);
+            match base {
+                "/repos/riverai-org/river-pilot/compare/11111111...22222222" => {
+                    if auth == Some(format!("Bearer {TOKEN}").as_str()) {
+                        MockReply::ok(r#"{"status":"ahead"}"#)
+                    } else {
+                        MockReply::status(429, r#"{"message":"rate limit exceeded"}"#)
+                    }
+                }
+                "/repos/riverai-org/river-pilot/compare/33333333...44444444" => {
+                    if auth.is_some() {
+                        MockReply::status(
+                            422,
+                            format!(r#"{{"message":"rejected Bearer {TOKEN} and {TOKEN}"}}"#),
+                        )
+                    } else {
+                        MockReply::status(403, r#"{"message":"API rate limit exceeded"}"#)
+                            .with_header("x-ratelimit-remaining", "0")
+                    }
+                }
+                _ => MockReply::status(404, "not found"),
+            }
+        });
+
+        let transport = test_transport(&github, &api, Some(TOKEN), None);
+        assert_eq!(
+            compare_commits_with(&transport, REPOSITORY, "11111111", "22222222").unwrap(),
+            "ahead"
+        );
+        let calls = api.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1, None);
+        assert_eq!(calls[1].1.as_deref(), Some("Bearer ghp_compare_test"));
+
+        let err = compare_commits_with(&transport, REPOSITORY, "33333333", "44444444").unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            !message.contains(TOKEN),
+            "token must never leak into compare error: {message}"
+        );
+        assert!(message.contains("[redacted]"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_commits_falls_back_to_gh_cli_when_rate_limited() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_gh = dir.path().join("gh");
+        fs_err::write(
+            &fake_gh,
+            "#!/bin/sh\n[ -z \"${GH_TOKEN:-}\" ] && [ -z \"${GITHUB_TOKEN:-}\" ] || exit 9\nprintf 'ahead\\n'\n",
+        )
+        .unwrap();
+        fs_err::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let github = MockServer::start(|_, _| MockReply::status(404, "unused"));
+        let api = MockServer::start(|_, _| {
+            MockReply::status(403, r#"{"message":"API rate limit exceeded"}"#)
+                .with_header("x-ratelimit-remaining", "0")
+        });
+
+        let transport = test_transport(&github, &api, None, Some(fake_gh));
+        assert_eq!(
+            compare_commits_with(&transport, REPOSITORY, "11111111", "22222222").unwrap(),
+            "ahead"
+        );
+    }
 }

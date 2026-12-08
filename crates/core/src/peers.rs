@@ -226,6 +226,17 @@ pub struct Peer {
     tail_dirty: std::sync::atomic::AtomicBool,
     /// A task runs the passes notices ask for (`refresh`).
     tail_running: std::sync::atomic::AtomicBool,
+    /// Monotonic counter bumped on every selection change or control reconnect,
+    /// so a `confirm_selection` barrier only confirms the latest selection.
+    selection_seq: std::sync::atomic::AtomicU64,
+    /// The `(selection_seq, thread_id)` once the owner has answered a
+    /// Control-lane ping after `ControlMsg::Focus`, guaranteeing `Clients::shows`
+    /// forwards live items for `thread_id`.
+    confirmed_selection: Mutex<Option<(u64, String)>>,
+    /// The capabilities this daemon sent in its hello to the peer at
+    /// connection time, so the flag capability digest matches what the
+    /// owner evaluates `CallPolicy.peer_supported_flags` from.
+    pub(crate) sent_capabilities: Mutex<Vec<String>>,
 }
 
 /// Events held for a catch-up to apply after it. A streaming item carries
@@ -465,6 +476,9 @@ impl Peer {
             listed: Mutex::new(tokio::time::Instant::now()),
             tail_dirty: std::sync::atomic::AtomicBool::new(false),
             tail_running: std::sync::atomic::AtomicBool::new(false),
+            selection_seq: std::sync::atomic::AtomicU64::new(0),
+            confirmed_selection: Mutex::new(None),
+            sent_capabilities: Mutex::new(dial_capabilities()),
         }
     }
 
@@ -488,6 +502,49 @@ impl Peer {
 
     pub(crate) fn clear_deferred(&self, thread_id: &str) {
         self.deferred_cursors.lock().remove(thread_id);
+    }
+
+    /// Starts a new selection epoch and clears any prior `Focus` confirmation.
+    pub(crate) fn begin_selection(&self) -> u64 {
+        let mut confirmed = self.confirmed_selection.lock();
+        *confirmed = None;
+        self.selection_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    /// Marks `thread_id` confirmed for `seq` if no newer selection superseded it.
+    pub(crate) fn mark_selection_confirmed(&self, thread_id: &str, seq: u64) -> bool {
+        let mut confirmed = self.confirmed_selection.lock();
+        if self
+            .selection_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+            != seq
+        {
+            return false;
+        }
+        *confirmed = Some((seq, thread_id.to_owned()));
+        true
+    }
+
+    /// Whether `refresh()` is idle (no log-tail pass in flight and no pending
+    /// `PEER_HEAD` notice waiting to run).
+    #[cfg(test)]
+    pub(crate) fn tail_idle(&self) -> bool {
+        !self.tail_running.load(std::sync::atomic::Ordering::Acquire)
+            && !self.tail_dirty.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether the owner has confirmed `ControlMsg::Focus` for `thread_id`
+    /// in the current selection epoch.
+    pub(crate) fn selection_confirmed(&self, thread_id: &str) -> bool {
+        let confirmed = self.confirmed_selection.lock();
+        let current = self
+            .selection_seq
+            .load(std::sync::atomic::Ordering::Acquire);
+        confirmed
+            .as_ref()
+            .is_some_and(|(seq, id)| *seq == current && id == thread_id)
     }
 
     /// Replaces the deferred set from a snapshot while preserving any earlier
@@ -811,11 +868,9 @@ impl Peers {
         {
             return Ok(false);
         }
-        self.register(Arc::new(Peer::new(
-            host.to_owned(),
-            name.to_owned(),
-            client.clone(),
-        )))?;
+        let peer = Peer::new(host.to_owned(), name.to_owned(), client.clone());
+        *peer.sent_capabilities.lock() = client.side_capabilities();
+        self.register(Arc::new(peer))?;
         Ok(true)
     }
 
@@ -1495,24 +1550,33 @@ fn transport(core: &Core, host: &crate::config::Host, remote: &str) -> link::Tra
 /// shown, every other dialed host that none of its threads is.
 pub fn selection_changed(core: &Core, thread: Option<&str>) {
     let owner = thread.and_then(|id| core.state.store.lock().replicas.lock().get(id).cloned());
-    // A tailing owner sent none of the thread's items while it was not
-    // shown: its next read brings them, even before a notice says so.
-    if let (Some(id), Some(owner)) = (thread, owner.as_deref())
-        && let Some(peer) = core.state.peers.get(owner)
-        && tails(core, &peer)
-        && let Err(error) = defer_items(core, &peer, &[id.to_owned()])
-    {
-        debug!(thread = %id, error = %format!("{error:#}"), "deferring a shown thread's items");
-    }
+    let mut selected_peer: Option<(Arc<Peer>, u64)> = None;
     for peer in core.state.peers.all() {
+        let target = thread
+            .filter(|_| owner.as_deref() == Some(peer.host.as_str()))
+            .map(str::to_owned);
+        let seq = peer.begin_selection();
+        if target.is_some() {
+            selected_peer = Some((peer.clone(), seq));
+        }
         let Some(client) = core.state.peers.client(&peer.name) else {
             continue;
         };
-        client.select(
-            thread
-                .filter(|_| owner.as_deref() == Some(peer.host.as_str()))
-                .map(str::to_owned),
-        );
+        client.select(target);
+    }
+    // A tailing owner sent none of the thread's items while it was not
+    // shown: immediately defer `id` atomically so any immediate
+    // `transcript_page` read (including from an older desktop without
+    // `river-pilot-transcript-stale`) catches up even before `PEER_HEAD`
+    // arrives, and issue a Control-lane ping barrier to close any
+    // `ControlMsg::Focus` RTT gap.
+    if let (Some(id), Some((peer, seq))) = (thread, selected_peer)
+        && tails(core, &peer)
+    {
+        if let Err(error) = defer_items(core, &peer, &[id.to_owned()]) {
+            debug!(thread = %id, error = %format!("{error:#}"), "deferring a shown thread's items");
+        }
+        confirm_selection(core, &peer, id.to_owned(), seq);
     }
 }
 
@@ -1534,6 +1598,103 @@ fn show_selection(core: &Core, host: &str, client: &Link) {
         client.select(selected.clone().filter(|_| owner.as_deref() == Some(host)));
         sent = Some(selected);
     }
+}
+
+/// Confirms that the owner processed `ControlMsg::Focus` for `thread_id` by
+/// issuing a Control-lane `Ping` behind it. Once answered, any items emitted
+/// while `Clients::shows` was not yet set on the owner are caught up on the
+/// next incremental `transcript_page` read.
+fn confirm_selection(core: &Core, peer: &Arc<Peer>, thread_id: String, seq: u64) {
+    if !peer.session.connected() {
+        return;
+    }
+    let core = core.clone();
+    let peer = peer.clone();
+    core.runtime().clone().spawn(async move {
+        let sent_at = chrono::Utc::now().to_rfc3339();
+        if let Err(error) = peer.call(Request::Ping { sent_at }).await {
+            debug!(
+                host = %peer.host,
+                thread = %thread_id,
+                error = %format!("{error:#}"),
+                "confirming a peer thread selection"
+            );
+            return;
+        }
+        let still_selected = core.state.view.lock().selected.as_deref() == Some(thread_id.as_str());
+        if !listed(&core, &peer)
+            || !still_selected
+            || peer
+                .selection_seq
+                .load(std::sync::atomic::Ordering::Acquire)
+                != seq
+        {
+            return;
+        }
+        // Hold `peer.syncing` while deferring `thread_id` and marking the
+        // selection confirmed so any in-flight pre-Focus `complete_before_read`
+        // finishes first and cannot clear our post-Focus deferral.
+        let syncing = peer.syncing.lock().await;
+        let still_selected = core.state.view.lock().selected.as_deref() == Some(thread_id.as_str());
+        if !listed(&core, &peer)
+            || !still_selected
+            || peer
+                .selection_seq
+                .load(std::sync::atomic::Ordering::Acquire)
+                != seq
+        {
+            return;
+        }
+        if !peer.synced() {
+            peer.mark_selection_confirmed(&thread_id, seq);
+            return;
+        }
+        let deferred = {
+            let core = core.clone();
+            let peer = peer.clone();
+            let id = thread_id.clone();
+            tokio::task::spawn_blocking(move || {
+                // If selection_changed's deferral is still pending (no pre-Focus
+                // read completed yet), keep its cursor intact; otherwise a read
+                // raced before Focus took effect, so defer incrementally again.
+                let already_deferred = {
+                    let store = core.state.store.lock();
+                    !store.replica_complete(&id)? || peer.is_deferred(&id)
+                };
+                if already_deferred {
+                    Ok(())
+                } else {
+                    defer_items(&core, &peer, &[id])
+                }
+            })
+            .await
+        };
+        let confirmed = match deferred {
+            Ok(Ok(())) => peer.mark_selection_confirmed(&thread_id, seq),
+            Ok(Err(error)) => {
+                debug!(
+                    host = %peer.host,
+                    thread = %thread_id,
+                    error = %format!("{error:#}"),
+                    "deferring a peer thread after selection confirmed"
+                );
+                false
+            }
+            Err(error) => {
+                debug!(
+                    host = %peer.host,
+                    thread = %thread_id,
+                    error = %format!("{error:#}"),
+                    "joining post-selection deferral"
+                );
+                false
+            }
+        };
+        drop(syncing);
+        if confirmed {
+            emit_transcript_stale(&core, &peer.host, &[thread_id]);
+        }
+    });
 }
 
 /// The window attached here gained or lost focus: every host this daemon
@@ -2625,6 +2786,7 @@ impl Sink {
             if !connected {
                 self.control_up
                     .store(false, std::sync::atomic::Ordering::Relaxed);
+                peer.begin_selection();
             }
             if data_down {
                 peer.synced
@@ -3246,7 +3408,24 @@ pub fn serving(core: &Core, host: &str, session: &Arc<dyn Session>) -> Option<Ar
 /// replaced cannot drop that session's backoff.
 pub fn control_opened(core: &Core, peer: Arc<Peer>, data_open: bool) {
     peer.retry.lock().reset();
+    let seq = peer.begin_selection();
     crate::next_message::sync_prefetch_to_peer(core, Arc::clone(&peer));
+    // Drop `view` before taking `store`: `badge::apply_viewing` locks `store` then `view`.
+    let selected = core.state.view.lock().selected.clone();
+    if tails(core, &peer)
+        && let Some(id) = selected
+        && core
+            .state
+            .store
+            .lock()
+            .replicas
+            .lock()
+            .get(&id)
+            .map(String::as_str)
+            == Some(peer.host.as_str())
+    {
+        confirm_selection(core, &peer, id, seq);
+    }
     if data_open && !peer.synced() {
         start_sync(core, peer);
     }
@@ -3389,6 +3568,7 @@ async fn apply_snapshot(
     snapshot: Value,
     started: std::time::Instant,
     pre_existing: Option<HashSet<String>>,
+    flags_digest: &str,
 ) -> Result<(Value, Vec<(String, replica::CatchUp)>)> {
     info!(
         %host,
@@ -3400,9 +3580,16 @@ async fn apply_snapshot(
     let applying = std::time::Instant::now();
     let (catch_up, snapshot) = {
         let (core, host) = (core.clone(), host.to_owned());
+        let flags = flags_digest.to_owned();
         tokio::task::spawn_blocking(move || {
-            replica::apply_snapshot_known(&core, &host, &snapshot, pre_existing.as_ref())
-                .map(|catch_up| (catch_up, snapshot))
+            replica::apply_snapshot_known(
+                &core,
+                &host,
+                &snapshot,
+                pre_existing.as_ref(),
+                Some(&flags),
+            )
+            .map(|catch_up| (catch_up, snapshot))
         })
         .await
         .context("joining the snapshot apply")??
@@ -3535,14 +3722,16 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
         !listed(core, peer)
             || peer.generation.load(std::sync::atomic::Ordering::Relaxed) != generation
     };
+    let flags_digest = flag_capability_digest(peer);
     let (cursor, refresh) = {
         let store = core.state.store.lock();
         (store.peer_cursor(host)?, store.unconfirmed(host)?)
     };
     let since = match cursor {
-        Some((generation, after))
+        Some((generation, after, stored_flags))
             if peer.runs(link::SNAPSHOT_SINCE)
-                && refresh.len() <= crate::session::SINCE_REFRESH =>
+                && refresh.len() <= crate::session::SINCE_REFRESH
+                && stored_flags.as_deref() == Some(&flags_digest) =>
         {
             let reply = peer
                 .call(Request::SnapshotSince {
@@ -3553,10 +3742,17 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
                 .await?;
             (reply["rebase"] != true).then_some(reply)
         }
+        Some((_, _, stored_flags)) if stored_flags.as_deref() != Some(&flags_digest) => {
+            info!(
+                %host,
+                "peer flag capabilities changed since snapshot cursor; taking a full snapshot"
+            );
+            None
+        }
         _ => None,
     };
     let mut applied = match since {
-        Some(reply) => Some(apply_snapshot(core, host, reply, started, None).await?),
+        Some(reply) => Some(apply_snapshot(core, host, reply, started, None, &flags_digest).await?),
         None => None,
     };
     if applied.is_some() && core.state.store.lock().peer_cursor(host)?.is_none() {
@@ -3577,7 +3773,15 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
                 .map(|thread| thread.id)
                 .collect();
             let snapshot = peer.call(Request::Snapshot).await?;
-            apply_snapshot(core, host, snapshot, started, Some(pre_existing)).await?
+            apply_snapshot(
+                core,
+                host,
+                snapshot,
+                started,
+                Some(pre_existing),
+                &flags_digest,
+            )
+            .await?
         }
     };
     if superseded() {
@@ -3889,6 +4093,24 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
 /// `sync::Announcer` reads them.
 pub const PEER_HEAD: &str = "river-pilot-peer-head";
 
+/// The event a hub sends attached windows when `PEER_TAIL` defers one or
+/// more replicated threads' transcripts to their next incremental read:
+/// `{"host": "<owner>", "threads": ["<threadId>", ...]}`.
+pub const TRANSCRIPT_STALE: &str = "river-pilot-transcript-stale";
+
+fn emit_transcript_stale(core: &Core, host: &str, threads: &[String]) {
+    if threads.is_empty() {
+        return;
+    }
+    if let Err(error) = core.emit_from(
+        host,
+        TRANSCRIPT_STALE,
+        json!({"host": host, "threads": threads}),
+    ) {
+        warn!(%host, error = %format!("{error:#}"), "emitting stale transcript notice");
+    }
+}
+
 /// The bytes a hub asks for in one reply of `sync::replica`.
 const TAIL_PAGE: usize = 60 * 1024;
 /// The most calls one pass makes before it stops; the next notice goes on.
@@ -3951,6 +4173,26 @@ fn refresh(core: &Core, peer: &Arc<Peer>) {
                         };
                         if let Err(error) = released {
                             warn!(host = %peer.host, error = %format!("{error:#}"), "applying the events a log pass held");
+                        }
+                        // Release `peer.syncing` before notifying windows so an
+                        // immediate `transcript_page` read does not contend on it.
+                        drop(_one_at_a_time);
+                        if tailed.booted {
+                            if let Err(error) =
+                                core.emit_from(&peer.host, crate::session::RESYNC, Value::Null)
+                            {
+                                warn!(host = %peer.host, error = %format!("{error:#}"), "emitting resync after peer log boot");
+                            }
+                            if let Err(error) = core.emit_from(
+                                &peer.host,
+                                "river-pilot-peer-synced",
+                                json!({"host": &peer.host}),
+                            ) {
+                                warn!(host = %peer.host, error = %format!("{error:#}"), "emitting peer-synced after peer log boot");
+                            }
+                        } else if !tailed.stale_threads.is_empty() {
+                            let stale: Vec<String> = tailed.stale_threads.into_iter().collect();
+                            emit_transcript_stale(&core, &peer.host, &stale);
                         }
                         crate::peer_rows::pull(&core, &peer);
                     }
@@ -4030,6 +4272,10 @@ pub(crate) struct Tailed {
     /// Threads whose rows were written, and whose items were deferred.
     pub(crate) threads: usize,
     pub(crate) deferred: usize,
+    /// Deferred threads whose cached transcripts attached windows should
+    /// refresh (unselected warm threads, split-view panes, unconfirmed
+    /// selections, or settled turns).
+    pub(crate) stale_threads: std::collections::BTreeSet<String>,
     /// Whether the pass took every thread from the start.
     pub(crate) booted: bool,
     /// The peer's `emitSeq` before its last read: every event it sent up
@@ -4046,10 +4292,30 @@ pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Resu
     let host = peer.host.clone();
     let mut tailed = Tailed::default();
     let mut full = full;
+    let flags_digest = flag_capability_digest(peer);
     loop {
         let (cursor, unconfirmed) = {
             let store = core.state.store.lock();
             (store.peer_cursor(&host)?, store.unconfirmed(&host)?)
+        };
+        // A cursor recorded under a narrower flag-capability negotiation
+        // is stale: threads the owner withheld under the old negotiation
+        // have log entries before the cursor. Force a boot.
+        let cursor = match cursor {
+            Some((_, _, stored_flags)) if stored_flags.as_deref() != Some(&flags_digest) => {
+                info!(
+                    %host,
+                    "peer flag capabilities changed; discarding cursor and booting"
+                );
+                core.state
+                    .store
+                    .lock()
+                    .conn
+                    .execute("DELETE FROM peer_cursors WHERE host=?1", [&host])?;
+                None
+            }
+            Some((generation, seq, _)) => Some((generation, seq)),
+            None => None,
         };
         // Copies something other than the owner's log wrote (an event, a
         // build before this one) are read again at link-up: by id, or, when
@@ -4060,10 +4326,11 @@ pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Resu
             (true, true) => (None, Vec::new()),
         };
         let Some((generation, after)) = cursor else {
-            boot(core, peer, &mut tailed).await?;
+            boot(core, peer, &mut tailed, &flags_digest).await?;
             full = false;
             continue;
         };
+        let mut extra_ids: Vec<String> = Vec::new();
         let reply = tail_call(
             peer,
             &mut tailed,
@@ -4074,6 +4341,7 @@ pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Resu
                 "full": full,
                 "refresh": refresh,
                 "limitBytes": TAIL_PAGE,
+                "pagedExtra": true,
             }),
         )
         .await?;
@@ -4087,7 +4355,7 @@ pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Resu
             continue;
         }
         full = false;
-        let through = reply["through"]
+        let mut through = reply["through"]
             .as_i64()
             .context("a replica reply names no cursor")?;
         let generation = reply["generation"]
@@ -4095,8 +4363,61 @@ pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Resu
             .context("a replica reply names no generation")?
             .to_owned();
         apply_tail(core, &host, reply.clone(), &mut tailed).await?;
-        save_cursor(core, &host, &generation, through)?;
-        if reply["more"] != true {
+        if let Some(remaining) = reply["extraRemaining"].as_array() {
+            extra_ids = remaining
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        let mut rebased_in_extra = false;
+        let mut cont_has_more = false;
+        while !extra_ids.is_empty() {
+            let cont = tail_call(
+                peer,
+                &mut tailed,
+                json!({
+                    "replica": true,
+                    "generation": &generation,
+                    "after": through,
+                    "refresh": &extra_ids,
+                    "limitBytes": TAIL_PAGE,
+                    "pagedExtra": true,
+                }),
+            )
+            .await?;
+            if cont["rebase"] == true {
+                rebased_in_extra = true;
+                break;
+            }
+            if let Some(cont_through) = cont["through"].as_i64() {
+                through = cont_through;
+            }
+            if cont["more"] == true {
+                cont_has_more = true;
+            }
+            apply_tail(core, &host, cont.clone(), &mut tailed).await?;
+            extra_ids = cont["extraRemaining"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        if rebased_in_extra {
+            info!(%host, "rebase during extra pagination; discarding cursor and booting");
+            core.state
+                .store
+                .lock()
+                .conn
+                .execute("DELETE FROM peer_cursors WHERE host=?1", [&host])?;
+            continue;
+        }
+        save_cursor(core, &host, &generation, through, &flags_digest)?;
+        if reply["more"] != true && !cont_has_more {
             return Ok(tailed);
         }
     }
@@ -4124,11 +4445,23 @@ async fn tail_call(peer: &Peer, tailed: &mut Tailed, args: Value) -> Result<Valu
     Ok(reply)
 }
 
-fn save_cursor(core: &Core, host: &str, generation: &str, through: i64) -> Result<()> {
+pub(crate) fn flag_capability_digest(peer: &Peer) -> String {
+    let peer_caps = peer.capabilities();
+    let peer_flags = crate::link::supported_flags(&peer_caps);
+    let own_caps = peer.sent_capabilities.lock().clone();
+    let own_flags = crate::link::supported_flags(&own_caps);
+    let mut parts: Vec<&str> = peer_flags.iter().map(String::as_str).collect();
+    parts.sort();
+    let mut own_parts: Vec<&str> = own_flags.iter().map(String::as_str).collect();
+    own_parts.sort();
+    format!("peer={};hub={}", parts.join(","), own_parts.join(","))
+}
+
+fn save_cursor(core: &Core, host: &str, generation: &str, through: i64, flags: &str) -> Result<()> {
     core.state.store.lock().conn.execute(
-        "INSERT INTO peer_cursors(host,generation,seq) VALUES(?1,?2,?3)
-            ON CONFLICT(host) DO UPDATE SET generation=excluded.generation, seq=excluded.seq",
-        rusqlite::params![host, generation, through],
+        "INSERT INTO peer_cursors(host,generation,seq,flags) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(host) DO UPDATE SET generation=excluded.generation, seq=excluded.seq, flags=excluded.flags",
+        rusqlite::params![host, generation, through, flags],
     )?;
     Ok(())
 }
@@ -4136,7 +4469,12 @@ fn save_cursor(core: &Core, host: &str, generation: &str, through: i64) -> Resul
 /// Takes every thread of `peer` again, page by page, then drops the copies
 /// held from before that the pages no longer list, and keeps the log head
 /// the first page was read at as the cursor.
-async fn boot(core: &Core, peer: &Arc<Peer>, tailed: &mut Tailed) -> Result<()> {
+async fn boot(
+    core: &Core,
+    peer: &Arc<Peer>,
+    tailed: &mut Tailed,
+    flags_digest: &str,
+) -> Result<()> {
     let host = peer.host.clone();
     tailed.booted = true;
     let before: HashSet<String> = core
@@ -4203,7 +4541,7 @@ async fn boot(core: &Core, peer: &Arc<Peer>, tailed: &mut Tailed) -> Result<()> 
         )?;
     }
     let through = through.context("a boot page names no log head")?;
-    save_cursor(core, &host, &generation, through)
+    save_cursor(core, &host, &generation, through, flags_digest)
 }
 
 /// Writes one `sync::replica` reply into this daemon's copies of `host`'s
@@ -4211,16 +4549,23 @@ async fn boot(core: &Core, peer: &Arc<Peer>, tailed: &mut Tailed) -> Result<()> 
 /// write is shown to the windows as a live event is.
 async fn apply_tail(core: &Core, host: &str, reply: Value, tailed: &mut Tailed) -> Result<()> {
     let (core, host) = (core.clone(), host.to_owned());
-    let (threads, deferred) =
+    let (threads, deferred, stale_threads) =
         tokio::task::spawn_blocking(move || apply_tail_blocking(&core, &host, &reply))
             .await
             .context("joining a peer log apply")??;
     tailed.threads += threads;
     tailed.deferred += deferred;
+    if !tailed.booted {
+        tailed.stale_threads.extend(stale_threads);
+    }
     Ok(())
 }
 
-fn apply_tail_blocking(core: &Core, host: &str, reply: &Value) -> Result<(usize, usize)> {
+fn apply_tail_blocking(
+    core: &Core,
+    host: &str,
+    reply: &Value,
+) -> Result<(usize, usize, Vec<String>)> {
     let entries: &[Value] = reply["entries"].as_array().map_or(&[], Vec::as_slice);
     let of = |table: &'static str| {
         entries
@@ -4394,7 +4739,7 @@ fn apply_tail_blocking(core: &Core, host: &str, reply: &Value) -> Result<(usize,
             )
         })?;
     }
-    let deferred = defer_open(core, host, items)?;
+    let (deferred, stale_threads) = defer_open(core, host, items)?;
     // The owner's own rows: a catch-up from a build before this one need
     // not ask for them again.
     core.state.store.lock().conn.execute(
@@ -4490,32 +4835,39 @@ fn apply_tail_blocking(core: &Core, host: &str, reply: &Value) -> Result<(usize,
             .collect();
         receive(core, host, "river-pilot-repo-urls", &Value::Object(repos))?;
     }
-    Ok((written.len(), deferred))
+    Ok((written.len(), deferred, stale_threads))
 }
 
 /// For each thread a reply carries the open items of: its copy's open items
 /// become the owner's (`open`). When its items changed, or the copy held
 /// open items the owner has settled, the rest waits for the thread's next
-/// read, which catches up from where its copy was complete.
-fn defer_open(core: &Core, host: &str, items: Vec<(String, Vec<Value>, bool)>) -> Result<usize> {
+/// read, which catches up from where its copy was complete. Returns the count
+/// of deferred threads and the ids whose cached transcripts windows should
+/// invalidate.
+fn defer_open(
+    core: &Core,
+    host: &str,
+    items: Vec<(String, Vec<Value>, bool)>,
+) -> Result<(usize, Vec<String>)> {
     if items.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let Some(peer) = core.state.peers.get(host) else {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     };
     let mut deferred = Vec::new();
     let mut discarded = Vec::new();
+    let mut notify = Vec::new();
     let selected = core.state.view.lock().selected.clone();
-    {
+    let count = {
         let store = core.state.store.lock();
         for (id, open, changed) in items {
-            if !store
+            let Some(thread) = store
                 .find_thread(&id)?
-                .is_some_and(|thread| thread.host == host && !thread.deleted)
-            {
+                .filter(|thread| thread.host == host && !thread.deleted)
+            else {
                 continue;
-            }
+            };
             let keep: Vec<&str> = open.iter().filter_map(|item| item["id"].as_str()).collect();
             let stale: Vec<String> = crate::store::rows(
                 &store.conn,
@@ -4529,21 +4881,43 @@ fn defer_open(core: &Core, host: &str, items: Vec<(String, Vec<Value>, bool)>) -
             .into_iter()
             .filter_map(|id| id.as_str().map(str::to_owned))
             .collect();
+            let is_selected = selected.as_deref() == Some(id.as_str());
+            let settled = !thread.active_turn
+                || !matches!(
+                    thread.status,
+                    crate::model::Status::Running | crate::model::Status::Delegating
+                );
             if !changed && stale.is_empty() {
+                // If an earlier mid-turn pass deferred this thread without
+                // notifying (while streaming on screen) and this pass settled
+                // it, notify windows now so any missed final items are read.
+                if settled && (!store.replica_complete(&id)? || peer.is_deferred(&id)) {
+                    notify.push(id);
+                }
                 continue;
             }
             // Read before the stale open items go, so the read refreshes them.
             let catch_up = store.replica_catch_up(&id)?;
             store.replica_clear_complete(&id)?;
-            // The shown thread's own events keep its open items current.
-            if !stale.is_empty() && selected.as_deref() != Some(id.as_str()) {
+            // The shown thread's own live events keep its open items current
+            // while `peer.held` buffers them across `tail_pass`, so only
+            // unselected, unconfirmed, or settled threads need a reread here.
+            if !stale.is_empty() && !is_selected {
                 discarded.push((id.clone(), stale));
+            }
+            if !is_selected || !peer.selection_confirmed(&id) || settled {
+                notify.push(id.clone());
             }
             deferred.push((id, catch_up));
         }
-    }
-    let count = deferred.len();
-    peer.defer(deferred);
+        // Keep `replica_clear_complete` and `peer.defer` atomic under
+        // `store.lock()`, matching `replica::complete_before_read_inner`
+        // (`replica_mark_complete` + `clear_deferred`) so concurrent reads
+        // cannot drop an incremental cursor.
+        let count = deferred.len();
+        peer.defer(deferred);
+        count
+    };
     // Settled on the owner: windows drop them until the read brings them back as they are.
     let payloads: Vec<Value> = discarded
         .into_iter()
@@ -4553,26 +4927,24 @@ fn defer_open(core: &Core, host: &str, items: Vec<(String, Vec<Value>, bool)>) -
     for result in replica::apply_runtime(core, host, payloads) {
         result.with_context(|| format!("dropping {host}'s settled open items"))?;
     }
-    Ok(count)
+    Ok((count, notify))
 }
 
 /// Defers the item catch-ups of `threads`, copies of `peer`'s threads, to
 /// their next read.
 fn defer_items(core: &Core, peer: &Peer, threads: &[String]) -> Result<()> {
     let mut deferred = Vec::new();
-    {
-        let store = core.state.store.lock();
-        for id in threads {
-            if !store
-                .find_thread(id)?
-                .is_some_and(|thread| thread.host == peer.host && !thread.deleted)
-            {
-                continue;
-            }
-            let catch_up = store.replica_catch_up(id)?;
-            store.replica_clear_complete(id)?;
-            deferred.push((id.clone(), catch_up));
+    let store = core.state.store.lock();
+    for id in threads {
+        if !store
+            .find_thread(id)?
+            .is_some_and(|thread| thread.host == peer.host && !thread.deleted)
+        {
+            continue;
         }
+        let catch_up = store.replica_catch_up(id)?;
+        store.replica_clear_complete(id)?;
+        deferred.push((id.clone(), catch_up));
     }
     peer.defer(deferred);
     Ok(())

@@ -91,6 +91,9 @@ beforeEach(() => {
       disconnect() {}
     },
   );
+  if (typeof globalThis.CSS === 'undefined' || typeof globalThis.CSS.escape !== 'function') {
+    vi.stubGlobal('CSS', { escape: (value: string) => value.replace(/["\\]/g, '\\$&') });
+  }
   localStorage.clear();
   container = document.createElement('div');
   document.body.append(container);
@@ -606,5 +609,450 @@ describe('RecordPane tab management', () => {
       );
       expect(finalViewA?.state.doc.toString()).toBe('export const liveEdit = 99;\n');
     });
+  });
+
+  it('renders pinned tabs in a fixed rail outside the scrollable unpinned strip and tracks scrolled separator state', async () => {
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: scrollIntoView,
+    });
+    try {
+      await renderPane({
+        tabs: [
+          { id: 'instructions', kind: 'instructions', pinned: true },
+          { id: 'work', kind: 'work', pinned: true },
+          { id: 'plans', kind: 'plans' },
+          { id: 'briefs', kind: 'briefs' },
+          { id: 'scratchpad', kind: 'scratchpad' },
+        ],
+        active: 'plans',
+        document: '',
+      });
+
+      const header = container.querySelector<HTMLElement>('.workspace-header')!;
+      const tabArea = header.querySelector<HTMLElement>('.workspace-tab-area')!;
+      const tabstrip = tabArea.querySelector<HTMLElement>('.editor-tabstrip[role="tablist"]')!;
+      const pinnedRail = tabstrip.querySelector<HTMLElement>('.editor-tabs-pinned')!;
+      const divider = tabstrip.querySelector<HTMLElement>('.editor-tabs-divider')!;
+      const unpinnedStrip = tabstrip.querySelector<HTMLElement>('.editor-tabs')!;
+      const stripTools = header.querySelector<HTMLElement>('.strip-tools')!;
+
+      expect(pinnedRail).toBeTruthy();
+      expect(divider).toBeTruthy();
+      expect(unpinnedStrip).toBeTruthy();
+      // Pinned tabs live in their own non-scrolling rail outside .editor-tabs.
+      expect(
+        [...pinnedRail.querySelectorAll<HTMLElement>('.editor-tab')].map((el) => el.dataset.tab),
+      ).toEqual(['instructions', 'work']);
+      expect(
+        [...unpinnedStrip.querySelectorAll<HTMLElement>('.editor-tab')].map((el) => el.dataset.tab),
+      ).toEqual(['plans', 'briefs', 'scratchpad']);
+      expect(unpinnedStrip.contains(tabEl('instructions'))).toBe(false);
+      expect(unpinnedStrip.contains(tabEl('work'))).toBe(false);
+      // .strip-tools stays docked as the trailing sibling in .workspace-header after .workspace-tab-area.
+      expect(header.lastElementChild).toBe(stripTools);
+      expect(tabArea.lastElementChild?.classList.contains('view-menu')).toBe(true);
+
+      // Initially not scrolled.
+      expect(tabstrip.dataset.scrolled).toBeUndefined();
+
+      // Scrolling unpinned .editor-tabs to 400 keeps pinned rail fixed at 0 and marks the strip scrolled.
+      await act(async () => {
+        unpinnedStrip.scrollLeft = 400;
+        unpinnedStrip.dispatchEvent(new Event('scroll'));
+      });
+      expect(unpinnedStrip.scrollLeft).toBe(400);
+      expect(pinnedRail.scrollLeft).toBe(0);
+      expect(tabstrip.dataset.scrolled).toBe('true');
+      expect(pinnedRail.contains(tabEl('instructions'))).toBe(true);
+      expect(pinnedRail.contains(tabEl('work'))).toBe(true);
+
+      // Activating another unpinned tab scrolls it into view without displacing pinned tabs.
+      scrollIntoView.mockClear();
+      await act(async () => {
+        tabEl('scratchpad').querySelector<HTMLButtonElement>('[role="tab"]')!.click();
+      });
+      expect(activeTabId()).toBe('scratchpad');
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      expect(scrollIntoView.mock.instances[0]).toBe(tabEl('scratchpad'));
+      expect(pinnedRail.scrollLeft).toBe(0);
+
+      // Scrolling back to 0 clears the scrolled separator state.
+      await act(async () => {
+        unpinnedStrip.scrollLeft = 0;
+        unpinnedStrip.dispatchEvent(new Event('scroll'));
+      });
+      expect(tabstrip.dataset.scrolled).toBeUndefined();
+
+      // Re-scroll, then close all unpinned tabs: divider disappears and scrolled state resets cleanly.
+      await act(async () => {
+        unpinnedStrip.scrollLeft = 400;
+        unpinnedStrip.dispatchEvent(new Event('scroll'));
+      });
+      expect(tabstrip.dataset.scrolled).toBe('true');
+
+      for (const id of ['plans', 'briefs', 'scratchpad']) {
+        await openTabMenu(id);
+        await act(async () => menuButton('Close tab')!.click());
+      }
+      expect(tabIds()).toEqual(['instructions', 'work']);
+      expect(tabstrip.querySelector('.editor-tabs-divider')).toBeNull();
+      expect(unpinnedStrip.scrollLeft).toBe(0);
+      expect(tabstrip.dataset.scrolled).toBeUndefined();
+    } finally {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
+
+  it('traverses pinned and unpinned tabs seamlessly in order with ArrowLeft, ArrowRight, Home, and End', async () => {
+    await renderPane({
+      tabs: [
+        { id: 'instructions', kind: 'instructions', pinned: true },
+        { id: 'work', kind: 'work', pinned: true },
+        { id: 'plans', kind: 'plans' },
+        { id: 'briefs', kind: 'briefs' },
+      ],
+      active: 'instructions',
+      document: '',
+    });
+
+    const tabstrip = container.querySelector<HTMLElement>('.editor-tabstrip[role="tablist"]')!;
+    const tabButton = (id: string) => tabEl(id).querySelector<HTMLButtonElement>('[role="tab"]')!;
+    const press = async (key: string) => {
+      await act(async () => {
+        tabstrip.dispatchEvent(
+          new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+        );
+      });
+    };
+
+    tabButton('instructions').focus();
+    expect(activeTabId()).toBe('instructions');
+
+    // ArrowRight moves across pinned tabs and into the scrollable unpinned strip.
+    await press('ArrowRight');
+    expect(activeTabId()).toBe('work');
+    expect(document.activeElement).toBe(tabButton('work'));
+
+    await press('ArrowRight');
+    expect(activeTabId()).toBe('plans');
+    expect(document.activeElement).toBe(tabButton('plans'));
+
+    // End jumps to the last unpinned tab, and ArrowRight wraps back to the first pinned tab.
+    await press('End');
+    expect(activeTabId()).toBe('briefs');
+    expect(document.activeElement).toBe(tabButton('briefs'));
+
+    await press('ArrowRight');
+    expect(activeTabId()).toBe('instructions');
+    expect(document.activeElement).toBe(tabButton('instructions'));
+
+    // ArrowLeft wraps back to the last unpinned tab, then walks left across the boundary into pinned.
+    await press('ArrowLeft');
+    expect(activeTabId()).toBe('briefs');
+    expect(document.activeElement).toBe(tabButton('briefs'));
+
+    await press('ArrowLeft');
+    expect(activeTabId()).toBe('plans');
+    await press('ArrowLeft');
+    expect(activeTabId()).toBe('work');
+    expect(document.activeElement).toBe(tabButton('work'));
+
+    // Home jumps to the first pinned tab.
+    await press('Home');
+    expect(activeTabId()).toBe('instructions');
+    expect(document.activeElement).toBe(tabButton('instructions'));
+  });
+
+  it('moves tabs cleanly between pinned and unpinned rails and supports pointer reordering in each rail', async () => {
+    await renderPane(
+      {
+        tabs: [
+          { id: 'instructions', kind: 'instructions', pinned: true },
+          { id: 'work', kind: 'work', pinned: true },
+          { id: 'plans', kind: 'plans' },
+          { id: 'briefs', kind: 'briefs' },
+        ],
+        active: 'plans',
+        document: '',
+      },
+      {
+        ...defaultConfig,
+        keybindings: {
+          chords: { select_thread: [], go_to_tab: ['cmd+{n}'] },
+          bindings: { select_thread: [], go_to_tab: ['mod+{n}'] },
+          errors: [],
+        },
+      },
+    );
+
+    const tabstrip = container.querySelector<HTMLElement>('.editor-tabstrip[role="tablist"]')!;
+    const pinnedRail = () => tabstrip.querySelector<HTMLElement>('.editor-tabs-pinned');
+    const unpinnedStrip = () => tabstrip.querySelector<HTMLElement>('.editor-tabs')!;
+
+    // Helper to assign horizontal rects inside a rail (optionally constrained narrower than a tab).
+    const mockRailRects = (
+      rail: HTMLElement,
+      {
+        tabWidth = 100,
+        railWidth,
+        railLeft = 0,
+      }: { tabWidth?: number; railWidth?: number; railLeft?: number } = {},
+    ) => {
+      const items = [...rail.querySelectorAll<HTMLElement>('.editor-tab')];
+      const contentWidth = items.length * tabWidth;
+      Object.defineProperty(rail, 'scrollWidth', {
+        configurable: true,
+        get: () => contentWidth,
+      });
+      Object.defineProperty(rail, 'clientWidth', {
+        configurable: true,
+        get: () => railWidth ?? contentWidth,
+      });
+      vi.spyOn(rail, 'getBoundingClientRect').mockImplementation(
+        () => new DOMRect(railLeft, 0, railWidth ?? contentWidth, 28),
+      );
+      items.forEach((item) => {
+        vi.spyOn(item, 'getBoundingClientRect').mockImplementation(() => {
+          const currentIndex = [...rail.querySelectorAll<HTMLElement>('.editor-tab')].indexOf(item);
+          const match = /translateX\((-?\d+(?:\.\d+)?)px\)/.exec(item.style.transform);
+          const dx = match ? Number(match[1]) : 0;
+          const left = railLeft + currentIndex * tabWidth - rail.scrollLeft + dx;
+          return new DOMRect(left, 0, tabWidth, 28);
+        });
+      });
+    };
+
+    // Drag first pinned tab right past the second pinned tab inside .editor-tabs-pinned.
+    mockRailRects(pinnedRail()!);
+    await act(async () => {
+      tabEl('instructions').dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 20 }),
+      );
+      window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 90 }));
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 90 }));
+    });
+    expect(
+      [...pinnedRail()!.querySelectorAll<HTMLElement>('.editor-tab')].map((el) => el.dataset.tab),
+    ).toEqual(['work', 'instructions']);
+    expect(
+      [...unpinnedStrip().querySelectorAll<HTMLElement>('.editor-tab')].map((el) => el.dataset.tab),
+    ).toEqual(['plans', 'briefs']);
+
+    // Drag first unpinned tab right past the second even when the unpinned rail is narrower than one tab (80px < 160px).
+    mockRailRects(unpinnedStrip(), { tabWidth: 160, railWidth: 80, railLeft: 200 });
+    await act(async () => {
+      tabEl('plans').dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 220 }),
+      );
+      window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 310 }));
+      // Held tab scrolls the overflowing rail to follow the pointer instead of disappearing off-rail.
+      const heldBox = tabEl('plans').getBoundingClientRect();
+      expect(unpinnedStrip().scrollLeft).toBeGreaterThan(0);
+      expect(heldBox.left).toBeLessThanOrEqual(200);
+      expect(heldBox.right).toBeGreaterThanOrEqual(280);
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 310 }));
+    });
+    expect(
+      [...pinnedRail()!.querySelectorAll<HTMLElement>('.editor-tab')].map((el) => el.dataset.tab),
+    ).toEqual(['work', 'instructions']);
+    expect(
+      [...unpinnedStrip().querySelectorAll<HTMLElement>('.editor-tab')].map((el) => el.dataset.tab),
+    ).toEqual(['briefs', 'plans']);
+
+    // Drag the second unpinned tab left past the first while the constrained rail is scrolled (scrollLeft = 160).
+    unpinnedStrip().scrollLeft = 160;
+    await act(async () => {
+      tabEl('plans').dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 220 }),
+      );
+      window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 130 }));
+      expect(unpinnedStrip().scrollLeft).toBeLessThan(160);
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 130 }));
+    });
+    expect(
+      [...unpinnedStrip().querySelectorAll<HTMLElement>('.editor-tab')].map((el) => el.dataset.tab),
+    ).toEqual(['plans', 'briefs']);
+    unpinnedStrip().scrollLeft = 0;
+
+    // On a normal overflowing rail (240px viewport, 100px tabs), dragging past the right edge
+    // auto-scrolls the rail while clamping the held tab inside the visible rail box.
+    mockRailRects(unpinnedStrip(), { tabWidth: 100, railWidth: 150, railLeft: 200 });
+    await act(async () => {
+      tabEl('plans').dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 220 }),
+      );
+      window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 360 }));
+      const heldBox = tabEl('plans').getBoundingClientRect();
+      expect(unpinnedStrip().scrollLeft).toBe(50);
+      expect(heldBox.left).toBeGreaterThanOrEqual(200);
+      expect(heldBox.right).toBeLessThanOrEqual(350);
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 360 }));
+    });
+    expect(
+      [...unpinnedStrip().querySelectorAll<HTMLElement>('.editor-tab')].map((el) => el.dataset.tab),
+    ).toEqual(['briefs', 'plans']);
+    // Reorder back to plans, briefs before Mod+1..4 checks.
+    unpinnedStrip().scrollLeft = 50;
+    await act(async () => {
+      tabEl('plans').dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 270 }),
+      );
+      window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 190 }));
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 190 }));
+    });
+    unpinnedStrip().scrollLeft = 0;
+
+    // Mod+1..4 selects pinned tabs first, then unpinned tabs in visual order.
+    for (const [digit, expected] of [
+      ['1', 'work'],
+      ['2', 'instructions'],
+      ['3', 'plans'],
+      ['4', 'briefs'],
+    ] as const) {
+      await act(async () => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: digit,
+            code: `Digit${digit}`,
+            metaKey: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      });
+      expect(activeTabId()).toBe(expected);
+    }
+
+    // Pin briefs: moves from .editor-tabs into .editor-tabs-pinned at the end of pinned tabs.
+    await openTabMenu('briefs');
+    await act(async () => menuButton('Pin tab')!.click());
+    expect(
+      [...pinnedRail()!.querySelectorAll<HTMLElement>('.editor-tab')].map((el) => el.dataset.tab),
+    ).toEqual(['work', 'instructions', 'briefs']);
+    expect(
+      [...unpinnedStrip().querySelectorAll<HTMLElement>('.editor-tab')].map((el) => el.dataset.tab),
+    ).toEqual(['plans']);
+
+    // Unpin all three pinned tabs: moves them back into .editor-tabs and removes pinned rail & divider.
+    for (const id of ['work', 'instructions', 'briefs']) {
+      await openTabMenu(id);
+      await act(async () => menuButton('Unpin tab')!.click());
+    }
+    expect(pinnedRail()).toBeNull();
+    expect(tabstrip.querySelector('.editor-tabs-divider')).toBeNull();
+    expect(
+      [...unpinnedStrip().querySelectorAll<HTMLElement>('.editor-tab')].map((el) => el.dataset.tab),
+    ).toEqual(['briefs', 'instructions', 'work', 'plans']);
+    expect(container.querySelector('.workspace-header')?.lastElementChild?.className).toBe(
+      'strip-tools',
+    );
+  });
+
+  it('tracks pinned-rail overflow affordances and reveals the active pinned tab on rail resize', async () => {
+    const observers: { callback: ResizeObserverCallback; targets: Set<Element> }[] = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        #entry: { callback: ResizeObserverCallback; targets: Set<Element> };
+        constructor(callback: ResizeObserverCallback) {
+          this.#entry = { callback, targets: new Set() };
+          observers.push(this.#entry);
+        }
+        observe(target: Element) {
+          this.#entry.targets.add(target);
+        }
+        disconnect() {
+          this.#entry.targets.clear();
+        }
+      },
+    );
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: scrollIntoView,
+    });
+    try {
+      await renderPane({
+        tabs: [
+          { id: 'instructions', kind: 'instructions', pinned: true },
+          { id: 'work', kind: 'work', pinned: true },
+          { id: 'plans', kind: 'plans', pinned: true },
+          { id: 'briefs', kind: 'briefs' },
+        ],
+        active: 'plans',
+        document: '',
+      });
+
+      const tabstrip = container.querySelector<HTMLElement>('.editor-tabstrip[role="tablist"]')!;
+      const pinnedRail = tabstrip.querySelector<HTMLElement>('.editor-tabs-pinned')!;
+      let pinnedClientWidth = 300;
+      const pinnedScrollWidth = 300;
+      Object.defineProperty(pinnedRail, 'clientWidth', {
+        configurable: true,
+        get: () => pinnedClientWidth,
+      });
+      Object.defineProperty(pinnedRail, 'scrollWidth', {
+        configurable: true,
+        get: () => pinnedScrollWidth,
+      });
+
+      const railObserver = observers.find((entry) => entry.targets.has(pinnedRail))!;
+      expect(railObserver).toBeTruthy();
+      const resizeEntry = (target: Element, width: number): ResizeObserverEntry => ({
+        target,
+        contentRect: new DOMRect(0, 0, width, 28),
+        borderBoxSize: [],
+        contentBoxSize: [],
+        devicePixelContentBoxSize: [],
+      });
+
+      // Seed initial width (300px, fits all pinned tabs), then narrow to 120px.
+      scrollIntoView.mockClear();
+      await act(async () => {
+        railObserver.callback([resizeEntry(pinnedRail, 300)], {} as ResizeObserver);
+      });
+      expect(tabstrip.dataset.pinnedOverflow).toBeUndefined();
+      expect(tabstrip.dataset.pinnedScrolled).toBeUndefined();
+
+      scrollIntoView.mockClear();
+      pinnedClientWidth = 120;
+      await act(async () => {
+        railObserver.callback([resizeEntry(pinnedRail, 120)], {} as ResizeObserver);
+      });
+      // Narrowing the pinned rail reveals the active pinned tab and sets data-pinned-overflow.
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+      expect(scrollIntoView.mock.instances[0]).toBe(tabEl('plans'));
+      expect(tabstrip.dataset.pinnedOverflow).toBe('true');
+      expect(tabstrip.dataset.pinnedScrolled).toBeUndefined();
+
+      // Scrolling midway sets both left and right pinned affordance attributes.
+      await act(async () => {
+        pinnedRail.scrollLeft = 80;
+        pinnedRail.dispatchEvent(new Event('scroll'));
+      });
+      expect(tabstrip.dataset.pinnedScrolled).toBe('true');
+      expect(tabstrip.dataset.pinnedOverflow).toBe('true');
+
+      // Scrolling to the end clears right-edge overflow while keeping left-edge scrolled state.
+      await act(async () => {
+        pinnedRail.scrollLeft = 180;
+        pinnedRail.dispatchEvent(new Event('scroll'));
+      });
+      expect(tabstrip.dataset.pinnedScrolled).toBe('true');
+      expect(tabstrip.dataset.pinnedOverflow).toBeUndefined();
+
+      // Widening back so all pinned tabs fit clears both pinned overflow indicators.
+      pinnedClientWidth = 320;
+      pinnedRail.scrollLeft = 0;
+      await act(async () => {
+        railObserver.callback([resizeEntry(pinnedRail, 320)], {} as ResizeObserver);
+      });
+      expect(tabstrip.dataset.pinnedScrolled).toBeUndefined();
+      expect(tabstrip.dataset.pinnedOverflow).toBeUndefined();
+    } finally {
+      delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
   });
 });

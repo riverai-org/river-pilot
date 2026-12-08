@@ -9,13 +9,15 @@ sharing River Pilot's origin, storage, network, or IPC.
 
 - **Opaque origin**: previews run with `sandbox="allow-scripts"` (never
   `allow-same-origin`), so `self.origin === "null"`. Page scripts cannot access
-  `parent.document`, `parent.__TAURI_INTERNALS__`, `localStorage`, cookies,
-  popups, modals, forms, or top-frame navigation.
+  `parent.document`, `parent.__TAURI_INTERNALS__`, `parent.localStorage`,
+  `sessionStorage`, cookies, popups, modals, forms, or top-frame navigation.
 - **No external network**: `river-pilot-page:` serves unmodified HTML bytes with a
   strict `Content-Security-Policy` header (`default-src 'none'`; inline scripts
   and styles allowed; `img-src` limited to the preview's own session plus
-  `data:` and `blob:`). Relative workspace images render visually while keeping
-  `<canvas>` tainted and `fetch()` blocked.
+  `data:` and `blob:`; `connect-src` limited to the single exact-path
+  `/__riverPilot_state__` endpoint when persistent `localStorage` is enabled,
+  and omitted otherwise). Relative workspace images render visually while keeping
+  `<canvas>` tainted and workspace `fetch()` blocked.
 - **Zero HTML rewriting**: River Pilot serves the file bytes as written. Trusted
   `<a href>` clicks and `⌘E` / `Ctrl+E` quote selection are observed from an
   isolated WebKit script world (`river-pilot-preview-world`) invisible to page scripts.
@@ -137,181 +139,97 @@ linked remote host to receive the `interactive-page` skill, add
   content hash is the SHA-256 of the exact live bytes the preview currently
   serves.
 
-## View State Persistence
+## Persistent `localStorage`
 
-Because previews run in an opaque origin, `localStorage` and `sessionStorage`
-throw `SecurityError`, and every live file update mounts a fresh preview
-session. Pages that want UI state (expanded `<details>` cards, scroll position,
-active filters) to survive file rewrites on disk, tab or thread switches, and
-River Pilot restarts can use the host-held page-state channel.
+Interactive HTML previews can use standard `window.localStorage` (`getItem`,
+`setItem`, `removeItem`, `clear`, `key`, `length`, direct property access, and
+`Object.keys`) to keep view state (expanded `<details>` cards, scroll position,
+active filters) across live file rewrites on disk, tab and thread switches, and
+app restarts.
 
-This channel requires **no `pageReplies` opt-in**, **no user gesture**, and
-**no iframe focus**, because it holds strictly client-side view state that
-never leaves the desktop window.
-
-### Protocol
-
-1. Optionally declare a stable identity in `<head>` with
-   `<meta name="river-pilot-state-id" content="...">` (1–128 UTF-8 bytes, no
-   control characters). When omitted, River Pilot falls back to the document's
-   `<head><title>` (or empty if untitled).
-2. On startup, register a `message` listener checking
-   `event.source === window.parent`, then request saved state with
-   `{ type: 'river-pilot.state.get' }`.
-3. If saved state exists for this `(thread, host, canonical path)` and matching
-   page identity, River Pilot replies once to that frame with
-   `{ type: 'river-pilot.state.restore', state }`. If no saved state exists,
-   River Pilot sends nothing so the page keeps its defaults.
-4. Save updates with `parent.postMessage({ type: 'river-pilot.state', state }, '*')`.
-   Send `state: null` (or omit `state`) to clear the stored state.
+This requires **no `pageReplies` opt-in**, **no user gesture**, **no iframe
+focus**, and **no custom `postMessage` protocol**:
 
 ```html
-<head>
-  <meta name="river-pilot-state-id" content="my-report" />
-  <title>My Report</title>
-</head>
 <script>
   (() => {
-    let restoring = false;
-    let scrollTimer = null;
-    const snapshot = () => ({
-      open: [...document.querySelectorAll('details[id]')].filter((d) => d.open).map((d) => d.id),
-      scrollY: Math.round(window.scrollY),
-    });
-    const saveNow = () => {
-      if (restoring) return;
-      clearTimeout(scrollTimer);
-      scrollTimer = null;
-      parent.postMessage({ type: 'river-pilot.state', state: snapshot() }, '*');
+    const KEY = 'dashboard-state';
+    const restore = () => {
+      try {
+        const saved = JSON.parse(localStorage.getItem(KEY) || 'null');
+        if (!saved) return;
+        const open = new Set(saved.open || []);
+        for (const d of document.querySelectorAll('details[id]')) d.open = open.has(d.id);
+        if (typeof saved.scrollY === 'number') window.scrollTo(0, saved.scrollY);
+      } catch {}
+    };
+    const save = () => {
+      const open = [...document.querySelectorAll('details[id]')].filter((d) => d.open).map((d) => d.id);
+      localStorage.setItem(KEY, JSON.stringify({ open, scrollY: Math.round(window.scrollY) }));
     };
 
-    window.addEventListener('message', (event) => {
-      if (event.source !== window.parent) return;
-      if (event.data?.type !== 'river-pilot.state.restore') return;
-      const state = event.data.state;
-      if (!state || typeof state !== 'object') return;
-      restoring = true;
-      if (Array.isArray(state.open)) {
-        const open = new Set(state.open);
-        for (const d of document.querySelectorAll('details[id]')) d.open = open.has(d.id);
-      }
-      if (typeof state.scrollY === 'number') window.scrollTo(0, state.scrollY);
-      requestAnimationFrame(() => {
-        restoring = false;
-      });
-    });
-
-    document.addEventListener('toggle', saveNow, true);
-    window.addEventListener(
-      'scroll',
-      () => {
-        if (restoring || scrollTimer !== null) return;
-        scrollTimer = setTimeout(saveNow, 150);
-      },
-      { passive: true },
-    );
-
-    parent.postMessage({ type: 'river-pilot.state.get' }, '*');
+    restore();
+    document.addEventListener('toggle', save, true);
+    window.addEventListener('scroll', save, { passive: true });
   })();
 </script>
 ```
 
-### Limits & Storage
+`sessionStorage` is intentionally left untouched as the browser's own (it throws
+`SecurityError` in the opaque preview frame). Legacy `river-pilot.state` and
+`river-pilot.state.get` `postMessage` payloads from older pages are silently
+ignored.
 
-- **Payload bounds**: strictly JSON-serializable values (`<= 64 KiB` serialized
-  UTF-8 bytes, nesting depth `<= 16`, total object keys `<= 1,000`, total JSON
-  values `<= 4,096`). Non-JSON values (`NaN`, `Infinity`, `undefined` fields,
-  `Date`, `RegExp`, `Map`, `Set`, cycles) and prototype-pollution keys
-  (`__proto__`, `constructor`, `prototype`) are rejected.
-- **Rate limits & coalescing**: per preview session, up to `120` writes per
-  second and `32` `river-pilot.state.get` requests per 10 seconds are accepted.
-  Valid writes update the in-memory store immediately (so rapid file reloads
-  restore the newest state synchronously) and coalesce `localStorage` writes on
-  a 500 ms interval, flushing synchronously on `pagehide` and `beforeunload`.
-- **Storage & eviction**: stored locally in the desktop window's `localStorage`
-  under `river-pilot-page-state` (`version: 1`), bounded by an LRU cap of `100`
-  entries and `1 MiB` total serialized state bytes. Under `QuotaExceededError`,
-  oldest entries are progressively evicted to keep active entries durable;
-  deletions fail closed by removing stale storage. Entries are pruned on thread
-  deletion and cleared by **Delete all local history** and **Full reset**.
+### How It Works & Bounds
+
+- **Zero HTML rewriting**: River Pilot serves the HTML bytes unmodified. A
+  `DocumentStart` `UserScript` active only inside preview iframes synchronously
+  hydrates `window.localStorage` from the session's `/__riverPilot_state__`
+  endpoint before `<head><script>` executes, and writes changes straight through
+  via microtask-coalesced synchronous `XMLHttpRequest` `POST` (with a best-effort
+  `pagehide` `fetch(..., { keepalive: true })` fallback). Unpaired UTF-16
+  surrogates are normalized via `String.prototype.toWellFormed()`.
+- **Storage location & bounds**: persisted in a single SQLite table under
+  `<app_data_dir>/page-storage.sqlite` (WAL mode, `synchronous = NORMAL`),
+  bounded to **64 KiB** serialized UTF-8 JSON per page (exceeding it throws
+  `QuotaExceededError` in JS and is rejected in Rust without mutating stored
+  keys). Entries are pruned on thread deletion and wiped by **Delete all local
+  history** and **Full reset**.
 
 ## Threat Model
 
-The page-state channel is designed so an untrusted or rewritten HTML file can
-store only its own bounded client-side view state without leaking across pages,
-exhausting host resources, or escalating privileges.
-
-1. **Isolation**: state is keyed strictly by `(threadId, host, canonicalPath)`
-   where `canonicalPath` resolves symlinks on the file's host (ordinary document
-   reads and watches re-resolve the current canonical target on each read, while
-   confined reads and watches reject any ancestor or leaf drift from their
-   supplied canonical path, using platform-specific checked opens: step-by-step
-   anchored `openat(..., O_NOFOLLOW)` from `/` with `O_PATH` on Linux/FreeBSD,
-   atomic `O_NOFOLLOW_ANY` on Apple platforms, and `open_regular_nofollow` +
-   `GetFinalPathNameByHandleW` on Windows) and normalizes `..`, `.`, redundant
-   slashes, and Windows path spellings. Persistence is gated on the actual
-   file-serving daemon (local or linked peer) advertising the
-   `canonical_document_paths` capability across both the document read and the
-   live preview session, so older or rolled-back daemons never restore state
-   against unverified paths. Retained dirty drafts stay bound to
-   `buffer.base.path` rather than `buffer.disk.path` so an alias retarget cannot
-   attach another file's state to a draft. Previews with no owning thread
-   disable persistence entirely (no shared unthreaded bucket). One page can
-   never read another file's state, or the same file's state in another thread
-   or on another host.
-2. **Same path, different page**: overwriting a path with a different document
-   (for example, reusing a scratch path for an unrelated report) could
-   otherwise leak or clobber the previous page's state. Rather than relying only
-   on the file path (which leaks on path reuse) or only on `<title>` (which
-   breaks dashboards that put live counts or timestamps in `<title>`),
-   River Pilot derives a read-only `pageId` from `<head>` without modifying the
-   HTML: explicit `<meta name="river-pilot-state-id" content="...">` takes
-   precedence, falling back to `<head><title>`. When a non-empty page with a different
-   `pageId` opens or requests state at the same path, the host refuses to
-   restore the old state and evicts it. Empty/whitespace reads during
-   non-atomic truncates do not evict state. *Accepted residual risk*: two
-   unrelated untitled pages written sequentially to the exact same path both
-   have `pageId === ""`; pages should declare `<title>` or
-   `<meta name="river-pilot-state-id">` to isolate against path reuse.
-3. **Who can talk**: the host accepts `river-pilot.state` and
-   `river-pilot.state.get` only when `event.source === iframe.contentWindow`
-   (the exact active, connected top-level preview iframe), `event.origin` is
-   opaque (`"null"`), and the preview session is still active. Nested frames
-   are both blocked by `frame-src 'none'` and rejected by the `event.source`
-   check. Restores use request/response (`river-pilot.state.get` →
-   `river-pilot.state.restore`) rather than unasked host pushes, so non-opt-in
-   pages never receive unsolicited data and late/deferred scripts never miss a
-   push. Replies are posted exclusively to `iframe.contentWindow`.
-4. **Data handling**: untrusted payloads are validated by a bounded recursive
-   walk before `JSON.stringify` (64 KiB serialized UTF-8 limit, depth `<= 16`,
-   `<= 1,000` object keys, `<= 4,096` nodes, cycle detection, plain-object and
-   finite-number checks, and rejection of `__proto__`, `constructor`, and
-   `prototype` keys), with zero `eval` or HTML injection. Persisted entries
-   loaded from `localStorage` pass through the same validator. Per-session
-   rolling rate limits (120 writes/s, 32 reads/10s) prevent main-thread CPU
-   floods, 500 ms coalesced writes prevent storage stalls, and the 100-entry /
-   1 MiB LRU cap bounds disk usage. Entries are pruned on thread deletion and
-   wiped by local history deletion / full reset.
-5. **No escalation**: the page-state handler is completely separate from
+1. **Opaque origin preserved**: previews continue to run with
+   `sandbox="allow-scripts"` only (never `allow-same-origin`), so
+   `self.origin === "null"`, `<canvas>` stays tainted for workspace images, and
+   page scripts cannot touch `parent.document`, `parent.localStorage`,
+   `__TAURI_INTERNALS__`, `window.ipc`, or cookies. `handlePageMessage` requires
+   both `event.source === iframe.contentWindow` and `event.origin === "null"`.
+2. **Per-`(host, thread, canonicalPath)` isolation**: storage keys are derived as
+   `SHA-256([host, threadId, canonicalPath])` using daemon-canonicalized
+   `FileDocument.path` (anchored `openat(..., O_NOFOLLOW)` with `O_PATH` on
+   Linux/FreeBSD, `O_NOFOLLOW_ANY` on Apple platforms, and
+   `open_regular_nofollow` + `GetFinalPathNameByHandleW` on Windows). Persistence
+   is gated on the serving daemon advertising `canonical_document_paths` and on
+   the preview belonging to a thread; unverified legacy daemons, unthreaded
+   previews, and scriptless briefs omit `connect-src`, return `404` on
+   `/__riverPilot_state__`, and never read or write disk state. Two different
+   files, two different threads opening the same file, or two different hosts
+   never share `localStorage`.
+3. **Exact-path `connect-src` confinement**: verified previews add only
+   `connect-src <session-origin>/__riverPilot_state__` to their response CSP.
+   Every other `fetch()` or `XMLHttpRequest` — including workspace images under
+   `/__doc__/...` and all external or loopback hosts — remains blocked by
+   `default-src 'none'`.
+4. **No escalation**: `/__riverPilot_state__` serves and writes only flat
+   `string -> string` JSON maps for that session's own storage scope (enforcing
+   the 64 KiB per-page cap in both JS and Rust). It is completely separate from
    `pageReplies`, `GestureGate`, outbox submission, link opening, and Tauri IPC.
-   State messages never reach the chat transcript, the agent, the outbox,
-   page-reply grants, or any Tauri command; they carry no authority or gesture
-   credit and cannot forge a reply or bypass the **Always** / **Never** stripe.
-6. **Persistence, privacy, and why not `window.name`**: state is stored only in
-   the desktop WebView's `localStorage` (`river-pilot-page-state`) and never
-   synced to daemons, remote hosts, peers, or telemetry. A malicious page at
-   one path cannot use it to track the user across files, threads, hosts, or
-   replacement pages with different `pageId`s, and cannot exfiltrate stored
-   bytes because CSP blocks all network traffic (`default-src 'none'`) and
-   state never leaves the window. *Accepted residual risk*: within the same
-   `(thread, host, canonicalPath, pageId)`, a page can persist up to 64 KiB of
-   opaque JSON across its own edits — that is the feature's purpose, bounded
-   and cleared on replacement, thread deletion, or history reset. Reusing a
-   single `<iframe>` across loads so `window.name` survives was rejected: it
-   provides weaker isolation (`window.name` can leak to a different file loaded
-   into the same frame), is cleared on cross-origin navigations in modern
-   WebKit under opaque origins, and does not survive tab/thread switches or
-   restarts.
+   Thread deletion detaches live preview sessions before deleting SQLite rows
+   under a strict lock order (`PagePreviews` → `PageStorage`) so a concurrent
+   write cannot resurrect deleted data.
+5. **Local-only**: `page-storage.sqlite` stays strictly local to the desktop
+   window's data directory and is never synced to daemons, peers, or remote
+   hosts.
 
 ## Known Residual Risks
 

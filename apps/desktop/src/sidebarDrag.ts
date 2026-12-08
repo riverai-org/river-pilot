@@ -14,6 +14,7 @@ export function dragSidebar({
   event,
   source,
   kind,
+  pinnedWarp,
   lifted,
   drop,
   split,
@@ -24,6 +25,7 @@ export function dragSidebar({
   event: PointerEvent;
   source: HTMLElement;
   kind: 'thread' | 'warp';
+  pinnedWarp?: string;
   lifted(active: boolean): void;
   /**
    * Moves the dragged item to `target`. `ended` aborts when the drag ends,
@@ -200,9 +202,11 @@ export function dragSidebar({
       project(preview, bounds[to]?.element ?? null);
       return;
     }
-    const target = sidebarDrop(localY, sourceWarp, bounds, groups);
-    if (target.warp) {
-      const group = groups.find((group) => group.warp === target.warp)!.element;
+    const target = sidebarDrop(localY, sourceWarp, bounds, groups, pinnedWarp);
+    const group = target.warp
+      ? groups.find((candidate) => candidate.warp === target.warp)?.element
+      : undefined;
+    if (target.warp && group) {
       const before =
         bounds.slice(target.to).find((row) => row.warp === target.warp)?.element ?? null;
       project(group, before);

@@ -135,6 +135,11 @@ pub enum Request {
         /// The host whose files `cwd` names; absent for this daemon's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// The `etag` of the listing the caller holds. Present, the reply is
+        /// `{etag, paths}`, or `{etag, unchanged: true}` when it still holds;
+        /// absent, the reply is the bare list.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known: Option<String>,
     },
     ClassifyPath {
         path: String,
@@ -192,6 +197,10 @@ pub enum Request {
         /// The host whose files `cwd` names; absent for this daemon's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// The `etag` of the image the caller holds: when it still holds, the
+        /// reply is `{path, etag, unchanged: true}` without the image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known: Option<String>,
     },
     WriteDocument {
         path: String,
@@ -1247,6 +1256,7 @@ pub const EVENTS: &[&str] = &[
     crate::peers::HOST_MODELS_CHANGED,
     "river-pilot-open-document",
     "river-pilot-peer-synced",
+    crate::peers::TRANSCRIPT_STALE,
     "river-pilot-file-action",
     "file-changed",
 ];
@@ -2909,12 +2919,21 @@ pub(crate) async fn handle_in_with_session_policy(
             }
             Ok(reply)
         }
-        Request::ListWorkspaceFiles { cwd, .. } => {
+        Request::ListWorkspaceFiles { cwd, known, .. } => {
             let cwd = match confine_peer_workspace_dir(core, &actor, shared_client, &cwd).await? {
                 Some(resolved) => resolved.to_string_lossy().into_owned(),
                 None => cwd,
             };
-            Ok(json!(files::list_workspace_files(cwd).await?))
+            let paths = files::list_workspace_files(cwd).await?;
+            let Some(known) = known else {
+                return Ok(json!(paths));
+            };
+            let listed = serde_json::to_value(&paths)?;
+            let etag = etag_of(listed.to_string().as_bytes());
+            if known == etag {
+                return Ok(json!({"etag": etag, "unchanged": true}));
+            }
+            Ok(json!({"etag": etag, "paths": listed}))
         }
         Request::ClassifyPath { path, cwd, .. } => {
             let path =
@@ -2966,7 +2985,9 @@ pub(crate) async fn handle_in_with_session_policy(
                 };
             Ok(serde_json::to_value(doc)?)
         }
-        Request::ReadImage { path, cwd, .. } => {
+        Request::ReadImage {
+            path, cwd, known, ..
+        } => {
             let image =
                 match confine_peer_image_path(core, &actor, shared_client, &path, &cwd).await? {
                     Some(ConfinedImageTarget::Anchored {
@@ -2979,7 +3000,11 @@ pub(crate) async fn handle_in_with_session_policy(
                     }
                     None => files::read_image(path, cwd).await?,
                 };
-            Ok(serde_json::to_value(image)?)
+            let etag = etag_of(image.url.as_bytes());
+            if known.as_deref() == Some(etag.as_str()) {
+                return Ok(json!({"path": image.path, "etag": etag, "unchanged": true}));
+            }
+            Ok(json!({"path": image.path, "url": image.url, "etag": etag}))
         }
         Request::WriteDocument {
             path,
@@ -3422,6 +3447,16 @@ pub(crate) async fn handle_in_with_session_policy(
             Ok(json!({"path": path}))
         }
     }
+}
+
+/// The identity of a reply's content: equal etags mean equal content, so a
+/// caller that holds it need not be sent it again.
+fn etag_of(content: &[u8]) -> String {
+    sha2::Sha256::digest(content)
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The peer a request belongs to, and the request to send it: it acts on

@@ -1709,6 +1709,9 @@ final class AppModel {
             paths[tab] = (paths[tab] ?? []).filter { route in
                 switch route {
                 case .thread(let key): key.host != hostId
+                case .docs(let host): host != hostId
+                case .plan(let host, _): host != hostId
+                case .brief(let host, _): host != hostId
                 }
             }
         }

@@ -522,3 +522,165 @@ fn big_host_lock_load() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "load harness; needs RIVER_PILOT_LOCK_LOAD_DIR"]
+fn many_concurrent_warp_waiters() -> Result<()> {
+    let dir = std::env::var_os("RIVER_PILOT_LOCK_LOAD_DIR")
+        .context("RIVER_PILOT_LOCK_LOAD_DIR is unset")?;
+    let _ = tracing::subscriber::set_global_default(SlowSubscriber);
+    let root = tempfile::tempdir_in(&dir)?;
+    let mut store = Store::open(root.path())?;
+    let seeded = Arc::new(seed(&mut store, 0.1)?);
+    let install = Install {
+        root: root.path().to_path_buf(),
+        resource_dir: root.path().to_path_buf(),
+        system_config_dir: root.path().to_path_buf(),
+        version: "waiters-load".to_owned(),
+    };
+    let state = Arc::new(State::new(
+        install,
+        store,
+        crate::config::Config::default(),
+        None,
+    )?);
+    let worker_threads = 2;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()?;
+    let core =
+        runtime.block_on(async { Core::new(state, Arc::new(Discard), Arc::new(NoopPlatform)) });
+    let waiters = 36_usize;
+    let seconds: u64 = env("RIVER_PILOT_LOCK_LOAD_SECS", 30)?;
+    let until = Instant::now() + Duration::from_secs(seconds);
+    core.state.store.reset();
+    core.state.reader.reset();
+    let timer_alive = Arc::new(AtomicBool::new(true));
+    let timer_flag = timer_alive.clone();
+    let timer_until = until;
+    let timer = runtime.spawn(async move {
+        let mut ticks = 0_u64;
+        let mut max_gap_ms = 0_u64;
+        let mut last_tick = Instant::now();
+        while Instant::now() < timer_until && timer_flag.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let now = Instant::now();
+            let gap = now.duration_since(last_tick).as_millis() as u64;
+            if gap > max_gap_ms {
+                max_gap_ms = gap;
+            }
+            last_tick = now;
+            ticks += 1;
+        }
+        (ticks, max_gap_ms)
+    });
+    let (waits, completions) = runtime.block_on(async {
+        for thread in seeded.workers.iter().flatten() {
+            emit(&core, thread, status(Status::Running, true));
+        }
+        let mut handles = Vec::new();
+        for index in 0..waiters {
+            let caller = &seeded.coordinators[index % seeded.coordinators.len()];
+            let workers: Vec<String> = seeded.workers[index % seeded.workers.len()].clone();
+            let core = core.clone();
+            let caller = caller.clone();
+            handles.push(tokio::spawn(async move {
+                let mut settled_waits = 0_u64;
+                loop {
+                    let wait = crate::warps::execute(
+                        &core,
+                        &caller,
+                        json!({"op":"wait","threads":workers,"timeout_minutes":1}),
+                    );
+                    match tokio::time::timeout(Duration::from_secs(3), wait).await {
+                        Ok(Ok(result)) => {
+                            if result["threads"]
+                                .as_array()
+                                .is_some_and(|arr| arr.iter().all(|t| t["settled"] == true))
+                            {
+                                settled_waits += 1;
+                            }
+                        }
+                        Ok(Err(error)) => panic!("warp wait failed: {error:#}"),
+                        Err(_) => {}
+                    }
+                    if Instant::now() >= until {
+                        break;
+                    }
+                }
+                settled_waits
+            }));
+        }
+        let trigger_core = core.clone();
+        let trigger_seeded = seeded.clone();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            for thread in trigger_seeded.workers.iter().flatten() {
+                emit(&trigger_core, thread, status(Status::Idle, false));
+            }
+            let mut triggered = 1_u64;
+            while Instant::now() < until {
+                for thread in trigger_seeded.workers.iter().flatten() {
+                    emit(&trigger_core, thread, status(Status::Running, true));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                for thread in trigger_seeded.workers.iter().flatten() {
+                    emit(&trigger_core, thread, status(Status::Idle, false));
+                }
+                triggered += 1;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            triggered
+        });
+        let mut total_waits = 0_u64;
+        let mut completions = 0_u64;
+        for handle in handles {
+            let w = handle.await.expect("waiter task");
+            assert!(w > 0, "every waiter must see at least one settled result");
+            total_waits += w;
+            completions += 1;
+        }
+        let triggers = trigger.await.expect("trigger task");
+        println!("triggers={triggers}");
+        (total_waits, completions)
+    });
+    timer_alive.store(false, Ordering::Relaxed);
+    let (timer_ticks, max_timer_gap_ms) = runtime.block_on(timer).expect("timer task");
+    let readers = core.state.reader.sites();
+    let mut read = Site::default();
+    for site in readers.values() {
+        read.merge(site);
+    }
+    let store_holds: u64 = core
+        .state
+        .store
+        .sites()
+        .values()
+        .map(|s| s.hold.total.as_millis() as u64)
+        .sum();
+    println!(
+        "many_concurrent_warp_waiters waiters={waiters} worker_threads={worker_threads} \
+         warp_waits={waits} completions={completions} timer_ticks={timer_ticks} \
+         max_timer_gap_ms={max_timer_gap_ms} seconds={seconds}"
+    );
+    report("readers", &read);
+    for (site, stats) in readers.iter().filter(|(site, _)| site.contains("warps.rs")) {
+        report(&format!("reader site={site}"), stats);
+    }
+    println!("store_hold_total_ms={store_holds}");
+    assert_eq!(completions, waiters as u64, "all waiters must complete");
+    assert!(
+        waits > 0,
+        "at least one waiter must have seen a settled result"
+    );
+    assert!(
+        timer_ticks > 100,
+        "async timer must tick steadily (got {timer_ticks}), proving workers were not starved"
+    );
+    assert!(
+        max_timer_gap_ms < 1000,
+        "max timer gap {max_timer_gap_ms}ms must be < 1000ms (workers not blocked)"
+    );
+    Ok(())
+}

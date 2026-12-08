@@ -10,7 +10,7 @@ import Testing
 @Suite(.timeLimit(.minutes(1)))
 @MainActor
 struct ThreadStoreTests {
-    private func connectedStore(responder: @escaping @Sendable (JSONValue) -> JSONValue? = FakeHost.responder())
+    private func connectedStore(outbox: Outbox? = nil, responder: @escaping @Sendable (JSONValue) -> JSONValue? = FakeHost.responder())
         async throws -> (ThreadStore, ScriptedSocket, ScriptedOpener)
     {
         let opener = ScriptedOpener()
@@ -18,7 +18,12 @@ struct ThreadStoreTests {
         socket.responder = responder
         opener.enqueue(socket)
         let relay = RelayClient(connector: opener, timing: storeTiming)
-        let store = ThreadStore(relay: relay)
+        let store: ThreadStore
+        if let outbox {
+            store = ThreadStore(relay: relay, outbox: outbox, commandRetry: .milliseconds(50))
+        } else {
+            store = ThreadStore(relay: relay)
+        }
         store.start()
         #expect(await eventually { store.connection == .open })
         socket.deliver(FakeHost.hostsFrame)
@@ -277,7 +282,7 @@ struct ThreadStoreTests {
         store.ensureTranscript(key)
         #expect(await eventually { store.transcript(key).loaded })
 
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "hello", request: "send-1")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "hello", request: "send-1", delivery: .queue)
         #expect(store.pending[key]?.map(\.item.text) == ["hello"])
         let echoed: JSONValue = [
             "type": "event", "host": .string(Fixtures.mac), "event": "river-pilot-event",
@@ -291,7 +296,7 @@ struct ThreadStoreTests {
         #expect(store.transcript(key).items.last?.id == "send-1")
 
         socket.responder = FakeHost.responder(failing: ["act"])
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "again", request: "send-2")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "again", request: "send-2", delivery: .queue)
         #expect(await eventually { store.pending[key]?.first?.error != nil })
         #expect(store.pending[key]?.first?.error?.contains("failed on purpose") == true)
         store.discardPending(key, id: "send-2")
@@ -1455,7 +1460,7 @@ struct ThreadStoreTests {
             #expect(await eventually { held.frame != nil })
             #expect(store.transcript(key).loading)
         }
-        store.send(host: key.host, threadId: key.thread, prompt: "draft", request: "pending-cache-test")
+        store.send(host: key.host, threadId: key.thread, prompt: "draft", request: "pending-cache-test", delivery: .queue)
         #expect(store.transcript(key).loaded)
         store.releaseTranscript(key)
         #expect(!store.transcript(key).loaded)
@@ -1852,7 +1857,7 @@ struct ThreadStoreTests {
         store.ensureTranscript(replicaKey)
         #expect(await eventually { store.transcript(key).loaded && store.transcript(replicaKey).loaded })
         #expect(QuestionInbox.rows(hosts: store.hosts).contains { $0.threadKey == key })
-        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "Pending request", request: "deletion-send").value
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "Pending request", request: "deletion-send", delivery: .queue).value
         #expect(store.pending[key]?.count == 1)
 
         let earlierPage = Held()
@@ -1948,7 +1953,7 @@ struct ThreadStoreTests {
         let key = ThreadKey(host: row.hostId, thread: row.thread.id)
         store.ensureTranscript(key)
         #expect(await eventually { store.transcript(key).loaded })
-        await store.send(host: row.hostId, threadId: row.thread.id, prompt: "A new request", request: "sidebar-send").value
+        await store.send(host: row.hostId, threadId: row.thread.id, prompt: "A new request", request: "sidebar-send", delivery: .queue).value
         #expect(store.pending[key]?.count == 1)
         let echo = Item(id: "sidebar-send", seq: 50, threadId: Fixtures.ship, kind: .user, text: "A new request", state: .complete)
         let reply = Item(id: "sidebar-reply", seq: 51, threadId: Fixtures.ship, kind: .assistant, text: "Response", state: .complete)
@@ -2001,6 +2006,39 @@ struct ThreadStoreTests {
         #expect(await eventually { store.host(Fixtures.mac)?.error != nil })
         #expect(store.host(Fixtures.mac)?.error?.contains("Could not load threads") == true)
         store.stop()
+    }
+
+    @Test func aSendDuringForegroundResyncQueuesInsteadOfSteering() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let outbox = Outbox(file: root.appendingPathComponent("river-pilot-outbox.json"))
+        let held = Held()
+        let host = FakeHost.responder()
+        let (store, socket, _) = try await connectedStore(outbox: outbox) { frame in
+            if frame["call"]?.stringValue == "snapshot",
+               frame["host"]?.stringValue == Fixtures.mac {
+                held.store(frame)
+                return nil
+            }
+            return host(frame)
+        }
+        defer { store.stop() }
+
+        try #require(await eventually { held.frame != nil })
+        socket.deliver(host(held.frame!)!)
+        try #require(await eventually { store.host(Fixtures.mac)?.snapshot != nil })
+        #expect(store.isSynced(host: Fixtures.mac))
+
+        store.resync(host: Fixtures.mac)
+        #expect(!store.isSynced(host: Fixtures.mac), "resync clears ready")
+
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "during resync", request: "resync-send-1").value
+        let key = ThreadKey(host: Fixtures.mac, thread: Fixtures.ship)
+        #expect(store.pending[key]?.first?.id == "resync-send-1")
+        #expect(store.pending[key]?.first?.command != nil, "queued via outbox command, not bare steer")
+        let steerCalls = socket.sentFrames.filter {
+            $0["call"]?.stringValue == "act" && $0["args"]?["action"]?["request"]?.stringValue == "resync-send-1"
+        }
+        #expect(steerCalls.isEmpty, "a send during resync must not go bare; it queues via command")
     }
 }
 

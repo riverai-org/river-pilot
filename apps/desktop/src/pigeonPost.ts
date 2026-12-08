@@ -3,9 +3,25 @@ import type { Item } from './types';
 /**
  * Pigeon post: when one thread messages another, a tiny pixel pigeon carrying
  * a scroll flies from the sender's sidebar row to the recipient's. Purely
- * decorative; it never blocks input and skips itself under Reduce Motion or
- * when either row is not shown.
+ * decorative; it never blocks input and skips itself under Reduce Motion,
+ * while the window is hidden, for stale catch-up events, or when either row is
+ * not shown.
  */
+
+/**
+ * Maximum age of an item's own timestamp (`item.at`) for a pigeon to fly.
+ * Older items arrive from sleep catch-up, reconnect replay, or history sync.
+ */
+export const PIGEON_MAX_AGE_MS = 10_000;
+
+/**
+ * Wall-clock gap between animation frames (or since the last frame on wake)
+ * indicating rendering was suspended (for example across laptop sleep).
+ */
+const WAKE_GAP_MS = 2_500;
+
+/** Grace past a flight's duration before pruning an unfinished animation as stale. */
+const FLIGHT_GRACE_MS = 1_000;
 
 // 13×7 sprites facing right, two wing frames. w wing, b body, e eye, o beak,
 // s scroll, t scroll tie, f feet.
@@ -97,9 +113,115 @@ function perch(thread: string): Point | undefined {
   };
 }
 
-/** Sends one pigeon from `from`'s row to `to`'s, if both rows are shown. */
+interface ActiveFlight {
+  bird: HTMLElement;
+  flight: Animation;
+  startedAt: number;
+  duration: number;
+}
+
+const activeFlights = new Set<ActiveFlight>();
+let watching = false;
+let lastFrameAt = 0;
+let frameId: number | undefined;
+
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+}
+
+function isStaleTimestamp(at: string | undefined, now: number, maxAgeMs: number): boolean {
+  if (!at) return false;
+  const eventMs = Date.parse(at);
+  return Number.isFinite(eventMs) && now - eventMs > maxAgeMs;
+}
+
+function cancelFlight(entry: ActiveFlight) {
+  if (!activeFlights.delete(entry)) return;
+  entry.flight.onfinish = null;
+  entry.flight.oncancel = null;
+  entry.flight.cancel?.();
+  entry.bird.remove();
+}
+
+function stopWatching() {
+  if (!watching) return;
+  watching = false;
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('focus', onWakeCheck);
+    window.removeEventListener('pageshow', onWakeCheck);
+  }
+  if (frameId !== undefined && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(frameId);
+    frameId = undefined;
+  }
+}
+
+/** Cancels and removes all in-flight pigeons (on hide, wake after sleep, or teardown). */
+export function clearPigeons() {
+  for (const entry of [...activeFlights]) cancelFlight(entry);
+  stopWatching();
+}
+
+function pruneStaleFlights(now: number) {
+  if (activeFlights.size === 0) return;
+  if (isDocumentHidden() || now - lastFrameAt > WAKE_GAP_MS) {
+    clearPigeons();
+    return;
+  }
+  for (const entry of [...activeFlights]) {
+    if (!entry.bird.isConnected || now - entry.startedAt > entry.duration + FLIGHT_GRACE_MS) {
+      cancelFlight(entry);
+    }
+  }
+  if (activeFlights.size === 0) stopWatching();
+}
+
+function onVisibilityChange() {
+  // Any flight alive while hiding or returning from hidden was paused off-screen.
+  clearPigeons();
+}
+
+function onWakeCheck() {
+  pruneStaleFlights(Date.now());
+}
+
+function scheduleFrame() {
+  if (!watching || frameId !== undefined || typeof requestAnimationFrame !== 'function') return;
+  frameId = requestAnimationFrame(() => {
+    frameId = undefined;
+    if (!watching) return;
+    const now = Date.now();
+    pruneStaleFlights(now);
+    if (activeFlights.size > 0) {
+      lastFrameAt = now;
+      scheduleFrame();
+    }
+  });
+}
+
+function startWatching(now: number) {
+  if (watching) return;
+  watching = true;
+  lastFrameAt = now;
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', onWakeCheck);
+    window.addEventListener('pageshow', onWakeCheck);
+  }
+  scheduleFrame();
+}
+
+/** Sends one pigeon from `from`'s row to `to`'s, if the window and both rows are shown. */
 export function flyPigeon(from: string, to: string): HTMLElement | undefined {
+  if (isDocumentHidden()) return undefined;
   if (matchMedia('(prefers-reduced-motion: reduce)').matches) return undefined;
+  const now = Date.now();
+  pruneStaleFlights(now);
   const start = perch(from);
   const end = perch(to);
   if (!start || !end) return undefined;
@@ -109,28 +231,51 @@ export function flyPigeon(from: string, to: string): HTMLElement | undefined {
   document.body.append(bird);
   const path = flightPath(start, end);
   const distance = Math.hypot(end.x - start.x, end.y - start.y);
+  const duration = flightTime(distance);
   const flight = bird.animate(
     path.map((point, index) => ({
       transform: `translate(${point.x - 10}px, ${point.y - 6}px) scaleX(${point.facing})`,
       opacity: index === 0 || index === path.length - 1 ? 0 : 1,
     })),
-    { duration: flightTime(distance), easing: 'ease-in-out' },
+    { duration, easing: 'ease-in-out' },
   );
-  flight.onfinish = () => bird.remove();
-  flight.oncancel = () => bird.remove();
+  const entry: ActiveFlight = { bird, flight, startedAt: now, duration };
+  const finish = () => {
+    if (!activeFlights.delete(entry)) return;
+    bird.remove();
+    if (activeFlights.size === 0) stopWatching();
+  };
+  flight.onfinish = finish;
+  flight.oncancel = finish;
+  activeFlights.add(entry);
+  startWatching(now);
   return bird;
+}
+
+export interface PigeonPostOptions {
+  /** Maximum age of `item.at` in milliseconds. Defaults to `PIGEON_MAX_AGE_MS`. */
+  maxAgeMs?: number;
+  /** Clock for freshness checks. Defaults to `Date.now`. */
+  now?: () => number;
+  /** Visibility check; skips pigeons while hidden. Defaults to `document.visibilityState === 'hidden'`. */
+  isHidden?: () => boolean;
 }
 
 /**
  * Watches transcript events for messages one thread sent another and flies
- * a pigeon for each, once per message.
+ * a pigeon for each fresh, visible message, once per message.
  */
-export function createPigeonPost(fly = flyPigeon) {
+export function createPigeonPost(fly = flyPigeon, options?: PigeonPostOptions) {
+  const maxAgeMs = options?.maxAgeMs ?? PIGEON_MAX_AGE_MS;
+  const now = options?.now ?? Date.now;
+  const isHidden = options?.isHidden ?? isDocumentHidden;
   const seen = new Set<string>();
   return (item: Item) => {
     if (!item.from || item.from === item.threadId || seen.has(item.id)) return;
     seen.add(item.id);
     if (seen.size > 500) seen.delete(seen.values().next().value!);
+    pruneStaleFlights(Date.now());
+    if (isHidden() || isStaleTimestamp(item.at, now(), maxAgeMs)) return;
     fly(item.from, item.threadId);
   };
 }

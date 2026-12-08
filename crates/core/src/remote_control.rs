@@ -480,7 +480,7 @@ pub(crate) fn phone_snapshot(store: &Store, args: SnapshotArgs) -> Result<Value>
         snapshot["retired"] = json!(false);
         snapshot["retiredTitles"] = Value::Object(retired_titles);
     }
-    snapshot["capabilities"] = json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "steers": true});
+    snapshot["capabilities"] = json!({"questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true, "turns": true, "items": true, "syncHead": true, "commands": true, "warpEdits": true, "newThreads": true, "modelSettings": true, "needs": true, "attachments": true, "steers": true, "documents": true});
     Ok(snapshot)
 }
 
@@ -711,6 +711,40 @@ pub async fn answer(core: &Core, call: &str, args: Value) -> Result<Value> {
             .await
             .context("joining the mobile needs")?
         }
+        "plans" => {
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || {
+                let reader = core.state.reader.lock();
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                reader.plan_summaries()
+            })
+            .await
+            .context("joining the phone plans list")?
+        }
+        "plan" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .context("Missing plan id")?
+                .to_owned();
+            let core = core.clone();
+            tokio::task::spawn_blocking(move || {
+                let reader = core.state.reader.lock();
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                reader.plan(&id)
+            })
+            .await
+            .context("joining the phone plan read")?
+        }
+        "read_brief" => crate::briefs::read_for(core, None, args).await,
         "save_attachment" => {
             let AttachmentArgs {
                 name,

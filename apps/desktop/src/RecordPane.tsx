@@ -52,7 +52,7 @@ import { ActionMenu, below, belowEnd, type MenuAction, type MenuPlace } from './
 import { DeleteMenuItem } from './DeleteDialog';
 import { DaemonCapabilities, OpenBrief, useDismiss } from './hooks';
 import { ownerSupports } from './HostChip';
-import { CANONICAL_DOCUMENT_PATHS_CAPABILITY } from './pageState';
+import { CANONICAL_DOCUMENT_PATHS_CAPABILITY } from './pageBridge';
 import { FilePicker } from './FilePicker';
 import { ChangeWorkspace, workspaceChangeBlocked } from './ChangeWorkspace';
 import { pathReference } from './attachmentPreviews';
@@ -650,6 +650,28 @@ export function RecordPane({
     // What comes in front next does so at once, while the tab shrinks.
     change((state) => ({ ...state, active: closeTab(state, id).active }));
   };
+  const tabstripRef = useRef<HTMLDivElement>(null);
+  const pinnedTabsRef = useRef<HTMLDivElement>(null);
+  const unpinnedTabsRef = useRef<HTMLDivElement>(null);
+  const syncTabScroll = useCallback(() => {
+    const strip = tabstripRef.current;
+    if (!strip) return;
+    const unpinned = unpinnedTabsRef.current;
+    if (unpinned && unpinned.scrollLeft > 0.5) strip.dataset.scrolled = 'true';
+    else delete strip.dataset.scrolled;
+    const pinned = pinnedTabsRef.current;
+    if (pinned && pinned.scrollLeft > 0.5) strip.dataset.pinnedScrolled = 'true';
+    else delete strip.dataset.pinnedScrolled;
+    if (
+      pinned &&
+      pinned.clientWidth > 0 &&
+      pinned.scrollLeft + pinned.clientWidth < pinned.scrollWidth - 0.5
+    ) {
+      strip.dataset.pinnedOverflow = 'true';
+    } else {
+      delete strip.dataset.pinnedOverflow;
+    }
+  }, []);
   /** Whether the press that just ended moved a tab, so its click selects nothing. */
   const tabMoved = useRef(false);
   /** The tab being dragged: where the pointer holds it, and how to put it under the pointer. */
@@ -669,14 +691,47 @@ export function RecordPane({
     let moving = false;
     tabMoved.current = false;
     const own = () => strip.querySelector<HTMLElement>(`.editor-tab[data-tab="${CSS.escape(id)}"]`);
-    // Keeps the tab under the pointer, wherever the order now lays it out, within the strip.
+    // Scrolls an overflowing rail 1:1 when the dragged tab pushes past its visible edges.
+    const scrollRail = (prevPointer: number, rightwards: boolean) => {
+      const tab = own();
+      if (!tab) return;
+      const box = tab.getBoundingClientRect();
+      const bounds = strip.getBoundingClientRect();
+      const viewportWidth = strip.clientWidth || bounds.width;
+      const maxScroll = Math.max(0, strip.scrollWidth - viewportWidth);
+      if (maxScroll <= 0) return;
+      const desiredLeft = pointer - held;
+      const desiredRight = desiredLeft + box.width;
+      let nextScroll = strip.scrollLeft;
+      if (rightwards && desiredRight > bounds.right) {
+        const overscroll = desiredRight - Math.max(bounds.right, prevPointer - held + box.width);
+        if (overscroll > 0) nextScroll = Math.min(maxScroll, strip.scrollLeft + overscroll);
+      } else if (!rightwards && desiredLeft < bounds.left) {
+        const overscroll = Math.min(bounds.left, prevPointer - held) - desiredLeft;
+        if (overscroll > 0) nextScroll = Math.max(0, strip.scrollLeft - overscroll);
+      }
+      if (nextScroll !== strip.scrollLeft) {
+        strip.scrollLeft = nextScroll;
+        syncTabScroll();
+      }
+    };
+    // Keeps the tab under the pointer within the rail's visible box without inverting on narrow rails.
     const place = () => {
       const tab = own();
       if (!tab) return;
       const box = tab.getBoundingClientRect();
       const bounds = strip.getBoundingClientRect();
       const laidOut = box.left - shift;
-      const left = Math.min(Math.max(pointer - held, bounds.left), bounds.right - box.width);
+      const minLeft = bounds.left - strip.scrollLeft;
+      const maxLeft = Math.max(
+        minLeft,
+        minLeft + Math.max(strip.scrollWidth, bounds.width) - box.width,
+      );
+      const visibleMin = Math.min(bounds.left, bounds.right - box.width);
+      const visibleMax = Math.max(bounds.left, bounds.right - box.width);
+      const clampMin = Math.max(minLeft, visibleMin);
+      const clampMax = Math.max(clampMin, Math.min(maxLeft, visibleMax));
+      const left = Math.min(Math.max(pointer - held, clampMin), clampMax);
       shift = left - laidOut;
       tab.style.transform = `translateX(${shift}px)`;
     };
@@ -688,17 +743,14 @@ export function RecordPane({
         tabDrag.current = { place };
         setDraggedTab(id);
       }
+      const prevPointer = pointer;
       const rightwards = event.clientX > pointer;
       pointer = event.clientX;
+      scrollRail(prevPointer, rightwards);
       place();
       const tab = own();
       if (!tab) return;
-      const pinned = latestWorkspace.current.tabs.find((item) => item.id === id)?.pinned === true;
-      const items = [
-        ...strip.querySelectorAll<HTMLElement>(
-          pinned ? '.editor-tab.pinned' : '.editor-tab:not(.pinned)',
-        ),
-      ];
+      const items = [...strip.querySelectorAll<HTMLElement>('.editor-tab')];
       const at = items.indexOf(tab);
       const middle = (item: HTMLElement) => {
         const box = item.getBoundingClientRect();
@@ -767,12 +819,6 @@ export function RecordPane({
     for (const id of before.ids)
       if (!ids.includes(id)) browserCall('browser_close', id).catch(fail);
   }, [workspace.tabs, storageKey, fail]);
-  // The open tab is in view in a strip that scrolls.
-  useLayoutEffect(() => {
-    pane.current
-      ?.querySelector('.editor-tab.active')
-      ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }, [workspace.active]);
   // A change of order lays the dragged tab out elsewhere: put it back under the pointer before paint.
   useLayoutEffect(() => tabDrag.current?.place(), [workspace.tabs]);
   const [rename, setRename] = useState<{ tab: WorkspaceTab; name: string }>();
@@ -851,10 +897,57 @@ export function RecordPane({
   const tabs = workspace.tabs
     .filter(offered)
     .map((tab) => (tab.kind === 'plan' ? { ...tab, threadId: planOwnerId(tab, knownPlans) } : tab));
+  const pinnedTabs = tabs.filter((tab) => tab.pinned);
+  const unpinnedTabs = tabs.filter((tab) => !tab.pinned);
+  const orderedTabs = [...pinnedTabs, ...unpinnedTabs];
   useDismiss(menuOpen, menuRef, () => setMenuOpen(false));
   /** The menu's ··· button: what a move chosen in the menu points back to once the menu closes. */
   const menuToggle = () => menuRef.current?.querySelector('.pane-menu-toggle') ?? undefined;
   const activeTab = tabs.find((tab) => tab.id === workspace.active);
+  const activeTabPinned = activeTab?.pinned === true;
+  const hasPinnedTabs = pinnedTabs.length > 0;
+  // The open tab is in view in its own scrolling rail without displacing pinned tabs.
+  useLayoutEffect(() => {
+    pane.current
+      ?.querySelector('.editor-tab.active')
+      ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    syncTabScroll();
+  }, [workspace.active, activeTabPinned, syncTabScroll]);
+  // Keep scrolled/overflow indicators in sync when tabs appear, empty, or change thread.
+  useLayoutEffect(() => {
+    if (unpinnedTabs.length === 0 && unpinnedTabsRef.current) {
+      unpinnedTabsRef.current.scrollLeft = 0;
+    }
+    syncTabScroll();
+  }, [pinnedTabs.length, unpinnedTabs.length, storageKey, syncTabScroll]);
+  // Reveal the active tab and resync overflow indicators when either rail resizes.
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const pinned = pinnedTabsRef.current;
+    const unpinned = unpinnedTabsRef.current;
+    if (!pinned && !unpinned) return;
+    const widths = new WeakMap<Element, number>();
+    if (pinned) widths.set(pinned, pinned.clientWidth);
+    if (unpinned) widths.set(unpinned, unpinned.clientWidth);
+    const observer = new ResizeObserver((entries) => {
+      let resized = false;
+      for (const entry of entries) {
+        const width = entry.contentRect.width;
+        const prev = widths.get(entry.target);
+        widths.set(entry.target, width);
+        if (prev !== undefined && Math.abs(width - prev) > 0.5) resized = true;
+      }
+      if (resized) {
+        pane.current
+          ?.querySelector('.editor-tab.active')
+          ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      }
+      syncTabScroll();
+    });
+    if (pinned) observer.observe(pinned);
+    if (unpinned) observer.observe(unpinned);
+    return () => observer.disconnect();
+  }, [hasPinnedTabs, syncTabScroll]);
   const activeBriefKey = activeTab?.kind === 'briefs' ? (activeTab.briefId ?? '') : '';
   const activeFindKey = `${workspace.active}:${activeBriefKey}`;
   const activeFile = activeTab && localFilePath(activeTab);
@@ -1992,7 +2085,7 @@ export function RecordPane({
   /** Selects the n-th tab (1–9) in `.workspace-header`, counting the leading chat tab in takeover mode. */
   const goToTab = useEffectEvent((n: number, event: KeyboardEvent) => {
     const onDestination = !!destination?.location.destination;
-    const open = tabs.filter((tab) => !(tab.id in closingTabs));
+    const open = orderedTabs.filter((tab) => !(tab.id in closingTabs));
     if (takeover) {
       if (n === 1) {
         if (!showChat) return;
@@ -2467,6 +2560,105 @@ export function RecordPane({
         .then((paths) => copyText(paths[property]))
         .catch(fail);
   };
+  const renderTab = (tab: WorkspaceTab) => {
+    // A view's tab leads with its icon, and a web page's with a globe.
+    const icon =
+      tab.kind === 'browser'
+        ? WEB_ICON
+        : tab.kind === 'reader'
+          ? 'M4 3.5h12v13H4z M7 7h6 M7 10h6 M7 13h4'
+          : views.find((view) => view.kind === tab.kind)?.path;
+    const docTabClass =
+      tab.kind === 'new-plan'
+        ? 'plan-tab'
+        : tab.kind === 'plan'
+          ? artifactKind(tab) === 'brief'
+            ? 'brief-tab'
+            : 'plan-tab'
+          : '';
+    return (
+      <div
+        className={`editor-tab ${shownTab === tab.id ? 'active' : ''} ${tab.pinned ? 'pinned' : ''} ${docTabClass} ${icon ? 'view-tab' : ''} ${draggedTab === tab.id ? 'dragging' : ''} ${tab.id in closingTabs ? 'closing' : settledTabs.has(tab.id) ? '' : 'opening'}`}
+        key={tab.id}
+        data-tab={tab.id}
+        data-pinned={tab.pinned ? 'true' : undefined}
+        style={
+          tab.id in closingTabs
+            ? ({ '--tab-width': `${closingTabs[tab.id]}px` } as CSSProperties)
+            : undefined
+        }
+        onAnimationEnd={(event) => {
+          if (event.target !== event.currentTarget) return;
+          if (tab.id in closingTabs) {
+            setClosingTabs((closing) =>
+              Object.fromEntries(Object.entries(closing).filter(([id]) => id !== tab.id)),
+            );
+            closeWorkspaceTabs((state) => closeTab(state, tab.id));
+          } else setSettledTabs((settled) => new Set(settled).add(tab.id));
+        }}
+        onPointerDown={(event) => dragTab(tab.id, event)}
+        onAuxClick={(event) => {
+          if (event.button === 1 && !tab.pinned) shutTab(tab.id, event.currentTarget);
+        }}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          setTabMenu({
+            tab,
+            x: event.clientX,
+            y: event.clientY,
+          });
+        }}
+      >
+        <button
+          role="tab"
+          id={`tab-${tab.id}`}
+          aria-controls={`panel-${tab.id}`}
+          aria-selected={shownTab === tab.id}
+          tabIndex={workspace.active === tab.id ? 0 : -1}
+          title={tab.kind === 'file' ? tab.path : title(tab)}
+          onClick={() => {
+            if (tabMoved.current) return;
+            // In the chat's place, choosing a tab brings the pane in front of the chat.
+            if (!visible) reveal();
+            change((state) => ({ ...state, active: tab.id }));
+          }}
+        >
+          {icon ? (
+            <svg viewBox="0 0 20 20" aria-hidden="true">
+              <path d={icon} />
+            </svg>
+          ) : tab.pinned ? (
+            <svg className="tab-pin-icon" viewBox="0 0 20 20" aria-hidden="true">
+              <path d={PIN_ICON} />
+            </svg>
+          ) : null}
+          <span className="editor-tab-title">{title(tab)}</span>
+        </button>
+        {tab.pinned ? (
+          dirty[tab.id] && (
+            <span className="pinned-dirty" aria-label="Unsaved changes" title="Unsaved changes">
+              ●
+            </span>
+          )
+        ) : (
+          <button
+            className={`close-tab ${dirty[tab.id] ? 'dirty' : ''}`}
+            aria-label={`Close ${title(tab)}`}
+            title="Close tab (unsaved drafts are kept)"
+            onClick={(event) => shutTab(tab.id, event.currentTarget.parentElement)}
+          >
+            {dirty[tab.id] ? (
+              <span aria-label="Unsaved changes">●</span>
+            ) : (
+              <svg viewBox="0 0 8 8" aria-hidden="true">
+                <path d="M1 1l6 6M7 1 1 7" />
+              </svg>
+            )}
+          </button>
+        )}
+      </div>
+    );
+  };
   return (
     <OpenBrief value={openBriefValue}>
       <aside className="document-pane" ref={pane} data-lightbox-scope="">
@@ -2694,143 +2886,60 @@ export function RecordPane({
               <span>{thread ? thread.title || 'New thread' : 'Chat'}</span>
             </button>
           )}
-          <div
-            className="editor-tabs"
-            role="tablist"
-            aria-label="Open editors"
-            onKeyDown={(event) => {
-              if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-              event.preventDefault();
-              const index = tabs.findIndex((tab) => tab.id === workspace.active);
-              const next =
-                event.key === 'Home'
-                  ? 0
-                  : event.key === 'End'
-                    ? tabs.length - 1
-                    : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
-              change((state) => ({ ...state, active: tabs[next].id }));
-              const buttons =
-                event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
-              buttons[next]?.focus();
-            }}
-          >
-            {tabs.map((tab) => {
-              // A view's tab leads with its icon, and a web page's with a globe.
-              const icon =
-                tab.kind === 'browser'
-                  ? WEB_ICON
-                  : tab.kind === 'reader'
-                    ? 'M4 3.5h12v13H4z M7 7h6 M7 10h6 M7 13h4'
-                    : views.find((view) => view.kind === tab.kind)?.path;
-              const docTabClass =
-                tab.kind === 'new-plan'
-                  ? 'plan-tab'
-                  : tab.kind === 'plan'
-                    ? artifactKind(tab) === 'brief'
-                      ? 'brief-tab'
-                      : 'plan-tab'
-                    : '';
-              return (
-                <div
-                  className={`editor-tab ${shownTab === tab.id ? 'active' : ''} ${tab.pinned ? 'pinned' : ''} ${docTabClass} ${icon ? 'view-tab' : ''} ${draggedTab === tab.id ? 'dragging' : ''} ${tab.id in closingTabs ? 'closing' : settledTabs.has(tab.id) ? '' : 'opening'}`}
-                  key={tab.id}
-                  data-tab={tab.id}
-                  data-pinned={tab.pinned ? 'true' : undefined}
-                  style={
-                    tab.id in closingTabs
-                      ? ({ '--tab-width': `${closingTabs[tab.id]}px` } as CSSProperties)
-                      : undefined
-                  }
-                  onAnimationEnd={(event) => {
-                    if (event.target !== event.currentTarget) return;
-                    if (tab.id in closingTabs) {
-                      setClosingTabs((closing) =>
-                        Object.fromEntries(Object.entries(closing).filter(([id]) => id !== tab.id)),
-                      );
-                      closeWorkspaceTabs((state) => closeTab(state, tab.id));
-                    } else setSettledTabs((settled) => new Set(settled).add(tab.id));
-                  }}
-                  onPointerDown={(event) => dragTab(tab.id, event)}
-                  onAuxClick={(event) => {
-                    if (event.button === 1 && !tab.pinned) shutTab(tab.id, event.currentTarget);
-                  }}
-                  onContextMenu={(event) => {
-                    event.preventDefault();
-                    setTabMenu({
-                      tab,
-                      x: event.clientX,
-                      y: event.clientY,
-                    });
-                  }}
-                >
-                  <button
-                    role="tab"
-                    id={`tab-${tab.id}`}
-                    aria-controls={`panel-${tab.id}`}
-                    aria-selected={shownTab === tab.id}
-                    tabIndex={workspace.active === tab.id ? 0 : -1}
-                    title={tab.kind === 'file' ? tab.path : title(tab)}
-                    onClick={() => {
-                      if (tabMoved.current) return;
-                      // In the chat's place, choosing a tab brings the pane in front of the chat.
-                      if (!visible) reveal();
-                      change((state) => ({ ...state, active: tab.id }));
-                    }}
-                  >
-                    {icon ? (
-                      <svg viewBox="0 0 20 20" aria-hidden="true">
-                        <path d={icon} />
-                      </svg>
-                    ) : tab.pinned ? (
-                      <svg className="tab-pin-icon" viewBox="0 0 20 20" aria-hidden="true">
-                        <path d={PIN_ICON} />
-                      </svg>
-                    ) : null}
-                    <span className="editor-tab-title">{title(tab)}</span>
-                  </button>
-                  {tab.pinned ? (
-                    dirty[tab.id] && (
-                      <span
-                        className="pinned-dirty"
-                        aria-label="Unsaved changes"
-                        title="Unsaved changes"
-                      >
-                        ●
-                      </span>
-                    )
-                  ) : (
-                    <button
-                      className={`close-tab ${dirty[tab.id] ? 'dirty' : ''}`}
-                      aria-label={`Close ${title(tab)}`}
-                      title="Close tab (unsaved drafts are kept)"
-                      onClick={(event) => shutTab(tab.id, event.currentTarget.parentElement)}
-                    >
-                      {dirty[tab.id] ? (
-                        <span aria-label="Unsaved changes">●</span>
-                      ) : (
-                        <svg viewBox="0 0 8 8" aria-hidden="true">
-                          <path d="M1 1l6 6M7 1 1 7" />
-                        </svg>
-                      )}
-                    </button>
-                  )}
+          <div className="workspace-tab-area">
+            <div
+              ref={tabstripRef}
+              className={`editor-tabstrip ${pinnedTabs.length > 0 ? 'has-pinned' : ''} ${unpinnedTabs.length > 0 ? 'has-unpinned' : ''}`}
+              role="tablist"
+              aria-label="Open editors"
+              onKeyDown={(event) => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                if (orderedTabs.length === 0) return;
+                event.preventDefault();
+                const index = orderedTabs.findIndex((tab) => tab.id === workspace.active);
+                const next =
+                  event.key === 'Home'
+                    ? 0
+                    : event.key === 'End'
+                      ? orderedTabs.length - 1
+                      : index < 0
+                        ? event.key === 'ArrowRight'
+                          ? 0
+                          : orderedTabs.length - 1
+                        : (index + (event.key === 'ArrowRight' ? 1 : -1) + orderedTabs.length) %
+                          orderedTabs.length;
+                change((state) => ({ ...state, active: orderedTabs[next].id }));
+                const buttons =
+                  event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+                buttons[next]?.focus();
+              }}
+            >
+              {pinnedTabs.length > 0 && (
+                <div ref={pinnedTabsRef} className="editor-tabs-pinned" onScroll={syncTabScroll}>
+                  {pinnedTabs.map(renderTab)}
                 </div>
-              );
-            })}
+              )}
+              {pinnedTabs.length > 0 && unpinnedTabs.length > 0 && (
+                <div className="editor-tabs-divider" aria-hidden="true" />
+              )}
+              <div ref={unpinnedTabsRef} className="editor-tabs" onScroll={syncTabScroll}>
+                {unpinnedTabs.map(renderTab)}
+              </div>
+            </div>
+            {/* After the last tab, as a browser has it; in a column its menu keeps to the pane. */}
+            <ViewMenu
+              views={viewMenu}
+              end={!takeover}
+              hint={pages ? 'Open a view or a browser tab' : 'Open a view'}
+              mark={setPlusMark}
+              shown={(open) => {
+                // The menu opens where the hints are: they wait while it is open, and opening it
+                // is having seen the hint about it.
+                setViewsOpen(open);
+                if (open && stripHint === null) hintStrip('plus');
+              }}
+            />
           </div>
-          {/* After the last tab, as a browser has it; in a column its menu keeps to the pane. */}
-          <ViewMenu
-            views={viewMenu}
-            end={!takeover}
-            hint={pages ? 'Open a view or a browser tab' : 'Open a view'}
-            mark={setPlusMark}
-            shown={(open) => {
-              // The menu opens where the hints are: they wait while it is open, and opening it
-              // is having seen the hint about it.
-              setViewsOpen(open);
-              if (open && stripHint === null) hintStrip('plus');
-            }}
-          />
           <div className="strip-tools">
             <button
               ref={tabSearchButtonRef}
@@ -3158,9 +3267,12 @@ export function RecordPane({
                               plan={plan}
                               commands={commandsFor(tab.id)}
                               viewActions={workspace.active === tab.id ? viewActions : null}
+                              documentActions={workspace.active === tab.id ? documentIcons : null}
+                              active={visible && workspace.active === tab.id}
                               changed={(dirty) => editorChanged(tab.id, dirty)}
                               view={(path) => void view(path, owner).catch(fail)}
                               quoteTarget={quoteTarget}
+                              pageReplies={config.pageReplies}
                               openPalette={() => {
                                 select(owner.id);
                                 openPalette();
@@ -3350,9 +3462,12 @@ export function RecordPane({
                             plan={plan}
                             commands={commandsFor(tab.id)}
                             viewActions={workspace.active === tab.id ? viewActions : null}
+                            documentActions={workspace.active === tab.id ? documentIcons : null}
+                            active={visible && workspace.active === tab.id}
                             changed={(dirty, name) => editorChanged(tab.id, dirty, name)}
                             view={(path) => void view(path, owner).catch(fail)}
                             quoteTarget={quoteTarget}
+                            pageReplies={config.pageReplies}
                             openPalette={() => {
                               select(owner.id);
                               openPalette();

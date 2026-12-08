@@ -1361,6 +1361,173 @@ describe('transcript cache', () => {
     expect(trimmed.items.some((entry) => entry.id === 'item-1')).toBe(false);
     expect(trimmed.items.some((entry) => entry.id === 'item-2')).toBe(true);
   });
+
+  it('refreshes a warm peer thread on revisit after transcript-stale without showing a loading state', async () => {
+    const first = item(1, { threadId: 'peer', kind: 'user', text: 'Run checks' });
+    const finalReply = item(2, {
+      threadId: 'peer',
+      kind: 'assistant',
+      text: 'All checks passed.',
+      reply: true,
+    });
+    const secondFetch = deferred<TranscriptPage>();
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page([first], null, 'peer'))
+      .mockReturnValueOnce(secondFetch.promise);
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+
+    // Visit peer thread once (warm in cache), then switch away.
+    const leave = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    expect(cache.get('peer').items.map((entry) => entry.id)).toEqual(['item-1']);
+    leave();
+    await Promise.resolve();
+
+    // Hub defers items under PEER_TAIL and emits river-pilot-transcript-stale -> reread(['peer']).
+    // Unsubscribed thread stays silent (0 background RPCs).
+    cache.reread(['peer']);
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    // Revisit: warm items stay visible immediately (no loading flash), while fresh page loads.
+    const listener = vi.fn();
+    const rejoin = cache.subscribe('peer', listener);
+    void cache.ensure('peer');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(cache.get('peer').loaded).toBe(true);
+    expect(cache.get('peer').loading).toBe(false);
+    expect(cache.get('peer').items.map((entry) => entry.id)).toEqual(['item-1']);
+
+    secondFetch.resolve(page([first, finalReply], null, 'peer'));
+    await vi.waitFor(() =>
+      expect(cache.get('peer').items.map((entry) => entry.text)).toEqual([
+        'Run checks',
+        'All checks passed.',
+      ]),
+    );
+    rejoin();
+  });
+
+  it('belt-and-braces: refreshes warm peer thread on revisit even against an older hub without transcript-stale, without double-fetching in StrictMode or touching local threads', async () => {
+    const peerInitial = item(1, { threadId: 'peer', kind: 'user', text: 'Prompt' });
+    const peerReply = item(2, { threadId: 'peer', kind: 'assistant', text: 'Done!' });
+    const localInitial = item(1, { threadId: 'local', kind: 'user', text: 'Local prompt' });
+    const fetch = vi.fn(async (threadId: string) => {
+      if (threadId === 'local') return page([localInitial], null, 'local');
+      return fetch.mock.calls.filter(([id]) => id === 'peer').length === 1
+        ? page([peerInitial], null, 'peer')
+        : page([peerInitial, peerReply], null, 'peer');
+    });
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'peer');
+
+    // Load both a local and a peer thread.
+    const stopLocal = cache.subscribe('local', vi.fn());
+    await cache.ensure('local');
+    const stopPeer = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    // StrictMode synchronous unmount + remount must NOT trigger an extra fetch for peer thread.
+    stopPeer();
+    const strictRemount = cache.subscribe('peer', vi.fn());
+    await Promise.resolve();
+    await cache.ensure('peer');
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    // Real switch away from both threads (microtask flushes while unsubscribed).
+    stopLocal();
+    strictRemount();
+    await Promise.resolve();
+
+    // Old hub emits only a thread-status row (no river-pilot-transcript-stale) while away.
+    cache.apply({
+      kind: 'thread',
+      threadId: 'peer',
+      thread: { id: 'peer', status: 'idle' } as Thread,
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    // Revisiting local thread uses the warm cache with 0 RPCs.
+    const rejoinLocal = cache.subscribe('local', vi.fn());
+    await cache.ensure('local');
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    // Revisiting peer thread refreshes in background and brings the completed reply.
+    const rejoinPeer = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    await vi.waitFor(() =>
+      expect(cache.get('peer').items.map((entry) => entry.text)).toEqual(['Prompt', 'Done!']),
+    );
+    expect(fetch).toHaveBeenCalledTimes(3);
+    rejoinLocal();
+    rejoinPeer();
+  });
+
+  it('refreshes a currently subscribed peer thread immediately when reread arrives (split view / post-Focus confirmation)', async () => {
+    const first = item(1, { threadId: 'split-peer', kind: 'user', text: 'Working' });
+    const reply = item(2, { threadId: 'split-peer', kind: 'assistant', text: 'Completed reply' });
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page([first], null, 'split-peer'))
+      .mockResolvedValueOnce(page([first, reply], null, 'split-peer'));
+    const cache = createTranscriptCache(fetch, undefined, (id) => id === 'split-peer');
+
+    const stop = cache.subscribe('split-peer', vi.fn());
+    await cache.ensure('split-peer');
+    expect(cache.get('split-peer').items).toHaveLength(1);
+
+    // `river-pilot-transcript-stale` triggers `reread(['split-peer'])` while subscribed.
+    cache.reread(['split-peer']);
+    await vi.waitFor(() =>
+      expect(cache.get('split-peer').items.map((entry) => entry.text)).toEqual([
+        'Working',
+        'Completed reply',
+      ]),
+    );
+    expect(fetch).toHaveBeenCalledTimes(2);
+    stop();
+  });
+
+  it('marks a newly created provisional peer thread for refresh when left before confirmed()', async () => {
+    const first = item(1, { threadId: 'new-peer', kind: 'user', text: 'First prompt' });
+    const reply = item(2, { threadId: 'new-peer', kind: 'assistant', text: 'Finished!' });
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page([first, reply], null, 'new-peer'));
+    const peerIds = new Set<string>();
+    const cache = createTranscriptCache(
+      fetch,
+      undefined,
+      (id, host) => peerIds.has(id) || (host !== undefined && host !== 'local-host'),
+    );
+
+    // Provisional thread created on desktop (`held: true`, `loaded: true`, `items: []`).
+    cache.created('new-peer');
+    const leave = cache.subscribe('new-peer', vi.fn());
+    expect(cache.get('new-peer').items).toEqual([]);
+    expect(cache.get('new-peer').loaded).toBe(true);
+
+    // User switches away before `workflow create` resolves (no background events yet).
+    leave();
+    await Promise.resolve();
+    peerIds.add('new-peer');
+
+    // `confirmed()` clears `held` and marks the unsubscribed peer entry `needsRefresh` (0 eager RPCs).
+    cache.confirmed('new-peer');
+    expect(fetch).toHaveBeenCalledTimes(0);
+
+    // Revisit refreshes in background and shows the completed reply instead of staying empty.
+    const rejoin = cache.subscribe('new-peer', vi.fn());
+    await cache.ensure('new-peer');
+    await vi.waitFor(() =>
+      expect(cache.get('new-peer').items.map((entry) => entry.text)).toEqual([
+        'First prompt',
+        'Finished!',
+      ]),
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+    rejoin();
+  });
 });
 
 describe('transcript item merge', () => {

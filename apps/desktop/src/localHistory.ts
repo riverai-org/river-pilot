@@ -76,7 +76,7 @@ export const HISTORY_STORAGE = [
   'river-pilot-seen-needs',
   'river-pilot-page-grants',
   'river-pilot-brief-state:',
-  'river-pilot-page-state',
+  'river-pilot-brief-ack-ledger',
 ];
 
 /**

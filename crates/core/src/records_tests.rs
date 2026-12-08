@@ -99,6 +99,7 @@ fn archive_needs_fixture(store: &mut Store, id: &str, first_pr: u64) -> Result<V
             blocked_on: Some("Choose an approach".into()),
             context: Some("Two approaches fit; they trade speed for safety.".into()),
             recommendation: None,
+            recommendations: Vec::new(),
             priority: None,
             options: Vec::new(),
             multiple: false,

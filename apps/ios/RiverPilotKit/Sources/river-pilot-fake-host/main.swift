@@ -457,6 +457,12 @@ actor HostSession {
                     reply = ["type": "result", "host": own, "id": id, "result": ["id": frame["args"]?["id"] ?? .null]]
                 case "act", "command", "answer_question", "dismiss_question":
                     reply = ["type": "result", "host": own, "id": id, "result": [:]]
+                case "plans":
+                    reply = ["type": "result", "host": own, "id": id, "result": ["plans": [], "threads": []]]
+                case "plan":
+                    reply = ["type": "result", "host": own, "id": id, "result": .null]
+                case "read_brief":
+                    reply = ["type": "result", "host": own, "id": id, "result": ["briefs": []]]
                 case "directory", "sync", "turns":
                     do {
                         let result = try SyncFixtures.result(call, frame["args"] ?? [:])

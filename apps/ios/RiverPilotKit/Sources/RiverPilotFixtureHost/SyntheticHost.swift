@@ -126,6 +126,9 @@ public struct SyntheticHost: Sendable {
         case "transcript_page":
             return transcriptPage(thread: args["threadId"]?.stringValue ?? "", before: args["before"]?.numberValue.map { Int($0) })
         case "dashboard": return dashboard()
+        case "plans": return plans()
+        case "plan": return plan(args)
+        case "read_brief": return readBrief(args)
         case "directory": return directory(args)
         case "sync": return sync(args)
         case "turns": return try turns(args)
@@ -167,7 +170,7 @@ public struct SyntheticHost: Sendable {
             "retired": false, "retiredTitles": .object(retiredTitles),
             "capabilities": [
                 "questionBatches": true, "questionDismiss": true, "models": true, "sidebarOrder": true, "dashboard": true, "sync": true,
-                "turns": true, "items": true, "syncHead": true, "commands": true,
+                "turns": true, "items": true, "syncHead": true, "commands": true, "documents": true,
             ],
         ]
     }
@@ -187,6 +190,57 @@ public struct SyntheticHost: Sendable {
             page["latestReplyId"] = reply > 0 ? .string(Self.itemId(t, reply)) : .null
         }
         return .object(page)
+    }
+
+    public func plans() -> JSONValue {
+        let live = threads.filter(\.live)
+        let plans: [JSONValue] = live.prefix(3).enumerated().map { index, thread in
+            [
+                "id": .string("plan-\(index)"), "kind": "plan", "title": .string("Plan for \(thread.title)"),
+                "summary": .string("Overview of the plan"), "state": index == 0 ? "active" : "completed",
+                "threadId": .string(thread.id),
+            ]
+        }
+        let planThreads: [JSONValue] = live.prefix(3).map { thread in
+            ["id": .string(thread.id), "title": .string(thread.title)]
+        }
+        return ["plans": .array(plans), "threads": .array(planThreads)]
+    }
+
+    public func plan(_ args: JSONValue) -> JSONValue {
+        guard let id = args["id"]?.stringValue else { return .null }
+        let live = threads.filter(\.live)
+        guard let thread = live.first else { return .null }
+        return [
+            "id": .string(id), "kind": "plan", "title": .string("Plan for \(thread.title)"),
+            "summary": .string("Overview of the plan"), "text": .string("# Detailed plan\n\nThis is the plan body."),
+            "state": "active", "threadId": .string(thread.id),
+            "todos": .array([
+                ["id": "t1", "content": "First task", "status": "completed"],
+                ["id": "t2", "content": "Second task", "status": "in_progress"],
+                ["id": "t3", "content": "Third task", "status": "pending"],
+            ]),
+        ]
+    }
+
+    public func readBrief(_ args: JSONValue) -> JSONValue {
+        if let id = args["id"]?.stringValue {
+            let live = threads.filter(\.live)
+            guard let thread = live.first else { return .null }
+            return [
+                "id": .string(id), "title": .string("Brief on \(thread.title)"),
+                "summary": .string("A one-sentence summary"), "text": .string("# Brief body\n\nDetailed write-up."),
+                "threadId": .string(thread.id),
+            ]
+        }
+        let live = threads.filter(\.live)
+        let briefs: [JSONValue] = live.prefix(2).enumerated().map { index, thread in
+            [
+                "id": .string("brief-\(index)"), "title": .string("Brief on \(thread.title)"),
+                "summary": .string("A one-sentence summary"), "threadId": .string(thread.id),
+            ]
+        }
+        return ["briefs": .array(briefs)]
     }
 
     public func dashboard() -> JSONValue {

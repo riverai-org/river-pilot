@@ -248,6 +248,7 @@ fn requests() -> Vec<Request> {
             }),
         },
         Request::ListWorkspaceFiles {
+            known: None,
             cwd: cwd.clone(),
             host: host.clone(),
         },
@@ -282,6 +283,7 @@ fn requests() -> Vec<Request> {
             host: host.clone(),
         },
         Request::ReadImage {
+            known: None,
             path: p.clone(),
             cwd: cwd.clone(),
             host: host.clone(),

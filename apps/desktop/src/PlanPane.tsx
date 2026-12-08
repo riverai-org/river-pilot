@@ -38,8 +38,10 @@ import {
 } from './liveSave';
 import { workspacePath } from './workspace';
 import { fileHost } from './hosts';
-import { FileThread } from './hooks';
+import { FileHost, FileThread } from './hooks';
 import { useOwnerSupports } from './HostChip';
+import { useLaunchCommitted } from './compose';
+import { useSubmitting } from './outbox';
 import { registerPlanDraft } from './planDrafts';
 import { rememberSavedPlan } from './planStore';
 import { copyRichSelection } from './richCopy';
@@ -63,11 +65,17 @@ export function PlanPane(props: {
   view(path: string): void;
   /** Where text selected in the preview quotes to; absent with no chat to quote in. */
   quoteTarget?: QuoteTarget;
+  /** Opt-in (`config.pageReplies`) enabling interactive Rich HTML brief replies. */
+  pageReplies?: boolean;
+  /** Whether this tab is currently visible; defaults to true. */
+  active?: boolean;
   openPalette(): void;
   saved(plan: Artifact): void;
   trashed(plan: Artifact): void;
   commands: RefObject<EditorCommands | null>;
   viewActions: HTMLDivElement | null;
+  /** Right side of the document action row where the brief reply-permission icon portals. */
+  documentActions?: HTMLDivElement | null;
   changed(dirty: boolean, name: string): void;
 }) {
   return (
@@ -77,11 +85,13 @@ export function PlanPane(props: {
           <p>This plan is in Trash. Restore it from the Plans list.</p>
         </div>
       ) : (
-        // A plan's links are its owner's, as in its chat: a failed one is reported there, also
-        // where the pane shows another thread's plan.
-        <FileThread value={props.thread.id}>
-          <PlanSession {...props} />
-        </FileThread>
+        // A plan or brief's links and interactive replies belong to its owning thread and host,
+        // even when opened from the global Briefs tab beside another thread in the chat pane.
+        <FileHost value={fileHost(props.thread) ?? null}>
+          <FileThread value={props.thread.id}>
+            <PlanSession {...props} />
+          </FileThread>
+        </FileHost>
       )}
     </section>
   );
@@ -101,21 +111,27 @@ function PlanSession({
   thread,
   view,
   quoteTarget,
+  pageReplies = false,
+  active = true,
   openPalette,
   saved,
   trashed,
   commands,
   viewActions,
+  documentActions = null,
   changed,
 }: {
   plan?: Artifact;
   thread: Thread;
   view(path: string): void;
   quoteTarget?: QuoteTarget;
+  pageReplies?: boolean;
+  active?: boolean;
   saved(plan: Artifact): void;
   trashed(plan: Artifact): void;
   commands: RefObject<EditorCommands | null>;
   viewActions: HTMLDivElement | null;
+  documentActions?: HTMLDivElement | null;
   changed(dirty: boolean, name: string): void;
   openPalette(): void;
 }) {
@@ -147,7 +163,20 @@ function PlanSession({
           plan.recoveredHtmlRevision !== local.recoveredHtmlRevision)))
       ? plan
       : local;
+  const ownerHost = fileHost(thread) ?? null;
+  const ownerSubmitting = useSubmitting(thread.id);
+  const launchIsCommitted = useLaunchCommitted();
+  const replyTarget: QuoteTarget = {
+    threadId: thread.id,
+    locked: ownerSubmitting || !launchIsCommitted,
+  };
   const ownerSupportsRichHtml = useOwnerSupports(thread.host, RICH_HTML_BRIEFS_CAPABILITY);
+  const briefArtifact =
+    latest?.kind === 'brief' ? latest : plan?.kind === 'brief' ? plan : undefined;
+  // Disable persisted brief identity while viewing unsaved/recovered edits so
+  // draft scripts cannot overwrite/evict the saved brief's state or send replies
+  // stamped with unpersisted bytes.
+  const briefId = editing ? undefined : briefArtifact?.id;
   const savedHtmlBrief = briefHtmlSource(latest);
   // Classify editor chrome/mode from the saved artifact so typing or pasting
   // HTML tokens mid-edit never unmounts the active editor or flips its header.
@@ -754,12 +783,19 @@ function PlanSession({
         </div>
       ) : canRenderInlineHtml ? (
         <div className="document-body file-preview html-file-preview rich-html-brief">
-          <RichHtmlBrief
-            html={currentSource}
-            title={editing ? draft.name : (latest?.title ?? draft.name)}
-            openDocument={view}
-            quoteTarget={quoteTarget}
-          />
+          {active && (
+            <RichHtmlBrief
+              briefId={briefId}
+              html={currentSource}
+              title={editing ? draft.name : (latest?.title ?? draft.name)}
+              host={ownerHost}
+              openDocument={view}
+              quoteTarget={quoteTarget}
+              replyTarget={replyTarget}
+              pageReplies={pageReplies}
+              toolbar={documentActions}
+            />
+          )}
         </div>
       ) : (
         <DocumentReaderLayout

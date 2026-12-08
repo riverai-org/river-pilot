@@ -835,6 +835,10 @@ pub struct Question {
     #[serde(default)]
     pub multiple: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommendation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommendations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<crate::questions::Answer>,
 }
 

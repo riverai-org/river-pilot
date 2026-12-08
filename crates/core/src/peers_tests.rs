@@ -855,7 +855,7 @@ async fn a_later_link_up_fetches_the_threads_that_changed_and_no_snapshot() -> R
     assert_eq!(first[0].0, "snapshot");
     assert_eq!(first[0].1.len(), 5);
     let cursor = pair.hub.state.store.lock().peer_cursor(&pair.host)?;
-    let (generation, through) = cursor.expect("a snapshot leaves a cursor");
+    let (generation, through, _) = cursor.expect("a snapshot leaves a cursor");
     pair.hub
         .state
         .store
@@ -895,7 +895,7 @@ async fn a_later_link_up_fetches_the_threads_that_changed_and_no_snapshot() -> R
         "deleted on its owner"
     );
     assert!(store.find_thread(&moved)?.is_none(), "it left its owner");
-    let (after, moved_to) = store.peer_cursor(&pair.host)?.expect("the cursor is kept");
+    let (after, moved_to, _) = store.peer_cursor(&pair.host)?.expect("the cursor is kept");
     assert_eq!(after, generation);
     assert!(moved_to > through);
     Ok(())
@@ -1073,7 +1073,10 @@ async fn a_hub_whose_cursor_cannot_be_served_takes_a_snapshot() -> Result<()> {
     assert_eq!(rebased[..2], ["snapshot_since", "snapshot"]);
     let generation = log::generation(&pair.owner.state.store.lock().conn)?;
     let cursor = pair.hub.state.store.lock().peer_cursor(&pair.host)?;
-    assert_eq!(cursor.map(|(generation, _)| generation), Some(generation));
+    assert_eq!(
+        cursor.map(|(generation, _, _)| generation),
+        Some(generation)
+    );
     let current = names(link_up(&pair).await?);
     assert_eq!(current[0], "snapshot_since");
     assert!(!current.contains(&"snapshot"), "{current:?}");
@@ -1098,7 +1101,7 @@ async fn a_snapshot_that_names_no_log_seq_leaves_no_cursor() -> Result<()> {
     snapshot["changeGeneration"] = json!("one");
     snapshot["changeThrough"] = json!(7);
     crate::replica::apply_snapshot_to(&mut store, HOST, &snapshot)?;
-    assert_eq!(store.peer_cursor(HOST)?, Some(("one".into(), 7)));
+    assert_eq!(store.peer_cursor(HOST)?, Some(("one".into(), 7, None)));
     crate::replica::apply_snapshot_to(&mut store, HOST, &json!({"threads": [], "warps": []}))?;
     assert_eq!(store.peer_cursor(HOST)?, None);
     Ok(())
@@ -3618,6 +3621,7 @@ async fn stale_shared_snapshot_does_not_tombstone_thread_created_after_snapshot_
             "dissolvedWarps": [],
         }),
         Some(&pre_existing),
+        None,
     )?;
 
     let store = core.state.store.lock();

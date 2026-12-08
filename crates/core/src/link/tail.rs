@@ -49,6 +49,7 @@ const BATCH: Limits = Limits {
 const PASSED: &[&str] = &[
     "river-pilot-hosts",
     "river-pilot-peer-synced",
+    crate::peers::TRANSCRIPT_STALE,
     "river-pilot-needs-human",
     "river-pilot-repo-urls",
     "river-pilot-config",
@@ -1144,5 +1145,30 @@ mod tests {
         drop(lines);
         let _ = server.await;
         Ok(())
+    }
+
+    #[test]
+    fn take_forwards_transcript_stale_without_coalescing_distinct_batches() {
+        let mut out = Outgoing::default();
+        let mut live = Live::default();
+        let mut totals = Totals::default();
+        let mut peers = Encoder::default();
+        let first = format!(
+            r#"{{"event":"{}","payload":{{"host":"remote","threads":["t1"]}},"from":"remote"}}"#,
+            crate::peers::TRANSCRIPT_STALE
+        );
+        let second = format!(
+            r#"{{"event":"{}","payload":{{"host":"remote","threads":["t2"]}},"from":"remote"}}"#,
+            crate::peers::TRANSCRIPT_STALE
+        );
+        take(&first, "mac", &mut out, &mut live, &mut totals, &mut peers);
+        take(&second, "mac", &mut out, &mut live, &mut totals, &mut peers);
+        let one = out.pop().expect("first transcript-stale batch forwarded");
+        let two = out
+            .pop()
+            .expect("second transcript-stale batch must not coalesce away");
+        assert!(one.contains(r#""threads":["t1"]"#), "{one}");
+        assert!(two.contains(r#""threads":["t2"]"#), "{two}");
+        assert!(out.pop().is_none());
     }
 }

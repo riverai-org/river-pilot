@@ -115,6 +115,7 @@ describe('HTML file preview', () => {
       check('parentDoc', () => parent.document.title);
       check('parentStorage', () => parent.localStorage.getItem('river-pilot-preview-secret'));
       check('ownStorage', () => localStorage.length);
+      check('ownSessionStorage', () => sessionStorage.length);
       check('isolatedHandler', () => typeof (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.riverPilotPreview));
       check('windowOpen', () => String(window.open(SINK + '/popup')));
       check('topNav', () => { top.location.href = SINK + '/top'; return 'allowed'; });
@@ -209,7 +210,8 @@ describe('HTML file preview', () => {
       assert.equal(received.data.internalsParent, 'ERR:SecurityError');
       assert.equal(received.data.parentDoc, 'ERR:SecurityError');
       assert.equal(received.data.parentStorage, 'ERR:SecurityError');
-      assert.equal(received.data.ownStorage, 'ERR:SecurityError');
+      assert.equal(received.data.ownStorage, '0');
+      assert.equal(received.data.ownSessionStorage, 'ERR:SecurityError');
       assert.equal(
         received.data.isolatedHandler,
         'undefined',

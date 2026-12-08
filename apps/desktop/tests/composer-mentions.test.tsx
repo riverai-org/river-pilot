@@ -9,7 +9,9 @@ import { mentionToken, type MentionCandidate } from '../src/threadMentions';
 import { createTranscriptCache } from '../src/transcripts';
 import { defaultConfig, type Thread } from '../src/types';
 
-vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => undefined) }));
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(async (command: string) => (command === 'list_workspace_files' ? [] : undefined)),
+}));
 vi.mock('../src/compose', () => ({
   useLaunchCommitted: () => true,
   launchCommitted: () => Promise.resolve(),

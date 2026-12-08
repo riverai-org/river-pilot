@@ -9,7 +9,7 @@ import {
 } from 'react';
 import { withoutCitationMarkers } from './citationMarkers';
 import { ThreadRepositories } from './githubRepositories';
-import { Actions, Recommendation } from './hooks';
+import { Actions, Recommendation, recommendedOptions } from './hooks';
 import type { DockDecision } from './dockDecisions';
 import { Markdown } from './Markdown';
 import { copyRichSelection } from './richCopy';
@@ -197,7 +197,7 @@ export const DecisionDock = memo(function DecisionDock({
                       </div>
                     )}
                     <div className="dock-form" data-single={questions.length === 1 || undefined}>
-                      <Recommendation value={need?.recommendation}>
+                      <Recommendation value={need ? recommendedOptions(need) : undefined}>
                         <QuestionCard
                           item={item}
                           cwd={cwd}

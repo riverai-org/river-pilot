@@ -50,7 +50,8 @@ import { PeerExchange, PeerMessage } from './PeerMessage';
 import { copyRichSelection } from './richCopy';
 import { QuoteSelection, quoteText, useInsertRequests, useQuoteRequests } from './QuoteSelection';
 import { briefArchived, useBriefState } from './briefState';
-import { useBriefSummaries } from './planStore';
+import { useBriefSummaries, usePlanReference } from './planStore';
+import { briefIdFromPagePath } from './pageBridge';
 import { rememberable } from './Memory';
 import { RememberDialog } from './RememberDialog';
 import { groupPeers, latestPeerReplyId, peerExchange, type PeerRow } from './peerRows';
@@ -180,7 +181,13 @@ import { formatDuration, useNow } from './Trace';
 import { ActivityTiming } from './ActivityTiming';
 import { ContextRing, ContextUsage, useOwnerStats } from './ContextUsage';
 import { contextSummary, SkillsDialog, type ThreadContext } from './SkillsDialog';
-import { DecisionBriefs, Recommendation, ThreadDirectory, useDismiss } from './hooks';
+import {
+  DecisionBriefs,
+  Recommendation,
+  ThreadDirectory,
+  recommendedOptions,
+  useDismiss,
+} from './hooks';
 import { DecisionBrief } from './DecisionBrief';
 import { useReportOverComposer } from './reportPlacement';
 import { fileToken, lastSentText, useFileMatches, useGrowWithText } from './composerAssist';
@@ -2526,7 +2533,9 @@ export const Transcript = memo(function Transcript({
           </div>
         )}
         {entry.kind === 'question' ? (
-          <Recommendation value={briefs.get(entry.id)?.recommendation}>
+          <Recommendation
+            value={briefs.get(entry.id) ? recommendedOptions(briefs.get(entry.id)) : undefined}
+          >
             <DecisionBrief
               need={briefs.get(entry.id)}
               cwd={cwd}
@@ -3089,6 +3098,12 @@ function AnswerLabel({ link }: { link: AnswerLink }) {
   );
 }
 
+/** Resolves a `brief:<id>` page-reply chip to the brief's title without fetching the index for non-brief rows. */
+function BriefReplyLabel({ id, fallback }: { id: string; fallback: string }) {
+  const brief = usePlanReference(id);
+  return <>{brief?.title || fallback}</>;
+}
+
 export const UserMessage = memo(function UserMessage({
   item,
   question,
@@ -3122,6 +3137,7 @@ export const UserMessage = memo(function UserMessage({
   const references = useContext(ThreadRepositories);
   const message = messageOf(item);
   const pageReply = message.type === 'text' ? message.page : undefined;
+  const briefReplyId = pageReply ? briefIdFromPagePath(pageReply.path) : undefined;
   const pageReplyName = pageReply
     ? (pageReply.path.split(/[\\/]/).filter(Boolean).pop() ?? pageReply.path)
     : undefined;
@@ -3213,13 +3229,18 @@ export const UserMessage = memo(function UserMessage({
           <button
             type="button"
             className="message-reference page-reply-reference"
-            title={`${pageReply.path} (${pageReply.sha256.slice(0, 12)})`}
+            title={
+              briefReplyId
+                ? `Brief reply (${pageReply.sha256.slice(0, 12)})`
+                : `${pageReply.path} (${pageReply.sha256.slice(0, 12)})`
+            }
             disabled={!pageReply.host && !openDocument}
             onClick={() => {
               openPageSource(pageReply);
             }}
           >
-            From {pageReplyName}
+            From{' '}
+            {briefReplyId ? <BriefReplyLabel id={briefReplyId} fallback="brief" /> : pageReplyName}
           </button>
         )}
         {answers?.length ? (

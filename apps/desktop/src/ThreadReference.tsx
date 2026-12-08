@@ -1,4 +1,4 @@
-import { useContext, useRef, useState } from 'react';
+import { useContext, useRef, useState, type ReactNode } from 'react';
 import { isContextMenuOnSpanningLinkSelection } from './contextMenuGuard';
 import { FileThread, OpenThread, ThreadTitles } from './hooks';
 import { copyLinkReference, shouldIgnoreLinkClick } from './linkActions';
@@ -20,12 +20,15 @@ export function followThreadReference(open: () => void) {
 export function ThreadReference({
   id,
   label,
+  fallback,
   presentation,
   open,
   chatLink = false,
 }: {
   id: string;
   label?: string;
+  /** Shown as plain text when a bare `thread:<uuid>` does not match a known thread. */
+  fallback?: ReactNode;
   presentation?: { label: string; title: string };
   open?(id: string): void;
   /** A link in a message of a thread's chat: its click is reported as `link_opened`, not as
@@ -39,6 +42,7 @@ export function ThreadReference({
   const [menu, setMenu] = useState<{ x: number; y: number }>();
   const mention = label !== undefined;
   const currentTitle = titles[id];
+  if (!currentTitle && !open && fallback !== undefined) return fallback;
   const disabled = open ? false : !currentTitle || !openThread;
   const title =
     mention && label

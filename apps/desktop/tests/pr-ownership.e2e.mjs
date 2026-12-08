@@ -379,9 +379,7 @@ describe('Explicit PR ownership', () => {
         owner,
         urls.map((url, index) => ({ kind: 'pr_approval', url, title: `Merge ${index + 1}` })),
       );
-      const badge = $(`.thread-row[data-thread="${owner}"] .thread-needs-human`);
-      await badge.waitForDisplayed();
-      await badge.click();
+      await workflow(owner, 'ui', { action: 'open_document', document: 'status' });
       await $('#panel-needs:not([hidden]) .status-needs').waitForDisplayed();
       await browser.waitUntil(() =>
         browser.execute(

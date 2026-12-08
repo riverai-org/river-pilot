@@ -1205,6 +1205,7 @@ fn snapshot_reconciles_deferred_and_retired_open_items_via_partial_index() -> Re
         false,
         None,
         Some(&eager),
+        None,
     )?;
     assert!(applied.open_items_changed);
     assert!(applied.catch_up.is_empty());
@@ -1241,6 +1242,7 @@ fn snapshot_reconciles_deferred_and_retired_open_items_via_partial_index() -> Re
         false,
         None,
         Some(&eager),
+        None,
     )?;
     assert!(cleared_applied.open_items_changed);
     assert_eq!(ids_of(&store, T2)?, Vec::<String>::new());
@@ -1253,7 +1255,100 @@ fn snapshot_reconciles_deferred_and_retired_open_items_via_partial_index() -> Re
         false,
         None,
         Some(&eager),
+        None,
     )?;
     assert!(!again.open_items_changed);
+    Ok(())
+}
+
+#[test]
+fn snapshot_with_flags_writes_digest_into_peer_cursors() -> Result<()> {
+    let (_root, mut store) = store()?;
+    let thread = peer_thread(&store, T1);
+    store.replica_put_thread(&thread)?;
+    let snapshot = json!({
+        "changeGeneration": "gen-1",
+        "changeThrough": 42,
+        "threads": [thread],
+        "warps": [],
+    });
+    crate::replica::apply_snapshot_to_mode(
+        &mut store,
+        PEER,
+        &snapshot,
+        false,
+        None,
+        None,
+        Some("peer=flag_a;hub=flag_b"),
+    )?;
+    let (generation, seq, flags) = store.peer_cursor(PEER)?.expect("cursor exists");
+    assert_eq!(generation, "gen-1");
+    assert_eq!(seq, 42);
+    assert_eq!(flags.as_deref(), Some("peer=flag_a;hub=flag_b"));
+    Ok(())
+}
+
+#[test]
+fn snapshot_without_flags_stores_null_digest() -> Result<()> {
+    let (_root, mut store) = store()?;
+    let thread = peer_thread(&store, T1);
+    store.replica_put_thread(&thread)?;
+    let snapshot = json!({
+        "changeGeneration": "gen-1",
+        "changeThrough": 42,
+        "threads": [thread],
+        "warps": [],
+    });
+    crate::replica::apply_snapshot_to_mode(&mut store, PEER, &snapshot, false, None, None, None)?;
+    let (_, _, flags) = store.peer_cursor(PEER)?.expect("cursor exists");
+    assert!(flags.is_none(), "no flags without a digest");
+    Ok(())
+}
+
+#[test]
+fn snapshot_with_flags_overwrites_stale_digest() -> Result<()> {
+    let (_root, mut store) = store()?;
+    let thread = peer_thread(&store, T1);
+    store.replica_put_thread(&thread)?;
+    let thread_json = serde_json::to_value(&thread)?;
+    let snapshot = json!({
+        "changeGeneration": "gen-1",
+        "changeThrough": 42,
+        "threads": [thread_json.clone()],
+        "warps": [],
+    });
+    crate::replica::apply_snapshot_to_mode(
+        &mut store,
+        PEER,
+        &snapshot,
+        false,
+        None,
+        None,
+        Some("peer=old;hub=old"),
+    )?;
+    assert_eq!(
+        store.peer_cursor(PEER)?.unwrap().2.as_deref(),
+        Some("peer=old;hub=old")
+    );
+    let snapshot2 = json!({
+        "changeGeneration": "gen-1",
+        "changeThrough": 50,
+        "threads": [thread_json],
+        "warps": [],
+    });
+    crate::replica::apply_snapshot_to_mode(
+        &mut store,
+        PEER,
+        &snapshot2,
+        false,
+        None,
+        None,
+        Some("peer=new;hub=new"),
+    )?;
+    assert_eq!(
+        store.peer_cursor(PEER)?.unwrap().2.as_deref(),
+        Some("peer=new;hub=new"),
+        "the new digest replaces the old one"
+    );
     Ok(())
 }

@@ -623,9 +623,13 @@ fn a_go_back_is_revoked_once_the_channel_moves_even_if_the_check_then_fails() {
         .channels
         .publish(Channel::Release, OLDER, Ok("behind"));
     setup.go_back(OLDER).unwrap();
-    setup
-        .channels
-        .publish(Channel::Release, NEWER, Err("HTTP 502: Bad Gateway"));
+    // Same-day build with a different commit: a failed comparison cannot fall
+    // back to build date, so the check still fails after revoking the go-back.
+    setup.channels.publish(
+        Channel::Release,
+        "261125-963df909",
+        Err("HTTP 502: Bad Gateway"),
+    );
     assert!(refused(setup.stage(None, Mode::Update).0).contains("HTTP 502"));
     let state = setup.state();
     assert_eq!(state.go_back, None);
@@ -876,10 +880,13 @@ fn install_by_hand_never_goes_back() {
 
 #[test]
 fn a_failed_comparison_stages_nothing_and_the_window_hears_of_it() {
+    const SAME_DAY_OTHER: &str = "261125-5afec96b";
     let setup = Setup::new();
-    setup
-        .channels
-        .publish(Channel::Release, OLDER, Err("HTTP 502: Bad Gateway"));
+    setup.channels.publish(
+        Channel::Release,
+        SAME_DAY_OTHER,
+        Err("HTTP 502: Bad Gateway"),
+    );
     let (outcome, events) = setup.stage(None, Mode::Update);
     assert!(refused(outcome).contains("HTTP 502"));
     assert_eq!(events, [Event::Checking]);
@@ -901,9 +908,54 @@ fn a_failed_comparison_stages_nothing_and_the_window_hears_of_it() {
     // The next check that succeeds ends it.
     setup
         .channels
-        .publish(Channel::Release, OLDER, Ok("behind"));
+        .publish(Channel::Release, SAME_DAY_OTHER, Ok("behind"));
     setup.heal().unwrap();
     assert_eq!(setup.state().failed_check, None);
+}
+
+#[test]
+fn a_failed_comparison_with_different_build_dates_falls_back_to_build_date() {
+    let setup = Setup::new();
+    // An older build date with an unavailable comparison is treated as older
+    // and never auto-downgraded.
+    setup.channels.publish(
+        Channel::Release,
+        OLDER,
+        Err("GitHub API rate limit exceeded; try again later"),
+    );
+    let (outcome, events) = setup.stage(None, Mode::Update);
+    assert!(matches!(outcome.unwrap(), Outcome::Current));
+    assert!(matches!(events.last(), Some(Event::Behind { .. })));
+    setup.heal().unwrap();
+    assert_eq!(setup.app_build(), INSTALLED);
+    assert_eq!(recorded(&setup.state()), Some(behind(OLDER)));
+    assert!(setup.channels.fetched.borrow().is_empty());
+
+    // A newer build date with a rate-limited or 5xx comparison is staged and
+    // installed without failing the update.
+    setup.channels.publish(
+        Channel::Release,
+        NEWER,
+        Err("GitHub API rate limit exceeded; try again later"),
+    );
+    let (outcome, _) = setup.stage(None, Mode::Update);
+    let Outcome::Ready(staged) = outcome.unwrap() else {
+        panic!("expected newer build date to stage");
+    };
+    assert_eq!(staged.build, build(NEWER, Channel::Release));
+    setup.heal().unwrap();
+    assert_eq!(setup.app_build(), NEWER);
+    assert_eq!(setup.state().behind, None);
+
+    const EVEN_NEWER: &str = "261127-abcdef12";
+    setup
+        .channels
+        .publish(Channel::Release, EVEN_NEWER, Err("HTTP 502: Bad Gateway"));
+    let (outcome, _) = setup.stage(None, Mode::Update);
+    let Outcome::Ready(staged) = outcome.unwrap() else {
+        panic!("expected 5xx comparison fallback to stage newer date");
+    };
+    assert_eq!(staged.build, build(EVEN_NEWER, Channel::Release));
 }
 
 #[test]

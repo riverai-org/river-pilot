@@ -184,6 +184,8 @@ fn populate(store: &mut Store) -> Result<()> {
             question: "Pin the roots or the leaf?".into(),
             options: vec!["Roots".into(), "Leaf".into()],
             multiple: false,
+            recommendation: None,
+            recommendations: Vec::new(),
             answer: None,
         }],
         skip_reason: None,

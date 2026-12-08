@@ -213,6 +213,225 @@ async fn a_spawn_with_a_cwd_resolves_it_on_the_named_host() -> Result<()> {
     Ok(())
 }
 
+/// Puts the caller in `linked` on `model`, gives the hub one provider,
+/// `hub-gateway`, and the laptop another, `gateway`, that lists `served`.
+async fn providers_apart(
+    hub: &Core,
+    mac: &Core,
+    caller: &str,
+    model: &str,
+    served: &[&str],
+) -> Result<()> {
+    providers_on(hub, mac, caller, model, &["gateway"], served).await
+}
+
+/// `providers_apart` with the laptop's providers named `targets`, the
+/// first of which lists `served`.
+async fn providers_on(
+    hub: &Core,
+    mac: &Core,
+    caller: &str,
+    model: &str,
+    targets: &[&str],
+    served: &[&str],
+) -> Result<()> {
+    let provider = |id: &str| {
+        crate::provider::Provider::new(
+            id,
+            crate::provider::Api::Responses,
+            "http://127.0.0.1:9/v1",
+            river_pilot_harness::Credential::Token(format!("{id}-key")),
+        )
+    };
+    hub.state.config.lock().providers = vec![provider("hub-gateway")];
+    let thread = {
+        let store = hub.state.store.lock();
+        let mut thread = store.thread(caller)?;
+        thread.model = model.to_owned();
+        store.save_thread(&thread)?;
+        thread
+    };
+    mac.state.store.lock().replica_put_thread(&thread)?;
+    let config = {
+        let mut config = mac.state.config.lock();
+        config.providers = targets.iter().map(|id| provider(id)).collect();
+        config.clone()
+    };
+    let listed: Vec<Value> = served
+        .iter()
+        .map(|id| json!({"id": format!("{}/{id}", targets[0])}))
+        .collect();
+    mac.state.catalog.relist(&config, &listed, &[]).await;
+    Ok(())
+}
+
+/// The model of the thread the caller in `linked` spawns on the laptop,
+/// naming no model.
+async fn spawned_model(hub: &Core, mac: &Core, caller: &str) -> Result<String> {
+    let spawned = crate::warps::execute(
+        hub,
+        caller,
+        json!({"op": "spawn", "title": "Mac worker", "prompt": "Work", "host": "mac"}),
+    )
+    .await?;
+    let id = spawned["id"]
+        .as_str()
+        .context("the spawn names its thread")?;
+    Ok(mac.state.store.lock().thread(id)?.model)
+}
+
+/// A spawn that omits `model` inherits the caller's. On another host whose
+/// providers differ, the caller's `<provider>/<model>` names a provider that
+/// host lacks; the thread runs on that exact model id at a provider there,
+/// not on a reference its only provider would be sent whole.
+#[tokio::test]
+async fn a_spawn_on_another_host_inherits_the_callers_model_as_that_host_names_it() -> Result<()> {
+    let (hub_root, mac_root, folder) = (
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+    );
+    let (hub, mac, caller) = linked(hub_root.path(), mac_root.path(), folder.path())?;
+    providers_apart(
+        &hub,
+        &mac,
+        &caller,
+        "hub-gateway/gemini-4-neon",
+        &["gemini-4-neon-preview", "gemini-4-neon"],
+    )
+    .await?;
+    assert_eq!(
+        spawned_model(&hub, &mac, &caller).await?,
+        "gateway/gemini-4-neon"
+    );
+    Ok(())
+}
+
+/// With nothing listed there, the laptop cannot tell which provider serves
+/// the model: the thread takes that model id at its only provider, and
+/// requests carry the caller's model id whole, even one whose first
+/// segment names that provider, never the hub's provider-qualified one.
+#[tokio::test]
+async fn a_spawn_on_a_host_that_lists_nothing_inherits_the_model_at_its_only_provider() -> Result<()>
+{
+    for (target, caller_model, inherited, sent) in [
+        (
+            "gateway",
+            "hub-gateway/gemini-4-neon",
+            "gateway/gemini-4-neon",
+            "gemini-4-neon",
+        ),
+        (
+            "vendor",
+            "hub-gateway/vendor/model-1",
+            "vendor/vendor/model-1",
+            "vendor/model-1",
+        ),
+    ] {
+        let (hub_root, mac_root, folder) = (
+            tempfile::tempdir()?,
+            tempfile::tempdir()?,
+            tempfile::tempdir()?,
+        );
+        let (hub, mac, caller) = linked(hub_root.path(), mac_root.path(), folder.path())?;
+        providers_on(&hub, &mac, &caller, caller_model, &[target], &[]).await?;
+        let model = spawned_model(&hub, &mac, &caller).await?;
+        assert_eq!(model, inherited);
+        let config = mac.state.config.lock().clone();
+        let route = mac.state.catalog.route(&config, &model).await?;
+        assert_eq!(
+            (route.provider.id.as_str(), route.model.as_str()),
+            (target, sent)
+        );
+    }
+    Ok(())
+}
+
+/// With several providers there and nothing listed, a model id routing
+/// would read as one of them is refused rather than sent to the wrong
+/// provider; any other id stands alone.
+#[tokio::test]
+async fn a_spawn_on_a_host_with_several_unlisted_providers_keeps_ids_routing_cannot_misread()
+-> Result<()> {
+    for (caller_model, inherited) in [
+        ("hub-gateway/gemini-4-neon", Some("gemini-4-neon")),
+        ("hub-gateway/vendor/model-1", None),
+    ] {
+        let (hub_root, mac_root, folder) = (
+            tempfile::tempdir()?,
+            tempfile::tempdir()?,
+            tempfile::tempdir()?,
+        );
+        let (hub, mac, caller) = linked(hub_root.path(), mac_root.path(), folder.path())?;
+        providers_on(
+            &hub,
+            &mac,
+            &caller,
+            caller_model,
+            &["gateway", "vendor"],
+            &[],
+        )
+        .await?;
+        let before = mac.state.store.lock().threads()?.len();
+        let spawned = spawned_model(&hub, &mac, &caller).await;
+        match inherited {
+            Some(inherited) => assert_eq!(spawned?, inherited),
+            None => {
+                let error = format!("{:#}", spawned.expect_err("the id would route to vendor"));
+                assert!(error.contains("pass model"), "{error}");
+                assert_eq!(before, mac.state.store.lock().threads()?.len());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A model id with a slash in it names no provider of the caller's host,
+/// so it is inherited as it is, even where its last segment is listed.
+#[tokio::test]
+async fn a_spawn_on_another_host_keeps_a_model_id_with_a_slash() -> Result<()> {
+    let (hub_root, mac_root, folder) = (
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+    );
+    let (hub, mac, caller) = linked(hub_root.path(), mac_root.path(), folder.path())?;
+    providers_apart(&hub, &mac, &caller, "vendor/model-1", &["model-1"]).await?;
+    assert_eq!(spawned_model(&hub, &mac, &caller).await?, "vendor/model-1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_spawn_on_a_host_that_serves_no_such_model_fails_and_creates_nothing() -> Result<()> {
+    let (hub_root, mac_root, folder) = (
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+    );
+    let (hub, mac, caller) = linked(hub_root.path(), mac_root.path(), folder.path())?;
+    providers_apart(
+        &hub,
+        &mac,
+        &caller,
+        "hub-gateway/gemini-4-neon",
+        &["gemini-4-neon-preview"],
+    )
+    .await?;
+    let before = mac.state.store.lock().threads()?.len();
+    let error = spawned_model(&hub, &mac, &caller)
+        .await
+        .expect_err("no provider on the laptop lists the caller's model");
+    let error = format!("{error:#}");
+    assert!(
+        error.contains("\"gemini-4-neon\"")
+            && error.contains("\"hub-gateway\"")
+            && error.contains("pass model"),
+        "the error names the model and how to choose another: {error}"
+    );
+    assert_eq!(before, mac.state.store.lock().threads()?.len());
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_spawn_naming_an_unlinked_host_fails_and_creates_nothing() -> Result<()> {
     let (hub_root, mac_root, folder) = (

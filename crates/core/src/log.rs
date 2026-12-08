@@ -296,7 +296,10 @@ pub fn schema(conn: &Connection, host: &str) -> Result<()> {
         .ok()
         .flatten();
     if current.as_deref() == Some(wanted.as_str()) {
-        conn.execute("DELETE FROM log_applying", [])?;
+        // Use a `WHERE` clause so SQLite skips its `OP_Clear` truncate path
+        // when `log_applying` is already empty (which otherwise dirties its
+        // root page and forces a WAL sync on every store reopen).
+        conn.execute("DELETE FROM log_applying WHERE rowid IS NOT NULL", [])?;
         return Ok(());
     }
     crate::store::atomically_conn(conn, "log_schema", |conn| {

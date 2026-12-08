@@ -175,6 +175,12 @@ impl SyncClient {
         Ok(())
     }
 
+    /// Events the cache is behind the host's announced head, or 0 when
+    /// caught up or no head was announced yet.
+    pub fn lag(&self) -> i64 {
+        self.state.lock().client.lag().unwrap_or(0)
+    }
+
     /// The system marks the link `constrained` (Low Data Mode), or no
     /// longer does: while it does, only the thread opened last has its
     /// turns fetched.

@@ -215,6 +215,7 @@ let storedAnswers: StoredAnswer[] = [];
 const savingAnswers = new Map<string, Record<string, Answer>>();
 const refusedAnswers = new Set<string>();
 const answerStates = new Map<string, AnswerState | undefined>();
+let answerStateHosts: ReadonlySet<string> | undefined;
 /** Answers delivered out of the outbox, shown as answered until their question resolves. */
 const deliveredAnswers = new Map<string, StoredAnswer>();
 const listeners = new Set<() => void>();
@@ -487,10 +488,14 @@ export function loadOutbox(pending: StoredSend[], answers: StoredAnswer[] = []) 
  * restarts, or the host's refusal.
  */
 export function answerSnapshot(threadId: string, question: string): AnswerState | undefined {
+  const hosts = currentComposeHosts();
+  if (hosts !== answerStateHosts) {
+    answerStates.clear();
+    answerStateHosts = hosts;
+  }
   const key = answerKey(threadId, question);
   if (answerStates.has(key)) return answerStates.get(key);
   const saving = savingAnswers.get(key);
-  const hosts = currentComposeHosts();
   const shown = (answer: StoredAnswer | undefined) =>
     answer !== undefined && hosts !== undefined && showsComposeHost(answer.host, hosts);
   const held = storedAnswers.find(
@@ -548,6 +553,48 @@ export function useHeldAnswers(threadId: string): ReadonlySet<string> {
   };
   const held = useSyncExternalStore(subscribe, snapshot, snapshot);
   return useMemo(() => new Set(held ? held.split('\n') : []), [held]);
+}
+
+/**
+ * Every `(threadId, questionId)` pair this Mac holds an unrefused answer for,
+ * keyed by `threadId`. Keeps sidebar badge counts in step with each thread's
+ * DecisionDock from the frame of Submit before the host confirms.
+ */
+export function useAllHeldAnswers(): ReadonlyMap<string, ReadonlySet<string>> {
+  const snapshot = () => {
+    if (!storedAnswers.length && !deliveredAnswers.size && !savingAnswers.size) return '';
+    const keys = new Set<string>();
+    for (const answer of storedAnswers) keys.add(answerKey(answer.threadId, answer.question));
+    for (const key of deliveredAnswers.keys()) keys.add(key);
+    for (const key of savingAnswers.keys()) keys.add(key);
+    const active = [...keys]
+      .filter((key) => {
+        const sep = key.indexOf('\u0000');
+        if (sep < 0) return false;
+        const state = answerSnapshot(key.slice(0, sep), key.slice(sep + 1));
+        return state !== undefined && state.state !== 'refused';
+      })
+      .sort();
+    return active.length ? JSON.stringify(active) : '';
+  };
+  const held = useSyncExternalStore(subscribe, snapshot, snapshot);
+  return useMemo(() => {
+    const byThread = new Map<string, Set<string>>();
+    if (!held) return byThread;
+    for (const key of JSON.parse(held) as string[]) {
+      const sep = key.indexOf('\u0000');
+      if (sep < 0) continue;
+      const threadId = key.slice(0, sep);
+      const question = key.slice(sep + 1);
+      let questions = byThread.get(threadId);
+      if (!questions) {
+        questions = new Set();
+        byThread.set(threadId, questions);
+      }
+      questions.add(question);
+    }
+    return byThread;
+  }, [held]);
 }
 
 /**

@@ -1063,15 +1063,16 @@ impl Store {
 
     /// How far into `host`'s log this daemon's copies of its thread rows
     /// go: the store generation and seq its last snapshot, whole or since a
-    /// cursor, was current to. An owner that sends no `changeThrough`
-    /// leaves none.
-    pub fn peer_cursor(&self, host: &str) -> Result<Option<(String, i64)>> {
+    /// cursor, was current to, with the flag capability digest that was
+    /// current when the cursor was recorded. An owner that sends no
+    /// `changeThrough` leaves none.
+    pub fn peer_cursor(&self, host: &str) -> Result<Option<(String, i64, Option<String>)>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT generation, seq FROM peer_cursors WHERE host=?1",
+                "SELECT generation, seq, flags FROM peer_cursors WHERE host=?1",
                 [host],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?)
     }
@@ -1751,7 +1752,7 @@ fn write_runtime(
 /// are dropped. Returns the active and backlog threads whose items still
 /// need `items_since`.
 pub fn apply_snapshot(core: &Core, peer: &str, snapshot: &Value) -> Result<Vec<(String, CatchUp)>> {
-    apply_snapshot_known(core, peer, snapshot, None)
+    apply_snapshot_known(core, peer, snapshot, None, None)
 }
 
 /// Like `apply_snapshot`, with the set of replica thread ids that existed
@@ -1762,6 +1763,7 @@ pub fn apply_snapshot_known(
     peer: &str,
     snapshot: &Value,
     pre_existing: Option<&HashSet<String>>,
+    flags: Option<&str>,
 ) -> Result<Vec<(String, CatchUp)>> {
     let shared = crate::peers::is_shared_host(core, peer);
     let mut eager = HashSet::new();
@@ -1794,6 +1796,7 @@ pub fn apply_snapshot_known(
             shared,
             pre_existing,
             Some(&eager),
+            flags,
         )?;
         (
             applied,
@@ -1935,7 +1938,7 @@ pub struct Applied {
 /// rows unless SQLite already rolled the transaction back itself.
 pub fn apply_snapshot_to(store: &mut Store, peer: &str, snapshot: &Value) -> Result<Applied> {
     let shared = store.remembered_shared(peer).unwrap_or(false);
-    apply_snapshot_to_mode(store, peer, snapshot, shared, None, None)
+    apply_snapshot_to_mode(store, peer, snapshot, shared, None, None, None)
 }
 
 pub(crate) fn apply_snapshot_to_mode(
@@ -1945,11 +1948,12 @@ pub(crate) fn apply_snapshot_to_mode(
     shared: bool,
     pre_existing: Option<&HashSet<String>>,
     eager: Option<&HashSet<String>>,
+    flags: Option<&str>,
 ) -> Result<Applied> {
     let owners = store.replicas.lock().clone();
     store.conn.execute_batch("SAVEPOINT apply_snapshot")?;
-    let applied =
-        write_snapshot(store, peer, snapshot, shared, pre_existing, eager).and_then(|applied| {
+    let applied = write_snapshot(store, peer, snapshot, shared, pre_existing, eager, flags)
+        .and_then(|applied| {
             store.conn.execute_batch("RELEASE apply_snapshot")?;
             Ok(applied)
         });
@@ -2039,6 +2043,7 @@ fn write_snapshot(
     shared: bool,
     pre_existing: Option<&HashSet<String>>,
     eager: Option<&HashSet<String>>,
+    flags: Option<&str>,
 ) -> Result<Applied> {
     let threads: Vec<Thread> = serde_json::from_value(snapshot["threads"].clone())
         .with_context(|| format!("decoding the thread list from {peer}"))?;
@@ -2229,7 +2234,7 @@ fn write_snapshot(
                         Some(generation.as_str()) == snap_generation
                             && prior_cursor
                                 .as_ref()
-                                .is_some_and(|(pgen, pseq)| pgen == generation && *seq >= *pseq)
+                                .is_some_and(|(pgen, pseq, _)| pgen == generation && *seq >= *pseq)
                     });
                     cu.full()
                         || changed.contains(thread.id.as_str())
@@ -2293,9 +2298,9 @@ fn write_snapshot(
         snapshot["changeThrough"].as_i64(),
     ) {
         (Some(generation), Some(through)) if whole => store.conn.execute(
-            "INSERT INTO peer_cursors(host,generation,seq) VALUES(?1,?2,?3)
-                ON CONFLICT(host) DO UPDATE SET generation=excluded.generation, seq=excluded.seq",
-            rusqlite::params![peer, generation, through],
+            "INSERT INTO peer_cursors(host,generation,seq,flags) VALUES(?1,?2,?3,?4)
+                ON CONFLICT(host) DO UPDATE SET generation=excluded.generation, seq=excluded.seq, flags=excluded.flags",
+            rusqlite::params![peer, generation, through, flags],
         )?,
         _ => store
             .conn
@@ -2669,12 +2674,11 @@ async fn complete_before_read_inner(
                         return Ok::<_, anyhow::Error>(None);
                     }
                     let items = apply_fetched(&apply_core, &apply_host, &fetched, &catch_up)?;
-                    apply_core
-                        .state
-                        .store
-                        .lock()
-                        .replica_mark_complete(&apply_tid)?;
-                    apply_peer.clear_deferred(&apply_tid);
+                    {
+                        let store = apply_core.state.store.lock();
+                        store.replica_mark_complete(&apply_tid)?;
+                        apply_peer.clear_deferred(&apply_tid);
+                    }
                     Ok(Some((items, fetched.bytes)))
                 })
                 .await

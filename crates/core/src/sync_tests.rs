@@ -1132,3 +1132,190 @@ async fn a_replica_read_sends_the_rows_its_queues_need() -> Result<()> {
     core.state.agent.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn a_thread_visible_through_a_row_change_alone_carries_its_open_items() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let id = thread(&core, "Withheld")?;
+    {
+        let mut store = core.state.store.lock();
+        store.set_flag(&id, "private", true)?;
+        store.conn.execute(
+            "INSERT INTO items(thread_id,id,body,seq) VALUES(?1,'q1',json_object('id','q1','threadId',?1,'kind','question','text','Choose','state','pending','seq',1),1)",
+            [&id],
+        )?;
+        store
+            .conn
+            .execute("DELETE FROM log WHERE tbl='items' AND thread_id=?1", [&id])?;
+        store
+            .conn
+            .execute("DELETE FROM log_items_latest WHERE thread_id=?1", [&id])?;
+    }
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let head = log::head(&core.state.reader.lock().conn)?;
+    core.state.store.lock().set_flag(&id, "private", false)?;
+    let reply = read(json!({
+        "generation": generation,
+        "after": head.0,
+        "full": true,
+    }))?;
+    let entries = reply["entries"].as_array().context("entries")?;
+    let thread_entry = entries
+        .iter()
+        .find(|entry| entry["tbl"] == "thread" && entry["key"].as_str() == Some(&id))
+        .context("the thread must appear")?;
+    let open_items = thread_entry["row"]["openItems"]
+        .as_array()
+        .context("openItems")?;
+    assert!(
+        open_items.iter().any(|item| item["id"] == "q1"),
+        "the open question must be attached: {open_items:?}"
+    );
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replica_reply_delivers_every_refresh_id() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let ids: Vec<String> = (0..50)
+        .map(|_| thread(&core, "Filler"))
+        .collect::<Result<_>>()?;
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let head = log::head(&core.state.reader.lock().conn)?;
+    let reply = read(json!({
+        "generation": generation,
+        "after": head.0,
+        "full": true,
+        "refresh": ids,
+        "limitBytes": 1024,
+    }))?;
+    let entries = reply["entries"].as_array().context("entries")?;
+    let delivered: std::collections::HashSet<String> = entries
+        .iter()
+        .filter_map(|e| {
+            if e["tbl"] == "thread" {
+                e["key"].as_str().map(str::to_owned)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for id in &ids {
+        assert!(
+            delivered.contains(id.as_str()),
+            "every refresh id must be delivered: {id} missing"
+        );
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// With `pagedExtra`, refresh rows that exceed `limitBytes` are deferred
+/// into `extraRemaining`; without it, every refresh row is delivered
+/// regardless of size (old behavior preserved for rolling upgrades).
+#[tokio::test]
+async fn paged_extra_bounds_refresh_rows_and_returns_remaining() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let long = "a title long enough that one thread fills a page ".repeat(30);
+    let ids: Vec<String> = (0..10)
+        .map(|_| thread(&core, &long))
+        .collect::<Result<_>>()?;
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let head = log::head(&core.state.reader.lock().conn)?;
+    // A tail read whose change-list is empty: nothing changed after `head`,
+    // but `refresh` names the threads the hub asks for again.
+    let reply = read(json!({
+        "generation": generation,
+        "after": head.0,
+        "refresh": &ids,
+        "limitBytes": 1024,
+        "pagedExtra": true,
+    }))?;
+    let entries = reply["entries"].as_array().context("entries")?;
+    let delivered: std::collections::HashSet<String> = entries
+        .iter()
+        .filter_map(|e| (e["tbl"] == "thread").then(|| e["key"].as_str().map(str::to_owned))?)
+        .collect();
+    let remaining: Vec<String> = reply["extraRemaining"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !remaining.is_empty(),
+        "with a small limit and many long-titled threads, some must be deferred"
+    );
+    for id in &remaining {
+        assert!(
+            !delivered.contains(id),
+            "a remaining id must not be in the delivered set"
+        );
+    }
+    let combined: std::collections::HashSet<String> = delivered
+        .union(&remaining.iter().cloned().collect())
+        .cloned()
+        .collect();
+    for id in &ids {
+        assert!(
+            combined.contains(id.as_str()),
+            "every refresh id must be delivered or remaining: {id} missing"
+        );
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_paged_extra_all_refresh_ids_are_delivered_in_one_reply() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let long = "a title long enough that one thread fills a page ".repeat(30);
+    let ids: Vec<String> = (0..10)
+        .map(|_| thread(&core, &long))
+        .collect::<Result<_>>()?;
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let head = log::head(&core.state.reader.lock().conn)?;
+    let reply = read(json!({
+        "generation": generation,
+        "after": head.0,
+        "refresh": &ids,
+        "limitBytes": 1024,
+    }))?;
+    assert!(
+        reply["extraRemaining"].is_null(),
+        "without pagedExtra the reply must not contain extraRemaining"
+    );
+    let entries = reply["entries"].as_array().context("entries")?;
+    let delivered: std::collections::HashSet<String> = entries
+        .iter()
+        .filter_map(|e| (e["tbl"] == "thread").then(|| e["key"].as_str().map(str::to_owned))?)
+        .collect();
+    for id in &ids {
+        assert!(
+            delivered.contains(id.as_str()),
+            "every refresh id must be delivered without pagedExtra: {id} missing"
+        );
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}

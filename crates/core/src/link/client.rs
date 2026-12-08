@@ -2844,6 +2844,12 @@ impl Link {
         self.control.capabilities.lock().clone()
     }
 
+    /// Capabilities this end sends in its hello, frozen when the link was
+    /// created.
+    pub fn side_capabilities(&self) -> Vec<String> {
+        self.side.capabilities.clone()
+    }
+
     /// What this end says first on a connection. A daemon names its
     /// `INSTANCE`; a window, which has no host, names none, nor does a
     /// daemon linked to a shared daemon, whose client it is.

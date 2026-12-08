@@ -667,6 +667,7 @@ it('searches the peer writer checkout when CommandPalette opens with fileThread 
     expect(invoke).toHaveBeenCalledWith('list_workspace_files', {
       cwd: '/home/ada/code/worker',
       host: 'vm',
+      known: '',
     });
     const option = document.querySelector<HTMLElement>('[role="option"]')!;
     expect(option).not.toBeNull();

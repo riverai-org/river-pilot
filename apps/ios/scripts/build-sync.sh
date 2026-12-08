@@ -7,7 +7,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ios="$PWD"
-root="$(git rev-parse --show-toplevel)"
+root="${RIVER_PILOT_CARGO_ROOT:-$(git rev-parse --show-toplevel)}"
 cd "$root"
 
 # MACOSX_DEPLOYMENT_TARGET reaches the host's proc-macros too. From 12.0 up

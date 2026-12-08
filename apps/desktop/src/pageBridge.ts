@@ -11,6 +11,10 @@ export const MAX_PAGE_REPLY_TEXT_CHARS = 2_000;
 export const MAX_PAGE_REPLY_TEXT_BYTES = 6_000;
 export const MAX_PAGE_REPLY_DATA_BYTES = 8_192;
 export const MAX_PAGE_REPLY_DATA_DEPTH = 8;
+export const MAX_EXPLAIN_QUESTIONS = 24;
+export const MAX_EXPLAIN_QUESTION_CHARS = 500;
+export const MAX_EXPLAIN_QUESTION_BYTES = 2_000;
+export const MAX_PAGE_NONCE_CHARS = 64;
 export const MAX_PAGE_OPEN_URL_BYTES = 8_192;
 export const MAX_PAGE_REPLIES_PER_MINUTE = 5;
 export const RATE_LIMIT_WINDOW_MS = 60_000;
@@ -27,13 +31,34 @@ export const GESTURE_CLOCK_SLACK_MS = 5;
 /** Unclaimed gestures and waiting messages kept per preview. */
 const GESTURE_QUEUE = 4;
 
+export type PageReplyAction = 'send' | 'ignore' | 'explain';
+
 export type ParsedPageMessage =
-  | { type: 'river-pilot.reply'; text: string; data?: unknown }
+  | {
+      type: 'river-pilot.reply';
+      text: string;
+      data?: unknown;
+      action?: PageReplyAction;
+      nonce?: string;
+    }
+  | {
+      type: 'river-pilot.explain';
+      questions: string[];
+      text?: string;
+      nonce?: string;
+      cardId?: string;
+      cardFp?: string;
+    }
   | { type: 'river-pilot.open'; url: string };
+
+const PAGE_REPLY_ACTIONS = new Set<PageReplyAction>(['send', 'ignore', 'explain']);
+
+/** Daemon capability advertising canonicalized `FileDocument.path` values. */
+export const CANONICAL_DOCUMENT_PATHS_CAPABILITY = 'canonical_document_paths';
 
 const utf8 = new TextEncoder();
 
-export function utf8Bytes(text: string): number {
+function utf8Bytes(text: string): number {
   return utf8.encode(text).length;
 }
 
@@ -71,21 +96,53 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
  * Rejects extra keys, prototype-polluted objects, oversized text/data, deep
  * nesting, and non-JSON values.
  */
+function parseOptionalNonce(
+  raw: Record<string, unknown>,
+): { ok: true; nonce?: string } | { ok: false } {
+  if (!Object.prototype.hasOwnProperty.call(raw, 'nonce') || raw.nonce === undefined) {
+    return { ok: true };
+  }
+  if (typeof raw.nonce !== 'string') return { ok: false };
+  const trimmed = raw.nonce.trim();
+  if (
+    !trimmed ||
+    trimmed.length > MAX_PAGE_NONCE_CHARS ||
+    utf8Bytes(trimmed) > MAX_PAGE_NONCE_CHARS
+  ) {
+    return { ok: false };
+  }
+  return { ok: true, nonce: trimmed };
+}
+
 export function parsePageMessage(raw: unknown): ParsedPageMessage | null {
   if (!isPlainObject(raw)) return null;
   const keys = Object.keys(raw);
   const type = raw.type;
   if (type === 'river-pilot.reply') {
     for (const key of keys) {
-      if (key !== 'type' && key !== 'text' && key !== 'data') return null;
+      if (key !== 'type' && key !== 'text' && key !== 'data' && key !== 'action' && key !== 'nonce')
+        return null;
     }
     if (typeof raw.text !== 'string') return null;
     const text = raw.text.trim();
     if (!text) return null;
     if ([...text].length > MAX_PAGE_REPLY_TEXT_CHARS) return null;
     if (utf8Bytes(text) > MAX_PAGE_REPLY_TEXT_BYTES) return null;
+    let action: PageReplyAction | undefined;
+    if (Object.prototype.hasOwnProperty.call(raw, 'action') && raw.action !== undefined) {
+      if (typeof raw.action !== 'string' || !PAGE_REPLY_ACTIONS.has(raw.action as PageReplyAction))
+        return null;
+      action = raw.action as PageReplyAction;
+    }
+    const nonceResult = parseOptionalNonce(raw);
+    if (!nonceResult.ok) return null;
     if (!Object.prototype.hasOwnProperty.call(raw, 'data') || raw.data === undefined) {
-      return { type: 'river-pilot.reply', text };
+      return {
+        type: 'river-pilot.reply',
+        text,
+        ...(action ? { action } : {}),
+        ...(nonceResult.nonce ? { nonce: nonceResult.nonce } : {}),
+      };
     }
     let serialized: string;
     let parsed: unknown;
@@ -99,7 +156,73 @@ export function parsePageMessage(raw: unknown): ParsedPageMessage | null {
       return null;
     }
     if (jsonDepth(parsed, 0) > MAX_PAGE_REPLY_DATA_DEPTH) return null;
-    return { type: 'river-pilot.reply', text, data: parsed };
+    return {
+      type: 'river-pilot.reply',
+      text,
+      data: parsed,
+      ...(action ? { action } : {}),
+      ...(nonceResult.nonce ? { nonce: nonceResult.nonce } : {}),
+    };
+  }
+  if (type === 'river-pilot.explain') {
+    for (const key of keys) {
+      if (
+        key !== 'type' &&
+        key !== 'questions' &&
+        key !== 'text' &&
+        key !== 'nonce' &&
+        key !== 'cardId' &&
+        key !== 'cardFp'
+      ) {
+        return null;
+      }
+    }
+    if (!Array.isArray(raw.questions) || raw.questions.length === 0) return null;
+    if (raw.questions.length > MAX_EXPLAIN_QUESTIONS) return null;
+    const questions: string[] = [];
+    for (const item of raw.questions) {
+      if (typeof item !== 'string') return null;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      if (
+        [...trimmed].length > MAX_EXPLAIN_QUESTION_CHARS ||
+        utf8Bytes(trimmed) > MAX_EXPLAIN_QUESTION_BYTES
+      ) {
+        return null;
+      }
+      questions.push(trimmed);
+    }
+    if (!questions.length) return null;
+    const nonceResult = parseOptionalNonce(raw);
+    if (!nonceResult.ok) return null;
+    let text: string | undefined;
+    if (Object.prototype.hasOwnProperty.call(raw, 'text') && raw.text !== undefined) {
+      if (typeof raw.text !== 'string') return null;
+      const trimmed = raw.text.trim();
+      if (
+        [...trimmed].length > MAX_PAGE_REPLY_TEXT_CHARS ||
+        utf8Bytes(trimmed) > MAX_PAGE_REPLY_TEXT_BYTES
+      ) {
+        return null;
+      }
+      if (trimmed) text = trimmed;
+    }
+    const cardId =
+      typeof raw.cardId === 'string' && raw.cardId.trim().length > 0 && raw.cardId.length <= 128
+        ? raw.cardId.trim()
+        : undefined;
+    const cardFp =
+      typeof raw.cardFp === 'string' && raw.cardFp.trim().length > 0 && raw.cardFp.length <= 64
+        ? raw.cardFp.trim()
+        : undefined;
+    return {
+      type: 'river-pilot.explain',
+      questions,
+      ...(text ? { text } : {}),
+      ...(nonceResult.nonce ? { nonce: nonceResult.nonce } : {}),
+      ...(cardId ? { cardId } : {}),
+      ...(cardFp ? { cardFp } : {}),
+    };
   }
   if (type === 'river-pilot.open') {
     if (keys.length !== 2 || !keys.includes('url')) return null;
@@ -109,6 +232,76 @@ export function parsePageMessage(raw: unknown): ParsedPageMessage | null {
     return { type: 'river-pilot.open', url };
   }
   return null;
+}
+
+function truncateWithinPageReplyLimits(text: string): string {
+  const chars = [...text];
+  let end = Math.min(chars.length, MAX_PAGE_REPLY_TEXT_CHARS);
+  let slice = chars.slice(0, end).join('');
+  while (end > 0 && utf8Bytes(slice) > MAX_PAGE_REPLY_TEXT_BYTES) {
+    end -= 1;
+    slice = chars.slice(0, end).join('');
+  }
+  if (end < chars.length && end > 1) {
+    slice = `${chars
+      .slice(0, end - 1)
+      .join('')
+      .trimEnd()}…`;
+    while (slice.length > 1 && utf8Bytes(slice) > MAX_PAGE_REPLY_TEXT_BYTES) {
+      const reduced = [...slice];
+      reduced.splice(reduced.length - 2, 1);
+      slice = reduced.join('');
+    }
+  }
+  return slice;
+}
+
+/**
+ * Formats a `river-pilot.explain` payload into a bounded `PageReply` text and
+ * structured `data` object matching `QuestionCard`'s Explain phrasing while
+ * staying inside the daemon's untrusted-page boundary (preventing `@thread`
+ * mention expansion).
+ */
+export function formatExplainReply(
+  title: string,
+  questions: readonly string[],
+  extraText?: string,
+  meta?: { cardId?: string; cardFp?: string },
+): {
+  text: string;
+  data: { action: 'explain'; questions: string[]; cardId?: string; cardFp?: string };
+} {
+  const [these, them] =
+    questions.length > 1 ? ['these questions', 'them'] : ['this question', 'it'];
+  const quoted = questions.map((question) => `> ${question.replace(/\n+/g, '\n> ')}`).join('\n\n');
+  const cleanTitle = title.replace(/\s+/g, ' ').trim();
+  const intro = cleanTitle
+    ? `Give me more context on ${these} from "${cleanTitle}", and ask ${them} again if no longer open:`
+    : `Give me more context on ${these}, and ask ${them} again if no longer open:`;
+  const parts = [intro, quoted, extraText?.trim() || ''].filter(Boolean);
+  const text = truncateWithinPageReplyLimits(parts.join('\n\n'));
+  const cardMeta =
+    meta?.cardId && meta.cardId.length <= 128
+      ? {
+          cardId: meta.cardId,
+          ...(meta.cardFp && meta.cardFp.length <= 64 ? { cardFp: meta.cardFp } : {}),
+        }
+      : {};
+  const boundedQuestions: string[] = [];
+  for (const question of questions) {
+    const candidate = [...boundedQuestions, question];
+    if (
+      utf8Bytes(JSON.stringify({ action: 'explain', ...cardMeta, questions: candidate })) >
+      MAX_PAGE_REPLY_DATA_BYTES
+    ) {
+      break;
+    }
+    boundedQuestions.push(question);
+  }
+  return {
+    text,
+    data: { action: 'explain', ...cardMeta, questions: boundedQuestions },
+  };
 }
 
 /** Rolling-window rate limiter for confirmed sends per preview document. */
@@ -258,15 +451,56 @@ export interface PageGrantStoreOptions {
   recencyFlushMs?: number;
 }
 
+/** Prefix for synthetic Rich HTML brief identities (`brief:<id>`). */
+export const BRIEF_PAGE_PREFIX = 'brief:';
+
+/**
+ * Returns the canonical synthetic identity (`brief:<id>`) for a persisted
+ * Rich HTML brief, encoded so it can never contain path separators or collide
+ * with any POSIX, Windows, or `<remote>:/...` workspace file path.
+ */
+export function briefPagePath(briefId: string): string {
+  const trimmed = briefId.trim();
+  if (!trimmed) return '';
+  return `${BRIEF_PAGE_PREFIX}${encodeURIComponent(trimmed)}`;
+}
+
+/**
+ * Whether `path` is a synthetic brief identity (`brief:<id>` without slashes),
+ * distinct from POSIX (`/…`), Windows (`C:/…`, `\\…`), and remote (`box:/…`)
+ * workspace file paths.
+ */
+export function isBriefPagePath(path: string): boolean {
+  return (
+    path.startsWith(BRIEF_PAGE_PREFIX) &&
+    path.length > BRIEF_PAGE_PREFIX.length &&
+    !path.includes('/') &&
+    !path.includes('\\')
+  );
+}
+
+/** Extracts the decoded brief ID from a synthetic `brief:<id>` page path, if it is one. */
+export function briefIdFromPagePath(path: string): string | undefined {
+  if (!isBriefPagePath(path)) return undefined;
+  const raw = path.slice(BRIEF_PAGE_PREFIX.length);
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 /**
  * Normalizes a document path so equivalent spellings of the same file
  * (redundant slashes, `.` / `..` segments, trailing slash, and Windows
  * backslash/slash mixtures) map to one grant key. Preserves literal
- * backslashes in POSIX paths and preserves any legacy `<remote>:` prefix
- * (e.g. `box:/ws/a.html`).
+ * backslashes in POSIX paths, preserves any legacy `<remote>:` prefix
+ * (e.g. `box:/ws/a.html`), and preserves synthetic `brief:<id>` identities
+ * verbatim without colliding with workspace paths.
  */
 export function canonicalPagePath(path: string): string {
   if (!path) return '';
+  if (isBriefPagePath(path)) return path;
   if (isWindowsAbsolutePath(path)) {
     let prefix: string;
     let rest = path;

@@ -43,6 +43,7 @@ struct ThreadListView: View {
                     label: placement == .backlog ? "Backlog" : "Threads",
                     headline: rows.count == 1 ? "1 thread" : "\(rows.count) threads",
                     bar: parts, key: parts)
+                SyncBanner(store: store, host: host)
                 if let chief, let thread = Fleet.threads(hosts: store.hosts).first(where: { $0.key == chief }) {
                     ChiefCard(chief: thread, waiting: NeedsYou.count(model: model)) { model.push(.thread(chief)) }
                         .padding(.horizontal, -4)
@@ -430,5 +431,44 @@ private struct ChiefCard: View {
         .accessibilityElement(children: .combine)
         .accessibilityValue(waiting > 0 ? "\(waiting) need you" : "")
         .accessibilityIdentifier("chief-card")
+    }
+}
+
+/// A concise sync state indicator from real connection + snapshot state.
+struct SyncBanner: View {
+    let store: ThreadStore
+    let host: HostState?
+
+    var body: some View {
+        let label = syncLabel
+        if !label.isEmpty {
+            HStack(spacing: 6) {
+                if syncing {
+                    ProgressView().controlSize(.mini)
+                }
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(Theme.Palette.muted)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 2)
+            .accessibilityIdentifier("sync-banner")
+        }
+    }
+
+    private var syncing: Bool {
+        guard let host else { return false }
+        return host.online && (host.snapshot == nil || !store.isSynced(host: host.id))
+    }
+
+    private var syncLabel: String {
+        guard let host else { return "" }
+        if host.error != nil { return "Sync error" }
+        if !host.online { return "Offline" }
+        if host.snapshot == nil { return "Resyncing…" }
+        if !store.isSynced(host: host.id) { return "Resyncing…" }
+        let lag = store.syncLag(host: host.id)
+        if lag > 0 { return "Syncing · \(lag) behind" }
+        return "Up to date"
     }
 }

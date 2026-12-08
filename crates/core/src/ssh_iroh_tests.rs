@@ -779,4 +779,48 @@ pub(crate) mod link {
         server.shut(Close::restarting()).await;
         Ok(())
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn impersonating_an_offline_command_enabled_host_is_refused() -> Result<()> {
+        let daemon = fake_daemon()?;
+        let attacker =
+            Endpoint::bind(Options::new(loopback_connections(0), SecretKey::generate())).await?;
+        let victim =
+            Endpoint::bind(Options::new(loopback_connections(0), SecretKey::generate())).await?;
+        let allowed = Arc::new(AllowedHosts::new(
+            HashSet::from([attacker.id(), victim.id()]),
+            22,
+        ));
+        allowed.grant_link(attacker.id(), "attacker-host");
+        allowed.grant_link(victim.id(), "victim-host");
+        let lines = Arc::new(SshLines::default());
+        let server = Endpoint::bind(link_server(allowed.clone(), lines.clone(), &daemon)).await?;
+
+        let conn = timeout(WAIT, attacker.connect(direct_addr(&server), LINK_ALPN)).await??;
+        let (mut send, mut recv) = timeout(WAIT, conn.open_bi()).await??;
+        let impersonation_hello = r#"{"hello":{"role":"control","client":"c","protocol":1,"host":"victim-host","name":"victim","version":"test","capabilities":[],"link_level":2}}"#;
+        send.write_all(format!("{impersonation_hello}\n").as_bytes())
+            .await?;
+        let mut byte = [0u8; 1];
+        let read = timeout(WAIT, recv.read(&mut byte)).await?;
+        assert!(
+            matches!(
+                read,
+                Err(river_pilot_net::iroh::endpoint::ReadError::Reset(code))
+                    if code == NOT_A_LINK.into()
+            ),
+            "impersonation of an offline command-enabled host must be reset, got {read:?}"
+        );
+        assert_eq!(
+            daemon.accepted(),
+            0,
+            "the impersonation never reaches the daemon"
+        );
+
+        drop((send, recv, conn));
+        attacker.shut(Close::restarting()).await;
+        victim.shut(Close::restarting()).await;
+        server.shut(Close::restarting()).await;
+        Ok(())
+    }
 }

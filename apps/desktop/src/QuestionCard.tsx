@@ -15,7 +15,14 @@ import {
 } from './answerUploads';
 import { attachmentMediaType } from './attachmentPreviews';
 import { ComposerAttachments, type Upload } from './ComposerAttachments';
-import { Actions, DaemonCapabilities, FileHost, FileThread, Recommendation } from './hooks';
+import {
+  Actions,
+  DaemonCapabilities,
+  FileHost,
+  FileThread,
+  Recommendation,
+  recommendedOptions,
+} from './hooks';
 import { useOwnerSupports } from './HostChip';
 import { ThreadRepositories } from './githubRepositories';
 import { ChatFontSize } from './chatTypography';
@@ -608,7 +615,12 @@ function QuestionFields({
   const keys = useContext(KeyConfig);
   const fontSize = useContext(ChatFontSize);
   const references = useContext(ThreadRepositories);
-  const recommended = useContext(Recommendation);
+  const contextRecommended = useContext(Recommendation);
+  const recommended = new Set(
+    (contextRecommended?.length ? contextRecommended : recommendedOptions(question)).map(
+      withoutCitationMarkers,
+    ),
+  );
   const input = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const fieldset = useRef<HTMLFieldSetElement>(null);
@@ -682,13 +694,14 @@ function QuestionFields({
       <div className="question-options">
         {question.options?.map((option, index) => {
           const checked = answer.selected.includes(option);
+          const isRecommended = recommended.has(withoutCitationMarkers(option));
           return (
             <button
               key={option}
               type="button"
               className="question-option"
               aria-pressed={checked}
-              data-recommended={option === recommended || undefined}
+              data-recommended={isRecommended || undefined}
               onClick={() => {
                 select(option);
               }}
@@ -697,7 +710,7 @@ function QuestionFields({
               <span className="markdown">
                 <MarkdownLabel text={withoutCitationMarkers(option)} />
               </span>
-              {option === recommended && (
+              {isRecommended && (
                 <span className="question-option-recommended">Recommended</span>
               )}
               <kbd className="question-option-key">

@@ -23,7 +23,7 @@ export function fileReference(href: string): FileReference | undefined {
   } else if (
     !WINDOWS_DRIVE_PATH.test(path) &&
     /^[a-z][a-z\d+.-]*:/i.test(path) &&
-    !/^[^/:]+:\d+(?::\d+)?$/.test(path)
+    (!/^[^/:]+:\d+(?::\d+)?$/.test(path) || /^(?:plan|brief|artifact|thread):\d{8,}$/i.test(path))
   ) {
     // A `scheme:` prefix names a URI (`doi:10.1000/182`, `arXiv:2510.13786`) unless all that
     // follows the name is a `:line` or `:line:column` location, as in `main.rs:12:3`, or a

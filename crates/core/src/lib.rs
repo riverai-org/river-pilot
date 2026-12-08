@@ -198,6 +198,7 @@ pub mod nudge;
 #[cfg(test)]
 mod nudge_tests;
 pub mod oauth;
+pub mod page_storage;
 #[cfg(test)]
 mod peer_answer_tests;
 pub mod peer_reads;

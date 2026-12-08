@@ -278,6 +278,7 @@ function trimIdleItems(state: TranscriptState, keepCount: number): TranscriptSta
 export function createTranscriptCache(
   fetchPage: (threadId: string, before?: number) => Promise<TranscriptPage>,
   budget: TranscriptCacheBudget = DEFAULT_BUDGET,
+  isPeerThread: (threadId: string, host?: string) => boolean = () => false,
 ) {
   /** A change to a transcript's items, given the oldest loaded page's cursor. */
   type Update = (items: Item[], before: number | null) => Item[];
@@ -489,6 +490,19 @@ export function createTranscriptCache(
         // The page stays warm for the next visit; only the budget evicts.
         queueMicrotask(() => {
           if (listeners.has(threadId)) return;
+          // Under PEER_TAIL, the owner stops broadcasting items while a peer
+          // thread is not shown: mark warm peer entries for a background
+          // refresh on next visit so a stale cache never wins over a deferred
+          // replica (including against older hubs without transcript-stale).
+          const current = entries.get(threadId);
+          if (
+            current &&
+            !current.held &&
+            isPeerThread(threadId) &&
+            (current.request || current.state.loaded || current.state.error)
+          ) {
+            current.needsRefresh = true;
+          }
           evict();
         });
       };
@@ -517,6 +531,16 @@ export function createTranscriptCache(
           return entry.request;
         }
         if (entry.state.loaded) return load(threadId, initial, false, undefined, 'rebuild');
+      }
+      if (
+        entry &&
+        !entry.held &&
+        !entry.request &&
+        entry.state.loaded &&
+        isPeerThread(threadId) &&
+        !listeners.has(threadId)
+      ) {
+        return load(threadId, initial, false, undefined, 'rebuild');
       }
       return load(threadId, initial, false);
     },
@@ -611,6 +635,8 @@ export function createTranscriptCache(
       if (entry.heldReread) {
         entry.heldReread = false;
         void load(threadId, [], false, undefined, 'latest');
+      } else if (!listeners.has(threadId) && isPeerThread(threadId)) {
+        entry.needsRefresh = true;
       }
       if (!listeners.has(threadId)) scheduleEvict();
     },
@@ -700,6 +726,20 @@ export function createTranscriptCache(
         return;
       }
       update(event.threadId, (items) => applyTranscriptEvent(items, event));
+      if (
+        !listeners.has(event.threadId) &&
+        (event.kind === 'thread' ||
+          event.kind === 'status' ||
+          event.kind === 'tools' ||
+          (event.kind === 'retry' && !!event.discarded?.length))
+      ) {
+        const entry = entries.get(event.threadId);
+        if (entry && isPeerThread(event.threadId, event.thread?.host)) {
+          if (entry.held) entry.heldReread = true;
+          else if (entry.request || entry.state.loaded || entry.state.error)
+            entry.needsRefresh = true;
+        }
+      }
       if (
         event.kind === 'thread' &&
         event.items &&

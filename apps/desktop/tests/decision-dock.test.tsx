@@ -2,8 +2,10 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { DecisionBrief } from '../src/DecisionBrief';
 import { DecisionDock } from '../src/DecisionDock';
 import { openDecisions, type DockDecision } from '../src/dockDecisions';
+import { recommendedOptions } from '../src/hooks';
 import type { Item, NeedsHuman, Warp } from '../src/types';
 
 vi.mock('../src/Markdown', () => ({ Markdown: ({ text }: { text: string }) => <p>{text}</p> }));
@@ -173,4 +175,127 @@ it('reads a decision’s warp from the thread its brief names, never from the as
     loose: undefined,
     unnamed: undefined,
   });
+});
+
+it('tags every recommended option on a multiple=true decision and falls back to single recommendation', async () => {
+  const options = ['File note A', 'File note B', 'File note C'];
+  const multi: DockDecision = {
+    item: {
+      id: 'notes',
+      threadId: 'chief',
+      kind: 'question',
+      state: 'pending',
+      text: 'Which notes should we file?',
+      request: {
+        id: 'notes',
+        question: true,
+        blocking: false,
+        questions: [{ id: 'notes', question: 'Which notes should we file?', options, multiple: true }],
+      },
+    } as Item,
+    need: {
+      id: 'decision:chief:Which notes should we file?',
+      kind: 'decision',
+      declaredKind: 'decision',
+      dismissed: false,
+      version: 'notes',
+      title: 'Which notes should we file?',
+      url: 'thread:chief',
+      threadId: 'chief',
+      threadTitle: 'Chief',
+      since: '2026-11-21T08:00:00Z',
+      recommendation: 'File note A',
+      recommendations: options,
+    },
+  };
+  await show([multi], 'notes');
+  const buttons = [...row('notes').querySelectorAll('.question-option')];
+  expect(buttons).toHaveLength(3);
+  expect(buttons.map((button) => button.hasAttribute('data-recommended'))).toEqual([
+    true,
+    true,
+    true,
+  ]);
+  expect(buttons.map((button) => button.querySelector('.question-option-recommended')?.textContent)).toEqual([
+    'Recommended',
+    'Recommended',
+    'Recommended',
+  ]);
+
+  // Older remote daemon sending only `recommendation` (no `recommendations` array) still tags it.
+  const legacy: DockDecision = {
+    item: multi.item,
+    need: { ...multi.need!, recommendations: undefined, recommendation: 'File note B' },
+  };
+  await show([legacy], 'notes');
+  const legacyButtons = [...row('notes').querySelectorAll('.question-option')];
+  expect(legacyButtons.map((button) => button.hasAttribute('data-recommended'))).toEqual([
+    false,
+    true,
+    false,
+  ]);
+
+  // Question-level recommendations also work when no brief need is attached.
+  const questionOnly: DockDecision = {
+    item: {
+      ...multi.item,
+      request: {
+        ...multi.item.request!,
+        questions: [
+          {
+            id: 'notes',
+            question: 'Which notes should we file?',
+            options,
+            multiple: true,
+            recommendation: 'File note A',
+            recommendations: ['File note A', 'File note C'],
+          },
+        ],
+      },
+    } as Item,
+  };
+  await show([questionOnly], 'notes');
+  const questionButtons = [...row('notes').querySelectorAll('.question-option')];
+  expect(questionButtons.map((button) => button.hasAttribute('data-recommended'))).toEqual([
+    true,
+    false,
+    true,
+  ]);
+
+  // Citation markers on recommendations still match plain options, and recommendedOptions keeps
+  // referential stability across renders.
+  const marker = '\uE200cite\uE202turn0view0\uE201';
+  const markedNeed: NeedsHuman = {
+    ...multi.need!,
+    recommendation: `File note A ${marker}`,
+    recommendations: [`File note A ${marker}`, `File note C ${marker}`],
+  };
+  await show([{ item: multi.item, need: markedNeed }], 'notes');
+  const markedButtons = [...row('notes').querySelectorAll('.question-option')];
+  expect(markedButtons.map((button) => button.hasAttribute('data-recommended'))).toEqual([
+    true,
+    false,
+    true,
+  ]);
+  expect(recommendedOptions(undefined)).toBe(recommendedOptions({}));
+  const legacySource = { recommendation: 'File note B' };
+  expect(recommendedOptions(legacySource)).toBe(recommendedOptions(legacySource));
+
+  // Free-text decision (no options) shows all recommendations in DecisionBrief.
+  await act(async () =>
+    root.render(
+      <DecisionBrief
+        need={{
+          ...multi.need!,
+          question: undefined,
+          recommendation: 'File note A',
+          recommendations: ['File note A', 'File note B'],
+        }}
+        references={{}}
+      />,
+    ),
+  );
+  expect(container.querySelector('.decision-recommendation')?.textContent).toBe(
+    'Recommended: File note A, File note B',
+  );
 });

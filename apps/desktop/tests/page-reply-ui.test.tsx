@@ -141,7 +141,9 @@ const gesture = (session: string, at = Date.now()) =>
 /** A message the page posts to River Pilot. */
 const post = (frame: HTMLIFrameElement, data: unknown) =>
   act(async () => {
-    window.dispatchEvent(new MessageEvent('message', { source: frame.contentWindow, data }));
+    window.dispatchEvent(
+      new MessageEvent('message', { source: frame.contentWindow, origin: 'null', data }),
+    );
   });
 
 const banner = () => container.querySelector('.html-preview-permission');
@@ -926,6 +928,7 @@ it('tells the page of a held reply a lapse dropped in the same batch that held i
     window.dispatchEvent(
       new MessageEvent('message', {
         source: frame.contentWindow,
+        origin: 'null',
         data: { type: 'river-pilot.reply', text: 'Raced' },
       }),
     );

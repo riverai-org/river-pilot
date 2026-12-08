@@ -1012,10 +1012,16 @@ export function Settings({
                   </SettingsGroup>
                 )}
                 <SettingsGroup title="HTML previews">
-                  {check(['pageReplies'], config.pageReplies, 'Let HTML previews reply to threads')}
+                  {check(
+                    ['pageReplies'],
+                    config.pageReplies,
+                    'Let HTML previews and Rich HTML briefs reply to threads',
+                  )}
                   <p className="muted">
-                    Interactive HTML previews can propose replies to the open thread on click, and
-                    agents receive the interactive-page skill from each thread’s next turn.
+                    Interactive HTML previews and Rich HTML briefs can send replies to their thread
+                    when you trigger Send, Ignore, or Explain (the first time, each page or brief
+                    asks whether to allow it and remembers your answer), and agents receive the
+                    interactive-page skill from each thread’s next turn.
                   </p>
                 </SettingsGroup>
               </SettingsPage>

@@ -58,6 +58,10 @@ pub struct Client {
     constrained: bool,
     /// Until when a slow reply marks the link constrained.
     slow_until: Option<Instant>,
+    /// The last head the host announced, for lag reporting.
+    announced_head: Option<i64>,
+    /// The generation the host announced with the head.
+    announced_generation: Option<String>,
 }
 
 impl Client {
@@ -73,6 +77,8 @@ impl Client {
             focused: None,
             constrained: false,
             slow_until: None,
+            announced_head: None,
+            announced_generation: None,
         }
     }
 
@@ -118,6 +124,8 @@ impl Client {
     /// that is current asks nothing. A cache still paging its directory
     /// syncs when that ends.
     pub fn announced(&mut self, generation: &str, head: i64) -> Result<()> {
+        self.announced_head = Some(head);
+        self.announced_generation = Some(generation.to_owned());
         let meta = self.cache.meta()?;
         if let Some(cursor) = meta.cursor
             && (meta.generation.as_deref() != Some(generation) || cursor < head)
@@ -125,6 +133,21 @@ impl Client {
             self.behind();
         }
         Ok(())
+    }
+
+    /// Events the cache is behind the host's announced head, or 0 when
+    /// caught up or no head was announced yet.
+    pub fn lag(&self) -> Result<i64> {
+        let Some(head) = self.announced_head else {
+            return Ok(0);
+        };
+        let meta = self.cache.meta()?;
+        if let Some(announced) = &self.announced_generation
+            && meta.generation.as_deref() != Some(announced.as_str())
+        {
+            return Ok(head.max(1));
+        }
+        Ok(meta.cursor.map_or(head, |c| (head - c).max(0)))
     }
 
     /// The user scrolled past the row at `(position, id)` at `now`: the

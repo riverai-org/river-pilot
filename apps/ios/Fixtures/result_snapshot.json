@@ -10,6 +10,7 @@
       "attachments": true,
       "commands": true,
       "dashboard": true,
+      "documents": true,
       "items": true,
       "modelSettings": true,
       "models": true,

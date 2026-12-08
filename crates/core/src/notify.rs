@@ -174,8 +174,9 @@ fn relay(core: &Core, thread_id: &str, recipient: &str, input: &NotifyUser) -> R
             if let Some(context) = &need.context {
                 text.push_str(&format!("; context: {context}"));
             }
-            if let Some(recommendation) = &need.recommendation {
-                text.push_str(&format!("; recommended: {recommendation}"));
+            let recommendations = need.resolved_recommendations();
+            if !recommendations.is_empty() {
+                text.push_str(&format!("; recommended: {}", recommendations.join(", ")));
             }
         }
         // The needs become part of a message here, not Needs-you items.

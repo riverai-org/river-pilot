@@ -1,7 +1,7 @@
 import { useContext, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { DestinationHeader } from './DestinationHeader';
 import { inboxSummary } from './destinations';
-import { Actions } from './hooks';
+import { Actions, Recommendation, recommendedOptions } from './hooks';
 import { useSelfHost } from './HostChip';
 import { imeKey } from './keys';
 import { ThreadFiles } from './Markdown';
@@ -314,7 +314,9 @@ export function Inbox({
             {item && item.kind === 'question' && (
               <DeclarerRepositories threadId={item.threadId}>
                 <ThreadFiles thread={threads.find((thread) => thread.id === item.threadId)}>
-                  <QuestionCard key={item.id} item={item} fail={fail} />
+                  <Recommendation value={recommendedOptions(shownNeed(current))}>
+                    <QuestionCard key={item.id} item={item} fail={fail} />
+                  </Recommendation>
                 </ThreadFiles>
               </DeclarerRepositories>
             )}

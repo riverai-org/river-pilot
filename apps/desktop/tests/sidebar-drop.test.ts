@@ -39,4 +39,29 @@ describe('sidebar drop targets', () => {
     expect(sidebarDrop(50, null, [], warps)).toEqual({ to: 0, warp: 'build' });
     expect(sidebarDrop(120, 'build', [member], warps)).toEqual({ to: 1, warp: null });
   });
+
+  it('clamps warp-pinned threads inside their own warp across the whole sidebar', () => {
+    const allWarps = [
+      { top: 0, bottom: 38, warp: 'other' },
+      { top: 40, bottom: 143, warp: 'staff' },
+    ];
+    const allRows = [
+      { top: 10, bottom: 36, warp: 'other' },
+      { top: 64, bottom: 102, warp: 'staff' },
+      { top: 103, bottom: 141, warp: 'staff' },
+      { top: 160, bottom: 198, warp: null },
+    ];
+    expect(sidebarDrop(-20, 'staff', allRows, allWarps, 'staff')).toEqual({
+      to: 1,
+      warp: 'staff',
+    });
+    expect(sidebarDrop(90, 'staff', allRows, allWarps, 'staff')).toEqual({
+      to: 2,
+      warp: 'staff',
+    });
+    expect(sidebarDrop(500, 'staff', allRows, allWarps, 'staff')).toEqual({
+      to: 3,
+      warp: 'staff',
+    });
+  });
 });

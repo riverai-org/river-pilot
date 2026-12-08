@@ -27,6 +27,9 @@ pub struct State {
     pub store: crate::store_lock::StoreLock,
     /// Read-only connections for large reads, so they never hold `store`.
     pub reader: crate::store_lock::Readers,
+    /// Bounds concurrent `spawn_blocking` tasks in `warp wait` to the reader
+    /// pool size, scoped per store so separate stores never serialize each other.
+    pub wait_reader: Arc<tokio::sync::Semaphore>,
     /// Whether Needs you changed since `needs_human::emit` last listed it.
     pub needs_stale: std::sync::atomic::AtomicBool,
     pub needs_publisher: Mutex<()>,
@@ -197,6 +200,7 @@ impl State {
             api_keys,
             previews: Default::default(),
             store: crate::store_lock::StoreLock::new(store)?,
+            wait_reader: Arc::new(tokio::sync::Semaphore::new(crate::warps::READER_PERMITS)),
             reader,
             needs_stale: std::sync::atomic::AtomicBool::new(false),
             needs_publisher: Mutex::new(()),

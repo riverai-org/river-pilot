@@ -6,6 +6,8 @@ import { App } from '../src/App';
 import { RecordPane } from '../src/RecordPane';
 import { backendFor } from '../src/StatusBar';
 import { NAVIGATION_KEY } from '../src/navigation';
+import { OPEN_WORKSPACE_VIEW } from '../src/workspace';
+import { loadOutbox } from '../src/outbox';
 import { SETTLE_MS, rowsStore } from '../src/rows';
 import { act as appAction, backend, workflow } from '../src/api';
 import { createTranscriptCache, type TranscriptPage } from '../src/transcripts';
@@ -189,6 +191,7 @@ function startup(providerReady = false) {
     if (command === 'attach_sync_progress' || command === 'attach_badge') return Promise.resolve();
     if (command === 'set_menu_keys') return Promise.resolve();
     if (command === 'set_thread_menu') return Promise.resolve();
+    if (command === 'page_preview_delete_thread') return Promise.resolve();
     // The app keeps no off of usage analytics that waits for its daemon.
     if (command === 'usage_state')
       return Promise.resolve({ epoch: 1, reporting: false, pending: false, host: '' });
@@ -1465,11 +1468,25 @@ it('keeps a needs update that arrives while a peer sync reads the snapshot', asy
     dismissed: false,
     version: '1',
     kind: 'decision',
+    declaredKind: 'decision',
     title: 'Pick one',
     url: '',
     threadId: peer.id,
     threadTitle: peer.title,
     since: '2026-11-04T00:00:00Z',
+    question: {
+      id: 'q-1',
+      threadId: peer.id,
+      kind: 'question',
+      state: 'pending',
+      text: 'Pick one?',
+      request: {
+        id: 'q-1',
+        question: true,
+        blocking: false,
+        questions: [{ id: 'q-1', question: 'Pick one?', options: ['A', 'B'] }],
+      },
+    },
   };
   await act(async () =>
     native.listeners.get('river-pilot-peer-synced')!({ payload: { host: 'other-host' } }),
@@ -1486,52 +1503,381 @@ it('keeps a needs update that arrives while a peer sync reads the snapshot', asy
       needsHuman: [],
     }),
   );
-  expect(
-    container.querySelector('[aria-label="1 need you on this host · Open Needs you"]'),
-  ).not.toBeNull();
+  expect(container.querySelector('[aria-label="1 needs you · Open thread"]')).not.toBeNull();
 });
 
-it("shows on each host's Chief of Staff only that host's needs, and a need of no known host on both", async () => {
+it('scopes each sidebar badge to its own open items across hosts, matching its DecisionDock 1:1', async () => {
   const pending = startup();
   await act(async () => root.render(<App />));
   await act(async () =>
     pending.complete(undefined, undefined, [
-      thread('selected'),
-      { ...thread('eda-chief'), host: 'eda', title: 'EDA Chief of Staff', delegate: true },
-      { ...thread('vm-chief'), host: 'vm', title: 'VM Chief of Staff', delegate: true },
+      { ...thread('mac-chief'), title: 'Mac Chief of Staff', delegate: true },
+      { ...thread('eda-chief'), host: 'eda', title: 'Chief of Staff', delegate: true },
+      { ...thread('eda-sibling'), host: 'eda', title: 'Simulation micro deltas' },
+      { ...thread('eda-retired'), host: 'eda', title: 'Retired work', placement: 'retired' },
+      { ...thread('vm-chief'), host: 'vm', title: 'Devbox Chief of Staff', delegate: true },
     ]),
   );
-  const need = (id: string, threadId: string, ownerHost?: string): NeedsHuman => ({
-    id,
+  const decisionNeed = (id: string, threadId: string, ownerHost?: string): NeedsHuman => ({
+    id: `decision:${threadId}:${id}`,
     dismissed: false,
     version: '1',
     kind: 'decision',
+    declaredKind: 'decision',
     title: id,
-    url: '',
+    url: `thread:${threadId}`,
     threadId,
     threadTitle: threadId,
     ownerHost,
+    since: '2026-12-07T00:00:00Z',
+    question: {
+      id,
+      threadId,
+      kind: 'question',
+      state: 'pending',
+      text: `Decide ${id}?`,
+      request: {
+        id,
+        question: true,
+        blocking: false,
+        questions: [{ id, question: `Decide ${id}?`, options: ['Yes', 'No'] }],
+      },
+    },
+  });
+  const edaDecisions = Array.from({ length: 16 }, (_, index) =>
+    decisionNeed(`eda-q-${index}`, 'eda-chief', 'eda'),
+  );
+  const allNeeds: NeedsHuman[] = [
+    ...edaDecisions,
+    // PR approval on eda-chief stays in global Needs you, not eda-chief's sidebar badge.
+    {
+      id: 'eda-pr',
+      dismissed: false,
+      version: '1',
+      kind: 'pr_approval',
+      declaredKind: 'pr_approval',
+      title: 'Merge PR #42',
+      url: 'https://github.com/acme/app/pull/42',
+      threadId: 'eda-chief',
+      threadTitle: 'Chief of Staff',
+      ownerHost: 'eda',
+      since: '2026-12-07T00:00:00Z',
+    },
+    // Sibling and retired threads on eda must not roll onto eda-chief.
+    {
+      id: 'item:eda-sibling:sq-1',
+      dismissed: false,
+      version: 'sq-1',
+      kind: 'question',
+      itemId: 'sq-1',
+      title: 'Approve delta?',
+      url: 'thread:eda-sibling',
+      threadId: 'eda-sibling',
+      threadTitle: 'Simulation micro deltas',
+      ownerHost: 'eda',
+      since: '2026-12-07T00:00:00Z',
+    },
+    decisionNeed('retired-q-1', 'eda-retired', 'eda'),
+    // Other hosts each show their own exact count.
+    decisionNeed('vm-q-1', 'vm-chief', 'vm'),
+    decisionNeed('mac-q-1', 'mac-chief'),
+    decisionNeed('mac-q-2', 'mac-chief'),
+  ];
+  await act(async () =>
+    native.listeners.get('river-pilot-needs-human')!({
+      payload: allNeeds,
+    }),
+  );
+  const badge = (id: string) =>
+    container.querySelector<HTMLButtonElement>(`[data-thread="${id}"] .thread-needs-human`);
+  expect(badge('eda-chief')?.textContent).toBe('16');
+  expect(badge('eda-chief')?.getAttribute('title')).toBe('16 need you · Open thread');
+  expect(badge('eda-sibling')?.textContent).toBe('1');
+  expect(badge('eda-sibling')?.getAttribute('title')).toBe('1 needs you · Open thread');
+  expect(badge('vm-chief')?.textContent).toBe('1');
+  expect(badge('mac-chief')?.textContent).toBe('2');
+
+  // Clicking an unselected thread's badge opens that thread without opening Needs you,
+  // and DecisionDock matches 16 == 16.
+  const openedViews: string[] = [];
+  const onOpenView = (event: Event) => openedViews.push((event as CustomEvent<string>).detail);
+  window.addEventListener(OPEN_WORKSPACE_VIEW, onOpenView);
+  try {
+    await act(async () => badge('eda-chief')!.click());
+    expect(openedViews).toEqual([]);
+    expect(container.querySelector('[data-thread="eda-chief"].selected')).not.toBeNull();
+    expect(badge('eda-chief')?.getAttribute('title')).toBe('16 need you · Open Needs you');
+    expect(container.querySelector('.decision-dock .dock-count')?.textContent).toBe('16');
+
+    // Holding an answer locally lowers both the sidebar badge and DecisionDock before host confirmation.
+    await act(async () =>
+      loadOutbox(
+        [],
+        [
+          {
+            id: 'ans-0',
+            host: 'eda',
+            threadId: 'eda-chief',
+            question: 'eda-q-0',
+            answers: { 'eda-q-0': { selected: ['Yes'], text: '' } },
+            createdAt: '2026-12-07T00:01:00Z',
+          },
+        ],
+      ),
+    );
+    expect(badge('eda-chief')?.textContent).toBe('15');
+    expect(container.querySelector('.decision-dock .dock-count')?.textContent).toBe('15');
+
+    // Clicking the selected thread's badge opens Needs you, and global Needs you still receives every item.
+    await act(async () => badge('eda-chief')!.click());
+    expect(openedViews).toEqual(['needs']);
+    expect(vi.mocked(RecordPane).mock.lastCall?.[0].needsHuman).toHaveLength(allNeeds.length);
+
+    // Resolving a local thread's question via river-pilot-rows drops both its badge and DecisionDock
+    // before the separate river-pilot-needs-human snapshot catches up.
+    await act(async () => badge('mac-chief')!.click());
+    expect(badge('mac-chief')?.textContent).toBe('2');
+    expect(container.querySelector('.decision-dock .dock-count')?.textContent).toBe('2');
+    const resolvedMacQuestion: Item = {
+      ...allNeeds.find((each) => each.question?.id === 'mac-q-1')!.question!,
+      state: 'resolved',
+    };
+    await act(async () => emit({ kind: 'item', threadId: 'mac-chief', item: resolvedMacQuestion }));
+    expect(badge('mac-chief')?.textContent).toBe('1');
+    expect(container.querySelector('.decision-dock .dock-count')?.textContent).toBe('1');
+  } finally {
+    window.removeEventListener(OPEN_WORKSPACE_VIEW, onOpenView);
+    await act(async () => loadOutbox([], []));
+  }
+});
+
+it('keeps resolved control items pruned against snapshot.needsHuman across resync when no live needs event arrived', async () => {
+  const decisionNeed: NeedsHuman = {
+    id: 'decision:selected:q-1',
+    dismissed: false,
+    version: '1',
+    kind: 'decision',
+    declaredKind: 'decision',
+    title: 'Ship?',
+    url: 'thread:selected',
+    threadId: 'selected',
+    threadTitle: 'selected',
+    since: '2026-12-07T00:00:00Z',
+    question: {
+      id: 'q-1',
+      threadId: 'selected',
+      kind: 'question',
+      state: 'pending',
+      text: 'Ship?',
+      request: {
+        id: 'q-1',
+        question: true,
+        blocking: false,
+        questions: [{ id: 'q-1', question: 'Ship?', options: ['Yes', 'No'] }],
+      },
+    },
+  };
+  const pending = startup();
+  const base = native.invoke.getMockImplementation()!;
+  let resyncing = false;
+  native.invoke.mockImplementation((command, args) => {
+    if (resyncing && command === 'rows') {
+      return Promise.resolve({
+        entries: [
+          rowEntry('threads', 'selected', 'selected', { id: 'selected', body: thread('selected') }),
+        ],
+        through: seq,
+      });
+    }
+    if (resyncing && command === 'snapshot') {
+      return Promise.resolve({
+        warps: [],
+        welcome: { threadId: null, dismissed: true },
+        config: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
+        configPath: '/tmp/config.toml',
+        home: '/tmp',
+        project: null,
+        launchThreads: null,
+        error: null,
+        needsHuman: [decisionNeed],
+      });
+    }
+    return base(command, args);
+  });
+  await act(async () => root.render(<App />));
+  await act(async () => {
+    pending.rows.resolve({
+      entries: [
+        rowEntry('threads', 'selected', 'selected', { id: 'selected', body: thread('selected') }),
+      ],
+      through: 1,
+    });
+    pending.snapshot.resolve({
+      warps: [],
+      welcome: { threadId: null, dismissed: true },
+      config: { ...defaultConfig, defaultWorkspace: '/tmp/project' },
+      configPath: '/tmp/config.toml',
+      home: '/tmp',
+      project: null,
+      launchThreads: null,
+      error: null,
+      needsHuman: [decisionNeed],
+    });
+  });
+  expect(container.querySelector('[data-thread="selected"] .thread-needs-human')?.textContent).toBe(
+    '1',
+  );
+  // Resolve via river-pilot-rows while no live river-pilot-needs-human event has arrived.
+  await act(async () =>
+    emit({
+      kind: 'item',
+      threadId: 'selected',
+      item: { ...decisionNeed.question!, state: 'resolved' },
+    }),
+  );
+  expect(container.querySelector('[data-thread="selected"] .thread-needs-human')).toBeNull();
+  // A resync whose snapshot still carries the stale decision must not drop the tracked resolution.
+  resyncing = true;
+  await act(async () => native.listeners.get('river-pilot-resync')!({ payload: null }));
+  expect(container.querySelector('[data-thread="selected"] .thread-needs-human')).toBeNull();
+});
+
+it('rolls hidden thread badges onto a collapsed warp header and clears it when expanded', async () => {
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () =>
+    pending.complete(
+      undefined,
+      undefined,
+      [
+        { ...thread('chief'), title: 'Chief of Staff', delegate: true, warp: 'staff' },
+        { ...thread('worker-a'), title: 'Worker A', warp: 'infra' },
+        { ...thread('worker-b'), title: 'Worker B', warp: 'infra' },
+      ],
+      [
+        { id: 'staff', name: 'Staff', color: 1 },
+        { id: 'infra', name: 'Infra', color: 2 },
+      ],
+    ),
+  );
+  const questionNeed = (threadId: string, itemId: string): NeedsHuman => ({
+    id: `item:${threadId}:${itemId}`,
+    dismissed: false,
+    version: itemId,
+    kind: 'question',
+    itemId,
+    title: `Ask ${itemId}?`,
+    url: `thread:${threadId}`,
+    threadId,
+    threadTitle: threadId,
     since: '2026-12-07T00:00:00Z',
   });
   await act(async () =>
     native.listeners.get('river-pilot-needs-human')!({
       payload: [
-        need('eda-1', 'eda-chief', 'eda'),
-        need('eda-2', 'eda-worker', 'eda'),
-        need('eda-3', 'eda-worker', 'eda'),
-        need('vm-1', 'vm-chief'),
-        { ...need('vm-dismissed', 'vm-chief', 'vm'), dismissed: true },
-        need('nowhere', 'unknown-thread'),
-        need('here', 'selected'),
+        questionNeed('chief', 'c-1'),
+        questionNeed('worker-a', 'a-1'),
+        questionNeed('worker-a', 'a-2'),
+        questionNeed('worker-b', 'b-1'),
       ],
     }),
   );
-  const badge = (id: string) =>
-    container.querySelector(`[data-thread="${id}"] .thread-needs-human`)?.getAttribute('title');
-  // `nowhere` has no known host, and no delegate is on `selected`'s host: both count everywhere.
-  expect(badge('eda-chief')).toBe('5 need you, 3 on this host · Open Needs you');
-  expect(badge('vm-chief')).toBe('3 need you, 1 on this host · Open Needs you');
-  expect(container.querySelector('[data-thread="selected"] .thread-needs-human')).toBeNull();
+  // Expanded: Chief of Staff shows strictly its own 1, and Infra header shows no duplicate badge.
+  expect(container.querySelector('[data-thread="chief"] .thread-needs-human')?.textContent).toBe(
+    '1',
+  );
+  expect(
+    container.querySelector('[data-warp="infra"] .warp-header .thread-needs-human'),
+  ).toBeNull();
+  // Collapse Infra: its header shows 3 (2 + 1), while Chief of Staff stays 1.
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-warp="infra"] .warp-toggle')!.click(),
+  );
+  const warpBadge = container.querySelector<HTMLButtonElement>(
+    '[data-warp="infra"] .warp-header .thread-needs-human',
+  );
+  expect(warpBadge?.textContent).toBe('3');
+  expect(warpBadge?.getAttribute('title')).toBe('3 need you in Infra · Expand');
+  expect(container.querySelector('[data-thread="chief"] .thread-needs-human')?.textContent).toBe(
+    '1',
+  );
+  // Clicking the collapsed warp badge expands the warp and removes the header badge.
+  await act(async () => warpBadge!.click());
+  expect(
+    container.querySelector('[data-warp="infra"] .warp-header .thread-needs-human'),
+  ).toBeNull();
+  expect(container.querySelector('[data-thread="worker-a"] .thread-needs-human')?.textContent).toBe(
+    '2',
+  );
+  expect(container.querySelector('[data-thread="worker-b"] .thread-needs-human')?.textContent).toBe(
+    '1',
+  );
+});
+
+it('keeps an old idle thread with an unanswered non-blocking decision unfolded and counted on its collapsed warp header', async () => {
+  const old = '2026-01-01T00:00:00Z';
+  const pending = startup();
+  await act(async () => root.render(<App />));
+  await act(async () =>
+    pending.complete(
+      undefined,
+      undefined,
+      [
+        { ...thread('selected'), title: 'Selected', warp: 'other' },
+        { ...thread('running'), title: 'Running', status: 'running', warp: 'infra' },
+        ...Array.from({ length: 6 }, (_, index) => ({
+          ...thread(`idle-${index}`),
+          title: `Idle ${index}`,
+          lastUsedAt: old,
+          warp: 'infra',
+        })),
+      ],
+      [
+        { id: 'other', name: 'Other', color: 1 },
+        { id: 'infra', name: 'Infra', color: 2 },
+      ],
+    ),
+  );
+  const decisionNeed: NeedsHuman = {
+    id: 'decision:idle-2:q-nb',
+    dismissed: false,
+    version: '1',
+    kind: 'decision',
+    declaredKind: 'decision',
+    title: 'Pick rollout',
+    url: 'thread:idle-2',
+    threadId: 'idle-2',
+    threadTitle: 'Idle 2',
+    since: '2026-12-07T00:00:00Z',
+    question: {
+      id: 'q-nb',
+      threadId: 'idle-2',
+      kind: 'question',
+      state: 'pending',
+      text: 'Pick rollout?',
+      request: {
+        id: 'q-nb',
+        question: true,
+        blocking: false,
+        questions: [{ id: 'q-nb', question: 'Pick rollout?', options: ['A', 'B'] }],
+      },
+    },
+  };
+  await act(async () =>
+    native.listeners.get('river-pilot-needs-human')!({ payload: [decisionNeed] }),
+  );
+  // The other 5 quiet idle threads fold away, but idle-2 stays visible with its badge.
+  expect(container.querySelector('[data-warp="infra"] .thread-fold')?.textContent).toBe('5 idle');
+  expect(container.querySelector('[data-thread="idle-2"] .thread-needs-human')?.textContent).toBe(
+    '1',
+  );
+  // Collapsing Infra keeps idle-2's count on the warp header.
+  await act(async () =>
+    container.querySelector<HTMLButtonElement>('[data-warp="infra"] .warp-toggle')!.click(),
+  );
+  expect(
+    container.querySelector('[data-warp="infra"] .warp-header .thread-needs-human')?.textContent,
+  ).toBe('1');
 });
 
 it('docks a decision a peer sync lists in the open thread before Needs you lists it, without leaving the thread', async () => {

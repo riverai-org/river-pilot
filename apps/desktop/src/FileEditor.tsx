@@ -52,7 +52,7 @@ import {
 } from './documentCache';
 import { DaemonCapabilities } from './hooks';
 import { ownerSupports, useOwnerSupports } from './HostChip';
-import { CANONICAL_DOCUMENT_PATHS_CAPABILITY } from './pageState';
+import { CANONICAL_DOCUMENT_PATHS_CAPABILITY } from './pageBridge';
 import { fileReference } from './fileReference';
 import { documentBasename, documentDirectory, isLocalAbsolutePath, onMachineOf } from './workspace';
 import { HtmlPreview } from './HtmlPreview';

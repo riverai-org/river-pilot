@@ -213,7 +213,9 @@ struct MultiRelayTests {
         }
         let deletionThread = "t-deleted"
         socket.deliver(threadDeletedEvent(host: "h1", threadId: deletionThread))
-        try #require(await eventually { relay.bufferedUpdateCount == RelayClient.updateCapacity })
+        while await relay.bufferedUpdateCount < RelayClient.updateCapacity {
+            try await Task.sleep(for: .milliseconds(5))
+        }
 
         // Kick off drainAndClose() while consumer drains concurrently.
         let draining = Task { await relay.drainAndClose() }
@@ -626,7 +628,8 @@ struct MultiRelayTests {
         store.pruneUnownedCachedHosts(keeping: [keptId])
         #expect(store.hosts.map(\.id) == [keptId])
         try #require(await eventually {
-            !FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(staleId).sidebar.json").path)
+            !store.pendingCacheClears.contains(staleId)
+                && !FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(staleId).sidebar.json").path)
                 && !FileManager.default.fileExists(atPath: staleDb.path)
         })
         #expect(FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(keptId).sidebar.json").path))
@@ -635,7 +638,8 @@ struct MultiRelayTests {
         store.forgetHosts([keptId])
         #expect(store.hosts.isEmpty)
         try #require(await eventually {
-            !FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(keptId).sidebar.json").path)
+            !store.pendingCacheClears.contains(keptId)
+                && !FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(keptId).sidebar.json").path)
                 && !FileManager.default.fileExists(atPath: keptDb.path)
         })
     }
@@ -739,7 +743,9 @@ struct MultiRelayTests {
             session.enqueue(textEvent(host: "h1", threadId: "fill-\(i)", label: "fill"))
         }
         session.enqueue(threadDeletedEvent(host: "h1", threadId: "t-in-native-inbox"))
-        try #require(await eventually { relay.bufferedUpdateCount == RelayClient.updateCapacity })
+        while await relay.bufferedUpdateCount < RelayClient.updateCapacity {
+            try await Task.sleep(for: .milliseconds(5))
+        }
 
         let draining = Task { await relay.drainAndClose() }
         var seen: [RelayUpdate] = []

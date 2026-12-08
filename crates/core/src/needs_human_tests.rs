@@ -2343,7 +2343,183 @@ fn a_decision_carries_its_context_recommendation_and_priority_to_needs_you() -> 
         (&ship.context, &ship.recommendation, ship.priority),
         (&None, &None, None)
     );
+    assert!(ship.recommendations.is_empty());
+    assert_eq!(port.recommendations, vec!["9090"]);
     Ok(())
+}
+
+#[test]
+fn multiple_recommendations_tag_all_choices_and_stay_backwards_compatible() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let chief = create(&mut store, root.path())?;
+    store.set_delegate(&chief, true)?;
+
+    // Refuses >1 distinct recommendation when multiple=false.
+    let err = store
+        .ask(
+            &chief,
+            json!({"questions":[{
+                "question": "Which notes should we file?",
+                "options": ["Option A", "Option B", "Option C"],
+                "multiple": false,
+                "recommendations": ["Option A", "Option B"]
+            }]}),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("multiple recommendations require multiple=true"),
+        "{err:#}"
+    );
+    assert!(store.needs_human(None)?.is_empty());
+
+    // Refuses any recommendation not in options even when multiple=true.
+    let off_list = store
+        .ask(
+            &chief,
+            json!({"questions":[{
+                "question": "Which notes should we file?",
+                "options": ["Option A", "Option B", "Option C"],
+                "multiple": true,
+                "recommendations": ["Option A", "Option Z"]
+            }]}),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{off_list:#}").contains("recommendation"),
+        "{off_list:#}"
+    );
+
+    // Blank entries inside recommendations are dropped rather than rejected, keeping
+    // compatibility with models or older declarations that send "".
+    store.ask(
+        &chief,
+        json!({"questions":[{
+            "question": "Drop blank entry?",
+            "options": ["Option A", "Option B"],
+            "multiple": true,
+            "recommendations": ["Option A", ""]
+        }]}),
+    )?;
+    let blank_dropped = store
+        .needs_human(None)?
+        .into_iter()
+        .find(|need| need.title == "Drop blank entry?")
+        .unwrap();
+    assert_eq!(blank_dropped.recommendation.as_deref(), Some("Option A"));
+    assert_eq!(blank_dropped.recommendations, vec!["Option A"]);
+
+    // Deduplicates identical entries so a single distinct choice is accepted on multiple=false.
+    store.ask(
+        &chief,
+        json!({"questions":[{
+            "question": "Single choice with duplicate?",
+            "options": ["Option A", "Option B"],
+            "multiple": false,
+            "recommendations": ["Option A", "Option A"]
+        }]}),
+    )?;
+    let deduped = store
+        .needs_human(None)?
+        .into_iter()
+        .find(|need| need.title == "Single choice with duplicate?")
+        .unwrap();
+    assert_eq!(deduped.recommendation.as_deref(), Some("Option A"));
+    assert_eq!(deduped.recommendations, vec!["Option A"]);
+
+    // Accepts all 3 options via `recommendations` on multiple=true, and via `recommendation` list.
+    store.ask(
+        &chief,
+        json!({"questions":[
+            {
+                "question": "File owner notes?",
+                "options": ["Option A", "Option B", "Option C"],
+                "multiple": true,
+                "context": "File all three owner notes.",
+                "recommendations": ["Option A", "Option B", "Option C"]
+            },
+            {
+                "question": "Run suites?",
+                "options": ["Unit", "Lint", "E2E"],
+                "multiple": true,
+                "recommendation": ["Unit", "Lint"]
+            }
+        ]}),
+    )?;
+
+    let needs = store.needs_human(None)?;
+    let notes = needs
+        .iter()
+        .find(|need| need.title == "File owner notes?")
+        .unwrap();
+    assert_eq!(notes.recommendation.as_deref(), Some("Option A"));
+    assert_eq!(
+        notes.recommendations,
+        vec!["Option A", "Option B", "Option C"]
+    );
+    // Persisted Question item carries both fields too.
+    let q = &notes.question.as_ref().unwrap()["request"]["questions"][0];
+    assert_eq!(q["recommendation"], json!("Option A"));
+    assert_eq!(
+        q["recommendations"],
+        json!(["Option A", "Option B", "Option C"])
+    );
+
+    // Backwards-compat wire check: serialized NeedsHuman and DeclaredNeed keep `recommendation` as
+    // a JSON string (never an array), so older clients/daemons deserialize safely.
+    let wire_need = serde_json::to_value(notes)?;
+    assert_eq!(wire_need["recommendation"], json!("Option A"));
+    assert_eq!(
+        wire_need["recommendations"],
+        json!(["Option A", "Option B", "Option C"])
+    );
+    let legacy_need: LegacyNeedsHuman = serde_json::from_value(wire_need)?;
+    assert_eq!(legacy_need.recommendation.as_deref(), Some("Option A"));
+
+    let suites = needs
+        .iter()
+        .find(|need| need.title == "Run suites?")
+        .unwrap();
+    assert_eq!(suites.recommendation.as_deref(), Some("Unit"));
+    assert_eq!(suites.recommendations, vec!["Unit", "Lint"]);
+
+    // notify_user DeclaredNeed accepts `recommendation` as array and serializes `recommendation` as string.
+    let declared_from_array: DeclaredNeed = serde_json::from_value(json!({
+        "kind": "decision",
+        "url": format!("thread:{chief}"),
+        "title": "Pick checks",
+        "question": "Which checks?",
+        "blocked_on": "Choose checks.",
+        "options": ["Unit", "Lint", "E2E"],
+        "multiple": true,
+        "recommendation": ["Unit", "E2E"]
+    }))?;
+    declared_from_array.validate()?;
+    let wire_declared = serde_json::to_value(&declared_from_array)?;
+    assert_eq!(wire_declared["recommendation"], json!("Unit"));
+    assert_eq!(wire_declared["recommendations"], json!(["Unit", "E2E"]));
+
+    // Old DB row with only `recommendation` (no `recommendations` field) backfills `recommendations`.
+    store.conn.execute(
+        "UPDATE human_decisions SET body = json_remove(body, '$.recommendations') WHERE id = ?1",
+        [&deduped.id],
+    )?;
+    let from_old_row = store
+        .needs_human(None)?
+        .into_iter()
+        .find(|need| need.id == deduped.id)
+        .unwrap();
+    assert_eq!(from_old_row.recommendation.as_deref(), Some("Option A"));
+    assert_eq!(from_old_row.recommendations, vec!["Option A"]);
+
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyNeedsHuman {
+    #[serde(default)]
+    recommendation: Option<String>,
 }
 
 #[tokio::test]

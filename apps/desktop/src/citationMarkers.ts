@@ -43,11 +43,27 @@ export function shownNeed<Need extends NeedsHuman>(need: Need): Need {
   const blockedOn = need.blockedOn && withoutCitationMarkers(need.blockedOn);
   const context = need.context && withoutCitationMarkers(need.context);
   const recommendation = need.recommendation && withoutCitationMarkers(need.recommendation);
+  const recommendations = need.recommendations?.map(withoutCitationMarkers);
+  const recommendationsUnchanged =
+    recommendations === need.recommendations ||
+    (!!recommendations &&
+      !!need.recommendations &&
+      recommendations.length === need.recommendations.length &&
+      recommendations.every((value, index) => value === need.recommendations![index]));
   return title === need.title &&
     body === need.body &&
     blockedOn === need.blockedOn &&
     context === need.context &&
-    recommendation === need.recommendation
+    recommendation === need.recommendation &&
+    recommendationsUnchanged
     ? need
-    : { ...need, title, body, blockedOn, context, recommendation };
+    : {
+        ...need,
+        title,
+        body,
+        blockedOn,
+        context,
+        recommendation,
+        ...(recommendations !== undefined ? { recommendations } : {}),
+      };
 }

@@ -93,9 +93,10 @@ for the thread you are looking at.
 ## Needs you
 
 **Status board** lives in the workspace pane beside the chat, alongside Plans
-and PRs. Click **N need you** on an Acts-for-you thread's sidebar row or choose
-**Status board** in the workspace views. The `open_needs` keyboard binding opens
-the board. Agents can use `ui({action: "open_document", document: "status"})`;
+and PRs. Click the **Needs you** count badge on the selected thread's sidebar
+row (clicking it on another thread opens that thread) or choose **Status
+board** in the workspace views. The `open_needs` keyboard binding opens the
+board. Agents can use `ui({action: "open_document", document: "status"})`;
 `document: "needs"` remains an alias.
 
 Status board and Daily are tabs like any other: each thread keeps its own open
@@ -228,11 +229,12 @@ one, and a store may hold cards threads posted while `board` and
 `notify_user` took `kind=action`. It stays until the thread resolves it with
 `resolve_need` or you dismiss it. Each PR shows
 once, preferring an undismissed item, across this daemon and its peers.
-Declaring the same item again reopens it. Items survive reloads; the badge on
-the sidebar row of each thread that acts for you counts the undismissed ones
-from that thread's host, plus those from a host where no thread acts for you
-or from an unknown host, which count on every such row; its tooltip says how
-many are on its own host. Today's **Daily** view shows the same list.
+Declaring the same item again reopens it. Items survive reloads, and today's
+**Daily** view shows the same list. Each thread's sidebar badge counts only its
+own pending decisions, questions, and tool approvals (matching its Decision
+dock and approval panel), and collapsing a warp rolls its hidden rows' counts
+onto its header; PR approvals, legacy decisions, and action cards stay on Needs
+you only.
 `state` exposes the list as `needsHuman` and `read_thread` returns the thread's
 subset, both with `dismissed` on each item; the `needsHuman` thread filter
 matches only undismissed items.

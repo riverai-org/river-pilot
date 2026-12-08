@@ -165,7 +165,7 @@ const commitShas =
   /(?<![\p{L}\p{N}_/@:#\\.-])(?=[a-f]*\d)(?=\d*[a-f])[0-9a-f]{7,40}(?![\p{L}\p{N}_/@#-]|\.[\p{L}\p{N}])/gu;
 
 const uuids = /\b([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
-const threadRefPrefixes = /\bthread:([0-9a-f]{7,40})\b/gi;
+const threadRefPrefixes = /\b(?:thread|brief|plan|artifact):([0-9a-f]{7,40})\b/gi;
 
 // `owner/repo@sha`, a commit of that repository.
 const qualifiedCommits = new RegExp(

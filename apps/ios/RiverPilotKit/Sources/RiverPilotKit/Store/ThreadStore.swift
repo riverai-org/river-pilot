@@ -181,6 +181,7 @@ public final class ThreadStore {
     /// Where each host's `TurnCache` file lives; `nil` keeps nothing on disk.
     private let cacheDirectory: URL?
     private var turnCaches: [String: TurnCache] = [:]
+    private var cacheLag: [String: Int] = [:]
     private let outbox: Outbox?
     /// The send each thread has in flight; a thread's sends go one at a
     /// time, in order, as the host queues them in the order they arrive.
@@ -202,7 +203,7 @@ public final class ThreadStore {
     private var cacheGenerations: [String: Int] = [:]
     /// Hosts whose forgotten `TurnCache` is currently retiring/clearing; `turnCache(_:)` defers
     /// reopening the same filename until teardown finishes.
-    private var pendingCacheClears: Set<String> = []
+    private(set) var pendingCacheClears: Set<String> = []
     /// Test hook invoked inside `forgetHosts` after retiring/clearing live caches and before
     /// unlinking / clearing `pendingCacheClears`.
     var beforeForgetCacheFinish: (@Sendable () async -> Void)?
@@ -548,6 +549,7 @@ public final class ThreadStore {
             else { return }
             Task {
                 await cache.announced(generation: generation, head: Int64(head))
+                await self.updateCacheLag(host: id, cache: cache)
                 await pump(cache, host: id)
             }
             return
@@ -684,6 +686,21 @@ public final class ThreadStore {
         try await relay.call(host: host, name, args: args)
     }
 
+    /// Whether the host's snapshot has loaded and all buffered events are applied.
+    public func isSynced(host id: String) -> Bool {
+        syncs[id]?.ready == true
+    }
+
+    /// Events the host's sync cache is behind the announced head, or 0.
+    public func syncLag(host id: String) -> Int {
+        cacheLag[id] ?? 0
+    }
+
+    /// Whether a transcript is currently loading for this thread.
+    public func isTranscriptLoading(_ key: ThreadKey) -> Bool {
+        loads[key] != nil
+    }
+
     public func performAction(host: String, _ action: Action) async throws {
         do {
             _ = try await relay.call(host: host, "act", args: ["action": action.json])
@@ -765,7 +782,7 @@ public final class ThreadStore {
     @discardableResult
     public func send(
         host: String, threadId: String, prompt: String, request: String = UUID().uuidString.lowercased(),
-        delivery: Delivery = .queue
+        delivery: Delivery = .steer
     ) -> Task<Void, Never> {
         let key = ThreadKey(host: host, thread: threadId)
         let item = Item(
@@ -912,8 +929,9 @@ public final class ThreadStore {
     private func retryBare(_ key: ThreadKey, id: String) -> Task<Void, Never> {
         guard delivering[key] == nil, let send = pending[key]?.first(where: { $0.id == id }) else { return Task {} }
         delivering[key] = id
+        let delivery: Delivery = host(key.host)?.snapshot?.capabilities?.steers == true ? .steer : .queue
         change(key, id) {
-            $0.delivery = .queue
+            $0.delivery = delivery
             $0.error = nil
         }
         return Task {
@@ -1128,6 +1146,7 @@ public final class ThreadStore {
         guard let cacheDirectory, capabilities?.sync == true, capabilities?.turns == true, UUID(uuidString: id) != nil
         else {
             turnCaches[id] = nil
+            cacheLag[id] = nil
             return nil
         }
         if let cache = turnCaches[id] { return cache }
@@ -1222,9 +1241,16 @@ public final class ThreadStore {
 
     private func cachedTurnsChanged(host id: String) async {
         guard let cache = turnCache(id) else { return }
+        await updateCacheLag(host: id, cache: cache)
         for key in activeTranscripts where key.host == id && transcripts[key]?.loaded != true {
             show(key, cached: await cache.items(thread: key.thread))
         }
+    }
+
+    private func updateCacheLag(host id: String, cache: TurnCache) async {
+        let lag = Int(await cache.currentLag())
+        guard turnCaches[id] === cache else { return }
+        cacheLag[id] = lag
     }
 
     /// Puts `items`, what the cache holds for a thread now, in place of

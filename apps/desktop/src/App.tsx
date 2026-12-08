@@ -33,15 +33,22 @@ import { replayTouchpadPinches } from './touchpadPinch';
 import { replayLinuxFileDrops } from './linuxFileDrop';
 import { attachFrameKeys } from './frameKeys';
 import { attachPagePreviews, onPreviewHistory, WORKSPACE_FRAME_INTERACT } from './pagePreview';
+import { deleteThreadNonceAcks } from './HtmlPreview';
 import { revokeThreadPageGrants } from './pageBridge';
-import { deleteThreadPageState } from './pageState';
 
-/** Prunes all persisted per-thread HTML preview data (reply grants and view state) on thread deletion. */
+/**
+ * Prunes all persisted per-thread HTML preview data (reply grants, brief ack
+ * ledger entries, and native localStorage) on thread deletion.
+ */
 function clearThreadPageData(threadId: string) {
   revokeThreadPageGrants(threadId);
-  deleteThreadPageState(threadId);
+  deleteThreadNonceAcks(threadId);
+  if (!threadId) return;
+  void invoke('page_preview_delete_thread', { threadId }).catch((error: unknown) =>
+    console.debug('deleting preview localStorage for thread', threadId, error),
+  );
 }
-import { createPigeonPost } from './pigeonPost';
+import { clearPigeons, createPigeonPost } from './pigeonPost';
 import { useFileDropZone, type FileDropTarget } from './fileDrop';
 import { SessionContext } from './session';
 import { invoke } from '@tauri-apps/api/core';
@@ -190,6 +197,7 @@ import {
   retiredThreadGroups,
   threadSegments,
   threadTree,
+  type ThreadBranch,
   warpActivity,
   workspaceSource,
 } from './threadTree';
@@ -238,6 +246,7 @@ import {
   confirmFlagChange,
   failFlagChange,
   uploadsSettled,
+  useAllHeldAnswers,
   withdrawSends,
 } from './outbox';
 import { quitAfterSaving, setQuitHandler } from './quit';
@@ -272,12 +281,14 @@ import { destinationName, inboxCounts, type Destination } from './destinations';
 import { shownNeed } from './citationMarkers';
 import {
   NeedsShown,
-  delegateNeedCounts,
   markSeen,
   openNeeds,
+  pruneResolvedControls,
   readSeenNeeds,
   saveSeenNeeds,
   seenKey,
+  threadNeedCounts,
+  updateResolvedControls,
 } from './NeedsYou';
 import {
   OPEN_FILE_FINDER,
@@ -566,8 +577,16 @@ export function App() {
     stateRef.current = state;
   }, [state]);
   const [transcripts] = useState(() =>
-    createTranscriptCache((threadId, before) =>
-      hostInvoke<TranscriptPage>('transcript_page', { threadId, before }),
+    createTranscriptCache(
+      (threadId, before) => hostInvoke<TranscriptPage>('transcript_page', { threadId, before }),
+      undefined,
+      (threadId, host) => {
+        const local = selfHostId();
+        if (host && local && host !== local) return true;
+        if (peerThreadsStore.get().some((entry) => entry.id === threadId)) return true;
+        const row = stateRef.current.threads.find((entry) => entry.id === threadId);
+        return Boolean(row?.host && local && row.host !== local);
+      },
     ),
   );
   useLayoutEffect(() => followTranscripts(transcripts), [transcripts]);
@@ -656,6 +675,7 @@ export function App() {
   const pigeons = useRef(false);
   useEffect(() => {
     pigeons.current = config.pigeonPost;
+    if (!config.pigeonPost) clearPigeons();
   }, [config.pigeonPost]);
   const [configPath, setConfigPath] = useState('');
   const [home, setHome] = useState('');
@@ -1069,9 +1089,11 @@ export function App() {
     () => agentSimulatorActivity(state.items, state.threads, selfHost),
     [state.items, state.threads, selfHost],
   );
-  const delegateNeeds = useMemo(
-    () => delegateNeedCounts(state.needsHuman ?? [], state.threads, selfHost),
-    [state.needsHuman, state.threads, selfHost],
+  const [resolvedControls, setResolvedControls] = useState<ReadonlySet<string>>(() => new Set());
+  const allHeldAnswers = useAllHeldAnswers();
+  const threadBadgeNeeds = useMemo(
+    () => threadNeedCounts(state.needsHuman ?? [], state.items, allHeldAnswers, resolvedControls),
+    [state.needsHuman, state.items, allHeldAnswers, resolvedControls],
   );
   const controlItems = useMemo(
     () => state.items.filter((item) => item.threadId === selected && item.state !== 'resolved'),
@@ -3079,7 +3101,7 @@ export function App() {
     };
     const buffered: Batch[] = [];
     const pigeonPost = createPigeonPost();
-    const stops: (() => void)[] = [];
+    const stops: (() => void)[] = [clearPigeons];
     // The host's rows confirm earlier edits; edits still in flight are laid
     // back over them, and reads the window showed hold until the host has them.
     const confirm = (thread: Thread) => {
@@ -3114,6 +3136,8 @@ export function App() {
         clearThreadPageData(id);
       }
       const rows = rowsStore.get();
+      if (changes.items.length)
+        setResolvedControls((current) => updateResolvedControls(current, changes.items));
       showRows(rows, changes.items);
       if (changes.touched.has('warps')) setWarps(warpsOf(rows));
       if (changes.events.some(({ body }) => body.kind === 'usage' && body.estimated === false))
@@ -3142,7 +3166,10 @@ export function App() {
       if (changed) showPeers.request();
       if (event.kind === 'usage' && event.estimated === false)
         setWelcome((value) => (value ? { ...value, dismissed: true } : value));
-      if (event.kind === 'item' && event.item) forgetResolvedAnswer(event.item);
+      if (event.kind === 'item' && event.item) {
+        setResolvedControls((current) => updateResolvedControls(current, [event.item!]));
+        forgetResolvedAnswer(event.item);
+      }
       if (loaded && pigeons.current && event.kind === 'item' && event.item) pigeonPost(event.item);
     };
     // A linked host's events arrive in bursts, one per streamed chunk of
@@ -3195,16 +3222,26 @@ export function App() {
         await listen<{ threadId: string; item: Item }>('river-pilot-live', ({ payload }) => {
           transcripts.applyLive(payload.threadId, payload.item);
         }),
+        await listen<{ host?: string; threads?: string[] }>(
+          'river-pilot-transcript-stale',
+          ({ payload }) => {
+            if (payload?.threads?.length) transcripts.reread(payload.threads);
+          },
+        ),
         await listen('river-pilot-rebase', () => {
           // Another store: every cached page and row is from the old one.
           transcripts.reset();
           clearDocumentCache();
+          setResolvedControls((current) => (current.size ? new Set() : current));
           void retry();
         }),
         await listen<NeedsHuman[]>('river-pilot-needs-human', ({ payload }) => {
           needsHuman = payload;
           needsHeard = true;
-          if (ready) setState((state) => ({ ...state, needsHuman: payload }));
+          if (ready) {
+            setResolvedControls((current) => pruneResolvedControls(current, payload));
+            setState((state) => ({ ...state, needsHuman: payload }));
+          }
         }),
         await listen<Record<string, string>>('river-pilot-repo-urls', ({ payload }) => {
           repoUrls = payload;
@@ -3520,6 +3557,9 @@ export function App() {
         if (snapshot.launchThreads) focusProject(snapshot.launchThreads);
         if (snapshot.error) reportUnscoped(snapshot.error);
         setNotices(snapshot.notices ?? []);
+        setResolvedControls((current) =>
+          pruneResolvedControls(current, needsHuman ?? snapshot.needsHuman ?? []),
+        );
         ready = true;
         for (const batch of buffered.splice(0)) if (batch.through > rows.through) applyRows(batch);
         await invoke('tail_from', { after: rowsStore.get().through, generation: rows.generation });
@@ -3952,8 +3992,15 @@ export function App() {
             const same = roots
               .filter((branch) => branch.thread.placement === local.placement)
               .map((branch) => branch.thread);
+            const delta = hit.action === 'move_thread_up' ? -1 : 1;
             const at = same.findIndex((t) => t.id === local.id);
-            const to = Math.max(0, at + (hit.action === 'move_thread_up' ? -1 : 1));
+            let to = Math.max(0, at + delta);
+            if (local.placement === 'active' && local.delegate && local.warp) {
+              const warpMembers = same.filter((t) => t.warp === local.warp);
+              const warpAt = warpMembers.findIndex((t) => t.id === local.id);
+              const neighbor = warpMembers[warpAt + delta];
+              to = neighbor ? same.findIndex((t) => t.id === neighbor.id) : at;
+            }
             // Only a root thread moves here, and the first can go no
             // higher, the last no lower: otherwise the key is taken, but
             // nothing moves, so it does not count.
@@ -4402,12 +4449,13 @@ export function App() {
         renaming ||
         thread.placement === 'retired' ||
         thread.parent ||
-        thread.delegate ||
         (event.target as HTMLElement).closest(
           '.thread-actions, .thread-prs, .thread-sims, .thread-needs-human, input',
         )
       )
         return;
+      const pinnedWarp =
+        thread.placement !== 'backlog' && thread.delegate && thread.warp ? thread.warp : undefined;
       endSidebarDrag.current?.dispose();
       dragStructureRef.current = threadDragStructure(stateRef.current.threads);
       dragCollapsedRef.current = collapsedWarps;
@@ -4415,11 +4463,17 @@ export function App() {
         event: event.nativeEvent,
         source: event.currentTarget.closest<HTMLElement>('.thread-family')!,
         kind: 'thread',
+        pinnedWarp,
         lifted: (active) => {
           suppressClick.current = active;
         },
         drop: ({ after, ahead, warp }) =>
-          moveNear(thread.id, after, ahead, thread.placement === 'backlog' ? thread.warp : warp),
+          moveNear(
+            thread.id,
+            after,
+            ahead,
+            thread.placement === 'backlog' ? thread.warp : (pinnedWarp ?? warp),
+          ),
         split: (target) => openSideBySide(target, thread.id),
         fail,
       });
@@ -4434,7 +4488,6 @@ export function App() {
       if (
         event.button !== 0 ||
         thread.parent ||
-        thread.delegate ||
         thread.placement === 'retired' ||
         (event.target as HTMLElement).closest('.split-pill-close') ||
         // A warp filter that hides the thread's own row leaves nothing to
@@ -4442,13 +4495,23 @@ export function App() {
         !roots.some((branch) => branch.thread.id === thread.id)
       )
         return;
+      const pinnedWarp =
+        thread.placement !== 'backlog' && thread.delegate && thread.warp ? thread.warp : undefined;
       // Dragging out the pill whose row holds the pair leaves the other
       // thread in the pair's place: just before the row that followed it.
       const host = event.currentTarget.closest<HTMLElement>('.thread-row')?.dataset.thread;
       const pair = splitStore.get();
       const partner = pair && (pair.left === thread.id ? pair.right : pair.left);
+      const partnerThread = partner
+        ? stateRef.current.threads.find((t) => t.id === partner)
+        : undefined;
+      const followWarp = thread.warp ?? null;
+      const partnerPinned =
+        Boolean(partnerThread?.delegate) &&
+        Boolean(partnerThread?.warp) &&
+        partnerThread!.warp !== followWarp;
       const before =
-        host === thread.id && partner
+        host === thread.id && partner && !partnerPinned
           ? pairPlace(
               roots
                 .filter((branch) => branch.thread.placement === thread.placement)
@@ -4458,9 +4521,7 @@ export function App() {
             )
           : undefined;
       const follow =
-        partner && before !== undefined
-          ? { id: partner, before, warp: thread.warp ?? null }
-          : undefined;
+        partner && before !== undefined ? { id: partner, before, warp: followWarp } : undefined;
       endSidebarDrag.current?.dispose();
       dragStructureRef.current = threadDragStructure(stateRef.current.threads);
       dragCollapsedRef.current = collapsedWarps;
@@ -4468,6 +4529,7 @@ export function App() {
         event: event.nativeEvent,
         source: event.currentTarget.closest<HTMLElement>('.thread-family')!,
         kind: 'thread',
+        pinnedWarp,
         thread: thread.id,
         // The dragged thread stays held as shown until the drag ends.
         prepare: () =>
@@ -4484,7 +4546,7 @@ export function App() {
             thread.id,
             after,
             ahead,
-            thread.placement === 'backlog' ? thread.warp : warp,
+            thread.placement === 'backlog' ? thread.warp : (pinnedWarp ?? warp),
           );
           // The other thread follows once the move shows, against the new order.
           if (follow)
@@ -4694,6 +4756,7 @@ export function App() {
     const sorting = placement === 'active';
     const context = {
       alerts: state.alerts,
+      needs: threadBadgeNeeds,
       unread: (t: Thread) => shownUnread(t, viewedId, markedUnread),
       settledBefore: foldClock - FOLD_IDLE_MS,
     };
@@ -4784,10 +4847,12 @@ export function App() {
                                   ? `paused · ${inboxPending} waiting`
                                   : t.status;
                   const edits = state.activity[t.id];
-                  const needs = t.delegate ? delegateNeeds(t.host) : undefined;
+                  const needs = threadBadgeNeeds.get(t.id) ?? 0;
+                  const rowSelected = selected === t.id && !activity;
                   const needsLabel =
-                    needs &&
-                    `${needs.all} need you${needs.here === needs.all ? '' : `, ${needs.here}`} on this host · Open Needs you`;
+                    needs > 0
+                      ? `${needs} ${needs === 1 ? 'needs' : 'need'} you · ${rowSelected ? 'Open Needs you' : 'Open thread'}`
+                      : undefined;
                   const indicator = {
                     status: t.status,
                     working: workingLabel(t),
@@ -4875,18 +4940,22 @@ export function App() {
                           onClick={renaming?.id === t.id ? undefined : () => openFromSidebar(t.id)}
                         />
                       )}
-                      {needs && needs.all > 0 && (
+                      {needs > 0 && (
                         <button
                           className="thread-needs-human"
                           title={needsLabel}
                           aria-label={needsLabel}
                           onClick={() => {
-                            window.dispatchEvent(
-                              new CustomEvent(OPEN_WORKSPACE_VIEW, { detail: 'needs' }),
-                            );
+                            if (rowSelected) {
+                              window.dispatchEvent(
+                                new CustomEvent(OPEN_WORKSPACE_VIEW, { detail: 'needs' }),
+                              );
+                            } else {
+                              openFromSidebar(t.id);
+                            }
                           }}
                         >
-                          {needs.all}
+                          {needs}
                         </button>
                       )}
                       <ThreadPullRequests threadId={t.id} />
@@ -4908,6 +4977,9 @@ export function App() {
           const warp = compact ? undefined : segment.warp;
           const populated = rows.length > 0;
           const collapsed = !!warp && populated && collapsedWarps.has(warp.id);
+          const warpNeeds = collapsed
+            ? branchNeeds(arranged?.shown ?? segment.branches, threadBadgeNeeds, selected)
+            : 0;
           return warp ? (
             <section
               key={warp.id}
@@ -4921,6 +4993,7 @@ export function App() {
               <WarpHeader
                 warp={warp}
                 activity={warpActivities.get(warp.id)}
+                needs={warpNeeds}
                 expanded={!collapsed}
                 toggle={populated ? () => setWarpCollapsed(warp.id, !collapsed) : undefined}
                 onPointerDown={
@@ -4952,7 +5025,11 @@ export function App() {
   }
   const waitingFamilies = needsCount(
     roots.filter((branch) => branch.thread.placement === 'active'),
-    { alerts: state.alerts, unread: (t: Thread) => shownUnread(t, viewedId, markedUnread) },
+    {
+      alerts: state.alerts,
+      needs: threadBadgeNeeds,
+      unread: (t: Thread) => shownUnread(t, viewedId, markedUnread),
+    },
   );
   const menuThread =
     menu && !menu.warp && !menu.pair ? state.threads.find((t) => t.id === menu.id) : undefined;
@@ -6107,9 +6184,26 @@ function WarpCounts({ waiting, working }: { waiting: number; working: number }) 
   );
 }
 
+function branchNeeds(
+  branches: readonly ThreadBranch[],
+  counts: ReadonlyMap<string, number>,
+  selected: string,
+): number {
+  let total = 0;
+  for (const branch of branches) {
+    total += counts.get(branch.thread.id) ?? 0;
+    const children = branch.children.filter(
+      (child) => child.thread.delegation !== 'finished' || branchContains(child, selected),
+    );
+    if (children.length) total += branchNeeds(children, counts, selected);
+  }
+  return total;
+}
+
 function WarpHeader({
   warp,
   activity,
+  needs = 0,
   expanded = true,
   toggle,
   onPointerDown,
@@ -6121,6 +6215,7 @@ function WarpHeader({
 }: {
   warp: Warp;
   activity?: { running: number; idle: number; waiting: number };
+  needs?: number;
   expanded?: boolean;
   toggle?(): void;
   onPointerDown?(event: React.PointerEvent<HTMLDivElement>): void;
@@ -6205,6 +6300,20 @@ function WarpHeader({
       <span className="warp-summary">
         {activity && (activity.running > 0 || activity.waiting > 0) && (
           <WarpCounts waiting={activity.waiting} working={activity.running} />
+        )}
+        {!expanded && needs > 0 && (
+          <button
+            type="button"
+            className="thread-needs-human"
+            title={`${needs} ${needs === 1 ? 'needs' : 'need'} you in ${warp.name} · Expand`}
+            aria-label={`${needs} ${needs === 1 ? 'needs' : 'need'} you in ${warp.name} · Expand`}
+            onDoubleClick={(event) => event.stopPropagation()}
+            onClick={() => {
+              toggle?.();
+            }}
+          >
+            {needs}
+          </button>
         )}
       </span>
       <button

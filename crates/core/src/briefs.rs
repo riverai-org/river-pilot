@@ -113,6 +113,16 @@ struct TableRow {
 }
 
 const MAX_TABLE_COLS: usize = 64;
+
+struct RpQuestionsTrack {
+    tag: String,
+    depth: usize,
+    container_text: String,
+    pending_space: bool,
+    list_items: Vec<(usize, String)>,
+    current_li: Option<(usize, String, bool)>,
+    pending_json: Option<String>,
+}
 const MAX_TABLE_GRID_CELLS: usize = 20_000;
 
 /// Derives a readable Markdown fallback from a self-contained HTML brief,
@@ -127,6 +137,7 @@ pub fn brief_html_to_markdown(html: &str, title: &str, summary: &str) -> String 
     let mut in_code = false;
     let mut in_svg = false;
     let mut in_svg_defs = false;
+    let mut rp_questions_tag: Option<RpQuestionsTrack> = None;
     let mut active_link: Option<(String, String)> = None;
     let mut table_rows: Vec<TableRow> = Vec::new();
     let mut table_row_cells: Vec<TableCell> = Vec::new();
@@ -190,12 +201,87 @@ pub fn brief_html_to_markdown(html: &str, title: &str, summary: &str) -> String 
                 && (matches!(tag.as_str(), "style" | "script" | "noscript" | "noframes")
                     || (tag == "title" && !in_svg))
             {
-                if let Some(after) = skip_until_close_tag(&html[i..], &tag) {
+                if let Some((raw_inner, after)) = split_until_close_tag(&html[i..], &tag) {
+                    if skip_depth == 0
+                        && tag == "script"
+                        && let Some(ref mut track) = rp_questions_tag
+                        && track.pending_json.is_none()
+                        && extract_attr(attrs, "type").is_some_and(|kind| {
+                            kind.trim().eq_ignore_ascii_case("application/json")
+                        })
+                    {
+                        track.pending_json = Some(raw_inner.to_owned());
+                    }
                     i = bytes.len() - after.len();
                 } else {
                     break;
                 }
                 continue;
+            }
+
+            if skip_depth == 0 {
+                if let Some(ref mut track) = rp_questions_tag {
+                    if is_rp_questions_block_tag(&tag) {
+                        if !track.container_text.is_empty() {
+                            track.pending_space = true;
+                        }
+                        if let Some((_, ref li, ref mut li_space)) = track.current_li
+                            && !li.is_empty()
+                        {
+                            *li_space = true;
+                        }
+                    }
+                    if tag == "li" {
+                        if is_closing {
+                            if let Some((start, item, _)) = track.current_li.take()
+                                && !item.is_empty()
+                            {
+                                track.list_items.push((start, item));
+                            }
+                        } else if !self_closing {
+                            if let Some((start, item, _)) = track.current_li.take()
+                                && !item.is_empty()
+                            {
+                                track.list_items.push((start, item));
+                            }
+                            track.current_li =
+                                Some((track.container_text.len(), String::new(), false));
+                        }
+                    }
+                    if tag == track.tag {
+                        if is_closing {
+                            track.depth -= 1;
+                            if track.depth == 0 {
+                                if let Some((start, item, _)) = track.current_li.take()
+                                    && !item.is_empty()
+                                {
+                                    track.list_items.push((start, item));
+                                }
+                                if let Some(raw_json) = track.pending_json.take() {
+                                    append_rp_questions_markdown(
+                                        &mut out,
+                                        &raw_json,
+                                        &track.container_text,
+                                        &track.list_items,
+                                    );
+                                }
+                                rp_questions_tag = None;
+                            }
+                        } else if !self_closing {
+                            track.depth += 1;
+                        }
+                    }
+                } else if !is_closing && !self_closing && has_attr(attrs, "data-rp-questions") {
+                    rp_questions_tag = Some(RpQuestionsTrack {
+                        tag: tag.clone(),
+                        depth: 1,
+                        container_text: String::new(),
+                        pending_space: false,
+                        list_items: Vec::new(),
+                        current_li: None,
+                        pending_json: None,
+                    });
+                }
             }
 
             if skip_depth > 0 {
@@ -444,6 +530,16 @@ pub fn brief_html_to_markdown(html: &str, title: &str, summary: &str) -> String 
                     collapse_inline_ws(&decoded)
                 };
                 if !piece.is_empty() {
+                    if let Some(ref mut track) = rp_questions_tag {
+                        append_collapsed_text(
+                            &mut track.container_text,
+                            &mut track.pending_space,
+                            &piece,
+                        );
+                        if let Some((_, ref mut li, ref mut li_space)) = track.current_li {
+                            append_collapsed_text(li, li_space, &piece);
+                        }
+                    }
                     push_text_target(
                         &mut out,
                         &mut cell_buf,
@@ -1096,7 +1192,252 @@ fn strip_open_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
     Some(&after_name[end + 1..])
 }
 
-fn skip_until_close_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+fn has_attr(attrs: &str, target: &str) -> bool {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let name = &attrs[name_start..i];
+        if name.eq_ignore_ascii_case(target) {
+            return true;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else {
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn append_collapsed_text(dst: &mut String, pending_space: &mut bool, raw: &str) {
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !dst.is_empty() {
+                *pending_space = true;
+            }
+        } else {
+            if *pending_space {
+                dst.push(' ');
+                *pending_space = false;
+            }
+            dst.push(ch);
+        }
+    }
+}
+
+fn is_rp_questions_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div"
+            | "section"
+            | "article"
+            | "aside"
+            | "header"
+            | "footer"
+            | "main"
+            | "nav"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "table"
+            | "tr"
+            | "td"
+            | "th"
+            | "blockquote"
+            | "pre"
+            | "br"
+            | "hr"
+            | "details"
+            | "summary"
+    )
+}
+
+fn option_already_listed(list_items: &[&str], option: &str) -> bool {
+    let norm = collapse_ws(option);
+    list_items.iter().any(|item| {
+        *item == norm
+            || item
+                .strip_prefix(&norm)
+                .is_some_and(|rest| rest.starts_with(" (") || rest.starts_with(" —"))
+    })
+}
+
+fn append_rp_questions_markdown(
+    out: &mut String,
+    raw_json: &str,
+    existing_text: &str,
+    static_list_items: &[(usize, String)],
+) {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return;
+    };
+    let questions = parsed.as_array().or_else(|| {
+        parsed
+            .get("questions")
+            .and_then(serde_json::Value::as_array)
+    });
+    let Some(list) = questions else {
+        return;
+    };
+
+    struct ParsedQuestion<'a> {
+        prompt: &'a str,
+        normalized_prompt: String,
+        options: Vec<&'a str>,
+        matched_span: Option<(usize, usize)>,
+    }
+
+    let mut parsed_questions: Vec<ParsedQuestion<'_>> = Vec::new();
+    for item in list {
+        let Some(prompt) = item
+            .get("question")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        else {
+            continue;
+        };
+        let options = item
+            .get("options")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|label| !label.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        parsed_questions.push(ParsedQuestion {
+            prompt,
+            normalized_prompt: collapse_ws(prompt),
+            options,
+            matched_span: None,
+        });
+    }
+    if parsed_questions.is_empty() {
+        return;
+    }
+
+    let mut used_offsets: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for q in &mut parsed_questions {
+        if existing_text.is_empty() {
+            continue;
+        }
+        let search_from = used_offsets.get(&q.normalized_prompt).copied().unwrap_or(0);
+        if let Some(rel) = existing_text[search_from..].find(&q.normalized_prompt) {
+            let start = search_from + rel;
+            let end = start + q.normalized_prompt.len();
+            q.matched_span = Some((start, end));
+            used_offsets.insert(q.normalized_prompt.clone(), end);
+        }
+    }
+
+    let matched_starts: Vec<(usize, usize)> = parsed_questions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, q)| q.matched_span.map(|(start, _)| (idx, start)))
+        .collect();
+
+    let mut appended_any = false;
+    for (idx, q) in parsed_questions.iter().enumerate() {
+        let (prompt_present, missing_options, can_attach_directly) = if let Some((_, end)) =
+            q.matched_span
+        {
+            let next_prompt_start = matched_starts
+                .iter()
+                .filter(|&&(other_idx, other_start)| other_idx != idx && other_start >= end)
+                .map(|&(_, other_start)| other_start)
+                .min()
+                .unwrap_or(existing_text.len());
+            let own_items: Vec<&str> = static_list_items
+                .iter()
+                .filter(|(pos, _)| *pos >= end && *pos < next_prompt_start)
+                .map(|(_, text)| text.as_str())
+                .collect();
+            let missing: Vec<&str> = q
+                .options
+                .iter()
+                .copied()
+                .filter(|label| !option_already_listed(&own_items, label))
+                .collect();
+            let trailing = existing_text[end..].trim();
+            let only_own_list_follows = trailing == own_items.join(" ");
+            let can_attach =
+                !appended_any && next_prompt_start == existing_text.len() && only_own_list_follows;
+            (true, missing, can_attach)
+        } else {
+            (false, q.options.clone(), false)
+        };
+        if prompt_present && missing_options.is_empty() {
+            continue;
+        }
+        ensure_blank_line(out);
+        let options_to_emit = if can_attach_directly {
+            missing_options
+        } else {
+            out.push_str("**");
+            out.push_str(q.prompt);
+            out.push_str("**\n");
+            q.options.clone()
+        };
+        for label in options_to_emit {
+            out.push_str("- ");
+            out.push_str(label);
+            out.push('\n');
+        }
+        appended_any = true;
+    }
+    ensure_blank_line(out);
+}
+
+fn split_until_close_tag<'a>(s: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1106,12 +1447,16 @@ fn skip_until_close_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
         {
             let trimmed = after_name.trim_start_matches(|c: char| c.is_ascii_whitespace());
             if let Some(after) = trimmed.strip_prefix('>') {
-                return Some(after);
+                return Some((&s[..i], after));
             }
         }
         i += 1;
     }
     None
+}
+
+fn skip_until_close_tag<'a>(s: &'a str, tag: &str) -> Option<&'a str> {
+    split_until_close_tag(s, tag).map(|(_, after)| after)
 }
 
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {

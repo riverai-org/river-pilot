@@ -109,8 +109,8 @@ struct OutboxTests {
         try #require(await eventually { store.host(Fixtures.mac)?.online == false })
         #expect(store.queuesSends(key), "Send works with the host away")
 
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "offline-1")
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "offline-2")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "offline-1", delivery: .queue)
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "offline-2", delivery: .queue)
         #expect(store.pending[key]?.map(\.id) == ["offline-1", "offline-2"])
         #expect(waiting(store, "offline-1") && waiting(store, "offline-2"))
         #expect(store.pending[key]?.allSatisfy { $0.error == nil } == true)
@@ -142,7 +142,7 @@ struct OutboxTests {
                 return nil
             }, sleep: { try await clock.sleep(for: $0) })
         defer { store.stop() }
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "slow", request: "slow-1")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "slow", request: "slow-1", delivery: .queue)
         try #require(await eventually { held.frame != nil })
         // Two minutes on the client's clock, ten seconds at a time, each step
         // taken while no ping waits for its pong: the socket answers them all.
@@ -170,7 +170,7 @@ struct OutboxTests {
             return nil
         }
         defer { store.stop() }
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "resynced", request: "resynced-1")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "resynced", request: "resynced-1", delivery: .queue)
         try #require(await eventually { held.frame != nil })
         store.resync(host: Fixtures.mac)
         try #require(await eventually { store.host(Fixtures.mac)?.syncGeneration == 2 })
@@ -190,7 +190,7 @@ struct OutboxTests {
             held.store(frame)
             return nil
         }
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "stopped", request: "stopped-1")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "stopped", request: "stopped-1", delivery: .queue)
         try #require(await eventually { held.frame != nil })
         store.stop()
         #expect(await eventually { waiting(store, "stopped-1") })
@@ -207,7 +207,7 @@ struct OutboxTests {
             return ["type": "result", "host": .string(Fixtures.mac), "id": id, "result": answer]
         }
         defer { store.stop() }
-        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "ran before", request: "repeated-1").value
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "ran before", request: "repeated-1", delivery: .queue).value
         #expect(commands(socket).count == 1)
         #expect(store.pending[key] == nil, "a repeat brings no new item to echo")
         #expect(try await saved(outbox).isEmpty)
@@ -223,7 +223,7 @@ struct OutboxTests {
         defer { store.stop() }
         socket.deliver(Self.noHosts)
         try #require(await eventually { store.host(Fixtures.mac)?.online == false })
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "kept", request: "kept-1")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "kept", request: "kept-1", delivery: .queue)
         #expect(try await saved(outbox).map(\.send.id) == ["kept-1"])
 
         try await store.clearCache()
@@ -249,7 +249,7 @@ struct OutboxTests {
             return ["type": "result", "host": .string(Fixtures.mac), "id": id, "result": [:]]
         }
         defer { store.stop() }
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "busy", request: "busy-1")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "busy", request: "busy-1", delivery: .queue)
         try #require(await eventually { commands(socket).count >= 3 })
         #expect(store.pending[key]?.first?.error == nil, "a command still running is never refused")
         try #require(await eventually { store.pending[key] == nil })
@@ -294,7 +294,7 @@ struct OutboxTests {
         try #require(await eventually { second.connection == .open })
         socket.deliver(FakeHost.hostsFrame)
         try #require(await eventually { held.frame != nil })
-        second.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "before the snapshot", request: "cached-1")
+        second.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "before the snapshot", request: "cached-1", delivery: .queue)
         #expect(second.pending[key]?.first?.command != nil, "it waits in the outbox")
         #expect(!socket.sentFrames.contains { $0["call"]?.stringValue == "act" })
         #expect(commands(socket).isEmpty)
@@ -319,7 +319,7 @@ struct OutboxTests {
         #expect(await eventually { store.connection == .open })
         socket.deliver(FakeHost.hostsFrame)
         try #require(await eventually { held.frame != nil })
-        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "reply", request: "old-host-1").value
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "reply", request: "old-host-1", delivery: .queue).value
         let frame = try #require(held.frame)
         socket.deliver(try #require(host(frame)))
         try #require(await eventually { store.pending[key] == nil }, "a send no command carried yet falls back to today's act")
@@ -378,7 +378,7 @@ struct OutboxTests {
         dropped.drop()
         try #require(await eventually { first.connection != .open })
         held.arm()
-        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "earlier", request: "earlier-1")
+        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "earlier", request: "earlier-1", delivery: .queue)
         try #require(await eventually { held.isHolding }, "the old store's write is held")
         // If building the new store waited for that write, this would never
         // return: a deadlock breaker releases it, and the check below fails.
@@ -403,7 +403,7 @@ struct OutboxTests {
         let (first, _) = try await connectedStore(outbox: outbox)
         // The send's own save lands; the write that records it as attempted is held.
         held.arm(skipping: 1)
-        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "earlier", request: "earlier-1")
+        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "earlier", request: "earlier-1", delivery: .queue)
         try #require(await eventually { held.isHolding }, "the write recording the attempt is held")
         try #require(first.pending[key]?.first?.attempted == true)
         DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(Int(hangGuard.components.seconds))) { held.release() }
@@ -438,7 +438,7 @@ struct OutboxTests {
         dropped.drop()
         try #require(await eventually { first.connection != .open })
         held.arm()
-        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "earlier", request: "earlier-1")
+        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "earlier", request: "earlier-1", delivery: .queue)
         try #require(await eventually { held.isHolding })
         DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(Int(hangGuard.components.seconds))) { held.release() }
         let handover = first.stopHandingOver()
@@ -460,7 +460,7 @@ struct OutboxTests {
         let (first, dropped) = try await connectedStore(outbox: outbox)
         dropped.drop()
         try #require(await eventually { first.connection != .open })
-        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "earlier", request: "earlier-1")
+        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "earlier", request: "earlier-1", delivery: .queue)
         first.stop()
         #expect(try await saved(outbox).count == 1)
 
@@ -486,7 +486,7 @@ struct OutboxTests {
         // The Mac is listed, and its snapshot is still held.
         try #require(store.host(Fixtures.mac) != nil)
         try #require(store.host(Fixtures.mac)?.snapshot == nil)
-        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "reply", request: "reply-1").value
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "reply", request: "reply-1", delivery: .queue).value
         #expect(commands(socket).isEmpty)
         #expect(try await saved(outbox).map(\.send.id) == ["earlier-1", "reply-1"], "a send before the snapshot is kept")
         let frame = try #require(held.frame)
@@ -515,7 +515,7 @@ struct OutboxTests {
         try #require(await eventually { store.connection == .open })
         socket.deliver(FakeHost.hostsFrame)
         try #require(await eventually { held.frame != nil })
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "to a new thread", request: "new-thread-1")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "to a new thread", request: "new-thread-1", delivery: .queue)
 
         let events = try Fixtures.json("events.json").arrayValue ?? []
         let made = try #require(events.first { $0["payload"]?["kind"]?.stringValue == "thread" && $0["payload"]?["threadId"]?.stringValue == Fixtures.ship })
@@ -547,7 +547,7 @@ struct OutboxTests {
         defer { store.stop() }
         store.ensureTranscript(key)
         try #require(await eventually { store.transcript(key).loaded })
-        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "kept", request: "reset-1").value
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "kept", request: "reset-1", delivery: .queue).value
         try #require(store.pending[key]?.first?.error != nil)
         let reset: JSONValue = [
             "type": "event", "host": .string(Fixtures.mac), "event": "river-pilot-event",
@@ -579,7 +579,7 @@ struct OutboxTests {
         let (first, socket) = try await connectedStore(outbox: outbox)
         socket.drop()
         try #require(await eventually { first.connection != .open })
-        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "deleted-1")
+        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "deleted-1", delivery: .queue)
         first.stop()
         #expect(try await saved(outbox).count == 1)
 
@@ -603,7 +603,7 @@ struct OutboxTests {
         let (first, socket) = try await connectedStore(outbox: outbox)
         socket.drop()
         try #require(await eventually { first.connection != .open })
-        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "retired-1")
+        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "retired-1", delivery: .queue)
         first.stop()
         #expect(try await saved(outbox).count == 1)
 
@@ -628,7 +628,7 @@ struct OutboxTests {
         defer { store.stop() }
         socket.deliver(Self.noHosts)
         try #require(await eventually { store.host(Fixtures.mac)?.online == false })
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "late", request: "late-1")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "late", request: "late-1", delivery: .queue)
         let first = try #require(store.pending[key]?.first?.command)
 
         clock.date += SendCommand.lifetime
@@ -654,7 +654,7 @@ struct OutboxTests {
         let (first, socket) = try await connectedStore(outbox: outbox)
         socket.drop()
         try #require(await eventually { first.connection != .open })
-        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "relaunch-1")
+        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "relaunch-1", delivery: .queue)
         #expect(waiting(first, "relaunch-1"))
         let command = try #require(first.pending[key]?.first?.command)
         first.stop()
@@ -682,7 +682,7 @@ struct OutboxTests {
             onDisk.store(.bool(entries?.first?.send.attempted == true))
             return nil
         }
-        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "rolled-back-1")
+        first.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "rolled-back-1", delivery: .queue)
         try #require(await eventually { commands(socket).count == 1 })
         first.stop()
         #expect(onDisk.frame == .bool(true), "the file says a command went before it goes")
@@ -719,7 +719,7 @@ struct OutboxTests {
             return ["type": "error", "host": .string(Fixtures.mac), "id": id, "error": "River Pilot host is not connected"]
         }
         defer { store.stop() }
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "away", request: "away-1")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "away", request: "away-1", delivery: .queue)
         try #require(await eventually { held.frame != nil })
         let first = try #require(held.frame?["id"])
         socket.deliver(["type": "error", "host": .string(Fixtures.mac), "id": first, "error": "River Pilot host disconnected before answering"])
@@ -739,7 +739,7 @@ struct OutboxTests {
         let outbox = outbox()
         let (store, socket) = try await connectedStore(outbox: outbox, responder: FakeHost.responder(failing: ["command"]))
         defer { store.stop() }
-        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "refused", request: "refused-1").value
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "refused", request: "refused-1", delivery: .queue).value
         #expect(commands(socket).count == 2)
         #expect(commands(socket)[0]["command"] == commands(socket)[1]["command"], "the same command goes again at once")
         #expect(store.pending[key]?.first?.error?.contains("failed on purpose") == true, "the host's receipt answers the repeat")
@@ -753,9 +753,9 @@ struct OutboxTests {
         defer { store.stop() }
         socket.deliver(Self.noHosts)
         try #require(await eventually { store.host(Fixtures.mac)?.online == false })
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "old", request: "old-1")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "old", request: "old-1", delivery: .queue)
         clock.date += SendCommand.lifetime - 60
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "new", request: "new-1")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "new", request: "new-1", delivery: .queue)
         clock.date += 60
         socket.deliver(FakeHost.hostsFrame)
         try #require(await eventually { store.pending[key]?.first?.error != nil })
@@ -778,8 +778,8 @@ struct OutboxTests {
         defer { store.stop() }
         store.ensureTranscript(key)
         try #require(await eventually { store.transcript(key).loaded })
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "offline-1")
-        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "offline-2")
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "offline-1", delivery: .queue)
+        store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "offline", request: "offline-2", delivery: .queue)
         try #require(await eventually { held.frame != nil })
         socket.deliver(echo("offline-1"))
         try #require(await eventually { store.pending[key]?.map(\.id) == ["offline-2"] })
@@ -808,7 +808,7 @@ struct OutboxTests {
         defer { try? FileManager.default.removeItem(at: blocker) }
         let (store, socket) = try await connectedStore(outbox: Outbox(file: blocker.appendingPathComponent("river-pilot-outbox.json")))
         defer { store.stop() }
-        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "unsaved", request: "unsaved-1").value
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "unsaved", request: "unsaved-1", delivery: .queue).value
         #expect(store.pending[key]?.first?.error?.hasPrefix("Not saved") == true)
         #expect(commands(socket).isEmpty, "a send that would not outlive the app is not sent as one that would")
         store.discardPending(key, id: "unsaved-1")
@@ -831,7 +831,7 @@ struct OutboxTests {
         let (store, socket) = try await connectedStore(outbox: outbox, responder: Self.withoutCommands(FakeHost.responder()))
         defer { store.stop() }
         #expect(!store.queuesSends(key))
-        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "hello", request: "old-1").value
+        await store.send(host: Fixtures.mac, threadId: Fixtures.ship, prompt: "hello", request: "old-1", delivery: .queue).value
         let bare = socket.sentFrames.contains { $0["call"]?.stringValue == "act" && $0["args"]?["action"]?["request"]?.stringValue == "old-1" }
         #expect(bare)
         #expect(commands(socket).isEmpty)

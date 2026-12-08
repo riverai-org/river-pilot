@@ -467,6 +467,7 @@ describe('HTML preview fast thread switch-back', () => {
         window.dispatchEvent(
           new MessageEvent('message', {
             source: frame.contentWindow,
+            origin: 'null',
             data: { type: 'river-pilot.reply', text },
           }),
         );

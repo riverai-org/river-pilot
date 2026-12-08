@@ -45,7 +45,7 @@ struct NavigationTests {
     }
 
     @Test func theTabsAreThreadsPullRequestsAndSearch() {
-        #expect(AppTab.allCases == [.threads, .pullRequests, .search])
+        #expect(AppTab.allCases == [.threads, .docs, .pullRequests, .search])
         #expect(AppModel(
             keys: InMemoryDeviceKeyStore(), pairings: InMemoryDirectPairingStore(), transportKeys: InMemoryTransportKeyStore(),
             removals: InMemoryPendingRemovalStore()).selectedTab == .threads, "the app opens on Threads")

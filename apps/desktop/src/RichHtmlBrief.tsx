@@ -2,6 +2,7 @@ import { useMemo, useSyncExternalStore } from 'react';
 import { HtmlPreview } from './HtmlPreview';
 import type { QuoteTarget } from './QuoteSelection';
 import { prepareBriefHtml, type BriefTheme } from './briefHtml';
+import { briefPagePath } from './pageBridge';
 
 function currentDocumentTheme(): BriefTheme {
   return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
@@ -61,35 +62,65 @@ export function RichHtmlBriefViewSwitch({
 }
 
 /**
- * Renders a self-contained HTML brief inline inside a strictly sandboxed,
- * scriptless `river-pilot-page:` frame with active light/dark theme syncing,
- * base `go/notes` token fallbacks, and River Pilot's native link routing and
- * selection quoting.
+ * Renders a self-contained HTML brief inline inside an opaque-origin,
+ * zero-network `river-pilot-page:` frame (`sandbox="allow-scripts"`, never
+ * `allow-same-origin`, with workspace image reads blocked) with active
+ * light/dark theme syncing, base `go/notes` + native decision-card styles,
+ * River Pilot's native link routing and selection quoting, per-brief
+ * persistent `pageState`, and opt-in gesture-gated `Send / Ignore / Explain`
+ * replies routed to the brief's owning thread.
  */
 export function RichHtmlBrief({
+  briefId,
   html,
   title,
+  host = null,
   openDocument,
   quoteTarget,
+  replyTarget,
+  pageReplies = false,
+  toolbar,
 }: {
+  /** Persisted brief artifact ID; absent on unsaved drafts (keeps replies & state off). */
+  briefId?: string;
   html: string;
   title: string;
+  /** The owning thread's host (`null` for this machine). */
+  host?: string | null;
   openDocument?(path: string): void;
   quoteTarget?: QuoteTarget;
+  /** The brief's owning thread, which receives inline brief actions and scopes `pageState`. */
+  replyTarget?: QuoteTarget;
+  /** Opt-in (`config.pageReplies`) enabling gesture-gated replies from this brief. */
+  pageReplies?: boolean;
+  /** Action row target where the brief's reply-permission toggle icon portals once answered. */
+  toolbar?: HTMLElement | null;
 }) {
   const theme = useDocumentTheme();
-  const prepared = useMemo(() => prepareBriefHtml(html, theme), [html, theme]);
+  const briefPath = briefId ? briefPagePath(briefId) : undefined;
+  const hasPersistedBrief = Boolean(briefPath);
+  const repliesActive = Boolean(hasPersistedBrief && pageReplies);
+  const prepared = useMemo(
+    () => prepareBriefHtml(html, theme, { replies: repliesActive, storage: hasPersistedBrief }),
+    [html, theme, repliesActive, hasPersistedBrief],
+  );
 
   return (
     <HtmlPreview
       html={prepared}
       name={title}
-      host={null}
+      path={briefPath}
+      resolvedPath={briefPath}
+      dir={undefined}
+      host={host}
       openDocument={openDocument}
       quoteTarget={quoteTarget}
-      allowScripts={false}
-      pageReplies={false}
-      pageStateEnabled={false}
+      replyTarget={replyTarget}
+      allowImages={false}
+      pageReplies={repliesActive}
+      pageStateEnabled={hasPersistedBrief}
+      syntheticIdentity={hasPersistedBrief}
+      toolbar={toolbar}
     />
   );
 }

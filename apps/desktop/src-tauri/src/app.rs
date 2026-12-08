@@ -765,6 +765,12 @@ where
             };
             fs_err::create_dir_all(&root)
                 .with_context(|| format!("Creating River Pilot data directory {}", root.display()))?;
+            if let Err(error) = app
+                .state::<crate::page_preview::PagePreviews>()
+                .configure_storage(root.join("page-storage.sqlite"))
+            {
+                error!(error = %format!("{error:#}"), "HTML preview localStorage unavailable");
+            }
             let isolated_browser_dir = if instance_for_setup.is_some()
                 || std::env::var_os("RIVER_PILOT_HOME").is_some_and(|v| !v.is_empty())
                 || std::env::var_os("RIVER_PILOT_DATA_DIR").is_some_and(|v| !v.is_empty())
@@ -809,6 +815,12 @@ where
             #[cfg(not(target_os = "macos"))]
             {
                 window = window.decorations(false);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                window = window.initialization_script_for_all_frames(
+                    crate::page_preview::local_storage_shim_script(),
+                );
             }
             app.manage(AppNotices::default());
             #[cfg(target_os = "macos")]
@@ -1011,6 +1023,7 @@ where
             crate::browser::browser_open_external,
             crate::page_preview::page_preview_open,
             crate::page_preview::page_preview_close,
+            crate::page_preview::page_preview_delete_thread,
             crate::themes::user_themes,
             crate::themes::open_themes_folder,
             crate::dock_icon::set_dock_icon,
@@ -2419,8 +2432,9 @@ async fn list_workspace_files(
     hub: tauri::State<'_, Hub>,
     cwd: String,
     host: Option<String>,
+    known: Option<String>,
 ) -> Result<Value, String> {
-    handle(&hub, Request::ListWorkspaceFiles { cwd, host }).await
+    handle(&hub, Request::ListWorkspaceFiles { cwd, host, known }).await
 }
 
 #[tauri::command]
@@ -2534,9 +2548,19 @@ async fn read_image(
     path: String,
     cwd: String,
     host: Option<String>,
+    known: Option<String>,
     hub: tauri::State<'_, Hub>,
 ) -> Result<Value, String> {
-    handle(&hub, Request::ReadImage { path, cwd, host }).await
+    handle(
+        &hub,
+        Request::ReadImage {
+            path,
+            cwd,
+            host,
+            known,
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -2829,6 +2853,15 @@ pub(crate) async fn exit_cleanly(app: &tauri::AppHandle, code: i32) {
     crate::tray::remove(app).await;
     #[cfg(target_os = "linux")]
     teardown_linux_webviews(app).await;
+    if let Some(previews) = app.try_state::<crate::page_preview::PagePreviews>() {
+        let storage = previews.storage();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(storage) = storage {
+                storage.checkpoint();
+            }
+        })
+        .await;
+    }
     app.exit(code);
 }
 

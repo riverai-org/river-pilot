@@ -151,9 +151,12 @@ export function useUpdates() {
         setStatus(payload);
       }),
       listen('river-pilot-check-update', () => void check()),
-      listen<{ received: number; total: number | null }>('river-pilot-update-progress', ({ payload }) => {
-        setStatus((current) => current && { ...current, ...payload });
-      }),
+      listen<{ received: number; total: number | null }>(
+        'river-pilot-update-progress',
+        ({ payload }) => {
+          setStatus((current) => current && { ...current, ...payload });
+        },
+      ),
     ];
     void Promise.all(listeners)
       .then(async () => {
@@ -310,8 +313,8 @@ export function UpdateDialog({ updates }: { updates: Updates }) {
       {available?.notes && <pre className="update-notes">{available.notes}</pre>}
       {available?.back ? (
         <p>
-          River Pilot goes back to this older build when you choose Restart, and updates again once the{' '}
-          {channelName} channel has a newer build. Restarting interrupts active turns and saves
+          River Pilot goes back to this older build when you choose Restart, and updates again once
+          the {channelName} channel has a newer build. Restarting interrupts active turns and saves
           pending prompt text.
         </p>
       ) : available ? (

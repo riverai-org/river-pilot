@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::{
     message::Message,
     model::{Attachment, Item, ItemKind, ItemState, Question, Request, Status},
-    needs_human::{DeclaredKind, DeclaredNeed},
+    needs_human::{DeclaredKind, DeclaredNeed, RecommendationInput},
     queue::{QueueState, QueuedMessage},
     store::{Store, rows},
 };
@@ -38,9 +38,12 @@ pub struct QuestionInput {
     /// Always: a short paragraph the user can decide from without opening the thread: the situation, the problem, and the fix you propose. Show what the decision turns on here, as a Markdown image or a link, instead of saying where in the thread it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
-    /// The choice you would make; with options, one of them.
+    /// The choice you would make (or choices when multiple=true); with options, from them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recommendation: Option<String>,
+    pub recommendation: Option<RecommendationInput>,
+    /// Choices you would make when multiple=true; with options, from them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommendations: Vec<String>,
     /// Its priority, p0 (work is stopped) to p3 (can wait indefinitely).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<crate::needs_human::DecisionPriority>,
@@ -144,24 +147,32 @@ impl Store {
         let needs = input
             .questions
             .into_iter()
-            .map(|question| DeclaredNeed {
-                kind: DeclaredKind::Decision,
-                url: format!("thread:{}", question.about.as_deref().unwrap_or(owner)),
-                title: question.question.clone(),
-                blocked_on: Some(
-                    question
-                        .blocked_on
-                        .unwrap_or_else(|| "Answer this question.".to_owned()),
-                ),
-                question: Some(question.question),
-                options: question.options,
-                multiple: question.multiple,
-                context: question.context,
-                recommendation: question.recommendation,
-                priority: question.priority,
-                body: None,
-                due: None,
-                memory: None,
+            .map(|question| {
+                let recommendations = crate::needs_human::merge_recommendations(
+                    question.recommendation,
+                    question.recommendations,
+                );
+                let recommendation = recommendations.first().cloned();
+                DeclaredNeed {
+                    kind: DeclaredKind::Decision,
+                    url: format!("thread:{}", question.about.as_deref().unwrap_or(owner)),
+                    title: question.question.clone(),
+                    blocked_on: Some(
+                        question
+                            .blocked_on
+                            .unwrap_or_else(|| "Answer this question.".to_owned()),
+                    ),
+                    question: Some(question.question),
+                    options: question.options,
+                    multiple: question.multiple,
+                    context: question.context,
+                    recommendation,
+                    recommendations,
+                    priority: question.priority,
+                    body: None,
+                    due: None,
+                    memory: None,
+                }
             })
             .collect::<Vec<_>>();
         self.declare(owner, None, &needs, blocking)
@@ -226,16 +237,29 @@ impl Store {
         let questions = input
             .questions
             .into_iter()
-            .map(|question| Question {
-                id: if single {
-                    id.clone()
-                } else {
-                    Uuid::new_v4().to_string()
-                },
-                question: question.question,
-                options: question.options,
-                multiple: question.multiple,
-                answer: None,
+            .map(|question| {
+                let mut recommendations = crate::needs_human::merge_recommendations(
+                    question.recommendation,
+                    question.recommendations,
+                );
+                recommendations
+                    .iter_mut()
+                    .for_each(crate::hosted_search::strip_markers);
+                let recommendations = crate::needs_human::dedup_recommendations(recommendations);
+                let recommendation = recommendations.first().cloned();
+                Question {
+                    id: if single {
+                        id.clone()
+                    } else {
+                        Uuid::new_v4().to_string()
+                    },
+                    question: question.question,
+                    options: question.options,
+                    multiple: question.multiple,
+                    recommendation,
+                    recommendations,
+                    answer: None,
+                }
             })
             .collect();
         let item = Item {

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { browser, $ } from '@wdio/globals';
 import { after, describe, it } from 'mocha';
 import { startDecisionFixture } from './needs-decision-fixture.mjs';
-import { answers, differences, manifestPath, readStore } from './upgrade-from-release.mjs';
+import { answers, differences, manifestPath, positionDifferences, readStore } from './upgrade-from-release.mjs';
 
 const root = process.env.RIVER_PILOT_TEST_ROOT;
 const manifest = JSON.parse(readFileSync(manifestPath(root), 'utf8'));
@@ -85,6 +85,7 @@ const candidate = [process.env.RIVER_PILOT_TEST_BINARY, 'daemon'];
 const published = [process.env.RIVER_PILOT_TEST_RELEASED_DAEMON];
 let restarted;
 let rolledBack;
+let postUpgrade;
 
 describe('Upgrade from the published build', () => {
   after(async () => {
@@ -97,6 +98,9 @@ describe('Upgrade from the published build', () => {
     const peer = { ...process.env, XDG_RUNTIME_DIR: join(root, 'p') };
     await browser.waitUntil(() => answers(candidate, peer));
     assert.deepEqual(lost(), []);
+    postUpgrade = Object.fromEntries(
+      Object.entries(stores).map(([name, dirs]) => [name, readStore(...dirs)]),
+    );
   });
 
   it('opens the upgraded store a second time without change', async () => {
@@ -112,6 +116,10 @@ describe('Upgrade from the published build', () => {
       timeoutMsg: 'the candidate daemon did not reopen its store',
     });
     assert.deepEqual(lost(), []);
+    const positionChanges = Object.entries(stores).flatMap(([name, dirs]) =>
+      positionDifferences(postUpgrade[name], readStore(...dirs)).map((line) => `${name} ${line}`),
+    );
+    assert.deepEqual(positionChanges, [], 'positions must be stable across reopen');
     await browser.refresh();
     await opensWithEveryThread();
   });
@@ -157,6 +165,12 @@ describe('Upgrade from the published build', () => {
     );
     await workflow(id, 'state');
     await stopDaemon(rolledBack, 'the published daemon');
-    assert.deepEqual(differences(written, readStore(...stores.hub)), []);
+    const afterRollback = readStore(...stores.hub);
+    assert.deepEqual(differences(written, afterRollback), []);
+    assert.deepEqual(
+      positionDifferences(written, afterRollback),
+      [],
+      'positions must be stable across rollback',
+    );
   });
 });

@@ -196,6 +196,7 @@ function respond(command: string, args: Record<string, unknown> = {}): unknown {
     case 'attach_badge':
     case 'set_menu_keys':
     case 'set_thread_menu':
+    case 'page_preview_delete_thread':
       return null;
     case 'act':
       return {};
@@ -306,7 +307,12 @@ async function threadAction(id: string) {
  * draft, the menu bar).
  */
 function askedAbout(id: string): string[] {
-  const local = new Set(['compose_save_draft', 'set_thread_menu', 'set_menu_keys']);
+  const local = new Set([
+    'compose_save_draft',
+    'set_thread_menu',
+    'set_menu_keys',
+    'page_preview_delete_thread',
+  ]);
   return native.invoke.mock.calls.flatMap(([command, args = {}]) => {
     if (local.has(command) || !JSON.stringify(args).includes(id)) return [];
     if (command === 'workflow' && args.operation === 'create' && args.threadId === id) return [];
@@ -467,6 +473,8 @@ it('sends nothing for a refused thread as its composer goes on Discard, its read
   expect(positionSaves(id)).toEqual([]);
   expect(askedAbout(id)).toEqual([]);
   expect(cachedComposerDraft(id)?.text).toBe('Keep this');
+  // Local native preview storage for the discarded provisional thread IS pruned.
+  expect(native.invoke).toHaveBeenCalledWith('page_preview_delete_thread', { threadId: id });
 });
 
 it('keeps a later reading position or draft of a refused thread off its host', async () => {

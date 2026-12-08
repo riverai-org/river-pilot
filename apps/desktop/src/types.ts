@@ -764,6 +764,10 @@ export interface Question {
   question: string;
   options?: string[];
   multiple?: boolean;
+  /** The choice the declaring thread would make (first entry when several are recommended). */
+  recommendation?: string;
+  /** Choices the declaring thread would make; an older daemon sends only `recommendation`. */
+  recommendations?: string[];
   answer?: Answer;
 }
 
@@ -862,8 +866,10 @@ export interface NeedsHuman {
   blockedOn?: string;
   /** A decision's situation, problem, and proposed fix, as Markdown; an older daemon sends none. */
   context?: string;
-  /** The choice the declaring thread would make; with options, one of them. */
+  /** The choice the declaring thread would make (first entry when several are recommended). */
   recommendation?: string;
+  /** Choices the declaring thread would make; an older daemon sends only `recommendation`. */
+  recommendations?: string[];
   /** A decision's priority: p0, work is stopped, to p3, it can wait indefinitely. */
   priority?: 'p0' | 'p1' | 'p2' | 'p3';
   legacy?: boolean;

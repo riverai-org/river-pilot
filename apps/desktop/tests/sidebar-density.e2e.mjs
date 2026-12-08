@@ -85,6 +85,11 @@ describe('Sidebar density', () => {
       },
     });
     await invoke('workflow', {
+      threadId: ids[0],
+      operation: 'ask_question',
+      input: { questions: [{ question: 'Approve the staffing plan?' }] },
+    });
+    await invoke('workflow', {
       threadId: ids[12],
       operation: 'ask_question',
       input: { questions: [{ question: 'Ship the sidebar polish?' }] },
@@ -121,7 +126,9 @@ describe('Sidebar density', () => {
         ],
       },
     });
+    await $(`[data-thread="${ids[0]}"] .thread-needs-human`).waitForExist();
     await $(`[data-thread="${ids[12]}"] .thread-prs`).waitForExist();
+    await $(`[data-thread="${ids[12]}"] .thread-needs-human`).waitForExist();
     await browser.execute(() => {
       document.querySelector('nav').scrollTop = 0;
       document.activeElement?.blur();
@@ -184,6 +191,9 @@ describe('Sidebar density', () => {
       const marker = chief.querySelector('.thread-delegate').getBoundingClientRect();
       const needs = chief.querySelector('.thread-needs-human').getBoundingClientRect();
       const actions = chief.querySelector('.thread-actions').getBoundingClientRect();
+      const prRow = document.querySelector(`[data-thread="${ids[12]}"]`);
+      const prChip = prRow.querySelector('.thread-prs').getBoundingClientRect();
+      const prNeeds = prRow.querySelector('.thread-needs-human').getBoundingClientRect();
       const longTitle = document.querySelector(`[data-thread="${ids[15]}"] strong`);
       return {
         titleFits: title.right <= marker.left && title.width > 80,
@@ -192,7 +202,9 @@ describe('Sidebar density', () => {
         controlsFit:
           marker.right <= actions.left &&
           actions.right <= needs.left &&
-          needs.right <= chief.getBoundingClientRect().right,
+          needs.right <= chief.getBoundingClientRect().right &&
+          prChip.right <= prNeeds.left &&
+          prNeeds.right <= prRow.getBoundingClientRect().right,
         truncated:
           longTitle.scrollWidth > longTitle.clientWidth &&
           window.getComputedStyle(longTitle).textOverflow === 'ellipsis',

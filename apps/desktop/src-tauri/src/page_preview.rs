@@ -11,28 +11,37 @@
 //! traffic, nested frames, forms, and `<base>` tags while allowing inline
 //! scripts/styles and workspace images scoped to that preview's session.
 //!
+//! Verified interactive HTML files persist `window.localStorage` via a
+//! `DocumentStart` shim backed by `<app_data_dir>/page-storage.sqlite` over
+//! exact-path `connect-src` (`/__riverPilot_state__`); `sessionStorage` stays untouched.
+//!
 //! Plain `<a href>` link clicks and `quote_selection` (`⌘E` / `Ctrl+E`) text
 //! selection are observed from an isolated WebKit script world
 //! (`river-pilot-preview-world`) whose native message handler (`riverPilotPreview`) does
 //! not exist in the page's JavaScript world.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use parking_lot::Mutex;
-use river_pilot_core::session::Request;
+use river_pilot_core::{
+    page_storage::{PageStorage, SaveError, StorageScope, storage_key},
+    session::Request,
+};
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use tauri::{AppHandle, Emitter};
 use tauri::{
     Manager, Runtime, UriSchemeContext, UriSchemeResponder, Url,
-    http::{Request as HttpRequest, Response as HttpResponse, StatusCode, header},
+    http::{Method, Request as HttpRequest, Response as HttpResponse, StatusCode, header},
 };
-use tracing::debug;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use tracing::error;
-#[cfg(target_os = "linux")]
-use tracing::warn;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::app::Hub;
@@ -62,6 +71,9 @@ const DOC_PREFIX: &str = "/__doc__";
 /// Synthetic document filename inside a preview session.
 const INDEX_NAME: &str = "__riverPilot_index__.html";
 
+/// Exact per-session path serving and persisting `window.localStorage` JSON.
+pub const STATE_PATH: &str = "/__riverPilot_state__";
+
 /// Maximum concurrent preview sessions held in memory.
 const MAX_SESSIONS: usize = 64;
 
@@ -85,6 +97,121 @@ const ALLOWED_IMAGE_MIMES: [&str; 5] = [
     "image/webp",
     "image/svg+xml",
 ];
+
+/// `DocumentStart` `UserScript` providing persistent `window.localStorage` in preview iframes.
+pub fn local_storage_shim_script() -> String {
+    LOCAL_STORAGE_SHIM_TEMPLATE.replace("__RIVER_PILOT_PAGE_SCHEME__", scheme())
+}
+
+const LOCAL_STORAGE_SHIM_TEMPLATE: &str = r#"(() => {
+  const scheme = '__RIVER_PILOT_PAGE_SCHEME__', proto = location.protocol, host = location.hostname;
+  if ((proto !== scheme + ':' && !(proto === 'http:' && host.endsWith('.localhost') && host.startsWith(scheme + '.'))) || window.top === window) return;
+
+  const MAX_BYTES = 65536, stateUrl = proto + '//' + location.host + '/__riverPilot_state__';
+  const XHR = window.XMLHttpRequest, xhrOpen = XHR.prototype.open, xhrSend = XHR.prototype.send;
+  const nativeFetch = window.fetch.bind(window), encoder = new TextEncoder();
+  const { parse: jsonParse, stringify: jsonStringify } = JSON;
+  const createNull = Object.create.bind(null, null), arrayFrom = Array.from, reflectGet = Reflect.get;
+  const addListener = window.addEventListener.bind(window);
+  const microtask = typeof queueMicrotask === 'function' ? queueMicrotask.bind(window) : (f) => Promise.resolve().then(f);
+  const DOMExc = typeof DOMException === 'function' ? DOMException : null;
+  const toWellFormed = typeof String.prototype.toWellFormed === 'function' ? String.prototype.toWellFormed : null;
+  const norm = (v) => (toWellFormed ? toWellFormed.call(String(v)) : String(v));
+  const quotaError = () =>
+    DOMExc ? new DOMExc('The quota has been exceeded.', 'QuotaExceededError')
+      : Object.assign(new Error('The quota has been exceeded.'), { name: 'QuotaExceededError' });
+
+  let initial;
+  try {
+    const xhr = new XHR();
+    xhrOpen.call(xhr, 'GET', stateUrl, false);
+    xhrSend.call(xhr);
+    if (xhr.status !== 200) return;
+    initial = xhr.responseText ? jsonParse(xhr.responseText) : {};
+  } catch { return; }
+
+  const map = new Map();
+  if (initial && typeof initial === 'object' && !Array.isArray(initial)) {
+    for (const [k, v] of Object.entries(initial)) if (typeof v === 'string') map.set(norm(k), norm(v));
+  }
+  const serialize = () => {
+    const obj = createNull();
+    for (const [k, v] of map) obj[k] = v;
+    return jsonStringify(obj);
+  };
+
+  let rev = 0, saved = 0, queued = false, unloading = false;
+  const flush = (useKeepalive) => {
+    if (rev <= saved) return;
+    const target = rev, body = serialize();
+    if (!useKeepalive) {
+      try {
+        const xhr = new XHR();
+        xhrOpen.call(xhr, 'POST', stateUrl, false);
+        xhrSend.call(xhr, body);
+        if ((xhr.status >= 200 && xhr.status < 300) || (xhr.status >= 400 && xhr.status < 500)) {
+          if (target > saved) saved = target;
+          return;
+        }
+        if (xhr.status > 0) return;
+      } catch {}
+    }
+    try {
+      void nativeFetch(stateUrl, { method: 'POST', body, keepalive: true }).then(
+        (res) => { if (res && (res.ok || (res.status >= 400 && res.status < 500)) && target > saved) saved = target; },
+        () => {},
+      );
+    } catch {}
+  };
+  const scheduleFlush = () => {
+    rev += 1;
+    if (unloading) return flush(true);
+    if (queued) return;
+    queued = true;
+    microtask(() => { queued = false; flush(false); });
+  };
+  addListener('pagehide', () => { unloading = true; if (rev > saved) flush(true); });
+
+  const setEntry = (key, value) => {
+    const k = norm(key), v = norm(value), had = map.has(k), prev = map.get(k);
+    if (had && prev === v) return;
+    map.set(k, v);
+    if (encoder.encode(serialize()).length > MAX_BYTES) {
+      if (had) map.set(k, prev); else map.delete(k);
+      throw quotaError();
+    }
+    scheduleFlush();
+  };
+  const own = new Set(['length', 'key', 'getItem', 'setItem', 'removeItem', 'clear']);
+  const api = Object.assign(createNull(), {
+    key: (i) => { const n = Number(i); return Number.isFinite(n) && n >= 0 ? (arrayFrom(map.keys())[Math.trunc(n)] ?? null) : null; },
+    getItem: (key) => { const k = norm(key); return map.has(k) ? map.get(k) : null; },
+    setItem: setEntry,
+    removeItem: (key) => { if (map.delete(norm(key))) scheduleFlush(); },
+    clear: () => { if (map.size > 0) { map.clear(); scheduleFlush(); } },
+  });
+  const backing = Object.defineProperty({}, Symbol.toStringTag, { value: 'Storage', configurable: true });
+  const proxy = new Proxy(backing, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string') {
+        if (prop === 'length') return map.size;
+        if (own.has(prop)) return api[prop];
+        const k = norm(prop);
+        if (map.has(k)) return map.get(k);
+      }
+      return reflectGet(target, prop, receiver);
+    },
+    set: (_t, p, v) => (typeof p === 'string' && !own.has(p) ? (setEntry(p, v), true) : false),
+    deleteProperty: (_t, p) => (typeof p === 'string' && !own.has(p) && api.removeItem(p), true),
+    has: (t, p) => (typeof p === 'string' && (own.has(p) || map.has(norm(p)))) || p in t,
+    ownKeys: () => arrayFrom(map.keys()),
+    getOwnPropertyDescriptor: (_t, p) => {
+      const k = typeof p === 'string' ? norm(p) : null;
+      return k !== null && map.has(k) ? { enumerable: true, configurable: true, writable: true, value: map.get(k) } : undefined;
+    },
+  });
+  try { Object.defineProperty(window, 'localStorage', { value: proxy, configurable: false, enumerable: true }); } catch {}
+})();"#;
 
 /// Builds the read-only script injected only into the isolated
 /// `river-pilot-preview-world` script world for the active flavor's preview
@@ -834,6 +961,11 @@ pub enum PreviewBridgeEvent {
     },
 }
 
+struct SessionStorage {
+    key: String,
+    thread_id: String,
+}
+
 struct PreviewSession {
     /// Raw HTML bytes served once on the initial document fetch.
     html: Option<Vec<u8>>,
@@ -843,10 +975,15 @@ struct PreviewSession {
     cwd: Option<String>,
     /// Owning daemon host for workspace images (`None` = local daemon).
     host: Option<String>,
-    /// Whether inline page scripts and session-scoped workspace images are
-    /// permitted. Interactive HTML files set `true`; rich HTML briefs set
-    /// `false` so `default-src 'none'` blocks all page scripts and local reads.
+    /// Whether inline page scripts are permitted (`false` serves a scriptless
+    /// `default-src 'none'` CSP and disables workspace images and storage).
     allow_scripts: bool,
+    /// Whether session-scoped workspace/filesystem images are permitted.
+    /// Interactive HTML files set `true`; Rich HTML briefs set `false` so
+    /// briefs run inline scripts and native storage without probing files.
+    allow_images: bool,
+    /// Verified persistent `localStorage` scope for this session, if enabled.
+    storage: Option<SessionStorage>,
 }
 
 #[derive(Default)]
@@ -855,34 +992,72 @@ struct SessionStore {
     sessions: HashMap<String, PreviewSession>,
 }
 
-/// Active HTML preview sessions held in memory for the main window.
+#[derive(Clone, Default)]
+enum StorageSlot {
+    #[default]
+    Unconfigured,
+    Ready(Arc<PageStorage>),
+    Failed(PathBuf),
+}
+
+/// Active HTML preview sessions (strict lock order: `inner` -> `PageStorage`).
 #[derive(Default)]
 pub struct PagePreviews {
     inner: Mutex<SessionStore>,
+    storage: Mutex<StorageSlot>,
 }
 
 impl PagePreviews {
-    /// Registers a new preview session and returns its unique session id and
-    /// `river-pilot-page://` document URL. When `allow_scripts` is `false`,
-    /// the document is served with a scriptless `default-src 'none'` CSP and
-    /// cannot read workspace images.
-    pub fn open(
+    /// Configures the on-disk `<app_data_dir>/page-storage.sqlite` database once at startup.
+    pub fn configure_storage(&self, path: PathBuf) -> anyhow::Result<()> {
+        match PageStorage::open(&path) {
+            Ok(storage) => {
+                *self.storage.lock() = StorageSlot::Ready(Arc::new(storage));
+                Ok(())
+            }
+            Err(error) => {
+                *self.storage.lock() = StorageSlot::Failed(path);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn storage(&self) -> Option<Arc<PageStorage>> {
+        match &*self.storage.lock() {
+            StorageSlot::Ready(storage) => Some(Arc::clone(storage)),
+            _ => None,
+        }
+    }
+
+    pub fn open_with_images(
         &self,
         html: String,
         cwd: Option<String>,
         host: Option<String>,
         allow_scripts: bool,
+        allow_images: bool,
+        storage_scope: Option<StorageScope>,
     ) -> PreviewOpen {
         let session = Uuid::new_v4().simple().to_string();
         let sha256 = sha256_hex(html.as_bytes());
-        let cwd = if allow_scripts {
+        let allow_images = allow_scripts && allow_images;
+        let cwd = if allow_images {
             cwd.filter(|value| !value.is_empty())
         } else {
             None
         };
-        let host = if allow_scripts { host } else { None };
+        let host = if allow_images { host } else { None };
         let index_path = document_path(cwd.as_deref());
         let url = preview_url_for(&session, &index_path, cfg!(windows));
+        let session_storage = (allow_scripts && self.storage().is_some())
+            .then_some(storage_scope)
+            .flatten()
+            .and_then(|s| {
+                Some(SessionStorage {
+                    key: storage_key(&s)?,
+                    thread_id: s.thread_id,
+                })
+            });
         let mut store = self.inner.lock();
         while store.sessions.len() >= MAX_SESSIONS {
             let Some(oldest) = store.order.pop_front() else {
@@ -899,6 +1074,8 @@ impl PagePreviews {
                 cwd,
                 host,
                 allow_scripts,
+                allow_images,
+                storage: session_storage,
             },
         );
         PreviewOpen {
@@ -908,8 +1085,8 @@ impl PagePreviews {
         }
     }
 
-    /// Removes a preview session so no further document or image loads succeed
-    /// for it.
+    /// Removes a preview session so no further document, image, or state
+    /// requests succeed for it.
     pub fn close(&self, session: &str) {
         let mut store = self.inner.lock();
         if store.sessions.remove(session).is_some() {
@@ -917,9 +1094,90 @@ impl PagePreviews {
         }
     }
 
+    /// Deletes persisted `localStorage` for `thread_id` (or all threads when `None`).
+    fn clear_scope(&self, thread_id: Option<&str>) -> anyhow::Result<()> {
+        let slot = self.storage.lock().clone();
+        let storage = match slot {
+            StorageSlot::Unconfigured => None,
+            StorageSlot::Ready(storage) => Some(storage),
+            StorageSlot::Failed(path) => {
+                let reopened = Arc::new(PageStorage::open(&path)?);
+                *self.storage.lock() = StorageSlot::Ready(Arc::clone(&reopened));
+                Some(reopened)
+            }
+        };
+        let mut store = self.inner.lock();
+        for session in store.sessions.values_mut() {
+            session
+                .storage
+                .take_if(|s| thread_id.is_none_or(|tid| s.thread_id == tid));
+        }
+        match (storage, thread_id) {
+            (Some(s), Some(tid)) => s.delete_thread(tid),
+            (Some(s), None) => s.clear_all(),
+            (None, _) => Ok(()),
+        }
+    }
+
+    pub fn delete_thread(&self, thread_id: &str) -> anyhow::Result<()> {
+        self.clear_scope(Some(thread_id))
+    }
+
+    pub fn clear_storage(&self) -> anyhow::Result<()> {
+        self.clear_scope(None)
+    }
+
     /// Whether `session` is currently registered.
     pub fn contains(&self, session: &str) -> bool {
         self.inner.lock().sessions.contains_key(session)
+    }
+
+    fn handle_state_request(
+        &self,
+        method: &Method,
+        session_id: &str,
+        body: &[u8],
+    ) -> HttpResponse<Vec<u8>> {
+        let Some(backing) = self.storage() else {
+            return not_found();
+        };
+        let store = self.inner.lock();
+        let Some(storage) = store
+            .sessions
+            .get(session_id)
+            .and_then(|session| session.storage.as_ref())
+        else {
+            return not_found();
+        };
+        match *method {
+            Method::OPTIONS => HttpResponse::builder()
+                .status(StatusCode::NO_CONTENT)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS")
+                .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Vec::new())
+                .expect("static state options response headers are valid"),
+            Method::GET => match backing.load(&storage.key) {
+                Ok(bytes) => state_response(StatusCode::OK, Some(bytes)),
+                Err(error) => {
+                    debug!(error = %format!("{error:#}"), "reading preview localStorage failed");
+                    state_response(StatusCode::INTERNAL_SERVER_ERROR, None)
+                }
+            },
+            Method::POST => match backing.save(&storage.key, &storage.thread_id, body) {
+                Ok(()) => state_response(StatusCode::OK, Some(b"{}".to_vec())),
+                Err(SaveError::Invalid) => state_response(StatusCode::BAD_REQUEST, None),
+                Err(SaveError::QuotaExceeded) => {
+                    state_response(StatusCode::PAYLOAD_TOO_LARGE, None)
+                }
+                Err(SaveError::Db(error)) => {
+                    debug!(%error, "persisting preview localStorage failed");
+                    state_response(StatusCode::INTERNAL_SERVER_ERROR, None)
+                }
+            },
+            _ => not_found(),
+        }
     }
 
     fn resolve_request(&self, session_id: &str, request_path: &str) -> Option<ResolvedRequest> {
@@ -931,9 +1189,11 @@ impl PagePreviews {
                 session: session_id.to_owned(),
                 bytes: html,
                 allow_scripts: session.allow_scripts,
+                allow_images: session.allow_images,
+                has_storage: session.storage.is_some(),
             });
         }
-        if !session.allow_scripts {
+        if !session.allow_scripts || !session.allow_images {
             return None;
         }
         let image_path = resolve_image_path(request_path, session.cwd.as_deref())?;
@@ -943,6 +1203,34 @@ impl PagePreviews {
             host: session.host.clone(),
         })
     }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn handle_state_or_html_sync(
+        &self,
+        method: &Method,
+        host: &str,
+        path: &str,
+        body: &[u8],
+    ) -> HttpResponse<Vec<u8>> {
+        let Some((session_id, req_path)) = parse_preview_uri(host, path) else {
+            return not_found();
+        };
+        if req_path == STATE_PATH {
+            return self.handle_state_request(method, session_id, body);
+        }
+        if *method == Method::GET
+            && let Some(ResolvedRequest::Html {
+                session,
+                bytes,
+                allow_scripts,
+                allow_images,
+                has_storage,
+            }) = self.resolve_request(session_id, req_path)
+        {
+            return html_response(&session, bytes, allow_scripts, allow_images, has_storage);
+        }
+        not_found()
+    }
 }
 
 enum ResolvedRequest {
@@ -950,6 +1238,8 @@ enum ResolvedRequest {
         session: String,
         bytes: Vec<u8>,
         allow_scripts: bool,
+        allow_images: bool,
+        has_storage: bool,
     },
     Image {
         path: String,
@@ -966,15 +1256,32 @@ pub fn page_preview_open(
     cwd: Option<String>,
     host: Option<String>,
     allow_scripts: Option<bool>,
+    allow_images: Option<bool>,
+    storage: Option<StorageScope>,
     previews: tauri::State<'_, PagePreviews>,
 ) -> PreviewOpen {
-    previews.open(html, cwd, host, allow_scripts.unwrap_or(true))
+    let allow_scripts = allow_scripts.unwrap_or(true);
+    let allow_images = allow_images.unwrap_or(allow_scripts);
+    previews.open_with_images(html, cwd, host, allow_scripts, allow_images, storage)
 }
 
 /// Closes a previously opened `river-pilot-page:` preview session.
 #[tauri::command]
 pub fn page_preview_close(session: String, previews: tauri::State<'_, PagePreviews>) {
     previews.close(&session);
+}
+
+/// Removes all persisted preview `localStorage` entries for a deleted thread.
+#[tauri::command]
+pub async fn page_preview_delete_thread(thread_id: String, app: tauri::AppHandle) {
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Some(previews) = app.try_state::<PagePreviews>()
+            && let Err(error) = previews.delete_thread(&thread_id)
+        {
+            warn!(%thread_id, error = %format!("{error:#}"), "deleting preview localStorage");
+        }
+    })
+    .await;
 }
 
 /// Builds the iframe URL for a preview session. On macOS/Linux WebKit uses the
@@ -1022,8 +1329,8 @@ fn is_windows_preview_host(host: &str, page_scheme: &str) -> bool {
 }
 
 /// Response `Content-Security-Policy` for a preview HTML document.
-pub fn document_csp(session: &str) -> String {
-    document_csp_for(session, cfg!(windows))
+pub fn document_csp(session: &str, has_storage: bool, allow_images: bool) -> String {
+    document_csp_for(session, cfg!(windows), has_storage, allow_images)
 }
 
 /// Response `Content-Security-Policy` for a scriptless HTML brief document.
@@ -1037,10 +1344,20 @@ pub fn brief_document_csp() -> &'static str {
     "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; sandbox allow-scripts"
 }
 
-fn document_csp_for(session: &str, windows: bool) -> String {
-    let img_origin = preview_origin_for(session, windows);
+fn document_csp_for(session: &str, windows: bool, has_storage: bool, allow_images: bool) -> String {
+    let origin = preview_origin_for(session, windows);
+    let connect = if has_storage {
+        format!(" connect-src {origin}{STATE_PATH};")
+    } else {
+        String::new()
+    };
+    let img_src = if allow_images {
+        format!("{origin} data: blob:")
+    } else {
+        "data: blob:".to_owned()
+    };
     format!(
-        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src {img_origin} data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; sandbox allow-scripts"
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';{connect} img-src {img_src}; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; sandbox allow-scripts"
     )
 }
 
@@ -1091,10 +1408,6 @@ pub fn protocol<R: Runtime>(
         responder.respond(not_found());
         return;
     }
-    if request.method() != tauri::http::Method::GET {
-        responder.respond(not_found());
-        return;
-    }
     let Some(host) = request.uri().host() else {
         responder.respond(not_found());
         return;
@@ -1104,6 +1417,31 @@ pub fn protocol<R: Runtime>(
         return;
     };
     let previews = ctx.app_handle().state::<PagePreviews>();
+
+    if request_path == STATE_PATH {
+        let method = request.method().clone();
+        let session_id = session_id.to_owned();
+        let body = request.into_body();
+        let app = ctx.app_handle().clone();
+        tauri::async_runtime::spawn(async move {
+            let response = tokio::task::spawn_blocking(move || {
+                app.state::<PagePreviews>()
+                    .handle_state_request(&method, &session_id, &body)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                debug!(%error, "joining preview localStorage task");
+                state_response(StatusCode::INTERNAL_SERVER_ERROR, None)
+            });
+            responder.respond(response);
+        });
+        return;
+    }
+
+    if request.method() != Method::GET {
+        responder.respond(not_found());
+        return;
+    }
     let Some(resolved) = previews.resolve_request(session_id, request_path) else {
         responder.respond(not_found());
         return;
@@ -1113,8 +1451,16 @@ pub fn protocol<R: Runtime>(
             session,
             bytes,
             allow_scripts,
+            allow_images,
+            has_storage,
         } => {
-            responder.respond(html_response(&session, bytes, allow_scripts));
+            responder.respond(html_response(
+                &session,
+                bytes,
+                allow_scripts,
+                allow_images,
+                has_storage,
+            ));
         }
         ResolvedRequest::Image { path, cwd, host } => {
             let Some(hub) = ctx
@@ -1131,6 +1477,7 @@ pub fn protocol<R: Runtime>(
                         path: path.clone(),
                         cwd,
                         host,
+                        known: None,
                     })
                     .await
                 {
@@ -1150,9 +1497,15 @@ pub fn protocol<R: Runtime>(
     }
 }
 
-fn html_response(session: &str, bytes: Vec<u8>, allow_scripts: bool) -> HttpResponse<Vec<u8>> {
+fn html_response(
+    session: &str,
+    bytes: Vec<u8>,
+    allow_scripts: bool,
+    allow_images: bool,
+    has_storage: bool,
+) -> HttpResponse<Vec<u8>> {
     let csp = if allow_scripts {
-        document_csp(session)
+        document_csp(session, has_storage, allow_images)
     } else {
         brief_document_csp().to_owned()
     };
@@ -1164,6 +1517,21 @@ fn html_response(session: &str, bytes: Vec<u8>, allow_scripts: bool) -> HttpResp
         .header(header::CACHE_CONTROL, "no-store")
         .body(bytes)
         .expect("static HTML response headers are valid")
+}
+
+fn state_response(status: StatusCode, json_body: Option<Vec<u8>>) -> HttpResponse<Vec<u8>> {
+    let (content_type, body) = match json_body {
+        Some(bytes) => ("application/json; charset=utf-8", bytes),
+        None => ("text/plain; charset=utf-8", Vec::new()),
+    };
+    HttpResponse::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(body)
+        .expect("static state response headers are valid")
 }
 
 fn image_response(mime: &str, bytes: Vec<u8>) -> HttpResponse<Vec<u8>> {
@@ -1277,7 +1645,7 @@ fn reconstruct_windows_path(decoded: String, cwd: Option<&str>) -> String {
 /// Maps a non-document `river-pilot-page://` URL path back to a filesystem path for
 /// `Request::ReadImage`.
 fn resolve_image_path(request_path: &str, cwd: Option<&str>) -> Option<String> {
-    if request_path.is_empty() || request_path == "/" {
+    if request_path.is_empty() || request_path == "/" || request_path == STATE_PATH {
         return None;
     }
     let windows_cwd = cwd.is_some_and(is_windows_path);
@@ -1505,8 +1873,41 @@ pub fn install_linux(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
                 &[],
             );
             manager.add_script(&script);
+
+            let shim = UserScript::new(
+                &local_storage_shim_script(),
+                UserContentInjectedFrames::AllFrames,
+                UserScriptInjectionTime::Start,
+                &[],
+                &[],
+            );
+            manager.add_script(&shim);
         })
         .context("Installing isolated preview bridge on WebKitGTK")
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_macos_storage_shim(
+    config: &objc2_web_kit::WKWebViewConfiguration,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use objc2::{MainThreadMarker, MainThreadOnly};
+    use objc2_foundation::NSString;
+    use objc2_web_kit::{WKUserScript, WKUserScriptInjectionTime};
+
+    let mtm = MainThreadMarker::new().context("installing preview storage shim off main thread")?;
+    let source = NSString::from_str(&local_storage_shim_script());
+    // SAFETY: standard WKUserContentController / WKUserScript main-thread APIs.
+    unsafe {
+        let shim = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+            WKUserScript::alloc(mtm),
+            &source,
+            WKUserScriptInjectionTime::AtDocumentStart,
+            false,
+        );
+        config.userContentController().addUserScript(&shim);
+    }
+    Ok(())
 }
 
 /// Installs the isolated-world preview script and native message handler on the
@@ -1586,6 +1987,7 @@ pub fn install_macos(
         );
         controller.addUserScript(&script);
     }
+    install_macos_storage_shim(config)?;
     Ok(())
 }
 
@@ -1593,14 +1995,40 @@ pub fn install_macos(
 mod tests {
     use super::*;
 
+    fn previews_with_db(db: &std::path::Path) -> PagePreviews {
+        let previews = PagePreviews::default();
+        previews.configure_storage(db.to_path_buf()).unwrap();
+        previews
+    }
+
+    fn open_preview(
+        previews: &PagePreviews,
+        html: &str,
+        cwd: Option<&str>,
+        host: Option<&str>,
+        allow_scripts: bool,
+        scope: Option<StorageScope>,
+    ) -> PreviewOpen {
+        previews.open_with_images(
+            html.to_owned(),
+            cwd.map(str::to_owned),
+            host.map(str::to_owned),
+            allow_scripts,
+            allow_scripts,
+            scope,
+        )
+    }
+
     #[test]
     fn open_serves_html_once_with_strict_csp_and_session_scoped_images() {
         let previews = PagePreviews::default();
-        let opened = previews.open(
-            "<p>hello</p>".to_owned(),
-            Some("/ws/report images".to_owned()),
+        let opened = open_preview(
+            &previews,
+            "<p>hello</p>",
+            Some("/ws/report images"),
             None,
             true,
+            None,
         );
         let expected_origin = preview_origin_for(&opened.session, cfg!(windows));
         assert!(
@@ -1622,11 +2050,16 @@ mod tests {
                 session,
                 bytes,
                 allow_scripts,
+                allow_images,
+                has_storage,
             }) => {
                 assert_eq!(session, opened.session);
                 assert_eq!(bytes, b"<p>hello</p>");
                 assert!(allow_scripts);
-                let response = html_response(&session, bytes, allow_scripts);
+                assert!(allow_images);
+                assert!(!has_storage);
+                let response =
+                    html_response(&session, bytes, allow_scripts, allow_images, has_storage);
                 assert_eq!(response.status(), StatusCode::OK);
                 assert_eq!(
                     response.headers().get(header::CONTENT_TYPE).unwrap(),
@@ -1651,11 +2084,13 @@ mod tests {
                     .unwrap();
                 assert!(csp.contains("default-src 'none'"), "{csp}");
                 assert!(csp.contains("script-src 'unsafe-inline'"), "{csp}");
+                assert!(!csp.contains("connect-src"), "{csp}");
                 assert!(
                     csp.contains(&format!("img-src {expected_origin} data: blob:")),
                     "{csp}"
                 );
                 assert!(csp.contains("sandbox allow-scripts"), "{csp}");
+                assert!(!csp.contains("allow-same-origin"), "{csp}");
                 assert!(csp.contains("frame-src 'none'"), "{csp}");
                 assert!(csp.contains("form-action 'none'"), "{csp}");
                 assert!(csp.contains("base-uri 'none'"), "{csp}");
@@ -1699,12 +2134,7 @@ mod tests {
     #[test]
     fn preview_without_dir_rejects_doc_prefix_but_resolves_absolute_images() {
         let previews = PagePreviews::default();
-        let opened = previews.open(
-            "<p>daily</p>".to_owned(),
-            None,
-            Some("peer-1".to_owned()),
-            true,
-        );
+        let opened = open_preview(&previews, "<p>daily</p>", None, Some("peer-1"), true, None);
         assert_eq!(
             opened.url,
             preview_url_for(&opened.session, &format!("/{INDEX_NAME}"), cfg!(windows))
@@ -1727,11 +2157,17 @@ mod tests {
     #[test]
     fn scriptless_brief_preview_blocks_scripts_and_workspace_images() {
         let previews = PagePreviews::default();
-        let opened = previews.open(
-            "<!DOCTYPE html><html><body>Brief</body></html>".to_owned(),
-            Some("/ws/secret".to_owned()),
-            Some("peer-1".to_owned()),
+        let opened = open_preview(
+            &previews,
+            "<!DOCTYPE html><html><body>Brief</body></html>",
+            Some("/ws/secret"),
+            Some("peer-1"),
             false,
+            Some(StorageScope {
+                host: Some("peer-1".to_owned()),
+                thread_id: "thread-brief".to_owned(),
+                canonical_path: "/ws/secret/brief.html".to_owned(),
+            }),
         );
         let expected_origin = preview_origin_for(&opened.session, cfg!(windows));
         assert_eq!(
@@ -1744,10 +2180,15 @@ mod tests {
                 session,
                 bytes,
                 allow_scripts,
+                allow_images,
+                has_storage,
             }) => {
                 assert_eq!(session, opened.session);
                 assert!(!allow_scripts);
-                let response = html_response(&session, bytes, allow_scripts);
+                assert!(!allow_images);
+                assert!(!has_storage);
+                let response =
+                    html_response(&session, bytes, allow_scripts, allow_images, has_storage);
                 let csp = response
                     .headers()
                     .get("Content-Security-Policy")
@@ -1780,23 +2221,100 @@ mod tests {
     }
 
     #[test]
+    fn brief_preview_allows_inline_scripts_and_storage_but_blocks_workspace_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let previews = previews_with_db(&dir.path().join("page-storage.sqlite"));
+        let scope = StorageScope {
+            host: Some("vm-remote".to_owned()),
+            thread_id: "thread-brief-1".to_owned(),
+            canonical_path: "brief:brief-123".to_owned(),
+        };
+        let opened = previews.open_with_images(
+            "<script>localStorage.setItem('k','v')</script>".to_owned(),
+            Some("/ws/secret".to_owned()),
+            Some("vm-remote".to_owned()),
+            true,
+            false,
+            Some(scope),
+        );
+        let expected_origin = preview_origin_for(&opened.session, cfg!(windows));
+        assert_eq!(
+            opened.url,
+            preview_url_for(&opened.session, &format!("/{INDEX_NAME}"), cfg!(windows))
+        );
+        let path = opened.url.strip_prefix(&expected_origin).unwrap();
+        match previews.resolve_request(&opened.session, path) {
+            Some(ResolvedRequest::Html {
+                session,
+                bytes,
+                allow_scripts,
+                allow_images,
+                has_storage,
+            }) => {
+                assert_eq!(session, opened.session);
+                assert!(allow_scripts);
+                assert!(!allow_images);
+                assert!(has_storage);
+                let response =
+                    html_response(&session, bytes, allow_scripts, allow_images, has_storage);
+                let csp = response
+                    .headers()
+                    .get("Content-Security-Policy")
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                assert!(csp.contains("script-src 'unsafe-inline'"), "{csp}");
+                assert!(
+                    csp.contains(&format!("connect-src {expected_origin}{STATE_PATH};")),
+                    "{csp}"
+                );
+                assert!(csp.contains("img-src data: blob:;"), "{csp}");
+                assert!(
+                    !csp.contains(&format!("img-src {expected_origin}")),
+                    "brief CSP must not allow workspace image fetches: {csp}"
+                );
+            }
+            _ => panic!("expected interactive brief HTML response"),
+        }
+        assert!(
+            previews
+                .resolve_request(&opened.session, "/tmp/chart.png")
+                .is_none(),
+            "interactive brief previews must not serve workspace images"
+        );
+        assert!(
+            previews
+                .resolve_request(&opened.session, "/__doc__/ws/secret/a.png")
+                .is_none(),
+            "interactive brief previews must not resolve __doc__ paths"
+        );
+    }
+
+    #[test]
     fn a_session_names_the_sha256_of_the_bytes_it_serves() {
         let previews = PagePreviews::default();
-        let opened = previews.open("abc".to_owned(), None, None, true);
+        let opened = open_preview(&previews, "abc", None, None, true, None);
         assert_eq!(
             opened.sha256,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
-        let other = previews.open("abd".to_owned(), None, None, true);
+        let other = open_preview(&previews, "abd", None, None, true, None);
         assert_ne!(other.sha256, opened.sha256);
     }
 
     #[test]
     fn evicts_oldest_session_past_bound() {
         let previews = PagePreviews::default();
-        let first = previews.open("<p>0</p>".to_owned(), None, None, true);
+        let first = open_preview(&previews, "<p>0</p>", None, None, true, None);
         for index in 1..=MAX_SESSIONS {
-            previews.open(format!("<p>{index}</p>"), None, None, true);
+            open_preview(
+                &previews,
+                &format!("<p>{index}</p>"),
+                None,
+                None,
+                true,
+                None,
+            );
         }
         assert!(!previews.contains(&first.session));
         assert_eq!(previews.inner.lock().sessions.len(), MAX_SESSIONS);
@@ -1887,13 +2405,37 @@ mod tests {
             root_img.as_str(),
             format!("http://{}.{session}.localhost/tmp/chart.png", scheme())
         );
-        let win_csp = document_csp_for(session, true);
+        let win_csp = document_csp_for(session, true, true, true);
+        assert!(
+            win_csp.contains(&format!(
+                "connect-src http://{}.{session}.localhost{STATE_PATH};",
+                scheme()
+            )),
+            "{win_csp}"
+        );
         assert!(
             win_csp.contains(&format!(
                 "img-src http://{}.{session}.localhost data: blob:",
                 scheme()
             )),
             "{win_csp}"
+        );
+        assert!(!win_csp.contains("allow-same-origin"), "{win_csp}");
+        assert!(
+            !document_csp_for(session, true, false, true).contains("connect-src"),
+            "unverified session must omit connect-src"
+        );
+        let win_brief_csp = document_csp_for(session, true, true, false);
+        assert!(
+            win_brief_csp.contains(&format!(
+                "connect-src http://{}.{session}.localhost{STATE_PATH};",
+                scheme()
+            )),
+            "{win_brief_csp}"
+        );
+        assert!(
+            win_brief_csp.contains("img-src data: blob:"),
+            "{win_brief_csp}"
         );
         // Simulate wry's `revert_uri_work_around` (`http://{scheme}.` -> `{scheme}://`).
         let reverted = root_img
@@ -2012,7 +2554,7 @@ mod tests {
     #[test]
     fn parse_bridge_message_validates_active_session_and_bounds() {
         let previews = PagePreviews::default();
-        let opened = previews.open("<p>hi</p>".to_owned(), None, None, true);
+        let opened = open_preview(&previews, "<p>hi</p>", None, None, true, None);
 
         let link = serde_json::json!({
             "kind": "link",
@@ -2252,5 +2794,337 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn verified_preview_persists_local_storage_with_exact_path_csp_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("page-storage.sqlite");
+        let scope = StorageScope {
+            host: None,
+            thread_id: "thread-alpha".to_owned(),
+            canonical_path: "/ws/dashboard.html".to_owned(),
+        };
+        let other_file = StorageScope {
+            host: None,
+            thread_id: "thread-alpha".to_owned(),
+            canonical_path: "/ws/other.html".to_owned(),
+        };
+        let other_thread = StorageScope {
+            host: None,
+            thread_id: "thread-beta".to_owned(),
+            canonical_path: "/ws/dashboard.html".to_owned(),
+        };
+
+        // 1. Open verified preview, check exact-path connect-src, write state via POST.
+        {
+            let previews = previews_with_db(&db);
+            let opened = open_preview(
+                &previews,
+                "<p>v1</p>",
+                Some("/ws"),
+                None,
+                true,
+                Some(scope.clone()),
+            );
+            let origin = preview_origin_for(&opened.session, cfg!(windows));
+            let html_path = opened.url.strip_prefix(&origin).unwrap();
+
+            let html_res =
+                previews.handle_state_or_html_sync(&Method::GET, &opened.session, html_path, &[]);
+            assert_eq!(html_res.status(), StatusCode::OK);
+            let csp = html_res
+                .headers()
+                .get("Content-Security-Policy")
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(
+                csp.contains(&format!("connect-src {origin}{STATE_PATH};")),
+                "{csp}"
+            );
+            assert!(csp.contains("sandbox allow-scripts"), "{csp}");
+            assert!(!csp.contains("allow-same-origin"), "{csp}");
+
+            // Initial GET returns `{}` with CORS header; OPTIONS returns 204.
+            let get0 =
+                previews.handle_state_or_html_sync(&Method::GET, &opened.session, STATE_PATH, &[]);
+            assert_eq!(get0.status(), StatusCode::OK);
+            assert_eq!(get0.body(), b"{}");
+            assert_eq!(
+                get0.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .unwrap(),
+                "*"
+            );
+            let opts = previews.handle_state_or_html_sync(
+                &Method::OPTIONS,
+                &opened.session,
+                STATE_PATH,
+                &[],
+            );
+            assert_eq!(opts.status(), StatusCode::NO_CONTENT);
+
+            // POST commits synchronously to SQLite before returning 200.
+            let post = previews.handle_state_or_html_sync(
+                &Method::POST,
+                &opened.session,
+                STATE_PATH,
+                br#"{"open":"card-2","scrollY":"420"}"#,
+            );
+            assert_eq!(post.status(), StatusCode::OK);
+
+            // Oversized POST returns 413 and invalid JSON returns 400 without clobbering state.
+            let huge = format!(r#"{{"big":"{}"}}"#, "x".repeat(70 * 1024));
+            assert_eq!(
+                previews
+                    .handle_state_or_html_sync(
+                        &Method::POST,
+                        &opened.session,
+                        STATE_PATH,
+                        huge.as_bytes()
+                    )
+                    .status(),
+                StatusCode::PAYLOAD_TOO_LARGE
+            );
+            assert_eq!(
+                previews
+                    .handle_state_or_html_sync(
+                        &Method::POST,
+                        &opened.session,
+                        STATE_PATH,
+                        br#"{"n":123}"#
+                    )
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+            let get1 =
+                previews.handle_state_or_html_sync(&Method::GET, &opened.session, STATE_PATH, &[]);
+            assert_eq!(get1.body(), br#"{"open":"card-2","scrollY":"420"}"#);
+
+            // STATE_PATH never resolves as a workspace image.
+            assert!(resolve_image_path(STATE_PATH, Some("/ws")).is_none());
+
+            // close() immediately revokes both GET and POST.
+            previews.close(&opened.session);
+            assert_eq!(
+                previews
+                    .handle_state_or_html_sync(&Method::GET, &opened.session, STATE_PATH, &[])
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                previews
+                    .handle_state_or_html_sync(
+                        &Method::POST,
+                        &opened.session,
+                        STATE_PATH,
+                        br#"{"open":"after-close"}"#
+                    )
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+
+        // 2. Full app restart restores persisted keys and isolates different files & threads.
+        let restarted = previews_with_db(&db);
+        let reopened = open_preview(
+            &restarted,
+            "<p>v2</p>",
+            Some("/ws"),
+            None,
+            true,
+            Some(scope.clone()),
+        );
+        let restored =
+            restarted.handle_state_or_html_sync(&Method::GET, &reopened.session, STATE_PATH, &[]);
+        assert_eq!(restored.status(), StatusCode::OK);
+        assert_eq!(restored.body(), br#"{"open":"card-2","scrollY":"420"}"#);
+
+        for isolated in [other_file, other_thread] {
+            let iso = open_preview(&restarted, "<p>iso</p>", None, None, true, Some(isolated));
+            let res =
+                restarted.handle_state_or_html_sync(&Method::GET, &iso.session, STATE_PATH, &[]);
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.body(), b"{}");
+        }
+
+        // 3. Unverified preview omits connect-src and gets 404 on STATE_PATH.
+        let unverified = open_preview(&restarted, "<p>legacy</p>", None, None, true, None);
+        assert_eq!(
+            restarted
+                .handle_state_or_html_sync(&Method::GET, &unverified.session, STATE_PATH, &[])
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            restarted
+                .handle_state_or_html_sync(
+                    &Method::POST,
+                    &unverified.session,
+                    STATE_PATH,
+                    br#"{"a":"b"}"#
+                )
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // 4. Thread deletion detaches live sessions and removes persisted rows.
+        restarted.delete_thread("thread-alpha").unwrap();
+        assert_eq!(
+            restarted
+                .handle_state_or_html_sync(
+                    &Method::POST,
+                    &reopened.session,
+                    STATE_PATH,
+                    br#"{"resurrect":"nope"}"#
+                )
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let reopened2 = open_preview(
+            &restarted,
+            "<p>v3</p>",
+            None,
+            None,
+            true,
+            Some(scope.clone()),
+        );
+        assert_eq!(
+            restarted
+                .handle_state_or_html_sync(&Method::GET, &reopened2.session, STATE_PATH, &[])
+                .body(),
+            b"{}"
+        );
+
+        // 5. clear_storage wipes all stored rows and removes legacy page-storage/ dir.
+        let legacy = dir.path().join("page-storage");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("index.json"), b"{}").unwrap();
+        assert_eq!(
+            restarted
+                .handle_state_or_html_sync(
+                    &Method::POST,
+                    &reopened2.session,
+                    STATE_PATH,
+                    br#"{"k":"v"}"#
+                )
+                .status(),
+            StatusCode::OK
+        );
+        restarted.clear_storage().unwrap();
+        assert!(!legacy.exists());
+        let reopened3 = open_preview(&restarted, "<p>v4</p>", None, None, true, Some(scope));
+        assert_eq!(
+            restarted
+                .handle_state_or_html_sync(&Method::GET, &reopened3.session, STATE_PATH, &[])
+                .body(),
+            b"{}"
+        );
+
+        // 6. Verify shim leaves sessionStorage untouched and guards preview origins.
+        let shim = local_storage_shim_script();
+        assert!(!shim.contains("sessionStorage"));
+        assert!(!shim.contains("storageReady"));
+        assert!(shim.contains("QuotaExceededError"));
+        assert!(shim.contains(&format!("const scheme = '{}'", scheme())));
+    }
+
+    #[test]
+    fn failed_storage_init_propagates_on_clear_and_recovers_once_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        // Point configure_storage at a directory path (unopenable as SQLite) to prove
+        // clear_storage propagates the error instead of falsely succeeding, and succeeds
+        // once the path becomes a real SQLite DB.
+        let bad_dir = dir.path().join("blocked.sqlite");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let previews = PagePreviews::default();
+        assert!(previews.configure_storage(bad_dir.clone()).is_err());
+        assert!(previews.storage().is_none());
+        assert!(
+            previews.clear_storage().is_err(),
+            "clear_storage must propagate failure when configured DB failed to open"
+        );
+
+        std::fs::remove_dir_all(&bad_dir).unwrap();
+        let seeded = PageStorage::open(&bad_dir).unwrap();
+        let key = storage_key(&StorageScope {
+            host: None,
+            thread_id: "t-recover".to_owned(),
+            canonical_path: "/ws/a.html".to_owned(),
+        })
+        .unwrap();
+        seeded.save(&key, "t-recover", br#"{"x":"1"}"#).unwrap();
+        drop(seeded);
+        previews.clear_storage().unwrap();
+        assert!(previews.storage().is_some());
+        assert_eq!(
+            PageStorage::open(&bad_dir).unwrap().load(&key).unwrap(),
+            b"{}"
+        );
+    }
+
+    #[test]
+    fn concurrent_post_and_delete_or_clear_never_resurrect_deleted_data() {
+        for clear_all in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("page-storage.sqlite");
+            let previews = Arc::new(previews_with_db(&db));
+            let scope = StorageScope {
+                host: None,
+                thread_id: "thread-race".to_owned(),
+                canonical_path: "/ws/race.html".to_owned(),
+            };
+            for round in 0..20 {
+                let opened = open_preview(
+                    &previews,
+                    "<p>race</p>",
+                    None,
+                    None,
+                    true,
+                    Some(scope.clone()),
+                );
+                let barrier = Arc::new(std::sync::Barrier::new(2));
+                let p_writer = Arc::clone(&previews);
+                let b_writer = Arc::clone(&barrier);
+                let sess = opened.session.clone();
+                let payload = format!(r#"{{"round":"{round}"}}"#);
+                let writer = std::thread::spawn(move || {
+                    b_writer.wait();
+                    p_writer.handle_state_or_html_sync(
+                        &Method::POST,
+                        &sess,
+                        STATE_PATH,
+                        payload.as_bytes(),
+                    );
+                });
+                barrier.wait();
+                if clear_all {
+                    previews.clear_storage().unwrap();
+                } else {
+                    previews.delete_thread("thread-race").unwrap();
+                }
+                writer.join().unwrap();
+                let check = open_preview(
+                    &previews,
+                    "<p>check</p>",
+                    None,
+                    None,
+                    true,
+                    Some(scope.clone()),
+                );
+                let after = previews.handle_state_or_html_sync(
+                    &Method::GET,
+                    &check.session,
+                    STATE_PATH,
+                    &[],
+                );
+                assert_eq!(
+                    after.body(),
+                    b"{}",
+                    "round {round} (clear_all={clear_all}) resurrected deleted data"
+                );
+            }
+        }
     }
 }

@@ -9,7 +9,18 @@ export function sidebarDrop(
   sourceWarp: string | null,
   rows: RowBounds[],
   warps: RowBounds[],
+  pinnedWarp?: string | null,
 ): { to: number; warp: string | null } {
+  if (pinnedWarp) {
+    const first = rows.findIndex((row) => row.warp === pinnedWarp);
+    if (first < 0) return { to: 0, warp: pinnedWarp };
+    const last = rows.findLastIndex((row) => row.warp === pinnedWarp);
+    let to = first;
+    for (let i = first; i <= last; i++) {
+      if (rows[i].warp === pinnedWarp && y > (rows[i].top + rows[i].bottom) / 2) to = i + 1;
+    }
+    return { to, warp: pinnedWarp };
+  }
   const target = warps.find((warp) => y >= warp.top && y <= warp.bottom);
   let to = rows.filter((row) => y > (row.top + row.bottom) / 2).length;
   if (target && target.warp !== sourceWarp) {

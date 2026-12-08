@@ -1,7 +1,6 @@
-import { invoke } from '@tauri-apps/api/core';
-import { fileArgs } from './hosts';
 import { type RefObject, createContext, useEffect, useState } from 'react';
 import * as api from './api';
+import { heldImage, readImage } from './imageReads';
 import { launchCommitted } from './compose';
 import { submit, submitAnswer } from './outbox';
 import type { Location } from './navigation';
@@ -41,15 +40,14 @@ export interface FileAccess {
     cwd: string,
     host: string | null,
   ): Promise<{ url: string; path?: string }>;
+  /** The image last read from `path`, if it is still held: shown while it is read again. */
+  heldImage?(
+    path: string,
+    cwd: string,
+    host: string | null,
+  ): { url: string; path?: string } | undefined;
 }
-export const localFiles: FileAccess = {
-  local: true,
-  readImage: (path, cwd, host) =>
-    invoke<{ url: string; path?: string }>('read_image', {
-      path,
-      ...fileArgs(cwd, host === null ? null : { host }),
-    }),
-};
+export const localFiles: FileAccess = { local: true, readImage, heldImage };
 /** The host the files around the current surface are on; `null` is this machine. */
 export const FileHost = createContext<string | null>(null);
 /** The thread the files around the current surface are its: a file link there that cannot
@@ -72,8 +70,29 @@ export const DraftRecovery = createContext<
 
 /** Thread titles by ID, for labeling messages one thread sent another. */
 export const ThreadTitles = createContext<Record<string, string>>({});
-/** The choice a decision's thread would make: its option is marked in the question below. */
-export const Recommendation = createContext<string | undefined>(undefined);
+/** Choices a decision's thread would make: matching options are marked in the question below. */
+export const Recommendation = createContext<readonly string[] | undefined>(undefined);
+
+const NO_RECOMMENDATIONS: readonly string[] = Object.freeze([]);
+const legacyRecommendationCache = new WeakMap<object, { value: string; list: readonly string[] }>();
+
+/**
+ * The recommended choices on a decision or question, falling back to the legacy
+ * single `recommendation` field when talking to an older daemon. Returns a stable
+ * array reference for the same source object so React contexts avoid spurious renders.
+ */
+export function recommendedOptions(
+  source: { recommendation?: string; recommendations?: readonly string[] } | undefined,
+): readonly string[] {
+  if (!source) return NO_RECOMMENDATIONS;
+  if (source.recommendations?.length) return source.recommendations;
+  if (!source.recommendation) return NO_RECOMMENDATIONS;
+  const cached = legacyRecommendationCache.get(source);
+  if (cached && cached.value === source.recommendation) return cached.list;
+  const list = Object.freeze([source.recommendation]);
+  legacyRecommendationCache.set(source, { value: source.recommendation, list });
+  return list;
+}
 /** Open decisions by the transcript item that asks them: a question shows its brief beside it. */
 export const DecisionBriefs = createContext<ReadonlyMap<string, NeedsHuman>>(new Map());
 /**

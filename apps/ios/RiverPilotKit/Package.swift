@@ -30,7 +30,6 @@ let package = Package(
             name: "RiverPilotKitTests",
             dependencies: [
                 "RiverPilotKit", "RiverPilotFixtureHost",
-                .product(name: "RiverPilotSync", package: "RiverPilotSync"),
             ],
             resources: [.copy("Resources")]
         ),

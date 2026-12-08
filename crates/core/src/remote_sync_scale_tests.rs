@@ -115,6 +115,7 @@ struct LiveSession {
     reply_bytes: AtomicUsize,
     simulated_rtt: Mutex<Duration>,
     items_gate: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+    ping_gate: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     snapshot_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Runs as each replica read reaches the owner, before it answers.
     tail_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -155,6 +156,7 @@ impl LiveSession {
             reply_bytes: AtomicUsize::new(0),
             simulated_rtt: Mutex::new(Duration::ZERO),
             items_gate: Mutex::new(None),
+            ping_gate: Mutex::new(None),
             snapshot_hook: Mutex::new(None),
             tail_hook: Mutex::new(None),
             fail_replica: AtomicUsize::new(0),
@@ -206,6 +208,12 @@ impl Session for LiveSession {
                         hook(thread_id);
                     }
                     let mut gate = self.items_gate.lock().clone();
+                    if let Some(ref mut gate) = gate {
+                        let _ = gate.wait_for(|open| *open).await;
+                    }
+                }
+                Request::Ping { .. } => {
+                    let mut gate = self.ping_gate.lock().clone();
                     if let Some(ref mut gate) = gate {
                         let _ = gate.wait_for(|open| *open).await;
                     }
@@ -876,6 +884,7 @@ async fn local_chief_of_staff_reads_fresh_remote_records_state_transcript_and_ac
                 blocked_on: Some("Approval needed to merge.".into()),
                 context: Some("Fixes stale remote threads at 100+ threads.".into()),
                 recommendation: Some("Yes".into()),
+                recommendations: Vec::new(),
                 priority: None,
                 options: vec!["Yes".into(), "No".into()],
                 multiple: false,
@@ -1654,6 +1663,7 @@ async fn mixed_version_peer_without_agent_reads_marks_unsynced_stale_and_preserv
         reply_bytes: AtomicUsize::new(0),
         simulated_rtt: Mutex::new(Duration::ZERO),
         items_gate: Mutex::new(None),
+        ping_gate: Mutex::new(None),
         snapshot_hook: Mutex::new(None),
         tail_hook: Mutex::new(None),
         fail_replica: AtomicUsize::new(0),
@@ -2776,6 +2786,7 @@ async fn sidebar_scoped_on_readonly_reader_succeeds_with_unreconciled_settled_ne
                 blocked_on: Some("Waiting for confirmation".into()),
                 context: Some("Context".into()),
                 recommendation: None,
+                recommendations: Vec::new(),
                 priority: None,
                 options: Vec::new(),
                 multiple: false,
@@ -2848,6 +2859,7 @@ async fn filtered_state_preserves_peer_global_stats_and_retired_thread_needs() -
                 blocked_on: Some("User decision required".into()),
                 context: Some("Context for retired thread".into()),
                 recommendation: None,
+                recommendations: Vec::new(),
                 priority: None,
                 options: Vec::new(),
                 multiple: false,
@@ -3126,6 +3138,7 @@ async fn pr_merge_prefers_newer_last_checked_at_in_read_thread_and_state() -> Re
                 blocked_on: Some("User decision required".into()),
                 context: Some("Child context".into()),
                 recommendation: None,
+                recommendations: Vec::new(),
                 priority: None,
                 options: Vec::new(),
                 multiple: false,
@@ -6002,6 +6015,753 @@ async fn peer_tail_a_row_that_fails_to_write_is_read_again() -> Result<()> {
     *session.reply_hook.lock() = None;
     until("the catch-up that follows", || {
         Ok(hub.state.store.lock().thread(&id)?.title == "After")
+    })
+    .await?;
+    Ok(())
+}
+
+/// When a tail_pass returns `extraRemaining` in its first reply and the
+/// continuation call for those deferred IDs fails, `peer_cursors` must NOT
+/// have been advanced to the first reply's `through`. On the old code the
+/// cursor was saved after the first reply, so an abort mid-extra lost the
+/// deferred rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_cursor_not_saved_until_extra_ids_drain() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Thread A", ws("/work", None, None))?;
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    link(&hub, &remote, session.clone()).await?;
+    let cursor_before = hub.state.store.lock().peer_cursor(&host)?;
+    assert!(cursor_before.is_some(), "boot should have saved a cursor");
+    remote
+        .state
+        .store
+        .lock()
+        .patch(json!({"id": id, "title": "Changed"}))?;
+    let deferred_a = Uuid::new_v4().to_string();
+    let deferred_b = Uuid::new_v4().to_string();
+    *session.reply_hook.lock() = Some(Box::new({
+        let deferred_a = deferred_a.clone();
+        let deferred_b = deferred_b.clone();
+        let call = std::sync::atomic::AtomicUsize::new(0);
+        move |reply: &mut Value| {
+            let n = call.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                reply["extraRemaining"] = json!([&deferred_a, &deferred_b]);
+            } else if n == 1 {
+                reply["extraRemaining"] = json!([&deferred_b]);
+            }
+        }
+    }));
+    // Fail on the third replica call (after one successful extra page).
+    session.fail_replica.store(
+        session.replica_calls.load(Ordering::Relaxed) + 3,
+        Ordering::Relaxed,
+    );
+    let peer = hub.state.peers.get(&host).expect("linked");
+    let result = crate::peers::tail_pass(&hub, &peer, false).await;
+    assert!(result.is_err(), "the pass should fail on the deferred call");
+    let cursor_after = hub.state.store.lock().peer_cursor(&host)?;
+    assert_eq!(
+        cursor_after, cursor_before,
+        "the cursor was advanced despite the extra-ids continuation failing"
+    );
+    session.fail_replica.store(0, Ordering::Relaxed);
+    *session.reply_hook.lock() = None;
+    let tailed = crate::peers::tail_pass(&hub, &peer, false).await?;
+    assert!(
+        tailed.threads >= 1,
+        "recovery pass should deliver the change"
+    );
+    assert_eq!(hub.state.store.lock().thread(&id)?.title, "Changed");
+    let cursor_final = hub.state.store.lock().peer_cursor(&host)?;
+    assert_ne!(
+        cursor_final, cursor_before,
+        "the cursor should advance after a successful pass"
+    );
+    Ok(())
+}
+
+/// When `Peer` is registered through `register_dialed`, its
+/// `sent_capabilities` must reflect the link's `Side.capabilities`, not
+/// the current `dial_capabilities()`. The flag-capability digest that
+/// `tail_pass` saves into `peer_cursors.flags` depends on this, so a
+/// mismatch would cause a boot loop or miss flagged threads.
+#[test]
+fn peer_sent_capabilities_match_link_side_not_dial() -> Result<()> {
+    let current_capabilities = crate::peers::dial_capabilities();
+    let mut frozen_capabilities = current_capabilities.clone();
+    frozen_capabilities.push(crate::link::thread_flag_capability("test_stale_flag"));
+    assert_ne!(frozen_capabilities, current_capabilities);
+    let link_client = crate::link::Link::new(
+        "test-link".into(),
+        crate::link::Transport::Command {
+            argv: vec!["false".into()],
+        },
+        crate::link::Side {
+            host: String::new(),
+            name: String::new(),
+            capabilities: frozen_capabilities.clone(),
+            events: Arc::new(Capture::default()),
+            platform: Arc::new(crate::app::NoopPlatform),
+            handler: None,
+            broadcast: None,
+        },
+    );
+    let peers = crate::peers::Peers::default();
+    peers.add_dialing("remote-vm", link_client.clone());
+    peers.register_dialed("remote-vm", &link_client, "remote-host")?;
+    let peer = peers.get("remote-host").expect("registered");
+    let sent = peer.sent_capabilities.lock().clone();
+    assert_eq!(
+        sent, frozen_capabilities,
+        "sent_capabilities should match the link's Side capabilities, not dial_capabilities()"
+    );
+    assert_ne!(
+        sent, current_capabilities,
+        "sent_capabilities should NOT be dial_capabilities()"
+    );
+    let digest = crate::peers::flag_capability_digest(&peer);
+    assert!(
+        digest.contains("test_stale_flag"),
+        "the digest should reflect the link's thread-flag capabilities: {digest}"
+    );
+    Ok(())
+}
+
+/// Regression: when a warm peer thread is left unselected and the owner
+/// completes a turn under `PEER_TAIL`, the hub's `refresh` (`tail_pass`)
+/// emits `river-pilot-transcript-stale` naming that thread so desktop windows
+/// mark their cached transcript for refresh and fetch the final reply on revisit.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_deferral_emits_transcript_stale_and_recovers_final_reply() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let capture = Arc::new(Capture::default());
+    let hub = core_with(hub_root.path(), capture.clone())?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let (a, b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&a, "Worker A", ws("/work", None, None))?;
+        store.create(&b, "Worker B", ws("/work", None, None))?;
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let _peer = link(&hub, &remote, session).await?;
+
+    // Visit thread A so its replica is warm and complete, then switch to B.
+    let initial = crate::session::transcript_page(&hub, a.clone(), None).await?;
+    assert!(initial["items"].as_array().is_some_and(Vec::is_empty));
+    assert!(hub.state.store.lock().replica_complete(&a)?);
+    hub.state.view.lock().selected = Some(b.clone());
+    capture.events.lock().clear();
+
+    // While A is unselected, the owner completes a turn with a final reply.
+    crate::agent::emit(
+        &remote,
+        &a,
+        RuntimeEvent::Status {
+            status: Status::Running,
+            turn: true,
+            failed_on: None,
+        },
+    );
+    crate::agent::emit(
+        &remote,
+        &a,
+        make_item(&a, "final-reply", "All checks passed.", ItemState::Complete),
+    );
+    crate::agent::emit(
+        &remote,
+        &a,
+        RuntimeEvent::Status {
+            status: Status::Idle,
+            turn: false,
+            failed_on: None,
+        },
+    );
+
+    crate::peers::notice(&hub, &host);
+    until("transcript-stale emitted for A", || {
+        Ok(capture.events.lock().iter().any(|(name, payload)| {
+            name == crate::peers::TRANSCRIPT_STALE
+                && payload["host"] == host
+                && payload["threads"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|id| id == &a))
+        }))
+    })
+    .await?;
+
+    // Hub shows A as idle and deferred; the next transcript_page brings the final reply.
+    assert_eq!(hub.state.store.lock().thread(&a)?.status, Status::Idle);
+    assert!(!hub.state.store.lock().replica_complete(&a)?);
+    let refreshed = crate::session::transcript_page(&hub, a.clone(), None).await?;
+    let items = refreshed["items"].as_array().expect("items array");
+    assert!(
+        items
+            .iter()
+            .any(|item| item["id"] == "final-reply" && item["text"] == "All checks passed."),
+        "refreshed page must contain the final reply: {refreshed}"
+    );
+    assert!(hub.state.store.lock().replica_complete(&a)?);
+    Ok(())
+}
+
+/// While a selected peer thread has confirmed `Focus` and is actively mid-turn
+/// (`activeTurn: true`, `status: running`), steady-state `tail_pass` does not
+/// spam `river-pilot-transcript-stale` on every tool/item commit. Once the turn
+/// settles (`activeTurn: false` / `idle`), even in a later pass with no new
+/// items, `river-pilot-transcript-stale` fires once so any missed final items
+/// are reconciled and `replica_complete` is restored.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_selected_active_turn_does_not_spam_stale_until_settled() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let capture = Arc::new(Capture::default());
+    let hub = core_with(hub_root.path(), capture.clone())?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Active", ws("/work", None, None))?;
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = link(&hub, &remote, session).await?;
+
+    let _ = crate::session::transcript_page(&hub, id.clone(), None).await?;
+    hub.state.view.lock().selected = Some(id.clone());
+    let seq = peer.begin_selection();
+    assert!(peer.mark_selection_confirmed(&id, seq));
+
+    // Mid-turn item + running tool completing while `activeTurn = true` and `status = running`.
+    // Seed the running tool in hub SQLite (as live delivery writes it) before the
+    // owner settles it so `defer_open` sees a non-empty `stale` open-item set while
+    // `peer.held` buffers live events across `tail_pass`.
+    crate::agent::emit(
+        &remote,
+        &id,
+        RuntimeEvent::Status {
+            status: Status::Running,
+            turn: true,
+            failed_on: None,
+        },
+    );
+    let running_tool = control_item(&id, "tool-1", ItemKind::Tool, ItemState::Running);
+    crate::agent::emit(&remote, &id, running_tool.clone());
+    crate::replica::apply_runtime(
+        &hub,
+        &host,
+        vec![json!({
+            "kind": "item",
+            "threadId": id,
+            "item": match running_tool {
+                RuntimeEvent::Item { item } => serde_json::to_value(item)?,
+                _ => unreachable!(),
+            },
+        })],
+    )
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?;
+    crate::agent::emit(
+        &remote,
+        &id,
+        control_item(&id, "tool-1", ItemKind::Tool, ItemState::Complete),
+    );
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(&id, "mid-1", "working...", ItemState::Complete),
+    );
+    capture.events.lock().clear();
+    crate::peers::notice(&hub, &host);
+    until("hub finished running pass", || {
+        Ok(
+            hub.state.store.lock().thread(&id)?.status == Status::Running
+                && peer.is_deferred(&id)
+                && peer.tail_idle(),
+        )
+    })
+    .await?;
+    assert!(
+        !capture
+            .events
+            .lock()
+            .iter()
+            .any(|(name, _)| name == crate::peers::TRANSCRIPT_STALE),
+        "mid-turn tool completion and streaming on confirmed selected thread must not spam transcript-stale"
+    );
+
+    // Later pass settles the thread without adding any new items.
+    crate::agent::emit(
+        &remote,
+        &id,
+        RuntimeEvent::Status {
+            status: Status::Idle,
+            turn: false,
+            failed_on: None,
+        },
+    );
+    crate::peers::notice(&hub, &host);
+    until("settled turn emits transcript-stale", || {
+        Ok(capture.events.lock().iter().any(|(name, payload)| {
+            name == crate::peers::TRANSCRIPT_STALE
+                && payload["threads"]
+                    .as_array()
+                    .is_some_and(|list| list.iter().any(|tid| tid == &id))
+        }))
+    })
+    .await?;
+
+    let page = crate::session::transcript_page(&hub, id.clone(), None).await?;
+    assert!(
+        page["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == "mid-1")),
+        "settled reread must fetch deferred items: {page}"
+    );
+    Ok(())
+}
+
+/// Regression for the selection -> `ControlMsg::Focus` RTT race: selecting a
+/// peer thread triggers a Control-lane `Ping` confirmation barrier that waits
+/// for any in-flight pre-Focus `complete_before_read`, re-defers incrementally,
+/// and emits `river-pilot-transcript-stale` so items emitted during the RTT
+/// window are recovered cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_selection_confirmation_closes_focus_rtt_gap() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let capture = Arc::new(Capture::default());
+    let hub = core_with(hub_root.path(), capture.clone())?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "RTT Race", ws("/work", None, None))?;
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = link(&hub, &remote, session.clone()).await?;
+
+    // Warm the thread, then gate ItemsSince to simulate a pre-Focus read racing
+    // against selection confirmation while an item arrives in the RTT gap.
+    let _ = crate::session::transcript_page(&hub, id.clone(), None).await?;
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    *session.items_gate.lock() = Some(gate_rx);
+    hub.state.store.lock().replica_clear_complete(&id)?;
+
+    let pre_focus_read = {
+        let hub = hub.clone();
+        let id = id.clone();
+        tokio::spawn(async move { crate::session::transcript_page(&hub, id, None).await })
+    };
+    until("pre-Focus ItemsSince reached remote", || {
+        Ok(session.items_since_calls.load(Ordering::Relaxed) >= 2)
+    })
+    .await?;
+
+    // User selects `id` while pre-Focus read is still blocked.
+    capture.events.lock().clear();
+    hub.state.view.lock().selected = Some(id.clone());
+    crate::peers::selection_changed(&hub, Some(&id));
+
+    // Unblock the pre-Focus read; right after it finishes (simulating the RTT
+    // gap before Focus took effect), the owner writes a gap item.
+    let _ = gate_tx.send(true);
+    let first = pre_focus_read.await??;
+    assert!(first["items"].as_array().is_some_and(Vec::is_empty));
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(
+            &id,
+            "rtt-gap-reply",
+            "Arrived during Focus RTT",
+            ItemState::Complete,
+        ),
+    );
+
+    // Selection confirmation acquires `peer.syncing` after pre_focus_read,
+    // marks selection confirmed, re-defers `id`, and emits `TRANSCRIPT_STALE`.
+    until("selection confirmed and transcript-stale emitted", || {
+        Ok(peer.selection_confirmed(&id)
+            && capture.events.lock().iter().any(|(name, payload)| {
+                name == crate::peers::TRANSCRIPT_STALE
+                    && payload["threads"]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|tid| tid == &id))
+            }))
+    })
+    .await?;
+
+    let second = crate::session::transcript_page(&hub, id.clone(), None).await?;
+    assert!(
+        second["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["id"] == "rtt-gap-reply" && item["text"] == "Arrived during Focus RTT"
+            })
+        }),
+        "post-Focus reread must recover the RTT-gap item: {second}"
+    );
+    Ok(())
+}
+
+/// Split-view / multi-window regression: when thread A is selected and another
+/// thread B (shown in an unfocused split pane) changes items on the owner while
+/// still running, the hub immediately emits `river-pilot-transcript-stale` for B.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_split_view_non_selected_thread_emits_stale_immediately() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let capture = Arc::new(Capture::default());
+    let hub = core_with(hub_root.path(), capture.clone())?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let (a, b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&a, "Focused Pane", ws("/work", None, None))?;
+        store.create(&b, "Split Pane", ws("/work", None, None))?;
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let _peer = link(&hub, &remote, session).await?;
+
+    hub.state.view.lock().selected = Some(a.clone());
+    let _ = crate::session::transcript_page(&hub, b.clone(), None).await?;
+    capture.events.lock().clear();
+
+    // Thread B emits a mid-turn item while staying running (`activeTurn: true`).
+    crate::agent::emit(
+        &remote,
+        &b,
+        RuntimeEvent::Status {
+            status: Status::Running,
+            turn: true,
+            failed_on: None,
+        },
+    );
+    crate::agent::emit(
+        &remote,
+        &b,
+        make_item(&b, "split-item", "Split pane progress", ItemState::Complete),
+    );
+    crate::peers::notice(&hub, &host);
+
+    until(
+        "split-pane thread B receives transcript-stale even while running",
+        || {
+            Ok(capture.events.lock().iter().any(|(name, payload)| {
+                name == crate::peers::TRANSCRIPT_STALE
+                    && payload["threads"]
+                        .as_array()
+                        .is_some_and(|list| list.iter().any(|tid| tid == &b))
+            }))
+        },
+    )
+    .await?;
+
+    let page = crate::session::transcript_page(&hub, b.clone(), None).await?;
+    assert!(
+        page["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == "split-item")),
+        "split-pane reread must contain the new item: {page}"
+    );
+    Ok(())
+}
+
+/// Real Control-lane ordering proof: on `serve::control`, sending
+/// `ControlMsg::Focus { thread: Some(id) }` followed by `Request::Ping` on the
+/// same ordered Control stream guarantees the owner has already processed
+/// `Focus` (recording `Clients::shows`) before the `Ping` reply returns.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_control_focus_takes_effect_before_ping_barrier_replies() -> Result<()> {
+    use anyhow::Context as _;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    use crate::link::{
+        serve,
+        wire::{CallId, ControlMsg, Outcome},
+    };
+
+    let remote_root = tempfile::tempdir()?;
+    let broadcast = Arc::new(Broadcast::default());
+    let remote = core_with(remote_root.path(), broadcast.clone())?;
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Focus target", ws("/work", None, None))?;
+
+    let clients = Arc::new(Clients::default());
+    let calls = Arc::new(crate::link::serve::Calls::new("hub".into()));
+    calls.set_capabilities(&crate::peers::dial_capabilities());
+    let inbound = Arc::new(Inbound::peer("hub", calls));
+    let client_id = ClientId::fresh();
+    let control_hello = Hello {
+        role: Role::Control,
+        client: client_id.clone(),
+        protocol: PROTOCOL,
+        host: "hub".into(),
+        name: "hub".into(),
+        version: "test".into(),
+        instance: "i".into(),
+        capabilities: crate::peers::dial_capabilities(),
+        link_level: LINK_LEVEL,
+        shared: false,
+        os: None,
+        home: None,
+    };
+    let data_hello = Hello {
+        role: Role::Data,
+        ..control_hello.clone()
+    };
+
+    let focus_seen = Arc::new(Mutex::new(None::<String>));
+    let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_end);
+    let (client_read, mut client_write) = tokio::io::split(client_end);
+    let control_server = {
+        let remote = remote.clone();
+        let clients = clients.clone();
+        let inbound = inbound.clone();
+        let focus_seen = focus_seen.clone();
+        tokio::spawn(async move {
+            serve::control(
+                BufReader::new(server_read).lines(),
+                server_write,
+                control_hello,
+                &remote,
+                &clients,
+                &inbound,
+                move |_, thread| {
+                    *focus_seen.lock() = thread;
+                },
+            )
+            .await
+        })
+    };
+
+    // Attach a PEER_TAIL data stream for the same client so we also observe
+    // live item forwarding enabled by `Clients::shows`.
+    let (data_client_end, data_server_end) = tokio::io::duplex(64 * 1024);
+    let (data_server_read, data_server_write) = tokio::io::split(data_server_end);
+    let (data_client_read, mut data_client_write) = tokio::io::split(data_client_end);
+    let data_events = broadcast.subscribe();
+    let data_server = {
+        let remote = remote.clone();
+        let clients = clients.clone();
+        let inbound = inbound.clone();
+        tokio::spawn(async move {
+            data(
+                BufReader::new(data_server_read).lines(),
+                data_server_write,
+                data_hello,
+                &remote,
+                &clients,
+                &inbound,
+                data_events,
+                Feed::Events {
+                    selected: |_: &str| false,
+                },
+                || {},
+            )
+            .await
+        })
+    };
+    // Prime PEER_TAIL on the data stream via an initial replica Pull, matching a real tailing hub.
+    let prime_id = CallId(99);
+    let prime = encode(&Line::Msg(DataMsg::Call {
+        id: prime_id,
+        request: Request::Pull {
+            call: "sync".into(),
+            args: json!({"replica": true, "boot": ""}),
+            bulk: true,
+        },
+    }));
+    data_client_write
+        .write_all(format!("{prime}\n").as_bytes())
+        .await?;
+    data_client_write.flush().await?;
+    let mut data_lines = BufReader::new(data_client_read).lines();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = data_lines
+                .next_line()
+                .await?
+                .context("data stream closed before prime Pull reply")?;
+            if let Ok(Line::Msg(DataMsg::Reply { id: got, .. })) =
+                serde_json::from_str::<Line<DataMsg>>(&line)
+                && got == prime_id
+            {
+                return anyhow::Ok(());
+            }
+        }
+    })
+    .await??;
+
+    // Send Focus followed immediately by Ping on the same ordered Control lane.
+    let focus = encode(&Line::Msg(ControlMsg::Focus {
+        focused: true,
+        thread: Some(id.clone()),
+    }));
+    let call_id = CallId(1);
+    let ping = encode(&Line::Msg(ControlMsg::Call {
+        id: call_id,
+        request: Request::Ping {
+            sent_at: "2026-12-08T00:00:00Z".into(),
+        },
+        replay: false,
+    }));
+    client_write
+        .write_all(format!("{focus}\n{ping}\n").as_bytes())
+        .await?;
+    client_write.flush().await?;
+
+    let mut control_lines = BufReader::new(client_read).lines();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let reply_line = control_lines
+                .next_line()
+                .await?
+                .context("control stream closed before Ping reply")?;
+            let parsed: Line<ControlMsg> = serde_json::from_str(&reply_line)?;
+            if matches!(
+                parsed,
+                Line::Msg(ControlMsg::Reply {
+                    id: got,
+                    outcome: Outcome::Ok(_),
+                }) if got == call_id
+            ) {
+                return anyhow::Ok(());
+            }
+        }
+    })
+    .await??;
+    assert_eq!(
+        focus_seen.lock().as_deref(),
+        Some(id.as_str()),
+        "owner must process ControlMsg::Focus before answering the trailing Ping barrier"
+    );
+
+    // Emit a live item now that Ping returned: `tail_peer_wants` must forward it on Data.
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(
+            &id,
+            "post-ping-item",
+            "Live after barrier",
+            ItemState::Complete,
+        ),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = data_lines
+                .next_line()
+                .await?
+                .context("data stream closed while waiting for post-Focus live item")?;
+            if let Ok(Line::Msg(DataMsg::Event { name, payload })) =
+                serde_json::from_str::<Line<DataMsg>>(&line)
+                && name == "river-pilot-event"
+            {
+                let value: Value = serde_json::from_str(payload.get())?;
+                if value["kind"] == "item" && value["item"]["id"] == "post-ping-item" {
+                    return anyhow::Ok(());
+                }
+            }
+        }
+    })
+    .await??;
+
+    drop(client_write);
+    drop(control_lines);
+    drop(data_client_write);
+    drop(data_lines);
+    let _ = control_server.await;
+    let _ = data_server.await;
+    Ok(())
+}
+
+/// Mixed-version backwards compatibility: an older desktop that ignores
+/// `river-pilot-transcript-stale` selects a previously complete peer thread
+/// whose owner finished a reply before `PEER_HEAD` arrived, and reads
+/// `transcript_page` immediately while the async `Ping` barrier is still
+/// delayed. Synchronous selection-time deferral ensures the immediate read
+/// still catches up and returns the completed reply without needing the new
+/// event.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_selection_preserves_freshness_for_older_desktop_while_ping_is_delayed()
+-> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let capture = Arc::new(Capture::default());
+    let hub = core_with(hub_root.path(), capture.clone())?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Older Desktop Thread", ws("/work", None, None))?;
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = link(&hub, &remote, session.clone()).await?;
+
+    // Warm the replica so `replica_complete == true`, then switch away.
+    let initial = crate::session::transcript_page(&hub, id.clone(), None).await?;
+    assert!(initial["items"].as_array().is_some_and(Vec::is_empty));
+    assert!(hub.state.store.lock().replica_complete(&id)?);
+    hub.state.view.lock().selected = None;
+
+    // Owner finishes a turn with a final reply; NO `PEER_HEAD` notice has arrived yet.
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(
+            &id,
+            "older-client-reply",
+            "Completed before notice",
+            ItemState::Complete,
+        ),
+    );
+    assert!(hub.state.store.lock().replica_complete(&id)?);
+
+    // Delay the async Focus/Ping barrier, select the thread, and immediately
+    // read `transcript_page` as an older desktop (ignoring `TRANSCRIPT_STALE`).
+    let (ping_tx, ping_rx) = tokio::sync::watch::channel(false);
+    *session.ping_gate.lock() = Some(ping_rx);
+    hub.state.view.lock().selected = Some(id.clone());
+    crate::peers::selection_changed(&hub, Some(&id));
+    assert!(!peer.selection_confirmed(&id));
+
+    let immediate = crate::session::transcript_page(&hub, id.clone(), None).await?;
+    assert!(
+        immediate["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["id"] == "older-client-reply" && item["text"] == "Completed before notice"
+            })
+        }),
+        "immediate transcript_page after selection must return the reply before Ping completes: {immediate}"
+    );
+    assert!(!peer.selection_confirmed(&id));
+
+    let _ = ping_tx.send(true);
+    until("delayed Ping barrier completes cleanly", || {
+        Ok(peer.selection_confirmed(&id))
     })
     .await?;
     Ok(())

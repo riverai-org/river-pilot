@@ -1,4 +1,3 @@
-import RiverPilotSync
 import CryptoKit
 import Foundation
 import Testing

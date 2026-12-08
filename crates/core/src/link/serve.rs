@@ -4557,6 +4557,7 @@ mod forward_tests {
         let win_list = Request::ListWorkspaceFiles {
             cwd: r"C:\Users\ada\repo".into(),
             host: None,
+            known: None,
         };
         calls.set_capabilities(&[crate::session::HOSTS_CAPABILITY.to_owned()]);
         let refused = calls.request(win_list.clone()).await.unwrap_err();

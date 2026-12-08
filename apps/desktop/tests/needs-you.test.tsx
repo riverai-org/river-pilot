@@ -6,7 +6,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { Actions, DaemonCapabilities, Files } from '../src/hooks';
-import { NeedsYou, delegateNeedCounts, threadNeeds } from '../src/NeedsYou';
+import { NeedsYou, openNeeds, threadNeedCounts, threadNeeds } from '../src/NeedsYou';
 import {
   declaredNeedId,
   latestHumanItem,
@@ -334,34 +334,149 @@ it('shows global needs only to delegates, and owned/subtree/via needs elsewhere'
   ).toEqual([needs[0], needs[1], needs[3]]);
 });
 
-it("counts on each host's delegate the open needs that host owns, and on every delegate those no delegate's host owns", () => {
-  const threads = [
-    { ...thread('mac-chief'), delegate: true },
-    { ...thread('eda-chief'), host: 'eda', delegate: true },
-    { ...thread('vm-worker'), host: 'vm' },
-    { ...thread('old-chief'), host: 'old', delegate: true, placement: 'retired' as const },
+it('counts open in-thread items per thread, matching DecisionDock and ApprovalPanel while keeping global Needs you intact', () => {
+  const pendingDecision = (threadId: string, id: string, ownerHost?: string): NeedsHuman => ({
+    ...need('decision', threadId),
+    id: `decision:${threadId}:${id}`,
+    declaredKind: 'decision',
+    ownerHost,
+    question: {
+      id,
+      threadId,
+      kind: 'question',
+      state: 'pending',
+      text: `Decide ${id}?`,
+      request: {
+        id,
+        question: true,
+        blocking: false,
+        questions: [{ id, question: `Decide ${id}?`, options: ['Yes', 'No'] }],
+      },
+    },
+  });
+  const chiefDecisions = Array.from({ length: 16 }, (_, index) =>
+    pendingDecision('eda-chief', `q-${index}`, 'eda'),
+  );
+  const needs: NeedsHuman[] = [
+    ...chiefDecisions,
+    // Non-in-thread items on eda-chief stay in global Needs you, not the per-thread badge.
+    { ...need('pr_approval', 'eda-chief'), id: 'eda-pr', ownerHost: 'eda' },
+    {
+      ...need('decision', 'eda-chief'),
+      id: 'eda-legacy',
+      declaredKind: 'decision',
+      legacy: true,
+      ownerHost: 'eda',
+    },
+    {
+      ...need('decision', 'eda-chief'),
+      id: 'eda-action',
+      declaredKind: 'action',
+      ownerHost: 'eda',
+    },
+    { ...pendingDecision('eda-chief', 'q-dismissed', 'eda'), dismissed: true },
+    {
+      ...pendingDecision('eda-chief', 'q-already-answered', 'eda'),
+      question: {
+        ...pendingDecision('eda-chief', 'q-already-answered', 'eda').question!,
+        state: 'resolved',
+      },
+    },
+    { ...need('pr_blocked', 'eda-chief'), id: 'eda-ci', ownerHost: 'eda' },
+    // Sibling and retired threads on the same host get their own badges, never rolled onto Chief of Staff.
+    {
+      ...need('question', 'eda-sibling'),
+      id: 'item:eda-sibling:sq-1',
+      itemId: 'sq-1',
+      ownerHost: 'eda',
+    },
+    {
+      ...need('approval', 'eda-sibling'),
+      id: 'item:eda-sibling:sa-1',
+      itemId: 'sa-1',
+      ownerHost: 'eda',
+    },
+    pendingDecision('eda-retired', 'rq-1', 'eda'),
+    // Other hosts each keep their own exact counts.
+    pendingDecision('vm-chief', 'vm-q-1', 'vm'),
+    pendingDecision('mac-worker', 'mac-q-1', 'mac'),
   ];
-  const needs = [
-    { ...need('decision'), id: 'mac', ownerHost: 'mac' },
-    { ...need('decision', 'mac-chief'), id: 'mac-thread' },
-    { ...need('decision', 'eda-chief'), id: 'eda-thread' },
-    { ...need('decision'), id: 'eda', ownerHost: 'eda' },
-    { ...need('pr_approval'), id: 'eda-pr', ownerHost: 'eda' },
-    { ...need('decision'), id: 'eda-dismissed', ownerHost: 'eda', dismissed: true },
-    { ...need('pr_blocked'), id: 'eda-ci', ownerHost: 'eda' },
-    { ...need('decision', 'vm-worker'), id: 'vm-thread' },
-    { ...need('decision'), id: 'old', ownerHost: 'old' },
-    { ...need('decision', 'unknown-thread'), id: 'nowhere' },
+  const counts = threadNeedCounts(needs);
+  expect(counts.get('eda-chief')).toBe(16);
+  expect(counts.get('eda-sibling')).toBe(2);
+  expect(counts.get('eda-retired')).toBe(1);
+  expect(counts.get('vm-chief')).toBe(1);
+  expect(counts.get('mac-worker')).toBe(1);
+  // Global Needs you still lists pr_approval, legacy, action, the un-reconciled answered decision,
+  // sibling, retired, and other hosts (all undismissed human needs).
+  expect(openNeeds(needs)).toHaveLength(16 + 3 + 1 + 2 + 1 + 1 + 1);
+
+  // Open control items merge without double-counting, resolved items drop, dismissed cards whose
+  // question item is still pending stay counted (matching DecisionDock), and held answers subtract.
+  const dismissedQuestion = pendingDecision('eda-chief', 'q-dismissed', 'eda').question!;
+  const items: Item[] = [
+    // Duplicate of eda-chief's q-0: must not double-count.
+    chiefDecisions[0].question!,
+    // q-1 resolved in state.items before needsHuman refreshed: drops immediately.
+    { ...chiefDecisions[1].question!, state: 'resolved' },
+    // Dismissed decision whose question item is still pending in state.items: counted like DecisionDock.
+    dismissedQuestion,
+    // Pending question only in state.items (e.g. peer sync before needsHuman arrives): counted.
+    { id: 'item-only-q', threadId: 'vm-chief', kind: 'question', state: 'pending', text: 'Wait?' },
+    // Pending approval only in state.items: counted.
+    { id: 'item-only-a', threadId: 'mac-worker', kind: 'approval', state: 'pending', text: 'Run?' },
   ];
-  const count = delegateNeedCounts(needs, threads, 'mac');
-  // Every delegate also counts vm-thread, old and nowhere: no live delegate's host owns them.
-  expect([undefined, 'mac', 'eda', 'vm'].map(count)).toEqual([
-    { here: 2, all: 5 },
-    { here: 2, all: 5 },
-    { here: 3, all: 6 },
-    { here: 0, all: 3 },
-  ]);
-  expect(delegateNeedCounts([], threads, 'mac')('eda')).toEqual({ here: 0, all: 0 });
+  const held = new Map<string, ReadonlySet<string>>([['eda-chief', new Set(['q-2'])]]);
+  const merged = threadNeedCounts(needs, items, held);
+  expect(merged.get('eda-chief')).toBe(15); // 16 - q-1 (resolved) - q-2 (held) + q-dismissed (still pending in items)
+  expect(merged.get('vm-chief')).toBe(2); // vm-q-1 + item-only-q
+  expect(merged.get('mac-worker')).toBe(2); // mac-q-1 + item-only-a
+  expect(threadNeedCounts([]).size).toBe(0);
+});
+
+it('reveals saved answers restored before hosts load once the host list arrives', async () => {
+  vi.resetModules();
+  const outbox = await import('../src/outbox');
+  const hosts = await import('../src/hosts');
+  const drafts = await import('../src/composerDrafts');
+  expect(drafts.currentComposeHosts()).toBeUndefined();
+  const peerHostId = '11111111-1111-1111-1111-111111111111';
+  // Production startup order: restore saved outbox answers before mounting App or loading hosts.
+  outbox.loadOutbox(
+    [],
+    [
+      {
+        id: 'saved-ans-1',
+        host: peerHostId,
+        threadId: 'eda-chief',
+        question: 'eda-q-0',
+        answers: { 'eda-q-0': { selected: ['Yes'], text: '' } },
+        createdAt: '2026-12-07T00:01:00Z',
+      },
+    ],
+  );
+  let allHeld: ReadonlyMap<string, ReadonlySet<string>> = new Map();
+  let threadHeld: ReadonlySet<string> = new Set();
+  function Probe() {
+    allHeld = outbox.useAllHeldAnswers();
+    threadHeld = outbox.useHeldAnswers('eda-chief');
+    return null;
+  }
+  await act(async () => root.render(<Probe />));
+  // Before hosts are known, saved peer answers stay hidden without poisoning the cache.
+  expect(allHeld.size).toBe(0);
+  expect(threadHeld.size).toBe(0);
+  // Loading hosts without another outbox event immediately invalidates the cache and reveals the answer.
+  await act(async () =>
+    hosts.setHostsForTest({
+      self: { id: '22222222-2222-2222-2222-222222222222', name: 'mac' },
+      hosts: [{ id: peerHostId, name: 'eda', state: 'reconnecting', synced: false }],
+      config: { defaultHost: '', hosts: [] },
+    }),
+  );
+  expect([...(allHeld.get('eda-chief') ?? [])]).toEqual(['eda-q-0']);
+  expect([...threadHeld]).toEqual(['eda-q-0']);
+  expect(outbox.answerSnapshot('eda-chief', 'eda-q-0')?.state).toBe('waiting');
 });
 
 it('keeps blocked and pending PR needs in owning, subtree and via views but not the global delegate view', () => {

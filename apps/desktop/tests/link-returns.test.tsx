@@ -27,6 +27,8 @@ const native = vi.hoisted(() => ({
   drag: undefined as
     | undefined
     | {
+        pinnedWarp?: string;
+        prepare?(): void;
         drop(target: { after: string | null; ahead: string | null; warp: string | null }): unknown;
       },
 }));
@@ -133,7 +135,7 @@ function thread(id: string, patch: Partial<Thread> = {}): Thread {
 }
 
 const details = (id: string): ThreadDetails => ({
-  thread: thread(id),
+  thread: hosted.find((t) => t.id === id) ?? thread(id),
   workspaces: [],
   milestones: [],
   prs: [],
@@ -467,7 +469,9 @@ it('shows a card the app raised before the window listened, and one it raises la
   const later = 'The river-pilot command opens another app';
   const raise = () =>
     act(async () =>
-      native.listeners.get('river-pilot-app-notice')!({ payload: { title: later, text: 'Delete it.' } }),
+      native.listeners.get('river-pilot-app-notice')!({
+        payload: { title: later, text: 'Delete it.' },
+      }),
     );
   await raise();
   await raise();
@@ -516,4 +520,162 @@ it('shows Shortcuts not applied while keybindings.toml has entries that do not a
     }),
   );
   expect(cards()).toHaveLength(0);
+});
+
+it('lets a delegate thread reorder within its warp while keeping its warp pinned', async () => {
+  hostedWarps.push(
+    { id: 'build', name: 'Build', color: 0 },
+    { id: 'staff', name: 'Staff', color: 1 },
+  );
+  hosted.push(
+    thread('janitor', { title: 'Janitor', warp: 'staff', position: 2 }),
+    thread('worker', { title: 'Worker', warp: 'build', position: 3 }),
+    thread('cos', { title: 'Chief of Staff', warp: 'staff', position: 4, delegate: true }),
+  );
+  await start();
+  const row = () => container.querySelector<HTMLElement>('.thread-row[data-thread="cos"]')!;
+  await act(async () => row().querySelector<HTMLElement>('.thread-select')!.click());
+  await act(async () => {
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'ArrowUp',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+  });
+  const moves = () =>
+    native.invoke.mock.calls.filter(
+      ([command, args]) =>
+        command === 'act' && (args?.action as { action: string }).action === 'move_thread',
+    );
+  expect(moves()).toHaveLength(1);
+  expect(moves()[0][1]?.action).toEqual({
+    action: 'move_thread',
+    id: 'cos',
+    position: 2,
+    warp: 'staff',
+  });
+  await act(async () =>
+    row().dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })),
+  );
+  expect(native.drag?.pinnedWarp).toBe('staff');
+  await act(async () => native.drag!.drop({ after: null, ahead: 'janitor', warp: null }));
+  expect(moves()).toHaveLength(2);
+  expect(moves()[1][1]?.action).toEqual({
+    action: 'move_thread',
+    id: 'cos',
+    position: 2,
+    warp: 'staff',
+  });
+  await act(async () =>
+    native.listeners.get('river-pilot-rows')!({
+      payload: {
+        entries: [
+          rowEntry(
+            thread('cos', { title: 'Chief of Staff', warp: 'staff', position: 2, delegate: true }),
+            2,
+          ),
+          rowEntry(thread('janitor', { title: 'Janitor', warp: 'staff', position: 4 }), 2),
+        ],
+        through: 2,
+      },
+    }),
+  );
+  await act(async () => {
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'ArrowUp',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+  });
+  expect(moves()).toHaveLength(2);
+});
+
+it('preserves warp without group pinning on backlogged delegates and never drags a pinned split partner across warps', async () => {
+  vi.useFakeTimers();
+  hostedWarps.push(
+    { id: 'build', name: 'Build', color: 0 },
+    { id: 'staff', name: 'Staff', color: 1 },
+  );
+  hosted.push(
+    thread('worker', { title: 'Worker', warp: 'build', position: 2 }),
+    thread('cos', { title: 'Chief of Staff', warp: 'staff', position: 3, delegate: true }),
+    thread('parked', { title: 'Parked', placement: 'backlog', warp: null, position: 0 }),
+    thread('legacy', {
+      title: 'Legacy CoS',
+      placement: 'backlog',
+      warp: 'staff',
+      position: 1,
+      delegate: true,
+    }),
+  );
+  await start();
+  const workerRow = () =>
+    container.querySelector<HTMLElement>('.thread-row[data-thread="worker"]')!;
+  await act(async () => workerRow().querySelector<HTMLElement>('.thread-select')!.click());
+  await act(async () => {
+    container
+      .querySelector<HTMLElement>('.thread-row[data-thread="cos"]')!
+      .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 }));
+  });
+  const splitItem = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find(
+    (item) => item.textContent?.includes('Open side by side'),
+  )!;
+  await act(async () => splitItem.click());
+  const leftPill = container.querySelector<HTMLElement>('.split-pill[data-pill-thread="worker"]')!;
+  await act(async () =>
+    leftPill.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })),
+  );
+  await act(async () => {
+    native.drag!.prepare?.();
+    await native.drag!.drop({ after: null, ahead: 'selected', warp: 'build' });
+  });
+  await act(async () => {
+    vi.advanceTimersByTime(500);
+  });
+  const moves = () =>
+    native.invoke.mock.calls.filter(
+      ([command, args]) =>
+        command === 'act' && (args?.action as { action: string }).action === 'move_thread',
+    );
+  expect(moves().map(([, args]) => (args?.action as { id: string }).id)).toEqual(['worker']);
+  const backlogToggle = [...container.querySelectorAll<HTMLButtonElement>('button')].find((btn) =>
+    btn.textContent?.includes('Backlog'),
+  )!;
+  await act(async () => backlogToggle.click());
+  const legacyRow = container.querySelector<HTMLElement>('.thread-row[data-thread="legacy"]')!;
+  await act(async () => legacyRow.querySelector<HTMLElement>('.thread-select')!.click());
+  await act(async () => {
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'ArrowUp',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+      }),
+    );
+  });
+  expect(moves()).toHaveLength(2);
+  expect(moves()[1][1]?.action).toEqual({
+    action: 'move_thread',
+    id: 'legacy',
+    position: 0,
+    warp: 'staff',
+  });
+  await act(async () =>
+    legacyRow.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })),
+  );
+  expect(native.drag?.pinnedWarp).toBeUndefined();
+  await act(async () => native.drag!.drop({ after: 'parked', ahead: null, warp: null }));
+  expect(moves()).toHaveLength(3);
+  expect(moves()[2][1]?.action).toMatchObject({
+    action: 'move_thread',
+    id: 'legacy',
+    warp: 'staff',
+  });
 });

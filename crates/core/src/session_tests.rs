@@ -160,6 +160,63 @@ async fn a_window_opens_an_image_through_the_session_and_only_an_image() -> Resu
     Ok(())
 }
 
+#[tokio::test]
+async fn a_caller_holding_an_image_or_listing_is_not_sent_it_again() -> Result<()> {
+    let (root, core) = core()?;
+    let cwd = root.path().join("repo");
+    fs_err::create_dir(&cwd)?;
+    fs_err::write(cwd.join("chart.png"), b"\x89PNG\r\n\x1a\nfirst")?;
+    let cwd = cwd.to_string_lossy().into_owned();
+    let image = |known: Option<&str>| {
+        handle(
+            &core,
+            Actor::User,
+            Request::ReadImage {
+                path: "chart.png".into(),
+                cwd: cwd.clone(),
+                host: None,
+                known: known.map(str::to_owned),
+            },
+        )
+    };
+    let list = |known: Option<&str>| {
+        handle(
+            &core,
+            Actor::User,
+            Request::ListWorkspaceFiles {
+                cwd: cwd.clone(),
+                host: None,
+                known: known.map(str::to_owned),
+            },
+        )
+    };
+
+    let first = image(None).await?;
+    let etag = first["etag"].as_str().context("an etag")?.to_owned();
+    assert!(first["url"].as_str().is_some(), "{first}");
+    let again = image(Some(&etag)).await?;
+    assert_eq!(again["unchanged"], true, "{again}");
+    assert!(again.get("url").is_none(), "{again}");
+    fs_err::write(
+        root.path().join("repo/chart.png"),
+        b"\x89PNG\r\n\x1a\nsecond",
+    )?;
+    let changed = image(Some(&etag)).await?;
+    assert!(changed["url"].as_str().is_some(), "{changed}");
+    assert_ne!(changed["etag"], etag, "{changed}");
+
+    assert_eq!(list(None).await?, json!(["chart.png"]));
+    let listed = list(Some("")).await?;
+    assert_eq!(listed["paths"], json!(["chart.png"]), "{listed}");
+    let etag = listed["etag"].as_str().context("an etag")?.to_owned();
+    let again = list(Some(&etag)).await?;
+    assert_eq!(again, json!({"etag": etag, "unchanged": true}));
+    fs_err::write(root.path().join("repo/notes.md"), "new")?;
+    let grown = list(Some(&etag)).await?;
+    assert_eq!(grown["paths"], json!(["chart.png", "notes.md"]), "{grown}");
+    Ok(())
+}
+
 /// Focus is a window's to report. A linked daemon tells it on its link's
 /// own line, so a focus call from one is refused and changes nothing:
 /// neither the focus this daemon holds alerts by nor the window's own,
@@ -4082,6 +4139,7 @@ async fn peer_document_rpcs_are_confined_to_owned_thread_workspaces() -> Result<
         &core,
         peer.clone(),
         Request::ListWorkspaceFiles {
+            known: None,
             cwd: ws_cwd.clone(),
             host: None,
         },
@@ -4122,6 +4180,7 @@ async fn peer_document_rpcs_are_confined_to_owned_thread_workspaces() -> Result<
         &core,
         peer.clone(),
         Request::ReadImage {
+            known: None,
             path: "dot.png".into(),
             cwd: ws_cwd.clone(),
             host: None,
@@ -4332,6 +4391,7 @@ async fn peer_document_rpcs_are_confined_to_owned_thread_workspaces() -> Result<
                 host: None,
             },
             Request::ReadImage {
+                known: None,
                 path: target_path.clone(),
                 cwd: target_cwd.clone(),
                 host: None,
@@ -4386,6 +4446,7 @@ async fn peer_document_rpcs_are_confined_to_owned_thread_workspaces() -> Result<
             &core,
             peer.clone(),
             Request::ListWorkspaceFiles {
+                known: None,
                 cwd: bad_dir.clone(),
                 host: None,
             },
@@ -4743,6 +4804,7 @@ async fn non_user_actors_cannot_transitively_forward_requests_to_a_third_host() 
                 params: json!({"threadId": thread_id}),
             },
             Request::ListWorkspaceFiles {
+                known: None,
                 cwd: "/srv/peer-b".into(),
                 host: Some("peer-b".into()),
             },
@@ -4768,6 +4830,7 @@ async fn non_user_actors_cannot_transitively_forward_requests_to_a_third_host() 
                 host: Some("peer-b".into()),
             },
             Request::ReadImage {
+                known: None,
                 path: "/etc/passwd".into(),
                 cwd: "/srv/peer-b".into(),
                 host: Some("peer-b".into()),
@@ -5415,6 +5478,7 @@ async fn peer_and_shared_client_read_image_allows_captures_attachments_and_manag
                     &core,
                     peer.clone(),
                     Request::ReadImage {
+                        known: None,
                         path: path.clone(),
                         cwd: cwd.clone(),
                         host: None,
@@ -5433,6 +5497,7 @@ async fn peer_and_shared_client_read_image_allows_captures_attachments_and_manag
                     &core,
                     Actor::User,
                     Request::ReadImage {
+                        known: None,
                         path: path.clone(),
                         cwd: cwd.clone(),
                         host: None,
@@ -5456,6 +5521,7 @@ async fn peer_and_shared_client_read_image_allows_captures_attachments_and_manag
                     &core,
                     Actor::User,
                     Request::ReadImage {
+                        known: None,
                         path: path.clone(),
                         cwd,
                         host: None,
@@ -5515,6 +5581,7 @@ async fn peer_and_shared_client_read_image_allows_captures_attachments_and_manag
                 &hub,
                 Actor::User,
                 Request::ReadImage {
+                    known: None,
                     path: path.display().to_string(),
                     cwd: String::new(),
                     host: Some(remote_host.clone()),
@@ -5623,6 +5690,7 @@ async fn peer_and_shared_client_read_image_allows_captures_attachments_and_manag
             &core,
             peer.clone(),
             Request::ReadImage {
+                known: None,
                 path: target.clone(),
                 cwd: ws_cwd.clone(),
                 host: None,
@@ -5639,6 +5707,7 @@ async fn peer_and_shared_client_read_image_allows_captures_attachments_and_manag
             &core,
             Actor::User,
             Request::ReadImage {
+                known: None,
                 path: target.clone(),
                 cwd: ws_cwd.clone(),
                 host: None,
@@ -5672,6 +5741,7 @@ async fn peer_and_shared_client_read_image_allows_captures_attachments_and_manag
             &core,
             peer.clone(),
             Request::ReadImage {
+                known: None,
                 path: non_image.display().to_string(),
                 cwd: String::new(),
                 host: None,
@@ -6079,6 +6149,7 @@ async fn peer_image_confinement_preserves_verified_tmpdir_identity_across_root_s
             &core,
             peer.clone(),
             Request::ReadImage {
+                known: None,
                 path: target.display().to_string(),
                 cwd: String::new(),
                 host: None,

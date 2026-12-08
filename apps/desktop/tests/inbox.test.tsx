@@ -425,4 +425,50 @@ it('shows a decision with the context, recommendation, and priority its thread g
   await click(row('brief'));
   expect(detail()?.querySelector('.need-brief strong')?.textContent).toBe('9090');
   expect(detail()?.querySelector('.need-recommendation')?.textContent).toContain('9090');
+  expect(
+    [...detail()!.querySelectorAll('.question-option')].map((option) =>
+      option.hasAttribute('data-recommended'),
+    ),
+  ).toEqual([false, true]);
+});
+
+it('tags all recommended options on a multiple=true decision card in Needs you', async () => {
+  const marker = '\uE200cite\uE202turn310217search6\uE201';
+  const options = ['Note A', 'Note B', 'Note C'];
+  await render([
+    need('multi', 'decision', {
+      title: 'File owner notes?',
+      context: 'File all three owner notes.',
+      recommendation: `Note A ${marker}`,
+      recommendations: options.map((option) => `${option} ${marker}`),
+      question: {
+        id: 'multi-item',
+        threadId: 'owner',
+        kind: 'question',
+        state: 'pending',
+        text: 'File owner notes?',
+        request: {
+          id: 'multi-item',
+          question: true,
+          blocking: false,
+          questions: [{ id: 'multi-item', question: 'File owner notes?', options, multiple: true }],
+        },
+      },
+    }),
+  ]);
+  await click(container.querySelector('[data-inbox-row="multi"]'));
+  expect(detail()?.querySelector('.need-recommendation')?.textContent).toBe(
+    'Recommended: Note A, Note B, Note C',
+  );
+  expect(container.textContent).not.toContain('\uE200');
+  const buttons = [...detail()!.querySelectorAll('.question-option')];
+  expect(buttons).toHaveLength(3);
+  expect(buttons.map((button) => button.hasAttribute('data-recommended'))).toEqual([
+    true,
+    true,
+    true,
+  ]);
+  expect(
+    buttons.map((button) => button.querySelector('.question-option-recommended')?.textContent),
+  ).toEqual(['Recommended', 'Recommended', 'Recommended']);
 });

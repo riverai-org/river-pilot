@@ -4916,6 +4916,7 @@ fn proposal_need(thread: &str, note: &Note) -> crate::needs_human::DeclaredNeed 
         multiple: false,
         context: None,
         recommendation: None,
+        recommendations: Vec::new(),
         priority: None,
     }
 }

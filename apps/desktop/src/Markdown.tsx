@@ -317,8 +317,17 @@ function MarkdownLink({ href, children, node }: ComponentProps<'a'> & ExtraProps
   const visible = textContent(node).trim();
   const classified = classifyLink(href);
 
-  if (classified.kind === 'thread')
-    return <ThreadReference id={classified.id} label={textContent(node)} chatLink={chat} />;
+  if (classified.kind === 'thread') {
+    const bare = node?.properties.dataBareThreadUri !== undefined;
+    return (
+      <ThreadReference
+        id={classified.id}
+        label={bare ? '' : textContent(node)}
+        fallback={bare ? children : undefined}
+        chatLink={chat}
+      />
+    );
+  }
   if (classified.kind === 'plan')
     return (
       <InsideLink.Provider value={true}>

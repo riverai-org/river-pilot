@@ -77,6 +77,7 @@ struct RootView: View {
     private func root(_ tab: AppTab) -> some View {
         switch tab {
         case .threads: ThreadListView(model: model)
+        case .docs: DocsView(model: model)
         case .pullRequests: PullRequestsView(model: model)
         case .search: SearchView(model: model)
         }
@@ -86,6 +87,9 @@ struct RootView: View {
     private func destination(_ route: Route) -> some View {
         switch route {
         case .thread(let key): ThreadView(model: model, key: key)
+        case .docs(let hostId): DocsView(model: model, hostId: hostId)
+        case .plan(let hostId, let id): PlanDetailView(model: model, hostId: hostId, planId: id)
+        case .brief(let hostId, let id): BriefDetailView(model: model, hostId: hostId, briefId: id)
         }
     }
 }
@@ -107,7 +111,7 @@ struct TabDock: View {
                         Image(systemName: tab.symbol(selected: selected))
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.55))
-                            .frame(width: 64, height: 44)
+                            .frame(width: 52, height: 44)
                             .background {
                                 if selected { Capsule().fill(Color.primary.opacity(0.1)) }
                             }

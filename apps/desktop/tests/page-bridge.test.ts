@@ -1,13 +1,17 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  briefIdFromPagePath,
+  briefPagePath,
   canonicalPagePath,
   clearPageGrants,
   createPageGrantStore,
   decidePage,
+  formatExplainReply,
   GESTURE_GRANT_MS,
   GESTURE_REPORT_WAIT_MS,
   GestureGate,
+  isBriefPagePath,
   lapsePageReplies,
   MAX_PAGE_REPLIES_PER_MINUTE,
   MAX_PAGE_REPLY_DATA_BYTES,
@@ -217,6 +221,150 @@ describe('canonicalPagePath', () => {
     expect(canonicalPagePath('\\\\?\\unc\\server\\share\\dir\\..\\quiz.html')).toBe(
       '\\\\?\\UNC\\server\\share\\quiz.html',
     );
+  });
+
+  it('preserves synthetic brief:<id> identities distinct from POSIX, Windows, and remote workspace paths', () => {
+    const id = 'dd8d365c-02f1-40bb-a3d6-a05ca557546c';
+    const briefPath = briefPagePath(id);
+    expect(briefPath).toBe(`brief:${id}`);
+    expect(isBriefPagePath(briefPath)).toBe(true);
+    expect(canonicalPagePath(briefPath)).toBe(briefPath);
+
+    // Path-separator characters in an ID are percent-encoded so they cannot traverse or collide.
+    const tricky = briefPagePath('../etc/passwd');
+    expect(isBriefPagePath(tricky)).toBe(true);
+    expect(canonicalPagePath(tricky)).toBe(tricky);
+    expect(tricky).not.toContain('/');
+
+    // Workspace files (even one literally named `brief:<id>` or on a remote host named `brief`)
+    // never normalize to or match a synthetic brief identity.
+    const localFile = canonicalPagePath(previewDocumentPath(briefPath, '/ws'));
+    expect(localFile).toBe(`/ws/${briefPath}`);
+    expect(isBriefPagePath(localFile)).toBe(false);
+    expect(localFile).not.toBe(briefPath);
+
+    const remoteHostBrief = canonicalPagePath('brief:/ws/report.html');
+    expect(remoteHostBrief).toBe('brief:/ws/report.html');
+    expect(isBriefPagePath(remoteHostBrief)).toBe(false);
+    expect(remoteHostBrief).not.toBe(briefPath);
+
+    expect(briefPagePath('   ')).toBe('');
+    expect(isBriefPagePath('brief:')).toBe(false);
+    expect(briefIdFromPagePath(briefPath)).toBe(id);
+    expect(briefIdFromPagePath(tricky)).toBe('../etc/passwd');
+    expect(briefIdFromPagePath(localFile)).toBeUndefined();
+    expect(briefIdFromPagePath(remoteHostBrief)).toBeUndefined();
+  });
+});
+
+describe('parsePageMessage brief actions (send/ignore/explain) and formatExplainReply', () => {
+  it('validates optional action on river-pilot.reply and river-pilot.explain payloads', () => {
+    expect(
+      parsePageMessage({
+        type: 'river-pilot.reply',
+        action: 'ignore',
+        text: 'Ignored: Which schedule?',
+        data: { action: 'ignore', skipped: true },
+      }),
+    ).toEqual({
+      type: 'river-pilot.reply',
+      action: 'ignore',
+      text: 'Ignored: Which schedule?',
+      data: { action: 'ignore', skipped: true },
+    });
+
+    expect(
+      parsePageMessage({
+        type: 'river-pilot.reply',
+        action: 'send',
+        text: 'Approve Option A',
+        nonce: 'rp:card-1:1',
+      }),
+    ).toEqual({
+      type: 'river-pilot.reply',
+      action: 'send',
+      text: 'Approve Option A',
+      nonce: 'rp:card-1:1',
+    });
+
+    expect(
+      parsePageMessage({
+        type: 'river-pilot.reply',
+        text: 'Bad nonce',
+        nonce: 'n'.repeat(65),
+      }),
+    ).toBeNull();
+
+    expect(
+      parsePageMessage({
+        type: 'river-pilot.reply',
+        action: 'invalid',
+        text: 'Nope',
+      }),
+    ).toBeNull();
+
+    expect(
+      parsePageMessage({
+        type: 'river-pilot.explain',
+        questions: ['  Which schedule?  ', 'Which checks?'],
+        text: 'Need rollout tradeoffs',
+        nonce: 'rp:card-1:2',
+      }),
+    ).toEqual({
+      type: 'river-pilot.explain',
+      questions: ['Which schedule?', 'Which checks?'],
+      text: 'Need rollout tradeoffs',
+      nonce: 'rp:card-1:2',
+    });
+
+    expect(parsePageMessage({ type: 'river-pilot.explain', questions: [] })).toBeNull();
+    expect(parsePageMessage({ type: 'river-pilot.explain', questions: ['   '] })).toBeNull();
+    expect(
+      parsePageMessage({ type: 'river-pilot.explain', questions: ['q'], extra: 1 }),
+    ).toBeNull();
+    expect(
+      parsePageMessage({
+        type: 'river-pilot.explain',
+        questions: ['x'.repeat(501)],
+      }),
+    ).toBeNull();
+    expect(
+      parsePageMessage({
+        type: 'river-pilot.explain',
+        questions: Array.from({ length: 25 }, (_, i) => `Q${i}`),
+      }),
+    ).toBeNull();
+  });
+
+  it('formats single and multi-question explain replies within PageReply limits', () => {
+    const single = formatExplainReply('Rollout Brief', ['Which schedule?']);
+    expect(single.text).toContain('this question');
+    expect(single.text).toContain('Rollout Brief');
+    expect(single.text).toContain('> Which schedule?');
+    expect(single.data).toEqual({ action: 'explain', questions: ['Which schedule?'] });
+
+    const multi = formatExplainReply(
+      'Rollout Brief',
+      Array.from({ length: 12 }, (_, i) => `Q${i + 1}: ${'x'.repeat(250)}`),
+    );
+    expect(multi.text).toContain('these questions');
+    expect([...multi.text].length).toBeLessThanOrEqual(MAX_PAGE_REPLY_TEXT_CHARS);
+    expect(JSON.stringify(multi.data).length).toBeLessThanOrEqual(MAX_PAGE_REPLY_DATA_BYTES);
+
+    // 17 ASCII prompts of 475 chars plus card metadata must still fit within 8 KiB.
+    const boundary = formatExplainReply(
+      'Rollout Brief',
+      Array.from({ length: 17 }, (_, i) => `Q${String(i + 1).padStart(2, '0')}:${'x'.repeat(471)}`),
+      undefined,
+      { cardId: 'long-brief-decision-card-id', cardFp: '0123456789abcdef' },
+    );
+    expect(new TextEncoder().encode(JSON.stringify(boundary.data)).length).toBeLessThanOrEqual(
+      MAX_PAGE_REPLY_DATA_BYTES,
+    );
+    expect(boundary.data.cardId).toBe('long-brief-decision-card-id');
+    expect(boundary.data.cardFp).toBe('0123456789abcdef');
+    expect(boundary.data.questions.length).toBeGreaterThan(0);
+    expect(boundary.data.questions.length).toBeLessThan(17);
   });
 });
 

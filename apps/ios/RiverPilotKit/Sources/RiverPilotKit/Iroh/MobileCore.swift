@@ -1,4 +1,4 @@
-import RiverPilotSync
+@_exported import RiverPilotSync
 import Foundation
 
 // `river-pilot-mobile-ffi`'s phone client, as the generated binding offers it,

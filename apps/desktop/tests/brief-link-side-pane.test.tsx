@@ -729,4 +729,40 @@ describe('clicking brief:<id> links opens in the side workspace pane without jum
     expect(frontTab()).toBe(`tab-plan:${WORKER_BRIEF}`);
     expect(selected()).toBe('home');
   });
+
+  it('auto-links bare brief:<id> in an Inbox Needs-you card context and opens it in the side pane without jumping threads', async () => {
+    const bareNeed: NeedsHuman = {
+      ...INBOX_NEED,
+      id: 'need-bare-brief',
+      context: `Details: brief:${WORKER_BRIEF}.`,
+    };
+    await startApp({
+      selectedThread: 'home',
+      rightPane: 'hidden',
+      destination: 'inbox',
+      needsHuman: [bareNeed],
+    });
+    await vi.waitFor(() =>
+      expect(
+        container.querySelector(
+          `.need-brief [data-link-kind="brief"][data-link-id="${WORKER_BRIEF}"]`,
+        ),
+      ).not.toBeNull(),
+    );
+
+    const briefChip = container.querySelector<HTMLButtonElement>(
+      `.need-brief [data-link-kind="brief"][data-link-id="${WORKER_BRIEF}"]`,
+    )!;
+    expect(briefChip.nextSibling?.textContent).toBe('.');
+
+    await act(async () => briefChip.click());
+    await vi.waitFor(() => expect(frontTab()).toBe(`tab-plan:${WORKER_BRIEF}`));
+    expect(selected()).toBe('home');
+    expect(rightPaneState()).toBe('shown');
+    await vi.waitFor(() =>
+      expect(container.querySelector('.workspace-panel:not([hidden])')?.textContent).toContain(
+        'UNIQUE_WORKER_BRIEF_BODY',
+      ),
+    );
+  });
 });

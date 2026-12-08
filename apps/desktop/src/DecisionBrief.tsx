@@ -1,5 +1,5 @@
 import { useContext, type ComponentProps } from 'react';
-import { OpenThread, ThreadTitles } from './hooks';
+import { OpenThread, ThreadTitles, recommendedOptions } from './hooks';
 import { Markdown } from './Markdown';
 import type { NeedsHuman } from './types';
 
@@ -23,6 +23,7 @@ export function DecisionBrief({
   const about = need.url.startsWith('thread:') ? need.url.slice('thread:'.length) : undefined;
   const aboutTitle = about && about !== need.threadId ? titles[about] : undefined;
   const options = need.question?.request?.questions?.some((each) => each.options?.length);
+  const recommended = recommendedOptions(need);
   return (
     <div className="decision-brief">
       <div className="decision-head">
@@ -43,9 +44,9 @@ export function DecisionBrief({
           <Markdown text={need.context} cwd={cwd} {...references} openDocument={openDocument} />
         </div>
       )}
-      {need.recommendation && !options && (
+      {!!recommended.length && !options && (
         <p className="decision-recommendation">
-          <strong>Recommended:</strong> {need.recommendation}
+          <strong>Recommended:</strong> {recommended.join(', ')}
         </p>
       )}
     </div>

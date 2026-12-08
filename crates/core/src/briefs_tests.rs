@@ -818,6 +818,235 @@ fn html_briefs_persist_html_alongside_markdown_fallback_for_older_readers_and_ro
         fallback.contains("[Bench Thread](thread:11111111-1111-1111-1111-111111111111)"),
         "{fallback}"
     );
+
+    // Declarative inline `<section data-rp-questions>` JSON is also extracted
+    // into persisted Markdown `text` for Windows, mobile, and legacy readers.
+    let q_html = r##"<!DOCTYPE html>
+<html><body>
+  <h1>Release Decision</h1>
+  <section data-rp-questions>
+    <script type="application/json">
+    {
+      "id": "rel-1",
+      "questions": [
+        {
+          "id": "mode",
+          "question": "Which rollout mode?",
+          "options": ["Canary first", "Full rollout"]
+        }
+      ]
+    }
+    </script>
+  </section>
+</body></html>"##;
+    let q_brief = store.create_brief(
+        &owner,
+        json!({
+            "title": "Release Decision",
+            "summary": "Pick rollout mode",
+            "text": q_html,
+        }),
+    )?;
+    let q_fallback = q_brief["text"].as_str().unwrap();
+    assert!(
+        q_fallback.contains("**Which rollout mode?**"),
+        "{q_fallback}"
+    );
+    assert!(q_fallback.contains("- Canary first"), "{q_fallback}");
+    assert!(q_fallback.contains("- Full rollout"), "{q_fallback}");
+
+    // When static fallback HTML is also present alongside the JSON inside
+    // `<section data-rp-questions>` (for older scriptless HTML renderers and
+    // older daemons), do not duplicate the questions in Markdown.
+    let q_with_fallback = r##"<!DOCTYPE html>
+<html><body>
+  <section data-rp-questions>
+    <p><strong>Which rollout mode?</strong></p>
+    <ul><li>Canary first</li><li>Full rollout</li></ul>
+    <script type="application/json">
+    {"id":"rel-2","questions":[{"id":"mode","question":"Which rollout mode?","options":["Canary first","Full rollout"]}]}
+    </script>
+  </section>
+</body></html>"##;
+    let q_brief2 = store.create_brief(
+        &owner,
+        json!({
+            "title": "Release Decision 2",
+            "summary": "Pick rollout mode",
+            "text": q_with_fallback,
+        }),
+    )?;
+    let q_fallback2 = q_brief2["text"].as_str().unwrap();
+    assert_eq!(
+        q_fallback2.matches("Which rollout mode?").count(),
+        1,
+        "{q_fallback2}"
+    );
+    assert_eq!(
+        q_fallback2.matches("Canary first").count(),
+        1,
+        "{q_fallback2}"
+    );
+
+    // When a container has only a heading or partial static fallback text,
+    // keep the static text and append only the missing JSON questions.
+    let q_partial = r##"<!DOCTYPE html>
+<html><body>
+  <section data-rp-questions>
+    <h3>Decisions</h3>
+    <p><strong>First question?</strong></p>
+    <ul><li>Yes</li><li>No</li></ul>
+    <script type="application/json">
+    {"id":"rel-3","questions":[
+      {"id":"q1","question":"First question?","options":["Yes","No"]},
+      {"id":"q2","question":"Second missing question?","options":["Alpha","Beta"]}
+    ]}
+    </script>
+  </section>
+</body></html>"##;
+    let q_brief3 = store.create_brief(
+        &owner,
+        json!({
+            "title": "Release Decision 3",
+            "summary": "Partial fallback",
+            "text": q_partial,
+        }),
+    )?;
+    let q_fallback3 = q_brief3["text"].as_str().unwrap();
+    assert!(q_fallback3.contains("### Decisions"), "{q_fallback3}");
+    assert_eq!(
+        q_fallback3.matches("First question?").count(),
+        1,
+        "{q_fallback3}"
+    );
+    assert!(
+        q_fallback3.contains("**Second missing question?**"),
+        "{q_fallback3}"
+    );
+    assert!(q_fallback3.contains("- Alpha"), "{q_fallback3}");
+
+    // Shrinking `out` via `ensure_blank_line` inside a `<code>` block must never panic.
+    let q_code_wrap = r##"<!DOCTYPE html><html><body><code>    <section data-rp-questions><script type="application/json">[{"id":"q1","question":"Inside code?","options":["Ok"]}]</script></section></code></body></html>"##;
+    let q_code_md = crate::briefs::brief_html_to_markdown(q_code_wrap, "Code", "Wrap");
+    assert!(q_code_md.contains("**Inside code?**"), "{q_code_md}");
+
+    // Static prompt without static options still preserves JSON options even when an option
+    // label ("No") is a substring of the prompt ("Not ready?").
+    let q_prompt_only = r##"<!DOCTYPE html><html><body><section data-rp-questions><p>Not ready?</p><script type="application/json">{"questions":[{"id":"r","question":"Not ready?","options":["No","Yes"]}]}</script></section></body></html>"##;
+    let q_prompt_md = crate::briefs::brief_html_to_markdown(q_prompt_only, "Ready", "Pick");
+    assert_eq!(
+        q_prompt_md.matches("Not ready?").count(),
+        1,
+        "{q_prompt_md}"
+    );
+    assert!(q_prompt_md.contains("- No"), "{q_prompt_md}");
+    assert!(q_prompt_md.contains("- Yes"), "{q_prompt_md}");
+
+    // Partial multi-question static fallback with shared option labels ("Yes"/"No"):
+    // 1) Two static headings + only Q2's static options: Q1 must NOT have its options
+    //    suppressed by Q2's labels, and must emit a complete labeled block (`**Ship it?**`
+    //    + options) rather than appending bare bullets under Q2.
+    let q_shared_q1_missing = r##"<!DOCTYPE html><html><body>
+  <section data-rp-questions>
+    <p><strong>Ship it?</strong></p>
+    <p><strong>Freeze deps?</strong></p>
+    <ul><li>Yes</li><li>No</li></ul>
+    <script type="application/json">
+    {"id":"shared-1","questions":[
+      {"id":"q1","question":"Ship it?","options":["Yes","No"]},
+      {"id":"q2","question":"Freeze deps?","options":["Yes","No"]}
+    ]}
+    </script>
+  </section>
+</body></html>"##;
+    let q_shared_q1_md =
+        crate::briefs::brief_html_to_markdown(q_shared_q1_missing, "Shared", "Q1 missing");
+    assert_eq!(
+        q_shared_q1_md.matches("- Yes").count(),
+        2,
+        "{q_shared_q1_md}"
+    );
+    assert_eq!(
+        q_shared_q1_md.matches("- No").count(),
+        2,
+        "{q_shared_q1_md}"
+    );
+    let q2_idx = q_shared_q1_md
+        .find("Freeze deps?")
+        .expect("Q2 heading missing from fallback");
+    let appended_q1 = q_shared_q1_md[q2_idx..].find("**Ship it?**");
+    assert!(
+        appended_q1.is_some(),
+        "Q1's appended options must be preceded by its own heading after Q2: {q_shared_q1_md}"
+    );
+    let after_appended_q1 = &q_shared_q1_md[q2_idx + appended_q1.unwrap()..];
+    assert!(
+        after_appended_q1.contains("- Yes") && after_appended_q1.contains("- No"),
+        "appended Q1 block must carry its options: {q_shared_q1_md}"
+    );
+
+    // 2) Q1 static heading + options, Q2 static heading only, shared option labels:
+    //    Q2's options must not be suppressed by Q1's static `<li>` items.
+    let q_shared_q2_missing = r##"<!DOCTYPE html><html><body>
+  <section data-rp-questions>
+    <p><strong>Ship it?</strong></p>
+    <ul><li>Yes</li><li>No</li></ul>
+    <p><strong>Freeze deps?</strong></p>
+    <script type="application/json">
+    {"id":"shared-2","questions":[
+      {"id":"q1","question":"Ship it?","options":["Yes","No"]},
+      {"id":"q2","question":"Freeze deps?","options":["Yes","No"]}
+    ]}
+    </script>
+  </section>
+</body></html>"##;
+    let q_shared_q2_md =
+        crate::briefs::brief_html_to_markdown(q_shared_q2_missing, "Shared", "Q2 missing");
+    assert_eq!(
+        q_shared_q2_md.matches("Ship it?").count(),
+        1,
+        "{q_shared_q2_md}"
+    );
+    assert_eq!(
+        q_shared_q2_md.matches("Freeze deps?").count(),
+        1,
+        "{q_shared_q2_md}"
+    );
+    let after_q2 = &q_shared_q2_md[q_shared_q2_md.find("Freeze deps?").unwrap()..];
+    assert!(
+        after_q2.contains("- Yes") && after_q2.contains("- No"),
+        "Q2 must keep its own options despite Q1 sharing labels: {q_shared_q2_md}"
+    );
+
+    // 3) Q1 has partial static options before Q2: emit a complete labeled block for Q1
+    //    so its missing option never lands under Q2.
+    let q_partial_before_q2 = r##"<!DOCTYPE html><html><body>
+  <section data-rp-questions>
+    <p><strong>Rollout mode?</strong></p>
+    <ul><li>Canary</li></ul>
+    <p><strong>Freeze deps?</strong></p>
+    <ul><li>Yes</li><li>No</li></ul>
+    <script type="application/json">
+    {"id":"shared-3","questions":[
+      {"id":"q1","question":"Rollout mode?","options":["Canary","Full rollout"]},
+      {"id":"q2","question":"Freeze deps?","options":["Yes","No"]}
+    ]}
+    </script>
+  </section>
+</body></html>"##;
+    let q_partial_before_q2_md =
+        crate::briefs::brief_html_to_markdown(q_partial_before_q2, "Shared", "Partial Q1");
+    let q2_pos = q_partial_before_q2_md
+        .find("Freeze deps?")
+        .expect("Q2 heading missing from fallback");
+    let labeled_q1 = q_partial_before_q2_md[q2_pos..]
+        .find("**Rollout mode?**")
+        .expect("partial Q1 before Q2 must emit a labeled block");
+    let labeled_q1_tail = &q_partial_before_q2_md[q2_pos + labeled_q1..];
+    assert!(
+        labeled_q1_tail.contains("- Canary") && labeled_q1_tail.contains("- Full rollout"),
+        "{q_partial_before_q2_md}"
+    );
     assert!(
         fallback.contains("[Prior Brief](brief:22222222-2222-2222-2222-222222222222)"),
         "{fallback}"

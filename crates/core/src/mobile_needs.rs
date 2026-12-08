@@ -48,6 +48,12 @@ fn row(need: &NeedsHuman) -> Value {
         "retired": need.retired,
         "memory": need.memory.is_some(),
     });
+    let source = if need.recommendations.is_empty() {
+        need.recommendation.as_slice()
+    } else {
+        need.recommendations.as_slice()
+    };
+    let recommendations: Vec<String> = source.iter().map(|text| clip(text, LINE_LIMIT)).collect();
     let optional = [
         ("declaredKind", json!(need.declared_kind)),
         ("itemId", json!(need.item_id)),
@@ -63,6 +69,14 @@ fn row(need: &NeedsHuman) -> Value {
         (
             "recommendation",
             json!(clipped(&need.recommendation, LINE_LIMIT)),
+        ),
+        (
+            "recommendations",
+            if recommendations.is_empty() {
+                Value::Null
+            } else {
+                json!(recommendations)
+            },
         ),
         ("priority", json!(need.priority)),
         ("body", json!(clipped(&need.body, BODY_LIMIT))),

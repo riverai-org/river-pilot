@@ -274,7 +274,7 @@ it('completes a workspace file after @ and inserts its path as inline code', asy
   // The list and the search both answer after the keystroke.
   await act(async () => {});
   await act(async () => {});
-  expect(invoke).toHaveBeenCalledWith('list_workspace_files', { cwd: '/tmp/tides' });
+  expect(invoke).toHaveBeenCalledWith('list_workspace_files', { cwd: '/tmp/tides', known: '' });
   const options = [...container.querySelectorAll('[role="listbox"] [role="option"]')];
   expect(options.map((option) => option.textContent)).toEqual([
     'src/format.js',

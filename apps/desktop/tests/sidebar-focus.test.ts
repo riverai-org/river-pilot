@@ -154,6 +154,32 @@ describe('sidebar focus', () => {
     expect(needsCount(branches, context())).toBe(1);
   });
 
+  it('keeps an idle read thread with an open non-blocking decision out of the idle fold and under Needs you', () => {
+    const old = '2026-01-01T00:00:00Z';
+    const branches = [
+      ...Array.from({ length: FOLD_AFTER + 1 }, (_, index) =>
+        branch(`idle-${index}`, { lastUsedAt: old }),
+      ),
+      branch('working', { status: 'running' }),
+    ];
+    const ctx = {
+      ...context(),
+      settledBefore: Date.parse('2026-01-02T00:00:00Z'),
+      needs: new Map([['idle-2', 1]]),
+    };
+    const all = arrange(branches, ctx, 'all', false, null);
+    expect(ids(all.shown)).toContain('idle-2');
+    expect(all.folded).toBe(false); // only FOLD_AFTER quiet threads remain once idle-2 is NeedsYou
+    expect(ids(arrange(branches, ctx, 'needs', false, null).shown)).toEqual(['idle-2']);
+    expect(needsCount(branches, ctx)).toBe(1);
+
+    // Even with enough other quiet threads to trigger folding, idle-2 stays shown.
+    const more = [...branches, branch('idle-extra', { lastUsedAt: old })];
+    const folded = arrange(more, ctx, 'all', false, null);
+    expect(folded.folded).toBe(true);
+    expect(ids(folded.shown)).toEqual(['idle-2', 'working']);
+  });
+
   it('joins each run of threads outside a warp into one group', () => {
     const warp = { id: 'w', name: 'W', color: 0 } as Warp;
     const joined = joinLoose([

@@ -130,16 +130,27 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
+    "NSData",
+    "NSDictionary",
     "NSGeometry",
+    "NSStream",
     "NSURLRequest",
+    "NSURLResponse",
 ] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "WKNavigation",
+    "WKURLSchemeHandler",
+    "WKURLSchemeTask",
+    "objc2-app-kit",
 ] }
 
 [[test]]
 name = "browser_url_macos"
+harness = false
+
+[[test]]
+name = "page_storage_macos"
 harness = false
 
 [[test]]

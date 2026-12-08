@@ -60,9 +60,12 @@ pub struct NeedsHuman {
     /// A decision's situation, problem, and proposed fix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
-    /// The choice the declaring thread would make.
+    /// The choice the declaring thread would make (first entry when several are recommended).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommendation: Option<String>,
+    /// Choices the declaring thread would make.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommendations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<DecisionPriority>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -84,7 +87,133 @@ pub struct NeedsHuman {
     pub memory: Option<String>,
 }
 
+/// One or more recommended choices accepted on decision tool inputs.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema)]
+#[serde(untagged)]
+pub enum RecommendationInput {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// Deduplicates non-blank recommendations in order, comparing their displayed
+/// text (without citation markers). Blank entries are dropped so empty strings
+/// clear recommendations and older declarations with `""` remain valid.
+pub(crate) fn dedup_recommendations(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let key = crate::hosted_search::stripped(&item);
+        if key.trim().is_empty() {
+            continue;
+        }
+        if seen.insert(key) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Merges `recommendation` (string or list) and `recommendations` (list) in
+/// order, deduplicating by displayed text.
+pub(crate) fn merge_recommendations(
+    recommendation: Option<RecommendationInput>,
+    recommendations: Vec<String>,
+) -> Vec<String> {
+    let first = match recommendation {
+        Some(RecommendationInput::One(one)) => vec![one],
+        Some(RecommendationInput::Many(many)) => many,
+        None => Vec::new(),
+    };
+    dedup_recommendations(first.into_iter().chain(recommendations))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct DeclaredNeedInput {
+    kind: DeclaredKind,
+    /// A GitHub pull request URL or `thread:<id>`. `thread:<id>` names the
+    /// thread the item is about: Needs you heads the card with that thread's
+    /// warp and name.
+    #[serde(default)]
+    url: String,
+    title: String,
+    /// An action card's steps, as Markdown.
+    #[serde(default)]
+    #[schemars(skip)]
+    body: Option<String>,
+    /// When an action card is due, RFC 3339.
+    #[serde(default)]
+    #[schemars(skip)]
+    due: Option<String>,
+    /// The memory note this item is about, when it is one's proposal
+    /// (`crate::memory`): the association that settles it, whatever the
+    /// title becomes.
+    #[serde(default)]
+    memory: Option<String>,
+    /// Required for a decision: the question the user can answer inline.
+    #[serde(default)]
+    question: Option<String>,
+    /// Required for a decision: one sentence naming what the user must do or provide.
+    #[serde(default)]
+    blocked_on: Option<String>,
+    /// For a decision, always: a short paragraph the user can decide from
+    /// without opening the thread: the situation, the problem, and the fix
+    /// you propose. Show what the decision turns on here, as a Markdown
+    /// image or a link, instead of saying where in the thread it is.
+    /// Optional only so callers from before it keep working.
+    #[serde(default)]
+    context: Option<String>,
+    /// For a decision: the choice you would make (or choices when multiple=true). With options, from them.
+    #[serde(default)]
+    recommendation: Option<RecommendationInput>,
+    /// For a decision with multiple=true: the choices you would make. With options, from them.
+    #[serde(default)]
+    recommendations: Vec<String>,
+    /// For a decision: its priority, p0 (work is stopped) to p3 (can wait indefinitely).
+    #[serde(default)]
+    priority: Option<DecisionPriority>,
+    #[serde(default)]
+    options: Vec<String>,
+    #[serde(default)]
+    multiple: bool,
+}
+
+impl From<DeclaredNeedInput> for DeclaredNeed {
+    fn from(input: DeclaredNeedInput) -> Self {
+        let (recommendation, recommendations) = match (input.recommendation, input.recommendations)
+        {
+            (Some(RecommendationInput::One(one)), many) if many.is_empty() => {
+                if crate::hosted_search::stripped(&one).trim().is_empty() {
+                    (None, Vec::new())
+                } else {
+                    (Some(one), Vec::new())
+                }
+            }
+            (one, many) => {
+                let merged = merge_recommendations(one, many);
+                (merged.first().cloned(), merged)
+            }
+        };
+        Self {
+            kind: input.kind,
+            url: input.url,
+            title: input.title,
+            body: input.body,
+            due: input.due,
+            memory: input.memory,
+            question: input.question,
+            blocked_on: input.blocked_on,
+            context: input.context,
+            recommendation,
+            recommendations,
+            priority: input.priority,
+            options: input.options,
+            multiple: input.multiple,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(from = "DeclaredNeedInput")]
 pub struct DeclaredNeed {
     pub kind: DeclaredKind,
     /// A GitHub pull request URL or `thread:<id>`. `thread:<id>` names the
@@ -119,9 +248,12 @@ pub struct DeclaredNeed {
     /// Optional only so callers from before it keep working.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
-    /// For a decision: the choice you would make. With options, one of them.
+    /// For a decision: the choice you would make (or choices when multiple=true). With options, from them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recommendation: Option<String>,
+    /// For a decision with multiple=true: the choices you would make. With options, from them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recommendations: Vec<String>,
     /// For a decision: its priority, p0 (work is stopped) to p3 (can wait indefinitely).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<DecisionPriority>,
@@ -210,6 +342,32 @@ const MEMORY_OF_CARD: &str = "COALESCE(json_extract(body,'$.declaration.memory')
 const MEMORY_OF_CARD_D: &str = "COALESCE(json_extract(d.body,'$.declaration.memory'), CASE WHEN json_extract(d.body,'$.declaration.kind')='action' AND json_extract(d.body,'$.declaration.url') LIKE 'thread:%' AND rtrim(json_extract(d.body,'$.declaration.body'),char(9)||char(10)||char(13)||' ') GLOB '*<!-- river-pilot-memory-proposal:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] -->' THEN substr(rtrim(json_extract(d.body,'$.declaration.body'),char(9)||char(10)||char(13)||' '), -40, 36) END)";
 
 impl DeclaredNeed {
+    /// All distinct recommendations declared on this need, preserving order.
+    /// When `options` is non-empty, a recommendation that matches an option
+    /// after stripping citation markers is canonicalized to that option's exact
+    /// string so older builds validating `options.contains(recommendation)`
+    /// accept persisted declarations after rollback.
+    pub fn resolved_recommendations(&self) -> Vec<String> {
+        let shown = crate::hosted_search::stripped;
+        dedup_recommendations(
+            self.recommendation
+                .iter()
+                .cloned()
+                .chain(self.recommendations.iter().cloned())
+                .map(|recommendation| {
+                    if self.options.is_empty() || self.options.contains(&recommendation) {
+                        return recommendation;
+                    }
+                    let key = shown(&recommendation);
+                    self.options
+                        .iter()
+                        .find(|option| shown(option) == key)
+                        .cloned()
+                        .unwrap_or(recommendation)
+                }),
+        )
+    }
+
     pub fn validate(&self) -> Result<()> {
         // Judged as shown: the window leaves citation markers out.
         let shown = crate::hosted_search::stripped;
@@ -243,13 +401,18 @@ impl DeclaredNeed {
                     .is_some_and(|value| !shown(value).trim().is_empty()),
                 "A decision requires blocked_on: what must the user do or provide?"
             );
-            if let Some(recommendation) = &self.recommendation
-                && !self.options.is_empty()
-            {
-                ensure!(
-                    self.options.contains(recommendation),
-                    "A decision's recommendation must be one of its options"
-                );
+            let recommendations = self.resolved_recommendations();
+            ensure!(
+                self.multiple || recommendations.len() <= 1,
+                "A decision's multiple recommendations require multiple=true"
+            );
+            if !self.options.is_empty() {
+                for recommendation in &recommendations {
+                    ensure!(
+                        self.options.contains(recommendation),
+                        "A decision's recommendation must be one of its options"
+                    );
+                }
             }
             self.question_input()?.validate()?;
         }
@@ -257,6 +420,7 @@ impl DeclaredNeed {
     }
 
     fn question_input(&self) -> Result<QuestionInput> {
+        let recommendations = self.resolved_recommendations();
         Ok(QuestionInput {
             question: self
                 .question
@@ -267,7 +431,11 @@ impl DeclaredNeed {
             blocked_on: None,
             about: None,
             context: None,
-            recommendation: None,
+            recommendation: recommendations
+                .first()
+                .cloned()
+                .map(RecommendationInput::One),
+            recommendations,
             priority: None,
         })
     }
@@ -566,6 +734,7 @@ impl Store {
                     blocked_on: None,
                     context: None,
                     recommendation: None,
+                    recommendations: Vec::new(),
                     priority: None,
                     legacy: false,
                     retired: false,
@@ -589,6 +758,11 @@ impl Store {
         )? {
             let question_id = value["questionId"].as_str();
             let mut need: NeedsHuman = serde_json::from_value(value.clone())?;
+            if need.recommendations.is_empty()
+                && let Some(recommendation) = &need.recommendation
+            {
+                need.recommendations.push(recommendation.clone());
+            }
             if value["declaredAction"] == true {
                 need.declared_kind = Some(DeclaredKind::Action);
             }
@@ -724,6 +898,13 @@ impl Store {
             } else {
                 None
             };
+            let recommendations = need.resolved_recommendations();
+            let recommendation = recommendations.first().cloned();
+            let mut persisted_declaration = need.clone();
+            persisted_declaration.recommendation = recommendation.clone();
+            if recommendations.len() > 1 || !persisted_declaration.recommendations.is_empty() {
+                persisted_declaration.recommendations = recommendations.clone();
+            }
             let entry = NeedsHuman {
                 id: id.clone(),
                 kind: NeedKind::Decision,
@@ -743,7 +924,8 @@ impl Store {
                 question: None,
                 blocked_on: need.blocked_on.clone(),
                 context: need.context.clone(),
-                recommendation: need.recommendation.clone(),
+                recommendation,
+                recommendations,
                 priority: need.priority,
                 legacy: false,
                 retired: false,
@@ -757,7 +939,7 @@ impl Store {
                 entry["declaredKind"] = json!("decision");
                 entry["declaredAction"] = json!(true);
             }
-            entry["declaration"] = json!(need);
+            entry["declaration"] = json!(persisted_declaration);
             if let Some(question) = &question {
                 entry["questionId"] = json!(question.id);
                 entry["version"] = json!(question.id);

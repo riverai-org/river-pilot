@@ -92,7 +92,7 @@ export const config = {
         './tests/markdown-table.e2e.mjs',
         './tests/html-preview.e2e.mjs',
         './tests/html-preview-quote.e2e.mjs',
-        './tests/html-preview-state.e2e.mjs',
+        './tests/html-preview-storage.e2e.mjs',
         './tests/transcript-responsiveness.e2e.mjs',
         './tests/transcript-transitions.e2e.mjs',
         './tests/transcript-scroll-stability.e2e.mjs',

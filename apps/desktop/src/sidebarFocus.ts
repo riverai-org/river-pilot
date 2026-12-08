@@ -32,13 +32,20 @@ export const FOLD_IDLE_MS = 60 * 60_000;
 
 export interface AttentionContext {
   alerts: Record<string, number>;
+  /** Open in-thread decisions, questions, and approvals per thread id. */
+  needs?: ReadonlyMap<string, number>;
   unread(thread: Thread): boolean;
   /** Quiet threads last used before this time fold away; absent, every quiet thread does. */
   settledBefore?: number;
 }
 
 export function attention(thread: Thread, context: AttentionContext): Attention {
-  if (thread.status === 'waiting' || context.alerts[thread.id]) return Attention.NeedsYou;
+  if (
+    thread.status === 'waiting' ||
+    context.alerts[thread.id] ||
+    (context.needs?.get(thread.id) ?? 0) > 0
+  )
+    return Attention.NeedsYou;
   if (thread.status === 'failed' || thread.status === 'disconnected') return Attention.Failed;
   if (context.unread(thread)) return Attention.Unread;
   if (isRunning(thread.status) || thread.status === 'delegating') return Attention.Working;

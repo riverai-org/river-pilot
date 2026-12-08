@@ -17,14 +17,14 @@ export type BriefTheme = 'light' | 'dark';
 export const RICH_HTML_BRIEFS_CAPABILITY = 'rich_html_briefs';
 
 /**
- * Strict Content-Security-Policy applied to rendered HTML briefs (both via
- * HTTP response header in `page_preview.rs` and as a `<meta>` fallback).
- * Omits `script-src` so `default-src 'none'` blocks all script execution and
- * external network fetches while permitting inline styles and `data:`/`blob:`
- * images.
+ * Strict Content-Security-Policy applied to rendered interactive HTML briefs
+ * (paired with the HTTP response header in `page_preview.rs`). Allows inline
+ * scripts and styles inside the opaque-origin sandbox while blocking all
+ * external network fetches, external scripts, workspace images, forms,
+ * `<base>`, and nested frames.
  */
 export const BRIEF_HTML_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none';";
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none';";
 
 /**
  * Top-level HTML block elements accepted immediately after a leading `<style>`
@@ -226,6 +226,9 @@ export function briefSearchableBody(artifact: Pick<Artifact, 'text' | 'html'>): 
     return typeof artifact.text === 'string' ? artifact.text.replace(/\s+/g, ' ').trim() : '';
   }
   const doc = new DOMParser().parseFromString(html, 'text/html');
+  for (const el of [...doc.querySelectorAll('[data-rp-questions]')]) {
+    renderQuestionsFallbackElement(doc, el);
+  }
   for (const node of [...doc.querySelectorAll('head, style, script, noscript, template, defs')]) {
     node.remove();
   }
@@ -262,8 +265,201 @@ function isSafeMarkdownHref(href: string): boolean {
   return !isDangerousUrl(trimmed) && !trimmed.toLowerCase().startsWith('data:');
 }
 
+const RP_QUESTIONS_BLOCK_TAGS = new Set([
+  'p',
+  'div',
+  'section',
+  'article',
+  'aside',
+  'header',
+  'footer',
+  'main',
+  'nav',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'ul',
+  'ol',
+  'li',
+  'dl',
+  'dt',
+  'dd',
+  'table',
+  'tr',
+  'td',
+  'th',
+  'blockquote',
+  'pre',
+  'br',
+  'hr',
+  'details',
+  'summary',
+]);
+
+function renderQuestionsFallbackElement(doc: Document, container: Element): void {
+  const jsonNode = container.querySelector('script[type="application/json"]');
+  if (!jsonNode?.textContent) return;
+  // Inspect existing non-script static text and `<li>` offsets inside the
+  // container so option deduplication is scoped to each question's own static
+  // span and incomplete questions emit a complete labeled block instead of
+  // attaching choices under a different heading.
+  const clone = container.cloneNode(true) as Element;
+  for (const script of [...clone.querySelectorAll('script')]) script.remove();
+  let existingText = '';
+  let pendingSpace = false;
+  const staticListItems: Array<{ pos: number; text: string }> = [];
+  const appendRaw = (raw: string): void => {
+    for (const ch of raw) {
+      if (/\s/.test(ch)) {
+        if (existingText.length > 0) pendingSpace = true;
+      } else {
+        if (pendingSpace) {
+          existingText += ' ';
+          pendingSpace = false;
+        }
+        existingText += ch;
+      }
+    }
+  };
+  const collectStatic = (node: Node): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      appendRaw(node.textContent ?? '');
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as Element;
+    const tag = el.localName.toLowerCase();
+    const isBlock = RP_QUESTIONS_BLOCK_TAGS.has(tag);
+    if (isBlock && existingText.length > 0) pendingSpace = true;
+    const isLi = tag === 'li';
+    const liStart = existingText.length;
+    for (const child of el.childNodes) collectStatic(child);
+    if (isLi) {
+      const liText = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+      if (liText) staticListItems.push({ pos: liStart, text: liText });
+    }
+    if (isBlock && existingText.length > 0) pendingSpace = true;
+  };
+  collectStatic(clone);
+
+  const optionAlreadyListed = (items: string[], opt: string): boolean => {
+    const norm = opt.replace(/\s+/g, ' ').trim();
+    return items.some(
+      (item) => item === norm || item.startsWith(`${norm} (`) || item.startsWith(`${norm} —`),
+    );
+  };
+  try {
+    const parsed: unknown = JSON.parse(jsonNode.textContent);
+    const list = Array.isArray(parsed)
+      ? parsed
+      : parsed &&
+          typeof parsed === 'object' &&
+          Array.isArray((parsed as { questions?: unknown }).questions)
+        ? (parsed as { questions: unknown[] }).questions
+        : [];
+    if (!list.length) return;
+
+    type ParsedQ = {
+      prompt: string;
+      normalizedPrompt: string;
+      options: string[];
+      matchedSpan: [number, number] | null;
+    };
+    const parsedQuestions: ParsedQ[] = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const q = (item as { question?: unknown }).question;
+      if (typeof q !== 'string' || !q.trim()) continue;
+      const opts = Array.isArray((item as { options?: unknown }).options)
+        ? (item as { options: unknown[] }).options
+            .filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+            .map((o) => o.trim())
+        : [];
+      parsedQuestions.push({
+        prompt: q.trim(),
+        normalizedPrompt: q.replace(/\s+/g, ' ').trim(),
+        options: opts,
+        matchedSpan: null,
+      });
+    }
+    if (!parsedQuestions.length) return;
+
+    const usedOffsets = new Map<string, number>();
+    for (const q of parsedQuestions) {
+      if (!existingText) continue;
+      const searchFrom = usedOffsets.get(q.normalizedPrompt) ?? 0;
+      const idx = existingText.indexOf(q.normalizedPrompt, searchFrom);
+      if (idx !== -1) {
+        const end = idx + q.normalizedPrompt.length;
+        q.matchedSpan = [idx, end];
+        usedOffsets.set(q.normalizedPrompt, end);
+      }
+    }
+
+    const matchedStarts = parsedQuestions
+      .map((q, idx) => (q.matchedSpan ? { idx, start: q.matchedSpan[0] } : null))
+      .filter((entry): entry is { idx: number; start: number } => entry !== null);
+
+    const frag = doc.createDocumentFragment();
+    let appendedAny = false;
+    for (let idx = 0; idx < parsedQuestions.length; idx += 1) {
+      const q = parsedQuestions[idx]!;
+      let promptPresent = false;
+      let missingOpts = q.options;
+      let canAttachDirectly = false;
+      if (q.matchedSpan) {
+        promptPresent = true;
+        const end = q.matchedSpan[1];
+        let nextPromptStart = existingText.length;
+        for (const other of matchedStarts) {
+          if (other.idx !== idx && other.start >= end && other.start < nextPromptStart) {
+            nextPromptStart = other.start;
+          }
+        }
+        const ownItems = staticListItems
+          .filter((entry) => entry.pos >= end && entry.pos < nextPromptStart)
+          .map((entry) => entry.text);
+        missingOpts = q.options.filter((opt) => !optionAlreadyListed(ownItems, opt));
+        const trailing = existingText.slice(end).trim();
+        const onlyOwnListFollows = trailing === ownItems.join(' ');
+        canAttachDirectly =
+          !appendedAny && nextPromptStart === existingText.length && onlyOwnListFollows;
+      }
+      if (promptPresent && missingOpts.length === 0) continue;
+      const optsToEmit = canAttachDirectly ? missingOpts : q.options;
+      if (!canAttachDirectly) {
+        const p = doc.createElement('p');
+        const strong = doc.createElement('strong');
+        strong.textContent = q.prompt;
+        p.append(strong);
+        frag.append(p);
+      }
+      if (optsToEmit.length) {
+        const ul = doc.createElement('ul');
+        for (const opt of optsToEmit) {
+          const li = doc.createElement('li');
+          li.textContent = opt;
+          ul.append(li);
+        }
+        frag.append(ul);
+      }
+      appendedAny = true;
+    }
+    jsonNode.remove();
+    if (frag.childNodes.length) container.append(frag);
+  } catch {
+    // Ignore malformed JSON blocks in fallback extraction.
+  }
+}
+
 function htmlToMarkdownFallback(rawHtml: string, title: string, summary: string): string {
   const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+  for (const el of [...doc.querySelectorAll('[data-rp-questions]')]) {
+    renderQuestionsFallbackElement(doc, el);
+  }
   for (const node of [...doc.querySelectorAll('head, style, script, noscript, template, defs')]) {
     node.remove();
   }
@@ -533,6 +729,10 @@ const BRIEF_BASE_STYLES = `
   --border: #dcd8ce;
   --border-strong: #bdb7a9;
   --green: #1b6349;
+  --accent: var(--green);
+  --accent-ink: #ffffff;
+  --hover: color-mix(in srgb, var(--ink) 7%, transparent);
+  --error: #c43d3d;
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -546,6 +746,10 @@ const BRIEF_BASE_STYLES = `
   --border: #2e3338;
   --border-strong: #454c54;
   --green: #6fd1ab;
+  --accent: var(--green);
+  --accent-ink: #0f1613;
+  --hover: color-mix(in srgb, var(--ink) 9%, transparent);
+  --error: #f07171;
 }
 *, *::before, *::after { box-sizing: border-box; }
 html, body {
@@ -563,6 +767,259 @@ svg { max-width: 100%; height: auto; }
 img { max-width: 100%; }
 details > summary { cursor: pointer; }
 table { border-collapse: collapse; }
+.rp-question-card,
+.rp-question-answered {
+  margin: 18px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13.5px;
+}
+.rp-question-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.rp-question-card fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.rp-question-card fieldset + fieldset {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.rp-question-prompt {
+  margin: 0 0 6px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.rp-question-hint {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.rp-question-hint-count {
+  color: var(--ink);
+}
+.rp-question-options {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.rp-question-option,
+.rp-question-skip {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms;
+}
+.rp-question-option:hover:enabled,
+.rp-question-skip:hover:enabled {
+  background: var(--hover);
+}
+.rp-question-option[aria-pressed="true"],
+.rp-question-skip[aria-pressed="true"] {
+  background: color-mix(in oklch, var(--accent) 16%, transparent);
+}
+.rp-question-option:disabled,
+.rp-question-skip:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.rp-question-mark {
+  flex: none;
+  width: 1.15em;
+  height: 1.15em;
+  margin-top: 0.16em;
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.5;
+}
+.rp-question-option[aria-pressed="true"] .rp-question-mark {
+  stroke: var(--accent);
+}
+.rp-question-option[aria-pressed="true"] .rp-question-mark rect,
+.rp-question-option[aria-pressed="true"] .rp-question-mark .rp-question-dot {
+  fill: var(--accent);
+}
+.rp-question-mark path {
+  stroke: var(--accent-ink);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.rp-question-label {
+  flex: 1;
+  min-width: 0;
+}
+.rp-question-recommended {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.rp-question-key {
+  flex: none;
+  min-width: 1.7em;
+  padding: 0 0.35em;
+  border-radius: 4px;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: center;
+  opacity: 0.72;
+}
+.rp-question-skip {
+  padding-left: calc(10px + 1.15em + 8px);
+  color: var(--muted);
+  font-style: italic;
+}
+.rp-question-free {
+  margin-top: 6px;
+}
+.rp-question-note {
+  margin-top: 10px;
+}
+.rp-question-note-label {
+  display: block;
+  margin: 0 0 5px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.rp-question-textarea {
+  display: block;
+  width: 100%;
+  min-height: 36px;
+  max-height: 140px;
+  padding: 8px 12px;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  resize: none;
+  overflow-y: auto;
+}
+.rp-question-textarea::placeholder {
+  color: var(--muted);
+}
+.rp-question-textarea:focus-visible {
+  outline: 1.5px solid var(--accent);
+  border-color: var(--accent);
+}
+.rp-question-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.rp-btn-primary,
+.rp-btn-secondary {
+  flex: none;
+  height: 30px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 8px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 120ms, color 120ms;
+}
+.rp-btn-primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  margin-right: 4px;
+}
+.rp-btn-primary:hover:enabled {
+  filter: brightness(1.06);
+}
+.rp-btn-secondary {
+  padding: 0 10px;
+  background: transparent;
+  color: var(--ink-2);
+}
+.rp-btn-secondary:hover:enabled {
+  background: var(--hover);
+  color: var(--ink);
+}
+.rp-btn-primary:disabled,
+.rp-btn-secondary:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.rp-question-key-hint {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.rp-question-error {
+  margin: 8px 0 0;
+  color: var(--error);
+  font-size: 12px;
+}
+.rp-question-answered-row + .rp-question-answered-row {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.rp-question-answered-q {
+  margin: 0 0 3px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+.rp-question-answered-v {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+.rp-question-edit {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.rp-question-edit:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
 @media print {
   :root, :root[data-theme="dark"] {
     color-scheme: light;
@@ -576,16 +1033,1351 @@ table { border-collapse: collapse; }
     --border: #d4d4d4;
     --border-strong: #a3a3a3;
   }
+  .rp-question-actions,
+  .rp-question-key-hint,
+  .rp-question-key,
+  .rp-question-edit,
+  .rp-question-skip {
+    display: none !important;
+  }
 }
 `.trim();
 
+const BRIEF_QUESTIONS_RUNTIME = `(() => {
+  if (window.RiverPilotBrief) return;
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  const MAX_TEXT_CHARS = 2000;
+  const MAX_TEXT_BYTES = 6000;
+  const MAX_DATA_BYTES = 8192;
+  const SLOW_HINT_MS = 6000;
+  const utf8 = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+  const byteLen = (s) => (utf8 ? utf8.encode(s).length : s.length * 3);
+  const isMac = /mac/i.test(navigator.platform || '');
+  const repliesDisabled = () =>
+    document.documentElement.getAttribute('data-rp-replies') === 'off';
+
+  const STORAGE_KEY = 'rp-questions';
+  const AUTHOR_STATE_KEY = 'rp-brief-state';
+  let nonceSeq = 0;
+  const restoreListeners = [];
+  const cards = [];
+  const usedCardIds = new Set();
+
+  const cloneObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? { ...v } : {});
+
+  const readStorageObj = (key) => {
+    try {
+      const raw = window.localStorage && window.localStorage.getItem(key);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const writeStorageObj = (key, obj) => {
+    try {
+      if (!window.localStorage) return false;
+      if (!obj || Object.keys(obj).length === 0) {
+        window.localStorage.removeItem(key);
+      } else {
+        window.localStorage.setItem(key, JSON.stringify(obj));
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // Hydrate synchronously from native persisted window.localStorage on boot.
+  let stateBag = readStorageObj(STORAGE_KEY);
+
+  const refreshBag = () => {
+    stateBag = readStorageObj(STORAGE_KEY);
+    return stateBag;
+  };
+
+  const persistBag = () => writeStorageObj(STORAGE_KEY, stateBag);
+
+  const getCardStore = (cardId) => {
+    const all = cloneObj(refreshBag()._rpQuestions);
+    return cloneObj(all[cardId]);
+  };
+
+  const MAX_RETIRED_CARDS = 8;
+  const MAX_STATE_BAG_BYTES = 48 * 1024;
+  const MAX_STATE_BAG_KEYS = 800;
+  const MAX_STATE_BAG_NODES = 3200;
+
+  const fitsStateBudget = (obj) => {
+    if (byteLen(JSON.stringify(obj)) > MAX_STATE_BAG_BYTES) return false;
+    let keys = 0;
+    let nodes = 0;
+    const stack = [obj];
+    while (stack.length) {
+      const cur = stack.pop();
+      nodes += 1;
+      if (nodes > MAX_STATE_BAG_NODES) return false;
+      if (Array.isArray(cur)) {
+        for (let i = 0; i < cur.length; i += 1) stack.push(cur[i]);
+      } else if (cur && typeof cur === 'object') {
+        const own = Object.keys(cur);
+        keys += own.length;
+        if (keys > MAX_STATE_BAG_KEYS) return false;
+        for (let i = 0; i < own.length; i += 1) stack.push(cur[own[i]]);
+      }
+    }
+    return true;
+  };
+
+  const hasUnresolvedRecovery = (entry) => {
+    const e = cloneObj(entry);
+    return Boolean(
+      (e.pending && typeof e.pending === 'object') ||
+        (e.recovered && typeof e.recovered === 'object') ||
+        (Array.isArray(e.retryable) && e.retryable.length > 0),
+    );
+  };
+
+  const setCardStore = (cardId, next) => {
+    const prevAll = cloneObj(stateBag._rpQuestions);
+    const activeEntries = {};
+    const retiredUnresolved = [];
+    const retiredResolved = [];
+    for (const [key, val] of Object.entries(prevAll)) {
+      if (key === cardId) continue;
+      if (usedCardIds.has(key)) {
+        activeEntries[key] = val;
+      } else if (hasUnresolvedRecovery(val)) {
+        retiredUnresolved.push([key, val]);
+      } else {
+        retiredResolved.push([key, val]);
+      }
+    }
+    activeEntries[cardId] = next;
+    // Keep all unresolved retired cards plus up to MAX_RETIRED_CARDS recent
+    // resolved retired cards; drop oldest resolved retired cards one by one
+    // until bytes, keys, and nodes all fit safely within pageState limits.
+    const recentResolved = retiredResolved.slice(-MAX_RETIRED_CARDS);
+    let candidate = null;
+    for (let drop = 0; drop <= recentResolved.length; drop += 1) {
+      const combined = { ...activeEntries };
+      for (const [k, v] of retiredUnresolved) combined[k] = v;
+      for (const [k, v] of recentResolved.slice(drop)) combined[k] = v;
+      candidate = { ...stateBag, _rpQuestions: combined };
+      if (fitsStateBudget(candidate)) break;
+    }
+    stateBag = candidate;
+    return persistBag();
+  };
+
+  const allocateCardId = (preferred) => {
+    let candidate = preferred;
+    let suffix = 2;
+    while (usedCardIds.has(candidate)) {
+      candidate = preferred + '-' + suffix;
+      suffix += 1;
+    }
+    usedCardIds.add(candidate);
+    return candidate;
+  };
+
+  const fingerprintQuestions = (qs) =>
+    JSON.stringify(qs.map((q) => [q.id, q.question, q.options, q.multiple]));
+
+  const makeMark = (multiple, checked) => {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('class', 'rp-question-mark');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('aria-hidden', 'true');
+    if (multiple) {
+      const rect = document.createElementNS(SVG_NS, 'rect');
+      rect.setAttribute('x', '1.25');
+      rect.setAttribute('y', '1.25');
+      rect.setAttribute('width', '13.5');
+      rect.setAttribute('height', '13.5');
+      rect.setAttribute('rx', '3');
+      svg.appendChild(rect);
+      if (checked) {
+        const path = document.createElementNS(SVG_NS, 'path');
+        path.setAttribute('d', 'm4.6 8.3 2.3 2.3 4.6-4.9');
+        svg.appendChild(path);
+      }
+    } else {
+      const circle = document.createElementNS(SVG_NS, 'circle');
+      circle.setAttribute('cx', '8');
+      circle.setAttribute('cy', '8');
+      circle.setAttribute('r', '6.75');
+      svg.appendChild(circle);
+      if (checked) {
+        const dot = document.createElementNS(SVG_NS, 'circle');
+        dot.setAttribute('class', 'rp-question-dot');
+        dot.setAttribute('cx', '8');
+        dot.setAttribute('cy', '8');
+        dot.setAttribute('r', '3.25');
+        svg.appendChild(dot);
+      }
+    }
+    return svg;
+  };
+
+  const fitTextarea = (el) => {
+    el.style.height = 'auto';
+    el.style.height = Math.max(34, Math.min(el.scrollHeight, 140)) + 'px';
+  };
+
+  const mountQuestions = (container, rawSpec, fallbackIndex) => {
+    if (!container) return null;
+    const spec = Array.isArray(rawSpec) ? { questions: rawSpec } : cloneObj(rawSpec);
+    const rawList = Array.isArray(spec.questions) ? spec.questions : [];
+    const questions = rawList
+      .map((item, idx) => {
+        if (!item || typeof item !== 'object') return null;
+        const text = typeof item.question === 'string' ? item.question.trim() : '';
+        if (!text) return null;
+        const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : 'q' + (idx + 1);
+        const options = Array.isArray(item.options)
+          ? item.options.filter((o) => typeof o === 'string' && o.trim()).map((o) => o.trim())
+          : [];
+        const recommendation =
+          typeof item.recommendation === 'string' && item.recommendation.trim()
+            ? item.recommendation.trim()
+            : '';
+        return {
+          id,
+          question: text,
+          options,
+          multiple: Boolean(item.multiple),
+          recommendation,
+          placeholder:
+            typeof item.placeholder === 'string' && item.placeholder.trim()
+              ? item.placeholder.trim()
+              : 'Your answer…',
+        };
+      })
+      .filter(Boolean);
+    if (!questions.length) return null;
+
+    const rawCardId =
+      typeof spec.id === 'string' && spec.id.trim()
+        ? spec.id.trim()
+        : container.getAttribute('data-rp-questions') || 'card-' + (fallbackIndex + 1);
+    const cardId = allocateCardId(rawCardId);
+    const fingerprint = fingerprintQuestions(questions);
+    const cardFp = (() => {
+      let h1 = 0x811c9dc5;
+      let h2 = 0x9e3779b1;
+      for (let i = 0; i < fingerprint.length; i += 1) {
+        const c = fingerprint.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193);
+        h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+      }
+      return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
+    })();
+    const noteLabelText =
+      typeof spec.noteLabel === 'string' && spec.noteLabel.trim()
+        ? spec.noteLabel.trim()
+        : 'Additional note';
+    const notePlaceholder =
+      typeof spec.notePlaceholder === 'string' && spec.notePlaceholder.trim()
+        ? spec.notePlaceholder.trim()
+        : 'Answer or details…';
+
+    const emptyAnswers = () => {
+      const out = {};
+      for (const q of questions) out[q.id] = { selected: [], text: '', skipped: false };
+      return out;
+    };
+
+    let answers = emptyAnswers();
+    let note = '';
+    let status = 'open';
+    let explained = false;
+    let dirty = false;
+    let pendingAction = null;
+    let activeNonce = null;
+    let lastRecovered = null;
+    let slowHint = false;
+    let slowTimer = null;
+    let errorMsg = '';
+    let recoveredWithoutSnapshot = false;
+    // Matches MAX_RECORDED_ACKS_PER_DOC (32) in HtmlPreview.tsx so no replayed
+    // historical ack can outlive a card's record of already-applied nonces.
+    const MAX_APPLIED_NONCES = 32;
+    let appliedNonces = [];
+    const trackedNonces = new Map();
+
+    const recordAppliedNonce = (nonce) => {
+      if (typeof nonce !== 'string' || !nonce) return;
+      appliedNonces = [...appliedNonces.filter((n) => n !== nonce), nonce].slice(
+        -MAX_APPLIED_NONCES,
+      );
+    };
+
+    const trimToLimit = (str, maxChars, maxBytes) => {
+      const chars = [...str];
+      let end = Math.min(chars.length, maxChars);
+      let out = chars.slice(0, end).join('');
+      while (end > 0 && byteLen(out) > maxBytes) {
+        end -= 1;
+        out = chars.slice(0, end).join('');
+      }
+      return out;
+    };
+
+    const normalizeSaved = (saved) => {
+      if (saved.fingerprint && saved.fingerprint !== fingerprint) {
+        answers = emptyAnswers();
+        note = '';
+        status = 'open';
+        explained = false;
+        recoveredWithoutSnapshot = false;
+        appliedNonces = [];
+        return;
+      }
+      const next = emptyAnswers();
+      const rawAns = cloneObj(saved.answers);
+      for (const q of questions) {
+        const entry = cloneObj(rawAns[q.id]);
+        const allowed = q.options.length ? new Set(q.options) : null;
+        const sel = Array.isArray(entry.selected)
+          ? entry.selected.filter((v) => typeof v === 'string' && (!allowed || allowed.has(v)))
+          : [];
+        next[q.id] = {
+          selected: !q.multiple && sel.length > 1 ? [sel[0]] : sel,
+          text: typeof entry.text === 'string' ? entry.text : '',
+          skipped: entry.skipped === true,
+        };
+      }
+      answers = next;
+      note = typeof saved.note === 'string' ? saved.note : '';
+      status =
+        saved.status === 'answered' || saved.status === 'skipped' ? saved.status : 'open';
+      explained = saved.explained === true;
+      recoveredWithoutSnapshot =
+        status === 'answered' && saved.recoveredWithoutSnapshot === true;
+      appliedNonces = Array.isArray(saved.appliedNonces)
+        ? saved.appliedNonces
+            .filter((n) => typeof n === 'string' && n)
+            .slice(-MAX_APPLIED_NONCES)
+        : [];
+      const restoreEntry = (rawEntry) => {
+        const entry = cloneObj(rawEntry);
+        if (
+          typeof entry.nonce !== 'string' ||
+          !entry.nonce ||
+          (entry.action !== 'send' && entry.action !== 'ignore' && entry.action !== 'explain')
+        ) {
+          return null;
+        }
+        const snap = entry.snapshot ? cloneObj(entry.snapshot) : null;
+        const normalizedSnap =
+          snap && snap.answers
+            ? {
+                answers: cloneAnswers(snap.answers),
+                note: typeof snap.note === 'string' ? snap.note : '',
+              }
+            : null;
+        return { nonce: entry.nonce, action: entry.action, snapshot: normalizedSnap };
+      };
+      if (Array.isArray(saved.retryable)) {
+        for (const item of saved.retryable) {
+          const parsed = restoreEntry(item);
+          if (parsed) {
+            trackedNonces.set(parsed.nonce, { action: parsed.action, snapshot: parsed.snapshot });
+          }
+        }
+      }
+      const savedPending = restoreEntry(saved.pending);
+      if (status === 'open' && savedPending) {
+        pendingAction = savedPending.action;
+        activeNonce = savedPending.nonce;
+        trackedNonces.set(savedPending.nonce, {
+          action: savedPending.action,
+          snapshot: savedPending.snapshot,
+        });
+      }
+      const savedRecovered = cloneObj(saved.recovered);
+      if (
+        status === 'open' &&
+        typeof savedRecovered.key === 'string' &&
+        typeof savedRecovered.nonce === 'string' &&
+        savedRecovered.nonce
+      ) {
+        const parsedRec = restoreEntry(savedRecovered);
+        lastRecovered = {
+          key: savedRecovered.key,
+          nonce: savedRecovered.nonce,
+          action: parsedRec ? parsedRec.action : 'send',
+          snapshot: parsedRec ? parsedRec.snapshot : null,
+        };
+        trackedNonces.set(lastRecovered.nonce, {
+          action: lastRecovered.action,
+          snapshot: lastRecovered.snapshot,
+        });
+      }
+    };
+
+    const save = () => {
+      dirty = true;
+      const pendingEntry =
+        pendingAction && activeNonce && trackedNonces.has(activeNonce)
+          ? {
+              nonce: activeNonce,
+              action: pendingAction,
+              snapshot: trackedNonces.get(activeNonce).snapshot,
+            }
+          : null;
+      const retryable = [];
+      for (const [nonce, val] of trackedNonces.entries()) {
+        if (nonce === activeNonce || (lastRecovered && nonce === lastRecovered.nonce)) continue;
+        retryable.push({ nonce, action: val.action, snapshot: val.snapshot });
+      }
+      const boundedRetryable = retryable.slice(-8);
+      return setCardStore(cardId, {
+        fingerprint,
+        answers,
+        note,
+        status,
+        explained,
+        ...(recoveredWithoutSnapshot ? { recoveredWithoutSnapshot: true } : {}),
+        ...(appliedNonces.length ? { appliedNonces } : {}),
+        ...(pendingEntry ? { pending: pendingEntry } : {}),
+        ...(boundedRetryable.length ? { retryable: boundedRetryable } : {}),
+        ...(lastRecovered ? { recovered: lastRecovered } : {}),
+      });
+    };
+
+    const isComplete = () => {
+      if (questions.length === 1) {
+        const a = answers[questions[0].id];
+        return Boolean(
+          a.selected.length > 0 || a.text.trim().length > 0 || a.skipped || note.trim().length > 0,
+        );
+      }
+      return questions.every((q) => {
+        const a = answers[q.id];
+        return a.selected.length > 0 || a.text.trim().length > 0 || a.skipped;
+      });
+    };
+
+    const clearSlowTimer = () => {
+      if (slowTimer !== null) {
+        clearTimeout(slowTimer);
+        slowTimer = null;
+      }
+      slowHint = false;
+    };
+
+    const cloneAnswers = (src) => {
+      const out = {};
+      for (const q of questions) {
+        const cur = src[q.id] || { selected: [], text: '', skipped: false };
+        out[q.id] = {
+          selected: [...cur.selected],
+          text: cur.text,
+          skipped: cur.skipped === true,
+        };
+      }
+      return out;
+    };
+
+    const startPending = (action, snapshot) => {
+      clearSlowTimer();
+      let reusableNonce = null;
+      const payloadKey = action + ':' + JSON.stringify(snapshot || null);
+      if (lastRecovered && lastRecovered.key === payloadKey && lastRecovered.nonce) {
+        reusableNonce = lastRecovered.nonce;
+        lastRecovered = null;
+      }
+      nonceSeq += 1;
+      const nonce =
+        reusableNonce || 'rpb:' + nonceSeq + ':' + Math.random().toString(36).slice(2, 10);
+      pendingAction = action;
+      activeNonce = nonce;
+      trackedNonces.set(nonce, { action, snapshot: snapshot || null });
+      errorMsg = '';
+      if (!save()) {
+        errorMsg = 'Could not save draft state; sending reply anyway.';
+      }
+      slowTimer = setTimeout(() => {
+        if (activeNonce !== nonce) return;
+        slowHint = true;
+        render();
+      }, SLOW_HINT_MS);
+      render();
+      return nonce;
+    };
+
+    const triggerSend = () => {
+      if (repliesDisabled() || pendingAction || !isComplete()) return;
+      const lines = [];
+      const labelLimit =
+        questions.length > 1 ? Math.max(24, Math.min(80, Math.floor(1400 / questions.length))) : 80;
+      for (const q of questions) {
+        const a = answers[q.id];
+        const parts = [...a.selected, a.text.trim()].filter(Boolean);
+        const value = a.skipped ? 'Skipped' : parts.join(' · ');
+        if (questions.length > 1) {
+          const shortQ =
+            [...q.question].length > labelLimit
+              ? [...q.question].slice(0, labelLimit - 1).join('').trimEnd() + '…'
+              : q.question;
+          lines.push(shortQ + ': ' + (value || '—'));
+        } else if (value) {
+          lines.push(value);
+        }
+      }
+      const trimmedNote = note.trim();
+      if (trimmedNote) {
+        lines.push(
+          questions.length > 1 || lines.length > 0 ? noteLabelText + ': ' + trimmedNote : trimmedNote,
+        );
+      }
+      const text = lines.join('\\n');
+      if (!text.trim()) return;
+      if ([...text].length > MAX_TEXT_CHARS || byteLen(text) > MAX_TEXT_BYTES) {
+        errorMsg = 'Reply exceeds the 2,000-character limit; shorten your reply or note before sending.';
+        render();
+        return;
+      }
+      const buildAnswers = (includeQuestion) =>
+        questions.map((q) => {
+          const a = answers[q.id];
+          return {
+            id: q.id,
+            ...(includeQuestion ? { question: trimToLimit(q.question, 160, 480) } : {}),
+            selected: [...a.selected],
+            ...(a.text.trim() ? { text: a.text.trim() } : {}),
+            ...(a.skipped ? { skipped: true } : {}),
+          };
+        });
+      let data = {
+        action: 'send',
+        cardId,
+        cardFp,
+        answers: buildAnswers(true),
+        ...(trimmedNote ? { note: trimmedNote } : {}),
+      };
+      if (byteLen(JSON.stringify(data)) > MAX_DATA_BYTES) {
+        data = {
+          action: 'send',
+          cardId,
+          cardFp,
+          answers: buildAnswers(false),
+          ...(trimmedNote ? { note: trimmedNote } : {}),
+        };
+      }
+      if (byteLen(JSON.stringify(data)) > MAX_DATA_BYTES) {
+        errorMsg = 'Selection exceeds the structured payload size limit; shorten your reply.';
+        render();
+        return;
+      }
+      const nonce = startPending('send', {
+        answers: cloneAnswers(answers),
+        note,
+      });
+      window.parent.postMessage(
+        { type: 'river-pilot.reply', action: 'send', text, data, nonce },
+        '*',
+      );
+    };
+
+    const triggerIgnore = () => {
+      if (repliesDisabled() || pendingAction) return;
+      const qs = questions.slice(0, 24).map((q) => trimToLimit(q.question, 500, 2000));
+      const rawText =
+        qs.length === 1 ? 'Ignored: ' + qs[0] : 'Ignored ' + qs.length + ' questions';
+      const text = trimToLimit(rawText, MAX_TEXT_CHARS, MAX_TEXT_BYTES);
+      const boundedQs = [];
+      for (const q of qs) {
+        const candidate = [...boundedQs, q];
+        if (
+          byteLen(
+            JSON.stringify({ action: 'ignore', skipped: true, cardId, cardFp, questions: candidate }),
+          ) > MAX_DATA_BYTES
+        ) {
+          break;
+        }
+        boundedQs.push(q);
+      }
+      const data = { action: 'ignore', skipped: true, cardId, cardFp, questions: boundedQs };
+      if (byteLen(JSON.stringify(data)) > MAX_DATA_BYTES) {
+        errorMsg = 'Card payload exceeds the structured payload size limit.';
+        render();
+        return;
+      }
+      const nonce = startPending('ignore');
+      window.parent.postMessage(
+        { type: 'river-pilot.reply', action: 'ignore', text, data, nonce },
+        '*',
+      );
+    };
+
+    const triggerExplain = () => {
+      if (repliesDisabled() || pendingAction || explained) return;
+      const qs = questions
+        .slice(0, 24)
+        .map((q) => trimToLimit(q.question, 500, 2000))
+        .filter(Boolean);
+      if (!qs.length) return;
+      const nonce = startPending('explain');
+      window.parent.postMessage(
+        { type: 'river-pilot.explain', questions: qs, nonce, cardId, cardFp },
+        '*',
+      );
+    };
+
+    const handleAck = (ackStatus, ackNonce, ackMeta) => {
+      let entry = null;
+      if (typeof ackNonce === 'string' && ackNonce) {
+        if (trackedNonces.has(ackNonce)) {
+          entry = trackedNonces.get(ackNonce);
+          if (ackStatus === 'sent' || ackStatus === 'dismissed' || ackStatus === 'limited') {
+            trackedNonces.delete(ackNonce);
+          }
+          if (activeNonce === ackNonce) {
+            pendingAction = null;
+            activeNonce = null;
+            clearSlowTimer();
+          }
+        } else if (
+          ackStatus === 'sent' &&
+          !appliedNonces.includes(ackNonce) &&
+          ackMeta &&
+          ackMeta.cardId === cardId &&
+          (!ackMeta.cardFp || ackMeta.cardFp === cardFp)
+        ) {
+          // Host-side recovery fallback: if the app crashed during the native
+          // localStorage shim's 50 ms async flush window, the iframe restored
+          // open without trackedNonces, while the host's synchronous ledger
+          // still holds (cardId, cardFp, cardAction) for the delivered send.
+          // Ignore nonces already applied earlier so replayed acks never
+          // overwrite a reopened Edit/Reopen draft.
+          entry = {
+            action: ackMeta.cardAction || 'send',
+            snapshot: null,
+            fromHostFallback: true,
+          };
+        } else {
+          return false;
+        }
+      } else {
+        if (!pendingAction) return false;
+        entry = activeNonce ? trackedNonces.get(activeNonce) : { action: pendingAction, snapshot: null };
+        if (activeNonce) trackedNonces.delete(activeNonce);
+        pendingAction = null;
+        activeNonce = null;
+        clearSlowTimer();
+      }
+      const action = entry && entry.action;
+      if (ackStatus === 'sent') {
+        recordAppliedNonce(ackNonce);
+        if (lastRecovered && (!ackNonce || lastRecovered.nonce === ackNonce)) {
+          lastRecovered = null;
+        }
+        if (action === 'send') {
+          if (entry && entry.snapshot) {
+            answers = cloneAnswers(entry.snapshot.answers);
+            note = entry.snapshot.note;
+            recoveredWithoutSnapshot = false;
+          } else if (entry && entry.fromHostFallback) {
+            recoveredWithoutSnapshot = true;
+          } else {
+            recoveredWithoutSnapshot = false;
+          }
+          status = 'answered';
+          errorMsg = '';
+        } else if (action === 'ignore') {
+          status = 'skipped';
+          recoveredWithoutSnapshot = false;
+          errorMsg = '';
+        } else if (action === 'explain') {
+          explained = true;
+          errorMsg = '';
+        }
+        save();
+      } else if (ackStatus === 'limited') {
+        if (entry && typeof ackNonce === 'string' && ackNonce) {
+          lastRecovered = {
+            key: entry.action + ':' + JSON.stringify(entry.snapshot || null),
+            nonce: ackNonce,
+            action: entry.action,
+            snapshot: entry.snapshot || null,
+          };
+          trackedNonces.set(ackNonce, { action: entry.action, snapshot: entry.snapshot || null });
+        }
+        errorMsg = 'Too many replies sent recently. Wait a moment and try again.';
+        save();
+      } else if (ackStatus === 'dismissed') {
+        if (lastRecovered && (!ackNonce || lastRecovered.nonce === ackNonce)) {
+          lastRecovered = null;
+        }
+        errorMsg = '';
+        save();
+      } else {
+        if (entry && typeof ackNonce === 'string' && ackNonce) {
+          lastRecovered = {
+            key: entry.action + ':' + JSON.stringify(entry.snapshot || null),
+            nonce: ackNonce,
+            action: entry.action,
+            snapshot: entry.snapshot || null,
+          };
+          trackedNonces.set(ackNonce, { action: entry.action, snapshot: entry.snapshot || null });
+        }
+        errorMsg = 'Could not send. Try again.';
+        save();
+      }
+      render();
+      return true;
+    };
+
+    const captureFocus = () => {
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || !container.contains(active)) return null;
+      const token = active.getAttribute('data-rp-focus');
+      if (!token) return null;
+      const selection =
+        active instanceof HTMLTextAreaElement
+          ? { start: active.selectionStart, end: active.selectionEnd }
+          : null;
+      return { token, selection };
+    };
+
+    const restoreFocus = (saved) => {
+      if (!saved) return;
+      const all = container.querySelectorAll('[data-rp-focus]');
+      for (const el of all) {
+        if (el.getAttribute('data-rp-focus') === saved.token && el instanceof HTMLElement) {
+          el.focus();
+          if (saved.selection && el instanceof HTMLTextAreaElement) {
+            try {
+              el.setSelectionRange(saved.selection.start, saved.selection.end);
+            } catch {}
+          }
+          return;
+        }
+      }
+    };
+
+    const render = () => {
+      const savedFocus = captureFocus();
+      container.replaceChildren();
+      if (status === 'answered' || status === 'skipped') {
+        const box = document.createElement('div');
+        box.className = 'rp-question-answered';
+        box.setAttribute('role', 'region');
+        box.setAttribute('aria-label', status === 'skipped' ? 'Skipped decision' : 'Answered decision');
+
+        const head = document.createElement('div');
+        head.className = 'rp-question-heading';
+        const label = document.createElement('span');
+        label.textContent = status === 'skipped' ? 'Skipped' : 'Answered';
+        head.appendChild(label);
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'rp-question-edit';
+        editBtn.setAttribute('data-rp-focus', 'edit');
+        editBtn.textContent = status === 'skipped' ? 'Reopen' : 'Edit';
+        editBtn.addEventListener('click', () => {
+          status = 'open';
+          recoveredWithoutSnapshot = false;
+          errorMsg = '';
+          save();
+          render();
+        });
+        head.appendChild(editBtn);
+        box.appendChild(head);
+
+        if (status === 'answered' && recoveredWithoutSnapshot) {
+          const noteEl = document.createElement('p');
+          noteEl.className = 'rp-question-answered-q';
+          noteEl.textContent =
+            'Reply sent to thread (submitted selection details unavailable after recovery).';
+          box.appendChild(noteEl);
+        } else {
+          for (const q of questions) {
+            const row = document.createElement('div');
+            row.className = 'rp-question-answered-row';
+            const qp = document.createElement('p');
+            qp.className = 'rp-question-answered-q';
+            qp.textContent = q.question;
+            row.appendChild(qp);
+            const a = answers[q.id];
+            const val =
+              status === 'skipped' || a.skipped
+                ? 'Skipped'
+                : [...a.selected, a.text.trim()].filter(Boolean).join(' · ');
+            if (val) {
+              const vp = document.createElement('p');
+              vp.className = 'rp-question-answered-v';
+              vp.textContent = val;
+              row.appendChild(vp);
+            }
+            box.appendChild(row);
+          }
+          if (status === 'answered' && note.trim()) {
+            const noteRow = document.createElement('div');
+            noteRow.className = 'rp-question-answered-row';
+            const nl = document.createElement('p');
+            nl.className = 'rp-question-answered-q';
+            nl.textContent = noteLabelText;
+            const nv = document.createElement('p');
+            nv.className = 'rp-question-answered-v';
+            nv.textContent = note.trim();
+            noteRow.appendChild(nl);
+            noteRow.appendChild(nv);
+            box.appendChild(noteRow);
+          }
+        }
+        container.appendChild(box);
+        restoreFocus(savedFocus);
+        return;
+      }
+
+      const card = document.createElement('div');
+      card.className = 'rp-question-card';
+      card.setAttribute('role', 'region');
+      card.setAttribute('aria-label', 'Brief decision');
+
+      const heading = document.createElement('p');
+      heading.className = 'rp-question-heading';
+      heading.textContent =
+        typeof spec.heading === 'string' && spec.heading.trim()
+          ? spec.heading.trim()
+          : questions.length > 1
+            ? 'Input needed · ' + questions.length + ' questions'
+            : 'Input needed';
+      card.appendChild(heading);
+
+      // Use a plain container + explicit button click handler (not native form
+      // submit) so Send works inside sandbox="allow-scripts" without allow-forms.
+      const form = document.createElement('div');
+      form.className = 'rp-question-body';
+      form.addEventListener('keydown', (event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !event.repeat) {
+          event.preventDefault();
+          triggerSend();
+        }
+      });
+
+      const busy = pendingAction !== null;
+      const off = repliesDisabled();
+
+      for (const q of questions) {
+        const a = answers[q.id];
+        const fieldset = document.createElement('fieldset');
+        if (busy) fieldset.disabled = true;
+
+        const promptEl = document.createElement('p');
+        promptEl.className = 'rp-question-prompt';
+        promptEl.textContent = q.question;
+        fieldset.appendChild(promptEl);
+
+        if (q.options.length) {
+          const hint = document.createElement('p');
+          hint.className = 'rp-question-hint';
+          hint.textContent = q.multiple ? 'Select all that apply' : 'Choose one';
+          if (q.multiple && a.selected.length > 0) {
+            const countSpan = document.createElement('span');
+            countSpan.className = 'rp-question-hint-count';
+            countSpan.textContent = ' · ' + a.selected.length + ' selected';
+            hint.appendChild(countSpan);
+          }
+          fieldset.appendChild(hint);
+
+          const list = document.createElement('div');
+          list.className = 'rp-question-options';
+
+          const selectOption = (opt, focusToken) => {
+            const cur = answers[q.id];
+            const has = cur.selected.includes(opt);
+            const nextSel = has
+              ? cur.selected.filter((v) => v !== opt)
+              : q.multiple
+                ? [...cur.selected, opt]
+                : [opt];
+            answers[q.id] = { ...cur, selected: nextSel, skipped: false };
+            errorMsg = '';
+            save();
+            render();
+            if (focusToken) restoreFocus({ token: focusToken, selection: null });
+          };
+
+          q.options.forEach((opt, idx) => {
+            const checked = a.selected.includes(opt);
+            const focusToken = 'opt:' + q.id + ':' + idx;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'rp-question-option';
+            btn.setAttribute('data-rp-focus', focusToken);
+            btn.setAttribute('aria-pressed', checked ? 'true' : 'false');
+            if (q.recommendation && opt === q.recommendation) {
+              btn.setAttribute('data-recommended', 'true');
+            }
+            btn.appendChild(makeMark(q.multiple, checked));
+
+            const span = document.createElement('span');
+            span.className = 'rp-question-label';
+            span.textContent = opt;
+            btn.appendChild(span);
+
+            if (q.recommendation && opt === q.recommendation) {
+              const rec = document.createElement('span');
+              rec.className = 'rp-question-recommended';
+              rec.textContent = 'Recommended';
+              btn.appendChild(rec);
+            }
+
+            const kbd = document.createElement('kbd');
+            kbd.className = 'rp-question-key';
+            kbd.textContent = LETTERS[idx] || String(idx + 1);
+            btn.appendChild(kbd);
+
+            btn.addEventListener('click', () => selectOption(opt, focusToken));
+            list.appendChild(btn);
+          });
+
+          fieldset.addEventListener('keydown', (event) => {
+            if (
+              busy ||
+              event.metaKey ||
+              event.ctrlKey ||
+              event.altKey ||
+              event.repeat ||
+              event.target instanceof HTMLTextAreaElement ||
+              event.target instanceof HTMLInputElement
+            )
+              return;
+            if (event.key.length === 1) {
+              const idx = LETTERS.indexOf(event.key.toUpperCase());
+              if (idx >= 0 && idx < q.options.length) {
+                event.preventDefault();
+                event.stopPropagation();
+                selectOption(q.options[idx], 'opt:' + q.id + ':' + idx);
+              }
+            }
+          });
+          fieldset.appendChild(list);
+        } else {
+          const wrap = document.createElement('div');
+          wrap.className = 'rp-question-free';
+          const ta = document.createElement('textarea');
+          ta.className = 'rp-question-textarea';
+          ta.setAttribute('data-rp-focus', 'free:' + q.id);
+          ta.rows = 1;
+          ta.placeholder = q.placeholder;
+          ta.value = a.text;
+          ta.setAttribute('aria-label', q.question);
+          ta.addEventListener('input', () => {
+            answers[q.id] = { ...answers[q.id], text: ta.value, skipped: false };
+            fitTextarea(ta);
+            errorMsg = '';
+            save();
+            syncSendButton();
+          });
+          wrap.appendChild(ta);
+          fieldset.appendChild(wrap);
+        }
+
+        if (questions.length > 1) {
+          const skipToken = 'skip:' + q.id;
+          const skipBtn = document.createElement('button');
+          skipBtn.type = 'button';
+          skipBtn.className = 'rp-question-skip';
+          skipBtn.setAttribute('data-rp-focus', skipToken);
+          skipBtn.setAttribute('aria-pressed', a.skipped ? 'true' : 'false');
+          skipBtn.textContent = 'Skip this question';
+          skipBtn.addEventListener('click', () => {
+            const cur = answers[q.id];
+            answers[q.id] = cur.skipped
+              ? { selected: [], text: '', skipped: false }
+              : { selected: [], text: '', skipped: true };
+            errorMsg = '';
+            save();
+            render();
+            restoreFocus({ token: skipToken, selection: null });
+          });
+          fieldset.appendChild(skipBtn);
+        }
+
+        form.appendChild(fieldset);
+      }
+
+      const noteSection = document.createElement('div');
+      noteSection.className = 'rp-question-note';
+      const noteId = 'rp-note-' + cardId.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const noteLabel = document.createElement('label');
+      noteLabel.className = 'rp-question-note-label';
+      noteLabel.setAttribute('for', noteId);
+      noteLabel.textContent = noteLabelText;
+      const noteArea = document.createElement('textarea');
+      noteArea.id = noteId;
+      noteArea.className = 'rp-question-textarea';
+      noteArea.setAttribute('data-rp-focus', 'note');
+      noteArea.rows = 1;
+      noteArea.disabled = busy;
+      noteArea.placeholder = notePlaceholder;
+      noteArea.value = note;
+      noteArea.addEventListener('input', () => {
+        note = noteArea.value;
+        fitTextarea(noteArea);
+        errorMsg = '';
+        save();
+        syncSendButton();
+      });
+      noteSection.appendChild(noteLabel);
+      noteSection.appendChild(noteArea);
+      form.appendChild(noteSection);
+
+      const errorEl = document.createElement('p');
+      errorEl.className = 'rp-question-error';
+      errorEl.setAttribute('role', 'alert');
+      errorEl.hidden = !errorMsg;
+      errorEl.textContent = errorMsg;
+      form.appendChild(errorEl);
+
+      const actions = document.createElement('div');
+      actions.className = 'rp-question-actions';
+
+      const sendBtn = document.createElement('button');
+      sendBtn.type = 'button';
+      sendBtn.className = 'rp-btn-primary';
+      sendBtn.setAttribute('data-rp-focus', 'send');
+      sendBtn.textContent = pendingAction === 'send' ? 'Sending…' : 'Send';
+      sendBtn.addEventListener('click', triggerSend);
+      const syncSendButton = () => {
+        sendBtn.disabled = off || busy || !isComplete();
+      };
+      syncSendButton();
+
+      const ignoreBtn = document.createElement('button');
+      ignoreBtn.type = 'button';
+      ignoreBtn.className = 'rp-btn-secondary';
+      ignoreBtn.setAttribute('data-rp-focus', 'ignore');
+      ignoreBtn.disabled = off || busy;
+      ignoreBtn.title = 'Tell the thread you are skipping this';
+      ignoreBtn.textContent = pendingAction === 'ignore' ? 'Sending…' : 'Ignore';
+      ignoreBtn.addEventListener('click', triggerIgnore);
+
+      const explainBtn = document.createElement('button');
+      explainBtn.type = 'button';
+      explainBtn.className = 'rp-btn-secondary';
+      explainBtn.setAttribute('data-rp-focus', 'explain');
+      explainBtn.disabled = off || busy || explained;
+      explainBtn.title = 'Ask the thread for more context';
+      explainBtn.textContent =
+        pendingAction === 'explain' ? 'Asking…' : explained ? 'Asked' : 'Explain';
+      explainBtn.addEventListener('click', triggerExplain);
+
+      actions.appendChild(sendBtn);
+      actions.appendChild(ignoreBtn);
+      actions.appendChild(explainBtn);
+      form.appendChild(actions);
+
+      const keyHint = document.createElement('p');
+      keyHint.className = 'rp-question-key-hint';
+      keyHint.textContent = off
+        ? 'Enable HTML preview replies in Settings to send from this brief.'
+        : slowHint
+          ? 'Waiting for confirmation from the owning thread…'
+          : (isMac ? '⌘↵' : 'Ctrl+↵') + ' to send';
+      form.appendChild(keyHint);
+
+      card.appendChild(form);
+      container.appendChild(card);
+      fitTextarea(noteArea);
+      restoreFocus(savedFocus);
+    };
+
+    const reconcileActiveNonces = (activeList) => {
+      if (!pendingAction || !activeNonce) return;
+      const activeSet = new Set(Array.isArray(activeList) ? activeList : []);
+      if (activeSet.has(activeNonce)) return;
+      const prev = trackedNonces.get(activeNonce);
+      if (prev) {
+        lastRecovered = {
+          key: prev.action + ':' + JSON.stringify(prev.snapshot || null),
+          nonce: activeNonce,
+          action: prev.action,
+          snapshot: prev.snapshot || null,
+        };
+      }
+      pendingAction = null;
+      activeNonce = null;
+      clearSlowTimer();
+      save();
+      render();
+    };
+
+    const initialSaved = getCardStore(cardId);
+    if (Object.keys(initialSaved).length) {
+      normalizeSaved(initialSaved);
+    }
+
+    const cardHandle = {
+      id: cardId,
+      hydrate: () => {
+        if (dirty) return;
+        const saved = getCardStore(cardId);
+        if (Object.keys(saved).length) {
+          normalizeSaved(saved);
+          render();
+        }
+      },
+      handleAck,
+      reconcileActiveNonces,
+      setSelected: (qid, values) => {
+        const q = questions.find((item) => item.id === qid);
+        if (!q) return;
+        const allowed = q.options.length ? new Set(q.options) : null;
+        const clean = Array.isArray(values)
+          ? values.filter((v) => typeof v === 'string' && (!allowed || allowed.has(v)))
+          : [];
+        answers[q.id] = {
+          ...answers[q.id],
+          selected: !q.multiple && clean.length > 1 ? [clean[0]] : clean,
+          skipped: false,
+        };
+        save();
+        render();
+      },
+      setNote: (text) => {
+        note = typeof text === 'string' ? text : '';
+        save();
+        render();
+      },
+      getValues: () => ({ answers: cloneObj(answers), note, status, explained }),
+    };
+
+    cards.push(cardHandle);
+    const existing = getCardStore(cardId);
+    if (Object.keys(existing).length) normalizeSaved(existing);
+    render();
+    return cardHandle;
+  };
+
+  const applyRetiredSent = (next, action, snapshot, ackNonce) => {
+    if (typeof ackNonce === 'string' && ackNonce) {
+      const prevApplied = Array.isArray(next.appliedNonces)
+        ? next.appliedNonces.filter((n) => typeof n === 'string' && n)
+        : [];
+      next.appliedNonces = [...prevApplied.filter((n) => n !== ackNonce), ackNonce].slice(-32);
+    }
+    if (action === 'send') {
+      if (snapshot && snapshot.answers) {
+        next.answers = snapshot.answers;
+        next.note = typeof snapshot.note === 'string' ? snapshot.note : '';
+      }
+      next.status = 'answered';
+    } else if (action === 'ignore') {
+      next.status = 'skipped';
+    } else if (action === 'explain') {
+      next.explained = true;
+    }
+  };
+
+  const reconcileRetiredAck = (ackStatus, ackNonce) => {
+    if (typeof ackNonce !== 'string' || !ackNonce) return;
+    const all = cloneObj(refreshBag()._rpQuestions);
+    let changed = false;
+    for (const [id, raw] of Object.entries(all)) {
+      if (usedCardIds.has(id)) continue;
+      const entry = cloneObj(raw);
+      const next = { ...entry };
+      let matched = false;
+      if (entry.pending && typeof entry.pending === 'object' && entry.pending.nonce === ackNonce) {
+        matched = true;
+        delete next.pending;
+        if (ackStatus === 'sent') {
+          applyRetiredSent(next, entry.pending.action, entry.pending.snapshot, ackNonce);
+          delete next.recovered;
+        } else if (ackStatus === 'dismissed') {
+          delete next.recovered;
+        } else {
+          next.recovered = {
+            key: entry.pending.action + ':' + JSON.stringify(entry.pending.snapshot || null),
+            nonce: ackNonce,
+            action: entry.pending.action,
+            snapshot: entry.pending.snapshot || null,
+          };
+        }
+      }
+      if (Array.isArray(entry.retryable)) {
+        const hit = entry.retryable.find((r) => r && r.nonce === ackNonce);
+        if (hit) {
+          matched = true;
+          const kept =
+            ackStatus === 'sent' || ackStatus === 'dismissed' || ackStatus === 'limited'
+              ? entry.retryable.filter((r) => !r || r.nonce !== ackNonce)
+              : entry.retryable;
+          if (kept.length) next.retryable = kept;
+          else delete next.retryable;
+          if (ackStatus === 'sent') {
+            applyRetiredSent(next, hit.action, hit.snapshot, ackNonce);
+            delete next.recovered;
+          } else if (ackStatus === 'dismissed') {
+            delete next.recovered;
+          }
+        }
+      }
+      if (
+        entry.recovered &&
+        typeof entry.recovered === 'object' &&
+        entry.recovered.nonce === ackNonce &&
+        (ackStatus === 'sent' || ackStatus === 'dismissed')
+      ) {
+        matched = true;
+        if (ackStatus === 'sent') {
+          applyRetiredSent(
+            next,
+            entry.recovered.action || 'send',
+            entry.recovered.snapshot,
+            ackNonce,
+          );
+        }
+        delete next.recovered;
+      }
+      if (matched) {
+        all[id] = next;
+        changed = true;
+      }
+    }
+    if (changed) {
+      stateBag = { ...stateBag, _rpQuestions: all };
+      persistBag();
+    }
+  };
+
+  const reconcileRetiredSync = (activeList) => {
+    const activeSet = new Set(Array.isArray(activeList) ? activeList : []);
+    const all = cloneObj(refreshBag()._rpQuestions);
+    let changed = false;
+    for (const [id, raw] of Object.entries(all)) {
+      if (usedCardIds.has(id)) continue;
+      const entry = cloneObj(raw);
+      const next = { ...entry };
+      if (
+        entry.pending &&
+        typeof entry.pending === 'object' &&
+        typeof entry.pending.nonce === 'string' &&
+        !activeSet.has(entry.pending.nonce)
+      ) {
+        // Mirror active-card recovery: convert an inactive pending entry into a
+        // durable recovered nonce instead of dropping its request identity.
+        next.recovered = {
+          key: entry.pending.action + ':' + JSON.stringify(entry.pending.snapshot || null),
+          nonce: entry.pending.nonce,
+          action: entry.pending.action,
+          snapshot: entry.pending.snapshot || null,
+        };
+        delete next.pending;
+        all[id] = next;
+        changed = true;
+      }
+    }
+    if (changed) {
+      stateBag = { ...stateBag, _rpQuestions: all };
+      persistBag();
+    }
+  };
+
+  window.addEventListener('message', (event) => {
+    if (event.source !== window.parent || !event.data || typeof event.data !== 'object') return;
+    if (event.data.type === 'river-pilot.ack') {
+      let handled = false;
+      for (const card of cards) {
+        if (card.handleAck(event.data.status, event.data.nonce, event.data)) {
+          handled = true;
+          break;
+        }
+      }
+      if (!handled) reconcileRetiredAck(event.data.status, event.data.nonce);
+      return;
+    }
+    if (event.data.type === 'river-pilot.ack.sync') {
+      for (const card of cards) {
+        card.reconcileActiveNonces(event.data.activeNonces);
+      }
+      reconcileRetiredSync(event.data.activeNonces);
+    }
+  });
+
+  let booted = false;
+  const requestAckSync = () => {
+    try {
+      window.parent.postMessage({ type: 'river-pilot.ack.sync.request' }, '*');
+    } catch {}
+  };
+
+  const boot = () => {
+    booted = true;
+    const nodes = document.querySelectorAll('[data-rp-questions]');
+    nodes.forEach((el, idx) => {
+      if (el.getAttribute('data-rp-mounted') === 'true') return;
+      const script = el.querySelector('script[type="application/json"]');
+      if (!script || !script.textContent) return;
+      try {
+        const spec = JSON.parse(script.textContent);
+        el.setAttribute('data-rp-mounted', 'true');
+        mountQuestions(el, spec, idx);
+      } catch {}
+    });
+    // Always request ack/outbox reconciliation on boot when any card is mounted
+    // (or any retired card has unresolved recovery) so a crash during the 50 ms
+    // localStorage shim flush window still restores Answered/Skipped/Asked state.
+    const allCards = cloneObj(stateBag._rpQuestions);
+    if (
+      cards.length > 0 ||
+      Object.values(allCards).some((entry) => hasUnresolvedRecovery(entry))
+    ) {
+      requestAckSync();
+    }
+  };
+
+  window.RiverPilotBrief = {
+    mountQuestions: (el, spec) => {
+      const handle = mountQuestions(el, spec, cards.length);
+      if (handle && booted) requestAckSync();
+      return handle;
+    },
+    getState: () => readStorageObj(AUTHOR_STATE_KEY),
+    setState: (patch) => {
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return;
+      const merged = { ...readStorageObj(AUTHOR_STATE_KEY), ...patch };
+      writeStorageObj(AUTHOR_STATE_KEY, merged);
+    },
+    onStateRestore: (fn) => {
+      if (typeof fn !== 'function') return;
+      restoreListeners.push(fn);
+      const current = readStorageObj(AUTHOR_STATE_KEY);
+      if (Object.keys(current).length) {
+        try {
+          fn(current);
+        } catch {}
+      }
+    },
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+  } else {
+    boot();
+  }
+})();`;
+
 /**
  * Elements removed unconditionally during best-effort sanitization.
- * Includes `noscript` and `template` to prevent scripting-off/on parser
- * differentials and declarative shadow DOM bypasses.
+ * Keeps inline `<script>` for interactive brief controls (inside the
+ * opaque-origin zero-network sandbox) while stripping external script tags,
+ * `noscript` / declarative shadow DOM templates, embedded frames/plugins,
+ * `<base>`, and refresh/CSP meta overrides.
  */
 const BLOCKED_ELEMENTS =
-  'script, noscript, template, iframe, frame, frameset, object, embed, applet, base, meta[http-equiv="refresh" i], meta[http-equiv="content-security-policy" i]';
+  'noscript, template[shadowrootmode], iframe, frame, frameset, object, embed, applet, base, meta[http-equiv="refresh" i], meta[http-equiv="content-security-policy" i]';
 
 /** URL-bearing attributes checked for active script schemes. */
 const URL_ATTRS = new Set([
@@ -624,26 +2416,45 @@ function isRemoteUrl(value: string): boolean {
 }
 
 /**
- * Prepares an HTML brief for themed inline rendering.
+ * Prepares an HTML brief for themed interactive inline rendering.
  *
- * Security boundary: the response `Content-Security-Policy` (`default-src 'none'`
- * without `script-src`), the opaque-origin `river-pilot-page:` sandbox (never
- * `allow-same-origin`), and `allow_main_navigation` form the real isolation
- * boundary. The DOM cleanup here is defense-in-depth so malformed or hostile
- * markup is stripped before serialization:
+ * Security boundary: the response `Content-Security-Policy`
+ * (`default-src 'none'; script-src 'unsafe-inline'; img-src data: blob:; ...; sandbox allow-scripts`),
+ * the opaque-origin `river-pilot-page:` sandbox (never `allow-same-origin`),
+ * `allow_main_navigation`, and the isolated-world `GestureGate` form the real
+ * isolation boundary. The DOM cleanup here is defense-in-depth before
+ * serialization:
  * - Parses inertly via `DOMParser` (never executes scripts or fetches resources).
- * - Strips `<script>`, `<noscript>`, `<template>`, embedded frames/plugins,
- *   `<base>`, external `<link>`, refresh/CSP `<meta>` tags, inline `on*` event
- *   handlers, and `javascript:` / `vbscript:` / `data:text/html` URLs.
+ * - Strips external `<script src|href>`, `<noscript>`, declarative shadow DOM
+ *   `<template shadowrootmode>`, embedded frames/plugins, `<base>`, external
+ *   `<link>`, refresh/CSP `<meta>` tags, `srcdoc`/`ping`, and `javascript:` /
+ *   `vbscript:` / `data:text/html` URLs while preserving inline `<script>` for
+ *   client-side interactivity, `pageState`, and `river-pilot.reply`.
  * - Syncs `<html data-theme="light|dark">` to River Pilot's active theme.
  * - Prepends `<meta http-equiv="Content-Security-Policy">` and the `go/notes`
  *   fallback base stylesheet before any author `<style>` blocks.
  */
-export function prepareBriefHtml(rawHtml: string, theme: BriefTheme): string {
+export function prepareBriefHtml(
+  rawHtml: string,
+  theme: BriefTheme,
+  options: { replies?: boolean; storage?: boolean } = {},
+): string {
   const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
 
   for (const node of [...doc.querySelectorAll(BLOCKED_ELEMENTS)]) {
     node.remove();
+  }
+
+  // Allow inline `<script>` for interactive controls, but strip any external
+  // script reference (`src`, SVG `href` / `xlink:href`).
+  for (const script of [...doc.querySelectorAll('script')]) {
+    if (
+      script.hasAttribute('src') ||
+      script.hasAttribute('href') ||
+      script.hasAttribute('xlink:href')
+    ) {
+      script.remove();
+    }
   }
 
   // Strip external stylesheet / preload / remote `<link>` tags; allow only
@@ -659,7 +2470,7 @@ export function prepareBriefHtml(rawHtml: string, theme: BriefTheme): string {
     const tag = element.localName.toLowerCase();
     for (const attr of [...element.attributes]) {
       const name = attr.name.toLowerCase();
-      if (name.startsWith('on') || name === 'srcdoc' || name === 'ping') {
+      if (name === 'srcdoc' || name === 'ping') {
         element.removeAttribute(attr.name);
         continue;
       }
@@ -678,6 +2489,9 @@ export function prepareBriefHtml(rawHtml: string, theme: BriefTheme): string {
   }
 
   doc.documentElement.setAttribute('data-theme', theme);
+  if (options.replies !== undefined) {
+    doc.documentElement.setAttribute('data-rp-replies', options.replies ? 'on' : 'off');
+  }
 
   let head = doc.head;
   if (!head) {
@@ -689,17 +2503,37 @@ export function prepareBriefHtml(rawHtml: string, theme: BriefTheme): string {
   baseStyle.setAttribute('data-river-pilot-brief-base', 'true');
   baseStyle.textContent = BRIEF_BASE_STYLES;
 
-  const cspMeta = doc.createElement('meta');
-  cspMeta.setAttribute('http-equiv', 'Content-Security-Policy');
-  cspMeta.setAttribute('content', BRIEF_HTML_CSP);
-
   const hasCharset = Boolean(head.querySelector('meta[charset]'));
   head.prepend(baseStyle);
-  head.prepend(cspMeta);
+  // Only inject the static `<meta>` CSP when native per-session storage is off;
+  // persisted briefs served through `page_preview.rs` enforce an exact per-session
+  // HTTP `Content-Security-Policy` header permitting `connect-src <origin>/__riverPilot_state__`.
+  if (!options.storage) {
+    const cspMeta = doc.createElement('meta');
+    cspMeta.setAttribute('http-equiv', 'Content-Security-Policy');
+    cspMeta.setAttribute('content', BRIEF_HTML_CSP);
+    head.prepend(cspMeta);
+  }
   if (!hasCharset) {
     const charsetMeta = doc.createElement('meta');
     charsetMeta.setAttribute('charset', 'utf-8');
     head.prepend(charsetMeta);
+  }
+
+  // Inject the built-in RiverPilotBrief inline decision-card runtime BEFORE any
+  // author `<script>` in `<head>` or `<body>`, and only when the brief declares
+  // `[data-rp-questions]` or references `RiverPilotBrief`, keeping static briefs
+  // free of extra script overhead.
+  const needsQuestionsRuntime =
+    Boolean(doc.querySelector('[data-rp-questions]')) ||
+    [...doc.querySelectorAll('script')].some((script) =>
+      (script.textContent ?? '').includes('RiverPilotBrief'),
+    );
+  if (needsQuestionsRuntime) {
+    const runtimeScript = doc.createElement('script');
+    runtimeScript.setAttribute('data-river-pilot-brief-ui', 'true');
+    runtimeScript.textContent = BRIEF_QUESTIONS_RUNTIME;
+    baseStyle.after(runtimeScript);
   }
 
   return `<!DOCTYPE html>\n${doc.documentElement.outerHTML}`;

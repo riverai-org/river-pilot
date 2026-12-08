@@ -7180,3 +7180,421 @@ fn unresolved_work_counts_unfinished_children_and_open_requests() -> Result<()> 
     assert!(!store.unresolved_work(&parent)?);
     Ok(())
 }
+
+fn wal_commit_frame_count(wal_path: &std::path::Path) -> Result<usize> {
+    if !wal_path.exists() {
+        return Ok(0);
+    }
+    let bytes = std::fs::read(wal_path)?;
+    if bytes.len() < 32 {
+        return Ok(0);
+    }
+    let magic = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+    anyhow::ensure!(
+        magic == 0x377f_0682 || magic == 0x377f_0683,
+        "unexpected SQLite WAL magic: {magic:#x}"
+    );
+    let page_size = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let frame_size = 24 + page_size;
+    let mut commits = 0;
+    let mut offset = 32;
+    while offset + frame_size <= bytes.len() {
+        let db_size = u32::from_be_bytes(bytes[offset + 4..offset + 8].try_into().unwrap());
+        if db_size > 0 {
+            commits += 1;
+        }
+        offset += frame_size;
+    }
+    Ok(commits)
+}
+
+#[test]
+fn reopening_an_initialized_empty_store_writes_zero_wal_commits() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let wal_path = root.path().join("threads.sqlite-wal");
+    let store = Store::open(root.path())?;
+    assert!(store.conn.is_autocommit());
+    let fresh_commits = wal_commit_frame_count(&wal_path)?;
+    assert!(
+        (1..=4).contains(&fresh_commits),
+        "fresh Store::open should commit schema in 1..=4 WAL commits, observed {fresh_commits}"
+    );
+    drop(store);
+    let reopened = Store::open(root.path())?;
+    assert!(reopened.conn.is_autocommit());
+    let reopened_commits = wal_commit_frame_count(&wal_path)?;
+    assert_eq!(
+        reopened_commits, 0,
+        "re-opening an already initialized store must write 0 WAL commits (no log_marks fingerprint mismatch or empty OP_Clear), observed {reopened_commits}"
+    );
+    reopened.conn.execute(
+        "INSERT INTO log_applying(origin) VALUES('crash-leftover')",
+        [],
+    )?;
+    drop(reopened);
+    let recovered = Store::open(root.path())?;
+    let leftover: i64 = recovered
+        .conn
+        .query_row("SELECT count(*) FROM log_applying", [], |r| r.get(0))?;
+    assert_eq!(
+        leftover, 0,
+        "reopen must still clear stray log_applying rows"
+    );
+    Ok(())
+}
+
+#[test]
+fn retired_spacing_pass_spaces_dense_positions_and_rereopening_writes_zero() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let count = 2850;
+    let order_before: Vec<String> = {
+        let mut store = Store::open(root.path())?;
+        for i in 0..count {
+            let id = Uuid::new_v4().to_string();
+            store.create(
+                &id,
+                &format!("Retired {i}"),
+                Workspace {
+                    cwd: "/tmp".into(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+        }
+        store.conn.execute_batch(
+            "UPDATE threads SET body=json_set(body,'$.placement','retired','$.position',rowid-1);
+             INSERT INTO items SELECT id,'item-'||id,json_object('id','item-'||id,'threadId',id,'kind','assistant','state','complete','text','x'),1 FROM threads;
+             DELETE FROM maintenance WHERE task='retired_spacing';",
+        )?;
+        let dense: bool = store.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM threads t1 JOIN threads t2 ON \
+             json_extract(t2.body,'$.position') = json_extract(t1.body,'$.position') + 1 \
+             WHERE json_extract(t1.body,'$.placement')='retired' \
+             AND json_extract(t2.body,'$.placement')='retired')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(dense, "positions should be dense before spacing");
+        store
+            .conn
+            .prepare("SELECT id FROM threads WHERE json_extract(body,'$.placement')='retired' ORDER BY json_extract(body,'$.position'), id")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let store = Store::open(root.path())?;
+    let retired: Vec<_> = store
+        .threads()?
+        .into_iter()
+        .filter(|t| t.placement == Placement::Retired)
+        .collect();
+    assert_eq!(retired.len(), count);
+    for pair in retired.windows(2) {
+        assert!(
+            pair[1].position - pair[0].position >= crate::warps::RETIRED_GAP,
+            "gap between {} and {} is {} (expected >= {})",
+            pair[0].position,
+            pair[1].position,
+            pair[1].position - pair[0].position,
+            crate::warps::RETIRED_GAP,
+        );
+    }
+    let order_after: Vec<String> = retired.iter().map(|t| t.id.clone()).collect();
+    assert_eq!(
+        order_before, order_after,
+        "spacing must preserve the original dense order"
+    );
+    let positions_before: Vec<(String, i64)> =
+        retired.iter().map(|t| (t.id.clone(), t.position)).collect();
+    let log_before: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM log", [], |row| row.get(0))?;
+    drop(store);
+    let store = Store::open(root.path())?;
+    let retired_after: Vec<_> = store
+        .threads()?
+        .into_iter()
+        .filter(|t| t.placement == Placement::Retired)
+        .collect();
+    let positions_after: Vec<(String, i64)> = retired_after
+        .iter()
+        .map(|t| (t.id.clone(), t.position))
+        .collect();
+    assert_eq!(
+        positions_before, positions_after,
+        "second open must not rewrite any positions"
+    );
+    let log_after: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM log", [], |row| row.get(0))?;
+    assert_eq!(
+        log_after - log_before,
+        0,
+        "second open must write 0 new log rows"
+    );
+    Ok(())
+}
+
+#[test]
+fn retired_spacing_then_move_rewrites_one_row() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let count = 2850_usize;
+    {
+        let mut store = Store::open(root.path())?;
+        for i in 0..count {
+            let id = Uuid::new_v4().to_string();
+            store.create(
+                &id,
+                &format!("Retired {i}"),
+                Workspace {
+                    cwd: "/tmp".into(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+        }
+        store.conn.execute_batch(
+            "UPDATE threads SET body=json_set(body,'$.placement','retired','$.position',rowid-1);
+             INSERT INTO items SELECT id,'item-'||id,json_object('id','item-'||id,'threadId',id,'kind','assistant','state','complete','text','x'),1 FROM threads;
+             DELETE FROM maintenance WHERE task='retired_spacing';",
+        )?;
+    }
+    let mut store = Store::open(root.path())?;
+    let retired: Vec<_> = store
+        .threads()?
+        .into_iter()
+        .filter(|t| t.placement == Placement::Retired)
+        .collect();
+    let last = retired.last().unwrap().clone();
+    let mid = count / 2;
+    let mut reordered: Vec<_> = retired.clone();
+    reordered.remove(count - 1);
+    reordered.insert(mid, last.clone());
+    let changed = store.write_order(reordered, Vec::new(), None)?;
+    assert_eq!(
+        changed.len(),
+        1,
+        "moving one retired thread into a gap should rewrite exactly 1 row, got {}",
+        changed.len()
+    );
+    assert_eq!(changed[0].id, last.id);
+    let positions_before: Vec<(String, i64)> = store
+        .threads()?
+        .into_iter()
+        .filter(|t| t.placement == Placement::Retired)
+        .map(|t| (t.id.clone(), t.position))
+        .collect();
+    let log_before: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM log", [], |row| row.get(0))?;
+    drop(store);
+    let store = Store::open(root.path())?;
+    let retired_after: Vec<_> = store
+        .threads()?
+        .into_iter()
+        .filter(|t| t.placement == Placement::Retired)
+        .collect();
+    let positions_after: Vec<(String, i64)> = retired_after
+        .iter()
+        .map(|t| (t.id.clone(), t.position))
+        .collect();
+    assert_eq!(
+        positions_before, positions_after,
+        "reopen after middle move must not rewrite any positions"
+    );
+    let log_after: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM log", [], |row| row.get(0))?;
+    assert_eq!(
+        log_after - log_before,
+        0,
+        "reopen after middle move must write 0 new log rows"
+    );
+    Ok(())
+}
+
+#[test]
+fn spaced_but_boundary_store_rebases_on_open() -> Result<()> {
+    use serde_json::json;
+    let gap = crate::warps::RETIRED_GAP;
+    let root = tempfile::tempdir()?;
+    {
+        let mut store = Store::open(root.path())?;
+        let ws = crate::model::Workspace {
+            cwd: "/tmp".into(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        };
+        let a = store.create(&uuid::Uuid::new_v4().to_string(), "A", ws.clone())?;
+        let b = store.create(&uuid::Uuid::new_v4().to_string(), "B", ws)?;
+        store.patch(json!({"id": a.id, "placement": "retired"}))?;
+        store.patch(json!({"id": b.id, "placement": "retired"}))?;
+        store.conn.execute(
+            "UPDATE threads SET body=json_set(body,'$.position',?2) WHERE id=?1",
+            params![a.id, i64::MAX - gap],
+        )?;
+        store.conn.execute(
+            "UPDATE threads SET body=json_set(body,'$.position',?2) WHERE id=?1",
+            params![b.id, i64::MAX],
+        )?;
+        for tid in [&a.id, &b.id] {
+            store.conn.execute(
+                "INSERT INTO items(thread_id, id, body, seq) VALUES(?1, ?1 || '-0', json_object('id', ?1 || '-0', 'threadId', ?1, 'kind', 'user', 'state', 'complete', 'text', 'hi'), 1)",
+                params![tid],
+            )?;
+        }
+        store
+            .conn
+            .execute("DELETE FROM maintenance WHERE task='retired_spacing'", [])?;
+    }
+    let mut store = Store::open(root.path())?;
+    let threads: Vec<_> = store
+        .threads()?
+        .into_iter()
+        .filter(|t| t.placement == crate::model::Placement::Retired)
+        .collect();
+    assert_eq!(threads.len(), 2);
+    for t in &threads {
+        assert!(
+            t.position < i64::MAX - gap,
+            "position {} must be rebased below boundary",
+            t.position
+        );
+    }
+    let ws2 = crate::model::Workspace {
+        cwd: "/tmp".into(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    };
+    let created = store.create(&uuid::Uuid::new_v4().to_string(), "New", ws2)?;
+    store.patch(json!({"id": created.id, "placement": "retired"}))?;
+    let created_after = store.thread(&created.id)?;
+    assert!(
+        created_after.position < i64::MAX,
+        "newly created retired thread position ({}) must be below i64::MAX",
+        created_after.position
+    );
+    Ok(())
+}
+
+#[test]
+fn retired_spacing_at_i64_max_boundary_preserves_order_and_is_idempotent() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let ids = ["x_first", "z_middle", "a_last"];
+    let positions = [i64::MAX - 2, i64::MAX - 1, i64::MAX];
+    {
+        let store = Store::open(root.path())?;
+        for (id, pos) in ids.iter().zip(positions.iter()) {
+            store.conn.execute(
+                "INSERT INTO threads(id, body) VALUES(?1, json_object('id', ?1, 'title', ?1, 'placement', 'retired', 'position', ?2, 'status', 'idle', 'model', 'm', 'host', ?3, 'cwd', '/tmp', 'instructions', '', 'hold', '', 'draft', '', 'document', '', 'scroll', 0))",
+                params![id, pos, store.host],
+            )?;
+            store.conn.execute(
+                "INSERT INTO items(thread_id, id, body, seq) VALUES(?1, ?1 || '-0', json_object('id', ?1 || '-0', 'threadId', ?1, 'kind', 'user', 'state', 'complete', 'text', 'hi'), 1)",
+                params![id],
+            )?;
+        }
+        store
+            .conn
+            .execute("DELETE FROM maintenance WHERE task='retired_spacing'", [])?;
+    }
+    let store = Store::open(root.path())?;
+    let order_after: Vec<String> = store
+        .threads()?
+        .into_iter()
+        .filter(|t| t.placement == Placement::Retired)
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(
+        order_after,
+        ids.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        "boundary spacing must preserve original (position, id) order"
+    );
+    let log_before: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM log", [], |row| row.get(0))?;
+    drop(store);
+    let store = Store::open(root.path())?;
+    let log_after: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM log", [], |row| row.get(0))?;
+    assert_eq!(
+        log_after - log_before,
+        0,
+        "second reopen after boundary spacing must write 0 log entries"
+    );
+    Ok(())
+}
+
+#[test]
+fn retiring_family_near_i64_max_rebases_and_leaves_allocation_headroom() -> Result<()> {
+    use serde_json::json;
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let gap = crate::warps::RETIRED_GAP;
+    let ws = crate::model::Workspace {
+        cwd: "/tmp".into(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    };
+    let child_id = uuid::Uuid::new_v4().to_string();
+    let parent_id = uuid::Uuid::new_v4().to_string();
+    let parent = store.create(&parent_id, "A", ws.clone())?;
+    let child = store.create(&child_id, "C", ws.clone())?;
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.parent',?2,'$.delegation','finished') WHERE id=?1",
+        params![child.id, parent_id],
+    )?;
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.position',?2) WHERE id=?1",
+        params![child.id, i64::MAX - 2048],
+    )?;
+    store.patch(json!({"id": parent.id, "placement": "retired"}))?;
+    let parent_after = store.thread(&parent.id)?;
+    let child_after = store.thread(&child.id)?;
+    assert!(
+        parent_after.position < child_after.position,
+        "parent ({}) must be before child ({})",
+        parent_after.position,
+        child_after.position,
+    );
+    assert!(
+        child_after.position < i64::MAX - gap,
+        "child position ({}) must leave allocation headroom",
+        child_after.position,
+    );
+    let created = store.create(&uuid::Uuid::new_v4().to_string(), "New", ws)?;
+    store.patch(json!({"id": created.id, "placement": "retired"}))?;
+    let created_after = store.thread(&created.id)?;
+    assert!(
+        created_after.position > child_after.position,
+        "new retired thread ({}) must be after child ({})",
+        created_after.position,
+        child_after.position,
+    );
+    assert!(
+        created_after.position < i64::MAX,
+        "new retired thread ({}) must be below i64::MAX",
+        created_after.position,
+    );
+    Ok(())
+}

@@ -25,6 +25,7 @@ const WAIT_RECHECK: Duration = Duration::from_secs(5);
 /// a streaming turn come every few milliseconds, and one read covers all
 /// that came before it.
 const WAIT_COALESCE: Duration = Duration::from_millis(25);
+pub(crate) const READER_PERMITS: usize = 4;
 
 /// A named group of threads. Membership is `Thread::warp`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -1027,6 +1028,15 @@ pub(crate) fn union_local_flags(
     Ok(flags)
 }
 
+/// The caller's model, as the caller's host split it for a spawn it
+/// forwards: one of its providers, by id, and the model id that provider
+/// serves. A host that predates it ignores it.
+#[derive(Debug, Deserialize, Serialize)]
+struct InheritedModel {
+    provider: String,
+    model: String,
+}
+
 /// The host that must run `op` because it acts on a thread owned there,
 /// with the input to send it: a spawn onto a named host, or a send,
 /// finish, or assign aimed at a replica. The host in a spawn is rewritten
@@ -1040,24 +1050,40 @@ fn foreign_target(
     let own = core.state.host.clone();
     Ok(match op {
         WarpOp::Spawn {
-            host: Some(host), ..
+            host: Some(host),
+            model,
+            role,
+            ..
         } => {
             if *host == own || host.trim().is_empty() {
                 return Ok(None);
             }
             let peer = linked_host(core, host)?;
-            let (caller_flags, inherited_set) = {
+            let (caller_flags, inherited_set, caller_model) = {
                 let store = core.state.store.lock();
                 match store.find_thread(caller)? {
                     Some(parent) => {
                         let inherited = crate::modules::inherited_thread_flags(&parent);
                         let mut required = parent.flags.clone();
                         required.extend(inherited.iter().cloned());
-                        (required, inherited)
+                        (required, inherited, parent.model)
                     }
                     None => Default::default(),
                 }
             };
+            // Only this host knows that its reference's first segment names
+            // one of its providers, not a model id with a slash in it.
+            if model.is_none() && role.is_none() {
+                let config = core.state.config.lock();
+                if let Some((provider, id)) =
+                    crate::provider::split(&config.providers, &caller_model)
+                {
+                    input["inheritedModel"] = json!(InheritedModel {
+                        provider: provider.id.clone(),
+                        model: id.to_owned(),
+                    });
+                }
+            }
             crate::handoff::require_peer_supports_flags(&peer, &caller_flags)?;
             if !caller_flags.is_empty() {
                 input["requiredFlags"] = json!(caller_flags);
@@ -1767,7 +1793,27 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
                     let config = state.config.lock().clone();
                     state.catalog.reviewer(&config).await?
                 }
-                (None, None) => parent_model,
+                (None, None) => {
+                    let config = state.config.lock().clone();
+                    let foreign =
+                        serde_json::from_value::<InheritedModel>(input["inheritedModel"].clone())
+                            .ok()
+                            .filter(|inherited| {
+                                parent_model
+                                    == format!("{}/{}", inherited.provider, inherited.model)
+                                    && crate::provider::split(&config.providers, &parent_model)
+                                        .is_none()
+                            });
+                    match foreign {
+                        Some(inherited) => {
+                            state
+                                .catalog
+                                .inherited(&config, &inherited.provider, &inherited.model)
+                                .await?
+                        }
+                        None => parent_model,
+                    }
+                }
             };
             state
                 .config
@@ -2045,14 +2091,25 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
             loop {
                 let mut committed = std::pin::pin!(crate::log::COMMITTED.notified());
                 committed.as_mut().enable();
-                let settled = {
-                    let reader = state.reader.lock();
+                let permit = state
+                    .wait_reader
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("semaphore closed");
+                let reader_state = state.clone();
+                let wait_threads = threads.clone();
+                let settled = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let reader = reader_state.reader.lock();
                     let _snapshot = reader.conn.unchecked_transaction()?;
-                    threads
+                    wait_threads
                         .iter()
                         .map(|id| reader.settled(id))
-                        .collect::<Result<Vec<_>>>()?
-                };
+                        .collect::<Result<Vec<_>>>()
+                })
+                .await
+                .context("Joining reader task")??;
                 let read = Instant::now();
                 if settled.into_iter().all(|done| done) || read >= deadline {
                     break;

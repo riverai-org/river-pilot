@@ -340,6 +340,8 @@ public struct Capabilities: Codable, Hashable, Sendable {
     /// question open. A host without this may lift the pause or skip the question,
     /// whatever the phone last saw of the thread, so the phone sends that host no steer.
     public var steers: Bool?
+    /// The host serves `plans`, `plan` and `read_brief`.
+    public var documents: Bool?
 }
 
 /// The `snapshot` result: everything the thread list needs, plus the control

@@ -12,7 +12,7 @@ import {
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { useOwnerSupports, useSelfHost } from './HostChip';
 import { shownNeed } from './citationMarkers';
-import { Actions, FileHost, FileThread } from './hooks';
+import { Actions, FileHost, FileThread, Recommendation, recommendedOptions } from './hooks';
 import { ThreadRepositories } from './githubRepositories';
 import { useThreadReferences } from './threadReferences';
 import { linkedThread, needTarget } from './needNavigation';
@@ -26,7 +26,7 @@ import { PrMergeState } from './PrMergeState';
 import { ThreadChip } from './ThreadChip';
 import { TitleWarp } from './ThreadLabel';
 import { Truncated } from './Truncated';
-import type { ActivityPart, MemoryList, MemoryNote, NeedsHuman, Thread, Warp } from './types';
+import type { ActivityPart, Item, MemoryList, MemoryNote, NeedsHuman, Thread, Warp } from './types';
 import type { LinkFiles } from './workspace';
 
 export type HumanNeed = NeedsHuman & {
@@ -109,35 +109,121 @@ export function openNeeds(needs: readonly NeedsHuman[]): HumanNeed[] {
   return needs.filter((need): need is HumanNeed => !need.dismissed && isHumanNeed(need));
 }
 
+const EMPTY_SET: ReadonlySet<string> = new Set();
+
+function needControlKey(need: HumanNeed): string | undefined {
+  if (need.kind === 'question' && need.itemId) return `${need.threadId}\0question:${need.itemId}`;
+  if (need.kind === 'approval' && need.itemId) return `${need.threadId}\0approval:${need.itemId}`;
+  if (need.kind === 'decision' && need.question?.state === 'pending')
+    return `${need.threadId}\0question:${need.question.id}`;
+  return undefined;
+}
+
 /**
- * What the sidebar badge of a delegate on `host` counts, `self` being this window's host: `here`,
- * the open needs that host's daemon owns, and `all`, those plus the ones no live delegate's host
- * owns or whose owner is unknown, which every delegate counts so none goes unbadged. A need with
- * no `ownerHost` belongs to its thread's host, and a thread with no host to `self`.
+ * Tracks question/approval items whose resolution arrived via `rows`/`event`
+ * before the separate `NeedsHuman` snapshot caught up, since `rowsStore` drops
+ * resolved items from `state.items`. Returns `current` when unchanged.
  */
-export function delegateNeedCounts(
-  needs: readonly NeedsHuman[],
-  threads: readonly Thread[],
-  self: string,
-): (host: string | undefined) => { here: number; all: number } {
-  const threadHost = new Map(threads.map((thread) => [thread.id, thread.host || self]));
-  const delegateHosts = new Set(
-    threads
-      .filter((thread) => thread.delegate && !thread.deleted && thread.placement !== 'retired')
-      .map((thread) => thread.host || self),
-  );
-  const owned = new Map<string, number>();
-  let unclaimed = 0;
-  for (const need of openNeeds(needs)) {
-    const owner = need.ownerHost || threadHost.get(need.threadId);
-    if (owner !== undefined && delegateHosts.has(owner))
-      owned.set(owner, (owned.get(owner) ?? 0) + 1);
-    else unclaimed += 1;
+export function updateResolvedControls(
+  current: ReadonlySet<string>,
+  items: readonly Item[],
+): ReadonlySet<string> {
+  let next: Set<string> | undefined;
+  for (const item of items) {
+    if (item.kind !== 'question' && item.kind !== 'approval') continue;
+    const key = `${item.threadId}\0${item.kind}:${item.id}`;
+    if (item.state === 'pending') {
+      if ((next ?? current).has(key)) {
+        next ??= new Set(current);
+        next.delete(key);
+      }
+    } else if (!(next ?? current).has(key)) {
+      next ??= new Set(current);
+      next.add(key);
+    }
   }
-  return (host) => {
-    const here = owned.get(host || self) ?? 0;
-    return { here, all: here + unclaimed };
+  return next ?? current;
+}
+
+/**
+ * Drops resolved control keys once a fresh `needs` snapshot no longer carries
+ * them as pending. Returns `current` when unchanged.
+ */
+export function pruneResolvedControls(
+  current: ReadonlySet<string>,
+  needs: readonly NeedsHuman[],
+): ReadonlySet<string> {
+  if (!current.size) return current;
+  const pending = new Set<string>();
+  for (const need of openNeeds(needs)) {
+    const key = needControlKey(need);
+    if (key) pending.add(key);
+  }
+  let next: Set<string> | undefined;
+  for (const key of current) {
+    if (!pending.has(key)) {
+      next ??= new Set(current);
+      next.delete(key);
+    }
+  }
+  return next ?? current;
+}
+
+/**
+ * Open in-thread items waiting on the user, counted per thread id: pending
+ * decisions (`kind: 'decision'` with a pending `question`), pending questions
+ * (`kind: 'question'`), and pending tool approvals (`kind: 'approval'`),
+ * merged with open control `items`, minus answers already held locally and
+ * items whose resolution arrived via `rows`/`event` before `needs` refreshed.
+ *
+ * Matches what opens inside a thread (`DecisionDock` + `ApprovalPanel`):
+ * `pr_approval`, legacy decisions, and action cards have no pending question or
+ * approval item and stay on Needs you only. Dismissing a Needs-you card hides
+ * the card but leaves a still-pending question or approval item in `items`, so
+ * both the badge and the thread keep counting it until answered or resolved.
+ */
+export function threadNeedCounts(
+  needs: readonly NeedsHuman[],
+  items: readonly Item[] = [],
+  heldAnswers: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
+  resolvedControls: ReadonlySet<string> = EMPTY_SET,
+): Map<string, number> {
+  const open = new Map<string, Set<string>>();
+  const add = (threadId: string, key: string) => {
+    let keys = open.get(threadId);
+    if (!keys) {
+      keys = new Set();
+      open.set(threadId, keys);
+    }
+    keys.add(key);
   };
+  const drop = (threadId: string, key: string) => {
+    const keys = open.get(threadId);
+    if (!keys) return;
+    keys.delete(key);
+    if (!keys.size) open.delete(threadId);
+  };
+  for (const need of openNeeds(needs)) {
+    const full = needControlKey(need);
+    if (!full || resolvedControls.has(full)) continue;
+    const sep = full.indexOf('\0');
+    add(full.slice(0, sep), full.slice(sep + 1));
+  }
+  for (const item of items) {
+    if (item.kind === 'question' || item.kind === 'approval') {
+      const key = `${item.kind}:${item.id}`;
+      if (item.state === 'pending') add(item.threadId, key);
+      else drop(item.threadId, key);
+    }
+  }
+  for (const [threadId, questions] of heldAnswers) {
+    for (const questionId of questions) drop(threadId, `question:${questionId}`);
+  }
+  const counts = new Map<string, number>();
+  for (const [threadId, keys] of open) {
+    if (keys.size > 0) counts.set(threadId, keys.size);
+  }
+  return counts;
 }
 
 export function threadNeeds(needs: NeedsHuman[], thread: Thread, threads: Thread[]): NeedsHuman[] {
@@ -415,6 +501,7 @@ export function NeedCard({
     const asker = threads.find((thread) => thread.id === item.threadId);
     const asked = (card: ReactNode) =>
       asker ? <ThreadFiles thread={asker}>{card}</ThreadFiles> : card;
+    const recommended = recommendedOptions(need);
     return (
       <li
         className={`need-question${selected ? ' selected' : ''}`}
@@ -449,20 +536,22 @@ export function NeedCard({
             <Markdown text={need.context} breaks {...references} {...links} />
           </div>
         )}
-        {need.recommendation && (
+        {!!recommended.length && (
           <p className="need-recommendation">
-            <strong>Recommended:</strong> {need.recommendation}
+            <strong>Recommended:</strong> {recommended.join(', ')}
           </p>
         )}
         <DeclarerRepositories threadId={need.threadId}>
           {asked(
-            <QuestionCard
-              key={item.id}
-              item={item}
-              {...links}
-              fail={fail}
-              collapsedByDefault={!questionOpen}
-            />,
+            <Recommendation value={recommended}>
+              <QuestionCard
+                key={item.id}
+                item={item}
+                {...links}
+                fail={fail}
+                collapsedByDefault={!questionOpen}
+              />
+            </Recommendation>,
           )}
         </DeclarerRepositories>
       </li>

@@ -584,6 +584,7 @@ it('opens plan and warp links via opt-in river-pilot.open postMessage and supers
     window.dispatchEvent(
       new MessageEvent('message', {
         source: frame.contentWindow,
+        origin: 'null',
         data: { type: 'river-pilot.open', url: `plan:${OTHER_PLAN}` },
       }),
     );
@@ -596,6 +597,7 @@ it('opens plan and warp links via opt-in river-pilot.open postMessage and supers
     window.dispatchEvent(
       new MessageEvent('message', {
         source: frame.contentWindow,
+        origin: 'null',
         data: { type: 'river-pilot.open', url: `warp:${TEST_WARP}` },
       }),
     );
@@ -612,6 +614,7 @@ it('opens plan and warp links via opt-in river-pilot.open postMessage and supers
     window.dispatchEvent(
       new MessageEvent('message', {
         source: frame.contentWindow,
+        origin: 'null',
         data: { type: 'river-pilot.open', url: `plan:${OTHER_PLAN}` },
       }),
     );

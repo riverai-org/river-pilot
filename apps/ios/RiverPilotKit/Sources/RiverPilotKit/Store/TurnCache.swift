@@ -76,6 +76,9 @@ actor TurnCache {
         }
     }
 
+    /// Events behind the host's announced head, or 0 when caught up.
+    func currentLag() -> Int64 { client.lag() }
+
     /// Holds at most `bytes` of rows, evicting down to it now, unless a
     /// budget of a later `generation` already arrived.
     func setBudget(_ bytes: Int64, generation: Int) {

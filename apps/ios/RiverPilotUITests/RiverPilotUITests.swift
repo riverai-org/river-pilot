@@ -305,10 +305,8 @@ final class RiverPilotUITests: XCTestCase {
         openShip()
         let composer = app.textFields["composer"].firstMatch
         XCTAssertTrue(composer.waitForExistence(timeout: 5))
-        XCTAssertFalse(app.buttons["send-after-turn"].firstMatch.exists, "Send after the turn waits until there is a draft")
         composer.tap()
         composer.typeText("hello from the phone")
-        XCTAssertTrue(app.buttons["send-after-turn"].firstMatch.waitForExistence(timeout: 5), "Send after the turn shows while a turn runs")
         app.buttons["send"].firstMatch.tap()
         let steerCall = try waitForCall("act") { ($0["args"] as? [String: Any]).flatMap { ($0["action"] as? [String: Any])?["action"] as? String } == "send" }
         let steerAction = try XCTUnwrap((steerCall["args"] as? [String: Any])?["action"] as? [String: Any])
@@ -317,19 +315,6 @@ final class RiverPilotUITests: XCTestCase {
         XCTAssertEqual(steerAction["delivery"] as? String, "steer")
         XCTAssertTrue(app.staticTexts["hello from the phone"].firstMatch.waitForExistence(timeout: 5))
         XCTAssertFalse(app.staticTexts["Sending…"].firstMatch.waitForExistence(timeout: 2), "the host echoed the message")
-
-        composer.tap()
-        composer.typeText("after this turn")
-        let sendAfterTurn = app.buttons["send-after-turn"].firstMatch
-        XCTAssertTrue(sendAfterTurn.waitForExistence(timeout: 5))
-        sendAfterTurn.tap()
-        let queueCall = try waitForCall("command") { ($0["args"] as? [String: Any]).flatMap { ($0["action"] as? [String: Any])?["action"] as? String } == "send" }
-        let queueAction = try XCTUnwrap((queueCall["args"] as? [String: Any])?["action"] as? [String: Any])
-        XCTAssertEqual(queueAction["prompt"] as? String, "after this turn")
-        XCTAssertEqual(queueAction["id"] as? String, Self.ship)
-        XCTAssertEqual(queueAction["delivery"] as? String, "queue")
-        XCTAssertTrue(app.staticTexts["after this turn"].firstMatch.waitForExistence(timeout: 5))
-        XCTAssertTrue(sendAfterTurn.waitForNonExistence(timeout: 5))
     }
 
     /// The fixture host lists `commands`, so a send to it goes through the

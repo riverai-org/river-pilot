@@ -616,7 +616,9 @@ fn check_and_stage(
         {
             Order::Older
         }
-        // A failed comparison fails the check: nothing is staged on a guess.
+        // Order by commit history when GitHub responds, falling back to build
+        // date when the dates differ; a failed comparison on same-day commits
+        // still fails the check so nothing is staged on a guess.
         Some(installed) => order::order(&installed.id, &published.id, |base, head| {
             source.compare(base, head)
         })?,

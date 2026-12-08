@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    needs_human::{DeclaredKind, DeclaredNeed, ResolveNeed},
+    needs_human::{DeclaredKind, DeclaredNeed, RecommendationInput, ResolveNeed},
     store::{Store, rows},
 };
 
@@ -35,10 +35,14 @@ pub struct Board {
     /// a Markdown image or a link, instead of saying where in the thread it is.
     #[serde(default)]
     pub context: Option<String>,
-    /// decision: the choice you would make; with options, one of them. update: an empty string
-    /// clears it.
+    /// decision: the choice you would make (or choices when multiple=true); with options, from
+    /// them. update: "" or [] clears it.
     #[serde(default)]
-    pub recommendation: Option<String>,
+    pub recommendation: Option<RecommendationInput>,
+    /// decision: choices you would make when multiple=true; with options, from them. update: []
+    /// clears them.
+    #[serde(default)]
+    pub recommendations: Option<Vec<String>>,
     /// decision: its priority, p0 (work is stopped) to p3 (can wait indefinitely).
     #[serde(default)]
     pub priority: Option<crate::needs_human::DecisionPriority>,
@@ -78,6 +82,12 @@ impl From<Kind> for DeclaredKind {
 impl Board {
     /// `previous` with every field this call names replaced.
     fn applied_to(self, previous: DeclaredNeed) -> DeclaredNeed {
+        let (recommendation, recommendations) = resolve_recommendations(
+            self.recommendation,
+            self.recommendations,
+            previous.recommendation,
+            previous.recommendations,
+        );
         DeclaredNeed {
             kind: self.kind.map_or(previous.kind, DeclaredKind::from),
             url: self.url.unwrap_or(previous.url),
@@ -85,7 +95,8 @@ impl Board {
             question: self.question.or(previous.question),
             blocked_on: self.blocked_on.or(previous.blocked_on),
             context: self.context.or(previous.context),
-            recommendation: cleared(self.recommendation, previous.recommendation),
+            recommendation,
+            recommendations,
             priority: self.priority.or(previous.priority),
             options: self.options.unwrap_or(previous.options),
             multiple: self.multiple.unwrap_or(previous.multiple),
@@ -96,13 +107,27 @@ impl Board {
     }
 }
 
-/// `given` when this call names it, cleared by an empty string, else `previous`.
-fn cleared(given: Option<String>, previous: Option<String>) -> Option<String> {
-    match given {
-        Some(value) if value.is_empty() => None,
-        Some(value) => Some(value),
-        None => previous,
+/// Replaces recommendations when this call names either field, clearing both on `""` or `[]`,
+/// else keeps `previous`.
+fn resolve_recommendations(
+    given_one: Option<RecommendationInput>,
+    given_many: Option<Vec<String>>,
+    prev_one: Option<String>,
+    prev_many: Vec<String>,
+) -> (Option<String>, Vec<String>) {
+    if given_one.is_none() && given_many.is_none() {
+        return (prev_one, prev_many);
     }
+    let first = match given_one {
+        Some(RecommendationInput::One(value)) if value.is_empty() => Vec::new(),
+        Some(RecommendationInput::One(value)) => vec![value],
+        Some(RecommendationInput::Many(values)) => values,
+        None => Vec::new(),
+    };
+    let merged = crate::needs_human::dedup_recommendations(
+        first.into_iter().chain(given_many.unwrap_or_default()),
+    );
+    (merged.first().cloned(), merged)
 }
 
 impl Store {

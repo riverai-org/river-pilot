@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Testing
 
@@ -356,3 +357,4 @@ final class PairingSession: @unchecked Sendable {
         var description: String { "river-pilot-daemon pair --json printed \(line)" }
     }
 }
+#endif

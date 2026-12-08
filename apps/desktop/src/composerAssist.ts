@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
-import { invoke } from '@tauri-apps/api/core';
 import { fileArgs } from './hosts';
 import type { FileMatch } from './fileSearch';
 import { messageOf } from './userMessage';
 import { workspacePath } from './workspace';
+import { ensureWorkspaceFiles } from './workspaceFiles';
 import type { Artifact, Item, PlanTask, Thread } from './types';
 
 /** Where a plan stands: the step in hand, of how many, and the one after it. */
@@ -255,16 +255,11 @@ export function useFileMatches(
   useEffect(() => {
     if (!wanted || loaded) return;
     let current = true;
-    invoke<string[]>('list_workspace_files', host ? { cwd, host } : { cwd }).then(
-      (paths) => {
-        if (current) setListed({ key, paths });
-      },
-      (error: unknown) => {
-        if (!current) return;
-        setListed({ key, paths: [] });
-        fail(error);
-      },
-    );
+    void ensureWorkspaceFiles(cwd, host ?? null, true).then(({ paths, error }) => {
+      if (!current) return;
+      setListed(paths || !error ? { key, paths: paths ?? [] } : undefined);
+      if (error) fail(error);
+    });
     return () => {
       current = false;
     };

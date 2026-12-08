@@ -533,13 +533,16 @@ impl Store {
             CREATE TABLE IF NOT EXISTS process_samples(seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS daemon_ran(singleton INTEGER PRIMARY KEY CHECK(singleton=1), at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS peers(host_id TEXT PRIMARY KEY, body TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS peer_cursors(host TEXT PRIMARY KEY, generation TEXT NOT NULL, seq INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS peer_cursors(host TEXT PRIMARY KEY, generation TEXT NOT NULL, seq INTEGER NOT NULL, flags TEXT);
             CREATE TABLE IF NOT EXISTS replica_complete(thread_id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS replica_gone(thread_id TEXT PRIMARY KEY, generation TEXT NOT NULL, seq INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS replica_inbox(thread_id TEXT PRIMARY KEY, pending INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS peer_outbox(id TEXT PRIMARY KEY, to_host TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')));
-            CREATE INDEX IF NOT EXISTS peer_outbox_host ON peer_outbox(to_host,created_at);
-            CREATE INDEX IF NOT EXISTS threads_host ON threads(json_extract(body,'$.host'));
+            CREATE INDEX IF NOT EXISTS peer_outbox_host ON peer_outbox(to_host,created_at);",
+            )?;
+            space_retired_positions_conn(&tx)?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS threads_host ON threads(json_extract(body,'$.host'));
             CREATE INDEX IF NOT EXISTS threads_position ON threads(json_extract(body,'$.position'));
             CREATE INDEX IF NOT EXISTS requests_thread ON requests(thread_id);
             CREATE INDEX IF NOT EXISTS prs_via ON prs(json_extract(body,'$.via')) WHERE json_extract(body,'$.via') IS NOT NULL;
@@ -594,6 +597,7 @@ impl Store {
             watch.lap("status board indexes");
             crate::search::schema(&tx)?;
             tx.execute_batch(crate::events_archive::SCHEMA)?;
+            Self::add_peer_cursors_flags(&tx)?;
             tx.execute_batch(crate::turn_rows::ITEMS_MOVED)?;
             tx.execute_batch(crate::records::ITEMS_CHANGES)?;
             tx.execute_batch(crate::records::THREAD_STATS_SCHEMA)?;
@@ -678,12 +682,12 @@ impl Store {
                 "UPDATE threads SET body=json_set(body,'$.host',CASE WHEN json_extract(body,'$.movedTo.pending')=1 THEN ?1 ELSE coalesce(nullif(json_extract(body,'$.movedTo.host'),''),?1) END) WHERE coalesce(json_extract(body,'$.host'),'')=''",
                 [&store.host],
             )?;
+            tx.execute_batch(crate::log::MARKS_SCHEMA)?;
             crate::log::schema(&tx, &store.host).context("Creating the change log")?;
             crate::log::seed_latest_backfill(&tx).context("Seeding online change-log backfill")?;
             tx.execute_batch(&crate::replica::unconfirmed_schema())?;
             tx.execute_batch(crate::replica::GONE_UNCONFIRMED_SCHEMA)?;
             tx.execute_batch(crate::replica::FETCH_SCHEMA)?;
-            tx.execute_batch(crate::log::MARKS_SCHEMA)?;
             tx.execute_batch(crate::replica::REFRESH_SCHEMA)?;
             tx.commit()?;
         }
@@ -1019,8 +1023,29 @@ impl Store {
         Ok(())
     }
 
+    fn rebase_retired_from_zero(&self, rows: &[Thread]) -> Result<()> {
+        let gap = crate::warps::RETIRED_GAP;
+        let tx = self.conn.unchecked_transaction()?;
+        let mut stmt =
+            tx.prepare("UPDATE threads SET body=json_set(body,'$.position',?2) WHERE id=?1")?;
+        for (i, t) in rows.iter().enumerate() {
+            stmt.execute(params![t.id, (i as i64).saturating_mul(gap)])?;
+        }
+        drop(stmt);
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn sync_flag_schema_version(&self) -> Result<()> {
         sync_flag_schema_version_conn(&self.conn)
+    }
+
+    fn add_peer_cursors_flags(conn: &Connection) -> Result<()> {
+        match conn.execute_batch("ALTER TABLE peer_cursors ADD COLUMN flags TEXT") {
+            Ok(()) => Ok(()),
+            Err(err) if err.to_string().contains("duplicate column") => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     pub(crate) fn reload_flagged_threads_cache(&self) -> Result<()> {
@@ -2657,6 +2682,11 @@ impl Store {
         {
             bail!("Make this delegated thread independent before moving its placement separately");
         }
+        let family = if thread.placement != old.placement {
+            self.family(id)?
+        } else {
+            std::collections::HashSet::new()
+        };
         if thread.placement != old.placement {
             if thread.placement == Placement::Retired {
                 thread.last_used_at = self.now()?;
@@ -2666,19 +2696,38 @@ impl Store {
             } else {
                 1
             };
-            thread.position = self
-                .threads()?
-                .iter()
-                .filter(|t| t.id != id && t.placement == thread.placement)
-                .map(|t| t.position)
-                .max()
-                .map_or(0, |last| last.saturating_add(step));
+            let children_count = family.len();
+            thread.position = {
+                let all_retired: Vec<_> = self
+                    .threads()?
+                    .into_iter()
+                    .filter(|t| t.id != id && t.placement == Placement::Retired)
+                    .collect();
+                let max_retired = all_retired.iter().map(|t| t.position).max();
+                if thread.placement == Placement::Retired {
+                    match max_retired {
+                        None => 0,
+                        Some(last) => {
+                            let needed = (children_count as i64 + 2)
+                                .saturating_mul(crate::warps::RETIRED_GAP);
+                            if last > i64::MAX - needed {
+                                self.rebase_retired_from_zero(&all_retired)?;
+                                (all_retired.len() as i64).saturating_mul(crate::warps::RETIRED_GAP)
+                            } else {
+                                last.saturating_add(step)
+                            }
+                        }
+                    }
+                } else {
+                    self.threads()?
+                        .iter()
+                        .filter(|t| t.id != id && t.placement == thread.placement)
+                        .map(|t| t.position)
+                        .max()
+                        .map_or(0, |last| last.saturating_add(step))
+                }
+            };
         }
-        let family = if thread.placement != old.placement {
-            self.family(id)?
-        } else {
-            std::collections::HashSet::new()
-        };
         let mut children = self
             .threads()?
             .into_iter()
@@ -2695,7 +2744,38 @@ impl Store {
                     child.sleep = None;
                     child.nudge = None;
                 }
-                child.position = thread.position.saturating_add(index as i64 + 1);
+                child.position = if thread.placement == Placement::Retired {
+                    let offset = (index as i64 + 1)
+                        .checked_mul(crate::warps::RETIRED_GAP)
+                        .and_then(|o| thread.position.checked_add(o));
+                    match offset {
+                        Some(pos) if pos < i64::MAX - crate::warps::RETIRED_GAP => pos,
+                        _ => {
+                            self.rebase_retired_from_zero(
+                                &self
+                                    .threads()?
+                                    .into_iter()
+                                    .filter(|t| t.placement == Placement::Retired && t.id != id)
+                                    .collect::<Vec<_>>(),
+                            )?;
+                            let new_base = self
+                                .threads()?
+                                .iter()
+                                .filter(|t| {
+                                    t.placement == Placement::Retired
+                                        && t.id != id
+                                        && !family.contains(&t.id)
+                                })
+                                .map(|t| t.position)
+                                .max()
+                                .map_or(0, |m| m + crate::warps::RETIRED_GAP);
+                            thread.position = new_base;
+                            new_base + (index as i64 + 1) * crate::warps::RETIRED_GAP
+                        }
+                    }
+                } else {
+                    thread.position.saturating_add(index as i64 + 1)
+                };
             }
         }
         if self.owns(&old) {
@@ -4055,6 +4135,83 @@ pub(crate) fn sync_flag_schema_version_if_fenced(conn: &rusqlite::Connection) ->
 /// Sets `PRAGMA user_version` to 3 while any non-purged thread carries
 /// non-empty `flags` or any queued `peer_outbox` row carries protected
 /// `sourceFlags`, so pre-flags builds refuse to open the store and ship
+fn space_retired_positions_conn(conn: &rusqlite::Connection) -> Result<()> {
+    let done: bool = conn
+        .query_row(
+            "SELECT done FROM maintenance WHERE task='retired_spacing'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if done {
+        return Ok(());
+    }
+    let gap = crate::warps::RETIRED_GAP;
+    let rows: Vec<(String, i64)> = conn
+        .prepare(
+            "SELECT id, json_extract(body,'$.position') FROM threads \
+             WHERE json_extract(body,'$.placement')='retired' \
+             ORDER BY json_extract(body,'$.position'), id",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let needs_spacing = rows
+        .windows(2)
+        .any(|pair| pair[1].1.saturating_sub(pair[0].1) < 2);
+    let max_safe = i64::MAX - (rows.len() as i64 + 2).saturating_mul(gap);
+    let rebase = rows.iter().any(|(_, p)| *p > max_safe);
+    if !needs_spacing && !rebase {
+        conn.execute(
+            "INSERT OR REPLACE INTO maintenance(task, through, done) VALUES('retired_spacing', 0, 1)",
+            [],
+        )?;
+        return Ok(());
+    }
+    let mut updates: Vec<(&str, i64)> = Vec::new();
+    if rebase {
+        for (i, (id, _)) in rows.iter().enumerate() {
+            updates.push((id, (i as i64).saturating_mul(gap)));
+        }
+    } else {
+        let mut prev = rows[0].1;
+        for (id, old_pos) in rows.iter().skip(1) {
+            if old_pos.saturating_sub(prev) < 2 {
+                let new_pos = prev.saturating_add(gap);
+                updates.push((id, new_pos));
+                prev = new_pos;
+            } else {
+                prev = *old_pos;
+            }
+        }
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS _respace(id TEXT PRIMARY KEY, pos INTEGER NOT NULL)",
+    )?;
+    {
+        let mut ins = conn.prepare("INSERT INTO _respace(id, pos) VALUES(?1, ?2)")?;
+        for (id, pos) in &updates {
+            ins.execute(params![id, pos])?;
+        }
+    }
+    conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.position',r.pos) FROM _respace r WHERE threads.id=r.id",
+        [],
+    )?;
+    conn.execute_batch("DROP TABLE _respace")?;
+    conn.execute(
+        "INSERT OR REPLACE INTO maintenance(task, through, done) VALUES('retired_spacing', 0, 1)",
+        [],
+    )?;
+    info!(
+        updates = updates.len(),
+        "spaced retired thread positions by {gap}"
+    );
+    Ok(())
+}
+
 /// private-derived payloads; returns to 2 once none remain. Events archived
 /// out of the database raise it to 4 (`events_archive::fence`).
 pub(crate) fn sync_flag_schema_version_conn(conn: &rusqlite::Connection) -> Result<()> {

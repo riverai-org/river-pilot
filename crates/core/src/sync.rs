@@ -541,6 +541,11 @@ pub struct ReplicaArgs {
     pub refresh: Vec<String>,
     #[serde(default)]
     pub limit_bytes: Option<usize>,
+    /// When true, the owner counts flagged and refresh rows toward
+    /// `limitBytes` and returns any that did not fit in `extraRemaining`.
+    /// Older owners ignore this field and return everything in one reply.
+    #[serde(default)]
+    pub paged_extra: bool,
 }
 
 /// What a hub's copies of this host's threads need, as entries a peer's
@@ -724,23 +729,38 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
     // The threads the hub asks for again, and, at link-up, every thread with
     // flags: one a hub could not hold under an earlier link's terms may be
     // one it can now, with no change to name it.
-    let mut extra: BTreeSet<String> = args.refresh.iter().cloned().collect();
+    let mut flagged: Vec<String> = Vec::new();
     if args.full {
-        extra.extend(
+        flagged.extend(
             store
                 .flagged_threads()?
                 .into_iter()
-                .filter(|(_, host, _)| *host == store.host)
+                .filter(|(id, host, _)| *host == store.host && !records.added.contains(id))
                 .map(|(id, ..)| id),
         );
     }
-    let extra: Vec<String> = extra
-        .into_iter()
-        .filter(|id| !records.added.contains(id))
+    let views_flagged = views(store, &flagged)?;
+    let mut extra_remaining: Vec<String> = Vec::new();
+    for id in &flagged {
+        if args.paged_extra && records.bytes >= limit && !records.entries.is_empty() {
+            extra_remaining.push(id.clone());
+            continue;
+        }
+        records.add(store, id, views_flagged.get(id), false)?;
+    }
+    let refresh: Vec<String> = args
+        .refresh
+        .iter()
+        .filter(|id| !records.added.contains(id.as_str()))
+        .cloned()
         .collect();
-    let views_extra = views(store, &extra)?;
-    for id in &extra {
-        records.add(store, id, views_extra.get(id), false)?;
+    let views_refresh = views(store, &refresh)?;
+    for id in &refresh {
+        if args.paged_extra && records.bytes >= limit && !records.entries.is_empty() {
+            extra_remaining.push(id.clone());
+            continue;
+        }
+        records.add(store, id, views_refresh.get(id), false)?;
     }
     // A thread whose row is sent may be one the hub could not hold until now
     // (its flags cleared): its queue, its inbox, the queues its messages wait
@@ -797,7 +817,7 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
     if args.full {
         records.needs(store)?;
     }
-    Ok(json!({
+    let mut reply = json!({
         "entries": records.entries,
         "generation": generation,
         "through": through,
@@ -807,7 +827,17 @@ pub fn replica(store: &crate::store::Store, args: &ReplicaArgs) -> Result<Value>
         "needs": args.full,
         "queuedAll": full,
         "inboxAll": full,
-    }))
+    });
+    if !extra_remaining.is_empty() {
+        let still_remaining: Vec<String> = extra_remaining
+            .into_iter()
+            .filter(|id| !records.added.contains(id.as_str()))
+            .collect();
+        if !still_remaining.is_empty() {
+            reply["extraRemaining"] = json!(still_remaining);
+        }
+    }
+    Ok(reply)
 }
 
 /// Whether thread `id`, whose newest change is not this host's, was this

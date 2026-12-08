@@ -938,6 +938,40 @@ impl Catalog {
         self.resolve_preferring(config, name, true).await
     }
 
+    /// The model a thread spawned here for another host's thread runs on,
+    /// when that thread's model is `model` at the other host's provider
+    /// `provider`, which this host lacks: that exact model id at the first
+    /// provider here, in the configured order, that lists it. When no
+    /// provider here can be listed, the id at the only provider there is,
+    /// or the id alone, as routing takes a bare id, unless routing would
+    /// read its first segment as a provider here. Otherwise an error.
+    pub async fn inherited(&self, config: &Config, provider: &str, model: &str) -> Result<String> {
+        let ids = self.listed(config).await?;
+        if ids.is_empty() {
+            return match config.providers.as_slice() {
+                [only] => Ok(format!("{}/{model}", only.id)),
+                providers if crate::provider::split(providers, model).is_none() => {
+                    Ok(model.to_owned())
+                }
+                _ => bail!(
+                    "The caller's model is {model:?} at its host's provider {provider:?}, which {} does not have, and no provider there can be listed to find which serves it; pass model as <provider>/<model>",
+                    crate::remote_control::computer_name()
+                ),
+            };
+        }
+        config
+            .providers
+            .iter()
+            .map(|here| format!("{}/{model}", here.id))
+            .find(|reference| ids.contains(reference))
+            .with_context(|| {
+                format!(
+                    "The caller's model is {model:?} at its host's provider {provider:?}, which {} does not have, and no provider there lists {model:?}; pass model to choose one it serves",
+                    crate::remote_control::computer_name()
+                )
+            })
+    }
+
     /// `resolve`, always selecting a family's latest version.
     pub async fn newest(&self, config: &Config, name: &str) -> Result<Option<String>> {
         self.resolve_preferring(config, name, false).await

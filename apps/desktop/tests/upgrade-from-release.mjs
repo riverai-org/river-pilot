@@ -135,7 +135,7 @@ function seed(data, title, workspace, full) {
 /** What an upgrade must keep in a store: each table's rows by key, as a user sees them. */
 const TABLES = {
   threads:
-    "id AS k, json_object('title', body->>'title', 'placement', body->>'placement', 'position', body->>'position', 'model', body->>'model', 'warp', body->>'warp') AS v FROM threads ORDER BY body->>'position', id",
+    "id AS k, json_object('title', body->>'title', 'placement', body->>'placement', 'model', body->>'model', 'warp', body->>'warp') AS v FROM threads ORDER BY body->>'position', id",
   items:
     "thread_id || '/' || id AS k, json_object('seq', seq, 'kind', body->>'kind', 'state', body->>'state', 'text', body->>'text', 'output', body->>'$.tool.output') AS v FROM items",
   prs: "id AS k, thread_id || ' ' || (body->>'title') || ' ' || (body->>'state') AS v FROM prs",
@@ -150,8 +150,18 @@ export function readStore(data, config) {
     const entries = (sql) => db.prepare(`SELECT ${sql}`).all();
     const rows = (sql) => Object.fromEntries(entries(sql).map((row) => [row.k, row.v]));
     const tables = Object.entries(TABLES).map(([table, sql]) => [table, rows(sql)]);
+    const threadOrder = entries(
+      "body->>'placement' AS placement, id AS k FROM threads ORDER BY body->>'position', id",
+    ).reduce((acc, row) => {
+      (acc[row.placement] ??= []).push(row.k);
+      return acc;
+    }, {});
+    const order = Object.fromEntries(
+      Object.entries(threadOrder).map(([p, ids]) => [p, ids.join(',')]),
+    );
+    const positions = rows("id AS k, body->>'position' AS v FROM threads");
     const settings = { 'config.toml': readFileSync(join(config, 'config.toml'), 'utf8') };
-    return { ...Object.fromEntries(tables), settings };
+    return { ...Object.fromEntries(tables), thread_order: order, thread_positions: positions, settings };
   } finally {
     db.close();
   }
@@ -167,16 +177,46 @@ export function differences(before, after, grows = false) {
     const now = after[table] ?? {};
     const keys = Object.keys(rows);
     const missing = keys.filter((key) => !(key in now));
-    const changed = keys.filter((key) => key in now && now[key] !== rows[key]);
-    if (missing.length)
-      found.push(`${table}: ${missing.length} of ${keys.length} rows missing, first ${missing[0]}`);
-    const [first] = changed;
-    if (first) found.push(`${table}: ${changed.length} changed, first ${first}: ${now[first]}`);
-    const count = Object.keys(now).length;
-    if (!APPEND_ONLY.has(table) && count !== keys.length && !(grows && count > keys.length))
-      found.push(`${table}: ${keys.length} rows before the upgrade, ${count} after`);
+    if (table === 'thread_positions') continue;
+    if (table === 'thread_order') {
+      const changed = keys.filter((key) => {
+        if (!(key in now)) return false;
+        if (rows[key] === now[key]) return false;
+        if (!grows) return true;
+        const before_ids = rows[key].split(',');
+        const after_ids = now[key].split(',');
+        let j = 0;
+        for (const id of before_ids) {
+          while (j < after_ids.length && after_ids[j] !== id) j++;
+          if (j >= after_ids.length) return true;
+          j++;
+        }
+        return false;
+      });
+      if (missing.length)
+        found.push(`${table}: ${missing.length} of ${keys.length} placements missing, first ${missing[0]}`);
+      const [first] = changed;
+      if (first) found.push(`${table}: ${changed.length} placements reordered, first ${first}`);
+    } else {
+      const changed = keys.filter((key) => key in now && now[key] !== rows[key]);
+      if (missing.length)
+        found.push(`${table}: ${missing.length} of ${keys.length} rows missing, first ${missing[0]}`);
+      const [first] = changed;
+      if (first) found.push(`${table}: ${changed.length} changed, first ${first}: ${now[first]}`);
+      const count = Object.keys(now).length;
+      if (!APPEND_ONLY.has(table) && count !== keys.length && !(grows && count > keys.length))
+        found.push(`${table}: ${keys.length} rows before the upgrade, ${count} after`);
+    }
   }
   return found;
+}
+
+export function positionDifferences(before, after) {
+  const bp = before.thread_positions ?? {};
+  const ap = after.thread_positions ?? {};
+  const changed = Object.keys(bp).filter((id) => id in ap && bp[id] !== ap[id]);
+  if (changed.length) return [`thread_positions: ${changed.length} changed, first ${changed[0]}: ${bp[changed[0]]} → ${ap[changed[0]]}`];
+  return [];
 }
 
 /**

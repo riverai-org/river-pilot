@@ -16,6 +16,8 @@ fn question(id: &str, answer: Option<Answer>) -> Question {
         question: "Arm auto-merge?".into(),
         options: vec!["Yes".into(), "No".into()],
         multiple: false,
+        recommendation: None,
+        recommendations: Vec::new(),
         answer,
     }
 }

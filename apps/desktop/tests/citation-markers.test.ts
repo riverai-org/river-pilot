@@ -48,6 +48,11 @@ it('shows a need without its markers and leaves what finds it again as declared'
     title: `Check the price ${marker('turn0view0')}`,
     body: `1. Open it ${marker('turn0view0')}\n2. Decide`,
     blockedOn: `Choose one. ${marker('turn0view0')}`,
+    recommendation: `Option A ${marker('turn0view0')}`,
+    recommendations: [
+      `Option A ${marker('turn0view0')}`,
+      `Option B ${marker('turn1view0')}`,
+    ],
     url: '',
     version: 'v1',
   } as NeedsHuman;
@@ -56,7 +61,16 @@ it('shows a need without its markers and leaves what finds it again as declared'
     title: 'Check the price',
     body: '1. Open it\n2. Decide',
     blockedOn: 'Choose one.',
+    recommendation: 'Option A',
+    recommendations: ['Option A', 'Option B'],
   });
-  const plain = { ...need, title: 'Check the price', body: undefined, blockedOn: undefined };
+  const plain = {
+    ...need,
+    title: 'Check the price',
+    body: undefined,
+    blockedOn: undefined,
+    recommendation: 'Option A',
+    recommendations: ['Option A', 'Option B'],
+  };
   expect(shownNeed(plain)).toBe(plain);
 });

@@ -35,6 +35,10 @@ mod linux_resize;
 mod notification_fixture;
 #[cfg(target_os = "macos")]
 mod notifications;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod page_preview;
+#[cfg(not(target_os = "macos"))]
 mod page_preview;
 #[cfg(target_os = "linux")]
 mod pinch;

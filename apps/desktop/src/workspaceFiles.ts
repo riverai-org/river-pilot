@@ -12,10 +12,15 @@ export type BasenameIndex = ReadonlyMap<string, string | null>;
 interface Entry {
   paths?: string[];
   basenames?: BasenameIndex;
+  /** The listing's identity on its host: asked again with it, the host answers `unchanged`. */
+  etag?: string;
   error?: string;
   fetchedAt: number;
   inFlight?: Promise<void>;
 }
+
+/** What `list_workspace_files` answers: a bare list from a host that predates `known`. */
+type Listing = string[] | { etag?: string; paths?: string[]; unchanged?: boolean };
 
 const TTL_MS = 30_000;
 const entries = new Map<string, Entry>();
@@ -68,7 +73,11 @@ function subscribe(key: string, listener: () => void): () => void {
   };
 }
 
-/** Ensures `list_workspace_files` has been fetched (or deduplicates an in-flight call) for `(cwd, host)`. */
+/**
+ * Lists the files of `(cwd, host)`, or joins the listing under way. A listing
+ * younger than `TTL_MS` is kept unless `force`; an older one is asked after by
+ * its etag, and its host sends the files again only when they changed.
+ */
 export function ensureWorkspaceFiles(
   cwd: string,
   host: string | null,
@@ -82,32 +91,35 @@ export function ensureWorkspaceFiles(
     return Promise.resolve(existing);
   }
   const entry: Entry = existing ?? { fetchedAt: 0 };
-  const promise = invoke<unknown>(
-    'list_workspace_files',
-    fileArgs(cwd, host === null ? null : { host }),
-  )
+  const held = existing?.paths && existing.etag ? existing : undefined;
+  const promise = invoke<Listing>('list_workspace_files', {
+    ...fileArgs(cwd, host === null ? null : { host }),
+    known: held?.etag ?? '',
+  })
     .then((listed) => {
-      const paths = Array.isArray(listed)
-        ? listed.filter((item): item is string => typeof item === 'string')
-        : undefined;
-      const next: Entry = paths
-        ? {
-            paths,
-            basenames: buildBasenameIndex(paths),
-            fetchedAt: Date.now(),
-          }
-        : {
-            paths: existing?.paths,
-            basenames: existing?.basenames,
-            fetchedAt: Date.now(),
-          };
-      entries.set(key, next);
+      const reply = Array.isArray(listed) ? { paths: listed } : (listed ?? {});
+      if (reply.unchanged && held) {
+        entries.set(key, { ...held, error: undefined, inFlight: undefined, fetchedAt: Date.now() });
+        return notify(key);
+      }
+      if (!Array.isArray(reply.paths))
+        throw new Error(
+          `list_workspace_files for ${cwd} on ${host ?? 'this machine'} returned no files`,
+        );
+      const paths = reply.paths.filter((item): item is string => typeof item === 'string');
+      entries.set(key, {
+        paths,
+        basenames: buildBasenameIndex(paths),
+        etag: reply.etag,
+        fetchedAt: Date.now(),
+      });
       notify(key);
     })
     .catch((error: unknown) => {
       entries.set(key, {
         paths: existing?.paths,
         basenames: existing?.basenames,
+        etag: existing?.etag,
         error: String(error),
         fetchedAt: Date.now(),
       });
@@ -139,6 +151,11 @@ export function setWorkspaceFilesForTest(
 /** Clears all cached workspace file indexes (for tests). */
 export function clearWorkspaceFilesCache() {
   entries.clear();
+}
+
+/** The files of `(cwd, host)` as last listed, if they are. */
+export function cachedWorkspaceFiles(cwd: string, host: string | null): string[] | undefined {
+  return entries.get(workspaceKey(cwd, host))?.paths;
 }
 
 /** Returns the cached basename index synchronously if already loaded. */

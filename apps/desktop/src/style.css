@@ -7997,6 +7997,101 @@ body,
   opacity: 0.12;
   user-select: none;
 }
+/* The tabs and the + button beside them share the space between chat-tab and strip-tools. */
+.workspace-tab-area {
+  display: flex;
+  align-items: center;
+  flex: 1 1 0;
+  height: 100%;
+  min-width: 0;
+  container-type: inline-size;
+}
+.editor-tabstrip {
+  display: flex;
+  align-items: center;
+  flex: 0 1 auto;
+  height: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+/* Pinned tabs stay fixed on the left even while unpinned tabs scroll; cap their width in narrow panes. */
+.editor-tabs-pinned {
+  display: flex;
+  align-items: center;
+  flex: none;
+  height: 100%;
+  padding: 0 0 0 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  max-width: max(40cqi, calc(100cqi - 160px));
+}
+.editor-tabstrip:not(.has-unpinned) > .editor-tabs-pinned {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  padding-right: 2px;
+}
+.editor-tabstrip[data-pinned-overflow='true']:not([data-pinned-scrolled='true'])
+  > .editor-tabs-pinned {
+  mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+}
+.editor-tabstrip[data-pinned-scrolled='true']:not([data-pinned-overflow='true'])
+  > .editor-tabs-pinned {
+  mask-image: linear-gradient(to right, transparent, #000 14px);
+}
+.editor-tabstrip[data-pinned-scrolled='true'][data-pinned-overflow='true'] > .editor-tabs-pinned {
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 14px,
+    #000 calc(100% - 14px),
+    transparent
+  );
+}
+.editor-tabs-divider {
+  position: relative;
+  flex: none;
+  width: 1px;
+  height: var(--tab-height);
+  margin: 0 3px;
+  pointer-events: none;
+}
+.editor-tabs-divider::before {
+  content: '';
+  position: absolute;
+  inset: 6px 0;
+  background: color-mix(in srgb, var(--text) 18%, transparent);
+}
+.editor-tabstrip:not([data-scrolled='true']):not([data-pinned-overflow='true']):has(
+    .editor-tabs-pinned > .editor-tab:last-child:is(.active, .dragging)
+  )
+  > .editor-tabs-divider::before,
+.editor-tabstrip:not([data-scrolled='true']):not([data-pinned-overflow='true']):has(
+    .editor-tabs > .editor-tab:first-child:is(.active, .dragging)
+  )
+  > .editor-tabs-divider::before {
+  opacity: 0;
+}
+.editor-tabstrip:is([data-scrolled='true'], [data-pinned-overflow='true'])
+  > .editor-tabs-divider::before {
+  inset: 4px 0;
+  background: color-mix(in srgb, var(--text) 24%, transparent);
+}
+.editor-tabstrip[data-scrolled='true'] > .editor-tabs-divider::after {
+  content: '';
+  position: absolute;
+  left: 1px;
+  top: 0;
+  bottom: 0;
+  width: 10px;
+  background: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--text) 8%, transparent),
+    transparent
+  );
+  z-index: 1;
+}
 .editor-tabs {
   display: flex;
   align-items: center;
@@ -8008,8 +8103,15 @@ body,
   min-width: 0;
   scrollbar-width: none;
 }
+.editor-tabstrip.has-pinned > .editor-tabs {
+  padding-left: 0;
+}
+.editor-tabstrip.has-pinned:not(.has-unpinned) > .editor-tabs {
+  padding: 0;
+}
 /* The thread's own tab is one of the tabs: the next follows it as a tab follows a tab. */
-.chat-tab + .editor-tabs {
+.chat-tab + .workspace-tab-area .editor-tabs-pinned,
+.chat-tab + .workspace-tab-area .editor-tabs {
   padding-left: 0;
 }
 /* The chat, the first tab of the strip while the pane is in the chat's place. It stays put. */
@@ -8121,7 +8223,12 @@ body,
   }
 }
 .editor-tab + .editor-tab::before,
-.chat-tab + .editor-tabs > .editor-tab:first-child::before {
+.chat-tab + .workspace-tab-area .editor-tabs-pinned > .editor-tab:first-child::before,
+.chat-tab
+  + .workspace-tab-area
+  .editor-tabstrip:not(.has-pinned)
+  > .editor-tabs
+  > .editor-tab:first-child::before {
   content: '';
   position: absolute;
   left: 0;
@@ -8133,7 +8240,12 @@ body,
 /* No hairline beside the pill or a tab in hand. */
 .editor-tab:is(.active, .dragging)::before,
 .editor-tab:is(.active, .dragging) + .editor-tab::before,
-.chat-tab.active + .editor-tabs > .editor-tab:first-child::before {
+.chat-tab.active + .workspace-tab-area .editor-tabs-pinned > .editor-tab:first-child::before,
+.chat-tab.active
+  + .workspace-tab-area
+  .editor-tabstrip:not(.has-pinned)
+  > .editor-tabs
+  > .editor-tab:first-child::before {
   display: none;
 }
 .editor-tab:not(.active):hover {
@@ -8151,7 +8263,7 @@ body,
   cursor: grabbing;
 }
 /* While one tab is held, the others stay still under the pointer. */
-.editor-tabs:has(.dragging) .editor-tab:not(.dragging) {
+.editor-tabstrip:has(.dragging) .editor-tab:not(.dragging) {
   pointer-events: none;
 }
 .editor-tab.dragging button {
@@ -8254,11 +8366,6 @@ body,
   font-size: 9px;
   line-height: 1;
   color: var(--accent);
-}
-.editor-tab.pinned + .editor-tab:not(.pinned)::before {
-  top: 6px;
-  bottom: 6px;
-  background: color-mix(in srgb, var(--text) 18%, transparent);
 }
 /* Chrome-style Search Tabs popover anchored to the tab strip. */
 .tab-search {

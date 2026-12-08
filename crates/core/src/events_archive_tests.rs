@@ -433,9 +433,40 @@ fn live_pages(store: &Store) -> Result<(i64, i64, i64)> {
 
 /// Archives a synthetic store of `RIVER_PILOT_COLD_EVENTS_BENCH_MB` (2 by
 /// default) of transcript payload across threads, and prints throughput,
+#[test]
+fn archive_preserves_history_and_reclaims_incrementally() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let cwd = root.path().to_str().unwrap().to_owned();
+    let mut threads = Vec::new();
+    for _ in 0..3 {
+        let id = create(&mut store, &cwd)?;
+        for n in 1..=10 {
+            turn(&mut store, &id, n, 200)?;
+        }
+        compaction(&mut store, &id, "summary")?;
+        threads.push(id);
+    }
+    let before_history: Vec<Value> = threads
+        .iter()
+        .map(|id| history(&store, id))
+        .collect::<Result<_>>()?;
+    store.archive_cold_events(&Limits::default_now())?;
+    let step = store.reclaim_cold_pages(64)?;
+    assert!(step.incremental, "a new store reclaims incrementally");
+    store.rehydrate_cold_events()?;
+    let after_history: Vec<Value> = threads
+        .iter()
+        .map(|id| history(&store, id))
+        .collect::<Result<_>>()?;
+    assert_eq!(after_history, before_history, "archiving is lossless");
+    Ok(())
+}
+
 /// write-lock holds, compression and the store's live pages before and
 /// after.
 #[test]
+#[ignore = "slow benchmark; runs with 2 MiB default or RIVER_PILOT_COLD_EVENTS_BENCH_MB"]
 fn benchmark_archive_throughput_holds_and_reclaimed_pages() -> Result<()> {
     let megabytes: usize = std::env::var("RIVER_PILOT_COLD_EVENTS_BENCH_MB")
         .ok()
@@ -786,5 +817,104 @@ fn a_restore_elsewhere_rewrites_archived_paths_as_it_rewrites_hot_ones() -> Resu
     };
     assert_eq!(relocated(&archived)?, relocated(&hot)?);
     assert!(events_archive::segments(&archived, &source, i64::MAX)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn partial_rehydration_preserves_through_and_anchor_while_segments_remain() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let source = compacted_thread(&mut store, root.path().to_str().unwrap())?;
+    let before_events = events(&store, &source)?;
+    let before_history = history(&store, &source)?;
+    store.archive_cold_events(&NOW)?;
+    let segments = events_archive::segments(&store.conn, &source, i64::MAX)?;
+    assert!(
+        segments.len() >= 2,
+        "need at least two segments: got {}",
+        segments.len()
+    );
+    let last = segments.last().unwrap();
+    let good_data: Vec<u8> = store.conn.query_row(
+        "SELECT data FROM events_archive_segments WHERE thread_id=?1 AND first_seq=?2",
+        rusqlite::params![source, last.first_seq],
+        |row| row.get(0),
+    )?;
+    store.conn.execute(
+        "UPDATE events_archive_segments SET data=X'00' WHERE thread_id=?1 AND first_seq=?2",
+        rusqlite::params![source, last.first_seq],
+    )?;
+    let result = store.rehydrate_cold_events();
+    assert!(result.is_err(), "corrupt segment fails rehydration");
+    let remaining = events_archive::segments(&store.conn, &source, i64::MAX)?;
+    assert!(
+        remaining.iter().all(|s| s.first_seq == last.first_seq),
+        "earlier segments were restored before the corrupt one"
+    );
+    let hot_after_partial = events(&store, &source)?;
+    assert!(
+        hot_after_partial.len() > before_events.len() - hot_after_partial.len(),
+        "earlier segments' events are present in hot events table"
+    );
+    let (through, anchor): (Option<i64>, Option<i64>) = store.conn.query_row(
+        "SELECT through, anchor FROM events_archive_threads WHERE thread_id=?1",
+        [&source],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert!(through.is_some(), "through preserved while segments remain");
+    assert!(anchor.is_some(), "anchor preserved while segments remain");
+    store.conn.execute(
+        "UPDATE events_archive_segments SET data=?3 WHERE thread_id=?1 AND first_seq=?2",
+        rusqlite::params![source, last.first_seq, good_data],
+    )?;
+    store.rehydrate_cold_events()?;
+    let final_segments = events_archive::segments(&store.conn, &source, i64::MAX)?;
+    assert!(final_segments.is_empty(), "all segments restored");
+    assert_eq!(
+        events(&store, &source)?,
+        before_events,
+        "restored events match pre-archive snapshot"
+    );
+    assert_eq!(
+        history(&store, &source)?,
+        before_history,
+        "history matches after full restore"
+    );
+    Ok(())
+}
+
+#[test]
+fn newest_cold_stops_at_first_matching_segment_without_decompressing_earlier() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let source = compacted_thread(&mut store, root.path().to_str().unwrap())?;
+    store.archive_cold_events(&NOW)?;
+    let segments = events_archive::segments(&store.conn, &source, i64::MAX)?;
+    assert!(
+        segments.len() >= 2,
+        "need at least two segments: got {}",
+        segments.len()
+    );
+    let newest_seg = segments.last().unwrap();
+    let rows = events_archive::load(&store.conn, newest_seg)?;
+    let last_seq = rows.last().unwrap().seq;
+    for seg in &segments[..segments.len() - 1] {
+        store.conn.execute(
+            "UPDATE events_archive_segments SET data=X'00' WHERE thread_id=?1 AND first_seq=?2",
+            rusqlite::params![source, seg.first_seq],
+        )?;
+    }
+    let found = events_archive::newest(&store.conn, &source, 0..=i64::MAX, |_| true)?
+        .expect("the newest segment is decompressed");
+    assert!(
+        found.seq >= newest_seg.first_seq,
+        "newest must come from the latest segment; seq {} < first {}",
+        found.seq,
+        newest_seg.first_seq
+    );
+    assert_eq!(
+        found.seq, last_seq,
+        "found the last row in the newest segment"
+    );
     Ok(())
 }
