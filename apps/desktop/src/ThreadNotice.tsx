@@ -1,10 +1,11 @@
 import { memo, useEffect, useState, type ReactNode } from 'react';
 import { workflow, type ThreadPatch } from './api';
-import { formatGap, safeElapsedMs } from './HostChip';
-import { hostMigration, hostName, hostOf, isHostRefusal, useHosts } from './hosts';
+import { formatGap, RECONNECT_GRACE_MS, safeElapsedMs } from './HostChip';
+import { hostLabel, hostMigration, hostName, hostOf, isHostRefusal, useHosts } from './hosts';
 import { resumeClicked } from './SessionRestore';
 import { threadNotice, type ThreadNoticeKind } from './noticeKind';
 import { sleepLabel } from './threadSleep';
+import type { TranscriptStale } from './transcripts';
 import type { Thread } from './types';
 
 const icons: Record<ThreadNoticeKind, ReactNode> = {
@@ -36,10 +37,12 @@ const icons: Record<ThreadNoticeKind, ReactNode> = {
  */
 export const ThreadNotice = memo(function ThreadNotice({
   thread,
+  stale,
   save,
   fail,
 }: {
   thread: Thread;
+  stale?: TranscriptStale;
   save(patch: ThreadPatch): Promise<Thread>;
   fail(error: unknown): void;
 }) {
@@ -47,6 +50,7 @@ export const ThreadNotice = memo(function ThreadNotice({
   const [sent, setSent] = useState<ThreadNoticeKind>();
   const hosts = useHosts();
   const ownerLink = hostOf(thread, hosts);
+  const remote = !!thread.host && thread.host !== hosts.self.id;
   const migration = hostMigration(ownerLink);
   const migrating = migration ? ownerLink : null;
   const isMigrating = migrating !== null;
@@ -55,6 +59,12 @@ export const ThreadNotice = memo(function ThreadNotice({
       ? ownerLink
       : null;
   const [now, setNow] = useState(() => Date.now());
+  const downSince =
+    !isMigrating &&
+    ownerLink &&
+    (ownerLink.state === 'connecting' || ownerLink.state === 'reconnecting')
+      ? ownerLink.since
+      : undefined;
   useEffect(() => {
     if (!isMigrating) return;
     const immediate = setTimeout(() => setNow(Date.now()), 0);
@@ -64,6 +74,15 @@ export const ThreadNotice = memo(function ThreadNotice({
       clearInterval(timer);
     };
   }, [isMigrating]);
+  useEffect(() => {
+    if (!downSince) return;
+    const parsed = Date.parse(downSince);
+    const wait = Number.isFinite(parsed)
+      ? Math.max(0, parsed + RECONNECT_GRACE_MS - Date.now())
+      : 0;
+    const timer = setTimeout(() => setNow(Date.now()), wait);
+    return () => clearTimeout(timer);
+  }, [downSince]);
 
   if (migrating) {
     const label = hostName(thread, hosts);
@@ -154,6 +173,52 @@ export const ThreadNotice = memo(function ThreadNotice({
   }
 
   const kind = threadNotice(thread);
+  if (!kind && remote && ownerLink?.state !== 'incompatible') {
+    const label =
+      (stale?.host ? hostLabel(stale.host, hosts) : undefined) || hostName(thread, hosts);
+    const downElapsed = downSince ? safeElapsedMs(now, undefined, downSince) : null;
+    const linkDownPastGrace =
+      !!ownerLink &&
+      (ownerLink.state === 'connecting' || ownerLink.state === 'reconnecting') &&
+      (downElapsed === null || downElapsed >= RECONNECT_GRACE_MS);
+    const syncing =
+      !linkDownPastGrace &&
+      ((ownerLink?.state === 'connected' && ownerLink.synced === false) ||
+        stale?.state === 'syncing' ||
+        stale?.state === 'fetching' ||
+        (!!stale && !stale.state));
+    const offline =
+      !syncing &&
+      (linkDownPastGrace || (stale?.state === 'offline' && ownerLink?.state !== 'connected'));
+    if (syncing || offline) {
+      const titleText = syncing
+        ? `Not up to date — syncing with ${label}…`
+        : `${label} is unreachable.`;
+      const detailText = syncing
+        ? 'Showing cached messages while newer ones load.'
+        : 'Not up to date; showing cached messages.';
+      return (
+        <div className="thread-notice-slot">
+          <div
+            className="thread-notice thread-freshness"
+            role="status"
+            aria-label="Thread sync status"
+            data-kind={syncing ? 'syncing' : 'offline'}
+          >
+            <span
+              className={`status-dot ${syncing ? 'connecting' : 'failed'}`}
+              aria-hidden="true"
+            />
+            <p className="thread-notice-text" title={`${titleText} ${detailText}`}>
+              <strong>{titleText}</strong>
+              <span> {detailText}</span>
+            </p>
+          </div>
+        </div>
+      );
+    }
+  }
+
   if (!kind) return null;
   const run = (request: Promise<unknown>) => {
     setSent(kind);

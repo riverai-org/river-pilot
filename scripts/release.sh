@@ -124,12 +124,466 @@ require() {
 }
 printf 'River Pilot %s, built from %s.\n' "$RIVER_PILOT_BUILD_ID" "$RIVER_PILOT_COMMIT_SHA" > "$out/notes.md"
 
-# The tags endpoint omits drafts, so search the release list, which includes them.
+GH_RETRY_BASE_SECS=${RIVER_PILOT_GH_RETRY_BASE_SECS:-5}
+GH_MAX_DRAFT_PAGES=${RIVER_PILOT_GH_MAX_DRAFT_PAGES:-20}
+GH_LAST_STATUS=""
+GH_LAST_REQ_ID="none"
+GH_LAST_RL_REMAINING="unknown"
+GH_LAST_RETRYABLE=false
+GH_LAST_EXIT=0
+GH_LAST_ERR=""
+GH_QUIET_404=false
+
+gh_extract_status() {
+  local err_file=$1
+  [ -s "$err_file" ] || return 0
+  # Matches both `gh api` ("gh: ... (HTTP 502)") and `gh release`
+  # ("HTTP 502: Bad Gateway (...)" or "HTTP 503 (https://...)").
+  sed -nE 's/(^|.*[^A-Za-z0-9])HTTP ([0-9]{3})([^0-9]|$).*/\2/p' "$err_file" | head -n 1 || true
+}
+
+gh_file_sha256() {
+  if command -v shasum > /dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    sha256sum "$1" | awk '{print $1}'
+  fi
+}
+
+gh_file_size() {
+  wc -c < "$1" | tr -d '[:space:]'
+}
+
+# Split `gh api -i` output into HTTP status, diagnostic headers (never reading
+# authorization headers), and raw response body. Also accepts raw JSON without
+# `-i` headers from minimal test mocks.
+gh_api_parse_response() {
+  local raw_file=$1 err_file=$2 body_out=$3
+  local src_file="$raw_file" next_file="${raw_file}.next" hdr_file="${raw_file}.hdr"
+  local first_line="" status="" req_id="" rl_rem=""
+
+  while true; do
+    first_line=""
+    if [ -s "$src_file" ]; then
+      IFS= read -r first_line < "$src_file" || true
+      first_line=${first_line%$'\r'}
+    fi
+    if [[ "$first_line" != HTTP/* ]]; then
+      if [ "$src_file" != "$body_out" ]; then
+        cp "$src_file" "$body_out"
+      fi
+      break
+    fi
+    rm -f "$hdr_file" "$next_file"
+    awk '
+      BEGIN { in_body = 0 }
+      !in_body {
+        line = $0
+        sub(/\r$/, "", line)
+        if (line == "") { in_body = 1; next }
+        print line > hdr
+        next
+      }
+      { print > body }
+    ' hdr="$hdr_file" body="$next_file" "$src_file"
+    [ -f "$next_file" ] || : > "$next_file"
+    status=$(awk 'NR == 1 { print $2; exit }' "$hdr_file" 2>/dev/null || true)
+    req_id=$(awk 'tolower($0) ~ /^x-github-request-id:/ { val = $0; sub(/^[^:]*:[[:space:]]*/, "", val); sub(/[[:space:]]*$/, "", val); print val; exit }' "$hdr_file" 2>/dev/null || true)
+    rl_rem=$(awk 'tolower($0) ~ /^x-ratelimit-remaining:/ { val = $0; sub(/^[^:]*:[[:space:]]*/, "", val); sub(/[[:space:]]*$/, "", val); print val; exit }' "$hdr_file" 2>/dev/null || true)
+    mv -f "$next_file" "$body_out"
+    src_file="$body_out"
+    case "$status" in
+      1[0-9][0-9]|3[0-9][0-9]) continue ;;
+      *) break ;;
+    esac
+  done
+  rm -f "$hdr_file" "$next_file"
+
+  if [ -z "$status" ] && [ -s "$err_file" ]; then
+    status=$(gh_extract_status "$err_file")
+  fi
+  GH_LAST_STATUS=$status
+  GH_LAST_REQ_ID=${req_id:-none}
+  GH_LAST_RL_REMAINING=${rl_rem:-unknown}
+}
+
+# Retry ONLY for HTTP 403 "Resource not accessible by integration", 5xx, TLS,
+# and connection resets. Never retry 401, 404, 422, or other 4xx responses.
+gh_is_retryable_failure() {
+  local status=$1 err_file=$2 body_file=$3
+  case "$status" in
+    401|404|422)
+      return 1
+      ;;
+    403)
+      if grep -qi "Resource not accessible by integration" "$err_file" "$body_file" 2>/dev/null; then
+        return 0
+      fi
+      return 1
+      ;;
+    5[0-9][0-9])
+      return 0
+      ;;
+    4[0-9][0-9])
+      return 1
+      ;;
+  esac
+  # Transport-level failure (no HTTP status, or 2xx headers arrived before a
+  # mid-body reset): retry TLS and connection resets only. All 4xx statuses have
+  # already been handled above.
+  if grep -qiE "tls|connection reset" "$err_file" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
+gh_api_once() {
+  local body_out=$1 endpoint=$2
+  shift 2
+  local method="GET" prev="" arg
+  for arg in ${1+"$@"}; do
+    if [ "$prev" = "--method" ] || [ "$prev" = "-X" ]; then
+      method=$arg
+      break
+    fi
+    prev=$arg
+  done
+  local raw_file="${body_out}.raw.$$" err_file="${body_out}.err.$$"
+  local rc=0
+  gh api ${1+"$@"} -i "$endpoint" > "$raw_file" 2> "$err_file" || rc=$?
+  gh_api_parse_response "$raw_file" "$err_file" "$body_out"
+  GH_LAST_EXIT=$rc
+  GH_LAST_ERR=""
+  if [ -s "$err_file" ]; then
+    GH_LAST_ERR=$(cat "$err_file")
+  fi
+  if [ "$rc" -eq 0 ]; then
+    GH_LAST_RETRYABLE=false
+    rm -f "$raw_file" "$err_file"
+    return 0
+  fi
+  if gh_is_retryable_failure "$GH_LAST_STATUS" "$err_file" "$body_out"; then
+    GH_LAST_RETRYABLE=true
+  else
+    GH_LAST_RETRYABLE=false
+  fi
+  if ! { [ "$GH_QUIET_404" = true ] && [ "$GH_LAST_STATUS" = "404" ]; }; then
+    echo "gh api $method $endpoint failed (exit $rc, status=${GH_LAST_STATUS:-none}, x-github-request-id=$GH_LAST_REQ_ID, x-ratelimit-remaining=$GH_LAST_RL_REMAINING)" >&2
+    if [ -s "$err_file" ]; then
+      cat "$err_file" >&2
+    fi
+  fi
+  rm -f "$raw_file" "$err_file"
+  return "$rc"
+}
+
+retry_gh_api() {
+  local body_out=$1 endpoint=$2
+  shift 2
+  local attempt delay
+  for attempt in 1 2 3; do
+    if gh_api_once "$body_out" "$endpoint" ${1+"$@"}; then
+      return 0
+    fi
+    if [ "$GH_LAST_RETRYABLE" != true ] || [ "$attempt" -eq 3 ]; then
+      return "$GH_LAST_EXIT"
+    fi
+    delay=$((attempt * GH_RETRY_BASE_SECS))
+    echo "Retrying gh api $endpoint in ${delay}s (attempt $((attempt + 1))/3)" >&2
+    sleep "$delay"
+  done
+}
+
+delete_release_asset() {
+  local asset_id=$1 attempt delay
+  for attempt in 1 2 3; do
+    if [ "$attempt" -gt 1 ]; then
+      GH_QUIET_404=true
+    fi
+    if gh_api_once "$out/delete-asset.out" "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" --method DELETE; then
+      GH_QUIET_404=false
+      return 0
+    fi
+    GH_QUIET_404=false
+    if [ "$attempt" -gt 1 ] && [ "$GH_LAST_STATUS" = "404" ]; then
+      return 0
+    fi
+    if [ "$GH_LAST_RETRYABLE" != true ] || [ "$attempt" -eq 3 ]; then
+      return "$GH_LAST_EXIT"
+    fi
+    delay=$((attempt * GH_RETRY_BASE_SECS))
+    echo "Retrying DELETE repos/$GITHUB_REPOSITORY/releases/assets/$asset_id in ${delay}s (attempt $((attempt + 1))/3)" >&2
+    sleep "$delay"
+  done
+}
+
+retry_gh_cmd() {
+  local endpoint_hint=$1
+  shift
+  local attempt rc status delay err_file="$out/gh-cmd.err.$$"
+  for attempt in 1 2 3; do
+    rc=0
+    if gh ${1+"$@"} 2> "$err_file"; then
+      rm -f "$err_file"
+      return 0
+    else
+      rc=$?
+    fi
+    status=$(gh_extract_status "$err_file")
+    echo "gh $1 ($endpoint_hint) failed (attempt $attempt/3, exit $rc, status=${status:-none}, x-github-request-id=none, x-ratelimit-remaining=unknown)" >&2
+    if [ -s "$err_file" ]; then
+      cat "$err_file" >&2
+    fi
+    if ! gh_is_retryable_failure "$status" "$err_file" /dev/null || [ "$attempt" -eq 3 ]; then
+      rm -f "$err_file"
+      return "$rc"
+    fi
+    rm -f "$err_file"
+    delay=$((attempt * GH_RETRY_BASE_SECS))
+    echo "Retrying gh $1 ($endpoint_hint) in ${delay}s (attempt $((attempt + 1))/3)" >&2
+    sleep "$delay"
+  done
+}
+
+# Downloads release assets into a clean per-attempt scratch directory and moves
+# them into `$dest_dir` only on complete success so partial transfers never leave
+# stale files or fail retries with "file already exists".
+retry_gh_download() {
+  local release_tag=$1 dest_dir=$2
+  shift 2
+  local attempt rc status delay stage_dir err_file="$out/gh-dl.err.$$" downloaded
+  for attempt in 1 2 3; do
+    stage_dir="$out/dl-attempt-${attempt}.$$"
+    rm -rf "$stage_dir"
+    mkdir -p "$stage_dir"
+    rc=0
+    if gh release download "$release_tag" --repo "$GITHUB_REPOSITORY" --dir "$stage_dir" ${1+"$@"} 2> "$err_file"; then
+      mkdir -p "$dest_dir"
+      for downloaded in "$stage_dir"/*; do
+        [ -e "$downloaded" ] || continue
+        mv -f "$downloaded" "$dest_dir/"
+      done
+      rm -rf "$stage_dir" "$err_file"
+      return 0
+    else
+      rc=$?
+    fi
+    rm -rf "$stage_dir"
+    status=$(gh_extract_status "$err_file")
+    echo "gh release download ($release_tag) failed (attempt $attempt/3, exit $rc, status=${status:-none}, x-github-request-id=none, x-ratelimit-remaining=unknown)" >&2
+    if [ -s "$err_file" ]; then
+      cat "$err_file" >&2
+    fi
+    if ! gh_is_retryable_failure "$status" "$err_file" /dev/null || [ "$attempt" -eq 3 ]; then
+      rm -f "$err_file"
+      return "$rc"
+    fi
+    rm -f "$err_file"
+    delay=$((attempt * GH_RETRY_BASE_SECS))
+    echo "Retrying gh release download ($release_tag) in ${delay}s (attempt $((attempt + 1))/3)" >&2
+    sleep "$delay"
+  done
+}
+
+# Downloads a binary GitHub API response into a fresh per-attempt scratch file
+# and moves it into `$dest_file` only on complete success so partial bytes from
+# a reset attempt can never contaminate a retry.
+retry_gh_api_binary() {
+  local dest_file=$1 endpoint=$2
+  shift 2
+  local attempt rc status delay try_file err_file="$out/gh-bin.err.$$"
+  for attempt in 1 2 3; do
+    try_file="${dest_file}.try-${attempt}.$$"
+    rm -f "$try_file"
+    rc=0
+    if gh api ${1+"$@"} "$endpoint" > "$try_file" 2> "$err_file"; then
+      mv -f "$try_file" "$dest_file"
+      rm -f "$err_file"
+      return 0
+    else
+      rc=$?
+    fi
+    rm -f "$try_file"
+    status=$(gh_extract_status "$err_file")
+    echo "gh api GET $endpoint failed (attempt $attempt/3, exit $rc, status=${status:-none}, x-github-request-id=none, x-ratelimit-remaining=unknown)" >&2
+    if [ -s "$err_file" ]; then
+      cat "$err_file" >&2
+    fi
+    if ! gh_is_retryable_failure "$status" "$err_file" /dev/null || [ "$attempt" -eq 3 ]; then
+      rm -f "$err_file"
+      return "$rc"
+    fi
+    rm -f "$err_file"
+    delay=$((attempt * GH_RETRY_BASE_SECS))
+    echo "Retrying gh api GET $endpoint in ${delay}s (attempt $((attempt + 1))/3)" >&2
+    sleep "$delay"
+  done
+}
+
+# Reconciles a release asset after a retryable `gh release upload` failure:
+# cleans incomplete (`starter`) draft assets, and verifies + reuses a completed
+# `uploaded` asset if the upload actually committed before the error.
+# Returns:
+#   0 = verified uploaded asset already exists (reuse; skip re-upload)
+#   1 = asset absent or cleanly removed from draft (safe to retry upload)
+#   2 = reconciliation API/metadata failure or immutable mismatch (abort)
+reconcile_upload_after_retryable_error() {
+  local release_tag=$1 file=$2
+  local name asset_id asset_size asset_digest local_size local_sha verify_tmp actual_sha deleted_any=false
+  name=$(basename "$file")
+  refresh_release || return 2
+
+  if jq -e '.draft' "$out/release.json" > /dev/null; then
+    while IFS= read -r asset_id; do
+      [ -n "$asset_id" ] || continue
+      echo "Cleaning incomplete starter asset $name (id=$asset_id) on draft $release_tag before upload retry" >&2
+      delete_release_asset "$asset_id" || return 2
+      deleted_any=true
+    done < <(jq -r --arg name "$name" '.assets[]? | select(.name == $name and .state != "uploaded") | .id' "$out/release.json")
+    if [ "$deleted_any" = true ]; then
+      refresh_release || return 2
+    fi
+  fi
+
+  asset_id=$(jq -r --arg name "$name" '[.assets[]? | select(.name == $name and .state == "uploaded") | .id] | first // ""' "$out/release.json")
+  if [ -z "$asset_id" ]; then
+    return 1
+  fi
+
+  local_size=$(gh_file_size "$file") || return 2
+  local_sha=$(gh_file_sha256 "$file") || return 2
+  [ -n "$local_sha" ] || return 2
+  asset_size=$(jq -r --argjson id "$asset_id" '.assets[]? | select(.id == $id) | (.size // "") | tostring' "$out/release.json")
+  asset_digest=$(jq -r --argjson id "$asset_id" '.assets[]? | select(.id == $id) | (.digest // "")' "$out/release.json")
+
+  local matches=true
+  if [ -n "$asset_size" ] && [ "$asset_size" != "$local_size" ]; then
+    matches=false
+  elif [ -n "$asset_digest" ]; then
+    [ "$asset_digest" = "sha256:$local_sha" ] || matches=false
+  else
+    verify_tmp="$out/verify-upload-${asset_id}.$$"
+    if retry_gh_api_binary "$verify_tmp" "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" \
+      -H 'Accept: application/octet-stream'; then
+      actual_sha=$(gh_file_sha256 "$verify_tmp") || { rm -f "$verify_tmp"; return 2; }
+      rm -f "$verify_tmp"
+      [ -n "$actual_sha" ] || return 2
+      [ "$actual_sha" = "$local_sha" ] || matches=false
+    else
+      rm -f "$verify_tmp"
+      return 2
+    fi
+  fi
+
+  if [ "$matches" = true ]; then
+    echo "Upload of $name already committed on $release_tag (id=$asset_id) after retryable failure; verified and reusing" >&2
+    return 0
+  fi
+  if jq -e '.draft' "$out/release.json" > /dev/null; then
+    echo "Removing mismatched draft asset $name (id=$asset_id) on $release_tag before upload retry" >&2
+    delete_release_asset "$asset_id" || return 2
+    refresh_release || return 2
+    return 1
+  fi
+  echo "Published $release_tag has mismatched uploaded asset $name (id=$asset_id); refusing to mutate an immutable release" >&2
+  return 2
+}
+
+retry_gh_upload() {
+  local release_tag=$1 file=$2
+  local name attempt rc reconcile_rc status delay err_file="$out/gh-up.err.$$"
+  name=$(basename "$file")
+  for attempt in 1 2 3; do
+    if [ "$attempt" -gt 1 ]; then
+      reconcile_rc=0
+      reconcile_upload_after_retryable_error "$release_tag" "$file" || reconcile_rc=$?
+      if [ "$reconcile_rc" -eq 0 ]; then
+        return 0
+      elif [ "$reconcile_rc" -ne 1 ]; then
+        return 1
+      fi
+    fi
+    rc=0
+    if gh release upload "$release_tag" --repo "$GITHUB_REPOSITORY" "$file" 2> "$err_file"; then
+      rm -f "$err_file"
+      return 0
+    else
+      rc=$?
+    fi
+    status=$(gh_extract_status "$err_file")
+    echo "gh release upload ($release_tag/$name) failed (attempt $attempt/3, exit $rc, status=${status:-none}, x-github-request-id=none, x-ratelimit-remaining=unknown)" >&2
+    if [ -s "$err_file" ]; then
+      cat "$err_file" >&2
+    fi
+    if ! gh_is_retryable_failure "$status" "$err_file" /dev/null || [ "$attempt" -eq 3 ]; then
+      rm -f "$err_file"
+      return "$rc"
+    fi
+    rm -f "$err_file"
+    delay=$((attempt * GH_RETRY_BASE_SECS))
+    echo "Retrying gh release upload ($release_tag/$name) after reconciling release state in ${delay}s (attempt $((attempt + 1))/3)" >&2
+    sleep "$delay"
+  done
+}
+
+# Look up a release by tag in O(1) via `/releases/tags/$tag` (which omits drafts
+# and returns HTTP 404 when not published), then fall back to a bounded scan of
+# draft pages (`?per_page=100&page=N`, stopping on the first short page or first
+# published release since GitHub lists all drafts before published releases).
 fetch_release() {
   local release_tag=$1 destination=$2
-  gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-    | jq -s --arg tag "$release_tag" '[.[][] | select(.tag_name == $tag)] | first // null' \
-    > "$destination"
+  local tmp_json="${destination}.tmp.$$" page_json="${destination}.page.$$"
+  local page count found_non_draft
+
+  GH_QUIET_404=true
+  if retry_gh_api "$tmp_json" "repos/$GITHUB_REPOSITORY/releases/tags/$release_tag"; then
+    GH_QUIET_404=false
+    if ! jq -e '.tag_name != null' "$tmp_json" > /dev/null 2>&1; then
+      rm -f "$tmp_json"
+      echo "fetch_release: invalid JSON from releases/tags/$release_tag" >&2
+      return 1
+    fi
+    mv -f "$tmp_json" "$destination"
+    return 0
+  fi
+  GH_QUIET_404=false
+
+  if [ "$GH_LAST_STATUS" != "404" ]; then
+    rm -f "$tmp_json"
+    return "${GH_LAST_EXIT:-1}"
+  fi
+
+  page=1
+  while [ "$page" -le "$GH_MAX_DRAFT_PAGES" ]; do
+    if ! retry_gh_api "$page_json" "repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$page"; then
+      rm -f "$tmp_json" "$page_json"
+      return "${GH_LAST_EXIT:-1}"
+    fi
+    if ! jq -e 'type == "array"' "$page_json" > /dev/null 2>&1; then
+      rm -f "$tmp_json" "$page_json"
+      echo "fetch_release: expected array from releases?per_page=100&page=$page" >&2
+      return 1
+    fi
+    if jq -e --arg tag "$release_tag" '[.[] | select(.tag_name == $tag)] | length > 0' "$page_json" > /dev/null; then
+      jq --arg tag "$release_tag" '[.[] | select(.tag_name == $tag)] | first' "$page_json" > "$tmp_json"
+      rm -f "$page_json"
+      mv -f "$tmp_json" "$destination"
+      return 0
+    fi
+    count=$(jq 'length' "$page_json")
+    found_non_draft=$(jq 'any((.draft // false) == false)' "$page_json")
+    rm -f "$page_json"
+    if [ "$count" -lt 100 ] || [ "$found_non_draft" = "true" ]; then
+      printf 'null\n' > "$tmp_json"
+      mv -f "$tmp_json" "$destination"
+      return 0
+    fi
+    page=$((page + 1))
+  done
+
+  rm -f "$tmp_json" "$page_json"
+  echo "fetch_release: exceeded $GH_MAX_DRAFT_PAGES draft-only pages scanning for $release_tag" >&2
+  return 1
 }
 
 verify_monotonic_order() {
@@ -183,7 +637,8 @@ require_forward_promotion() {
     echo "Cannot resolve published $channel_label build $published_build to an immutable release commit; refusing promotion" >&2
     exit 1
   }
-  comparison=$(gh api "repos/$GITHUB_REPOSITORY/compare/$published_sha...$RIVER_PILOT_COMMIT_SHA" --jq '.status')
+  retry_gh_api "$out/compare.json" "repos/$GITHUB_REPOSITORY/compare/$published_sha...$RIVER_PILOT_COMMIT_SHA"
+  comparison=$(jq -er '.status' "$out/compare.json")
   case "$comparison" in
     ahead|identical)
       verify_monotonic_order "$comparison" "$published_build" "$published_ts"
@@ -213,11 +668,20 @@ require_release_monotonic_order() {
   fetch_release "${tag_prefix}${published_build}" "$out/published-release.json"
   published_sha=$(jq -r 'select(. != null and .draft == false) | .target_commitish // empty' "$out/published-release.json")
   [[ "$published_sha" =~ ^[0-9a-f]{40}$ ]] || return 0
-  if ! comparison=$(gh api "repos/$GITHUB_REPOSITORY/compare/$published_sha...$RIVER_PILOT_COMMIT_SHA" --jq '.status' 2> "$out/compare.err"); then
-    if grep -qi "no common ancestor" "$out/compare.err"; then
+  GH_QUIET_404=true
+  if retry_gh_api "$out/compare.json" "repos/$GITHUB_REPOSITORY/compare/$published_sha...$RIVER_PILOT_COMMIT_SHA"; then
+    GH_QUIET_404=false
+    comparison=$(jq -er '.status' "$out/compare.json")
+  else
+    GH_QUIET_404=false
+    if [ "$GH_LAST_STATUS" = "404" ] \
+      && { grep -qi "no common ancestor" "$out/compare.json" 2>/dev/null || grep -qi "no common ancestor" <<< "$GH_LAST_ERR"; }; then
       comparison=diverged
     else
-      cat "$out/compare.err" >&2
+      if [ "$GH_LAST_STATUS" = "404" ]; then
+        echo "gh api GET repos/$GITHUB_REPOSITORY/compare/$published_sha...$RIVER_PILOT_COMMIT_SHA failed (exit $GH_LAST_EXIT, status=404, x-github-request-id=$GH_LAST_REQ_ID, x-ratelimit-remaining=$GH_LAST_RL_REMAINING)" >&2
+        [ -z "$GH_LAST_ERR" ] || printf '%s\n' "$GH_LAST_ERR" >&2
+      fi
       exit 1
     fi
   fi
@@ -626,6 +1090,38 @@ if [ "$channel" = main ] || [ "$auto_release" = true ]; then
 else
   require_release_monotonic_order
 fi
+create_draft_release() {
+  local attempt delay
+  for attempt in 1 2 3; do
+    if [ "$attempt" -gt 1 ]; then
+      # Re-check whether the previous POST already committed a draft before retrying,
+      # so a retry after a lost response or transient 403/5xx never creates a duplicate draft.
+      fetch_release "$tag" "$out/release.json"
+      if jq -e '. != null' "$out/release.json" > /dev/null; then
+        jq -e --arg sha "$RIVER_PILOT_COMMIT_SHA" '.target_commitish == $sha' "$out/release.json" > /dev/null || {
+          echo "$tag already targets another commit; refusing to overwrite it" >&2
+          exit 1
+        }
+        echo "Found existing release for $tag after retryable POST failure; reusing id=$(jq -r '.id' "$out/release.json")" >&2
+        return 0
+      fi
+    fi
+    if gh_api_once "$out/release.json" "repos/$GITHUB_REPOSITORY/releases" \
+      --method POST -f tag_name="$tag" \
+      -f target_commitish="$RIVER_PILOT_COMMIT_SHA" -f name="River Pilot $RIVER_PILOT_BUILD_ID" \
+      -F body=@"$out/notes.md" -F draft=true -F "prerelease=$([ "$channel" = main ] && echo true || echo false)" \
+      -f make_latest=false; then
+      return 0
+    fi
+    if [ "$GH_LAST_RETRYABLE" != true ] || [ "$attempt" -eq 3 ]; then
+      return "$GH_LAST_EXIT"
+    fi
+    delay=$((attempt * GH_RETRY_BASE_SECS))
+    echo "Retrying draft release creation for $tag after draft re-check in ${delay}s (attempt $((attempt + 1))/3)" >&2
+    sleep "$delay"
+  done
+}
+
 fetch_release "$tag" "$out/release.json"
 if jq -e '. != null' "$out/release.json" > /dev/null; then
   jq -e --arg sha "$RIVER_PILOT_COMMIT_SHA" '.target_commitish == $sha' "$out/release.json" > /dev/null || {
@@ -633,19 +1129,22 @@ if jq -e '. != null' "$out/release.json" > /dev/null; then
     exit 1
   }
 else
-  gh api --method POST "repos/$GITHUB_REPOSITORY/releases" -f tag_name="$tag" \
-    -f target_commitish="$RIVER_PILOT_COMMIT_SHA" -f name="River Pilot $RIVER_PILOT_BUILD_ID" \
-    -F body=@"$out/notes.md" -F draft=true -F "prerelease=$([ "$channel" = main ] && echo true || echo false)" \
-    -f make_latest=false > "$out/release.json"
+  create_draft_release
 fi
 build_release_id=$(jq -er '.id' "$out/release.json")
 refresh_release() {
-  gh api "repos/$GITHUB_REPOSITORY/releases/$build_release_id" > "$out/release.json"
+  local tmp_json="$out/release.json.tmp.$$"
+  if ! retry_gh_api "$tmp_json" "repos/$GITHUB_REPOSITORY/releases/$build_release_id" \
+    || ! jq -e '.id != null' "$tmp_json" > /dev/null 2>&1; then
+    rm -f "$tmp_json"
+    return 1
+  fi
+  mv -f "$tmp_json" "$out/release.json"
 }
 jq -r '.body' "$out/release.json" > "$out/notes.md"
 if jq -e '.draft' "$out/release.json" > /dev/null; then
   while IFS= read -r asset_id; do
-    gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+    delete_release_asset "$asset_id"
   done < <(jq -r '.assets[] | select(.state != "uploaded") | .id' "$out/release.json")
 fi
 
@@ -654,7 +1153,7 @@ fi
 # platforms (and any already-uploaded Windows installers); before that, every
 # bundle and Windows installer already uploaded as well.
 if jq -e '.assets[] | select(.name == "latest.json" and .state == "uploaded")' "$out/release.json" > /dev/null; then
-  gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern latest.json --dir "$out/published"
+  retry_gh_download "$tag" "$out/published" --pattern latest.json
   desktop_archives=()
   while IFS= read -r platform; do
     desktop_archives+=("$out/River-Pilot-$platform.tar.gz")
@@ -703,7 +1202,7 @@ for file in ${desktop_archives[@]+"${desktop_archives[@]}"} ${windows_downloads[
 done
 for asset in "${assets[@]}" "${assets[@]/%/.sig}" latest.json; do
   if has_asset "$asset"; then
-    gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "$out"
+    retry_gh_download "$tag" "$out" --pattern "$asset"
   elif ! jq -e '.draft' "$out/release.json" > /dev/null; then
     echo "Published $tag is missing $asset; refusing to change an immutable release" >&2
     exit 1
@@ -714,11 +1213,11 @@ publish_signed() {
   local file=$1 produce=$2
   if [ ! -f "$file" ]; then
     "$produce" "$file"
-    gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "$file"
+    retry_gh_upload "$tag" "$file"
   fi
   if [ ! -f "$file.sig" ]; then
     sign_update "$file"
-    gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "$file.sig"
+    retry_gh_upload "$tag" "$file.sig"
   else
     verify_update "$file"
   fi
@@ -729,7 +1228,7 @@ publish_signed "$archive" sign_archive
 if jq -e '.draft' "$out/release.json" > /dev/null; then
   for download in "$dmg" "$zip"; do
     if has_asset "$(basename "$download")"; then
-      gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$(basename "$download")" --dir "$out"
+      retry_gh_download "$tag" "$out" --pattern "$(basename "$download")"
     fi
   done
   if [ ! -f "$dmg" ] || [ ! -f "$zip" ]; then
@@ -737,7 +1236,7 @@ if jq -e '.draft' "$out/release.json" > /dev/null; then
   fi
   for download in "$dmg" "$zip"; do
     if ! has_asset "$(basename "$download")"; then
-      gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "$download"
+      retry_gh_upload "$tag" "$download"
     fi
   done
 fi
@@ -758,35 +1257,35 @@ daemon_x86_64_url=$(asset_url river-pilot-daemon-linux-x86_64.tar.gz)
 desktops=$(desktop_platforms asset_url)
 if [ ! -f "$out/latest.json" ]; then
   write_manifest "$archive_url" "$daemon_aarch64_url" "$daemon_x86_64_url" "$desktops"
-  gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "$out/latest.json"
+  retry_gh_upload "$tag" "$out/latest.json"
 fi
 verify_manifest "$archive_url" "$daemon_aarch64_url" "$daemon_x86_64_url" "$desktops"
 if jq -e '.draft' "$out/release.json" > /dev/null; then
   if has_asset SHA256SUMS; then
-    gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir "$out"
+    retry_gh_download "$tag" "$out" --pattern SHA256SUMS
     verify_checksums
   else
     write_checksums
     verify_checksums
-    gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "$checksums"
+    retry_gh_upload "$tag" "$checksums"
   fi
   if has_asset SHA256SUMS.sig; then
-    gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.sig --dir "$out"
+    retry_gh_download "$tag" "$out" --pattern SHA256SUMS.sig
     verify_update "$checksums"
   else
     sign_update "$checksums"
-    gh release upload "$tag" --repo "$GITHUB_REPOSITORY" "$checksums.sig"
+    retry_gh_upload "$tag" "$checksums.sig"
   fi
-  gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
+  retry_gh_cmd "$tag" release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest=false
 else
   if has_asset SHA256SUMS; then
     has_asset SHA256SUMS.sig || { echo "Published $tag is missing SHA256SUMS.sig; refusing to promote an unsigned checksum file" >&2; exit 1; }
     for download in "$dmg" "$zip"; do
       if has_asset "$(basename "$download")" && [ ! -f "$download" ]; then
-        gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$(basename "$download")" --dir "$out"
+        retry_gh_download "$tag" "$out" --pattern "$(basename "$download")"
       fi
     done
-    gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --pattern SHA256SUMS.sig --dir "$out"
+    retry_gh_download "$tag" "$out" --pattern SHA256SUMS --pattern SHA256SUMS.sig
     verify_update "$checksums"
     verify_checksums
   elif has_asset SHA256SUMS.sig; then
@@ -815,17 +1314,50 @@ fi
 # one promotion moves both. `mirrored` stays true for builds that still read
 # it.
 promote() {
-  local release_id
+  local release_id attempt delay
   channel_body "$1"
   if jq -e '. != null' "$out/channel-release.json" > /dev/null; then
     release_id=$(jq -er '.id' "$out/channel-release.json")
     jq -n --arg name "River Pilot $RIVER_PILOT_BUILD_ID ($channel)" --rawfile body "$out/channel.json" \
       '{name: $name, body: $body}' > "$out/promotion.json"
-    gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" --input "$out/promotion.json" > /dev/null
+    retry_gh_api "$out/promote-resp.json" "repos/$GITHUB_REPOSITORY/releases/$release_id" --method PATCH --input "$out/promotion.json"
   else
-    gh release create "$channel_tag" --repo "$GITHUB_REPOSITORY" --target "$RIVER_PILOT_COMMIT_SHA" --prerelease --latest=false \
-      --title "River Pilot $RIVER_PILOT_BUILD_ID ($channel)" --notes-file "$out/channel.json"
-    fetch_release "$channel_tag" "$out/channel-release.json"
+    for attempt in 1 2 3; do
+      if [ "$attempt" -gt 1 ]; then
+        fetch_release "$channel_tag" "$out/channel-release.json"
+        if jq -e '. != null' "$out/channel-release.json" > /dev/null; then
+          local existing_build
+          existing_build=$(jq -r '(.body | fromjson? | .build_id // "")' "$out/channel-release.json")
+          if [ "$existing_build" = "$RIVER_PILOT_BUILD_ID" ]; then
+            return 0
+          fi
+          release_id=$(jq -er '.id' "$out/channel-release.json")
+          jq -n --arg name "River Pilot $RIVER_PILOT_BUILD_ID ($channel)" --rawfile body "$out/channel.json" \
+            '{name: $name, body: $body}' > "$out/promotion.json"
+          retry_gh_api "$out/promote-resp.json" "repos/$GITHUB_REPOSITORY/releases/$release_id" --method PATCH --input "$out/promotion.json"
+          return 0
+        fi
+      fi
+      local err_file="$out/gh-create-channel.err.$$" rc=0 status=""
+      if gh release create "$channel_tag" --repo "$GITHUB_REPOSITORY" --target "$RIVER_PILOT_COMMIT_SHA" --prerelease --latest=false \
+        --title "River Pilot $RIVER_PILOT_BUILD_ID ($channel)" --notes-file "$out/channel.json" 2> "$err_file"; then
+        rm -f "$err_file"
+        fetch_release "$channel_tag" "$out/channel-release.json"
+        return 0
+      else
+        rc=$?
+      fi
+      status=$(gh_extract_status "$err_file")
+      echo "gh release create ($channel_tag) failed (attempt $attempt/3, exit $rc, status=${status:-none}, x-github-request-id=none, x-ratelimit-remaining=unknown)" >&2
+      [ ! -s "$err_file" ] || cat "$err_file" >&2
+      if ! gh_is_retryable_failure "$status" "$err_file" /dev/null || [ "$attempt" -eq 3 ]; then
+        rm -f "$err_file"
+        return "$rc"
+      fi
+      rm -f "$err_file"
+      delay=$((attempt * GH_RETRY_BASE_SECS))
+      sleep "$delay"
+    done
   fi
 }
 promoted=$(jq -r 'if . == null then "" else (.body | fromjson? | .build_id // "") end' "$out/channel-release.json")
@@ -854,18 +1386,20 @@ update_latest_release() {
     fi
   done
   if [ "${#missing_latest_downloads[@]}" -eq 0 ]; then
-    gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --latest
+    retry_gh_cmd "$tag" release edit "$tag" --repo "$GITHUB_REPOSITORY" --latest
     return
   fi
 
-  if ! gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$out/current-latest.json" 2> "$out/current-latest.err"; then
-    if grep -q "HTTP 404" "$out/current-latest.err"; then
+  GH_QUIET_404=true
+  if ! retry_gh_api "$out/current-latest.json" "repos/$GITHUB_REPOSITORY/releases/latest"; then
+    GH_QUIET_404=false
+    if [ "$GH_LAST_STATUS" = "404" ]; then
       echo "::notice::$tag is missing ${missing_latest_downloads[*]}; leaving the latest release as it is"
       return
     fi
-    cat "$out/current-latest.err" >&2
     exit 1
   fi
+  GH_QUIET_404=false
   current_latest_tag=$(jq -r '.tag_name // ""' "$out/current-latest.json")
   current_latest_sha=$(jq -r '.target_commitish // ""' "$out/current-latest.json")
   if [ "$current_latest_tag" = "$tag" ]; then
@@ -873,7 +1407,8 @@ update_latest_release() {
     return
   fi
   if [[ "$current_latest_sha" =~ ^[0-9a-f]{40}$ ]]; then
-    latest_status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$current_latest_sha...$RIVER_PILOT_COMMIT_SHA" --jq '.status')
+    retry_gh_api "$out/latest-compare.json" "repos/$GITHUB_REPOSITORY/compare/$current_latest_sha...$RIVER_PILOT_COMMIT_SHA"
+    latest_status=$(jq -er '.status' "$out/latest-compare.json")
     case "$latest_status" in
       ahead|identical)
         echo "::notice::$tag is missing ${missing_latest_downloads[*]}; leaving the latest release ($current_latest_tag) as it is"
@@ -882,13 +1417,24 @@ update_latest_release() {
     esac
   fi
 
-  gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-    | jq -s 'add // []' > "$out/all-releases.json"
+  printf '[]\n' > "$out/all-releases.json"
+  local rel_page=1 rel_page_json="$out/all-releases-page.json" rel_count
+  while true; do
+    retry_gh_api "$rel_page_json" "repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$rel_page"
+    jq -s '.[0] + .[1]' "$out/all-releases.json" "$rel_page_json" > "$out/all-releases.json.tmp"
+    mv -f "$out/all-releases.json.tmp" "$out/all-releases.json"
+    rel_count=$(jq 'length' "$rel_page_json")
+    rm -f "$rel_page_json"
+    if [ "$rel_count" -lt 100 ]; then
+      break
+    fi
+    rel_page=$((rel_page + 1))
+  done
   while IFS=$'\t' read -r candidate_tag candidate_sha; do
     [ -n "$candidate_tag" ] || continue
     [ "$candidate_tag" != "$current_latest_tag" ] || continue
-    cmp_out=$(gh api "repos/$GITHUB_REPOSITORY/compare/$candidate_sha...$RIVER_PILOT_COMMIT_SHA" \
-      --jq '[.status, (.ahead_by // 0)] | @tsv')
+    retry_gh_api "$out/candidate-compare.json" "repos/$GITHUB_REPOSITORY/compare/$candidate_sha...$RIVER_PILOT_COMMIT_SHA"
+    cmp_out=$(jq -er '[.status, (.ahead_by // 0)] | @tsv' "$out/candidate-compare.json")
     IFS=$'\t' read -r cmp_status cmp_ahead <<< "$cmp_out"
     case "$cmp_status" in
       ahead|identical)
@@ -914,7 +1460,7 @@ update_latest_release() {
 
   if [ -n "$best_tag" ]; then
     echo "::notice::$tag is missing ${missing_latest_downloads[*]}; moving latest release from withdrawn $current_latest_tag back to complete ancestor $best_tag"
-    gh release edit "$best_tag" --repo "$GITHUB_REPOSITORY" --latest
+    retry_gh_cmd "$best_tag" release edit "$best_tag" --repo "$GITHUB_REPOSITORY" --latest
     return
   fi
 

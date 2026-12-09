@@ -321,11 +321,11 @@ class PairingScreensTest {
                 )
             )
         assertTrue(model.connects)
-        compose.setContent { RiverPilotTheme { PairingProgressDialog(model) } }
+        compose.setContent { RiverPilotTheme { PairingBanner(model) } }
         compose.runOnIdle { model.pair(link) }
         dial.digits.trySend("905113")
         settled { (model.pairingState as? AppModel.PairingState.Pairing)?.digits == "905113" }
-        compose.onNodeWithText("Pairing with Ada's Mac").assertExists()
+        compose.onNodeWithText("Confirm on Ada's Mac. It should show").assertExists()
         compose.onNodeWithTag("pairing-digits").assertTextEquals("905 113")
         compose.onNodeWithText("Cancel").performClick()
         settled { model.pairingState == AppModel.PairingState.Idle }
@@ -820,7 +820,7 @@ class PairingScreensTest {
                     if (!model.connects) {
                         PairingScreen(model)
                     } else {
-                        PairAnother(model)
+                        SettingsScreen(model, onDone = {})
                     }
                 }
             }
@@ -878,7 +878,7 @@ class PairingScreensTest {
             settled { model.pairing?.iroh?.addrs == listOf("192.0.2.99:7842") }
             compose.onNodeWithTag("pairing-link").assertTextContains("draft-during-update")
 
-            // Pairing with a different computer clears the field.
+            // Pairing with a different computer auto-dismisses AddComputerScreen and clears the field.
             clipboard.setPrimaryClip(ClipData.newPlainText("link", "link-2"))
             compose.onNodeWithTag("pairing-paste").performClick()
             compose.onNodeWithTag("pairing-link").assertTextContains("link-2")
@@ -888,6 +888,7 @@ class PairingScreensTest {
             dial.answer.complete(Admission(quiet(), secondWelcomed))
             settled { model.pairing == secondWelcomed }
             compose.waitForIdle()
+            compose.onNodeWithTag("add-computer").assertExists().performClick()
             assertEquals(
                 "",
                 compose
@@ -898,8 +899,8 @@ class PairingScreensTest {
             )
 
             // Re-pairing the EXACT SAME computer (secondWelcomed -> secondWelcomed, where
-            // DirectPairing is equal so model.pairing does not change) still clears the consumed
-            // link.
+            // DirectPairing is equal so model.pairing does not change) auto-dismisses and clears
+            // the consumed link.
             val completionsBefore = model.pairingCompletions
             dial.answer = CompletableDeferred()
             clipboard.setPrimaryClip(ClipData.newPlainText("link", "link-2"))
@@ -912,6 +913,7 @@ class PairingScreensTest {
             settled { model.pairingCompletions == completionsBefore + 1 }
             compose.waitForIdle()
             assertEquals(secondWelcomed, model.pairing)
+            compose.onNodeWithTag("add-computer").assertExists().performClick()
             assertEquals(
                 "",
                 compose

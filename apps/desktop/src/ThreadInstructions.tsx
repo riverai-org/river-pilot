@@ -1,15 +1,7 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { act, workflow } from './api';
-import { autosaveDelay, DocumentViewSwitch, type DocumentMode } from './DocumentView';
-import {
-  cancelScheduled,
-  draftChanged,
-  flushSaves,
-  saveNow,
-  saveSoon,
-  savesRunning,
-  useDocumentSaves,
-} from './liveSave';
+import { DocumentViewToggle, type DocumentMode } from './DocumentView';
+import { draftChanged, saveNow, savesRunning, useDocumentSaves } from './documentSaves';
 import { Markdown } from './Markdown';
 import { copyRichSelection } from './richCopy';
 import { useSession } from './session';
@@ -54,13 +46,11 @@ function storeDraft(key: string, draft: Draft | null) {
 /**
  * Saves the stored draft once, after the document's earlier saves, and
  * records the result in it: a save that ends after its view closes still
- * leaves the next one the version it replaced. `text`, when given, is saved
- * in place of the draft's: live preview saves the text it saw, not Editor
- * edits made after leaving it. Resolves to whether it saved.
+ * leaves the next one the version it replaced. Resolves to whether it saved.
  */
-async function saveStored(key: string, save: Save, failed: (error: string) => void, text?: string) {
+async function saveStored(key: string, save: Save, failed: (error: string) => void) {
   const draft = storedDraft(key);
-  const sending = text ?? draft?.text;
+  const sending = draft?.text;
   if (!draft || sending === undefined || sending === draft.previous) return false;
   storeDraft(key, { ...draft, sending });
   draftChanged(key);
@@ -99,8 +89,6 @@ async function saveStored(key: string, save: Save, failed: (error: string) => vo
     return false;
   }
 }
-
-const PlanEditor = lazy(() => import('./PlanEditor'));
 
 type LoadedFile = { file: string; path: string; text: string | null; error: string | null };
 
@@ -361,30 +349,10 @@ function ThreadText({
   const shown = pending(draft)?.text ?? current;
   // The thread moved off the version the draft builds on. A draft with a
   // save in flight counts too, unless the thread already shows that save.
-  const changed =
-    draft !== null &&
-    draft.previous !== current &&
-    saved !== draft.sending &&
-    (mode !== 'live' || pending(draft) !== null);
+  const changed = draft !== null && draft.previous !== current && saved !== draft.sending;
   const label = noun[0].toUpperCase() + noun.slice(1);
-  const saveDraft = (text?: string) => () => saveStored(key, save, setError, text);
-  // Live preview saves after a pause, and at once when the view changes,
-  // after any save in flight; a scheduled save still runs once the view
-  // closes. It does not save over a change it already shows as a conflict.
-  const editLive = (text: string) => {
-    // A pending draft keeps the version it builds on until its save ends or
-    // the user resolves a conflict; only a settled draft follows the thread.
-    const kept = pending(draft);
-    update(kept ? { ...kept, text } : { ...draft, ...base, text });
-    setError('');
-    if (!changed) saveSoon(key, saveDraft(text), autosaveDelay);
-  };
   const edit = (next: DocumentMode) => {
     if (saving && mode === 'editor') return;
-    if (mode === 'live' && next !== 'live') flushSaves(key);
-    // Entering live preview with unsaved edits saves them after the pause.
-    if (next === 'live' && mode !== 'live' && edited && !changed)
-      saveSoon(key, saveDraft(draft.text), autosaveDelay);
     // Editor starts from the shown draft; with none pending, from the saved text.
     if (next === 'editor' && !pending(draft)) update({ ...draft, ...base, text: current });
     setMode(next);
@@ -401,7 +369,7 @@ function ThreadText({
         type="button"
         disabled={saving}
         onClick={() => {
-          update(mode === 'live' ? null : { ...base, text: current });
+          update({ ...base, text: current });
           setError('');
         }}
       >
@@ -413,36 +381,16 @@ function ThreadText({
     <section className={`thread-${noun} document-body`}>
       <header className="row">
         <h2>{heading}</h2>
-        <DocumentViewSwitch mode={mode} onChange={edit} />
+        <DocumentViewToggle mode={mode} onChange={edit} />
       </header>
-      {mode === 'live' ? (
-        <>
-          {conflict}
-          {error && <p role="alert">{error}</p>}
-          <div className="instruction-preview">
-            <Suspense fallback={<p role="status">Opening editor…</p>}>
-              <PlanEditor
-                initialValue={shown}
-                label={label}
-                live
-                placeholder={empty.replace(/^\*|\*$/g, '')}
-                cwd={workspacePath(thread)}
-                openDocument={openDocument}
-                onChange={editLive}
-              />
-            </Suspense>
-          </div>
-        </>
-      ) : mode === 'editor' && draft ? (
+      {mode === 'editor' && draft ? (
         <form
           onSubmit={(event) => {
             event.preventDefault();
             if (saving || changed) return;
             setError('');
-            // An explicit save writes the latest draft, which covers any scheduled live save.
-            cancelScheduled(key);
             saveNow(key, async () => {
-              if (await saveDraft()()) setMode('preview');
+              if (await saveStored(key, save, setError)) setMode('preview');
             });
           }}
         >

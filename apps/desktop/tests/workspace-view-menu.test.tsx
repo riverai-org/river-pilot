@@ -218,7 +218,7 @@ it('closes the menu when its chevron is pressed again', async () => {
   expect(document.querySelector('[role="menu"]')).toBeNull();
 });
 
-it('puts the document view switch in a row beneath the tabs, and colours plan tabs', async () => {
+it('puts the document view toggle in the row beneath the tabs, and colours plan tabs', async () => {
   localStorage.setItem(
     `river-pilot-workspace-${thread.id}`,
     JSON.stringify({
@@ -234,7 +234,7 @@ it('puts the document view switch in a row beneath the tabs, and colours plan ta
   await render();
   const header = container.querySelector('.workspace-header')!;
   const toolbar = container.querySelector('[role="group"][aria-label="Document actions"]')!;
-  const views = container.querySelector('[role="group"][aria-label="Document view"]')!;
+  const views = container.querySelector('button.document-view-toggle')!;
   expect(views).not.toBeNull();
   expect(header.contains(views)).toBe(false);
   expect(toolbar.contains(views)).toBe(true);

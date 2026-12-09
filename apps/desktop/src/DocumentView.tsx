@@ -1,33 +1,14 @@
 import { useCallback, useState } from 'react';
 import type { EditorCommands } from './editorCommands';
 
-/**
- * How a Markdown document shows: rendered, rendered with the Markdown under
- * the cursor editable as source, or as source alone.
- */
-export type DocumentMode = 'preview' | 'live' | 'editor';
+/** How a document shows: rendered, following every change, or as source. */
+export type DocumentMode = 'preview' | 'editor';
 
-/** How long live preview waits after the last edit before it saves. */
-export const autosaveDelay = 800;
-
-const modes: { mode: DocumentMode; label: string; action: string; title: string }[] = [
-  {
-    mode: 'preview',
-    label: 'Preview',
-    action: 'Open preview',
-    title: 'Read the rendered document',
-  },
-  {
-    mode: 'live',
-    label: 'Live',
-    action: 'Open live preview',
-    title: 'Edit the rendered document; the Markdown under the cursor shows as source',
-  },
-  { mode: 'editor', label: 'Editor', action: 'Open editor', title: 'Edit the Markdown source' },
-];
-
+/** A stored view; `live`, which older builds saved, opens as Preview. */
 function storedMode(value: string | null): DocumentMode | undefined {
-  return modes.find((entry) => entry.mode === value)?.mode;
+  if (value === 'editor') return 'editor';
+  if (value === 'preview' || value === 'live') return 'preview';
+  return undefined;
 }
 
 export function useDocumentView(key: string, defaultMode: DocumentMode) {
@@ -42,52 +23,39 @@ export function useDocumentView(key: string, defaultMode: DocumentMode) {
   return [mode, change] as const;
 }
 
-/** A view chosen on the view switch or from the tab's menu. */
-function chooseMode(onChange: (mode: DocumentMode) => void, mode: DocumentMode) {
-  onChange(mode);
-}
+const views: Record<DocumentMode, { label: string; action: string; title: string }> = {
+  preview: { label: 'Preview', action: 'Open preview', title: 'Read the rendered document' },
+  editor: { label: 'Editor', action: 'Open editor', title: 'Edit the source' },
+};
 
-/** The view switch's modes; `live` is false where no live preview exists, as for HTML. */
-function available(live: boolean) {
-  return modes.filter((entry) => live || entry.mode !== 'live');
-}
+const other = (mode: DocumentMode): DocumentMode => (mode === 'editor' ? 'preview' : 'editor');
 
-export function DocumentViewSwitch({
+/** One button that switches a document between Preview and Editor. */
+export function DocumentViewToggle({
   mode,
   onChange,
-  live = true,
 }: {
   mode: DocumentMode;
   onChange(mode: DocumentMode): void;
-  live?: boolean;
 }) {
+  const next = views[other(mode)];
   return (
-    <div className="document-view-switch" role="group" aria-label="Document view">
-      {available(live).map((entry) => (
-        <button
-          key={entry.mode}
-          type="button"
-          title={entry.title}
-          aria-pressed={entry.mode === mode}
-          onClick={() => chooseMode(onChange, entry.mode)}
-        >
-          {entry.label}
-        </button>
-      ))}
-    </div>
+    <button
+      type="button"
+      className="document-view-toggle"
+      aria-label={next.action}
+      title={next.title}
+      onClick={() => onChange(other(mode))}
+    >
+      {next.label}
+    </button>
   );
 }
 
-/** Tab menu actions that open each view other than the current one. */
+/** The tab menu's action that opens the view other than the current one. */
 export function documentViewActions(
   mode: DocumentMode,
   onChange: (mode: DocumentMode) => void,
-  live = true,
 ): EditorCommands['actions'] {
-  return available(live)
-    .filter((entry) => entry.mode !== mode)
-    .map((entry) => ({
-      label: entry.action,
-      run: () => chooseMode(onChange, entry.mode),
-    }));
+  return [{ label: views[other(mode)].action, run: () => onChange(other(mode)) }];
 }

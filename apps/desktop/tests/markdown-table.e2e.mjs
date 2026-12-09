@@ -107,18 +107,22 @@ describe('Markdown table layout', () => {
   });
 
   it('updates overflow controls when the table viewport resizes', async () => {
+    const firstExpandExists = () =>
+      browser.execute(() =>
+        Boolean(
+          document
+            .querySelector('.file-preview .markdown-table-block')
+            ?.querySelector('.expand-table'),
+        ),
+      );
     await browser.execute(() => {
       document.querySelector('.file-preview .markdown-table-block').style.width = '2000px';
     });
-    await browser.waitUntil(() =>
-      browser.execute(
-        () => !document.querySelector('.file-preview .markdown-table-block .expand-table'),
-      ),
-    );
+    await browser.waitUntil(async () => !(await firstExpandExists()));
     await browser.execute(() => {
       document.querySelector('.file-preview .markdown-table-block').style.width = '320px';
     });
-    await $('.file-preview .markdown-table-block .expand-table').waitForExist();
+    await browser.waitUntil(firstExpandExists);
     const narrow = await layout();
     assert.equal(narrow.viewport, 320);
     assert.ok(narrow.evidenceWidth >= 200, 'narrow viewport squeezed the prose column');
@@ -149,7 +153,7 @@ describe('Markdown table layout', () => {
   });
 
   it('expands the same readable table and closes it with Escape', async () => {
-    await $('.file-preview .expand-table').click();
+    await $('.file-preview .markdown-table-block').$('.expand-table').click();
     await $('dialog.table-lightbox').waitForDisplayed();
     const measured = await browser.execute(() => {
       const dialog = document.querySelector('dialog.table-lightbox');
@@ -195,7 +199,7 @@ describe('Markdown table layout', () => {
       });
     const mirrored = () =>
       browser.execute(() => document.querySelector('.app').getAttribute('data-mirror'));
-    await $('.file-preview .expand-table').click();
+    await $('.file-preview .markdown-table-block').$('.expand-table').click();
     await $('dialog.table-lightbox').waitForDisplayed();
     assert.equal(await fits(), true);
     const before = await mirrored();

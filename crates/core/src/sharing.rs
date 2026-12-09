@@ -164,6 +164,23 @@ impl Held {
             .retain(|account, _| accounts.contains(account));
     }
 
+    /// Whether `account`'s last read data-sharing state for `sign_in` has
+    /// sharing enabled; `None` if sharing has not been read for `account` at
+    /// that exact sign-in epoch yet.
+    pub(crate) fn is_enabled(&self, account: &str, sign_in: u64) -> Option<bool> {
+        self.0
+            .lock()
+            .get(account)
+            .filter(|offer| offer.sign_in == sign_in)
+            .map(|offer| offer.enabled)
+    }
+
+    /// Seeds a sharing offer in unit tests without running an HTTP round-trip.
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, offer: Offer) {
+        self.0.lock().insert(offer.account.clone(), offer);
+    }
+
     /// The accounts whose state is held.
     #[cfg(test)]
     pub(crate) fn accounts(&self) -> BTreeSet<String> {

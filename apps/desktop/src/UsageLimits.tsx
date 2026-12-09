@@ -13,14 +13,23 @@ import {
   useProviderLimits,
   windowHeading,
 } from './providerLimits';
-import type { ProviderLimitWindow, ProviderLimits } from './types';
+import {
+  formatMicroUsd,
+  refreshProviderWallets,
+  selectPrimaryWallet,
+  useProviderWallets,
+  walletTone,
+} from './providerWallets';
+import type { ProviderLimitWindow, ProviderLimits, ProviderWallet } from './types';
 
 const CLOCK_TICK_MS = 30_000;
 
 /** Shared click handler so every Refresh button counts under one telemetry name. */
-function runRefreshLimits(onStart?: () => void, onDone?: () => void) {
+function runRefreshLimits(onStart?: () => void, onDone?: () => void, includeWallets = false) {
   onStart?.();
-  void refreshProviderLimits().finally(() => onDone?.());
+  const tasks = [refreshProviderLimits()];
+  if (includeWallets) tasks.push(refreshProviderWallets(true));
+  void Promise.allSettled(tasks).finally(() => onDone?.());
 }
 
 /**
@@ -148,13 +157,18 @@ export function ProviderLimitsCard({
 }
 
 /**
- * Status-bar usage limits indicator (`usage_limits` widget) and anchored popover.
- * Hidden completely when no signed-in provider reports active usage limit windows.
+ * Status-bar usage limits and pay-as-you-go wallet indicator (`usage_limits`
+ * widget) and anchored popover.
+ * - Shows `%` rolling windows for active metered accounts.
+ * - Shows exact `$` available balance cleanly when a pay-as-you-go wallet
+ *   account is active (or the only metered/funded account).
+ * - Hidden completely when no signed-in provider reports active limits or wallets.
  */
 export function StatusLimitsWidget({
   activeAccount,
   openEndpoints,
   limitsOverride,
+  walletsOverride,
   defaultOpen = false,
   nowOverride,
 }: {
@@ -163,30 +177,50 @@ export function StatusLimitsWidget({
   openEndpoints(): void;
   /** Optional deterministic limits override for tests and visual previews. */
   limitsOverride?: ProviderLimits[];
+  /** Optional deterministic wallets override for tests and visual previews. */
+  walletsOverride?: ProviderWallet[];
   /** Opens the popover immediately when mounted (used for visual previews/tests). */
   defaultOpen?: boolean;
   /** Deterministic timestamp override for tests and visual previews. */
   nowOverride?: number;
 }) {
   const subscribed = useProviderLimits();
+  const subscribedWallets = useProviderWallets();
   const entries = limitsOverride ?? subscribed;
+  const walletEntries = useMemo(
+    () => walletsOverride ?? (limitsOverride ? [] : (subscribedWallets ?? [])),
+    [walletsOverride, limitsOverride, subscribedWallets],
+  );
   const primary = useMemo(
     () => selectPrimaryLimits(entries, activeAccount),
     [entries, activeAccount],
   );
+  const activeWallet = useMemo(
+    () =>
+      activeAccount ? walletEntries.find((entry) => entry.account === activeAccount) : undefined,
+    [walletEntries, activeAccount],
+  );
+  const primaryWallet = useMemo(
+    () => activeWallet ?? selectPrimaryWallet(walletEntries, activeAccount),
+    [activeWallet, walletEntries, activeAccount],
+  );
+  // Display the `$` wallet chip when the active thread uses that wallet,
+  // or when no `%` rolling-window limits exist at all.
+  const showWalletChip = !!activeWallet || (!primary && !!primaryWallet);
+  const chipWallet = showWalletChip ? primaryWallet : undefined;
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const popover = useRef<HTMLDivElement>(null);
   const inside = useMemo(() => [button, popover], []);
   const refocus = useRef(false);
-  const hasLimits = !!primary && !!entries?.length;
-  const [prevHasLimits, setPrevHasLimits] = useState(hasLimits);
-  if (prevHasLimits !== hasLimits) {
-    setPrevHasLimits(hasLimits);
-    if (!hasLimits && anchor) setAnchor(null);
+  const hasAny = (!!primary && !!entries?.length) || !!chipWallet;
+  const [prevHasAny, setPrevHasAny] = useState(hasAny);
+  if (prevHasAny !== hasAny) {
+    setPrevHasAny(hasAny);
+    if (!hasAny && anchor) setAnchor(null);
   }
-  const open = !!anchor && hasLimits;
+  const open = !!anchor && hasAny;
   const close = useCallback(() => {
     refocus.current = !!popover.current?.contains(document.activeElement);
     setAnchor(null);
@@ -196,10 +230,10 @@ export function StatusLimitsWidget({
   const now = nowOverride ?? liveNow;
 
   useEffect(() => {
-    if (!defaultOpen || !hasLimits || anchor) return;
+    if (!defaultOpen || !hasAny || anchor) return;
     const rect = button.current?.getBoundingClientRect();
     if (rect) setAnchor(rect);
-  }, [defaultOpen, hasLimits, anchor]);
+  }, [defaultOpen, hasAny, anchor]);
 
   useEffect(() => {
     if (!open) return;
@@ -213,17 +247,19 @@ export function StatusLimitsWidget({
     };
   }, [open, defaultOpen]);
 
-  if (!primary || !entries?.length) return null;
+  if (!hasAny) return null;
 
-  const tone = overallLimitTone(primary.windows);
-  const pillWindows = primary.windows.slice(0, 2);
-  const tooltip = primary.windows
-    .map((window) => {
-      const remaining = clampPercent(window.remainingPercent);
-      const reset = formatLimitReset(window.resetsAt, now);
-      return `${windowHeading(window)}: ${remaining}% left${reset ? ` (${reset})` : ''}`;
-    })
-    .join(' · ');
+  const tone = chipWallet ? walletTone(chipWallet) : overallLimitTone(primary!.windows);
+  const pillWindows = primary ? primary.windows.slice(0, 2) : [];
+  const tooltip = chipWallet
+    ? `${chipWallet.name} (${chipWallet.walletLabel}) · ${formatMicroUsd(chipWallet.availableMicroUsd)} available. Click for details.`
+    : `${primary!.name} · ${primary!.windows
+        .map((window) => {
+          const remaining = clampPercent(window.remainingPercent);
+          const reset = formatLimitReset(window.resetsAt, now);
+          return `${windowHeading(window)}: ${remaining}% left${reset ? ` (${reset})` : ''}`;
+        })
+        .join(' · ')}. Click for details.`;
 
   return (
     <span className="usage-limits-anchor" data-widget="usage_limits">
@@ -232,10 +268,11 @@ export function StatusLimitsWidget({
         type="button"
         className="usage-limits-chip"
         data-tone={tone}
-        aria-label={`${primary.name} usage limits`}
+        data-mode={chipWallet ? 'wallet' : 'limits'}
+        aria-label={chipWallet ? `${chipWallet.name} balance` : `${primary!.name} usage limits`}
         aria-haspopup="menu"
         aria-expanded={open}
-        title={`${primary.name} · ${tooltip}. Click for details.`}
+        title={tooltip}
         onMouseEnter={() => {
           if (nowOverride === undefined) refreshNow();
         }}
@@ -249,31 +286,40 @@ export function StatusLimitsWidget({
             if (nowOverride === undefined) refreshNow();
             setAnchor(event.currentTarget.getBoundingClientRect());
             if (!limitsOverride) void refreshProviderLimits();
+            if (!walletsOverride && walletEntries.length > 0) void refreshProviderWallets(true);
           }
         }}
       >
-        {pillWindows.map((window, index) => {
-          const remaining = clampPercent(window.remainingPercent);
-          const windowTone = limitTone(remaining);
-          return (
-            <span key={window.id} className="usage-limits-pill-item" data-tone={windowTone}>
-              {index > 0 && (
-                <span className="usage-limits-sep" aria-hidden="true">
-                  ·
+        {chipWallet ? (
+          <span className="usage-limits-pill-item usage-wallet-pill" data-tone={tone}>
+            <span className="provider-limits-inline-dot" aria-hidden="true" />
+            <span className="usage-limits-key">{chipWallet.name}</span>
+            <span className="usage-limits-pct">{formatMicroUsd(chipWallet.availableMicroUsd)}</span>
+          </span>
+        ) : (
+          pillWindows.map((window, index) => {
+            const remaining = clampPercent(window.remainingPercent);
+            const windowTone = limitTone(remaining);
+            return (
+              <span key={window.id} className="usage-limits-pill-item" data-tone={windowTone}>
+                {index > 0 && (
+                  <span className="usage-limits-sep" aria-hidden="true">
+                    ·
+                  </span>
+                )}
+                <span className="usage-limits-key">{shortWindowLabel(window)}</span>
+                <span className="usage-limits-micro-bar" aria-hidden="true">
+                  <span
+                    className="usage-limits-micro-fill"
+                    data-tone={windowTone}
+                    style={{ width: `${remaining}%` }}
+                  />
                 </span>
-              )}
-              <span className="usage-limits-key">{shortWindowLabel(window)}</span>
-              <span className="usage-limits-micro-bar" aria-hidden="true">
-                <span
-                  className="usage-limits-micro-fill"
-                  data-tone={windowTone}
-                  style={{ width: `${remaining}%` }}
-                />
+                <span className="usage-limits-pct">{remaining}%</span>
               </span>
-              <span className="usage-limits-pct">{remaining}%</span>
-            </span>
-          );
-        })}
+            );
+          })
+        )}
       </button>
       {open &&
         createPortal(
@@ -283,10 +329,10 @@ export function StatusLimitsWidget({
             y={anchor.top - 6}
             end
             className="usage-limits-menu"
-            label="Usage limits"
+            label={chipWallet && !entries?.length ? 'Provider balance' : 'Usage limits'}
           >
             <div className="usage-limits-popover-body">
-              {entries.map((entry) => (
+              {(entries ?? []).map((entry) => (
                 <section
                   key={entry.account}
                   className="usage-limits-section"
@@ -303,6 +349,34 @@ export function StatusLimitsWidget({
                   </div>
                 </section>
               ))}
+              {walletEntries.map((wallet) => {
+                const wTone = walletTone(wallet);
+                return (
+                  <section
+                    key={`wallet:${wallet.account}`}
+                    className="usage-limits-section usage-wallet-section"
+                    aria-label={`${wallet.name} balance`}
+                    data-tone={wTone}
+                  >
+                    <div className="usage-limits-section-head">
+                      <strong>{wallet.name}</strong>
+                      <span className="usage-limits-section-sub">{wallet.walletLabel}</span>
+                    </div>
+                    <div className="usage-wallet-row">
+                      <strong className="usage-wallet-amount" data-tone={wTone}>
+                        {formatMicroUsd(wallet.availableMicroUsd)}
+                      </strong>
+                      <span className="usage-limits-section-sub">
+                        {wallet.availableMicroUsd <= 0
+                          ? 'Empty balance'
+                          : wallet.lowBalance
+                            ? 'Low balance'
+                            : 'Available credits'}
+                      </span>
+                    </div>
+                  </section>
+                );
+              })}
             </div>
             <div className="host-chip-footer usage-limits-footer">
               <button
@@ -313,10 +387,15 @@ export function StatusLimitsWidget({
                   runRefreshLimits(
                     () => setRefreshing(true),
                     () => setRefreshing(false),
+                    walletEntries.length > 0,
                   )
                 }
               >
-                {refreshing ? 'Refreshing limits…' : 'Refresh limits'}
+                {refreshing
+                  ? 'Refreshing…'
+                  : walletEntries.length > 0 && !entries?.length
+                    ? 'Refresh balance'
+                    : 'Refresh limits'}
               </button>
               <button
                 type="button"
@@ -326,7 +405,7 @@ export function StatusLimitsWidget({
                   openEndpoints();
                 }}
               >
-                Manage providers…
+                {chipWallet ? 'Add credits & providers…' : 'Manage providers…'}
               </button>
             </div>
           </ContextMenu>,

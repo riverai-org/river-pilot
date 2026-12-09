@@ -64,6 +64,12 @@ export interface Thread {
     /** The removal is under way; the thread is parked on it. */
     removing?: boolean;
   };
+  /**
+   * Durable privacy lock set once this thread overflows from a free/trace-shared
+   * provider onto private wallet credits; guarantees the thread never silently
+   * reverts to a trace-shared provider when free rolling windows reset.
+   */
+  privacyLocked?: boolean;
   /** The ssh remote an earlier River Pilot ran this thread on; cleared when its workspace is rebound here. */
   remote?: string | null;
   untitled: boolean;
@@ -908,6 +914,16 @@ export interface NeedsHuman {
   due?: string;
 }
 
+/** Overflow target metadata on a free-tier quota limit card (`NeedsYouNotice`). */
+export interface OverflowNotice {
+  /** Target wallet preset id. */
+  preset: string;
+  /** Bare model id that hit the free-tier limit. */
+  model: string;
+  /** Thread id to switch and resume, when known. */
+  threadId?: string;
+}
+
 /** A Needs-you card for something only the user can do; `text` spells out the fix. */
 export interface NeedsYouNotice {
   id: string;
@@ -923,6 +939,8 @@ export interface NeedsYouNotice {
   signIn?: string;
   /** Offers a button to open Settings → Providers (e.g. quota or capacity spent). */
   openProviders?: boolean;
+  /** Overflow CTA metadata when a free/trace-shared provider exhausts its usage quota. */
+  overflowTarget?: OverflowNotice;
   /** The sign-in account whose readiness or status supersedes this card. */
   account?: string;
   /** Offers a button to check for a River Pilot update (e.g. `client_required`). */
@@ -1028,6 +1046,62 @@ export interface ProviderLimitsList {
   limits: ProviderLimits[];
   /** Signed-in accounts whose fetch transiently failed, mapped to their sign-in epoch. */
   transient?: Record<string, number>;
+}
+
+/** Billing rail governing how a pay-as-you-go provider wallet is funded. */
+export type ProviderWalletBillingRail =
+  'stripe' | 'aws_marketplace' | 'postpaid' | 'unconfigured' | 'unknown';
+
+/** Non-sensitive summary of a saved payment card (never PANs or fingerprints). */
+export interface ProviderWalletCardSummary {
+  brand?: string | null;
+  last4?: string | null;
+  expMonth?: number | null;
+  expYear?: number | null;
+}
+
+/** One signed-in provider account's pay-as-you-go wallet (`provider_wallets`). */
+export interface ProviderWallet {
+  account: string;
+  name: string;
+  signIn: number;
+  walletId: string;
+  walletLabel: string;
+  isTeam: boolean;
+  balanceMicroUsd: number;
+  creditLimitMicroUsd: number;
+  heldMicroUsd: number;
+  availableMicroUsd: number;
+  lowBalance: boolean;
+  canTopUp: boolean;
+  billingRail: ProviderWalletBillingRail;
+  hasSavedCard: boolean;
+  cardSummary?: ProviderWalletCardSummary | null;
+  minTopupUsd: number;
+  billingUrl?: string | null;
+}
+
+/** What the host reads of its signed-in providers' wallets (`provider_wallets`). */
+export interface ProviderWalletsList {
+  accounts: string[];
+  wallets: ProviderWallet[];
+  transient?: Record<string, number>;
+}
+
+export type SavedCardTopupStatus =
+  'succeeded' | 'requires_action' | 'processing' | 'failed' | 'unknown';
+
+export interface SavedCardTopupView {
+  paymentId: string;
+  status: SavedCardTopupStatus;
+  amountUsd: number;
+  redirectUrl?: string | null;
+  message?: string | null;
+}
+
+export interface CheckoutTopupView {
+  checkoutUrl: string;
+  sessionId: string;
 }
 
 export interface Snapshot {
@@ -1215,8 +1289,12 @@ export interface ProviderPreset {
    * preset has none, nor does an older host's that predates its logo.
    */
   icon?: string;
+  /** Data sharing endpoint declared by a sign-in preset, when supported. */
+  sharing?: { url: string };
   /** Usage limits endpoint declared by a sign-in preset, when supported. */
   limits?: { url: string };
+  /** Pay-as-you-go wallet endpoints declared by a sign-in preset, when supported. */
+  wallet?: { url: string; checkoutUrl?: string; savedCardUrl?: string };
   providers: ProviderConfig[];
 }
 
@@ -1343,6 +1421,11 @@ export interface Config {
   webSearch?: { dailyLimit: number; threadDailyLimit: number; baseUrl: string };
   /** Tab sends a message after the running turn. Absent from an older daemon's config: off. */
   sendAfterTurn?: { enabled: boolean };
+  /**
+   * Opt-in automatic overflow from a free/trace-shared provider to wallet credits on
+   * `429 quota_exhausted` (`provider-overflow.toml`). Default `false`; absent on older daemons.
+   */
+  autoOverflowToWallet?: boolean;
   /**
    * Which linked hosts, by host id, may run commands here (`host-access.toml`);
    * a host not listed is off by default until explicitly allowed. Absent from a

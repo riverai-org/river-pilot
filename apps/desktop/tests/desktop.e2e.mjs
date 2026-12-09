@@ -126,10 +126,13 @@ async function reloadApp() {
   await message().waitForDisplayed({ timeoutMsg: 'the composer did not show after the reload' });
 }
 
+/** Shows the open document as `view`, 'Preview' or 'Editor', with its one view toggle. */
 async function documentView(view) {
-  const button = $('[aria-label="Document view"]').$(`button=${view}`);
-  await button.click();
-  await browser.waitUntil(async () => (await button.getAttribute('aria-pressed')) === 'true');
+  const toggle = $('button.document-view-toggle');
+  await toggle.waitForExist();
+  if ((await toggle.getText()) !== view) return;
+  await toggle.click();
+  await browser.waitUntil(async () => (await toggle.getText()) !== view);
 }
 
 async function tabActionEnabled(label) {
@@ -2536,28 +2539,25 @@ conn.close()
     await $('.created-plan').waitForDisplayed();
     await $('.workspace-panel:not([hidden]) .plan-preview h1').waitForDisplayed();
     await openView('Work Log');
-    assert.equal(await $('[aria-label="Document view"]').isExisting(), false);
+    assert.equal(await $('button.document-view-toggle').isExisting(), false);
     assert.equal(await $('.plan-build').isExisting(), false);
     await $('.created-plan button').click();
     const preview = $('.workspace-panel:not([hidden]) .plan-preview');
     await preview.$('h1').waitForDisplayed();
     assert.equal(await preview.$('h1').getText(), 'Agent plan');
     assert.equal(await $('.workspace-panel:not([hidden]) .cm-editor').isExisting(), false);
-    const toggle = $('[aria-label="Document view"]');
-    assert.equal(await toggle.$('button=Preview').getAttribute('aria-pressed'), 'true');
-    assert.equal(await toggle.$('button=Editor').isEnabled(), true);
-    await toggle.$('button=Editor').click();
+    const toggle = $('button.document-view-toggle');
+    assert.equal(await toggle.getText(), 'Editor');
+    assert.equal(await toggle.isEnabled(), true);
+    await toggle.click();
     await $('.workspace-panel:not([hidden]) [aria-label="Plan Markdown"]').waitForDisplayed();
-    assert.equal(await toggle.$('button=Editor').getAttribute('aria-pressed'), 'true');
-    await toggle.$('button=Preview').click();
+    assert.equal(await toggle.getText(), 'Preview');
+    await toggle.click();
     await preview.$('h1').waitForDisplayed();
     assert.equal((await $$('.message.user')).length, 1, 'view changes do not start Build');
     await reloadApp();
     await $('.workspace-panel:not([hidden]) .plan-preview h1').waitForDisplayed();
-    assert.equal(
-      await $('[aria-label="Document view"]').$('button=Preview').getAttribute('aria-pressed'),
-      'true',
-    );
+    assert.equal(await $('button.document-view-toggle').getText(), 'Editor');
     const owner = (await invoke('snapshot')).threads.find(
       (thread) => thread.title === 'Rendered plan view',
     );

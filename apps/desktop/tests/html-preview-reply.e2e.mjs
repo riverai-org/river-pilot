@@ -501,8 +501,8 @@ describe('Opt-in interactive HTML page replies', () => {
     );
 
     // Edit and revert while hidden in Editor: Always STILL survives.
-    const view = $('[aria-label="Document view"]');
-    await view.$('button=Editor').click();
+    const view = $('button.document-view-toggle');
+    await view.click();
     const source = $('.workspace-panel:not([hidden]) .cm-content');
     await source.waitForDisplayed();
     await writeFile(editPath, formPage('Changed while hidden'));
@@ -513,7 +513,7 @@ describe('Opt-in interactive HTML page replies', () => {
     await browser.waitUntil(async () => (await source.getText()).includes('After the edit'), {
       timeoutMsg: 'the editor never saw the revert',
     });
-    await reloaded(() => view.$('button=Preview').click());
+    await reloaded(() => view.click());
     await $(ALLOWED).waitForDisplayed();
     sent = await ackCount('sent');
     await clickChoose();

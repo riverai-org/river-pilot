@@ -156,6 +156,11 @@ import {
   shouldShowAlertBanner,
 } from './threadAlerts';
 import { HostSegment } from './HostSegment';
+import {
+  InlineOverflowCta,
+  isQuotaExhaustedErrorText,
+  RoutePrivacyIndicator,
+} from './ProviderWallet';
 import { act, backend as call, isLinkError, type ThreadPatch } from './api';
 import { imeKey, insertNewline, label, pressed } from './keys';
 import { modelWindow, OfferChip, windowChoices, windowLabel } from './Palette';
@@ -1546,11 +1551,29 @@ export function ThreadChat({
     ),
     [silent, thread, items, list, fail],
   );
+  const overflowProvider =
+    !modelHost && !thread.privacyLocked
+      ? config.providers.find(
+          (provider) =>
+            !!provider.preset &&
+            provider.credential.startsWith('session:') &&
+            model.startsWith(`${provider.id}/`),
+        )
+      : undefined;
+  const overflowSourcePreset = overflowProvider?.preset;
+  const overflowModel = overflowProvider ? model.slice(model.indexOf('/') + 1) : undefined;
+  const walletOverflow = useMemo(
+    () =>
+      overflowSourcePreset && overflowModel
+        ? { sourcePreset: overflowSourcePreset, model: overflowModel, threadId: thread.id, config }
+        : undefined,
+    [overflowSourcePreset, overflowModel, thread.id, config],
+  );
 
   return (
     <ChatFontSize value={chatFontSize}>
       <ThreadHeader thread={thread} details={details} detailsError={detailsError} />
-      <ThreadNotice thread={thread} save={save} fail={fail} />
+      <ThreadNotice thread={thread} stale={history.stale} save={save} fail={fail} />
       {showAlertBanner && <ThreadAlertBanner alerts={openAlerts} onJump={jumpToItem} fail={fail} />}
       <div className="transcript-scroll" data-owner-silent={silent ? '' : undefined}>
         <div
@@ -1647,6 +1670,7 @@ export function ThreadChat({
                           items={heldItems}
                           threadId={thread.id}
                           status={thread.status}
+                          walletOverflow={walletOverflow}
                           openDocument={openDocument}
                           openInReader={openReplyInReader}
                           fail={fail}
@@ -1913,6 +1937,7 @@ export function ThreadChat({
               />
             </button>
             <HostSegment thread={thread} config={config} />
+            <RoutePrivacyIndicator thread={thread} config={config} linked={!!modelHost} />
             <OfferChip
               config={config}
               current={model}
@@ -2309,6 +2334,7 @@ export const Transcript = memo(function Transcript({
   items,
   threadId,
   status,
+  walletOverflow,
   openDocument,
   openInReader,
   fail,
@@ -2324,6 +2350,8 @@ export const Transcript = memo(function Transcript({
   cwd: string;
   threadId: string;
   status: Thread['status'];
+  /** Present when this local thread runs on a session provider so quota errors check preset overflow eligibility. */
+  walletOverflow?: { sourcePreset: string; model: string; threadId: string; config: Config };
   openDocument(document: string): void;
   openInReader?(item: Item): void;
   fail: ThreadProps['fail'];
@@ -2454,6 +2482,15 @@ export const Transcript = memo(function Transcript({
         cwd={cwd}
         openDocument={openDocument}
         dismiss={entry.kind === 'error' && status === 'failed' && entry.id === latestError}
+        walletOverflow={
+          entry.kind === 'error' &&
+          status === 'failed' &&
+          entry.id === latestError &&
+          walletOverflow &&
+          isQuotaExhaustedErrorText(entry.text)
+            ? walletOverflow
+            : undefined
+        }
         fail={fail}
         fork={fork}
       />
@@ -2935,6 +2972,7 @@ const NoticeMessage = memo(function NoticeMessage({
   cwd,
   openDocument,
   dismiss,
+  walletOverflow,
   fail,
   fork,
 }: {
@@ -2942,6 +2980,7 @@ const NoticeMessage = memo(function NoticeMessage({
   cwd: string;
   openDocument(document: string): void;
   dismiss: boolean;
+  walletOverflow?: { sourcePreset: string; model: string; threadId: string; config: Config };
   fail: ThreadProps['fail'];
   fork: ThreadProps['fork'];
 }) {
@@ -2985,6 +3024,18 @@ const NoticeMessage = memo(function NoticeMessage({
           </>
         )}
       </details>
+      {walletOverflow && (
+        <div className="error-overflow-actions">
+          <InlineOverflowCta
+            sourcePreset={walletOverflow.sourcePreset}
+            model={walletOverflow.model}
+            threadId={walletOverflow.threadId}
+            config={walletOverflow.config}
+            openProviders={setup.open}
+            fail={fail}
+          />
+        </div>
+      )}
       {expanded && <MessageMeta item={item} fail={fail} fork={fork} />}
     </article>
   );

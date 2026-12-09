@@ -2,7 +2,7 @@
 <resources>
     <string name="offline_title">Not connected</string>
     <string name="offline_host_title">%1$s is not reachable</string>
-    <string name="offline_last_seen">Last seen %1$s</string>
+    <string name="offline_last_seen">Last seen %1$s.</string>
     <string name="offline_keeps_sends">What you send is kept on this phone and goes out when the computer is back.</string>
     <string name="offline_mac">Computer</string>
     <string name="offline_mac_check">Is the computer awake, with River Pilot open and Allow phones to connect turned on in its Settings → Phones?</string>

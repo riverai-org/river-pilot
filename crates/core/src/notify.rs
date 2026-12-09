@@ -359,15 +359,16 @@ fn notification_status(event: &RuntimeEvent) -> Option<Status> {
     }
 }
 
-/// Alerts the user that a thread posted questions to Needs you while it
-/// keeps running; a click opens `question`, the first of them.
-pub(crate) fn input_needed(core: &Core, thread_id: &str, question: Option<&str>) {
+/// Alerts the user that a thread posted a pending question or outside-turn
+/// approval to Needs you while not transitioning to `Status::Waiting`; a click
+/// opens `item` when named.
+pub(crate) fn input_needed(core: &Core, thread_id: &str, item: Option<&str>) {
     notify(
         core,
         thread_id,
         Status::Waiting,
         None,
-        question,
+        item,
         Priority::Normal,
     );
 }
@@ -1320,6 +1321,135 @@ mod tests {
         window.set_shown(false, Some(Some(shown.clone())));
         input_needed(&core, &shown, None);
         assert_eq!(alerted(), [shown]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outside_turn_approval_notifies_when_unfocused_and_respects_focus_and_setting()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut store = Store::open(root.path())?;
+        let (shown, other) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+        for id in [&shown, &other] {
+            store.create(
+                id,
+                "Approval host",
+                Workspace {
+                    cwd: root.path().to_string_lossy().into_owned(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+        }
+        let mut config = Config::default();
+        config.notifications.on_waiting = true;
+        let state = State::new(
+            Install {
+                root: root.path().to_path_buf(),
+                resource_dir: root.path().to_path_buf(),
+                system_config_dir: root.path().to_path_buf(),
+                version: "test".into(),
+            },
+            store,
+            config,
+            None,
+        )?;
+        let window = Arc::new(Broadcast::default());
+        let core = Core::new(Arc::new(state), window.clone(), window.clone());
+        let mut frames = window.subscribe();
+        let mut notifications = || {
+            std::iter::from_fn(|| frames.try_recv().ok())
+                .filter_map(|line| {
+                    let frame: Value = serde_json::from_str(&line).ok()?;
+                    (frame["platform"] == "notification").then_some((
+                        frame["body"].as_str().unwrap_or_default().to_owned(),
+                        frame["target"]["threadId"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        frame["target"]["itemId"].as_str().map(str::to_owned),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Helper: spawn an outside-turn approval, wait until persisted, then approve.
+        async fn ask_and_approve(core: &Core, thread_id: &str, name: &str) -> Result<String> {
+            let req = format!("{thread_id}:{name}");
+            let c = core.clone();
+            let tid = thread_id.to_owned();
+            let n = name.to_owned();
+            let waiter = tokio::spawn(crate::agent::with_external_workflow(async move {
+                c.state
+                    .agent
+                    .approval(&c, &tid, &n, "Approve external op".into(), None)
+                    .await
+            }));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while core
+                .state
+                .store
+                .lock()
+                .pending_approval(thread_id)?
+                .as_ref()
+                .map(|item| item.id.as_str())
+                != Some(req.as_str())
+            {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                core.state.store.lock().thread(thread_id)?.status,
+                Status::Idle
+            );
+            core.state.agent.approve_in(thread_id, &req, true)?;
+            assert!(waiter.await?);
+            Ok(req)
+        }
+
+        // 1. Focused window showing `shown`: no alert for `shown`, alert for `other`.
+        window.set_shown(true, Some(Some(shown.clone())));
+        ask_and_approve(&core, &shown, "focused-shown").await?;
+        assert!(
+            notifications().is_empty(),
+            "focused thread on screen must not emit an outside-turn approval notification"
+        );
+        let other_req = ask_and_approve(&core, &other, "focused-other").await?;
+        assert_eq!(
+            notifications(),
+            vec![(
+                "Needs your input".to_owned(),
+                other.clone(),
+                Some(other_req),
+            )]
+        );
+
+        // 2. Unfocused window: outside-turn approval on `shown` alerts with exact item target
+        //    while retaining `Status::Idle`.
+        window.set_shown(false, Some(Some(shown.clone())));
+        let unfocused_req = ask_and_approve(&core, &shown, "unfocused-shown").await?;
+        assert_eq!(
+            notifications(),
+            vec![(
+                "Needs your input".to_owned(),
+                shown.clone(),
+                Some(unfocused_req),
+            )]
+        );
+
+        // 3. Respects `notifications.on_waiting = false`.
+        core.state.config.lock().notifications.on_waiting = false;
+        ask_and_approve(&core, &shown, "waiting-disabled").await?;
+        assert!(
+            notifications().is_empty(),
+            "outside-turn approval must respect notifications.on_waiting = false"
+        );
+
+        core.state.agent.shutdown();
         Ok(())
     }
 

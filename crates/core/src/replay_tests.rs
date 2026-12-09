@@ -215,6 +215,7 @@ fn requests() -> Vec<Request> {
         Request::TranscriptPage {
             thread_id: "t".into(),
             before: None,
+            allow_stale: false,
         },
         Request::ItemsSince {
             thread_id: "t".into(),

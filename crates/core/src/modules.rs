@@ -34,7 +34,8 @@ use crate::{
     store::Store,
 };
 
-/// Context passed to a [`ToolPlugin`] when an agent invokes it during a turn.
+/// Context passed to a [`ToolPlugin`] when invoked during an agent turn or
+/// via a local workflow request (`input_id` is `None` outside a turn).
 pub struct ToolContext<'a> {
     pub core: &'a Core,
     pub thread_id: &'a str,
@@ -51,6 +52,24 @@ pub trait ToolPlugin: Send + Sync + 'static {
         ctx: ToolContext<'a>,
         arguments: Value,
     ) -> BoxFuture<'a, Result<Value>>;
+
+    /// Whether local user workflow requests (`Request::Workflow`) may invoke
+    /// this tool by its `spec().name`. Disabled by default so internal
+    /// agent-only plugins are never exposed over the workflow surface without
+    /// explicit opt-in.
+    fn allow_workflow(&self) -> bool {
+        false
+    }
+
+    /// Executes a local user `Request::Workflow` call when
+    /// [`Self::allow_workflow`] is `true`. Defaults to [`Self::execute`].
+    fn execute_workflow<'a>(
+        &'a self,
+        ctx: ToolContext<'a>,
+        arguments: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        self.execute(ctx, arguments)
+    }
 }
 
 /// Optional per-thread session override supplied by an [`ExtensionModule`].
@@ -329,7 +348,7 @@ pub trait ExtensionModule: Send + Sync + 'static {
 struct Registry {
     modules: Vec<Arc<dyn ExtensionModule>>,
     presets: Vec<(&'static str, &'static str)>,
-    tools: Vec<Arc<dyn ToolPlugin>>,
+    tools: Vec<(String, Arc<dyn ToolPlugin>)>,
     instructions: Vec<&'static str>,
 }
 
@@ -375,28 +394,29 @@ pub fn register(module: Arc<dyn ExtensionModule>) -> Result<()> {
     // 4. Validate all skills across both builtin and optional tables.
     river_pilot_harness::skills::validate_batch(&builtin_skills, &optional_skills)?;
 
-    // 5. Validate all tool names against host tools, harness builtins, existing plugins,
-    //    and intra-module duplicates.
+    // 5. Validate all tool names against host tools, harness builtins, built-in
+    //    workflow operations, existing plugins, and intra-module duplicates.
     let harness_builtins: HashSet<String> = river_pilot_harness::tools::builtin_specs()
         .into_iter()
         .map(|s| s.name)
         .collect();
     let mut seen_tools = HashSet::new();
-    for plugin in &tools {
+    let mut named_tools = Vec::with_capacity(tools.len());
+    for plugin in tools {
         let name = plugin.spec().name;
         if !seen_tools.insert(name.clone()) {
             bail!("extension module {id:?} defines duplicate tool {name:?}");
         }
-        if crate::tools::definitions().any(|d| d.name == name) || harness_builtins.contains(&name) {
+        if crate::tools::definitions().any(|d| d.name == name)
+            || harness_builtins.contains(&name)
+            || crate::workflow::builtin_replay(&name).is_some()
+        {
             bail!("extension module {id:?} tool {name:?} conflicts with a built-in tool");
         }
-        if guard
-            .tools
-            .iter()
-            .any(|existing| existing.spec().name == name)
-        {
+        if guard.tools.iter().any(|(existing, _)| existing == &name) {
             bail!("extension module {id:?} tool {name:?} is already registered");
         }
+        named_tools.push((name, plugin));
     }
 
     // All checks succeeded: commit atomically.
@@ -405,7 +425,7 @@ pub fn register(module: Arc<dyn ExtensionModule>) -> Result<()> {
         crate::flavor::register(f)?;
     }
     guard.presets.extend(presets);
-    guard.tools.extend(tools);
+    guard.tools.extend(named_tools);
     if let Some(text) = instructions
         && !text.trim().is_empty()
     {
@@ -426,7 +446,7 @@ pub fn tool_specs() -> Vec<Spec> {
         .read()
         .tools
         .iter()
-        .map(|plugin| plugin.spec())
+        .map(|(_, plugin)| plugin.spec())
         .collect()
 }
 
@@ -436,8 +456,28 @@ pub fn tool(name: &str) -> Option<Arc<dyn ToolPlugin>> {
         .read()
         .tools
         .iter()
-        .find(|plugin| plugin.spec().name == name)
-        .cloned()
+        .find(|(registered, _)| registered == name)
+        .map(|(_, plugin)| plugin.clone())
+}
+
+/// Looks up a registered pluggable tool that opted into local workflow dispatch.
+pub(crate) fn workflow_tool(name: &str) -> Option<Arc<dyn ToolPlugin>> {
+    registry()
+        .read()
+        .tools
+        .iter()
+        .find(|(registered, plugin)| registered == name && plugin.allow_workflow())
+        .map(|(_, plugin)| plugin.clone())
+}
+
+/// Whether `name` is a registered pluggable tool that opted into local workflow
+/// dispatch.
+pub(crate) fn has_workflow_tool(name: &str) -> bool {
+    registry()
+        .read()
+        .tools
+        .iter()
+        .any(|(registered, plugin)| registered == name && plugin.allow_workflow())
 }
 
 /// Concatenated host instructions contributed by registered modules.
@@ -727,6 +767,16 @@ mod tests {
         }
     }
 
+    struct WorkflowConflictingModule;
+    impl ExtensionModule for WorkflowConflictingModule {
+        fn id(&self) -> &'static str {
+            "test-workflow-conflict"
+        }
+        fn tools(&self) -> Vec<Arc<dyn ToolPlugin>> {
+            vec![Arc::new(NamedTool("details"))]
+        }
+    }
+
     struct DuplicateToolModule;
     impl ExtensionModule for DuplicateToolModule {
         fn id(&self) -> &'static str {
@@ -771,6 +821,11 @@ mod tests {
             "{err:#}"
         );
         let err = register(Arc::new(HarnessConflictingModule)).unwrap_err();
+        assert!(
+            err.to_string().contains("conflicts with a built-in tool"),
+            "{err:#}"
+        );
+        let err = register(Arc::new(WorkflowConflictingModule)).unwrap_err();
         assert!(
             err.to_string().contains("conflicts with a built-in tool"),
             "{err:#}"

@@ -86,7 +86,9 @@ internal fun PullRequestRow(model: AppModel, row: HostedPR, card: Boolean = fals
     val colors = MaterialTheme.colorScheme
     val context = androidx.compose.ui.platform.LocalContext.current
     val uris = LocalUriHandler.current
-    val gitHub = remember(pr.url) { runCatching { URI(pr.url) }.getOrNull()?.let { it.scheme == "https" && it.host == "github.com" } == true }
+    val parsedUrl = remember(pr.url) { runCatching { URI(pr.url) }.getOrNull() }
+    val gitHub = parsedUrl?.let { it.scheme == "https" && it.host == "github.com" } == true
+    val copyableUrl = parsedUrl?.let { (it.scheme == "https" || it.scheme == "http") && !it.host.isNullOrBlank() } == true
     var menu by remember(row.id) { mutableStateOf(false) }
     val top = if (first && card) 20.dp else 0.dp
     val bottom = if (last && card) 20.dp else 0.dp
@@ -113,7 +115,7 @@ internal fun PullRequestRow(model: AppModel, row: HostedPR, card: Boolean = fals
         }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             DropdownMenuItem(text = { Text("Open thread") }, onClick = { menu = false; model.open(row.threadKey) })
-            if (gitHub) DropdownMenuItem(text = { Text("Copy link") }, onClick = {
+            if (copyableUrl) DropdownMenuItem(text = { Text("Copy link") }, onClick = {
                 menu = false
                 context.getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("Pull request", pr.url))
             })

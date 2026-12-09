@@ -1,29 +1,25 @@
-//! Persistent system tray / menu bar icon for the desktop app across macOS,
-//! Windows, and Linux (`StatusNotifierItem`).
+//! The system tray icon on Windows and Linux (`StatusNotifierItem`).
 //!
-//! Closing the main window hides it so turns and links keep running; the tray
-//! icon shows that River Pilot is still active, opens or focuses the window,
-//! starts a new thread, and quits cleanly.
+//! Closing the main window hides it so turns and links keep running. There it
+//! leaves no taskbar entry, so the tray icon is the way back: it shows that
+//! River Pilot is still active, opens or focuses the window, starts a new
+//! thread, and quits cleanly. macOS has none (`has_tray`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result};
 use tauri::{
-    AppHandle, Emitter, Manager,
+    AppHandle, Manager,
     image::Image,
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, TrayIconId},
 };
-use tracing::{debug, error};
+use tracing::debug;
 
-/// Monochrome black + alpha River Pilot mark (`72×72`, `4×` of macOS's `18pt`
-/// status-item height), shared across macOS, Windows, and Linux.
-///
-/// macOS passes it with `icon_as_template(true)` so AppKit tints it
-/// automatically; Windows and Linux render the same monochrome mark as white
-/// with a subtle dark hairline outline on a transparent background so it
-/// matches macOS without a colored box while staying legible across dark,
-/// light, translucent, accent-colored, and high-contrast taskbars and panels.
+/// Monochrome black + alpha River Pilot mark (`72×72`), rendered as white
+/// with a subtle dark hairline outline on a transparent background
+/// (`outline_template_icon`) so it stays legible across dark, light,
+/// translucent, accent-colored, and high-contrast taskbars and panels.
 const TRAY_TEMPLATE_ICON: &[u8] = include_bytes!("../icons/tray-template.png");
 
 const SHOW_ID: &str = "tray:show";
@@ -46,6 +42,15 @@ pub(crate) enum TrayMenuAction {
     Show,
     NewThread,
     Quit,
+}
+
+/// Whether River Pilot shows a tray icon on the OS named `os`
+/// (`std::env::consts::OS`). macOS shows none: its Dock icon already says the
+/// app runs, a click on it brings the window back (`RunEvent::Reopen`), and
+/// its Dock menu starts a thread (`dock_menu`). Windows and Linux keep one: a
+/// hidden window leaves no taskbar entry there.
+pub(crate) fn has_tray(os: &str) -> bool {
+    os != "macos"
 }
 
 pub(crate) fn tray_id(base_slug: &str, instance_id: Option<&str>) -> String {
@@ -75,8 +80,7 @@ pub(crate) fn tooltip_for(app_display_name: &str, dev_profile: bool) -> String {
 /// Maps the resolved label onto `(title, tooltip)` per platform:
 /// - Linux (`StatusNotifierItem`): sets `title` (`StatusNotifierItem.Title` and
 ///   `ToolTip.title`) without duplicating the same string in `ToolTip.description`.
-/// - macOS & Windows: sets `tooltip` only, leaving `title` unset so macOS does
-///   not draw text beside the menu-bar icon.
+/// - Windows: sets `tooltip` only.
 pub(crate) fn label_placement(linux: bool, label: String) -> (Option<String>, Option<String>) {
     if linux {
         (Some(label), None)
@@ -102,19 +106,17 @@ pub(crate) fn parse_menu_action(id: &str) -> Option<TrayMenuAction> {
     }
 }
 
-/// On macOS, clicking a menu-bar status item opens its menu (`show_menu_on_left_click(true)`).
-/// On Windows and Linux, left-click restores and focuses the main window while
-/// right-click opens the context menu.
-pub(crate) fn should_focus_on_tray_event(macos: bool, event: &TrayIconEvent) -> bool {
-    !macos
-        && matches!(
-            event,
-            TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            }
-        )
+/// Left-click restores and focuses the main window; right-click opens the
+/// context menu.
+pub(crate) fn should_focus_on_tray_event(event: &TrayIconEvent) -> bool {
+    matches!(
+        event,
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        }
+    )
 }
 
 /// Renders the monochrome template mark as pure white over a subtle dark
@@ -178,14 +180,10 @@ fn outline_template_icon(image: &Image<'_>) -> Image<'static> {
     Image::new_owned(out, image.width(), image.height())
 }
 
-fn decode_icon(macos: bool) -> Result<Image<'static>> {
+fn decode_icon() -> Result<Image<'static>> {
     let template =
         Image::from_bytes(TRAY_TEMPLATE_ICON).context("Decoding embedded system tray icon")?;
-    if macos {
-        Ok(template)
-    } else {
-        Ok(outline_template_icon(&template))
-    }
+    Ok(outline_template_icon(&template))
 }
 
 /// Records the resolved identity for this process's tray icon during `setup`.
@@ -203,9 +201,13 @@ pub(crate) fn configure(app: &AppHandle, app_display_name: &str, instance_id: Op
 }
 
 /// Installs the system tray icon once the native event loop is running
-/// (`RunEvent::Ready`). Degrades cleanly with a debug log if hands-off mode is
-/// active or if the desktop session provides no system tray host.
+/// (`RunEvent::Ready`), on an OS that has one (`has_tray`). Degrades cleanly
+/// with a debug log if hands-off mode is active or if the desktop session
+/// provides no system tray host.
 pub(crate) fn install(app: &AppHandle) {
+    if !has_tray(std::env::consts::OS) {
+        return;
+    }
     if river_pilot_core::agent::hands_off() {
         debug!("skipping system tray icon in hands-off mode");
         return;
@@ -226,8 +228,7 @@ pub(crate) fn install(app: &AppHandle) {
 }
 
 fn build_tray(app: &AppHandle, state: &TrayState) -> Result<()> {
-    let macos = cfg!(target_os = "macos");
-    let icon = decode_icon(macos)?;
+    let icon = decode_icon()?;
     let (show_label, new_thread_label, quit_label) = menu_labels(&state.display_name);
     let (title, tooltip) = label_placement(
         cfg!(target_os = "linux"),
@@ -255,12 +256,11 @@ fn build_tray(app: &AppHandle, state: &TrayState) -> Result<()> {
     // holds the sole reference, allowing `remove_tray_by_id` to drop it cleanly.
     let mut builder = TrayIconBuilder::with_id(state.id.clone())
         .icon(icon)
-        .icon_as_template(macos)
         .menu(&menu)
-        .show_menu_on_left_click(macos)
+        .show_menu_on_left_click(false)
         .on_menu_event(|app, event| handle_menu_event(app, event.id().as_ref()))
-        .on_tray_icon_event(move |tray, event| {
-            if should_focus_on_tray_event(macos, &event) {
+        .on_tray_icon_event(|tray, event| {
+            if should_focus_on_tray_event(&event) {
                 crate::app::focus(tray.app_handle());
             }
         });
@@ -283,12 +283,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
         TrayMenuAction::Show => {
             crate::app::focus(app);
         }
-        TrayMenuAction::NewThread => {
-            crate::app::focus(app);
-            if let Err(error) = app.emit("river-pilot-file-action", "new-thread") {
-                error!(%error, "emitting tray New Thread action");
-            }
-        }
+        TrayMenuAction::NewThread => crate::app::new_thread(app),
         TrayMenuAction::Quit => {
             crate::app::request_quit(app);
         }
@@ -308,8 +303,8 @@ pub(crate) fn remove_on_main_thread(app: &AppHandle) {
 }
 
 /// Dispatches tray removal onto the main thread before `app.exit` so Win32
-/// `Shell_NotifyIconW(NIM_DELETE)` / `DestroyWindow`, AppKit `NSStatusBar`,
-/// and Linux `StatusNotifierItem` teardown always run on the owner thread.
+/// `Shell_NotifyIconW(NIM_DELETE)` / `DestroyWindow` and Linux
+/// `StatusNotifierItem` teardown always run on the owner thread.
 pub(crate) async fn remove(app: &AppHandle) {
     let Some(state) = app.try_state::<TrayState>() else {
         return;
@@ -350,8 +345,9 @@ mod tests {
     }
 
     #[test]
-    fn monochrome_tray_icons_decode_cleanly_for_macos_and_windows_linux() {
-        let template = decode_icon(true).expect("macOS template tray PNG must decode");
+    fn the_tray_icon_is_the_template_mark_outlined() {
+        let template =
+            Image::from_bytes(TRAY_TEMPLATE_ICON).expect("template tray PNG must decode");
         assert_eq!(template.width(), 72);
         assert_eq!(template.height(), 72);
         assert_eq!(template.rgba().len(), 72 * 72 * 4);
@@ -362,7 +358,7 @@ mod tests {
                 .rgba()
                 .chunks_exact(4)
                 .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0),
-            "macOS template icon must use pure black RGB channels with alpha mask"
+            "template icon must use pure black RGB channels with alpha mask"
         );
         let opaque_pixels = template
             .rgba()
@@ -374,7 +370,7 @@ mod tests {
             "template mark must have crisp visible coverage, got {opaque_pixels}"
         );
 
-        let outlined = decode_icon(false).expect("Windows/Linux monochrome tray icon must decode");
+        let outlined = decode_icon().expect("outlined tray icon must decode");
         assert_eq!(outlined.width(), 72);
         assert_eq!(outlined.height(), 72);
         assert_eq!(outlined.rgba().len(), template.rgba().len());
@@ -461,7 +457,7 @@ mod tests {
         assert_eq!(
             label_placement(false, "River Pilot".to_owned()),
             (None, Some("River Pilot".to_owned())),
-            "macOS and Windows set tooltip only so macOS draws no text beside the icon"
+            "Windows sets the tooltip only"
         );
     }
 
@@ -478,21 +474,23 @@ mod tests {
     }
 
     #[test]
-    fn left_click_focuses_window_only_on_windows_and_linux_button_release() {
+    fn only_macos_goes_without_a_tray() {
+        assert!(!has_tray("macos"));
+        assert!(has_tray("windows"));
+        assert!(has_tray("linux"));
+        assert!(has_tray("freebsd"));
+    }
+
+    #[test]
+    fn left_click_focuses_window_on_button_release() {
         let left_down = click_event(MouseButton::Left, MouseButtonState::Down);
         let left_up = click_event(MouseButton::Left, MouseButtonState::Up);
         let right_up = click_event(MouseButton::Right, MouseButtonState::Up);
         let middle_up = click_event(MouseButton::Middle, MouseButtonState::Up);
 
-        // macOS opens the status-item menu on click instead of focusing directly.
-        assert!(!should_focus_on_tray_event(true, &left_down));
-        assert!(!should_focus_on_tray_event(true, &left_up));
-        assert!(!should_focus_on_tray_event(true, &right_up));
-
-        // Windows & Linux focus on left-button release, leaving right-click for the context menu.
-        assert!(!should_focus_on_tray_event(false, &left_down));
-        assert!(should_focus_on_tray_event(false, &left_up));
-        assert!(!should_focus_on_tray_event(false, &right_up));
-        assert!(!should_focus_on_tray_event(false, &middle_up));
+        assert!(!should_focus_on_tray_event(&left_down));
+        assert!(should_focus_on_tray_event(&left_up));
+        assert!(!should_focus_on_tray_event(&right_up));
+        assert!(!should_focus_on_tray_event(&middle_up));
     }
 }

@@ -337,4 +337,34 @@ class ReducerTest {
         assertFalse(scrolled.dragged(40f), "the list scrolled in between")
         assertTrue(scrolled.dragged(32f))
     }
+
+    @Test
+    fun queuedMessageDecodesSteerAndComputesIsSteering() {
+        val steered =
+            RiverPilotJson.decodeFromString<QueuedMessage>(
+                """{"id":"q1","threadId":"t","prompt":"Steer now","state":"queued","steer":true}""",
+            )
+        val editingSteer = steered.copy(state = "editing")
+        val sending = steered.copy(steer = false, state = "sending")
+        val afterTurn = steered.copy(steer = false, state = "queued")
+        assertTrue(steered.isSteering)
+        assertFalse(editingSteer.isSteering, "a steered message being edited stays in the queue")
+        assertTrue(sending.isSteering)
+        assertFalse(afterTurn.isSteering)
+    }
+
+    @Test
+    fun openSystemAlertsDoNotFoldIntoAWorkEntry() {
+        val items =
+            listOf(
+                item("u1", ItemKind.User, seq = 1),
+                item("a1", ItemKind.Assistant, seq = 2),
+                item("s1", ItemKind.System, ItemState.Complete, seq = 3),
+                item("s2", ItemKind.System, ItemState.Resolved, seq = 4),
+            )
+        val entries = TranscriptEntry.blocks(items)
+        // Open alert s1 is rendered separately as AlertCard and must not create a work group;
+        // resolved system item s2 remains background work.
+        assertEquals(listOf("u1", "a1", "work-s2"), entries.map { it.id })
+    }
 }

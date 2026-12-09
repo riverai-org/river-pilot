@@ -45,6 +45,8 @@ pub struct State {
     pub archive: crate::store_lock::TimedMutex<Store>,
     pub agent: Arc<Agent>,
     pub view: Mutex<View>,
+    pub allow_stale_threads: Mutex<HashSet<String>>,
+    pub legacy_stale_windows: Arc<std::sync::atomic::AtomicUsize>,
     pub config: crate::store_lock::TimedMutex<Config>,
     /// Captured at startup, independent of hot-reloaded UI settings, so all
     /// commands and waiters in this process retain the same budget.
@@ -213,6 +215,8 @@ impl State {
                 record_tab: "record".to_owned(),
                 ..View::default()
             }),
+            allow_stale_threads: Mutex::new(HashSet::new()),
+            legacy_stale_windows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             directory_compared: tokio::sync::watch::Sender::new(false),
             config: crate::store_lock::TimedMutex::new(config),
             watcher: Mutex::new(None),
@@ -237,6 +241,36 @@ impl State {
             host_reach: crate::iroh_hosts::HostReach::default(),
             control_socket: Mutex::new(None),
         })
+    }
+}
+
+pub struct LegacyStaleWindowGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl LegacyStaleWindowGuard {
+    pub fn track(core: &Core) -> Self {
+        core.state
+            .legacy_stale_windows
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(core.state.legacy_stale_windows.clone())
+    }
+
+    pub fn track_hello(core: &Core, hello: &crate::link::wire::Hello) -> Option<Self> {
+        let is_window = hello.host.is_empty()
+            && hello
+                .capabilities
+                .iter()
+                .any(|c| c == crate::session::HOSTS_CAPABILITY || c == crate::link::tail::TAIL);
+        let rebuilds = hello
+            .capabilities
+            .iter()
+            .any(|c| c == crate::link::TRANSCRIPT_STALE_REBUILD);
+        (is_window && !rebuilds).then(|| Self::track(core))
+    }
+}
+
+impl Drop for LegacyStaleWindowGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 

@@ -27,10 +27,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -184,8 +187,9 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
                     },
                     navigationIcon = { TextButton(onClick = ::cancel, enabled = !starting) { Text(stringResource(R.string.common_cancel)) } },
                 )
+                val dismissOnScroll = rememberDismissKeyboardOnScroll()
                 LazyColumn(
-                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
+                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false).nestedScroll(dismissOnScroll),
                     contentPadding = PaddingValues(start = RiverPilotMetrics.pageMargin, end = RiverPilotMetrics.pageMargin, bottom = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
@@ -195,18 +199,39 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(stringResource(R.string.conversation_recipient), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    if (recipientId != null) recipient?.thread?.title?.ifBlank { stringResource(R.string.search_untitled) } ?: stringResource(R.string.conversation_unavailable)
-                                    else stringResource(if (canStart) R.string.conversation_new_thread else R.string.conversation_choose_thread),
-                                    style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                )
-                                (recipient?.hostName ?: host?.name)?.let {
-                                    Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
                             if (recipientId != null) {
-                                TextButton(enabled = !starting, onClick = { recipientHost = null; recipientId = null; failed = false }) { Text(stringResource(R.string.conversation_change_recipient)) }
+                                Surface(
+                                    onClick = { recipientHost = null; recipientId = null; failed = false },
+                                    enabled = !starting,
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier.weight(1f, fill = false).testTag("clear-recipient"),
+                                ) {
+                                    Row(
+                                        Modifier.padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            recipient?.thread?.title?.ifBlank { stringResource(R.string.search_untitled) } ?: stringResource(R.string.conversation_unavailable),
+                                            Modifier.weight(1f, fill = false),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        Icon(Icons.Filled.Close, stringResource(R.string.conversation_change_recipient), Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            } else {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        stringResource(if (canStart) R.string.conversation_new_thread else R.string.conversation_choose_thread),
+                                        style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                    )
+                                    host?.name?.let {
+                                        Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
                             }
                         }
                     }
@@ -242,27 +267,32 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
                             }
                         }
                     }
-                    if (recipientId == null) {
-                        item {
-                            Text(
-                                stringResource(if (canStart) R.string.conversation_alternative_recipient else R.string.conversation_choose_recipient), Modifier.padding(top = 12.dp, bottom = 6.dp),
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                        }
-                        if (choices.isEmpty()) item { Text(stringResource(R.string.conversation_no_threads), style = MaterialTheme.typography.bodyMedium) }
-                        items(choices, key = { it.id }) { row ->
-                            Surface(
-                                onClick = {
-                                    recipientHost = row.hostId
-                                    recipientId = row.thread.id
-                                    failed = false
-                                    editor.requestFocus()
-                                },
-                                enabled = !starting, shape = MaterialTheme.shapes.small,
-                                color = MaterialTheme.colorScheme.surfaceContainer,
+                    item {
+                        Text(
+                            stringResource(if (recipientId == null && !canStart) R.string.conversation_choose_recipient else R.string.conversation_alternative_recipient), Modifier.padding(top = 12.dp, bottom = 6.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                    if (choices.isEmpty()) item { Text(stringResource(R.string.conversation_no_threads), style = MaterialTheme.typography.bodyMedium) }
+                    items(choices, key = { it.id }) { row ->
+                        val selected = row.hostId == recipientHost && row.thread.id == recipientId
+                        Surface(
+                            onClick = {
+                                recipientHost = row.hostId
+                                recipientId = row.thread.id
+                                failed = false
+                                editor.requestFocus()
+                            },
+                            enabled = !starting, shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget).padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Column(
-                                    Modifier.fillMaxWidth().heightIn(min = RiverPilotMetrics.touchTarget).padding(horizontal = 12.dp, vertical = 8.dp),
+                                    Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
                                 ) {
                                     Text(row.thread.title.ifBlank { stringResource(R.string.search_untitled) }, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -272,6 +302,7 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
                                         maxLines = 2, overflow = TextOverflow.Ellipsis,
                                     )
                                 }
+                                if (selected) Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -279,7 +310,13 @@ fun NewMessageSheet(model: AppModel, onDismiss: () -> Unit) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
                     RiverPilotTextField(
                         value = draft, onValueChange = { draftState.text = it; failed = false }, enabled = !starting && draftState.ready,
-                        placeholder = stringResource(if (recipientId == null && canStart) R.string.conversation_new_thread_prompt else R.string.common_message),
+                        placeholder = stringResource(
+                            when {
+                                recipientId != null -> R.string.common_message
+                                canStart -> R.string.conversation_new_thread_prompt
+                                else -> R.string.conversation_choose_thread_prompt
+                            },
+                        ),
                         modifier = Modifier.fillMaxWidth().heightIn(max = editorLimit).focusRequester(editor).testTag("new-message-text"),
                         maxLines = 8,
                         trailingIcon = {

@@ -128,7 +128,7 @@ describe('The document reading column', () => {
     same(wide.plan, narrow.chat, `at ${Math.round(narrow.chat.pane)} px`);
   });
 
-  it('keeps a plan’s task list in its reading column in Preview and Live', async () => {
+  it('keeps a plan’s task list in its reading column in Preview', async () => {
     const threadId = randomUUID();
     await invoke('workflow', {
       threadId,
@@ -172,33 +172,28 @@ describe('The document reading column', () => {
         return {
           pane: body.getBoundingClientRect().width,
           overview: box('.plan-overview'),
-          text: box(':is(.markdown, .plan-editor.live)'),
+          text: box('.markdown'),
           tasks: box('.plan-tasks'),
           heading: { left: heading.left, right: heading.right, width: heading.width },
           marginTop: window.getComputedStyle(tasks).marginTop,
           ownScroll: tasks.scrollHeight - tasks.clientHeight,
         };
       });
-    for (const view of ['Preview', 'Live']) {
-      await $('[aria-label="Document view"]').$(`button=${view}`).click();
-      await $(
-        `.workspace-panel:not([hidden]) .plan-preview${view === 'Live' ? '.plan-live .cm-editor' : ' > .markdown h1'}`,
-      ).waitForDisplayed();
-      for (const width of [1000, 400]) {
-        await setPaneWidth(width);
-        const layout = await measure();
-        await shot(`document-column-plan-tasks-${view.toLowerCase()}-${width}`);
-        const label = `${view} at ${Math.round(layout.pane)} px: ${JSON.stringify(layout)}`;
-        for (const part of ['text', 'tasks', 'heading'])
-          for (const key of ['left', 'right', 'width'])
-            assert.ok(
-              Math.abs(layout[part][key] - layout.overview[key]) <= 0.5,
-              `${label}: the ${part}' ${key} matches the overview's`,
-            );
-        assert.equal(layout.marginTop, '24px', label);
-        assert.ok(layout.tasks.height > 168, `${label}: all six tasks show`);
-        assert.ok(layout.ownScroll <= 1, `${label}: the task list does not scroll on its own`);
-      }
+    await $('.workspace-panel:not([hidden]) .plan-preview > .markdown h1').waitForDisplayed();
+    for (const width of [1000, 400]) {
+      await setPaneWidth(width);
+      const layout = await measure();
+      await shot(`document-column-plan-tasks-preview-${width}`);
+      const label = `Preview at ${Math.round(layout.pane)} px: ${JSON.stringify(layout)}`;
+      for (const part of ['text', 'tasks', 'heading'])
+        for (const key of ['left', 'right', 'width'])
+          assert.ok(
+            Math.abs(layout[part][key] - layout.overview[key]) <= 0.5,
+            `${label}: the ${part}' ${key} matches the overview's`,
+          );
+      assert.equal(layout.marginTop, '24px', label);
+      assert.ok(layout.tasks.height > 168, `${label}: all six tasks show`);
+      assert.ok(layout.ownScroll <= 1, `${label}: the task list does not scroll on its own`);
     }
   });
 

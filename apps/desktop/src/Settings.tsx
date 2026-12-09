@@ -181,6 +181,7 @@ export function Settings({
   chatgpt,
   section: initial,
   threads = [],
+  sharedClient,
   close,
   fail,
 }: {
@@ -192,6 +193,8 @@ export function Settings({
   section: 'general' | 'endpoints' | 'hosts' | SettingTarget;
   /** The threads there are: removing a provider says which use it. */
   threads?: readonly Thread[];
+  /** Whether this window is an isolated shared-client window (`SHARED_CLIENT`), where host-admin config keys are refused. */
+  sharedClient?: boolean;
   close(): void;
   fail(error: unknown): void;
 }) {
@@ -415,6 +418,7 @@ export function Settings({
     />
   );
   const capabilities = useContext(DaemonCapabilities);
+  const isSharedClient = sharedClient ?? Boolean(updates.status?.clientOnly);
   const reportOverComposer = useReportOverComposer();
   const suggestNext = suggestMyNextMessage.use();
   const check = (path: string[], current: boolean, label: string, badge?: string) => (
@@ -1039,6 +1043,18 @@ export function Settings({
                   save={(providers) => set(['providers'], providers)}
                   signIns={config.signIns ?? {}}
                   saveSignIn={(account, signIn) => set(['signIns', account], signIn)}
+                  autoOverflowToWallet={
+                    !isSharedClient && config.autoOverflowToWallet !== undefined
+                      ? Boolean(
+                          edits.get('autoOverflowToWallet')?.value ?? config.autoOverflowToWallet,
+                        )
+                      : undefined
+                  }
+                  saveAutoOverflowToWallet={
+                    !isSharedClient && config.autoOverflowToWallet !== undefined
+                      ? (enabled) => set(['autoOverflowToWallet'], enabled)
+                      : undefined
+                  }
                   chatgpt={chatgpt}
                   catalog={catalog}
                   threads={threads}

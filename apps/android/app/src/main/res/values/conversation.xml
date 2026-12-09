@@ -37,6 +37,9 @@
     <string name="conversation_title">Thread</string>
     <string name="conversation_delete">Delete</string>
     <string name="conversation_queued">Queued</string>
+    <string name="conversation_joining_turn">Joining turn</string>
+    <string name="conversation_not_sent">Not sent</string>
+    <string name="conversation_choose_thread_prompt">Choose a thread, then type</string>
     <string name="conversation_start_unconfirmed">The computer couldn’t confirm this thread. Try sending again.</string>
     <string name="conversation_no_threads">Threads you start on your computer appear here.</string>
     <string name="conversation_new_thread_prompt">What should the new thread do?</string>

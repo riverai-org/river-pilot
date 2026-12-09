@@ -13,6 +13,7 @@ import ai.river.pilot.kit.ActionSubmission
 import ai.river.pilot.kit.RiverPilotThread
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.ItemKind
+import ai.river.pilot.kit.PendingSend
 import ai.river.pilot.kit.PullUpRefresh
 import ai.river.pilot.kit.QueuedChange
 import ai.river.pilot.kit.QueuedMessage
@@ -412,6 +413,10 @@ private fun ColumnScope.Conversation(
     val queuedChanges by store.queuedChanges.collectAsStateWithLifecycle()
     val snapshot = host.snapshot ?: return
     val queued = remember(snapshot.queued, key.thread) { snapshot.queued.filter { it.threadId == key.thread && it.isOwnPrompt } }
+    val steering = remember(queued) { queued.filter { it.isSteering } }
+    val afterTurn = remember(queued) { queued.filterNot { it.isSteering } }
+    val pendingSteers = remember(pending) { pending.filter { it.delivery == Delivery.Steer && it.commandId == null } }
+    val pendingQueued = remember(pending) { pending.filterNot { it.delivery == Delivery.Steer && it.commandId == null } }
     val titles = remember(snapshot.threads, snapshot.retiredTitles) { snapshot.titles }
     val queuedIds = remember(queued) { queued.mapTo(HashSet()) { it.id } }
     // Reconcile docked requests against full loaded entries so older resolutions still suppress stale snapshot copies.
@@ -591,9 +596,10 @@ private fun ColumnScope.Conversation(
             }
         }
     }
+    val dismissOnScroll = rememberDismissKeyboardOnScroll()
     Column(Modifier.weight(1f).fillMaxWidth()) {
         ThreadPullRequest(model, key)
-        TranscriptViewport(Modifier.weight(1f).fillMaxWidth(), Modifier.nestedScroll(pullUp), list,
+        TranscriptViewport(Modifier.weight(1f).fillMaxWidth(), Modifier.nestedScroll(dismissOnScroll).nestedScroll(pullUp), list,
             showJump = !follow && list.canScrollForward, jump = { follow = true; prependAnchors = null; scope.launch { list.scrollToEnd() } }) {
             if (hasEarlier) {
                 val fetching = transcript.loading && !transcript.hidesEarlier
@@ -680,7 +686,19 @@ private fun ColumnScope.Conversation(
                     )
                 }
             }
-            items(queued, key = { "queued-${it.id}" }) { message ->
+            items(steering, key = { "steering-${it.id}" }) { message ->
+                Box(Modifier.fillMaxWidth().testTag("steering-${message.id}")) {
+                    UserBubble(
+                        message.prompt,
+                        note = stringResource(if (message.isSending) R.string.request_sending else R.string.conversation_joining_turn),
+                        attachments = message.attachments.orEmpty(),
+                    )
+                }
+            }
+            items(pendingSteers, key = { "pending-${it.id}" }) { send ->
+                PendingSendRow(send, key, online, draftState, draft, attached, store)
+            }
+            items(afterTurn, key = { "queued-${it.id}" }) { message ->
                 QueuedBubble(
                     model, key, message,
                     enabled = host.online,
@@ -694,29 +712,8 @@ private fun ColumnScope.Conversation(
                 )
             }
             item(key = "recovered-queue") { DraftRecovery(model, key, queuedIds) }
-            items(pending, key = { "pending-${it.id}" }) { send ->
-                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    UserBubble(
-                        send.item.text,
-                        note = if (send.error != null) null else stringResource(if (!online && send.commandId != null) R.string.conversation_waiting_to_send else R.string.request_sending),
-                        attachments = send.item.attachments.orEmpty(),
-                    )
-                    if (send.error != null) {
-                        Text(if (send.commandId != null) send.error.orEmpty() else stringResource(R.string.conversation_delivery_unconfirmed), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                        Row {
-                            if (send.commandId != null) {
-                                TextButton(onClick = { store.retryPending(key, send.id) }, modifier = Modifier.testTag("retry-send")) { Text(stringResource(R.string.inbox_retry)) }
-                            } else TextButton(
-                                enabled = draftState.ready && draft.isEmpty() && attached.isEmpty(),
-                                onClick = {
-                                    draftState.replace(send.item.text, send.item.attachments.orEmpty())
-                                    store.discardPending(key, send.id)
-                                },
-                            ) { Text(stringResource(R.string.conversation_restore)) }
-                            TextButton(onClick = { store.discardPending(key, send.id) }) { Text(stringResource(R.string.conversation_delete)) }
-                        }
-                    }
-                }
+            items(pendingQueued, key = { "pending-${it.id}" }) { send ->
+                PendingSendRow(send, key, online, draftState, draft, attached, store)
             }
             items(alerts, key = { "alert-${it.id}" }) { alert ->
                 AlertCard(alert, enabled = online) { store.act(key.host, Action.DismissAlert(key.thread, alert.id)) }
@@ -833,6 +830,7 @@ private fun ColumnScope.Conversation(
             )
         }
     }
+    val canSteerRunning = single == null && thread.isRunning && sendable && online && snapshot.capabilities?.steers == true && pending.none { it.commandId != null }
     ConversationComposer(
         text = composing, writtenAnswer = single != null, editable = if (single == null) draftState.ready else questionDraft?.sending != true,
         onChange = {
@@ -855,11 +853,12 @@ private fun ColumnScope.Conversation(
         },
         // The file goes to the computer when it is picked, so there must be one to take it.
         onAttach = attacher.attach.takeIf { canAttach }, canAttach = draftState.ready && online && !attacher.busy,
+        onSendAfterTurn = { sendMessage(Delivery.Queue) }.takeIf { canSteerRunning },
     )
     // Send joins a running turn, as Enter does on the desktop. The other choice is offered while it
     // applies: a message for a computer out of reach or one that takes no steer from a phone, or behind
     // a message still waiting to be confirmed, waits for the turn whichever is tapped.
-    if (single == null && thread.isRunning && sendable && online && snapshot.capabilities?.steers == true && pending.none { it.commandId != null }) {
+    if (canSteerRunning) {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 stringResource(R.string.conversation_steer_hint),
@@ -868,6 +867,53 @@ private fun ColumnScope.Conversation(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             TextButton(modifier = Modifier.testTag("send-after-turn"), onClick = { sendMessage(Delivery.Queue) }) { Text(stringResource(R.string.conversation_queue_for_turn)) }
+        }
+    }
+}
+
+@Composable
+private fun PendingSendRow(
+    send: PendingSend,
+    key: ThreadKey,
+    online: Boolean,
+    draftState: MessageDraft,
+    draft: String,
+    attached: List<ai.river.pilot.kit.Attachment>,
+    store: ai.river.pilot.kit.ThreadStore,
+) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        UserBubble(
+            send.item.text,
+            note = if (send.error != null) null else stringResource(if (!online && send.commandId != null) R.string.conversation_waiting_to_send else R.string.request_sending),
+            attachments = send.item.attachments.orEmpty(),
+        )
+        if (send.error != null) {
+            val errorLabel =
+                when {
+                    send.commandId != null -> send.error.orEmpty()
+                    send.delivery == Delivery.Steer -> stringResource(R.string.conversation_not_sent)
+                    else -> stringResource(R.string.conversation_delivery_unconfirmed)
+                }
+            Text(errorLabel, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            Row {
+                if (send.commandId != null || send.delivery == Delivery.Steer) {
+                    TextButton(
+                        enabled = send.commandId != null || online || store.queuesSends(key),
+                        onClick = { store.retryPending(key, send.id) },
+                        modifier = Modifier.testTag("retry-send"),
+                    ) { Text(stringResource(R.string.inbox_retry)) }
+                }
+                if (send.commandId == null) {
+                    TextButton(
+                        enabled = draftState.ready && draft.isEmpty() && attached.isEmpty(),
+                        onClick = {
+                            draftState.replace(send.item.text, send.item.attachments.orEmpty())
+                            store.discardPending(key, send.id)
+                        },
+                    ) { Text(stringResource(R.string.conversation_restore)) }
+                }
+                TextButton(onClick = { store.discardPending(key, send.id) }) { Text(stringResource(R.string.conversation_delete)) }
+            }
         }
     }
 }

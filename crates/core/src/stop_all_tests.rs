@@ -10256,22 +10256,26 @@ async fn waiting_on_an_approval_after_a_question(
     .await?;
     let approval_core = core.clone();
     let approval_id = id.clone();
+    let approval_epoch = core.state.agent.kill_epoch(&id);
     let approval = tokio::spawn(async move {
-        approval_core
-            .state
-            .agent
-            .tool_approval(
-                &approval_core,
-                &approval_id,
-                river_pilot_harness::Approval {
-                    id: "approval".into(),
-                    call_id: "approval-call".into(),
-                    tool: "bash".into(),
-                    arguments: json!({"command":"printf test"}),
-                    class: river_pilot_harness::Class::Shell,
-                },
-            )
-            .await
+        crate::agent::with_session_for_test(&approval_id, approval_epoch, async {
+            approval_core
+                .state
+                .agent
+                .tool_approval(
+                    &approval_core,
+                    &approval_id,
+                    river_pilot_harness::Approval {
+                        id: "approval".into(),
+                        call_id: "approval-call".into(),
+                        tool: "bash".into(),
+                        arguments: json!({"command":"printf test"}),
+                        class: river_pilot_harness::Class::Shell,
+                    },
+                )
+                .await
+        })
+        .await
     });
     until("the approval marks the running turn Waiting", || {
         Ok(core.state.store.lock().thread(&id)?.status == Status::Waiting)

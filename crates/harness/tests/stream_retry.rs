@@ -881,10 +881,12 @@ async fn both_providers_enforce_semantic_timeouts_through_sse_keepalives_and_sta
                 Duration::from_secs(5),
                 "first stream event",
             ),
+            // Messages pings bridge an idle gap only up to the request's
+            // longest silence, here `first_event_timeout`.
             (
                 Some(with_item),
                 1,
-                Duration::from_secs(5),
+                Duration::from_millis(300),
                 Duration::from_millis(80),
                 "no model events",
             ),
@@ -894,6 +896,8 @@ async fn both_providers_enforce_semantic_timeouts_through_sse_keepalives_and_sta
                 attempts: max_attempts,
                 base_delay: Duration::ZERO,
                 first_event_timeout,
+                first_byte_timeout: first_event_timeout.max(idle_timeout),
+                thinking_timeout: first_event_timeout.max(idle_timeout),
                 idle_timeout,
                 ..RetryPolicy::default()
             };
@@ -1316,10 +1320,12 @@ async fn both_providers_use_thinking_timeout_while_reasoning_is_open_and_idle_ti
                 Duration::from_secs(5),
                 "while thinking",
             ),
+            // Messages pings bridge an idle gap only up to the request's
+            // longest silence, here `thinking_timeout`.
             (
                 after_thinking_text_open,
                 1,
-                Duration::from_secs(5),
+                Duration::from_millis(300),
                 Duration::from_millis(80),
                 "no model events",
             ),
@@ -1328,7 +1334,8 @@ async fn both_providers_use_thinking_timeout_while_reasoning_is_open_and_idle_ti
             let policy = RetryPolicy {
                 attempts: max_attempts,
                 base_delay: Duration::ZERO,
-                first_event_timeout: Duration::from_secs(5),
+                first_event_timeout: thinking_timeout.max(idle_timeout),
+                first_byte_timeout: thinking_timeout.max(idle_timeout),
                 thinking_timeout,
                 idle_timeout,
                 ..RetryPolicy::default()
@@ -1715,5 +1722,124 @@ async fn responses_ignores_unknown_events_for_semantic_deadlines() {
             .find_map(Item::assistant_text)
             .as_deref(),
         Some("done")
+    );
+}
+
+/// A Messages stream that closes a thinking block, sends `pings` pings
+/// `PING` apart, then a tool call; `pings` of `None` pings forever.
+async fn pinging_messages_provider(
+    pings: Option<usize>,
+    attempts: Arc<std::sync::atomic::AtomicUsize>,
+    policy: RetryPolicy,
+) -> MessagesClient {
+    const PING: Duration = Duration::from_millis(20);
+    let preamble = frames(vec![
+        json!({"type":"message_start","message":{"id":"m","usage":{}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}),
+        json!({"type":"content_block_stop","index":0}),
+    ]);
+    let tool = frames(vec![
+        json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"bash","input":{}}}),
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let app = Router::new().route(
+        "/messages",
+        post(move || {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let preamble = preamble.clone();
+            let tool = tool.clone();
+            async move {
+                let stream = futures_util::stream::unfold(0usize, move |step| {
+                    let preamble = preamble.clone();
+                    let tool = tool.clone();
+                    async move {
+                        if step == 0 {
+                            return Some((Ok::<_, std::io::Error>(preamble), 1));
+                        }
+                        tokio::time::sleep(PING).await;
+                        let chunk = if pings.is_none_or(|pings| step <= pings) {
+                            "event: ping\ndata: {\"type\":\"ping\"}\n\n".to_owned()
+                        } else if pings == Some(step - 1) {
+                            tool
+                        } else {
+                            return None;
+                        };
+                        Some((Ok::<_, std::io::Error>(chunk), step + 1))
+                    }
+                });
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = Endpoint {
+        base_url: format!("http://{}", listener.local_addr().unwrap()),
+        auth: AuthScheme::Bearer,
+        credential: Credential::Token("test".into()),
+    };
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    MessagesClient::new(endpoint, policy).unwrap()
+}
+
+#[tokio::test]
+async fn messages_pings_after_a_thinking_block_bridge_the_idle_gap_up_to_the_silence_cap() {
+    // In seconds scaled to milliseconds: idle 120, thinking 420, pings every
+    // 30 for 180 after the thinking block closes, then the tool call.
+    let policy = RetryPolicy {
+        attempts: 4,
+        base_delay: Duration::ZERO,
+        idle_timeout: Duration::from_millis(80),
+        thinking_timeout: Duration::from_millis(280),
+        first_event_timeout: Duration::from_millis(280),
+        first_byte_timeout: Duration::from_millis(400),
+        ..RetryPolicy::default()
+    };
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let client = pinging_messages_provider(Some(6), attempts.clone(), policy.clone()).await;
+    let (sink, _events) = mpsc::channel(64);
+    let completion = client.stream(&request(), sink).await.unwrap();
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        completion
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::FunctionCall(call) if call.name == "bash")),
+        "{:?}",
+        completion.items
+    );
+
+    // Pings alone never keep a stream past the request's longest silence.
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let client = pinging_messages_provider(
+        None,
+        attempts.clone(),
+        RetryPolicy {
+            attempts: 1,
+            ..policy
+        },
+    )
+    .await;
+    let (sink, _events) = mpsc::channel(64);
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(3), client.stream(&request(), sink))
+        .await
+        .expect("the silence cap must end a stream of pings")
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("no model events"),
+        "{error:#}"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "ended after {:?}, before the 400 ms silence cap",
+        started.elapsed()
     );
 }

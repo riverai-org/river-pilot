@@ -108,6 +108,10 @@ class IrohEndpoints(
         for (endpoint in synchronized(lock) { running.values.toList() }) endpoint.networkChange()
     }
 
+    /** What the running endpoint for `endpointId` reports for diagnostics, or null if not started. */
+    fun diagnostics(endpointId: String): IrohDiagnostics? =
+        synchronized(lock) { running[endpointId] }?.diagnostics()
+
     /**
      * Shuts the endpoint for `endpointId` down and keeps its transport key, for a pairing still
      * being removed or while paused in the background.
@@ -205,6 +209,16 @@ class IrohEndpoint(
         synchronized(lock) { client }?.networkChange()
     }
 
+    /** Public endpoint diagnostics for Settings / support, or null if not started. */
+    fun diagnostics(): IrohDiagnostics? =
+        synchronized(lock) { client }?.diagnostics()?.let { d ->
+            IrohDiagnostics(
+                transportId = d.transportId,
+                homeRelay = d.homeRelay?.takeIf { it.isNotBlank() },
+                lastError = d.lastError?.takeIf { it.isNotBlank() },
+            )
+        }
+
     /** Shuts the endpoint down, ending every dial and session; the transport key stays. */
     fun stop() {
         val ending = synchronized(lock) { client.also { client = null } }
@@ -219,6 +233,13 @@ class IrohEndpoint(
         keys.forget()
     }
 }
+
+/** Public Iroh endpoint diagnostics for Settings and support export (never carries keys or codes). */
+data class IrohDiagnostics(
+    val transportId: String,
+    val homeRelay: String?,
+    val lastError: String?,
+)
 
 /** An Iroh connection's path, as Settings shows it. */
 data class IrohPath(

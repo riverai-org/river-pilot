@@ -16,6 +16,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -95,13 +96,22 @@ private val rootControlPadding = (RiverPilotMetrics.touchTarget - rootControlSiz
 @Composable
 fun RootScreen(model: AppModel) {
     model.offeredLink?.let { link -> OfferedLinkDialog(model, link) }
-    // While another River Pilot is still paired, a link's progress and failure show here; Settings shows its own.
-    // Settings too: its pairing form may be closed while a link pairs.
-    if (model.connects) PairingProgressDialog(model)
     if (!model.connects) {
         PairingScreen(model)
         return
     }
+    Column(Modifier.fillMaxSize()) {
+        // Non-blocking top banner while pairing another computer so already-paired computers stay usable.
+        PairingBanner(model)
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            PairedShell(model)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PairedShell(model: AppModel) {
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
     var placement by rememberSaveable { mutableStateOf(Placement.Active) }
     val screens = rememberSaveableStateHolder()

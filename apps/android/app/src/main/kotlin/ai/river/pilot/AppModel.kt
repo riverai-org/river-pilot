@@ -8,6 +8,7 @@ import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.DirectRefusal
 import ai.river.pilot.kit.DirectRoute
 import ai.river.pilot.kit.EndpointFate
+import ai.river.pilot.kit.IrohDiagnostics
 import ai.river.pilot.kit.IrohEndpoints
 import ai.river.pilot.kit.IrohPath
 import ai.river.pilot.kit.MobileCore
@@ -346,6 +347,58 @@ class AppModel(
         }
     }
 
+    /** Live Iroh endpoint diagnostics for one paired computer, for Advanced Settings. */
+    fun endpointDiagnostics(hostId: String): IrohDiagnostics? {
+        val ep = pairingFor(hostId)?.iroh?.endpointId ?: return null
+        return iroh.diagnostics(ep)
+    }
+
+    /**
+     * Support-safe summary of every paired computer's connection state: public IDs, paths, relays,
+     * and last errors — never a key, pairing code, or signature.
+     */
+    fun diagnosticsReport(): String {
+        val info = deviceInfo()
+        val lines = mutableListOf("River Pilot for Android ${info.appVersion}, ${info.model}, ${info.os}")
+        val statuses = pairingStatuses.value
+        val pathsMap = irohPaths.value
+        val fallbackConnection = store.connection.value
+        if (pairings.isEmpty()) {
+            lines += "Not paired"
+        } else {
+            for (paired in pairings) {
+                lines += "Paired with: ${paired.hostName} (${paired.hostId})"
+                paired.iroh?.let { ep ->
+                    lines += "Computer id: ${ep.endpointId}"
+                    lines += "Relays: ${if (ep.relays.isEmpty()) "none" else ep.relays.joinToString(", ")}"
+                    lines += "Direct addresses: ${if (ep.addrs.isEmpty()) "none" else ep.addrs.joinToString(", ")}"
+                    pathsMap[ep.endpointId]?.let { path ->
+                        lines += "Path: ${path.kind.name.lowercase()} ${path.remote.orEmpty()}".trimEnd()
+                    }
+                    iroh.diagnostics(ep.endpointId)?.let { diag ->
+                        lines += "Transport id: ${diag.transportId}"
+                        lines += "Home relay: ${diag.homeRelay ?: "none"}"
+                        diag.lastError?.let { lines += "Endpoint error: $it" }
+                    }
+                }
+                paired.pinned?.let { pinned -> lines += "Older path: ${pinned.url}" }
+                lines += "Iroh first: ${if (paired.address is RiverPilotAddress.Iroh) "yes" else "no"}"
+                val state = statuses[paired.hostId]?.state ?: fallbackConnection
+                lines +=
+                    when (state) {
+                        ConnectionState.Connecting -> "Connection: connecting"
+                        ConnectionState.Open -> "Connection: connected"
+                        is ConnectionState.Offline -> "Connection: offline, ${state.reason}"
+                    }
+                statuses[paired.hostId]?.lastFailure?.let { failure ->
+                    lines += "Last failure: ${failure.reason}"
+                }
+            }
+        }
+        startupError?.let { lines += "Error: $it" }
+        return lines.joinToString("\n")
+    }
+
     fun isDirectlyPaired(hostId: String): Boolean = pairings.any { it.hostId == hostId }
 
     fun pairingFor(hostId: String): DirectPairing? = pairings.firstOrNull { it.hostId == hostId }
@@ -453,6 +506,7 @@ class AppModel(
         val remaining = pairings.filterNot { it.hostId == hostId }
         pairingsStore.saveAll(remaining)
         pairings = remaining
+        if (remaining.isEmpty()) showSettings = false
         scope.launch {
             multiRelay?.removePairing(hostId)
             stopUsing(target, remaining)
@@ -556,6 +610,7 @@ class AppModel(
                 val remaining = pairings.filterNot { it.hostId == hostId }
                 pairingsStore.saveAll(remaining)
                 pairings = remaining
+                if (remaining.isEmpty()) showSettings = false
                 val endpoint = event.pairing.iroh?.endpointId
                 scope.launch {
                     multiRelay?.removePairing(hostId, expectedToken = slotToken)

@@ -2158,8 +2158,11 @@ pub struct RoutedClient {
     core: Core,
     window: u64,
     thread_id: Option<String>,
+    allow_thread_overflow: bool,
     notify: bool,
     cached: Mutex<Option<CachedClient>>,
+    #[cfg(test)]
+    presets_override: Option<Vec<crate::provider::Preset>>,
 }
 
 struct CachedClient {
@@ -2207,9 +2210,26 @@ impl RoutedClient {
             core,
             window: 0,
             thread_id: None,
+            allow_thread_overflow: false,
             notify: true,
             cached: Mutex::new(None),
+            #[cfg(test)]
+            presets_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_presets(mut self, presets: Vec<crate::provider::Preset>) -> Self {
+        self.presets_override = Some(presets);
+        self
+    }
+
+    fn active_presets(&self) -> &[crate::provider::Preset] {
+        #[cfg(test)]
+        if let Some(presets) = self.presets_override.as_deref() {
+            return presets;
+        }
+        crate::provider::presets()
     }
 
     pub fn with_window(mut self, window: u64) -> Self {
@@ -2222,6 +2242,15 @@ impl RoutedClient {
     /// every model call.
     pub fn with_thread(mut self, thread_id: impl Into<String>) -> Self {
         self.thread_id = Some(thread_id.into());
+        self
+    }
+
+    /// Permits automatic wallet overflow and thread-bound overflow notices on
+    /// quota exhaustion. Set ONLY for primary thread conversation turns —
+    /// never for auxiliary callers such as memory dream analysis, title
+    /// generation, next-message suggestions, or connectivity probes.
+    pub fn with_thread_overflow(mut self) -> Self {
+        self.allow_thread_overflow = true;
         self
     }
 
@@ -2442,154 +2471,283 @@ impl ResponsesClient for RoutedClient {
         sink: EventSink,
     ) -> BoxFuture<'a, Result<Completion>> {
         Box::pin(async move {
-            let route = route(&self.core.state, &request.model).await?;
-            if let Some(thread_id) = self.thread_id.as_deref() {
-                let thread = self
-                    .core
-                    .state
-                    .store
-                    .lock()
-                    .find_thread(thread_id)?
-                    .ok_or_else(|| {
-                        RequestError::Terminal(format!(
-                            "Thread {thread_id} no longer exists; refusing model request."
-                        ))
-                    })?;
-                crate::modules::require_recognized_flags(&thread.flags)?;
-                crate::modules::model_request_policy(&self.core, &thread, &route.provider)?;
-            }
-            let accounts = &self.core.state.catalog.accounts;
-            accounts.try_recover(&route.provider, false).await;
-            if let Err(error) = accounts.require_ready(&route.provider) {
-                if self.notify
-                    && let Some(name) = route.provider.account()
-                    && let Some(account) = accounts.get(name)
-                    && let Some(notice) = sign_in_notice(
-                        name,
-                        &account.label(),
-                        &self.group_name(&route.provider),
-                        account.readiness(),
+            let presets = self.active_presets();
+            let mut model_override: Option<String> = None;
+            let mut allow_overflow = self.allow_thread_overflow;
+            let mut pending_overflow_commit: Option<PendingOverflowCommit> = None;
+            loop {
+                let mut effective_model = model_override
+                    .as_deref()
+                    .unwrap_or(request.model.as_str())
+                    .to_owned();
+                let mut thread_privacy_locked = false;
+                if let Some(thread_id) = self.thread_id.as_deref() {
+                    let thread = self
+                        .core
+                        .state
+                        .store
+                        .lock()
+                        .find_thread(thread_id)?
+                        .ok_or_else(|| {
+                            RequestError::Terminal(format!(
+                                "Thread {thread_id} no longer exists; refusing model request."
+                            ))
+                        })?;
+                    thread_privacy_locked = thread.privacy_locked;
+                    // After a mid-turn privacy-locked overflow, the in-memory harness
+                    // session may still hold the pre-overflow trace-shared ref for
+                    // subsequent tool-loop calls in the same turn; follow the thread's
+                    // durable privacy-locked route instead of reverting. Never rewrite
+                    // unparseable `<missing-provider>/<model>` references.
+                    if thread.privacy_locked
+                        && !thread.model.is_empty()
+                        && thread.model != effective_model
+                    {
+                        let config = self.core.state.config.lock().clone();
+                        let stale_is_overflow_source =
+                            match crate::provider::split(&config.providers, &effective_model) {
+                                Some((provider, _)) => is_overflow_source(provider, presets),
+                                None => !effective_model.contains('/'),
+                            };
+                        if stale_is_overflow_source {
+                            effective_model = thread.model.clone();
+                        }
+                    }
+                }
+                let route = route(&self.core.state, &effective_model).await?;
+                if thread_privacy_locked
+                    && is_trace_shared_provider(&self.core, &route.provider, presets)
+                {
+                    return Err(RequestError::Terminal(
+                        "This thread is privacy-locked on private wallet credits and cannot revert to a trace-shared provider. Choose a private model or add credits to continue."
+                            .to_owned(),
+                    )
+                    .into());
+                }
+                if let Some(thread_id) = self.thread_id.as_deref() {
+                    let thread = self
+                        .core
+                        .state
+                        .store
+                        .lock()
+                        .find_thread(thread_id)?
+                        .ok_or_else(|| {
+                            RequestError::Terminal(format!(
+                                "Thread {thread_id} no longer exists; refusing model request."
+                            ))
+                        })?;
+                    crate::modules::require_recognized_flags(&thread.flags)?;
+                    crate::modules::model_request_policy(&self.core, &thread, &route.provider)?;
+                }
+                let accounts = &self.core.state.catalog.accounts;
+                accounts.try_recover(&route.provider, false).await;
+                if let Err(error) = accounts.require_ready(&route.provider) {
+                    if self.notify
+                        && let Some(name) = route.provider.account()
+                        && let Some(account) = accounts.get(name)
+                        && let Some(notice) = sign_in_notice(
+                            name,
+                            &account.label(),
+                            &self.group_name(&route.provider),
+                            account.readiness(),
+                        )
+                    {
+                        crate::errors::show(&self.core, notice);
+                    }
+                    return Err(error);
+                }
+                if let Some(name) = route.provider.account() {
+                    crate::errors::withdraw_account(&self.core, name);
+                }
+                let ResolvedClient {
+                    client,
+                    route,
+                    settings,
+                    has_policy,
+                    backoff,
+                    scope_key,
+                    epoch,
+                } = self.client_for(route, &effective_model)?;
+                let routed = routed_request(
+                    request,
+                    settings.model_id.unwrap_or(route.model.clone()),
+                    &route.dialect,
+                );
+                let (provider_id, provider_name) = self.group_identity(&route.provider);
+                let routed_provider = route.provider.clone();
+                let (inner_tx, mut inner_rx) = mpsc::channel(64);
+                let sink_for_attempt = sink.clone();
+                let mut pending_commit = pending_overflow_commit.take();
+                let forward = async move {
+                    let mut emitted_output = false;
+                    while let Some(mut event) = inner_rx.recv().await {
+                        let is_output = matches!(
+                            event,
+                            StreamEvent::ItemAdded(_)
+                                | StreamEvent::TextDelta { .. }
+                                | StreamEvent::ReasoningDelta { .. }
+                                | StreamEvent::ArgumentsDelta { .. }
+                                | StreamEvent::ItemDone(_)
+                                | StreamEvent::Completed { .. }
+                        );
+                        if is_output {
+                            emitted_output = true;
+                            if let Some(commit) = pending_commit.take() {
+                                commit_auto_overflow_in(&self.core, presets, &commit);
+                            }
+                        }
+                        if let StreamEvent::Answered(routing) = &mut event {
+                            routing.provider = Some(provider_id.clone());
+                            routing.provider_name = Some(provider_name.clone());
+                            routing.route =
+                                Some(crate::provider::classify_route(&routed_provider, routing));
+                        }
+                        if sink_for_attempt.send(event).await.is_err() {
+                            break;
+                        }
+                    }
+                    (emitted_output, pending_commit)
+                };
+                let (result, (emitted_output, remaining_commit)) =
+                    tokio::join!(client.stream(&routed, inner_tx), forward);
+                if result.is_ok()
+                    && let Some(commit) = remaining_commit
+                {
+                    commit_auto_overflow_in(&self.core, presets, &commit);
+                }
+                if has_policy
+                    && let Err(error) = &result
+                    && matches!(
+                        error.downcast_ref::<RequestError>(),
+                        Some(RequestError::Terminal(_))
                     )
                 {
-                    crate::errors::show(&self.core, notice);
+                    crate::modules::on_model_request_policy_failure(&self.core, &route.provider);
                 }
-                return Err(error);
-            }
-            if let Some(name) = route.provider.account() {
-                crate::errors::withdraw_account(&self.core, name);
-            }
-            let ResolvedClient {
-                client,
-                route,
-                settings,
-                has_policy,
-                backoff,
-                scope_key,
-                epoch,
-            } = self.client_for(route, &request.model)?;
-            let request = routed_request(
-                request,
-                settings.model_id.unwrap_or(route.model.clone()),
-                &route.dialect,
-            );
-            let (provider_id, provider_name) = self.group_identity(&route.provider);
-            let routed_provider = route.provider.clone();
-            let (inner_tx, mut inner_rx) = mpsc::channel(64);
-            let forward = async move {
-                while let Some(mut event) = inner_rx.recv().await {
-                    if let StreamEvent::Answered(routing) = &mut event {
-                        routing.provider = Some(provider_id.clone());
-                        routing.provider_name = Some(provider_name.clone());
-                        routing.route =
-                            Some(crate::provider::classify_route(&routed_provider, routing));
+                let provider = self.group_name(&route.provider);
+                match &result {
+                    Ok(_) => {
+                        withdraw_status_notice_for_epoch(
+                            &self.core,
+                            &scope_key,
+                            epoch,
+                            &status_notice_account(&route.provider),
+                            &backoff,
+                        );
                     }
-                    if sink.send(event).await.is_err() {
-                        break;
-                    }
-                }
-            };
-            let (result, ()) = tokio::join!(client.stream(&request, inner_tx), forward);
-            if has_policy
-                && let Err(error) = &result
-                && matches!(
-                    error.downcast_ref::<RequestError>(),
-                    Some(RequestError::Terminal(_))
-                )
-            {
-                crate::modules::on_model_request_policy_failure(&self.core, &route.provider);
-            }
-            let provider = self.group_name(&route.provider);
-            match &result {
-                Ok(_) => {
-                    withdraw_status_notice_for_epoch(
-                        &self.core,
-                        &scope_key,
-                        epoch,
-                        &status_notice_account(&route.provider),
-                        &backoff,
-                    );
-                }
-                Err(error) => {
-                    if let Some(RequestError::Paused {
-                        message,
-                        refusal_generation,
-                    }) = error.downcast_ref()
-                    {
-                        if self.notify {
-                            show_status_notice_for_epoch(
-                                &self.core,
-                                &scope_key,
-                                epoch,
-                                Some((&backoff, *refusal_generation)),
-                                paused_card(&provider, &route.provider, message),
-                            );
-                        }
-                        return Err(RequestError::Paused {
-                            message: paused_message(&provider, message),
-                            refusal_generation: *refusal_generation,
-                        }
-                        .into());
-                    }
-                    if let Some(RequestError::Refused {
-                        code,
-                        message,
-                        url,
-                        refusal_generation,
-                    }) = error.downcast_ref()
-                    {
-                        if self.notify {
-                            show_status_notice_for_epoch(
-                                &self.core,
-                                &scope_key,
-                                epoch,
-                                Some((&backoff, *refusal_generation)),
-                                refusal_card(
-                                    &provider,
-                                    &route.provider,
-                                    code,
-                                    message,
-                                    url.as_deref(),
-                                ),
-                            );
-                        }
-                        if code == CLIENT_REQUIRED {
-                            return Err(RequestError::Refused {
-                                code: code.clone(),
-                                message: client_required_message(&provider, message),
-                                url: url.clone(),
+                    Err(error) => {
+                        if let Some(RequestError::Paused {
+                            message,
+                            refusal_generation,
+                        }) = error.downcast_ref()
+                        {
+                            if self.notify {
+                                show_status_notice_for_epoch(
+                                    &self.core,
+                                    &scope_key,
+                                    epoch,
+                                    Some((&backoff, *refusal_generation)),
+                                    paused_card(&provider, &route.provider, message),
+                                );
+                            }
+                            return Err(RequestError::Paused {
+                                message: paused_message(&provider, message),
                                 refusal_generation: *refusal_generation,
                             }
                             .into());
                         }
-                    } else if self.notify
-                        && let Some(RequestError::Terminal(detail)) = error.downcast_ref()
-                        && let Some(card) = limit_card(&provider, detail)
-                    {
-                        show_status_notice_for_epoch(&self.core, &scope_key, epoch, None, card);
+                        if let Some(RequestError::Refused {
+                            code,
+                            message,
+                            url,
+                            refusal_generation,
+                        }) = error.downcast_ref()
+                        {
+                            if self.notify {
+                                show_status_notice_for_epoch(
+                                    &self.core,
+                                    &scope_key,
+                                    epoch,
+                                    Some((&backoff, *refusal_generation)),
+                                    refusal_card(
+                                        &provider,
+                                        &route.provider,
+                                        code,
+                                        message,
+                                        url.as_deref(),
+                                    ),
+                                );
+                            }
+                            if code == CLIENT_REQUIRED {
+                                return Err(RequestError::Refused {
+                                    code: code.clone(),
+                                    message: client_required_message(&provider, message),
+                                    url: url.clone(),
+                                    refusal_generation: *refusal_generation,
+                                }
+                                .into());
+                            }
+                        } else if let Some(RequestError::Terminal(detail)) = error.downcast_ref() {
+                            let is_quota = is_quota_exhausted(detail);
+                            let can_offer_overflow = self.allow_thread_overflow
+                                && is_quota
+                                && is_overflow_source(&route.provider, presets);
+                            if allow_overflow
+                                && can_offer_overflow
+                                && !emitted_output
+                                && let Some(thread_id) = self.thread_id.as_deref()
+                                && self.core.state.config.lock().auto_overflow_to_wallet
+                                && let Some(overflow_model) = resolve_auto_overflow_in(
+                                    &self.core,
+                                    presets,
+                                    thread_id,
+                                    &route.provider,
+                                    &effective_model,
+                                    &route.model,
+                                )
+                                .await
+                            {
+                                pending_overflow_commit = Some(PendingOverflowCommit {
+                                    thread_id: thread_id.to_owned(),
+                                    expected_source_model: effective_model.clone(),
+                                    expected_source_provider_id: route.provider.id.clone(),
+                                    target_model: overflow_model.clone(),
+                                });
+                                model_override = Some(overflow_model);
+                                allow_overflow = false;
+                                continue;
+                            }
+                            if self.notify {
+                                // Only attach overflow CTA metadata on primary thread turns
+                                // (never on auxiliary callers like memory dream, title
+                                // generation, next-message, or connection checks).
+                                let overflow_target = can_offer_overflow
+                                    .then(|| {
+                                        let thread_id = self.thread_id.clone()?;
+                                        let wallet_preset = find_wallet_preset(
+                                            presets,
+                                            Some(&route.provider.preset),
+                                        )?;
+                                        Some(crate::errors::OverflowNotice {
+                                            preset: wallet_preset.id.clone(),
+                                            model: route.model.clone(),
+                                            thread_id: Some(thread_id),
+                                        })
+                                    })
+                                    .flatten();
+                                if let Some(card) =
+                                    limit_card_with_overflow(&provider, detail, overflow_target)
+                                {
+                                    show_status_notice_for_epoch(
+                                        &self.core, &scope_key, epoch, None, card,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
+                return result;
             }
-            result
         })
     }
 }
@@ -2966,10 +3124,484 @@ fn paused_card(provider: &str, target: &Provider, message: &str) -> crate::error
     }
 }
 
-/// A Needs-you card for a provider whose allowance or shared capacity is
-/// spent (`quota_code` or `CAPACITY_EXHAUSTED`), offering to open Settings →
-/// Providers so the user can add or switch providers. None for other errors.
-fn limit_card(provider: &str, detail: &str) -> Option<crate::errors::Notice> {
+/// Finds a wallet-bearing preset (`preset.wallet.is_some()`), excluding
+/// `exclude_preset` if provided.
+fn find_wallet_preset<'a>(
+    presets: &'a [crate::provider::Preset],
+    exclude_preset: Option<&str>,
+) -> Option<&'a crate::provider::Preset> {
+    presets.iter().find(|preset| {
+        preset.wallet.is_some()
+            && preset.oauth.is_some()
+            && exclude_preset.is_none_or(|excluded| preset.id != excluded)
+    })
+}
+
+/// Whether `provider` belongs to a sharing-capable preset whose trace sharing
+/// is currently active (or unknown after restart — failing closed for
+/// privacy-locked threads). Accounts whose sharing state has been read as
+/// explicitly disabled (`Some(false)`, such as staff or private non-sharing
+/// plans) are NOT treated as trace-shared.
+pub(crate) fn is_trace_shared_provider(
+    core: &Core,
+    provider: &Provider,
+    presets: &[crate::provider::Preset],
+) -> bool {
+    let is_sharing_preset = presets
+        .iter()
+        .find(|preset| preset.id == provider.preset)
+        .is_some_and(|preset| preset.sharing.is_some() && preset.wallet.is_none());
+    if !is_sharing_preset {
+        return false;
+    }
+    let enabled = provider.account().and_then(|account| {
+        let session = core.state.sign_ins.get(account).ok()?;
+        if !Account::ready(&session) {
+            return None;
+        }
+        core.state.sharing.is_enabled(account, session.epoch())
+    });
+    match enabled {
+        Some(false) => false,
+        Some(true) | None => true,
+    }
+}
+
+/// Whether `model` names a configured trace-shared provider.
+pub(crate) fn is_trace_shared_model(core: &Core, config: &Config, model: &str) -> bool {
+    let presets = crate::provider::presets();
+    crate::provider::split(&config.providers, model)
+        .is_some_and(|(provider, _)| is_trace_shared_provider(core, provider, presets))
+}
+
+/// Whether `provider` belongs to a sharing-capable preset without a wallet
+/// (`preset.sharing.is_some() && preset.wallet.is_none()`), making it an
+/// eligible source for overflow onto a wallet-backed provider.
+fn is_overflow_source(provider: &Provider, presets: &[crate::provider::Preset]) -> bool {
+    presets
+        .iter()
+        .find(|preset| preset.id == provider.preset)
+        .is_some_and(|preset| preset.sharing.is_some() && preset.wallet.is_none())
+}
+
+fn is_wallet_provider(
+    provider: &Provider,
+    presets: &[crate::provider::Preset],
+    exclude_preset: Option<&str>,
+) -> bool {
+    if exclude_preset.is_some_and(|excluded| provider.preset == excluded) {
+        return false;
+    }
+    presets
+        .iter()
+        .find(|preset| preset.id == provider.preset)
+        .is_some_and(|preset| preset.wallet.is_some())
+}
+
+fn find_overflow_target(
+    config: &Config,
+    presets: &[crate::provider::Preset],
+    failing_preset: Option<&str>,
+    explicit_provider_id: Option<&str>,
+) -> Option<Provider> {
+    if let Some(id) = explicit_provider_id {
+        return config
+            .providers
+            .iter()
+            .find(|provider| {
+                provider.id == id && is_wallet_provider(provider, presets, failing_preset)
+            })
+            .cloned();
+    }
+    config
+        .providers
+        .iter()
+        .find(|provider| is_wallet_provider(provider, presets, failing_preset))
+        .cloned()
+}
+
+/// Atomically ensures a built-in OAuth `[wallet]` preset is present in
+/// `config.toml` under the config save lock so a UI click never overwrites
+/// concurrent provider edits with a stale window snapshot.
+pub async fn ensure_wallet_preset(core: &Core, preset_id: &str) -> Result<Value> {
+    let preset = crate::provider::preset(preset_id)
+        .filter(|preset| preset.wallet.is_some() && preset.oauth.is_some())
+        .with_context(|| format!("Unknown wallet provider preset: {preset_id}"))?;
+    let oauth = preset
+        .oauth
+        .clone()
+        .context("Wallet preset is missing [oauth]")?;
+    let mut resolved_account = preset.sign_in.clone();
+    let mut resolved_provider = preset
+        .providers
+        .first()
+        .map(|provider| provider.id.clone())
+        .unwrap_or_else(|| preset.id.clone());
+    let added = crate::config::patch_with(core, |current| {
+        if let Some(existing) = current
+            .providers
+            .iter()
+            .find(|provider| provider.preset == preset.id)
+        {
+            resolved_provider = existing.id.clone();
+            if let Some(account) = existing.account() {
+                resolved_account = account.to_owned();
+            }
+            if current.sign_ins.contains_key(&resolved_account) {
+                return Ok(None);
+            }
+            let mut sign_ins = current.sign_ins.clone();
+            sign_ins.insert(resolved_account.clone(), oauth.clone());
+            return Ok(Some(json!({ "signIns": sign_ins })));
+        }
+        let mut providers = current.providers.clone();
+        let next_id = |existing: &[Provider], base: &str| {
+            if !existing.iter().any(|p| p.id == base) {
+                return base.to_owned();
+            }
+            for n in 2.. {
+                let candidate = format!("{base}-{n}");
+                if !existing.iter().any(|p| p.id == candidate) {
+                    return candidate;
+                }
+            }
+            unreachable!()
+        };
+        let mut added_ids = Vec::with_capacity(preset.providers.len());
+        for template in &preset.providers {
+            let mut provider = template.clone();
+            provider.id = next_id(&providers, &template.id);
+            added_ids.push(provider.id.clone());
+            providers.push(provider);
+        }
+        if let Some(first) = added_ids.first() {
+            resolved_provider = first.clone();
+        }
+        let mut sign_ins = current.sign_ins.clone();
+        sign_ins
+            .entry(resolved_account.clone())
+            .or_insert_with(|| oauth.clone());
+        Ok(Some(json!({
+            "signIns": sign_ins,
+            "providers": providers,
+        })))
+    })
+    .await?;
+    Ok(json!({
+        "account": resolved_account,
+        "providerId": resolved_provider,
+        "added": added,
+    }))
+}
+
+struct PendingOverflowCommit {
+    thread_id: String,
+    expected_source_model: String,
+    expected_source_provider_id: String,
+    target_model: String,
+}
+
+fn thread_matches_overflow_source(
+    thread: &crate::model::Thread,
+    config: &Config,
+    presets: &[crate::provider::Preset],
+    expected_source_model: &str,
+    expected_source_provider_id: &str,
+) -> bool {
+    if thread.privacy_locked {
+        return false;
+    }
+    let stored_model = if thread.model.is_empty() {
+        config.default_model.as_str()
+    } else {
+        thread.model.as_str()
+    };
+    if stored_model != expected_source_model {
+        return false;
+    }
+    match crate::provider::split(&config.providers, stored_model) {
+        Some((provider, _)) => {
+            provider.id == expected_source_provider_id && is_overflow_source(provider, presets)
+        }
+        None => config
+            .providers
+            .iter()
+            .find(|provider| provider.id == expected_source_provider_id)
+            .is_some_and(|provider| is_overflow_source(provider, presets)),
+    }
+}
+
+async fn resolve_auto_overflow_in(
+    core: &Core,
+    presets: &[crate::provider::Preset],
+    thread_id: &str,
+    failing_provider: &Provider,
+    effective_model: &str,
+    bare_model: &str,
+) -> Option<String> {
+    let config = core.state.config.lock().clone();
+    if !config.auto_overflow_to_wallet {
+        return None;
+    }
+    {
+        let store = core.state.store.lock();
+        let thread = store.find_thread(thread_id).ok().flatten()?;
+        if !thread_matches_overflow_source(
+            &thread,
+            &config,
+            presets,
+            effective_model,
+            &failing_provider.id,
+        ) {
+            return None;
+        }
+    }
+    let target = find_overflow_target(&config, presets, Some(&failing_provider.preset), None)?;
+    let target_account = target.account()?;
+    let accounts = &core.state.catalog.accounts;
+    accounts.try_recover(&target, false).await;
+    if accounts.require_ready(&target).is_err() {
+        return None;
+    }
+    let candidate_ref = format!("{}/{bare_model}", target.id);
+    let deadline = tokio::time::Instant::now() + LISTING_TIMEOUT;
+    if core
+        .state
+        .catalog
+        .serves_before(&config, &candidate_ref, Asking::List, deadline)
+        .await
+        != Some(true)
+    {
+        return None;
+    }
+    let wallet = crate::provider_wallet::read_account_in(core, presets, target_account).await?;
+    if wallet.available_micro_usd <= 0 {
+        return None;
+    }
+    // Re-check under the store lock before retrying on the wallet route so a
+    // concurrent user model switch is never overridden.
+    let still_eligible = {
+        let live_config = core.state.config.lock().clone();
+        let store = core.state.store.lock();
+        store
+            .find_thread(thread_id)
+            .ok()
+            .flatten()
+            .is_some_and(|thread| {
+                thread_matches_overflow_source(
+                    &thread,
+                    &live_config,
+                    presets,
+                    effective_model,
+                    &failing_provider.id,
+                )
+            })
+    };
+    still_eligible.then_some(candidate_ref)
+}
+
+fn commit_auto_overflow_in(
+    core: &Core,
+    presets: &[crate::provider::Preset],
+    commit: &PendingOverflowCommit,
+) {
+    let config = core.state.config.lock().clone();
+    let updated = {
+        let mut store = core.state.store.lock();
+        let Some(thread) = store.find_thread(&commit.thread_id).ok().flatten() else {
+            return;
+        };
+        if !thread_matches_overflow_source(
+            &thread,
+            &config,
+            presets,
+            &commit.expected_source_model,
+            &commit.expected_source_provider_id,
+        ) {
+            return;
+        }
+        match store.patch(json!({
+            "id": commit.thread_id,
+            "model": commit.target_model,
+            "privacyLocked": true,
+        })) {
+            Ok(updated) => updated,
+            Err(_) => return,
+        }
+    };
+    let _ = crate::warps::emit_threads(core, std::slice::from_ref(&updated));
+    crate::errors::withdraw_overflow(core, Some(&commit.thread_id));
+}
+
+/// Switches `thread_id` privately onto a wallet provider (`<provider>/<model>`),
+/// sets its durable `privacyLocked` marker so it never silently reverts to a
+/// trace-shared provider, withdraws any overflow limit notice, and resumes the
+/// thread immediately if its previous turn failed.
+pub async fn overflow_thread_to_wallet(
+    core: &Core,
+    thread_id: &str,
+    model: Option<&str>,
+    provider_id: Option<&str>,
+) -> Result<Value> {
+    overflow_thread_to_wallet_in(
+        core,
+        crate::provider::presets(),
+        thread_id,
+        model,
+        provider_id,
+    )
+    .await
+}
+
+pub(crate) async fn overflow_thread_to_wallet_in(
+    core: &Core,
+    presets: &[crate::provider::Preset],
+    thread_id: &str,
+    model: Option<&str>,
+    provider_id: Option<&str>,
+) -> Result<Value> {
+    let config = core.state.config.lock().clone();
+    let thread = {
+        let store = core.state.store.lock();
+        store.writable(thread_id)?;
+        store.thread(thread_id)?
+    };
+    if thread.privacy_locked {
+        bail!("This thread is already running privately on wallet credits");
+    }
+    let current_model = if thread.model.is_empty() {
+        config.default_model.as_str()
+    } else {
+        thread.model.as_str()
+    };
+    let (current_provider, current_bare_model) =
+        match crate::provider::split(&config.providers, current_model) {
+            Some((provider, bare)) => (provider.clone(), bare.to_owned()),
+            None => {
+                let resolved = route(&core.state, current_model).await?;
+                (resolved.provider, resolved.model)
+            }
+        };
+    if !is_overflow_source(&current_provider, presets) {
+        bail!(
+            "Thread is currently using {} rather than an eligible overflow source provider",
+            current_provider.display_name()
+        );
+    }
+    let bare_model = match model.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(requested) => {
+            // Only strip a configured provider prefix so bare namespaced model
+            // IDs (e.g. `org/model-v3`) are compared intact.
+            let bare = crate::provider::split(&config.providers, requested)
+                .map_or(requested, |(_, bare)| bare)
+                .trim();
+            if bare != current_bare_model {
+                bail!(
+                    "Thread model changed to {current_bare_model} since the limit card was raised"
+                );
+            }
+            bare.to_owned()
+        }
+        None => current_bare_model,
+    };
+    if bare_model.is_empty() {
+        bail!("Model must not be empty");
+    }
+    let target = find_overflow_target(
+        &config,
+        presets,
+        Some(&current_provider.preset),
+        provider_id,
+    )
+    .context("Wallet provider is not configured yet. Add it in Settings → Providers first.")?;
+    let accounts = &core.state.catalog.accounts;
+    accounts.try_recover(&target, false).await;
+    accounts.require_ready(&target)?;
+    let target_account = target
+        .account()
+        .with_context(|| format!("{} is missing its sign-in account", target.display_name()))?;
+    let target_model = format!("{}/{bare_model}", target.id);
+    let deadline = tokio::time::Instant::now() + LISTING_TIMEOUT;
+    if core
+        .state
+        .catalog
+        .serves_before(&config, &target_model, Asking::List, deadline)
+        .await
+        != Some(true)
+    {
+        bail!("{} does not serve {bare_model}", target.display_name());
+    }
+    let wallet = crate::provider_wallet::read_account_in(core, presets, target_account)
+        .await
+        .with_context(|| {
+            format!(
+                "Could not verify your {} balance. Try again in a moment.",
+                target.display_name()
+            )
+        })?;
+    if wallet.available_micro_usd <= 0 {
+        bail!(
+            "Add credits to your {} wallet before continuing.",
+            target.display_name()
+        );
+    }
+    let epochs = core.state.agent.epochs(thread_id);
+    let (updated, should_resume) = {
+        let mut store = core.state.store.lock();
+        let current = store.thread(thread_id)?;
+        if current.privacy_locked {
+            bail!("This thread is already running privately on wallet credits");
+        }
+        if current.model != thread.model {
+            bail!("Thread model changed while checking wallet balance");
+        }
+        let mut updated = store.patch(json!({
+            "id": thread_id,
+            "model": target_model,
+            "privacyLocked": true,
+            "userModelAt": crate::store::utc_now(),
+        }))?;
+        let can_resume = current.status == crate::model::Status::Failed
+            && current.placement != crate::model::Placement::Retired
+            && current.hold.is_empty()
+            && !current.deleted;
+        if can_resume {
+            if updated.queue_paused {
+                updated.queue_paused = false;
+                store.save_thread(&updated)?;
+            }
+            store.mark_interrupted_for_recovery(thread_id)?;
+            updated = store.thread(thread_id)?;
+        }
+        (updated, can_resume)
+    };
+    crate::warps::emit_threads(core, std::slice::from_ref(&updated))?;
+    crate::errors::withdraw_overflow(core, Some(thread_id));
+    let mut resumed = false;
+    if should_resume {
+        crate::queue::submit_as(
+            core,
+            thread_id,
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            crate::queue::Delivery::Now,
+            crate::queue::RequestOrigin::Resume {
+                request: uuid::Uuid::new_v4().to_string(),
+            },
+            true,
+            epochs,
+        )?;
+        resumed = true;
+    }
+    Ok(json!({
+        "thread": updated,
+        "model": target_model,
+        "resumed": resumed,
+    }))
+}
+
+fn parse_limit_error(detail: &str) -> Option<(bool, String)> {
     // `service_error` leads with the unescaped `error.message` followed by
     // `\n\n{path}: HTTP {status}: {json}`; split from the right so a
     // multi-paragraph `error.message` containing `{` never shadows the JSON.
@@ -2986,7 +3618,30 @@ fn limit_card(provider: &str, detail: &str) -> Option<crate::errors::Notice> {
     if !is_quota && !is_capacity {
         return None;
     }
-    let said = sentence(error["message"].as_str().unwrap_or_default());
+    Some((
+        is_quota,
+        sentence(error["message"].as_str().unwrap_or_default()),
+    ))
+}
+
+fn is_quota_exhausted(detail: &str) -> bool {
+    parse_limit_error(detail).is_some_and(|(is_quota, _)| is_quota)
+}
+
+/// A Needs-you card for a provider whose allowance or shared capacity is
+/// spent (`quota_code` or `CAPACITY_EXHAUSTED`), offering to open Settings →
+/// Providers so the user can add or switch providers. None for other errors.
+#[cfg(test)]
+fn limit_card(provider: &str, detail: &str) -> Option<crate::errors::Notice> {
+    limit_card_with_overflow(provider, detail, None)
+}
+
+fn limit_card_with_overflow(
+    provider: &str,
+    detail: &str,
+    overflow_target: Option<crate::errors::OverflowNotice>,
+) -> Option<crate::errors::Notice> {
+    let (is_quota, said) = parse_limit_error(detail)?;
     let lower = said.to_ascii_lowercase();
     let mentions_providers = lower.contains("provider") || lower.contains("settings");
     let (title, fallback) = if is_quota {
@@ -3008,6 +3663,7 @@ fn limit_card(provider: &str, detail: &str) -> Option<crate::errors::Notice> {
     };
     Some(crate::errors::Notice {
         open_providers: true,
+        overflow_target,
         ..crate::errors::Notice::new(&title, &text)
     })
 }

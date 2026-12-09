@@ -724,6 +724,24 @@ impl RetryPolicy {
         }
     }
 
+    /// The deadline after a keepalive: at least `idle_timeout` from now, never
+    /// past `last_event_at` plus the request's longest silence, so a stream of
+    /// keepalives alone still ends.
+    pub(crate) fn keepalive_deadline(
+        &self,
+        deadline: tokio::time::Instant,
+        last_event_at: tokio::time::Instant,
+    ) -> tokio::time::Instant {
+        let max_silence = self
+            .first_byte_timeout
+            .max(self.first_event_timeout)
+            .max(self.thinking_timeout)
+            .max(self.idle_timeout);
+        (tokio::time::Instant::now() + self.idle_timeout)
+            .max(deadline)
+            .min(last_event_at + max_silence)
+    }
+
     pub(crate) fn stream_timeout_error(&self, prefix: &str, phase: StreamPhase) -> RequestError {
         let message = match phase {
             StreamPhase::FirstEvent => format!(
@@ -1902,15 +1920,7 @@ impl HttpClient {
                     if self.dialect.progress_keepalives
                         && frame.lines().any(|line| line.starts_with(':'))
                     {
-                        let max_silence = self
-                            .retry
-                            .first_byte_timeout
-                            .max(self.retry.first_event_timeout)
-                            .max(self.retry.thinking_timeout)
-                            .max(self.retry.idle_timeout);
-                        deadline = (tokio::time::Instant::now() + self.retry.idle_timeout)
-                            .max(deadline)
-                            .min(last_event_at + max_silence);
+                        deadline = self.retry.keepalive_deadline(deadline, last_event_at);
                     }
                     continue;
                 };

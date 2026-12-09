@@ -4,10 +4,11 @@
 //! replicas through the hub as it reads the hub's own threads, so a peer
 //! going offline leaves its threads on screen, read from here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
@@ -21,14 +22,18 @@ use crate::{
 /// What the replica of one thread still needs from its owner after a
 /// link comes back: the seq of its newest item, and the ids of items the
 /// owner may have changed in place since.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CatchUp {
     pub after_seq: i64,
+    #[serde(default)]
     pub refresh: Vec<String>,
     /// The owner's log cursor this replica's items were last caught up at.
+    #[serde(default)]
     pub gone_after: Option<(String, i64)>,
     /// The items held that no catch-up wrote, for the owner to say which
     /// it no longer has.
+    #[serde(default)]
     pub confirm: Vec<String>,
 }
 
@@ -146,7 +151,12 @@ pub(crate) const FETCH_SCHEMA: &str = "
         DELETE FROM replica_pages WHERE thread_id=NEW.thread_id; END;
     CREATE TRIGGER IF NOT EXISTS replica_fetch_thread AFTER DELETE ON threads BEGIN
         DELETE FROM replica_fetch WHERE thread_id=OLD.id;
-        DELETE FROM replica_pages WHERE thread_id=OLD.id; END;";
+        DELETE FROM replica_pages WHERE thread_id=OLD.id; END;
+    CREATE TABLE IF NOT EXISTS replica_deferred(thread_id TEXT PRIMARY KEY, catch_up TEXT NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS replica_deferred_complete AFTER INSERT ON replica_complete BEGIN
+        DELETE FROM replica_deferred WHERE thread_id=NEW.thread_id; END;
+    CREATE TRIGGER IF NOT EXISTS replica_deferred_thread AFTER DELETE ON threads BEGIN
+        DELETE FROM replica_deferred WHERE thread_id=OLD.id; END;";
 
 /// A fetch's token, the owner's log cursor its first page was read at, and
 /// the item seq its staged pages reach.
@@ -1035,6 +1045,7 @@ impl Store {
     pub fn replica_delete_thread(&mut self, thread_id: &str) -> Result<()> {
         for table in [
             "replica_complete",
+            "replica_deferred",
             "replica_fetch",
             "replica_pages",
             "replica_gone",
@@ -1138,7 +1149,93 @@ impl Store {
             "INSERT OR IGNORE INTO replica_complete(thread_id) VALUES(?1)",
             [thread_id],
         )?;
+        self.replica_clear_deferred(thread_id)
+    }
+
+    /// Persisted incremental catch-up cursor for an incomplete deferred replica.
+    pub(crate) fn replica_deferred(&self, thread_id: &str) -> Result<Option<CatchUp>> {
+        let body: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT catch_up FROM replica_deferred WHERE thread_id=?1",
+                [thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        body.map(|body| {
+            serde_json::from_str(&body)
+                .with_context(|| format!("reading deferred catch-up of {thread_id}"))
+        })
+        .transpose()
+    }
+
+    pub(crate) fn replica_clear_deferred(&self, thread_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM replica_deferred WHERE thread_id=?1",
+            [thread_id],
+        )?;
         Ok(())
+    }
+
+    /// Persists deferred incremental `CatchUp` cursors, merging with any
+    /// earlier incremental cursor held for the same thread.
+    pub(crate) fn replica_defer(&mut self, entries: Vec<(String, CatchUp)>) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let write = |store: &mut Store| -> Result<()> {
+            let ids: Vec<&str> = entries.iter().map(|(id, _)| id.as_str()).collect();
+            let mut statement = store.conn.prepare(
+                "SELECT thread_id, catch_up FROM replica_deferred
+                    WHERE thread_id IN (SELECT value FROM json_each(?1))",
+            )?;
+            let mut rows = statement.query([serde_json::to_string(&ids)?])?;
+            let mut existing = HashMap::new();
+            while let Some(row) = rows.next()? {
+                existing.insert(row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+            }
+            drop(rows);
+            drop(statement);
+            for (id, cu) in entries {
+                let prior = existing
+                    .get(&id)
+                    .map(|raw| serde_json::from_str::<CatchUp>(raw))
+                    .transpose()
+                    .with_context(|| format!("reading deferred catch-up of {id}"))?;
+                let kept = match prior {
+                    Some(mut held) if !held.full() && !cu.full() => {
+                        held.after_seq = held.after_seq.min(cu.after_seq);
+                        for item in cu.refresh {
+                            if !held.refresh.contains(&item) {
+                                held.refresh.push(item);
+                            }
+                        }
+                        for item in cu.confirm {
+                            if !held.confirm.contains(&item) {
+                                held.confirm.push(item);
+                            }
+                        }
+                        held
+                    }
+                    Some(held) if !held.full() => continue,
+                    _ => cu,
+                };
+                let encoded = serde_json::to_string(&kept)?;
+                if existing.get(&id) != Some(&encoded) {
+                    store.conn.execute(
+                        "INSERT INTO replica_deferred(thread_id, catch_up) VALUES(?1, ?2)
+                            ON CONFLICT(thread_id) DO UPDATE SET catch_up=excluded.catch_up",
+                        params![id, encoded],
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        if self.conn.is_autocommit() {
+            self.atomically("replica_defer", write)
+        } else {
+            write(self)
+        }
     }
 
     /// Whether `thread_id` currently has any in-flight `running` item whose
@@ -1776,7 +1873,6 @@ pub fn apply_snapshot_known(
     let (
         Applied {
             catch_up,
-            deferred,
             dropped,
             tombstoned,
             unwarped,
@@ -1805,9 +1901,6 @@ pub fn apply_snapshot_known(
             !crate::purge::pending(&store)?.is_empty(),
         )
     };
-    if let Some(peer_state) = core.state.peers.get(peer) {
-        peer_state.set_deferred(deferred);
-    }
     if purge {
         crate::purge::spawn(core);
     }
@@ -2227,7 +2320,12 @@ fn write_snapshot(
             store.replica_put_queue(&thread.id, &mine)?;
         }
         if thread.placement != crate::model::Placement::Retired {
-            let cu = store.replica_catch_up(&thread.id)?;
+            let cu = match store.replica_deferred(&thread.id)? {
+                Some(cu) if !cu.full() && cu.gone_after.is_some() => {
+                    store.replica_refresh_deferred_catch_up(&thread.id, cu)?
+                }
+                _ => store.replica_catch_up(&thread.id)?,
+            };
             let needs_items = match &item_changed {
                 Some(changed) => {
                     let gone_ok = cu.gone_after.as_ref().is_some_and(|(generation, seq)| {
@@ -2309,6 +2407,7 @@ fn write_snapshot(
     if let Some(outstanding) = snapshot["outstandingRequests"].as_array() {
         store.replica_put_requests(peer, outstanding)?;
     }
+    store.replica_defer(deferred.clone())?;
     debug!(%peer, kept = keep.len(), dropped = dropped.len(), tombstoned = tombstoned.len(), "applied a peer snapshot");
     Ok(Applied {
         catch_up,
@@ -2538,73 +2637,260 @@ pub fn apply_fetched(
 
 /// Brings a replica's items current from the owner before a read, if the
 /// catch-up never did (a thread that was retired when its host linked, or
-/// retired while this end was away). Both the window's and phones'
-/// transcript reads pass through here.
+/// retired while this end was away). Phones and agent tools pass through here.
 pub async fn complete_before_read(core: &Core, thread_id: &str) -> Result<()> {
-    complete_before_read_inner(core, thread_id, true).await
+    let Some(peer) = incomplete_owner(core, thread_id)? else {
+        return Ok(());
+    };
+    complete_from(core, &peer, thread_id).await
 }
 
-/// Interactive window variant of `complete_before_read`: if background
-/// `peers::sync()` is currently holding `peer.syncing` after a restart and the
-/// local store already holds cached items for this replica, return immediately
-/// so `transcript_page` serves the cached replica (`stale` set) in milliseconds
-/// instead of blocking behind unrelated eager threads; `'river-pilot-peer-synced'`
-/// triggers `transcripts.reread()` once `peers::sync()` finishes.
+const READ_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+const EMPTY_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const COMPLETION_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+const COMPLETION_ATTEMPTS: u32 = 5;
+
+/// Interactive window variant of `complete_before_read`: never blocks on a
+/// contended `peer.syncing` when cached items exist, bounds inline wait when
+/// free, and emits `river-pilot-transcript-stale` once background completion
+/// lands.
 pub async fn complete_before_read_unless_syncing(core: &Core, thread_id: &str) -> Result<()> {
-    complete_before_read_inner(core, thread_id, false).await
+    complete_before_read_with_waits(core, thread_id, READ_WAIT, EMPTY_READ_WAIT).await
 }
 
-async fn complete_before_read_inner(
+pub(crate) async fn complete_before_read_with_waits(
     core: &Core,
     thread_id: &str,
-    wait_for_sync: bool,
+    cached_wait: std::time::Duration,
+    empty_wait: std::time::Duration,
 ) -> Result<()> {
-    let owner = {
+    let Some(peer) = incomplete_owner(core, thread_id)? else {
+        return Ok(());
+    };
+    let copying = copying_fork(core, thread_id);
+    if core
+        .state
+        .legacy_stale_windows
+        .load(std::sync::atomic::Ordering::Acquire)
+        > 0
+        && peer.synced.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return complete_from(core, &peer, thread_id).await;
+    }
+    let has_cached_items: bool = core.state.reader.lock().conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM items WHERE thread_id=?1 LIMIT 1)",
+        [thread_id],
+        |row| row.get(0),
+    )?;
+    let free = peer.fetching.lock().contains(thread_id) || peer.syncing.try_lock().is_ok();
+    if has_cached_items && !free {
+        let _ = start_completion(core, &peer, thread_id, !copying);
+        return Ok(());
+    }
+    let wait = if has_cached_items {
+        cached_wait
+    } else {
+        empty_wait
+    };
+    let mut ended = start_completion(core, &peer, thread_id, false);
+    if tokio::time::timeout(wait, ended.wait_for(|done| *done))
+        .await
+        .is_err()
+        && !copying
+    {
+        let armed = if let Some(running) = peer.completing.lock().get_mut(thread_id) {
+            running.notify_stale = true;
+            true
+        } else {
+            false
+        };
+        if !armed && !peer.completion_failed.lock().contains_key(thread_id) {
+            crate::peers::emit_transcript_stale(
+                core,
+                &peer.host,
+                std::slice::from_ref(&thread_id.to_owned()),
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct Completion {
+    ended: tokio::sync::watch::Receiver<bool>,
+    again: bool,
+    notify_stale: bool,
+}
+
+/// Starts a single-flight background completion for `thread_id` on `peer`,
+/// respecting `COMPLETION_BACKOFF` after failures.
+pub(crate) fn start_completion(
+    core: &Core,
+    peer: &std::sync::Arc<crate::peers::Peer>,
+    thread_id: &str,
+    notify_stale: bool,
+) -> tokio::sync::watch::Receiver<bool> {
+    start_completion_with_backoff(core, peer, thread_id, notify_stale, COMPLETION_BACKOFF)
+}
+
+pub(crate) fn start_completion_with_backoff(
+    core: &Core,
+    peer: &std::sync::Arc<crate::peers::Peer>,
+    thread_id: &str,
+    notify_stale: bool,
+    backoff: std::time::Duration,
+) -> tokio::sync::watch::Receiver<bool> {
+    start_completion_attempt(core, peer, thread_id, notify_stale, backoff, 1)
+}
+
+fn start_completion_attempt(
+    core: &Core,
+    peer: &std::sync::Arc<crate::peers::Peer>,
+    thread_id: &str,
+    notify_stale: bool,
+    backoff: std::time::Duration,
+    attempt: u32,
+) -> tokio::sync::watch::Receiver<bool> {
+    let mut completing = peer.completing.lock();
+    if let Some(running) = completing.get_mut(thread_id) {
+        running.again = true;
+        running.notify_stale |= notify_stale;
+        return running.ended.clone();
+    }
+    if peer
+        .completion_failed
+        .lock()
+        .get(thread_id)
+        .is_some_and(|at| at.elapsed() < backoff)
+    {
+        return tokio::sync::watch::channel(true).1;
+    }
+    let (end, ended) = tokio::sync::watch::channel(false);
+    completing.insert(
+        thread_id.to_owned(),
+        Completion {
+            ended: ended.clone(),
+            again: false,
+            notify_stale,
+        },
+    );
+    drop(completing);
+    let (core, peer, thread_id) = (core.clone(), peer.clone(), thread_id.to_owned());
+    core.runtime().clone().spawn(async move {
+        loop {
+            let failed = match complete_from(&core, &peer, &thread_id).await {
+                Ok(()) => {
+                    peer.completion_failed.lock().remove(&thread_id);
+                    false
+                }
+                Err(error) => {
+                    peer.completion_failed
+                        .lock()
+                        .insert(thread_id.clone(), std::time::Instant::now());
+                    warn!(host = %peer.host, thread = %thread_id, error = %format!("{error:#}"), "completing a replica in the background");
+                    true
+                }
+            };
+            let notify = {
+                let mut completing = peer.completing.lock();
+                match completing.get_mut(&thread_id) {
+                    Some(running) if running.again && !failed => {
+                        running.again = false;
+                        continue;
+                    }
+                    Some(running) => {
+                        let notify = running.notify_stale && !failed;
+                        completing.remove(&thread_id);
+                        notify
+                    }
+                    None => false,
+                }
+            };
+            if failed && attempt < COMPLETION_ATTEMPTS {
+                let (core, peer, thread_id) = (core.clone(), peer.clone(), thread_id.clone());
+                core.runtime().clone().spawn(async move {
+                    tokio::time::sleep(backoff).await;
+                    peer.completion_failed.lock().remove(&thread_id);
+                    if let Some(current_peer) = incomplete_owner(&core, &thread_id).ok().flatten() {
+                        current_peer.completion_failed.lock().remove(&thread_id);
+                        drop(start_completion_attempt(
+                            &core,
+                            &current_peer,
+                            &thread_id,
+                            true,
+                            backoff,
+                            attempt + 1,
+                        ));
+                    } else if core
+                        .state
+                        .reader
+                        .lock()
+                        .replica_complete(&thread_id)
+                        .unwrap_or(false)
+                    {
+                        crate::peers::emit_transcript_stale(
+                            &core,
+                            &peer.host,
+                            std::slice::from_ref(&thread_id),
+                        );
+                    }
+                });
+            } else if notify && !copying_fork(&core, &thread_id) {
+                crate::peers::emit_transcript_stale(
+                    &core,
+                    &peer.host,
+                    std::slice::from_ref(&thread_id),
+                );
+            }
+            break;
+        }
+        let _ = end.send(true);
+    });
+    ended
+}
+
+fn copying_fork(core: &Core, thread_id: &str) -> bool {
+    core.state
+        .reader
+        .lock()
+        .find_thread(thread_id)
+        .ok()
+        .flatten()
+        .is_some_and(|thread| crate::fork::copying(&thread))
+}
+
+fn incomplete_owner(
+    core: &Core,
+    thread_id: &str,
+) -> Result<Option<std::sync::Arc<crate::peers::Peer>>> {
+    let host = {
         let store = core.state.store.lock();
         match store.thread(thread_id) {
             Ok(thread)
                 if !store.owns(&thread)
                     && !thread.deleted
-                    && (!store.replica_complete(thread_id)?
-                        || core
-                            .state
-                            .peers
-                            .get(&thread.host)
-                            .is_some_and(|peer| peer.is_deferred(thread_id))) =>
+                    && !store.replica_complete(thread_id)? =>
             {
-                Some(thread.host)
+                thread.host
             }
-            _ => None,
+            _ => return Ok(None),
         }
     };
-    let Some(host) = owner else {
-        return Ok(());
-    };
-    let Some(peer) = core.state.peers.get(&host) else {
-        return Ok(());
-    };
-    if !peer.session.connected() {
-        return Ok(());
-    }
-    let one_at_a_time = if wait_for_sync || peer.synced.load(std::sync::atomic::Ordering::Relaxed) {
-        peer.syncing.clone().lock_owned().await
-    } else {
-        match peer.syncing.clone().try_lock_owned() {
-            Ok(guard) => guard,
-            Err(_) => {
-                let has_cached_items: bool = core.state.reader.lock().conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM items WHERE thread_id=?1 LIMIT 1)",
-                    [thread_id],
-                    |row| row.get(0),
-                )?;
-                if has_cached_items {
-                    return Ok(());
-                }
-                peer.syncing.clone().lock_owned().await
-            }
-        }
-    };
-    if core.state.store.lock().replica_complete(thread_id)? && !peer.is_deferred(thread_id) {
+    Ok(core
+        .state
+        .peers
+        .get(&host)
+        .filter(|peer| peer.session.connected()))
+}
+
+async fn complete_from(
+    core: &Core,
+    peer: &std::sync::Arc<crate::peers::Peer>,
+    thread_id: &str,
+) -> Result<()> {
+    let host = peer.host.clone();
+    let peer = peer.clone();
+    let one_at_a_time = peer.syncing.clone().lock_owned().await;
+    if core.state.store.lock().replica_complete(thread_id)? {
         return Ok(());
     }
     // Ends the fetch however this ends: cancelled (the window's call was
@@ -2619,7 +2905,7 @@ async fn complete_before_read_inner(
         let _held = peer.held.lock();
         peer.fetching.lock().insert(thread_id.to_owned());
         let store = core.state.store.lock();
-        let catch_up = match peer.deferred_cursor(thread_id) {
+        let catch_up = match store.replica_deferred(thread_id)? {
             Some(cu) if !cu.full() && cu.gone_after.is_some() => {
                 store.replica_refresh_deferred_catch_up(thread_id, cu)?
             }
@@ -2674,11 +2960,11 @@ async fn complete_before_read_inner(
                         return Ok::<_, anyhow::Error>(None);
                     }
                     let items = apply_fetched(&apply_core, &apply_host, &fetched, &catch_up)?;
-                    {
-                        let store = apply_core.state.store.lock();
-                        store.replica_mark_complete(&apply_tid)?;
-                        apply_peer.clear_deferred(&apply_tid);
-                    }
+                    apply_core
+                        .state
+                        .store
+                        .lock()
+                        .replica_mark_complete(&apply_tid)?;
                     Ok(Some((items, fetched.bytes)))
                 })
                 .await

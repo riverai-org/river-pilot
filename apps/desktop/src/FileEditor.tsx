@@ -13,19 +13,13 @@ import { invoke } from '@tauri-apps/api/core';
 import { fileArgs, hostLabel, hostName } from './hosts';
 import { openLinkOtherCopy } from './linkActions';
 import type { AlternateHost } from './workspace';
-import {
-  autosaveDelay,
-  documentViewActions,
-  DocumentViewSwitch,
-  useDocumentView,
-  type DocumentMode,
-} from './DocumentView';
+import { documentViewActions, DocumentViewToggle, useDocumentView } from './DocumentView';
 import { Markdown } from './Markdown';
 import { DocumentReaderLayout } from './DocumentOutline';
 import { listen } from '@tauri-apps/api/event';
 import { basicSetup, EditorView } from 'codemirror';
 import { SearchQuery, openSearchPanel, setSearchQuery } from '@codemirror/search';
-import { Compartment, EditorState, StateEffect } from '@codemirror/state';
+import { EditorState, StateEffect } from '@codemirror/state';
 import { keymap } from '@codemirror/view';
 import { indentWithTab } from '@codemirror/commands';
 import { indentUnit } from '@codemirror/language';
@@ -56,20 +50,15 @@ import { CANONICAL_DOCUMENT_PATHS_CAPABILITY } from './pageBridge';
 import { fileReference } from './fileReference';
 import { documentBasename, documentDirectory, isLocalAbsolutePath, onMachineOf } from './workspace';
 import { HtmlPreview } from './HtmlPreview';
-import { LivePreviewBlocks, useLivePreview } from './LivePreviewBlocks';
 import {
-  cancelScheduled,
   draftChanged,
-  flushSaves,
   lastSaved,
   saveNow,
   saveReturned,
-  saveSoon,
-  savesPending,
   savesRunning,
   savesWaiting,
   useDocumentSaves,
-} from './liveSave';
+} from './documentSaves';
 import { copyRichSelection } from './richCopy';
 import { KeyConfig, pressed } from './keys';
 import { DocumentQuote, type QuoteTarget } from './QuoteSelection';
@@ -133,8 +122,7 @@ export default function FileEditor({
   const label = host ? hostLabel(host) : undefined;
   const legacyDraftKey = label ? fileDraftKey(cwd, path, label) : undefined;
   const [peerSession, setPeerSession] = useState(0);
-  const [storedMode, setMode] = useDocumentView(`river-pilot-file-view-${draftKey}`, 'preview');
-  const mode = storedMode === 'live' && preview !== 'markdown' ? 'editor' : storedMode;
+  const [mode, setMode] = useDocumentView(`river-pilot-file-view-${draftKey}`, 'preview');
   const keys = useContext(KeyConfig);
   const hub = useContext(DaemonCapabilities);
   const hubRef = useRef(hub);
@@ -356,17 +344,16 @@ export default function FileEditor({
     }
   });
   /**
-   * Writes the stored draft over the version it names, with `text` as its
-   * content when given: live preview saves the text it saw, not Editor edits
-   * made after leaving it. While it runs the draft is retained, so a revert
-   * to the saved text outlasts it, and what is left takes the new version.
+   * Writes the stored draft over the version it names. While it runs the
+   * draft is retained, so a revert to the saved text outlasts it, and what
+   * is left takes the new version.
    */
-  const writeStored = (overwrite: boolean, text?: string) => async () => {
+  const writeStored = (overwrite: boolean) => async () => {
     const submitted = recoverFileDraft(draftKey, localStorage);
     if (!submitted || (!submitted.retainText && submitted.text === submitted.base.content)) return;
     // Written even when it matches the version this view last knew: after a
     // failed save, disk may hold another writer's version, which the hash check refuses.
-    const content = text ?? submitted.text;
+    const content = submitted.text;
     persist({ ...submitted, retainText: true });
     draftChanged(draftKey);
     setError('');
@@ -410,24 +397,20 @@ export default function FileEditor({
     }
   };
   /**
-   * An explicit save writes the latest draft, which covers any scheduled
-   * live save; whether there was anything to write. A clean file has
-   * nothing (`writeStored`), so its Save does nothing, and is not counted.
+   * An explicit save writes the latest draft; whether there was anything to
+   * write. A clean file has nothing (`writeStored`), so its Save does
+   * nothing, and is not counted.
    */
   const save = (overwrite = false) => {
     const draft = recoverFileDraft(draftKey, localStorage);
     if (!watching || !draft || (!draft.retainText && draft.text === draft.base.content))
       return false;
-    cancelScheduled(draftKey);
     saveNow(draftKey, writeStored(overwrite));
     return true;
   };
-  const live = preview === 'markdown' && mode === 'live';
   const change = (text: string) => {
     if (!current.current) return;
     persist({ ...current.current, text });
-    // Live preview saves after a pause; a scheduled save still runs once the view closes.
-    if (live && !conflict && watching) saveSoon(draftKey, writeStored(false, text), autosaveDelay);
   };
   /** Reload from the conflict note, or Revert file from the tab's menu: the copy on disk. */
   const reloadClicked = () => {
@@ -457,22 +440,6 @@ export default function FileEditor({
       setError(String(error));
     }
   };
-  /** Leaving live preview saves its edits after any save in flight. */
-  const changeMode = (next: DocumentMode) => {
-    if (live && next !== 'live') flushSaves(draftKey);
-    // Entering live preview with unsaved edits saves them after the pause.
-    if (next === 'live' && !live && preview === 'markdown' && dirty && !conflict && watching)
-      saveSoon(draftKey, writeStored(false, current.current?.text), autosaveDelay);
-    setMode(next);
-  };
-  // A file reopened in live preview with unsaved edits saves them after the pause.
-  const resume = useEffectEvent(() => {
-    if (live && dirty && !conflict && current.current && !savesPending(draftKey))
-      saveSoon(draftKey, writeStored(false, current.current.text), autosaveDelay);
-  });
-  useEffect(() => {
-    if (watching) resume();
-  }, [watching]);
   const renameDocument = async (name: string) => {
     const renameTicket = beginDocumentCacheRequest(host);
     const canonicalBefore = isServingCanonicalNow();
@@ -512,14 +479,12 @@ export default function FileEditor({
     save: () => save(),
     rename: async (name) => {
       if (saving) throw new Error('Wait for the current save before renaming.');
-      // A live save waiting for its pause goes first, under the old name.
-      flushSaves(draftKey);
       await new Promise<void>((resolve, reject) =>
         saveNow(draftKey, () => renameDocument(name).then(resolve, reject)),
       );
     },
     actions: [
-      ...(preview ? documentViewActions(mode, changeMode, preview === 'markdown') : []),
+      ...(preview ? documentViewActions(mode, setMode) : []),
       {
         label: 'Revert file',
         disabled: !dirty || saving,
@@ -559,9 +524,7 @@ export default function FileEditor({
                 <span>{hostName({ host: alternateHost.host ?? undefined }) || 'Local'}</span>
               </button>
             )}
-            {preview && (
-              <DocumentViewSwitch mode={mode} onChange={changeMode} live={preview === 'markdown'} />
-            )}
+            {preview && <DocumentViewToggle mode={mode} onChange={setMode} />}
           </>,
           viewActions,
         )}
@@ -595,11 +558,6 @@ export default function FileEditor({
               onChange={change}
               editorRef={editor}
               hidden={!showSource}
-              active={active && showSource}
-              live={live}
-              cwd={onMachineOf(cwd, directory)}
-              host={host}
-              openDocument={openRelative}
             />
           )}
           {!showSource && preview === 'html' && active && (
@@ -658,33 +616,18 @@ function CodeEditor({
   onChange,
   editorRef,
   hidden,
-  active,
-  live,
-  cwd,
-  host: fileHost,
-  openDocument,
 }: {
   path: string;
   text: string;
   onChange(text: string): void;
   editorRef: React.RefObject<EditorView | null>;
   hidden: boolean;
-  /** Whether this editor is currently shown in the active workspace tab. */
-  active: boolean;
-  /** Show Markdown rendered, with the Markdown under the cursor as source. */
-  live: boolean;
-  cwd: string;
-  host: string | null;
-  openDocument(path: string): void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   useEditorTypography(editorRef);
   const [initial] = useState(text);
   const changed = useEffectEvent(onChange);
   const replacing = useRef(false);
-  const preview = useLivePreview(openDocument, active);
-  const [mode] = useState(() => new Compartment());
-  const modeExtension = useEffectEvent(() => (live ? preview.extension : []));
   useEffect(() => {
     const positionKey = `river-pilot-file-position-${path}`;
     const stored = localStorage.getItem(positionKey);
@@ -706,7 +649,6 @@ function CodeEditor({
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !replacing.current) changed(update.state.sliceDoc());
         }),
-        mode.of(modeExtension()),
       ],
     });
     editorRef.current = view;
@@ -760,10 +702,7 @@ function CodeEditor({
       editorRef.current = null;
       view.destroy();
     };
-  }, [initial, path, editorRef, mode]);
-  useEffect(() => {
-    editorRef.current?.dispatch({ effects: mode.reconfigure(live ? preview.extension : []) });
-  }, [live, mode, preview, editorRef]);
+  }, [initial, path, editorRef]);
   useEffect(() => {
     const view = editorRef.current;
     if (!view || view.state.sliceDoc() === text) return;
@@ -789,14 +728,5 @@ function CodeEditor({
     replacing.current = false;
     view.scrollDOM.scrollTop = scroll;
   }, [text, editorRef]);
-  return (
-    <>
-      <div
-        className={live ? 'document-body file-preview code-editor-live' : 'code-editor'}
-        ref={host}
-        hidden={hidden}
-      />
-      <LivePreviewBlocks preview={preview} cwd={cwd} host={fileHost} openDocument={openDocument} />
-    </>
-  );
+  return <div className="code-editor" ref={host} hidden={hidden} />;
 }

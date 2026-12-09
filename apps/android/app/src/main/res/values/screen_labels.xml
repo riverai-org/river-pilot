@@ -30,6 +30,11 @@
 
     <string name="settings_advanced">Advanced</string>
     <string name="settings_cache">Cache</string>
+    <string name="settings_cache_usage">%1$s of %2$s</string>
+    <string name="settings_copy_diagnostics">Copy diagnostics</string>
+    <string name="settings_diagnostics_copied">Copied</string>
+    <string name="settings_diagnostics_empty">Nothing has gone wrong.</string>
+    <string name="settings_reconnect">Reconnect</string>
     <string name="settings_cache_explanation">Queued messages are kept when you clear saved conversations.</string>
     <string name="settings_clear_cache">Clear cache</string>
     <string name="settings_clear_failed">Couldn’t clear the cache. Try again.</string>

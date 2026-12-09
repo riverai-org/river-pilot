@@ -196,6 +196,7 @@ fn app_capabilities(client_only: bool) -> Vec<String> {
         TURNS,
         river_pilot_core::link::DELTA_REV,
         river_pilot_core::link::wire::DELTA_TOOL,
+        river_pilot_core::link::TRANSCRIPT_STALE_REBUILD,
         river_pilot_core::link::RIVER_PILOT_EVENTS,
         river_pilot_core::simulator::lifecycle::LIFECYCLE_CAPABILITY,
         river_pilot_core::simulator::permissions::CONSENT_CAPABILITY,

@@ -1319,3 +1319,1179 @@ async fn without_paged_extra_all_refresh_ids_are_delivered_in_one_reply() -> Res
     core.state.agent.shutdown();
     Ok(())
 }
+
+/// Every incremental `sync::replica` reply on a bulk batch of changed threads
+/// counts its per-thread `queue` and `inbox` entries, `requests`, and JSON
+/// envelope toward `limitBytes` so the serialized wire payload stays within
+/// `limitBytes` (and strictly under 64 KiB for `TAIL_PAGE = 60 KiB`).
+#[tokio::test]
+async fn replica_incremental_bulk_batch_stays_within_byte_limit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let start = log::head(&core.state.reader.lock().conn)?.0;
+    let mut made = Vec::new();
+    for n in 0..120 {
+        made.push(thread(&core, &format!("Bulk worker {n}"))?);
+    }
+    // Mix in a queued message, a pending inbox item, and a warp so small
+    // tables and per-thread queues/inboxes are exercised alongside bulk rows.
+    core.state
+        .store
+        .lock()
+        .enqueue(&made[0], "queued payload".into(), Vec::new(), Vec::new())?;
+    core.state.store.lock().create_warp("Bulk Warp")?;
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let limit = 60 * 1024;
+    let (mut after, mut pages, mut max_bytes) = (start, 0usize, 0usize);
+    let mut delivered = std::collections::HashSet::new();
+    loop {
+        let reply = read(json!({
+            "generation": generation,
+            "after": after,
+            "limitBytes": limit,
+            "pagedExtra": true,
+        }))?;
+        pages += 1;
+        ensure!(pages <= 20, "bulk incremental paging did not finish");
+        let wire_bytes = serde_json::to_vec(&reply)?.len();
+        max_bytes = max_bytes.max(wire_bytes);
+        assert!(
+            wire_bytes <= limit,
+            "incremental page {pages} serialized to {wire_bytes} B > {limit} B"
+        );
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            if entry["tbl"] == "thread"
+                && let Some(id) = entry["key"].as_str()
+            {
+                delivered.insert(id.to_owned());
+            }
+        }
+        let through = reply["through"].as_i64().context("through")?;
+        if reply["more"] != true {
+            break;
+        }
+        assert!(through > after, "cursor must advance when more=true");
+        after = through;
+    }
+    assert!(
+        pages >= 2,
+        "120 threads must span multiple 60 KiB pages (got {pages}, max {max_bytes} B)"
+    );
+    for id in &made {
+        assert!(
+            delivered.contains(id.as_str()),
+            "thread {id} missing from bulk incremental pages"
+        );
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Every boot `sync::replica` reply on a bulk batch stays within `limitBytes`,
+/// including deferring `requests`/`warps`/`needs` to a final boot page when
+/// appending them to the last thread page would exceed the limit.
+#[tokio::test]
+async fn replica_boot_bulk_batch_stays_within_byte_limit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let mut made = Vec::new();
+    for n in 0..120 {
+        made.push(thread(&core, &format!("Boot worker {n}"))?);
+    }
+    for n in 0..8 {
+        core.state.store.lock().create_warp(&format!("Warp {n}"))?;
+    }
+    core.state
+        .store
+        .lock()
+        .enqueue(&made[10], "boot queued".into(), Vec::new(), Vec::new())?;
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    for limit in [60 * 1024usize, 4096usize] {
+        let (mut next, mut through, mut generation) = (String::new(), None::<i64>, String::new());
+        let mut pages = 0usize;
+        let mut delivered = std::collections::HashSet::new();
+        loop {
+            let reply = read(json!({
+                "boot": next,
+                "through": through,
+                "generation": generation,
+                "limitBytes": limit,
+            }))?;
+            pages += 1;
+            ensure!(pages <= 150, "boot paging did not finish for limit={limit}");
+            let wire_bytes = serde_json::to_vec(&reply)?.len();
+            assert!(
+                wire_bytes <= limit,
+                "boot page {pages} (limit={limit}) serialized to {wire_bytes} B > {limit} B"
+            );
+            through = reply["through"].as_i64();
+            generation = reply["generation"].as_str().unwrap_or_default().to_owned();
+            for entry in reply["entries"].as_array().into_iter().flatten() {
+                if entry["tbl"] == "thread"
+                    && let Some(id) = entry["key"].as_str()
+                {
+                    delivered.insert(id.to_owned());
+                }
+            }
+            if reply["next"].is_null() {
+                assert_eq!(reply["requests"], true);
+                assert_eq!(reply["warps"], true);
+                assert_eq!(reply["needs"], true);
+                break;
+            }
+            next = reply["next"].as_str().context("next")?.to_owned();
+        }
+        assert!(pages >= 2, "expected multiple boot pages for limit={limit}");
+        for id in &made {
+            assert!(
+                delivered.contains(id.as_str()),
+                "thread {id} missing from boot pages (limit={limit})"
+            );
+        }
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Paged `refresh` (`pagedExtra: true`) counts per-thread `queue`, `inbox`,
+/// `requests`, and `extraRemaining` itself toward `limitBytes` so every
+/// continuation reply stays within `limitBytes`.
+#[tokio::test]
+async fn replica_paged_extra_bulk_batch_stays_within_byte_limit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let ids: Vec<String> = (0..120)
+        .map(|n| thread(&core, &format!("Refresh worker {n}")))
+        .collect::<Result<_>>()?;
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let head = log::head(&core.state.reader.lock().conn)?.0;
+    let limit = 16 * 1024;
+    let mut remaining = ids.clone();
+    let mut delivered = std::collections::HashSet::new();
+    let mut pages = 0usize;
+    while !remaining.is_empty() {
+        let reply = read(json!({
+            "generation": generation,
+            "after": head,
+            "refresh": &remaining,
+            "limitBytes": limit,
+            "pagedExtra": true,
+        }))?;
+        pages += 1;
+        ensure!(pages <= 40, "pagedExtra paging did not finish");
+        let wire_bytes = serde_json::to_vec(&reply)?.len();
+        assert!(
+            wire_bytes <= limit,
+            "pagedExtra page {pages} serialized to {wire_bytes} B > {limit} B"
+        );
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            if entry["tbl"] == "thread"
+                && let Some(id) = entry["key"].as_str()
+            {
+                delivered.insert(id.to_owned());
+            }
+        }
+        let next_remaining: Vec<String> = reply["extraRemaining"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            next_remaining.len() < remaining.len(),
+            "extraRemaining must strictly shrink every page"
+        );
+        remaining = next_remaining;
+    }
+    assert!(pages >= 4, "expected multiple pagedExtra pages");
+    for id in &ids {
+        assert!(
+            delivered.contains(id.as_str()),
+            "refresh thread {id} missing"
+        );
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// A single thread larger than `limitBytes` is still emitted in both boot and
+/// incremental modes so paging can never stall on an oversized thread.
+#[tokio::test]
+async fn replica_single_oversized_thread_always_makes_progress() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let start = log::head(&core.state.reader.lock().conn)?.0;
+    let huge = "oversized title payload ".repeat(120);
+    let a = thread(&core, &huge)?;
+    let b = thread(&core, &huge)?;
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    // Incremental: 1 thread per page, advancing cursor each time.
+    let (mut after, mut seen, mut inc_pages) = (start, std::collections::HashSet::new(), 0);
+    loop {
+        let reply = read(json!({
+            "generation": generation,
+            "after": after,
+            "limitBytes": 1024,
+        }))?;
+        inc_pages += 1;
+        ensure!(inc_pages <= 5, "incremental oversized paging stalled");
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            if entry["tbl"] == "thread"
+                && let Some(id) = entry["key"].as_str()
+            {
+                seen.insert(id.to_owned());
+            }
+        }
+        let through = reply["through"].as_i64().context("through")?;
+        if reply["more"] != true {
+            break;
+        }
+        assert!(through > after);
+        after = through;
+    }
+    assert!(seen.contains(&a) && seen.contains(&b));
+    assert_eq!(inc_pages, 2);
+
+    // Boot: 1 thread per page, then final page if needed, never stalling.
+    let (mut next, mut through, mut boot_seen, mut boot_pages) = (
+        String::new(),
+        None::<i64>,
+        std::collections::HashSet::new(),
+        0,
+    );
+    loop {
+        let reply = read(json!({
+            "boot": next,
+            "through": through,
+            "generation": generation,
+            "limitBytes": 1024,
+        }))?;
+        boot_pages += 1;
+        ensure!(boot_pages <= 5, "boot oversized paging stalled");
+        through = reply["through"].as_i64();
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            if entry["tbl"] == "thread"
+                && let Some(id) = entry["key"].as_str()
+            {
+                boot_seen.insert(id.to_owned());
+            }
+        }
+        if reply["next"].is_null() {
+            break;
+        }
+        next = reply["next"].as_str().context("next")?.to_owned();
+    }
+    assert!(boot_seen.contains(&a) && boot_seen.contains(&b));
+    assert!(boot_pages >= 2);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Queue-only updates (no thread or item changes) still honor `limitBytes`
+/// because committed small-table touches advance the cursor and count toward
+/// the byte budget.
+#[tokio::test]
+async fn replica_queue_only_updates_respect_byte_limit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let mut ids = Vec::new();
+    for n in 0..60 {
+        ids.push(thread(&core, &format!("Queue worker {n}"))?);
+    }
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let start = log::head(&core.state.reader.lock().conn)?.0;
+    for (n, id) in ids.iter().enumerate() {
+        core.state.store.lock().enqueue(
+            id,
+            format!("queued message {n} {}", "payload ".repeat(20)),
+            Vec::new(),
+            Vec::new(),
+        )?;
+    }
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let limit = 8192;
+    let (mut after, mut pages) = (start, 0usize);
+    let mut delivered_queues = std::collections::HashSet::new();
+    let mut delivered_threads = std::collections::HashSet::new();
+    loop {
+        let reply = read(json!({
+            "generation": generation,
+            "after": after,
+            "limitBytes": limit,
+            "pagedExtra": true,
+        }))?;
+        pages += 1;
+        ensure!(pages <= 40, "queue-only paging did not finish");
+        let wire_bytes = serde_json::to_vec(&reply)?.len();
+        assert!(
+            wire_bytes <= limit,
+            "queue-only page {pages} serialized to {wire_bytes} B > {limit} B"
+        );
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            match entry["tbl"].as_str() {
+                Some("queue") => {
+                    if let Some(id) = entry["key"].as_str() {
+                        delivered_queues.insert(id.to_owned());
+                    }
+                }
+                Some("thread") => {
+                    if let Some(id) = entry["key"].as_str() {
+                        delivered_threads.insert(id.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let through = reply["through"].as_i64().context("through")?;
+        if reply["more"] != true {
+            break;
+        }
+        assert!(through > after, "queue-only cut must advance cursor");
+        after = through;
+    }
+    assert!(pages >= 4, "expected multiple pages (got {pages})");
+    for id in &ids {
+        assert!(delivered_queues.contains(id), "queue missing for {id}");
+        assert!(
+            delivered_threads.contains(id),
+            "named thread row missing for queued {id}"
+        );
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Inbox-only updates and small-table updates logged *before* the first thread
+/// change both respect `limitBytes` and advance the cursor monotonically.
+#[tokio::test]
+async fn replica_inbox_only_and_leading_small_touches_respect_byte_limit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let title_pad = "x".repeat(600);
+    let mut ids = Vec::new();
+    for n in 0..60 {
+        ids.push(thread(&core, &format!("Inbox {n} {title_pad}"))?);
+    }
+    let generation = log::generation(&core.state.reader.lock().conn)?;
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let limit = 8192;
+
+    // Shape 1: inbox-only changes with zero thread/item changes.
+    let start_a = log::head(&core.state.reader.lock().conn)?.0;
+    {
+        let store = core.state.store.lock();
+        for (n, id) in ids.iter().enumerate() {
+            store.conn.execute(
+                "INSERT INTO peer_inbox(recipient,body) VALUES(?1,json_object('id',?2,'kind','message','from',?1,'text','ping'))",
+                rusqlite::params![id, format!("inbox-a-{n}")],
+            )?;
+        }
+    }
+    let (mut after, mut pages, mut seen_inboxes) =
+        (start_a, 0usize, std::collections::HashSet::new());
+    loop {
+        let reply = read(json!({
+            "generation": generation,
+            "after": after,
+            "limitBytes": limit,
+            "pagedExtra": true,
+        }))?;
+        pages += 1;
+        ensure!(pages <= 40, "inbox-only paging did not finish");
+        let wire_bytes = serde_json::to_vec(&reply)?.len();
+        assert!(
+            wire_bytes <= limit,
+            "inbox-only page {pages} serialized to {wire_bytes} B > {limit} B"
+        );
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            if entry["tbl"] == "inbox"
+                && let Some(id) = entry["key"].as_str()
+            {
+                seen_inboxes.insert(id.to_owned());
+            }
+        }
+        let through = reply["through"].as_i64().context("through")?;
+        if reply["more"] != true {
+            break;
+        }
+        assert!(through > after);
+        after = through;
+    }
+    assert!(pages >= 4);
+    for id in &ids {
+        assert!(seen_inboxes.contains(id), "inbox missing for {id}");
+    }
+
+    // Shape 2: inbox updates logged *before* a thread change.
+    let start_b = log::head(&core.state.reader.lock().conn)?.0;
+    {
+        let store = core.state.store.lock();
+        for (n, id) in ids.iter().enumerate() {
+            store.conn.execute(
+                "INSERT INTO peer_inbox(recipient,body) VALUES(?1,json_object('id',?2,'kind','message','from',?1,'text','pong'))",
+                rusqlite::params![id, format!("inbox-b-{n}")],
+            )?;
+        }
+    }
+    core.state
+        .store
+        .lock()
+        .patch(json!({"id": ids[0], "title": format!("Updated {title_pad}")}))?;
+    let (mut after, mut pages, mut seen_inboxes, mut saw_updated) =
+        (start_b, 0usize, std::collections::HashSet::new(), false);
+    loop {
+        let reply = read(json!({
+            "generation": generation,
+            "after": after,
+            "limitBytes": limit,
+            "pagedExtra": true,
+        }))?;
+        pages += 1;
+        ensure!(pages <= 40, "leading-inbox paging did not finish");
+        let wire_bytes = serde_json::to_vec(&reply)?.len();
+        assert!(
+            wire_bytes <= limit,
+            "leading-inbox page {pages} serialized to {wire_bytes} B > {limit} B"
+        );
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            if entry["tbl"] == "inbox"
+                && let Some(id) = entry["key"].as_str()
+            {
+                seen_inboxes.insert(id.to_owned());
+            }
+            if entry["tbl"] == "thread"
+                && entry["key"].as_str() == Some(ids[0].as_str())
+                && entry["row"]["thread"]["title"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("Updated "))
+            {
+                saw_updated = true;
+            }
+        }
+        let through = reply["through"].as_i64().context("through")?;
+        if reply["more"] != true {
+            break;
+        }
+        assert!(through > after);
+        after = through;
+    }
+    assert!(pages >= 4);
+    assert!(saw_updated, "trailing thread change must be delivered");
+    for id in &ids {
+        assert!(seen_inboxes.contains(id), "leading inbox missing for {id}");
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Booting 1,100 threads whose repository URLs alone exceed 64 KiB (~190 KiB):
+/// - With `pagedBootTail: true` (new hub), every thread page AND every boot
+///   tail continuation page stays `<= limitBytes` (`<= 60 KiB`), emitting
+///   `requests/warps/needs: true` only on the final page.
+/// - Without `pagedBootTail` (old hub ↔ new owner mixed version), no
+///   `bootTailPartial`/`bootTailNext` fields are emitted and boot completes
+///   with the full thread/warp/repo set and no duplicates.
+#[tokio::test]
+async fn replica_paged_boot_tail_bounds_large_repo_urls_and_preserves_legacy_shape() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let long_url = "https://github.com/acme/very-long-repository-name-for-bounded-boot-tail-paging-test-1234567890";
+    let mut made = Vec::with_capacity(1100);
+    {
+        let mut store = core.state.store.lock();
+        let ws = crate::model::Workspace {
+            cwd: "/work".into(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        };
+        for n in 0..1100 {
+            let id = format!("{n:08}-0000-4000-8000-000000000000");
+            store.create(&id, &format!("Repo worker {n}"), ws.clone())?;
+            made.push(id);
+        }
+        store.conn.execute(
+            "INSERT INTO repo_urls(id, body) VALUES('[null,\"/work\"]', json_object('url', ?1))",
+            [long_url],
+        )?;
+        for n in 0..6 {
+            store.create_warp(&format!("Boot Warp {n}"))?;
+        }
+    }
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+
+    // 1. New hub (`pagedBootTail: true`): every single page <= 60 KiB.
+    let limit = 60 * 1024;
+    let (mut next, mut boot_tail, mut through, mut generation) =
+        (String::new(), None::<String>, None::<i64>, String::new());
+    let mut pages = 0usize;
+    let mut partial_tail_pages = 0usize;
+    let mut threads = Vec::new();
+    let mut repos = Vec::new();
+    let mut warps = Vec::new();
+    loop {
+        let mut req = json!({
+            "boot": next,
+            "through": through,
+            "generation": generation,
+            "limitBytes": limit,
+            "pagedBootTail": true,
+        });
+        if let Some(ref cursor) = boot_tail {
+            req["bootTail"] = json!(cursor);
+        }
+        let reply = read(req)?;
+        pages += 1;
+        ensure!(pages <= 100, "paged boot did not terminate");
+        let wire_bytes = serde_json::to_vec(&reply)?.len();
+        assert!(
+            wire_bytes <= limit,
+            "paged boot page {pages} serialized to {wire_bytes} B > {limit} B"
+        );
+        through = reply["through"].as_i64();
+        generation = reply["generation"].as_str().unwrap_or_default().to_owned();
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            match entry["tbl"].as_str() {
+                Some("thread") => threads.push(entry["key"].as_str().context("tid")?.to_owned()),
+                Some("repo") => repos.push(entry["key"].as_str().context("rid")?.to_owned()),
+                Some("warp") => warps.push(entry["key"].as_str().context("wid")?.to_owned()),
+                _ => {}
+            }
+        }
+        if reply["bootTailPartial"] == true {
+            partial_tail_pages += 1;
+            assert_eq!(reply["requests"], false);
+            assert_eq!(reply["warps"], false);
+            assert_eq!(reply["needs"], false);
+            assert!(reply["next"].is_null());
+            boot_tail = Some(
+                reply["bootTailNext"]
+                    .as_str()
+                    .context("bootTailNext")?
+                    .to_owned(),
+            );
+            continue;
+        }
+        assert!(reply["bootTailNext"].is_null());
+        if let Some(last) = reply["next"].as_str() {
+            assert_eq!(reply["requests"], false);
+            assert_eq!(reply["warps"], false);
+            assert_eq!(reply["needs"], false);
+            next = last.to_owned();
+            continue;
+        }
+        assert_eq!(reply["requests"], true);
+        assert_eq!(reply["warps"], true);
+        assert_eq!(reply["needs"], true);
+        break;
+    }
+    assert!(
+        partial_tail_pages >= 2,
+        "1,100 long repo URLs must paginate across multiple boot tail pages (got {partial_tail_pages})"
+    );
+    assert_eq!(threads.len(), 1100);
+    assert_eq!(
+        threads
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        1100
+    );
+    assert_eq!(repos.len(), 1100);
+    assert_eq!(
+        repos.iter().collect::<std::collections::HashSet<_>>().len(),
+        1100
+    );
+    assert_eq!(warps.len(), 6);
+    assert_eq!(
+        warps.iter().collect::<std::collections::HashSet<_>>().len(),
+        6
+    );
+
+    // 2. Old hub (omits `pagedBootTail`): legacy reply shape unchanged, full set delivered.
+    let (mut next, mut through, mut generation) = (String::new(), None::<i64>, String::new());
+    let mut legacy_pages = 0usize;
+    let mut legacy_threads = Vec::new();
+    let mut legacy_repos = Vec::new();
+    let mut legacy_warps = Vec::new();
+    loop {
+        let reply = read(json!({
+            "boot": next,
+            "through": through,
+            "generation": generation,
+            "limitBytes": limit,
+        }))?;
+        legacy_pages += 1;
+        ensure!(legacy_pages <= 100, "legacy boot did not terminate");
+        assert!(
+            reply.get("bootTailPartial").is_none(),
+            "old hub must not receive bootTailPartial"
+        );
+        assert!(
+            reply.get("bootTailNext").is_none(),
+            "old hub must not receive bootTailNext"
+        );
+        through = reply["through"].as_i64();
+        generation = reply["generation"].as_str().unwrap_or_default().to_owned();
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            match entry["tbl"].as_str() {
+                Some("thread") => {
+                    legacy_threads.push(entry["key"].as_str().context("tid")?.to_owned());
+                }
+                Some("repo") => {
+                    legacy_repos.push(entry["key"].as_str().context("rid")?.to_owned());
+                }
+                Some("warp") => {
+                    legacy_warps.push(entry["key"].as_str().context("wid")?.to_owned());
+                }
+                _ => {}
+            }
+        }
+        if let Some(last) = reply["next"].as_str() {
+            next = last.to_owned();
+            continue;
+        }
+        assert_eq!(reply["requests"], true);
+        assert_eq!(reply["warps"], true);
+        assert_eq!(reply["needs"], true);
+        break;
+    }
+    assert_eq!(legacy_threads.len(), 1100);
+    assert_eq!(legacy_repos.len(), 1100);
+    assert_eq!(legacy_warps.len(), 6);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// Regression: prefix-colliding need IDs (such as `call_123` vs `call_1234`
+/// and `decision:Deploy` vs `decision:Deploy again`) that land across a
+/// `pagedBootTail` page boundary must all be delivered with nothing skipped
+/// or duplicated because enumeration and continuation filter share the exact
+/// same cursor order.
+#[tokio::test]
+async fn replica_paged_boot_tail_prefix_colliding_need_ids_never_skip() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let tid = thread(&core, "Prefix needs")?;
+    let pad = "detail ".repeat(350);
+    let cases = [
+        (format!("item:{tid}:call_123"), "Approve call_123"),
+        (format!("item:{tid}:call_1234"), "Approve call_1234"),
+        (format!("decision:{tid}:thread:{tid}:Deploy"), "Deploy"),
+        (
+            format!("decision:{tid}:thread:{tid}:Deploy again"),
+            "Deploy again",
+        ),
+    ];
+    {
+        let store = core.state.store.lock();
+        for (need_id, title) in &cases {
+            let body = json!({
+                "id": need_id,
+                "kind": "decision",
+                "title": title,
+                "url": format!("thread:{tid}"),
+                "threadId": tid,
+                "threadTitle": "Prefix needs",
+                "since": "2026-12-09T00:00:00Z",
+                "context": pad,
+            });
+            store.conn.execute(
+                "INSERT INTO human_decisions VALUES(?1,?2,?3)",
+                rusqlite::params![need_id, tid, body.to_string()],
+            )?;
+        }
+    }
+    let read = |args: Value| -> Result<Value> {
+        sync::replica(&core.state.reader.lock(), &serde_json::from_value(args)?)
+    };
+    let limit = 4096;
+    let (mut next, mut boot_tail, mut through, mut generation) =
+        (String::new(), None::<String>, None::<i64>, String::new());
+    let mut pages = 0usize;
+    let mut partial_pages = 0usize;
+    let mut delivered = Vec::new();
+    loop {
+        let mut req = json!({
+            "boot": next,
+            "through": through,
+            "generation": generation,
+            "limitBytes": limit,
+            "pagedBootTail": true,
+        });
+        if let Some(ref cursor) = boot_tail {
+            req["bootTail"] = json!(cursor);
+        }
+        let reply = read(req)?;
+        pages += 1;
+        ensure!(pages <= 20, "prefix-colliding boot tail did not terminate");
+        let wire_bytes = serde_json::to_vec(&reply)?.len();
+        assert!(
+            wire_bytes <= limit,
+            "page {pages} serialized to {wire_bytes} B > {limit} B"
+        );
+        through = reply["through"].as_i64();
+        generation = reply["generation"].as_str().unwrap_or_default().to_owned();
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            if entry["tbl"] == "need"
+                && let Some(id) = entry["row"]["id"].as_str()
+            {
+                delivered.push(id.to_owned());
+            }
+        }
+        if reply["bootTailPartial"] == true {
+            partial_pages += 1;
+            boot_tail = Some(
+                reply["bootTailNext"]
+                    .as_str()
+                    .context("bootTailNext")?
+                    .to_owned(),
+            );
+            continue;
+        }
+        if let Some(last) = reply["next"].as_str() {
+            next = last.to_owned();
+            continue;
+        }
+        break;
+    }
+    assert!(
+        partial_pages >= 3,
+        "expected needs to split across multiple tail pages (got {partial_pages})"
+    );
+    assert_eq!(delivered.len(), cases.len(), "delivered: {delivered:?}");
+    let delivered_set: std::collections::HashSet<&str> =
+        delivered.iter().map(String::as_str).collect();
+    for (need_id, _) in &cases {
+        assert!(
+            delivered_set.contains(need_id.as_str()),
+            "missing need {need_id} in {delivered:?}"
+        );
+    }
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// RFC 4231 test case 2 for `hmac_sha256`, plus epoch-mismatch detection:
+/// reopening the owner store on the same database mints a fresh `BootTailKey`
+/// epoch, so any `bootTail` continuation cursor from the previous daemon
+/// process returns `{"rebase": true}` instead of comparing across keys.
+#[tokio::test]
+async fn replica_boot_tail_rejects_mismatched_epoch_with_rebase() -> Result<()> {
+    // RFC 4231 test case 2 ("Jefe" zero-padded to 32 bytes).
+    let mut rfc_key = [0u8; 32];
+    rfc_key[..4].copy_from_slice(b"Jefe");
+    assert_eq!(
+        hex::encode(sync::hmac_sha256(&rfc_key, b"what do ya want for nothing?")),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    let open_locked = |root: &std::path::Path| -> Result<Core> {
+        struct Silent;
+        impl crate::app::Events for Silent {
+            fn emit(&self, _: &str, _: Value) -> Result<()> {
+                Ok(())
+            }
+        }
+        let state = crate::app::State::new(
+            crate::app::Install {
+                root: root.to_path_buf(),
+                resource_dir: root.to_path_buf(),
+                system_config_dir: root.to_path_buf(),
+                version: "test".into(),
+            },
+            crate::stop_all_tests::locked_store(root)?,
+            crate::config::Config::default(),
+            None,
+        )?;
+        Ok(Core::new(
+            std::sync::Arc::new(state),
+            std::sync::Arc::new(Silent),
+            std::sync::Arc::new(crate::app::NoopPlatform),
+        ))
+    };
+
+    let root = tempfile::tempdir()?;
+    let core1 = open_locked(root.path())?;
+    let tid = thread(&core1, "Epoch test")?;
+    let pad = "detail ".repeat(350);
+    {
+        let store = core1.state.store.lock();
+        for n in 0..4 {
+            let need_id = format!("decision:{tid}:thread:{tid}:Card {n}");
+            let body = json!({
+                "id": need_id,
+                "kind": "decision",
+                "title": format!("Card {n}"),
+                "url": format!("thread:{tid}"),
+                "threadId": tid,
+                "threadTitle": "Epoch test",
+                "since": "2026-12-09T00:00:00Z",
+                "context": pad,
+            });
+            store.conn.execute(
+                "INSERT INTO human_decisions VALUES(?1,?2,?3)",
+                rusqlite::params![need_id, tid, body.to_string()],
+            )?;
+        }
+    }
+    // Obtain a real non-empty epoch-prefixed bootTailNext cursor from `core1`.
+    let mut next = String::new();
+    let mut through = None::<i64>;
+    let mut generation = String::new();
+    let old_cursor = loop {
+        let reply = sync::replica(
+            &core1.state.reader.lock(),
+            &serde_json::from_value(json!({
+                "boot": next,
+                "through": through,
+                "generation": generation,
+                "limitBytes": 4096,
+                "pagedBootTail": true,
+            }))?,
+        )?;
+        through = reply["through"].as_i64();
+        generation = reply["generation"].as_str().unwrap_or_default().to_owned();
+        if reply["bootTailPartial"] == true {
+            let cursor = reply["bootTailNext"]
+                .as_str()
+                .context("bootTailNext")?
+                .to_owned();
+            if !cursor.is_empty() {
+                break cursor;
+            }
+            // Empty cursor on last thread page: fetch first tail page from core1.
+            let first_tail = sync::replica(
+                &core1.state.reader.lock(),
+                &serde_json::from_value(json!({
+                    "boot": "",
+                    "through": through,
+                    "generation": generation,
+                    "limitBytes": 4096,
+                    "pagedBootTail": true,
+                    "bootTail": "",
+                }))?,
+            )?;
+            assert_eq!(first_tail["bootTailPartial"], true);
+            break first_tail["bootTailNext"]
+                .as_str()
+                .context("first tail bootTailNext")?
+                .to_owned();
+        }
+        next = reply["next"].as_str().context("next")?.to_owned();
+    };
+
+    // Reopen a fresh daemon `core2` on the exact same SQLite store (same
+    // generation and through, fresh per-process `BootTailKey` epoch).
+    let core2 = crate::stop_all_tests::reopen_with(core1, || open_locked(root.path())).await?;
+    let stale_reply = sync::replica(
+        &core2.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "boot": "",
+            "through": through,
+            "generation": &generation,
+            "limitBytes": 4096,
+            "pagedBootTail": true,
+            "bootTail": old_cursor,
+        }))?,
+    )?;
+    assert_eq!(
+        stale_reply["rebase"], true,
+        "bootTail cursor from a previous daemon epoch must trigger rebase: {stale_reply}"
+    );
+    let malformed_reply = sync::replica(
+        &core2.state.reader.lock(),
+        &serde_json::from_value(json!({
+            "boot": "",
+            "through": through,
+            "generation": &generation,
+            "limitBytes": 4096,
+            "pagedBootTail": true,
+            "bootTail": "missing-epoch-delimiter",
+        }))?,
+    )?;
+    assert_eq!(malformed_reply["rebase"], true);
+    core2.state.agent.shutdown();
+    Ok(())
+}
+
+/// With `pagedFlagged: true`, flagged threads on a `full: true` reconnect are
+/// cursor-paged via `flaggedNext` within `limitBytes` without rebasing or
+/// listing every UUID in `extraRemaining`. For existing `pagedExtra: true`
+/// hubs without `pagedFlagged`, `extraRemaining` metadata deduction is capped
+/// at `limitBytes / 2` so throughput never collapses to 1 thread per reply.
+/// Legacy hubs (`pagedExtra: false`) keep their unpaged path.
+#[tokio::test]
+async fn replica_paged_flagged_and_legacy_extra_cap() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let flags: std::collections::BTreeSet<String> = ["private".to_owned()].into();
+    let workspace = crate::model::Workspace {
+        cwd: "/work".into(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    };
+    let template_body: String = {
+        let mut store = core.state.store.lock();
+        let id = "00000000-0000-4000-8000-000000000000";
+        store.create_in_with_flags(id, "Flagged 0", workspace, None, flags)?;
+        store
+            .conn
+            .query_row("SELECT body FROM threads WHERE id=?1", [id], |row| {
+                row.get(0)
+            })?
+    };
+    {
+        let store = core.state.store.lock();
+        let tx = store.conn.unchecked_transaction()?;
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO threads(id, body) VALUES(?1, json_set(?2, '$.id', ?1, '$.title', ?3))",
+        )?;
+        for n in 1..1_600usize {
+            let id = format!("{n:08}-0000-4000-8000-000000000000");
+            stmt.execute(rusqlite::params![
+                &id,
+                &template_body,
+                format!("Flagged {n}")
+            ])?;
+        }
+        drop(stmt);
+        tx.commit()?;
+    }
+    let reader = core.state.reader.lock();
+    let generation = log::generation(&reader.conn)?;
+    let head = log::head(&reader.conn)?;
+    let limit = 60 * 1024;
+
+    // 1. New hub (`pagedFlagged: true`): zero rebase, every reply <= limit, all 1,600 delivered.
+    let mut delivered = std::collections::HashSet::with_capacity(1_600);
+    let mut flagged_after: Option<String> = None;
+    let mut pages = 0usize;
+    loop {
+        let mut args = json!({
+            "generation": &generation,
+            "after": head.0,
+            "full": flagged_after.is_none(),
+            "limitBytes": limit,
+            "pagedExtra": true,
+            "pagedFlagged": true,
+        });
+        if let Some(ref cursor) = flagged_after {
+            args["flaggedAfter"] = json!(cursor);
+        }
+        let reply = sync::replica(&reader, &serde_json::from_value(args)?)?;
+        pages += 1;
+        ensure!(pages < 100, "pagedFlagged took too many pages: {pages}");
+        assert_ne!(reply["rebase"], true);
+        assert!(reply["extraRemaining"].is_null());
+        let wire = serde_json::to_vec(&reply)?.len();
+        assert!(
+            wire <= limit,
+            "pagedFlagged page {pages} was {wire} B > {limit} B"
+        );
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            if entry["tbl"] == "thread"
+                && let Some(id) = entry["key"].as_str()
+            {
+                delivered.insert(id.to_owned());
+            }
+        }
+        match reply["flaggedNext"].as_str() {
+            Some(next) => flagged_after = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(delivered.len(), 1_600);
+
+    // 2. Existing hub (`pagedExtra: true, pagedFlagged: false`) on 1,600 flagged threads:
+    //    never rebases, never collapses to 1 thread/reply (packs >= 25 threads/page).
+    let old_hub_reply = sync::replica(
+        &reader,
+        &serde_json::from_value(json!({
+            "generation": &generation,
+            "after": head.0,
+            "full": true,
+            "limitBytes": limit,
+            "pagedExtra": true,
+        }))?,
+    )?;
+    assert_ne!(old_hub_reply["rebase"], true);
+    let old_hub_threads = old_hub_reply["entries"]
+        .as_array()
+        .context("entries")?
+        .iter()
+        .filter(|e| e["tbl"] == "thread")
+        .count();
+    assert!(
+        old_hub_threads >= 25,
+        "existing pagedExtra hub must pack many threads per page even above 1,500 flagged IDs (got {old_hub_threads})"
+    );
+
+    // 3. Legacy hub (`pagedExtra: false`) keeps its unpaged path without rebasing.
+    let legacy_reply = sync::replica(
+        &reader,
+        &serde_json::from_value(json!({
+            "generation": &generation,
+            "after": head.0,
+            "full": true,
+            "limitBytes": limit,
+            "pagedExtra": false,
+        }))?,
+    )?;
+    assert_ne!(legacy_reply["rebase"], true);
+    assert!(legacy_reply["flaggedNext"].is_null());
+    drop(reader);
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+/// 20,000 flagged threads + 5,000 unchanged unflagged threads on reconnect:
+/// `pagedFlagged: true` never forces a rebase, never touches the 5,000
+/// unchanged unflagged threads, keeps every single reply `<= 60 KiB`, and
+/// delivers all 20,000 flagged threads in bounded calls.
+#[tokio::test]
+async fn replica_flagged_20000_pages_within_budget_without_rebase() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let flags: std::collections::BTreeSet<String> = ["private".to_owned()].into();
+    let workspace = crate::model::Workspace {
+        cwd: "/work".into(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    };
+    let (flagged_template, plain_template): (String, String) = {
+        let mut store = core.state.store.lock();
+        let fid = "f0000000-0000-4000-8000-000000000000";
+        store.create_in_with_flags(fid, "Flagged 0", workspace.clone(), None, flags)?;
+        let pid = "a0000000-0000-4000-8000-000000000000";
+        store.create(pid, "Plain 0", workspace)?;
+        (
+            store
+                .conn
+                .query_row("SELECT body FROM threads WHERE id=?1", [fid], |row| {
+                    row.get(0)
+                })?,
+            store
+                .conn
+                .query_row("SELECT body FROM threads WHERE id=?1", [pid], |row| {
+                    row.get(0)
+                })?,
+        )
+    };
+    {
+        let store = core.state.store.lock();
+        let tx = store.conn.unchecked_transaction()?;
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO threads(id, body) VALUES(?1, json_set(?2, '$.id', ?1, '$.title', ?3))",
+        )?;
+        for n in 1..20_000usize {
+            let id = format!("f{n:07}-0000-4000-8000-000000000000");
+            stmt.execute(rusqlite::params![
+                &id,
+                &flagged_template,
+                format!("Flagged {n}")
+            ])?;
+        }
+        for n in 1..5_000usize {
+            let id = format!("a{n:07}-0000-4000-8000-000000000000");
+            stmt.execute(rusqlite::params![
+                &id,
+                &plain_template,
+                format!("Plain {n}")
+            ])?;
+        }
+        drop(stmt);
+        tx.commit()?;
+    }
+
+    let reader = core.state.reader.lock();
+    let generation = log::generation(&reader.conn)?;
+    let head = log::head(&reader.conn)?;
+    let limit = 60 * 1024;
+
+    let mut flagged_after: Option<String> = None;
+    let mut calls = 0usize;
+    let mut delivered = std::collections::HashSet::with_capacity(20_000);
+    loop {
+        let mut args = json!({
+            "generation": &generation,
+            "after": head.0,
+            "full": flagged_after.is_none(),
+            "limitBytes": limit,
+            "pagedExtra": true,
+            "pagedFlagged": true,
+        });
+        if let Some(ref cursor) = flagged_after {
+            args["flaggedAfter"] = json!(cursor);
+        }
+        let reply = sync::replica(&reader, &serde_json::from_value(args)?)?;
+        calls += 1;
+        ensure!(
+            calls < 500,
+            "20,000 flagged reconnect exceeded bounded calls: {calls}"
+        );
+        assert_ne!(
+            reply["rebase"], true,
+            "must not rebase unchanged unflagged threads"
+        );
+        let wire_bytes = serde_json::to_vec(&reply)?.len();
+        assert!(
+            wire_bytes <= 65_536,
+            "flagged page {calls} exceeded 64 KiB: {wire_bytes} B"
+        );
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            if entry["tbl"] == "thread"
+                && let Some(id) = entry["key"].as_str()
+            {
+                assert!(
+                    id.starts_with('f'),
+                    "unchanged unflagged thread {id} must not be resent"
+                );
+                delivered.insert(id.to_owned());
+            }
+        }
+        match reply["flaggedNext"].as_str() {
+            Some(cursor) => flagged_after = Some(cursor.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(
+        delivered.len(),
+        20_000,
+        "all 20,000 flagged threads must arrive"
+    );
+    drop(reader);
+    core.state.agent.shutdown();
+    Ok(())
+}

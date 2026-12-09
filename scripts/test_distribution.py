@@ -222,6 +222,7 @@ class DistributionTests(unittest.TestCase):
             "RIVER_PILOT_BUILD_TIMESTAMP": str(BUILD_TIMESTAMP),
             "RIVER_PILOT_BUNDLE_VERSION": BUNDLE_VERSION,
             "RIVER_PILOT_COMMIT_SHA": SHA,
+            "RIVER_PILOT_GH_RETRY_BASE_SECS": "0",
             "GH_TOKEN": "fixture",
             "GITHUB_REPOSITORY": REPO,
             "GITHUB_SHA": "b" * 40,
@@ -2905,6 +2906,324 @@ class DistributionTests(unittest.TestCase):
         assert (self.home / "linux-installer-args").read_text() == (
             "install --daemon --channel release\n"
         )
+
+    def test_release_fetch_by_tag_bounded_draft_scan_and_retry_gh(self):
+        # Seed 105 drafts (pages 1-2) and 250 published releases (pages 2-4)
+        # alongside the published main channel pointer.
+        self.seed_channel(tag="river-pilot/main")
+        state = self.state()
+        for i in range(105):
+            state["releases"][f"old-draft-{i:04d}"] = {
+                "id": 1000 + i,
+                "target_commitish": "c" * 40,
+                "draft": True,
+                "prerelease": True,
+                "body": "{}",
+                "assets": [],
+            }
+        for i in range(250):
+            state["releases"][f"old-pub-{i:04d}"] = {
+                "id": 2000 + i,
+                "target_commitish": "d" * 40,
+                "draft": False,
+                "prerelease": False,
+                "body": "{}",
+                "assets": [],
+            }
+        state["calls"] = []
+        self.save(state)
+
+        secret_token = "ghs_oss_secret_token_never_logged"
+        failures = [
+            {
+                "match": "/releases/tags/river-pilot/main",
+                "method": "GET",
+                "status": 200,
+                "body": '{"tag_name":',
+                "message": "read tcp 10.0.0.1: connection reset by peer",
+                "req_id": "OSS-200-RST:1234",
+                "rl_rem": "4201",
+            },
+            {
+                "match": "/releases",
+                "method": "POST",
+                "status": 403,
+                "message": "Resource not accessible by integration",
+                "body": '{"message":"Resource not accessible by integration"}',
+                "req_id": "OSS-403:BEEF",
+                "rl_rem": "4200",
+            },
+            {
+                "match": "/releases",
+                "method": "POST",
+                "status": 201,
+                "body": '{"id":',
+                "message": "read tcp 10.0.0.1: connection reset by peer",
+                "commit_before_fail": True,
+                "req_id": "OSS-201-RST:FEED",
+                "rl_rem": "4199",
+            },
+        ]
+        res = self.publish_main(
+            GH_TOKEN=secret_token,
+            MOCK_GH_FAILURES=json.dumps(failures),
+        )
+        assert secret_token not in res.stderr and secret_token not in res.stdout
+        assert "status=200" in res.stderr and "x-github-request-id=OSS-200-RST:1234" in res.stderr, res.stderr
+        assert "status=403" in res.stderr and "x-github-request-id=OSS-403:BEEF" in res.stderr and "x-ratelimit-remaining=4200" in res.stderr, res.stderr
+        assert "status=201" in res.stderr and "x-github-request-id=OSS-201-RST:FEED" in res.stderr and "x-ratelimit-remaining=4199" in res.stderr, res.stderr
+        assert f"Found existing release for river-pilot/main-{BUILD_ID} after retryable POST failure" in res.stderr, res.stderr
+
+        calls = self.state()["calls"]
+        # Draft scan for absent tag never reached page 3+.
+        list_pages = [
+            next(a for a in c if a.startswith("repos/"))
+            for c in calls
+            if c[:2] == ["gh", "api"] and any("releases?per_page=100&page=" in a for a in c)
+        ]
+        assert list_pages, calls
+        assert all(ep.endswith(("page=1", "page=2")) for ep in list_pages), list_pages
+        # Published channel pointer lookup used /releases/tags/ directly.
+        assert any(
+            c[:2] == ["gh", "api"] and f"repos/{REPO}/releases/tags/river-pilot/main" in c
+            for c in calls
+        )
+        # Re-check before attempt 3 reused the draft committed during attempt 2 (only 2 POSTs).
+        post_calls = [
+            c for c in calls
+            if c[:2] == ["gh", "api"] and "POST" in c and f"repos/{REPO}/releases" in c
+        ]
+        assert len(post_calls) == 2, post_calls
+
+    def test_release_retry_gh_never_retries_401_422_or_non_integration_403(self):
+        secret_token = "ghs_oss_no_retry_secret"
+        for status, msg, req_id in [
+            (401, "Unauthorized", "OSS-401:1111"),
+            (422, "Validation Failed", "OSS-422:2222"),
+            (403, "Forbidden", "OSS-403:3333"),
+        ]:
+            with self.subTest(status=status, msg=msg):
+                self.seed_channel(tag="river-pilot/main")
+                state = self.state()
+                state["releases"].pop(f"river-pilot/main-{BUILD_ID}", None)
+                state["calls"] = []
+                state.pop("gh_failures", None)
+                self.save(state)
+                res = self.publish_main(
+                    expected=1,
+                    GH_TOKEN=secret_token,
+                    MOCK_GH_FAILURES=json.dumps(
+                        [
+                            {
+                                "match": "/releases",
+                                "method": "POST",
+                                "status": status,
+                                "message": msg,
+                                "req_id": req_id,
+                                "rl_rem": "4900",
+                            }
+                        ]
+                    ),
+                )
+                post_calls = [
+                    c for c in self.state()["calls"]
+                    if c[:2] == ["gh", "api"] and "POST" in c and f"repos/{REPO}/releases" in c
+                ]
+                assert len(post_calls) == 1, post_calls
+                assert f"status={status}" in res.stderr
+                assert f"x-github-request-id={req_id}" in res.stderr
+                assert "x-ratelimit-remaining=4900" in res.stderr
+                assert secret_token not in res.stderr
+
+    def test_release_cmd_retries_real_gh_http_formats_and_reconciles_partial_transfers(self):
+        # 1. Fresh publish: exercise real `gh release` error formats (HTTP 403 integration,
+        #    HTTP 502 with starter cleanup, connection reset after upload commit, HTTP 503 on
+        #    edit, and HTTP 503 after channel release create commit).
+        rel_failures = [
+            {
+                "subcmd": "upload",
+                "match": "River-Pilot.app.tar.gz",
+                "message": "HTTP 403: Resource not accessible by integration (https://uploads.github.com/repos/riverai-org/river-pilot/releases/1/assets)",
+            },
+            {
+                "subcmd": "upload",
+                "match": "River-Pilot.app.tar.gz.sig",
+                "message": "HTTP 502: Bad Gateway (https://uploads.github.com/repos/riverai-org/river-pilot/releases/1/assets)",
+                "starter_before_fail": True,
+            },
+            {
+                "subcmd": "upload",
+                "match": "latest.json",
+                "message": "read tcp 10.0.0.1: connection reset by peer",
+                "commit_before_fail": True,
+            },
+            {
+                "subcmd": "edit",
+                "match": f"river-pilot/main-{BUILD_ID}",
+                "message": "HTTP 503 (https://api.github.com/repos/riverai-org/river-pilot/releases/1)",
+            },
+            {
+                "subcmd": "create",
+                "match": "river-pilot/main",
+                "message": "HTTP 503: Service Unavailable (https://api.github.com/repos/riverai-org/river-pilot/releases)",
+                "commit_before_fail": True,
+            },
+        ]
+        res = self.publish_main(MOCK_GH_RELEASE_FAILURES=json.dumps(rel_failures))
+        assert "status=403" in res.stderr, res.stderr
+        assert "Cleaning incomplete starter asset River-Pilot.app.tar.gz.sig" in res.stderr, res.stderr
+        assert "Upload of latest.json already committed" in res.stderr, res.stderr
+        assert "status=503" in res.stderr, res.stderr
+
+        # 2. Retry against the already-published release: fail the two-file
+        #    `SHA256SUMS` + `SHA256SUMS.sig` download mid-transfer after writing
+        #    the first file; retry must succeed cleanly without "already exists".
+        state = self.state()
+        state["releases"].pop("river-pilot/main", None)
+        state["calls"] = []
+        state.pop("gh_release_failures", None)
+        self.save(state)
+        dl_failures = [
+            {
+                "subcmd": "download",
+                "match": "SHA256SUMS,SHA256SUMS.sig",
+                "message": "HTTP 502: Bad Gateway (https://api.github.com/repos/riverai-org/river-pilot/releases/assets/99)",
+                "partial_download_before_fail": True,
+            }
+        ]
+        res2 = self.publish_main(MOCK_GH_RELEASE_FAILURES=json.dumps(dl_failures))
+        assert "status=502" in res2.stderr, res2.stderr
+        dl_calls = [
+            c for c in self.state()["calls"]
+            if c[:3] == ["gh", "release", "download"] and "SHA256SUMS" in c and "SHA256SUMS.sig" in c
+        ]
+        assert len(dl_calls) == 2, dl_calls
+
+        # 3. Non-retryable HTTP 422 on `gh release upload` never retries (1 call only).
+        state = self.state()
+        state["releases"] = {}
+        state["calls"] = []
+        state.pop("gh_release_failures", None)
+        self.save(state)
+        res3 = self.publish_main(
+            expected=1,
+            MOCK_GH_RELEASE_FAILURES=json.dumps(
+                [
+                    {
+                        "subcmd": "upload",
+                        "match": "River-Pilot.app.tar.gz",
+                        "message": "HTTP 422: Validation Failed (https://uploads.github.com/repos/riverai-org/river-pilot/releases/1/assets)",
+                    }
+                ]
+            ),
+        )
+        assert "status=422" in res3.stderr, res3.stderr
+        up_calls = [
+            c for c in self.state()["calls"]
+            if c[:3] == ["gh", "release", "upload"] and c[-1].endswith("River-Pilot.app.tar.gz")
+        ]
+        assert len(up_calls) == 1, up_calls
+
+    def test_upload_reconcile_aborts_on_refresh_failure_and_isolates_binary_verify_and_delete_404(
+        self,
+    ):
+        # 1. Regression for P1: if `refresh_release` fails all 3 attempts during upload
+        #    reconciliation, publish MUST abort immediately without clobbering release.json
+        #    or skipping DMG/ZIP packaging to publish an incomplete release.
+        res = self.publish_main(
+            expected=1,
+            MOCK_GH_RELEASE_FAILURES=json.dumps(
+                [
+                    {
+                        "subcmd": "upload",
+                        "match": "River-Pilot.app.tar.gz",
+                        "message": "HTTP 502: Bad Gateway (https://uploads.github.com/repos/riverai-org/river-pilot/releases/1/assets)",
+                    }
+                ]
+            ),
+            MOCK_GH_FAILURES=json.dumps(
+                [
+                    {
+                        "match": "/releases/1",
+                        "method": "GET",
+                        "status": 502,
+                        "message": "Bad Gateway",
+                    }
+                    for _ in range(3)
+                ]
+            ),
+        )
+        rel = self.state()["releases"][f"river-pilot/main-{BUILD_ID}"]
+        assert rel["draft"] is True, "failed reconcile refresh must never publish incomplete release"
+        assert "river-pilot/main" not in self.state()["releases"]
+        assert "status=502" in res.stderr, res.stderr
+
+        # 2. Regression for P2 + delete 404 + OSS 404 never-retry:
+        #    - starter cleanup DELETE fails with 502 AFTER deleting on server -> retry gets 404
+        #      and treats the asset as already deleted;
+        #    - committed upload with omitted `.digest` triggers binary download verification;
+        #      attempt 1 writes partial bytes before connection reset, attempt 2 succeeds into
+        #      an isolated temp file so SHA-256 matches and committed upload is reused without
+        #      re-uploading.
+        state = self.state()
+        state["releases"] = {}
+        state["calls"] = []
+        state.pop("gh_failures", None)
+        state.pop("gh_release_failures", None)
+        self.save(state)
+        res2 = self.publish_main(
+            MOCK_OMIT_ASSET_DIGEST="1",
+            MOCK_GH_RELEASE_FAILURES=json.dumps(
+                [
+                    {
+                        "subcmd": "upload",
+                        "match": "River-Pilot.app.tar.gz.sig",
+                        "message": "HTTP 502: Bad Gateway (https://uploads.github.com/repos/riverai-org/river-pilot/releases/1/assets)",
+                        "starter_before_fail": True,
+                    },
+                    {
+                        "subcmd": "upload",
+                        "match": "latest.json",
+                        "message": "read tcp 10.0.0.1: connection reset by peer",
+                        "commit_before_fail": True,
+                    },
+                ]
+            ),
+            MOCK_GH_FAILURES=json.dumps(
+                [
+                    {
+                        "match": "/releases/assets/",
+                        "method": "DELETE",
+                        "status": 502,
+                        "message": "Bad Gateway",
+                        "commit_before_fail": True,
+                    },
+                    {
+                        "match": "/releases/assets/",
+                        "method": "GET",
+                        "status": None,
+                        "message": "read tcp 10.0.0.1: connection reset by peer",
+                        "commit_before_fail": True,
+                    },
+                ]
+            ),
+        )
+        assert "Upload of latest.json already committed" in res2.stderr, res2.stderr
+        # latest.json was verified via isolated binary retry and reused (only 1 upload call).
+        latest_uploads = [
+            c
+            for c in self.state()["calls"]
+            if c[:3] == ["gh", "release", "upload"] and c[-1].endswith("latest.json")
+        ]
+        assert len(latest_uploads) == 1, latest_uploads
+        # Confirm HTTP 404 on /releases/tags/ was never retried (1 tag call for absent tag).
+        tag_calls = [
+            c
+            for c in self.state()["calls"]
+            if c[:2] == ["gh", "api"]
+            and f"repos/{REPO}/releases/tags/river-pilot/main-{BUILD_ID}" in c
+        ]
+        assert len(tag_calls) == 1, tag_calls
 
 
 if __name__ == "__main__":

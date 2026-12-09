@@ -58,6 +58,8 @@ pub enum Request {
     TranscriptPage {
         thread_id: String,
         before: Option<i64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_stale: bool,
     },
     /// A replica catching up on one thread: every item appended after
     /// `after_seq`, plus the current body of each item in `refresh`, which
@@ -559,6 +561,12 @@ impl Request {
                         | "welcome_connectivity"
                         // These ask the sign-in server.
                         | "provider_limits"
+                        | "provider_wallets"
+                        | "refresh_provider_wallets"
+                        | "top_up_provider_wallet_saved_card"
+                        | "poll_provider_wallet_saved_card"
+                        | "create_provider_wallet_checkout"
+                        | "overflow_thread_to_wallet"
                         | "provider_offer"
                         | "provider_sharing"
                         | "provider_sharing_set"
@@ -2100,6 +2108,28 @@ const SHARED_CLIENT_CONFIG_KEYS: &[&str] = &[
     "pigeonPost",
 ];
 
+fn is_extension_workflow(operation: &str) -> bool {
+    crate::workflow::builtin_replay(operation).is_none()
+        && crate::modules::has_workflow_tool(operation)
+}
+
+/// Whether a control-socket call line should be aborted when the client closes
+/// its connection before reading the reply. True for `host_run` and opted-in
+/// extension workflow tools (which may wait on local user approvals), and false
+/// for ordinary mutations so fire-and-forget writes before EOF still complete.
+pub fn cancel_on_disconnect(line: &str) -> bool {
+    let Ok(call) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    match call["request"].as_str() {
+        Some("host_run") => true,
+        Some("workflow") => call["operation"]
+            .as_str()
+            .is_some_and(is_extension_workflow),
+        _ => false,
+    }
+}
+
 /// Refuses host-administration and peer-only RPCs on remote shared-daemon
 /// client connections (one-way personal daemons dialing a shared daemon or
 /// isolated `SHARED_CLIENT` windows).
@@ -2146,6 +2176,9 @@ fn enforce_shared_client_policy(request: &Request, shared_client: bool) -> Resul
                 }
             }
         }
+        Request::Workflow { operation, .. } if is_extension_workflow(operation) => {
+            bail!("{operation} is not available on a shared-daemon client connection");
+        }
         Request::Workflow {
             operation,
             input: Some(input),
@@ -2180,6 +2213,13 @@ fn enforce_shared_client_policy(request: &Request, shared_client: bool) -> Resul
                     | "web_search_set_key"
                     | "web_search_remove_key"
                     | "provider_sharing_set"
+                    | "provider_wallets"
+                    | "refresh_provider_wallets"
+                    | "top_up_provider_wallet_saved_card"
+                    | "poll_provider_wallet_saved_card"
+                    | "create_provider_wallet_checkout"
+                    | "overflow_thread_to_wallet"
+                    | "ensure_wallet_preset"
             ) || crate::iroh_hosts::METHODS.contains(&method.as_str())
                 || method.starts_with("phone_")
                 || method.starts_with("linked_sign_in");
@@ -2554,9 +2594,13 @@ pub(crate) async fn handle_in_with_session_policy(
             }
             crate::link::tail::views(core).await
         }
-        Request::TranscriptPage { thread_id, before } => {
+        Request::TranscriptPage {
+            thread_id,
+            before,
+            allow_stale,
+        } => {
             require_peer_thread_allowed(core, &actor, &policy, &thread_id)?;
-            transcript_page_for_session(core, &actor, &policy, thread_id, before).await
+            transcript_page_for_session(core, &actor, &policy, thread_id, before, allow_stale).await
         }
         Request::ItemsSince {
             thread_id,
@@ -2639,6 +2683,51 @@ pub(crate) async fn handle_in_with_session_policy(
             operation,
             input,
         } => {
+            if crate::workflow::builtin_replay(&operation).is_none()
+                && let Some(plugin) = crate::modules::workflow_tool(&operation)
+            {
+                if actor != Actor::User || shared_client {
+                    bail!(
+                        "{} may not invoke extension workflow {operation}",
+                        actor.describe()
+                    );
+                }
+                let input = input.unwrap_or_else(|| json!({}));
+                ensure!(
+                    input.is_object(),
+                    "The {operation} workflow input must be a JSON object"
+                );
+                crate::legacy::reject_remote_input(
+                    &input,
+                    &format!("The {operation} workflow request"),
+                )?;
+                if let Some(host_val) = input.get("host").filter(|v| !v.is_null()) {
+                    let Some(host) = host_val.as_str() else {
+                        bail!("The {operation} workflow input field `host` must be a string");
+                    };
+                    if !host.is_empty() && host != core.state.host {
+                        bail!(
+                            "Extension workflow {operation} runs only on the local daemon, not {host}"
+                        );
+                    }
+                }
+                if !thread_id.is_empty()
+                    && let crate::peers::Owner::Peer(host) = crate::peers::owner(core, &thread_id)
+                {
+                    bail!(
+                        "Extension workflow {operation} runs only on local threads, not thread {thread_id} on {host}"
+                    );
+                }
+                return crate::agent::with_external_workflow(plugin.execute_workflow(
+                    crate::modules::ToolContext {
+                        core,
+                        thread_id: &thread_id,
+                        input_id: None,
+                    },
+                    input,
+                ))
+                .await;
+            }
             let mut input = input.unwrap_or_else(|| json!({}));
             let peer_agent_read = (operation == "details" && input["agentRead"] == true)
                 || (matches!(operation.as_str(), "state" | "activity") && input["local"] == true);
@@ -3518,6 +3607,9 @@ fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>>
             operation,
             input,
         } => {
+            if is_extension_workflow(operation) {
+                return Ok(None);
+            }
             if let Some(host) = input.as_ref().and_then(|input| input["host"].as_str()) {
                 let host = host.to_owned();
                 let own = core.state.host.clone();
@@ -3962,6 +4054,7 @@ pub async fn transcript_page(core: &Core, thread_id: String, before: Option<i64>
         &CallPolicy::default(),
         thread_id,
         before,
+        true,
     )
     .await
 }
@@ -3972,27 +4065,37 @@ async fn transcript_page_for_session(
     policy: &CallPolicy,
     thread_id: String,
     before: Option<i64>,
+    allow_stale: bool,
 ) -> Result<Value> {
     if !matches!(actor, Actor::Peer(_)) {
-        crate::replica::complete_before_read_unless_syncing(core, &thread_id).await?;
+        if allow_stale {
+            core.state
+                .allow_stale_threads
+                .lock()
+                .insert(thread_id.clone());
+            crate::replica::complete_before_read_unless_syncing(core, &thread_id).await?;
+        } else {
+            crate::replica::complete_before_read(core, &thread_id).await?;
+        }
     }
     #[cfg(test)]
     run_test_pre_read_hook().await;
-    let stale = match crate::peers::owner(core, &thread_id) {
+    let peer_owner = match crate::peers::owner(core, &thread_id) {
         crate::peers::Owner::Peer(host) => {
             if matches!(actor, Actor::Peer(_)) {
                 bail!("Peer transcript reads are only served by the owning host for {thread_id}");
             }
             let peer = core.state.peers.get(&host);
-            let synced = peer
+            let connected = peer.as_ref().is_some_and(|peer| peer.session.connected());
+            let synced = connected
+                && peer
+                    .as_ref()
+                    .is_some_and(|peer| peer.synced.load(std::sync::atomic::Ordering::Relaxed));
+            let name = peer.as_ref().map_or(host, |peer| peer.name.clone());
+            let since = peer
                 .as_ref()
-                .is_some_and(|peer| peer.synced.load(std::sync::atomic::Ordering::Relaxed));
-            (!synced).then(|| {
-                json!({
-                    "host": peer.as_ref().map_or(host.clone(), |peer| peer.name.clone()),
-                    "since": peer.as_ref().and_then(|peer| peer.session.state()["since"].as_str().map(str::to_owned)),
-                })
-            })
+                .and_then(|peer| peer.session.state()["since"].as_str().map(str::to_owned));
+            Some((name, connected, synced, since))
         }
         _ => None,
     };
@@ -4010,18 +4113,22 @@ async fn transcript_page_for_session(
             .is_autocommit()
             .then(|| store.conn.unchecked_transaction())
             .transpose()?;
+        let found = store.find_thread(&thread_id)?;
         if matches!(actor, Actor::Peer(_)) {
-            let Some(thread) = store.find_thread(&thread_id)? else {
+            let Some(ref thread) = found else {
                 bail!("Thread not found: {thread_id}");
             };
             ensure!(
-                store.owns(&thread),
+                store.owns(thread),
                 "Peer transcript reads are only served by the owning host for {thread_id}"
             );
             policy.require_thread_flags(&actor, &thread.flags)?;
-        } else {
-            let _ = store.find_thread(&thread_id)?;
         }
+        let replica_incomplete = peer_owner.is_some()
+            && found
+                .as_ref()
+                .is_some_and(|thread| !store.owns(thread) && !thread.deleted)
+            && !store.replica_complete(&thread_id)?;
         #[cfg(test)]
         run_test_mid_tx_hook();
         let started = std::time::Instant::now();
@@ -4037,8 +4144,26 @@ async fn transcript_page_for_session(
             "transcript page loaded"
         );
         let mut page = page?;
-        if let Some(stale) = stale {
-            page["stale"] = stale;
+        if let Some((host, connected, synced, since)) = peer_owner {
+            let state = if !connected {
+                Some("offline")
+            } else if !synced {
+                Some("syncing")
+            } else if replica_incomplete {
+                Some("fetching")
+            } else {
+                None
+            };
+            if let Some(state) = state {
+                let mut marker = json!({
+                    "host": host,
+                    "state": state,
+                });
+                if let Some(since) = since {
+                    marker["since"] = json!(since);
+                }
+                page["stale"] = marker;
+            }
         }
         Ok(page)
     })
@@ -4084,6 +4209,13 @@ pub(crate) const BACKEND_REPLAY: &[(&str, Replay)] = &[
     ("sign_in_cancel", Replay::Unsafe),
     ("sign_in_sign_out", Replay::Unsafe),
     ("provider_limits", Replay::Unsafe),
+    ("provider_wallets", Replay::Unsafe),
+    ("refresh_provider_wallets", Replay::Unsafe),
+    ("top_up_provider_wallet_saved_card", Replay::Unsafe),
+    ("poll_provider_wallet_saved_card", Replay::Unsafe),
+    ("create_provider_wallet_checkout", Replay::Unsafe),
+    ("overflow_thread_to_wallet", Replay::Unsafe),
+    ("ensure_wallet_preset", Replay::Unsafe),
     ("provider_sharing", Replay::Unsafe),
     ("provider_sharing_set", Replay::Unsafe),
     // Works the folder out from the environment; touches no file.
@@ -4206,6 +4338,22 @@ pub(crate) const PARAMETERS: &[(&str, &[&str])] = &[
     ("sign_in_cancel", &["account"]),
     ("sign_in_sign_out", &["account"]),
     ("provider_limits", &[]),
+    ("provider_wallets", &[]),
+    ("refresh_provider_wallets", &[]),
+    (
+        "top_up_provider_wallet_saved_card",
+        &["account", "amountCents", "requestId"],
+    ),
+    ("poll_provider_wallet_saved_card", &["account", "paymentId"]),
+    (
+        "create_provider_wallet_checkout",
+        &["account", "amountCents"],
+    ),
+    (
+        "overflow_thread_to_wallet",
+        &["threadId", "model", "providerId"],
+    ),
+    ("ensure_wallet_preset", &["preset"]),
     ("provider_sharing", &[]),
     (
         "provider_sharing_set",
@@ -4363,6 +4511,20 @@ fn authorize_backend(actor: &Actor, method: &str) -> Result<()> {
             }
             if method == "provider_limits" {
                 bail!("Only this computer's user may see its providers' usage limits");
+            }
+            if matches!(
+                method,
+                "provider_wallets"
+                    | "refresh_provider_wallets"
+                    | "top_up_provider_wallet_saved_card"
+                    | "poll_provider_wallet_saved_card"
+                    | "create_provider_wallet_checkout"
+                    | "overflow_thread_to_wallet"
+                    | "ensure_wallet_preset"
+            ) {
+                bail!(
+                    "Only this computer's user may manage its providers' wallets or credit overflow"
+                );
             }
             if method.starts_with("provider_sharing") {
                 bail!(
@@ -4775,6 +4937,61 @@ async fn backend_method(
             Ok(json!({}))
         }
         "provider_limits" => Ok(json!(crate::provider_limits::read_all(core).await)),
+        "provider_wallets" => Ok(json!(crate::provider_wallet::read_all(core).await)),
+        "refresh_provider_wallets" => Ok(json!(crate::provider_wallet::refresh_all(core).await)),
+        "top_up_provider_wallet_saved_card" => {
+            let amount_cents = params["amountCents"]
+                .as_u64()
+                .context("top_up_provider_wallet_saved_card takes amountCents")?;
+            let request_id = params["requestId"]
+                .as_str()
+                .context("top_up_provider_wallet_saved_card takes requestId")?;
+            Ok(json!(
+                crate::provider_wallet::top_up_saved_card(
+                    core,
+                    account(&params)?,
+                    amount_cents,
+                    request_id,
+                )
+                .await?
+            ))
+        }
+        "poll_provider_wallet_saved_card" => {
+            let payment_id = params["paymentId"]
+                .as_str()
+                .context("poll_provider_wallet_saved_card takes paymentId")?;
+            Ok(json!(
+                crate::provider_wallet::poll_saved_card_topup(core, account(&params)?, payment_id,)
+                    .await?
+            ))
+        }
+        "create_provider_wallet_checkout" => {
+            let amount_cents = params["amountCents"]
+                .as_u64()
+                .context("create_provider_wallet_checkout takes amountCents")?;
+            Ok(json!(
+                crate::provider_wallet::create_top_up_checkout(
+                    core,
+                    account(&params)?,
+                    amount_cents,
+                )
+                .await?
+            ))
+        }
+        "overflow_thread_to_wallet" => {
+            let thread_id = params["threadId"]
+                .as_str()
+                .context("overflow_thread_to_wallet takes threadId")?;
+            let model = params["model"].as_str();
+            let provider_id = params["providerId"].as_str();
+            crate::providers::overflow_thread_to_wallet(core, thread_id, model, provider_id).await
+        }
+        "ensure_wallet_preset" => {
+            let preset = params["preset"]
+                .as_str()
+                .context("ensure_wallet_preset takes preset")?;
+            crate::providers::ensure_wallet_preset(core, preset).await
+        }
         "provider_sharing" => Ok(json!(crate::sharing::offers(core).await)),
         "provider_sharing_set" => {
             let enabled = params["enabled"]
@@ -6024,14 +6241,14 @@ async fn confine_peer_rename_paths(
     Ok(Some(pair))
 }
 
-/// Answers one call line from a session on `out`.
-pub async fn answer_call(
+/// Evaluates one call line from a session and returns its serialized JSON reply
+/// frame without coupling execution to socket delivery.
+pub async fn eval_call(
     core: &Core,
     line: &str,
-    out: &tokio::sync::mpsc::Sender<std::sync::Arc<str>>,
     actor: Actor,
     watches: Option<&Watches>,
-) -> Result<()> {
+) -> Result<std::sync::Arc<str>> {
     let reply = match serde_json::from_str::<Call>(line) {
         Ok(Call { id, request }) => {
             let name = request.name();
@@ -6067,7 +6284,17 @@ pub async fn answer_call(
             }
         }
     };
-    out.send(serde_json::to_string(&reply)?.into())
-        .await
-        .context("the session writer is gone")
+    Ok(serde_json::to_string(&reply)?.into())
+}
+
+/// Answers one call line from a session on `out`.
+pub async fn answer_call(
+    core: &Core,
+    line: &str,
+    out: &tokio::sync::mpsc::Sender<std::sync::Arc<str>>,
+    actor: Actor,
+    watches: Option<&Watches>,
+) -> Result<()> {
+    let reply = eval_call(core, line, actor, watches).await?;
+    out.send(reply).await.context("the session writer is gone")
 }

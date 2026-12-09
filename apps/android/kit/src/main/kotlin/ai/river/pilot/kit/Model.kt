@@ -377,6 +377,8 @@ data class QueuedMessage(
     val answerTo: String? = null,
     val message: ItemMessage? = null,
     val attachments: List<Attachment>? = null,
+    /** The user steered this message: the running turn takes it at its next model call. */
+    val steer: Boolean? = null,
 ) {
     val isQuestionReply: Boolean get() = message.isAnswer(answerTo)
 
@@ -387,6 +389,9 @@ data class QueuedMessage(
 
     /** Open in an editor, here or on another client: the host holds it back until the edit ends. */
     val isEditing: Boolean get() = state == "editing"
+
+    /** Joins the running turn instead of waiting for the next one. */
+    val isSteering: Boolean get() = (steer == true && !isEditing) || isSending
 }
 
 @Serializable

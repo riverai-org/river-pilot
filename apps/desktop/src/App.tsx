@@ -578,7 +578,8 @@ export function App() {
   }, [state]);
   const [transcripts] = useState(() =>
     createTranscriptCache(
-      (threadId, before) => hostInvoke<TranscriptPage>('transcript_page', { threadId, before }),
+      (threadId, before) =>
+        hostInvoke<TranscriptPage>('transcript_page', { threadId, before, allowStale: true }),
       undefined,
       (threadId, host) => {
         const local = selfHostId();
@@ -3225,7 +3226,7 @@ export function App() {
         await listen<{ host?: string; threads?: string[] }>(
           'river-pilot-transcript-stale',
           ({ payload }) => {
-            if (payload?.threads?.length) transcripts.reread(payload.threads);
+            if (payload?.threads?.length) transcripts.reread(payload.threads, true);
           },
         ),
         await listen('river-pilot-rebase', () => {
@@ -5532,6 +5533,7 @@ export function App() {
           notices={[...notices, ...appNotices, ...shortcutNotices]}
           fail={fail}
           settingUp={settingUp}
+          config={config}
           openProviders={() => setSettings('endpoints')}
           checkUpdate={
             updates.status &&
@@ -5940,6 +5942,7 @@ export function App() {
           chatgpt={chatgpt}
           section={settings}
           threads={state.threads}
+          sharedClient={Boolean(attach.clientOnly || updates.status?.clientOnly)}
           close={() => setSettings(false)}
           fail={fail}
         />

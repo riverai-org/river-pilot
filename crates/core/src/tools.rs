@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use river_pilot_harness::{Class, Spec};
-use schemars::{JsonSchema, schema_for};
+use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Value, json};
 
@@ -215,16 +215,15 @@ struct MergePr {
     method: Option<String>,
 }
 
-/// A tool's JSON Schema, shaped for the Messages API: one object at the top
-/// level. A tagged enum's `oneOf` variants are merged into a single object
-/// whose tag property enumerates the variants and is the only required field.
+/// A tool's JSON Schema (`parameters_of`), shaped for the Messages API: one
+/// object at the top level. A tagged enum's `oneOf` variants are merged into
+/// a single object whose tag property enumerates the variants and is the only
+/// required field.
 pub fn schema<T: JsonSchema>() -> Value {
-    let mut value = serde_json::to_value(schema_for!(T)).expect("schema serializes");
+    let mut value = river_pilot_harness::tools::parameters_of::<T>();
     let Some(object) = value.as_object_mut() else {
         return value;
     };
-    object.remove("$schema");
-    object.remove("title");
     if let Some(Value::Array(variants)) = object.remove("oneOf") {
         let mut rest = serde_json::Map::new();
         let mut tags = Vec::new();

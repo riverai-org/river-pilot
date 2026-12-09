@@ -556,7 +556,7 @@ it('keeps LinkContextMenu on unselected, WebKit-normalized, boundary-touching, a
   }
 });
 
-it('allows native OS context menu on unselected and selected content in CodeMirror (editable, read-only, selection layer, and Live Preview blocks) while suppressing editor chrome', async () => {
+it('allows native OS context menu on unselected and selected content in CodeMirror (editable, read-only, selection layer, and non-editable widgets) while suppressing editor chrome', async () => {
   const teardown = installContextMenuGuard(document);
   const editableHost = document.createElement('div');
   const readonlyHost = document.createElement('div');
@@ -610,7 +610,7 @@ it('allows native OS context menu on unselected and selected content in CodeMirr
     readonlyView.scrollDOM.append(gutter);
     expect((await rightClick(gutter)).defaultPrevented).toBe(true);
 
-    // 3. Nested `contenteditable="false"` Live Preview Markdown block inside editable ancestor:
+    // 3. Nested `contenteditable="false"` widget inside an editable ancestor:
     //    both unselected and selected prose allow native OS menu, while embedded buttons stay suppressed.
     const editableHostIsland = document.createElement('div');
     editableHostIsland.setAttribute('contenteditable', 'true');

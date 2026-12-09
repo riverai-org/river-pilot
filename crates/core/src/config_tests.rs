@@ -1637,6 +1637,7 @@ fn config_serializes_round_trip() {
     let mut file = toml::Value::try_from(&config).unwrap();
     file.as_table_mut().unwrap().remove("keybindings");
     file.as_table_mut().unwrap().remove("sendAfterTurn");
+    file.as_table_mut().unwrap().remove("autoOverflowToWallet");
     file.as_table_mut().unwrap().remove("reviewEffort");
     file.as_table_mut().unwrap().remove("memory");
     file.as_table_mut().unwrap().remove("memoryAgent");

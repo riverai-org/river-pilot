@@ -234,3 +234,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.thread-freshness .status-dot {
+  flex: none;
+}

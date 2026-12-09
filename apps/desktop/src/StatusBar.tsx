@@ -13,6 +13,10 @@ import { fileHost, hostEpoch, hostOf, hostReady, useHosts } from './hosts';
 import { linkReturns } from './linkEpoch';
 import { useAsksHost } from './model-catalog';
 import { groupLead } from './providerGroups';
+import { usePresets } from './ProviderSettings';
+import { routePrivacyFor, type RoutePrivacyInfo } from './ProviderWallet';
+import { useWalletSnapshot } from './providerWallets';
+import { useSharingOffers } from './sharingOffers';
 import { StatusLimitsWidget } from './UsageLimits';
 import { useStatusUnreachable } from './StatusBoard';
 import { StatusUpdate } from './StatusUpdate';
@@ -219,6 +223,7 @@ function ModelBackendWidget({
   error,
   model,
   linkedHost,
+  privacy,
   openEndpoints,
 }: {
   backend: Backend;
@@ -228,6 +233,8 @@ function ModelBackendWidget({
   model: string;
   /** The name of the linked host that routes the model, for a thread there. */
   linkedHost?: string;
+  /** Subtle privacy/route classification for trace-shared vs wallet-backed providers (null for staff & BYOK). */
+  privacy?: RoutePrivacyInfo | null;
   openEndpoints(): void;
 }) {
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
@@ -281,6 +288,7 @@ function ModelBackendWidget({
     ['API', backend.api],
     ['Model', model],
     ['Auth', backend.auth],
+    ['Privacy', privacy?.label ?? ''],
     ['Host', linkedHost ?? ''],
   ];
   return (
@@ -532,6 +540,14 @@ export function StatusBar({
     const cred = model ? providerOf(config, model)?.credential : undefined;
     return cred?.startsWith('session:') ? cred.slice('session:'.length) : null;
   }, [linkedHost, resolution.route?.account, model, config]);
+  const presets = usePresets(() => {});
+  const sharingOffers = useSharingOffers();
+  const walletSnapshot = useWalletSnapshot();
+  const routePrivacy = useMemo(
+    () =>
+      linkedHost ? null : routePrivacyFor(thread, config, sharingOffers, walletSnapshot, presets),
+    [linkedHost, thread, config, sharingOffers, walletSnapshot, presets],
+  );
   const unreachable = useStatusUnreachable();
   const activity = useMemo(() => liveActivityCounts(threads), [threads]);
   const updateStatus = updates?.status;
@@ -654,6 +670,7 @@ export function StatusBar({
             error={resolution.error}
             model={resolution.route?.model || model}
             linkedHost={modelHost ? link?.name : undefined}
+            privacy={routePrivacy}
             openEndpoints={openEndpoints}
           />
         );

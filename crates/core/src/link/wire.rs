@@ -192,6 +192,10 @@ pub const DELTA_REV: &str = "delta_rev";
 /// `LINK_LEVEL = 2` clients never receive deltas for an unrecorded base.
 pub const DELTA_TOOL: &str = "delta_tool";
 
+/// Client capability indicating the attached window forces a contiguous
+/// `'rebuild'` refresh when handling `river-pilot-transcript-stale`.
+pub const TRANSCRIPT_STALE_REBUILD: &str = "transcript_stale_rebuild";
+
 /// A daemon capability: it answers `snapshot_since`, the thread rows a hub
 /// lacks after a cursor, so a link-up need not send every thread.
 pub const SNAPSHOT_SINCE: &str = "snapshot_since";

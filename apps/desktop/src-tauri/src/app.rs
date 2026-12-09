@@ -1199,6 +1199,8 @@ where
         }
         if matches!(event, tauri::RunEvent::Ready) {
             crate::tray::install(handle);
+            #[cfg(target_os = "macos")]
+            crate::dock_menu::install(handle);
         }
         #[cfg(target_os = "macos")]
         if let tauri::RunEvent::Reopen { .. } = event {
@@ -1270,6 +1272,15 @@ async fn open_launch_project(app: &tauri::AppHandle, path: &Path) {
         .await;
     if let Err(error) = result {
         error!(path = %path.display(), error = %format!("{error:#}"), "opening the launch project");
+    }
+}
+
+/// Brings the window forward and asks it to start a new thread: the tray's
+/// and the Dock menu's New Thread.
+pub(crate) fn new_thread(app: &tauri::AppHandle) {
+    focus(app);
+    if let Err(error) = app.emit("river-pilot-file-action", "new-thread") {
+        error!(%error, "emitting New Thread");
     }
 }
 
@@ -1947,8 +1958,17 @@ async fn transcript_page(
     hub: tauri::State<'_, Hub>,
     thread_id: String,
     before: Option<i64>,
+    allow_stale: Option<bool>,
 ) -> Result<Value, String> {
-    handle(&hub, Request::TranscriptPage { thread_id, before }).await
+    handle(
+        &hub,
+        Request::TranscriptPage {
+            thread_id,
+            before,
+            allow_stale: allow_stale.unwrap_or(false),
+        },
+    )
+    .await
 }
 
 #[tauri::command]

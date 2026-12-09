@@ -219,6 +219,9 @@ const updates: Updates = {
 };
 
 let container: HTMLDivElement;
+const viewToggles = () => [
+  ...container.querySelectorAll<HTMLButtonElement>('button.document-view-toggle'),
+];
 let root: Root;
 let nextSession = 1;
 const openedSessions: Array<{
@@ -738,13 +741,8 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
     document.documentElement.dataset.theme = 'dark';
     await renderBriefInPane(htmlBrief, { richHtmlSetting: false });
 
-    // Rendered / Source toggle in Briefs header (no Live button).
-    const buttons = [
-      ...container.querySelectorAll<HTMLButtonElement>('.document-view-actions button'),
-    ];
-    expect(buttons.map((b) => b.textContent)).toEqual(['Rendered', 'Source']);
-    expect(buttons[0].getAttribute('aria-pressed')).toBe('true');
-    expect(buttons[1].getAttribute('aria-pressed')).toBe('false');
+    // One Preview/Editor toggle in the brief's bar, offering the editor.
+    expect(viewToggles().map((b) => b.textContent)).toEqual(['Editor']);
 
     // Sandboxed iframe uses opaque-origin river-pilot-page: without allow-same-origin,
     // and blocks workspace images (cwd: null, allowImages: false).
@@ -770,9 +768,9 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
     expect(openedSessions[1].html).toContain('data-theme="light"');
     expect(closedSessions).toContain('brief-sess-1');
 
-    // Switching to Source unmounts iframe and shows raw HTML source editor.
+    // Switching to the editor unmounts iframe and shows raw HTML source editor.
     await act(async () => {
-      buttons[1].click();
+      viewToggles()[0].click();
     });
     expect(container.querySelector('iframe.html-preview')).toBeNull();
     const editor = container.querySelector<HTMLTextAreaElement>(
@@ -782,30 +780,23 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
     expect(editor?.value).toContain('<!DOCTYPE html>');
 
     // Temporarily editing/breaking the doctype in Source keeps the editor mounted
-    // and preserves Rendered/Source chrome without flipping mid-typing.
+    // and keeps the view toggle without flipping mid-typing.
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
       setter.call(editor!, 'temporary partial edit');
       editor!.dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(container.querySelector('textarea[aria-label="Brief HTML"]')).toBe(editor);
-    expect(
-      [...container.querySelectorAll<HTMLButtonElement>('.document-view-actions button')].map(
-        (b) => b.textContent,
-      ),
-    ).toEqual(['Rendered', 'Source']);
+    expect(viewToggles().map((b) => b.textContent)).toEqual(['Preview']);
 
-    // Restore HTML source, then switch back to Rendered.
+    // Restore HTML source, then switch back to Preview.
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
       setter.call(editor!, SAMPLE_HTML_BRIEF);
       editor!.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    const renderedAgain = container.querySelector<HTMLButtonElement>(
-      '.document-view-actions button',
-    )!;
     await act(async () => {
-      renderedAgain.click();
+      viewToggles()[0].click();
     });
     expect(container.querySelector('iframe.html-preview')).not.toBeNull();
   });
@@ -829,11 +820,8 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
     expect(container.querySelector('iframe.html-preview')).not.toBeNull();
     expect(openedSessions[0].html).toContain('<svg viewBox="0 0 200 60"');
 
-    const sourceButton = container.querySelectorAll<HTMLButtonElement>(
-      '.document-view-actions button',
-    )[1];
     await act(async () => {
-      sourceButton.click();
+      viewToggles()[0].click();
     });
     const editor = container.querySelector<HTMLTextAreaElement>(
       'textarea[aria-label="Brief HTML"]',
@@ -872,13 +860,10 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
       });
       expect(openUrl).toHaveBeenCalledWith('https://example.com/report');
 
-      // Source toggle still reveals the full HTML document on Windows.
-      const buttons = [
-        ...container.querySelectorAll<HTMLButtonElement>('.document-view-actions button'),
-      ];
-      expect(buttons.map((b) => b.textContent)).toEqual(['Rendered', 'Source']);
+      // The editor still reveals the full HTML document on Windows.
+      expect(viewToggles().map((b) => b.textContent)).toEqual(['Editor']);
       await act(async () => {
-        buttons[1].click();
+        viewToggles()[0].click();
       });
       const editor = container.querySelector<HTMLTextAreaElement>(
         'textarea[aria-label="Brief HTML"]',
@@ -916,11 +901,8 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
 
     // 1. Rolled-back owning daemon lacking `rich_html_briefs`.
     await renderBriefInPane(dualBrief, { richHtmlSetting: false, capabilities: [] });
-    const sourceBtn = container.querySelectorAll<HTMLButtonElement>(
-      '.document-view-actions button',
-    )[1];
     await act(async () => {
-      sourceBtn.click();
+      viewToggles()[0].click();
     });
     const editor = container.querySelector<HTMLTextAreaElement>(
       'textarea[aria-label="Brief HTML"]',
@@ -978,11 +960,8 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
       richHtmlSetting: false,
       capabilities: [RICH_HTML_BRIEFS_CAPABILITY],
     });
-    const sourceBtn2 = container.querySelectorAll<HTMLButtonElement>(
-      '.document-view-actions button',
-    )[1];
     await act(async () => {
-      sourceBtn2.click();
+      viewToggles()[0].click();
     });
     const editor2 = container.querySelector<HTMLTextAreaElement>(
       'textarea[aria-label="Brief HTML"]',
@@ -1116,7 +1095,7 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
     });
   });
 
-  it('keeps recoveredHtml unresolved during Live autosaves and preserves edits typed during delayed recovery saves', async () => {
+  it('keeps recoveredHtml unresolved while editing and preserves edits typed during delayed recovery saves', async () => {
     vi.useFakeTimers();
     try {
       const recoveredBrief3: Artifact = {
@@ -1150,12 +1129,9 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
         capabilities: [RICH_HTML_BRIEFS_CAPABILITY],
       });
 
-      // Switch to Live mode and type: autosave must NOT dismiss recoveredHtml.
-      const liveBtn = [
-        ...container.querySelectorAll<HTMLButtonElement>('.document-view-actions button'),
-      ].find((b) => b.textContent === 'Live')!;
+      // Switch to the editor and type: nothing saves, so recoveredHtml stays.
       await act(async () => {
-        liveBtn.click();
+        viewToggles()[0].click();
       });
       const editor = container.querySelector<HTMLTextAreaElement>(
         'textarea[aria-label="Brief Markdown"]',
@@ -1266,9 +1242,7 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
       });
 
       // Enter Editor mode, type Draft A, then trigger the recovery action.
-      const editorBtn = [
-        ...container.querySelectorAll<HTMLButtonElement>('.document-view-actions button'),
-      ].find((b) => b.textContent === 'Editor')!;
+      const editorBtn = [...viewToggles()].find((b) => b.textContent === 'Editor')!;
       await act(async () => {
         editorBtn.click();
       });
@@ -1365,9 +1339,7 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
       richHtmlSetting: false,
       capabilities: [RICH_HTML_BRIEFS_CAPABILITY],
     });
-    const editorBtn = [
-      ...container.querySelectorAll<HTMLButtonElement>('.document-view-actions button'),
-    ].find((b) => b.textContent === 'Editor')!;
+    const editorBtn = [...viewToggles()].find((b) => b.textContent === 'Editor')!;
     await act(async () => {
       editorBtn.click();
     });
@@ -1389,12 +1361,9 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
 
     const draftKey = `river-pilot-plan-draft-${owner.id}-${briefId}`;
     expect(localStorage.getItem(draftKey)).toBeNull();
-    // Returning to Rendered shows the restored HTML iframe, not the discarded Markdown draft.
-    const renderedBtn = container.querySelector<HTMLButtonElement>(
-      '.document-view-actions button',
-    )!;
+    // Returning to Preview shows the restored HTML iframe, not the discarded Markdown draft.
     await act(async () => {
-      renderedBtn.click();
+      viewToggles()[0].click();
     });
     expect(container.querySelector('iframe.html-preview')).not.toBeNull();
   });
@@ -1462,10 +1431,7 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
     expect(container.querySelector('iframe.html-preview')).toBeNull();
     expect(container.querySelector('.markdown')).not.toBeNull();
     expect(container.textContent).toContain('Markdown Status');
-    const buttons = [
-      ...container.querySelectorAll<HTMLButtonElement>('.document-view-actions button'),
-    ];
-    expect(buttons.map((b) => b.textContent)).toEqual(['Preview', 'Live', 'Editor']);
+    expect(viewToggles().map((b) => b.textContent)).toEqual(['Editor']);
   });
 
   it('routes brief:, plan:, thread:, and https:// links from the isolated preview world and ignores javascript:', async () => {
@@ -2413,7 +2379,9 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
 <body><div id="prog-host"></div><script>document.addEventListener('DOMContentLoaded', () => { window.RiverPilotBrief.mountQuestions(document.getElementById('prog-host'), []); });</script></body></html>`;
     const prepared = prepareBriefHtml(progHtml, 'dark', { replies: true });
     const parsedDoc = new DOMParser().parseFromString(prepared, 'text/html');
-    const runtimeCode = parsedDoc.head.querySelector('script[data-river-pilot-brief-ui="true"]')?.textContent;
+    const runtimeCode = parsedDoc.head.querySelector(
+      'script[data-river-pilot-brief-ui="true"]',
+    )?.textContent;
     expect(runtimeCode).toBeTruthy();
 
     const mountRoot = document.createElement('div');
@@ -2529,10 +2497,7 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
       const rp2 = (
         window as unknown as {
           RiverPilotBrief: {
-            mountQuestions: (
-              el: Element,
-              spec: unknown,
-            ) => { getValues: () => { status: string } };
+            mountQuestions: (el: Element, spec: unknown) => { getValues: () => { status: string } };
           };
         }
       ).RiverPilotBrief;
@@ -2834,9 +2799,7 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
       alwaysBtn.click();
     });
     expect(container.querySelector('.html-preview-permission')).toBeNull();
-    expect(
-      container.querySelector('.document-file-actions .html-preview-replies-toggle'),
-    ).not.toBeNull();
+    expect(container.querySelector('.brief-bar-view .html-preview-replies-toggle')).not.toBeNull();
     expect(submitOutbox).toHaveBeenCalledTimes(1);
     const [sent] = submitOutbox.mock.calls[0] as unknown as [
       { threadId: string; prompt: string; page?: PageReply },
@@ -3637,7 +3600,7 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
 
       // 5. Clicking the header toggle revokes permission (`Never`), and replies are ignored with dismissed ack.
       const toggleBtn = container.querySelector<HTMLButtonElement>(
-        '.document-file-actions .html-preview-replies-toggle',
+        '.brief-bar-view .html-preview-replies-toggle',
       )!;
       await act(async () => {
         toggleBtn.click();
@@ -3883,7 +3846,7 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
       );
     });
     const sourceToggle = [...viewActionsDiv.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.textContent === 'Source',
+      (b) => b.textContent === 'Editor',
     )!;
     await act(async () => {
       sourceToggle.click();
@@ -3900,7 +3863,7 @@ describe('Briefs pane Rich HTML rendering, theme sync, toggle, links, and invari
       sourceArea.dispatchEvent(new Event('input', { bubbles: true }));
     });
     const renderedToggle = [...viewActionsDiv.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.textContent === 'Rendered',
+      (b) => b.textContent === 'Preview',
     )!;
     await act(async () => {
       renderedToggle.click();

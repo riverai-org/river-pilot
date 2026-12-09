@@ -1825,7 +1825,7 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
                         })?;
                 crate::warps::emit_thread(core, &thread)?;
             } else {
-                state.agent.approve(&request, allow)?;
+                state.agent.approve_in(&id, &request, allow)?;
             }
             Value::Null
         }
@@ -2173,6 +2173,11 @@ async fn set_model(core: &Core, actor: &Actor, action: Action) -> Result<Value> 
         let Some(thread) = store.find_thread(&id)? else {
             bail!("Thread {id} no longer exists");
         };
+        if thread.privacy_locked && crate::providers::is_trace_shared_model(core, &config, &model) {
+            bail!(
+                "This thread is privacy-locked on private wallet credits and cannot revert to a trace-shared provider"
+            );
+        }
         store.record(Some(&id), &record)?;
         let (window, context_window) =
             context_window_settings(&config, &thread, &model, requested)?;

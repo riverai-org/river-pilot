@@ -127,7 +127,7 @@ describe('Settings persistence', () => {
       operation: 'ui',
       input: { action: 'open_document', document: path },
     });
-    await $('.document-view-switch').$('button=Editor').click();
+    await $('button.document-view-toggle=Editor').click();
     await $('.workspace-panel:not([hidden]) .cm-content').waitForExist();
     await $('[aria-label="Message"]').setValue(`[@Typography fixture](thread:${id})`);
     await $('.composer .mention-overlay mark').waitForExist();
@@ -348,7 +348,7 @@ describe('Settings persistence', () => {
     assert.equal(restored.sidebar, 13);
     assert.equal(restored.root, 13);
     await $('[aria-label="Close settings"]').click();
-    await $('.document-view-switch').$('button=Preview').click();
+    await $('button.document-view-toggle=Preview').click();
     await $('.workspace-panel:not([hidden]) .markdown h1').waitForExist();
     const previewFonts = () =>
       browser.execute(() => {

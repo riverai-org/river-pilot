@@ -1098,7 +1098,8 @@ impl MessagesClient {
             ..Blocks::default()
         };
         let mut phase = StreamPhase::FirstEvent;
-        let mut deadline = tokio::time::Instant::now() + self.retry.stream_timeout(phase);
+        let mut last_event_at = tokio::time::Instant::now();
+        let mut deadline = last_event_at + self.retry.stream_timeout(phase);
         loop {
             if tokio::time::Instant::now() >= deadline {
                 return Err(self.retry.stream_timeout_error("", phase));
@@ -1113,7 +1114,20 @@ impl MessagesClient {
             };
             frames.push_bounded(&chunk, &mut byte_budget)?;
             while let Some(frame) = frames.next_frame()? {
-                let Some(event) = parse_frame(&frame)? else {
+                let event = parse_frame(&frame)?;
+                // Between content events, the server's keepalives say the model
+                // is still at work, as before a long tool call's first delta.
+                let keepalive = match &event {
+                    Some(event) => event["type"] == "ping",
+                    None => {
+                        self.dialect.progress_keepalives
+                            && frame.lines().any(|line| line.starts_with(':'))
+                    }
+                };
+                if keepalive && phase == StreamPhase::Idle {
+                    deadline = self.retry.keepalive_deadline(deadline, last_event_at);
+                }
+                let Some(event) = event else {
                     continue;
                 };
                 let _ = sink.send(StreamEvent::Raw(event.clone())).await;
@@ -1387,7 +1401,8 @@ impl MessagesClient {
                     } else {
                         StreamPhase::Idle
                     };
-                    deadline = tokio::time::Instant::now() + self.retry.stream_timeout(phase);
+                    last_event_at = tokio::time::Instant::now();
+                    deadline = last_event_at + self.retry.stream_timeout(phase);
                 }
             }
         }

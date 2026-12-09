@@ -8375,7 +8375,11 @@ async fn transcript_page_serves_deferred_idle_replica_without_blocking_behind_pe
         .await
         .context("peers::sync never reached gated Running Worker fetch")?;
     assert!(
-        peer.is_deferred(&advisor_tid),
+        hub.state
+            .store
+            .lock()
+            .replica_deferred(&advisor_tid)?
+            .is_some(),
         "idle Advisor replica is deferred while eager Running Worker syncs"
     );
 
@@ -8390,7 +8394,7 @@ async fn transcript_page_serves_deferred_idle_replica_without_blocking_behind_pe
     let immediate_str = serde_json::to_string(&immediate_page)?;
     assert!(
         immediate_str.contains("Cached Advisor reply before restart")
-            && immediate_page["stale"].is_object(),
+            && immediate_page["stale"]["state"] == "syncing",
         "immediate transcript_page must serve cached items with stale marker: {immediate_str}"
     );
 
@@ -8412,9 +8416,1294 @@ async fn transcript_page_serves_deferred_idle_replica_without_blocking_behind_pe
     assert!(
         caught_up_str.contains("Fresh Advisor reply before restart")
             && caught_up_page["stale"].is_null()
-            && !peer.is_deferred(&advisor_tid)
+            && hub
+                .state
+                .store
+                .lock()
+                .replica_deferred(&advisor_tid)?
+                .is_none()
             && hub.state.store.lock().replica_complete(&advisor_tid)?,
         "follow-up transcript_page after peer sync must catch up deferred items: {caught_up_str}"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn synced_contended_window_read_serves_cached_stale_and_emits_transcript_stale_plus_backoff()
+-> Result<()> {
+    struct GatedOrFailingSession {
+        owner: Core,
+        hub_host: String,
+        gated_tid: String,
+        fail_tid: String,
+        should_fail: Arc<AtomicBool>,
+        fail_calls: Arc<std::sync::atomic::AtomicUsize>,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        gate: tokio::sync::watch::Receiver<bool>,
+    }
+    impl Session for GatedOrFailingSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            let is_gated = matches!(
+                &request,
+                Request::ItemsSince { thread_id, .. } if thread_id == &self.gated_tid
+            );
+            let is_fail_target = matches!(
+                &request,
+                Request::ItemsSince { thread_id, .. } if thread_id == &self.fail_tid
+            );
+            let should_fail = self.should_fail.clone();
+            let fail_calls = self.fail_calls.clone();
+            let in_flight = self.in_flight.clone();
+            let mut gate = self.gate.clone();
+            let owner = self.owner.clone();
+            let hub_host = self.hub_host.clone();
+            Box::pin(async move {
+                if is_fail_target {
+                    fail_calls.fetch_add(1, Ordering::SeqCst);
+                    in_flight.fetch_add(1, Ordering::SeqCst);
+                    let _ = gate.wait_for(|open| *open).await;
+                    if should_fail.load(Ordering::SeqCst) {
+                        bail!("owner fetch failed");
+                    }
+                }
+                if is_gated {
+                    in_flight.fetch_add(1, Ordering::SeqCst);
+                    let _ = gate.wait_for(|open| *open).await;
+                }
+                crate::session::handle(&owner, Actor::Peer(hub_host), request).await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "capabilities": [crate::link::SNAPSHOT_SINCE]
+                }
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct CapturedEvents(Mutex<Vec<(String, Value)>>);
+    impl Events for CapturedEvents {
+        fn emit(&self, name: &str, payload: Value) -> Result<()> {
+            self.0.lock().push((name.to_owned(), payload));
+            Ok(())
+        }
+        fn emit_from(&self, _: &str, name: &str, payload: Value) -> Result<()> {
+            self.emit(name, payload)
+        }
+    }
+
+    let events = Arc::new(CapturedEvents::default());
+    let (_hub_root, base_hub) = crate::session_tests::core()?;
+    let hub = Core::new(
+        base_hub.state.clone(),
+        events.clone(),
+        Arc::new(NoopPlatform),
+    );
+    let (_vm_root, vm) = crate::session_tests::core()?;
+    let vm_host = vm.state.host.clone();
+
+    let open_tid = thread(&vm, "Open Thread")?;
+    vm.state.store.lock().event(&json!({
+        "threadId": open_tid,
+        "kind": "item",
+        "item": {
+            "id": "open-1",
+            "threadId": open_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Cached reply"
+        }
+    }))?;
+    let big_tid = thread(&vm, "Big Thread")?;
+    let fail_tid = thread(&vm, "Failing Thread")?;
+
+    let should_fail = Arc::new(AtomicBool::new(false));
+    let fail_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+    let peer = Arc::new(Peer::new(
+        vm_host.clone(),
+        "devbox".into(),
+        Arc::new(GatedOrFailingSession {
+            owner: vm.clone(),
+            hub_host: hub.state.host.clone(),
+            gated_tid: big_tid.clone(),
+            fail_tid: fail_tid.clone(),
+            should_fail: should_fail.clone(),
+            fail_calls: fail_calls.clone(),
+            in_flight: in_flight.clone(),
+            gate: gate_rx,
+        }),
+    ));
+    hub.state.peers.register(peer.clone())?;
+
+    crate::peers::sync(&hub, &peer, 0).await?;
+    let _ = crate::session::transcript_page(&hub, open_tid.clone(), None).await?;
+    assert!(peer.synced());
+
+    vm.state.store.lock().event(&json!({
+        "threadId": open_tid,
+        "kind": "item",
+        "item": {
+            "id": "open-2",
+            "threadId": open_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Arrived while big fetch held peer.syncing"
+        }
+    }))?;
+    vm.state.store.lock().event(&json!({
+        "threadId": big_tid,
+        "kind": "item",
+        "item": {
+            "id": "big-1",
+            "threadId": big_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Slow history"
+        }
+    }))?;
+    {
+        let mut store = hub.state.store.lock();
+        let cu = store.replica_catch_up(&open_tid)?;
+        store.replica_clear_complete(&open_tid)?;
+        store.replica_defer(vec![(open_tid.clone(), cu)])?;
+        store.replica_clear_complete(&big_tid)?;
+        store.replica_clear_complete(&fail_tid)?;
+    }
+
+    in_flight.store(0, Ordering::SeqCst);
+    let _ = gate_tx.send(false);
+    let big_read = {
+        let hub = hub.clone();
+        let big_tid = big_tid.clone();
+        tokio::spawn(async move { crate::replica::complete_before_read(&hub, &big_tid).await })
+    };
+    while in_flight.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    events.0.lock().clear();
+
+    let cached = tokio::time::timeout(
+        Duration::from_millis(250),
+        crate::session::transcript_page(&hub, open_tid.clone(), None),
+    )
+    .await
+    .context("synced window read blocked behind peer.syncing")??;
+    assert_eq!(cached["stale"]["state"], "fetching");
+    assert_eq!(cached["stale"]["host"], "devbox");
+    assert_eq!(cached["items"].as_array().unwrap().len(), 1);
+
+    let _ = gate_tx.send(true);
+    big_read.await??;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !events.0.lock().iter().any(|(name, payload)| {
+        name == crate::peers::TRANSCRIPT_STALE
+            && payload["threads"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == &open_tid))
+    }) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background completion must emit transcript-stale once peer.syncing frees"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let fresh = crate::session::transcript_page(&hub, open_tid.clone(), None).await?;
+    assert!(fresh["stale"].is_null());
+    assert!(serde_json::to_string(&fresh)?.contains("Arrived while big fetch held peer.syncing"));
+
+    vm.state.store.lock().event(&json!({
+        "threadId": fail_tid,
+        "kind": "item",
+        "item": {
+            "id": "fail-recovered-1",
+            "threadId": fail_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Recovered after backoff"
+        }
+    }))?;
+    should_fail.store(true, Ordering::SeqCst);
+    fail_calls.store(0, Ordering::SeqCst);
+    in_flight.store(0, Ordering::SeqCst);
+    events.0.lock().clear();
+    let _ = gate_tx.send(false);
+    let short_backoff = Duration::from_millis(80);
+    let mut ended =
+        crate::replica::start_completion_with_backoff(&hub, &peer, &fail_tid, false, short_backoff);
+    while in_flight.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(crate::replica::start_completion_with_backoff(
+        &hub,
+        &peer,
+        &fail_tid,
+        true,
+        short_backoff,
+    ));
+    let _ = gate_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(5), ended.wait_for(|done| *done)).await??;
+    assert_eq!(fail_calls.load(Ordering::SeqCst), 1);
+    let backoff_ended =
+        crate::replica::start_completion_with_backoff(&hub, &peer, &fail_tid, true, short_backoff);
+    assert!(
+        *backoff_ended.borrow(),
+        "retry within backoff must return immediately without spawning a fetch"
+    );
+    assert_eq!(fail_calls.load(Ordering::SeqCst), 1);
+
+    should_fail.store(false, Ordering::SeqCst);
+    let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !events.0.lock().iter().any(|(name, payload)| {
+        name == crate::peers::TRANSCRIPT_STALE
+            && payload["threads"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == &fail_tid))
+    }) {
+        assert!(
+            tokio::time::Instant::now() < recovery_deadline,
+            "failed background completion must retry and emit transcript-stale once backoff expires"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let recovered = crate::session::transcript_page(&hub, fail_tid.clone(), None).await?;
+    assert!(recovered["stale"].is_null());
+    assert!(serde_json::to_string(&recovered)?.contains("Recovered after backoff"));
+    Ok(())
+}
+
+struct GatedPeerFixture {
+    roots: (tempfile::TempDir, tempfile::TempDir),
+    hub: Core,
+    vm: Core,
+    peer: Arc<Peer>,
+    open_tid: String,
+    events: Arc<Mutex<Vec<(String, Value)>>>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    gate_tx: tokio::sync::watch::Sender<bool>,
+}
+
+async fn gated_open_peer_fixture() -> Result<GatedPeerFixture> {
+    struct GatedOwnerSession {
+        owner: Core,
+        hub_host: String,
+        target_tid: String,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        gate: tokio::sync::watch::Receiver<bool>,
+    }
+    impl Session for GatedOwnerSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            let is_target = matches!(
+                &request,
+                Request::ItemsSince { thread_id, .. } if thread_id == &self.target_tid
+            );
+            let in_flight = self.in_flight.clone();
+            let mut gate = self.gate.clone();
+            let owner = self.owner.clone();
+            let hub_host = self.hub_host.clone();
+            Box::pin(async move {
+                if is_target {
+                    in_flight.fetch_add(1, Ordering::SeqCst);
+                    let _ = gate.wait_for(|open| *open).await;
+                }
+                crate::session::handle(&owner, Actor::Peer(hub_host), request).await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "capabilities": [crate::link::SNAPSHOT_SINCE]
+                }
+            })
+        }
+    }
+
+    struct CapturedEvents(Arc<Mutex<Vec<(String, Value)>>>);
+    impl Events for CapturedEvents {
+        fn emit(&self, name: &str, payload: Value) -> Result<()> {
+            self.0.lock().push((name.to_owned(), payload));
+            Ok(())
+        }
+        fn emit_from(&self, _: &str, name: &str, payload: Value) -> Result<()> {
+            self.emit(name, payload)
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (hub_root, base_hub) = crate::session_tests::core()?;
+    let hub = Core::new(
+        base_hub.state.clone(),
+        Arc::new(CapturedEvents(events.clone())),
+        Arc::new(NoopPlatform),
+    );
+    let (vm_root, vm) = crate::session_tests::core()?;
+    let open_tid = thread(&vm, "Running Open")?;
+    vm.state.store.lock().event(&json!({
+        "threadId": open_tid,
+        "kind": "item",
+        "item": {
+            "id": "seed-1",
+            "threadId": open_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Seed"
+        }
+    }))?;
+
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(true);
+    let peer = Arc::new(Peer::new(
+        vm.state.host.clone(),
+        "devbox".into(),
+        Arc::new(GatedOwnerSession {
+            owner: vm.clone(),
+            hub_host: hub.state.host.clone(),
+            target_tid: open_tid.clone(),
+            in_flight: in_flight.clone(),
+            gate: gate_rx,
+        }),
+    ));
+    hub.state.peers.register(peer.clone())?;
+    crate::peers::sync(&hub, &peer, 0).await?;
+    let _ = crate::session::transcript_page(&hub, open_tid.clone(), None).await?;
+    Ok(GatedPeerFixture {
+        roots: (hub_root, vm_root),
+        hub,
+        vm,
+        peer,
+        open_tid,
+        events,
+        in_flight,
+        gate_tx,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn re_deferral_after_syncing_releases_still_emits_transcript_stale() -> Result<()> {
+    let GatedPeerFixture {
+        roots,
+        hub,
+        vm,
+        peer,
+        open_tid,
+        events,
+        in_flight,
+        gate_tx,
+    } = gated_open_peer_fixture().await?;
+
+    vm.state.store.lock().event(&json!({
+        "threadId": open_tid,
+        "kind": "item",
+        "item": {
+            "id": "committed-1",
+            "threadId": open_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Committed before re-deferral"
+        }
+    }))?;
+    {
+        let mut store = hub.state.store.lock();
+        let cu = store.replica_catch_up(&open_tid)?;
+        store.replica_clear_complete(&open_tid)?;
+        store.replica_defer(vec![(open_tid.clone(), cu)])?;
+    }
+
+    in_flight.store(0, Ordering::SeqCst);
+    let _ = gate_tx.send(false);
+    let mut ended = crate::replica::start_completion(&hub, &peer, &open_tid, true);
+    while in_flight.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    events.lock().clear();
+    let re_defer_hub = hub.clone();
+    let re_defer_peer = peer.clone();
+    let re_defer_tid = open_tid.clone();
+    let re_defer = tokio::task::spawn_blocking(move || -> Result<()> {
+        let _hold_completing = re_defer_peer.completing.lock();
+        let _ = gate_tx.send(true);
+        let release_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while re_defer_peer.syncing.try_lock().is_err() {
+            assert!(
+                std::time::Instant::now() < release_deadline,
+                "complete_from must finish and release peer.syncing"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        re_defer_hub
+            .state
+            .store
+            .lock()
+            .replica_clear_complete(&re_defer_tid)?;
+        assert!(
+            !re_defer_hub
+                .state
+                .store
+                .lock()
+                .replica_complete(&re_defer_tid)?
+        );
+        Ok(())
+    });
+    re_defer.await??;
+
+    tokio::time::timeout(Duration::from_secs(5), ended.wait_for(|done| *done)).await??;
+    assert!(
+        events.lock().iter().any(|(name, payload)| {
+            name == crate::peers::TRANSCRIPT_STALE
+                && payload["threads"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|id| id == &open_tid))
+        }),
+        "committed background completion must emit transcript-stale even if a subsequent pass re-deferred the replica"
+    );
+    drop(roots);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_read_completing_awaited_fetch_still_emits_transcript_stale() -> Result<()> {
+    let GatedPeerFixture {
+        roots,
+        hub,
+        vm,
+        open_tid,
+        events,
+        in_flight,
+        gate_tx,
+        ..
+    } = gated_open_peer_fixture().await?;
+
+    vm.state.store.lock().event(&json!({
+        "threadId": open_tid,
+        "kind": "item",
+        "item": {
+            "id": "agent-overlap-1",
+            "threadId": open_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Fetched by overlapping agent read"
+        }
+    }))?;
+    {
+        let mut store = hub.state.store.lock();
+        let cu = store.replica_catch_up(&open_tid)?;
+        store.replica_clear_complete(&open_tid)?;
+        store.replica_defer(vec![(open_tid.clone(), cu)])?;
+    }
+    in_flight.store(0, Ordering::SeqCst);
+    let _ = gate_tx.send(false);
+    let agent_hub = hub.clone();
+    let agent_tid = open_tid.clone();
+    let agent_read =
+        tokio::spawn(
+            async move { crate::replica::complete_before_read(&agent_hub, &agent_tid).await },
+        );
+    while in_flight.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    events.lock().clear();
+
+    let cached_during_agent_fetch =
+        crate::session::transcript_page(&hub, open_tid.clone(), None).await?;
+    assert_eq!(cached_during_agent_fetch["stale"]["state"], "fetching");
+    assert!(
+        !serde_json::to_string(&cached_during_agent_fetch)?
+            .contains("Fetched by overlapping agent read")
+    );
+
+    let _ = gate_tx.send(true);
+    agent_read.await??;
+
+    let overlap_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !events.lock().iter().any(|(name, payload)| {
+        name == crate::peers::TRANSCRIPT_STALE
+            && payload["threads"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == &open_tid))
+    }) {
+        assert!(
+            tokio::time::Instant::now() < overlap_deadline,
+            "window must receive transcript-stale when an overlapping agent read completed the fetch"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let fresh_after_agent_fetch =
+        crate::session::transcript_page(&hub, open_tid.clone(), None).await?;
+    assert!(fresh_after_agent_fetch["stale"].is_null());
+    assert!(
+        serde_json::to_string(&fresh_after_agent_fetch)?
+            .contains("Fetched by overlapping agent read")
+    );
+    drop(roots);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_transcript_page_waits_for_contended_owner_and_returns_complete_history() -> Result<()>
+{
+    let GatedPeerFixture {
+        roots,
+        hub,
+        vm,
+        peer,
+        open_tid,
+        in_flight,
+        gate_tx,
+        ..
+    } = gated_open_peer_fixture().await?;
+
+    vm.state.store.lock().event(&json!({
+        "threadId": open_tid,
+        "kind": "item",
+        "item": {
+            "id": "cli-complete-1",
+            "threadId": open_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "CLI sees complete history"
+        }
+    }))?;
+    {
+        let mut store = hub.state.store.lock();
+        let cu = store.replica_catch_up(&open_tid)?;
+        store.replica_clear_complete(&open_tid)?;
+        store.replica_defer(vec![(open_tid.clone(), cu)])?;
+    }
+
+    let sync_hold = peer.syncing.clone().lock_owned().await;
+    in_flight.store(0, Ordering::SeqCst);
+    let _ = gate_tx.send(false);
+
+    let cli_request: Request = serde_json::from_value(json!({
+        "request": "transcript_page",
+        "threadId": open_tid,
+        "before": Value::Null,
+    }))?;
+    let cli_hub = hub.clone();
+    let cli_read =
+        tokio::spawn(
+            async move { crate::session::handle(&cli_hub, Actor::User, cli_request).await },
+        );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !cli_read.is_finished(),
+        "CLI transcript_page must wait on contended peer.syncing instead of returning cached history"
+    );
+
+    drop(sync_hold);
+    while in_flight.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    assert!(
+        !cli_read.is_finished(),
+        "CLI transcript_page must wait past READ_WAIT for slow owner completion"
+    );
+
+    let _ = gate_tx.send(true);
+    let page = cli_read.await??;
+    assert!(page["stale"].is_null());
+    assert!(serde_json::to_string(&page)?.contains("CLI sees complete history"));
+    drop(roots);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn backoff_retry_reaches_replacement_peer_session() -> Result<()> {
+    struct CountingOwnerSession {
+        owner: Core,
+        hub_host: String,
+        fail: bool,
+        connected: AtomicBool,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Session for CountingOwnerSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            let is_items = matches!(&request, Request::ItemsSince { .. });
+            let fail = self.fail;
+            let calls = self.calls.clone();
+            let owner = self.owner.clone();
+            let hub_host = self.hub_host.clone();
+            Box::pin(async move {
+                if is_items {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    if fail {
+                        bail!("old session closed");
+                    }
+                }
+                crate::session::handle(&owner, Actor::Peer(hub_host), request).await
+            })
+        }
+        fn connected(&self) -> bool {
+            self.connected.load(Ordering::Relaxed)
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "capabilities": [crate::link::SNAPSHOT_SINCE]
+                }
+            })
+        }
+    }
+
+    struct CapturedEvents(Arc<Mutex<Vec<(String, Value)>>>);
+    impl Events for CapturedEvents {
+        fn emit(&self, name: &str, payload: Value) -> Result<()> {
+            self.0.lock().push((name.to_owned(), payload));
+            Ok(())
+        }
+        fn emit_from(&self, _: &str, name: &str, payload: Value) -> Result<()> {
+            self.emit(name, payload)
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (_hub_root, base_hub) = crate::session_tests::core()?;
+    let hub = Core::new(
+        base_hub.state.clone(),
+        Arc::new(CapturedEvents(events.clone())),
+        Arc::new(NoopPlatform),
+    );
+    let (_vm_root, vm) = crate::session_tests::core()?;
+    let tid = thread(&vm, "Replaced Peer Thread")?;
+    vm.state.store.lock().event(&json!({
+        "threadId": tid,
+        "kind": "item",
+        "item": {
+            "id": "seed-1",
+            "threadId": tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Seed"
+        }
+    }))?;
+
+    let old_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let old_session = Arc::new(CountingOwnerSession {
+        owner: vm.clone(),
+        hub_host: hub.state.host.clone(),
+        fail: true,
+        connected: AtomicBool::new(true),
+        calls: old_calls.clone(),
+    });
+    let old_peer = Arc::new(Peer::new(
+        vm.state.host.clone(),
+        "devbox".into(),
+        old_session.clone(),
+    ));
+    hub.state.peers.register(old_peer.clone())?;
+    crate::peers::sync(&hub, &old_peer, 0).await?;
+
+    vm.state.store.lock().event(&json!({
+        "threadId": tid,
+        "kind": "item",
+        "item": {
+            "id": "after-replace-1",
+            "threadId": tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Fetched from replacement peer"
+        }
+    }))?;
+    hub.state.store.lock().replica_clear_complete(&tid)?;
+
+    old_calls.store(0, Ordering::SeqCst);
+    let short_backoff = Duration::from_millis(120);
+    let mut ended =
+        crate::replica::start_completion_with_backoff(&hub, &old_peer, &tid, true, short_backoff);
+    tokio::time::timeout(Duration::from_secs(5), ended.wait_for(|done| *done)).await??;
+    assert_eq!(old_calls.load(Ordering::SeqCst), 1);
+
+    old_session.connected.store(false, Ordering::Relaxed);
+    let new_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let new_peer = Arc::new(Peer::new(
+        vm.state.host.clone(),
+        "devbox".into(),
+        Arc::new(CountingOwnerSession {
+            owner: vm.clone(),
+            hub_host: hub.state.host.clone(),
+            fail: false,
+            connected: AtomicBool::new(true),
+            calls: new_calls.clone(),
+        }),
+    ));
+    new_peer.synced.store(true, Ordering::Relaxed);
+    hub.state.peers.admit(new_peer.clone()).await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !events.lock().iter().any(|(name, payload)| {
+        name == crate::peers::TRANSCRIPT_STALE
+            && payload["threads"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == &tid))
+    }) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "post-backoff retry must reach replacement peer session and emit transcript-stale"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        old_calls.load(Ordering::SeqCst),
+        1,
+        "stale replaced session must not be called again"
+    );
+    assert!(
+        new_calls.load(Ordering::SeqCst) >= 1,
+        "replacement peer session must serve the retry"
+    );
+    let page = crate::session::transcript_page(&hub, tid, None).await?;
+    assert!(page["stale"].is_null());
+    assert!(serde_json::to_string(&page)?.contains("Fetched from replacement peer"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn completion_landing_at_read_wait_timeout_still_emits_transcript_stale() -> Result<()> {
+    let GatedPeerFixture {
+        roots,
+        hub,
+        vm,
+        open_tid,
+        events,
+        in_flight,
+        gate_tx,
+        ..
+    } = gated_open_peer_fixture().await?;
+
+    vm.state.store.lock().event(&json!({
+        "threadId": open_tid,
+        "kind": "item",
+        "item": {
+            "id": "timeout-race-1",
+            "threadId": open_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Landed right at timeout"
+        }
+    }))?;
+    {
+        let mut store = hub.state.store.lock();
+        let cu = store.replica_catch_up(&open_tid)?;
+        store.replica_clear_complete(&open_tid)?;
+        store.replica_defer(vec![(open_tid.clone(), cu)])?;
+    }
+
+    in_flight.store(0, Ordering::SeqCst);
+    let _ = gate_tx.send(false);
+    events.lock().clear();
+
+    let wait_hub = hub.clone();
+    let wait_tid = open_tid.clone();
+    let waiter = tokio::spawn(async move {
+        crate::replica::complete_before_read_with_waits(
+            &wait_hub,
+            &wait_tid,
+            Duration::from_millis(25),
+            Duration::from_millis(25),
+        )
+        .await
+    });
+    while in_flight.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    let _ = gate_tx.send(true);
+    waiter.await??;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !events.lock().iter().any(|(name, payload)| {
+        name == crate::peers::TRANSCRIPT_STALE
+            && payload["threads"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == &open_tid))
+    }) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "completion landing at the bounded-wait timeout must still emit transcript-stale"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(roots);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copying_fork_inline_window_read_does_not_emit_transcript_stale() -> Result<()> {
+    let GatedPeerFixture {
+        roots,
+        hub,
+        vm,
+        peer,
+        open_tid,
+        events,
+        ..
+    } = gated_open_peer_fixture().await?;
+
+    vm.state.store.lock().conn.execute(
+        "UPDATE threads
+            SET body = json_set(
+                body,
+                '$.forkedFrom', json('{\"threadId\":\"00000000-0000-4000-8000-000000000001\",\"eventSeq\":1}'),
+                '$.setup', json('{\"state\":\"preparing\",\"detail\":\"Copying history\"}'),
+                '$.rev', coalesce(json_extract(body, '$.rev'), 0) + 1
+            )
+            WHERE id = ?1",
+        [&open_tid],
+    )?;
+    vm.state.store.lock().event(&json!({
+        "threadId": open_tid,
+        "kind": "item",
+        "item": {
+            "id": "fork-item-2",
+            "threadId": open_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Copied chunk"
+        }
+    }))?;
+    crate::peers::sync(&hub, &peer, peer.generation.load(Ordering::Relaxed)).await?;
+    let hub_thread = hub
+        .state
+        .store
+        .lock()
+        .find_thread(&open_tid)?
+        .context("fork replica present")?;
+    assert!(crate::fork::copying(&hub_thread));
+    assert!(!hub.state.store.lock().replica_complete(&open_tid)?);
+
+    events.lock().clear();
+    let page = crate::session::transcript_page(&hub, open_tid.clone(), None).await?;
+    assert!(serde_json::to_string(&page)?.contains("Copied chunk"));
+    assert!(
+        !hub.state.store.lock().replica_complete(&open_tid)?,
+        "copying fork must remain marked incomplete while copying"
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !events
+            .lock()
+            .iter()
+            .any(|(name, _)| name == crate::peers::TRANSCRIPT_STALE),
+        "fast inline completion of a copying fork must not emit transcript-stale or trigger a reread loop"
+    );
+    drop(roots);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn synchronous_completion_during_backoff_emits_transcript_stale_when_backoff_ends()
+-> Result<()> {
+    struct ToggleFailSession {
+        owner: Core,
+        hub_host: String,
+        should_fail: Arc<AtomicBool>,
+    }
+    impl Session for ToggleFailSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            let is_items = matches!(&request, Request::ItemsSince { .. });
+            let should_fail = self.should_fail.clone();
+            let owner = self.owner.clone();
+            let hub_host = self.hub_host.clone();
+            Box::pin(async move {
+                if is_items && should_fail.load(Ordering::SeqCst) {
+                    bail!("transient owner fetch error");
+                }
+                crate::session::handle(&owner, Actor::Peer(hub_host), request).await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "capabilities": [crate::link::SNAPSHOT_SINCE]
+                }
+            })
+        }
+    }
+
+    struct CapturedEvents(Arc<Mutex<Vec<(String, Value)>>>);
+    impl Events for CapturedEvents {
+        fn emit(&self, name: &str, payload: Value) -> Result<()> {
+            self.0.lock().push((name.to_owned(), payload));
+            Ok(())
+        }
+        fn emit_from(&self, _: &str, name: &str, payload: Value) -> Result<()> {
+            self.emit(name, payload)
+        }
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (_hub_root, base_hub) = crate::session_tests::core()?;
+    let hub = Core::new(
+        base_hub.state.clone(),
+        Arc::new(CapturedEvents(events.clone())),
+        Arc::new(NoopPlatform),
+    );
+    let (_vm_root, vm) = crate::session_tests::core()?;
+    let tid = thread(&vm, "Backoff Sync Recovery")?;
+    vm.state.store.lock().event(&json!({
+        "threadId": tid,
+        "kind": "item",
+        "item": {
+            "id": "seed-1",
+            "threadId": tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Seed"
+        }
+    }))?;
+
+    let should_fail = Arc::new(AtomicBool::new(false));
+    let peer = Arc::new(Peer::new(
+        vm.state.host.clone(),
+        "devbox".into(),
+        Arc::new(ToggleFailSession {
+            owner: vm.clone(),
+            hub_host: hub.state.host.clone(),
+            should_fail: should_fail.clone(),
+        }),
+    ));
+    hub.state.peers.register(peer.clone())?;
+    crate::peers::sync(&hub, &peer, 0).await?;
+    let _ = crate::session::transcript_page(&hub, tid.clone(), None).await?;
+
+    vm.state.store.lock().event(&json!({
+        "threadId": tid,
+        "kind": "item",
+        "item": {
+            "id": "sync-recovered-1",
+            "threadId": tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Completed by CLI during backoff"
+        }
+    }))?;
+    {
+        let mut store = hub.state.store.lock();
+        let cu = store.replica_catch_up(&tid)?;
+        store.replica_clear_complete(&tid)?;
+        store.replica_defer(vec![(tid.clone(), cu)])?;
+    }
+
+    should_fail.store(true, Ordering::SeqCst);
+    let short_backoff = Duration::from_millis(160);
+    let mut ended =
+        crate::replica::start_completion_with_backoff(&hub, &peer, &tid, false, short_backoff);
+    tokio::time::timeout(Duration::from_secs(5), ended.wait_for(|done| *done)).await??;
+
+    should_fail.store(false, Ordering::SeqCst);
+    events.lock().clear();
+    let cli_page = crate::session::handle(
+        &hub,
+        Actor::User,
+        Request::TranscriptPage {
+            thread_id: tid.clone(),
+            before: None,
+            allow_stale: false,
+        },
+    )
+    .await?;
+    assert!(cli_page["stale"].is_null());
+    assert!(serde_json::to_string(&cli_page)?.contains("Completed by CLI during backoff"));
+    assert!(hub.state.store.lock().replica_complete(&tid)?);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !events.lock().iter().any(|(name, payload)| {
+        name == crate::peers::TRANSCRIPT_STALE
+            && payload["threads"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == &tid))
+    }) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "window must receive transcript-stale when backoff expires after synchronous completion"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_window_connecting_before_completion_still_gets_transcript_stale() -> Result<()> {
+    let GatedPeerFixture {
+        roots,
+        hub,
+        vm,
+        open_tid,
+        events,
+        in_flight,
+        gate_tx,
+        ..
+    } = gated_open_peer_fixture().await?;
+
+    vm.state.store.lock().event(&json!({
+        "threadId": open_tid,
+        "kind": "item",
+        "item": {
+            "id": "legacy-race-1",
+            "threadId": open_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Landed after a legacy window connected"
+        }
+    }))?;
+    {
+        let mut store = hub.state.store.lock();
+        let cu = store.replica_catch_up(&open_tid)?;
+        store.replica_clear_complete(&open_tid)?;
+        store.replica_defer(vec![(open_tid.clone(), cu)])?;
+    }
+
+    in_flight.store(0, Ordering::SeqCst);
+    let _ = gate_tx.send(false);
+    events.lock().clear();
+
+    crate::replica::complete_before_read_with_waits(
+        &hub,
+        &open_tid,
+        Duration::from_millis(25),
+        Duration::from_millis(25),
+    )
+    .await?;
+    assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+    let page = crate::session::transcript_page(&hub, open_tid.clone(), None).await?;
+    assert!(serde_json::to_string(&page)?.contains("Seed"));
+
+    let legacy = crate::app::LegacyStaleWindowGuard::track(&hub);
+    let _ = gate_tx.send(true);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !events.lock().iter().any(|(name, payload)| {
+        name == crate::peers::TRANSCRIPT_STALE
+            && payload["threads"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == &open_tid))
+    }) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a legacy window connecting before completion must not suppress transcript-stale for capable windows"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(legacy);
+    drop(roots);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copying_fork_slow_window_read_does_not_emit_transcript_stale() -> Result<()> {
+    let GatedPeerFixture {
+        roots,
+        hub,
+        vm,
+        peer,
+        open_tid,
+        events,
+        in_flight,
+        gate_tx,
+    } = gated_open_peer_fixture().await?;
+
+    vm.state.store.lock().conn.execute(
+        "UPDATE threads
+            SET body = json_set(
+                body,
+                '$.forkedFrom', json('{\"threadId\":\"00000000-0000-4000-8000-000000000001\",\"eventSeq\":1}'),
+                '$.setup', json('{\"state\":\"preparing\",\"detail\":\"Copying history\"}'),
+                '$.rev', coalesce(json_extract(body, '$.rev'), 0) + 1
+            )
+            WHERE id = ?1",
+        [&open_tid],
+    )?;
+    vm.state.store.lock().event(&json!({
+        "threadId": open_tid,
+        "kind": "item",
+        "item": {
+            "id": "fork-item-2",
+            "threadId": open_tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Copied chunk"
+        }
+    }))?;
+    crate::peers::sync(&hub, &peer, peer.generation.load(Ordering::Relaxed)).await?;
+    let hub_thread = hub
+        .state
+        .store
+        .lock()
+        .find_thread(&open_tid)?
+        .context("fork replica present")?;
+    assert!(crate::fork::copying(&hub_thread));
+    assert!(!hub.state.store.lock().replica_complete(&open_tid)?);
+
+    in_flight.store(0, Ordering::SeqCst);
+    let _ = gate_tx.send(false);
+    events.lock().clear();
+
+    let wait_hub = hub.clone();
+    let wait_tid = open_tid.clone();
+    let waiter = tokio::spawn(async move {
+        crate::replica::complete_before_read_with_waits(
+            &wait_hub,
+            &wait_tid,
+            Duration::from_millis(25),
+            Duration::from_millis(25),
+        )
+        .await
+    });
+    while in_flight.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    waiter.await??;
+    let _ = gate_tx.send(true);
+    while peer.completing.lock().contains_key(&open_tid) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(
+        !events
+            .lock()
+            .iter()
+            .any(|(name, _)| name == crate::peers::TRANSCRIPT_STALE),
+        "a read of a copying fork slower than the bounded wait must not emit transcript-stale"
+    );
+    assert_eq!(
+        in_flight.load(Ordering::SeqCst),
+        1,
+        "a read of a copying fork slower than the bounded wait must fetch once"
+    );
+    assert!(!hub.state.store.lock().replica_complete(&open_tid)?);
+    drop(roots);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_background_completion_stops_retrying_after_attempt_cap() -> Result<()> {
+    struct FailingItemsSession {
+        owner: Core,
+        hub_host: String,
+        should_fail: Arc<AtomicBool>,
+        failed_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Session for FailingItemsSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            let is_items = matches!(&request, Request::ItemsSince { .. });
+            let should_fail = self.should_fail.clone();
+            let failed_calls = self.failed_calls.clone();
+            let owner = self.owner.clone();
+            let hub_host = self.hub_host.clone();
+            Box::pin(async move {
+                if is_items && should_fail.load(Ordering::SeqCst) {
+                    failed_calls.fetch_add(1, Ordering::SeqCst);
+                    bail!("owner fetch always fails");
+                }
+                crate::session::handle(&owner, Actor::Peer(hub_host), request).await
+            })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {
+                    "capabilities": [crate::link::SNAPSHOT_SINCE]
+                }
+            })
+        }
+    }
+
+    let (_hub_root, hub) = crate::session_tests::core()?;
+    let (_vm_root, vm) = crate::session_tests::core()?;
+    let tid = thread(&vm, "Always Failing")?;
+    vm.state.store.lock().event(&json!({
+        "threadId": tid,
+        "kind": "item",
+        "item": {
+            "id": "seed-1",
+            "threadId": tid,
+            "kind": "assistant",
+            "state": "complete",
+            "text": "Seed"
+        }
+    }))?;
+
+    let should_fail = Arc::new(AtomicBool::new(false));
+    let failed_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let peer = Arc::new(Peer::new(
+        vm.state.host.clone(),
+        "devbox".into(),
+        Arc::new(FailingItemsSession {
+            owner: vm.clone(),
+            hub_host: hub.state.host.clone(),
+            should_fail: should_fail.clone(),
+            failed_calls: failed_calls.clone(),
+        }),
+    ));
+    hub.state.peers.register(peer.clone())?;
+    crate::peers::sync(&hub, &peer, 0).await?;
+    {
+        let mut store = hub.state.store.lock();
+        let cu = store.replica_catch_up(&tid)?;
+        store.replica_clear_complete(&tid)?;
+        store.replica_defer(vec![(tid.clone(), cu)])?;
+    }
+
+    should_fail.store(true, Ordering::SeqCst);
+    let backoff = Duration::from_millis(10);
+    drop(crate::replica::start_completion_with_backoff(
+        &hub, &peer, &tid, false, backoff,
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while failed_calls.load(Ordering::SeqCst) < 5 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "background completion must retry up to the attempt cap"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(backoff * 20).await;
+    assert_eq!(
+        failed_calls.load(Ordering::SeqCst),
+        5,
+        "background completion must stop retrying after the attempt cap"
+    );
+    assert!(!hub.state.store.lock().replica_complete(&tid)?);
     Ok(())
 }

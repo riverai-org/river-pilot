@@ -257,6 +257,9 @@ sealed interface TranscriptEntry {
                     val card = answeredCards[questionId]
                     if (card != null && item.recordedQuestions.all { card.showsAnswer(it, item.recordedPreview) }) continue
                 }
+                // Open alerts are rendered as dedicated AlertCards at the end of the conversation,
+                // so never fold them into a phantom "Worked" row.
+                if (item.isOpenAlert) continue
                 if (item.showsInConversation) {
                     flush()
                     entries.add(Message(item))

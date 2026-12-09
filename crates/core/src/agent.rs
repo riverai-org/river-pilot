@@ -184,6 +184,16 @@ pub(crate) type HistoryHold = (oneshot::Sender<()>, oneshot::Receiver<()>);
 pub(crate) static HISTORY_HOLDS: LazyLock<Mutex<HashMap<String, HistoryHold>>> =
     LazyLock::new(Mutex::default);
 
+/// Async barriers pausing `Agent::approval` before registration or before
+/// `record_or_grant_approval` (cancellation-capable `.await` points for tests).
+#[cfg(test)]
+pub(crate) static APPROVAL_BEFORE_REGISTER_HOLDS: LazyLock<Mutex<HashMap<String, HistoryHold>>> =
+    LazyLock::new(Mutex::default);
+
+#[cfg(test)]
+pub(crate) static APPROVAL_BEFORE_RECORD_HOLDS: LazyLock<Mutex<HashMap<String, HistoryHold>>> =
+    LazyLock::new(Mutex::default);
+
 /// How many times a stop (`Agent::stop`) polled, every 10 ms, for an input
 /// handed to a thread's session to begin its turn, by thread: a test reads
 /// it to check a stop did not wait for a session reading its history back.
@@ -211,6 +221,105 @@ pub(crate) static DELAYED_STOP_HOLDS: LazyLock<Mutex<HashMap<String, DelayedStop
 pub(crate) static RELEASE_AFTER_FOR: LazyLock<Mutex<HashMap<String, Duration>>> =
     LazyLock::new(Mutex::default);
 
+/// Numbers each approval registration so a superseded waiter never overwrites a
+/// replacement's map entry or persisted approval item.
+static APPROVAL_GENS: AtomicU64 = AtomicU64::new(1);
+
+/// Per-thread, per-epoch lifetime across overlapping in-turn (`SESSION`)
+/// `Agent::approval` waiters that hold `Status::Waiting` and restore
+/// `Status::Running` when the last waiter exits.
+#[derive(Default)]
+struct ApprovalLifetime {
+    /// Registered in-turn waiters in this epoch whose exit/cleanup has not completed.
+    waiters: usize,
+    /// True once at least one in-turn waiter in this epoch committed `Status::Waiting`.
+    persisted: bool,
+}
+
+struct ApprovalRelease {
+    /// Whether this waiter still owns the persisted DB item for its item ID.
+    is_persisted_owner: bool,
+    /// Whether this waiter was the last active waiter of a persisted in-turn
+    /// lifetime in its epoch and must restore `Status::Running`.
+    restore_running: bool,
+}
+
+/// Process-local pending approvals and per-epoch in-turn wait lifetimes.
+/// Lock order: `store -> handles -> approvals -> (kills | stop_epochs)`.
+/// Never acquire `store` or `handles` while holding `approvals`.
+#[derive(Default)]
+struct ApprovalState {
+    pending: HashMap<String, PendingApproval>,
+    lifetimes: HashMap<(String, Epochs), ApprovalLifetime>,
+    /// Generation that most recently persisted the approval DB item for
+    /// `(thread_id, item_id)`. Updated only when a pending item commits to
+    /// SQLite so an unrecorded same-ID waiter can never orphan a persisted item.
+    persisted_gen: HashMap<(String, String), u64>,
+}
+
+impl ApprovalState {
+    fn insert_pending(
+        &mut self,
+        thread_id: &str,
+        item_id: &str,
+        epochs: Epochs,
+        answer: oneshot::Sender<bool>,
+        reason: Option<ApprovalRule>,
+        in_turn: bool,
+    ) -> u64 {
+        let generation = APPROVAL_GENS.fetch_add(1, Ordering::Relaxed);
+        self.pending.insert(
+            item_id.to_owned(),
+            PendingApproval {
+                answer,
+                thread: thread_id.to_owned(),
+                reason,
+                claim: None,
+                generation,
+                external: !in_turn,
+            },
+        );
+        if in_turn {
+            self.lifetimes
+                .entry((thread_id.to_owned(), epochs))
+                .or_default()
+                .waiters += 1;
+        }
+        generation
+    }
+
+    fn release_waiter(&mut self, wait: &ApprovalWait, recorded_item: bool) -> ApprovalRelease {
+        if self
+            .pending
+            .get(&wait.item_id)
+            .is_some_and(|pending| pending.generation == wait.generation && pending.claim.is_none())
+        {
+            self.pending.remove(&wait.item_id);
+        }
+        let gen_key = (wait.thread_id.clone(), wait.item_id.clone());
+        let is_persisted_owner =
+            recorded_item && self.persisted_gen.get(&gen_key).copied() == Some(wait.generation);
+        if is_persisted_owner {
+            self.persisted_gen.remove(&gen_key);
+        }
+        let mut restore_running = false;
+        if wait.turn_epoch.is_some() {
+            let key = (wait.thread_id.clone(), wait.initial_epochs);
+            if let Some(lifetime) = self.lifetimes.get_mut(&key) {
+                lifetime.waiters = lifetime.waiters.saturating_sub(1);
+                if lifetime.waiters == 0 {
+                    restore_running = lifetime.persisted;
+                    self.lifetimes.remove(&key);
+                }
+            }
+        }
+        ApprovalRelease {
+            is_persisted_owner,
+            restore_running,
+        }
+    }
+}
+
 /// An approval the user has not answered.
 struct PendingApproval {
     answer: oneshot::Sender<bool>,
@@ -221,6 +330,8 @@ struct PendingApproval {
     /// own claim: only that call answers it. It still counts as waiting on
     /// the user.
     claim: Option<u64>,
+    generation: u64,
+    external: bool,
 }
 
 /// Numbers each claim `Agent::approve_for_thread` makes, so it settles only
@@ -310,7 +421,7 @@ pub struct Agent {
     /// Fences the processes host tools start (`workflow::ToolOwner`), as
     /// each executor fences its own.
     host_spawns: Arc<river_pilot_harness::ops::SpawnFence>,
-    approvals: Mutex<HashMap<String, PendingApproval>>,
+    approvals: Mutex<ApprovalState>,
     deliveries: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     stops: Mutex<HashMap<String, oneshot::Sender<()>>>,
     /// Counts kills per thread. A delivery started before a kill must not
@@ -371,7 +482,7 @@ pub struct Agent {
 /// A thread's Stop and Kill counts, read together before a delivery reserves
 /// the delivery lock or is scheduled, so a Stop or Kill after that point
 /// applies to it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Epochs {
     pub stops: u64,
     pub kills: u64,
@@ -455,7 +566,7 @@ impl Agent {
             executors: Mutex::new(HashMap::new()),
             tool_threads: Mutex::new(HashSet::new()),
             host_spawns: Arc::default(),
-            approvals: Mutex::new(HashMap::new()),
+            approvals: Mutex::new(ApprovalState::default()),
             deliveries: Mutex::new(HashMap::new()),
             stops: Mutex::new(HashMap::new()),
             kills: Mutex::new(HashMap::new()),
@@ -787,6 +898,9 @@ impl Agent {
         #[cfg(test)]
         gate_hook::run(id, "dismiss-settle");
         let written = self.unless_turn_live(store, delivery, id, LiveSession::Busy, |store| {
+            if self.awaits_turn_approval(id) || self.holds_turn_approval(id) {
+                return Ok(None);
+            }
             record_locked(
                 core,
                 store,
@@ -1280,13 +1394,15 @@ impl Agent {
         };
         config.validate_context_window(&model, thread.context_window)?;
         let window = config.window(&model, thread.context_window.unwrap_or(thread.window));
-        let client: Arc<dyn ResponsesClient> = Arc::new(
-            crate::providers::RoutedClient::new(core.clone())
-                .with_window(window)
-                .with_thread(thread.id.clone()),
-        );
         let published = thread.published.is_some();
         let memory_agent = crate::memory_agent::is_agent(thread);
+        let mut routed_client = crate::providers::RoutedClient::new(core.clone())
+            .with_window(window)
+            .with_thread(thread.id.clone());
+        if !memory_agent {
+            routed_client = routed_client.with_thread_overflow();
+        }
+        let client: Arc<dyn ResponsesClient> = Arc::new(routed_client);
         let session_profile = stored.session_profile;
         let restricted = published
             || session_profile
@@ -1911,24 +2027,26 @@ impl Agent {
     }
 
     pub fn approve(&self, id: &str, allow: bool) -> Result<()> {
-        let mut approvals = self.approvals.lock();
-        if approvals
-            .get(id)
-            .is_some_and(|pending| pending.claim.is_some())
-        {
-            bail!("This request is being allowed for its thread");
-        }
-        let pending = approvals
-            .remove(id)
-            .context("This request is no longer pending")?;
-        let _ = pending.answer.send(allow);
-        Ok(())
+        let pending = take_pending(&mut self.approvals.lock().pending, None, id)?;
+        pending
+            .answer
+            .send(allow)
+            .map_err(|_| anyhow::anyhow!("This request is no longer pending"))
+    }
+
+    /// Answers pending approval `id` only if it belongs to `thread_id`.
+    pub fn approve_in(&self, thread_id: &str, id: &str, allow: bool) -> Result<()> {
+        let pending = take_pending(&mut self.approvals.lock().pending, Some(thread_id), id)?;
+        pending
+            .answer
+            .send(allow)
+            .map_err(|_| anyhow::anyhow!("This request is no longer pending"))
     }
 
     /// The rule the user may allow for all of `thread_id` by answering its
     /// pending approval `id`.
     pub fn grantable(&self, thread_id: &str, id: &str) -> Result<ApprovalRule> {
-        grantable(&self.approvals.lock(), thread_id, id)
+        grantable(&self.approvals.lock().pending, thread_id, id)
     }
 
     /// Allows `thread_id`'s pending approval `id`, and saves the rule behind
@@ -1962,8 +2080,8 @@ impl Agent {
         let rule = {
             let mut approvals = self.approvals.lock();
             // A request that already ended is refused here, before anything is stored.
-            let rule = grantable(&approvals, thread_id, id)?;
-            if let Some(pending) = approvals.get_mut(id) {
+            let rule = grantable(&approvals.pending, thread_id, id)?;
+            if let Some(pending) = approvals.pending.get_mut(id) {
                 pending.claim = Some(claim);
             }
             rule
@@ -1978,17 +2096,18 @@ impl Agent {
             let mut approvals = self.approvals.lock();
             // Only the approval this call claimed, never another under its id.
             let waiting = approvals
+                .pending
                 .get(id)
                 .filter(|pending| pending.claim == Some(claim))
                 .map(|pending| !pending.answer.is_closed());
             match waiting {
-                Some(true) if !held => {
-                    if let Some(pending) = approvals.get_mut(id) {
+                Some(true) if !held && !self.shutting_down() => {
+                    if let Some(pending) = approvals.pending.get_mut(id) {
                         pending.claim = None;
                     }
                 }
                 Some(waiting) => {
-                    if let Some(pending) = approvals.remove(id) {
+                    if let Some(pending) = approvals.pending.remove(id) {
                         let _ = pending.answer.send(waiting && held);
                     }
                 }
@@ -2006,8 +2125,35 @@ impl Agent {
     pub(crate) fn awaits_approval(&self, thread_id: &str) -> bool {
         self.approvals
             .lock()
+            .pending
             .values()
             .any(|pending| pending.thread == thread_id && !pending.answer.is_closed())
+    }
+
+    /// Whether `thread_id` waits on an in-turn (`SESSION`) approval.
+    fn awaits_turn_approval(&self, thread_id: &str) -> bool {
+        self.approvals.lock().pending.values().any(|pending| {
+            pending.thread == thread_id && !pending.external && !pending.answer.is_closed()
+        })
+    }
+
+    /// Whether an in-turn approval lifetime in the current Stop/Kill epoch
+    /// still owns `thread_id`'s `Status::Waiting` state (including after sender
+    /// removal while DB cleanup is in flight).
+    fn holds_turn_approval(&self, thread_id: &str) -> bool {
+        let epochs = self.epochs(thread_id);
+        self.approvals
+            .lock()
+            .lifetimes
+            .get(&(thread_id.to_owned(), epochs))
+            .is_some_and(|lifetime| lifetime.persisted)
+    }
+
+    /// Whether `thread_id` has any live registered outside-turn approval waiter.
+    fn has_external_approval(&self, thread_id: &str) -> bool {
+        self.approvals.lock().pending.values().any(|pending| {
+            pending.thread == thread_id && pending.external && !pending.answer.is_closed()
+        })
     }
 
     /// Allows what `thread_id` already waits on under `rule`, once the
@@ -2016,6 +2162,7 @@ impl Agent {
     pub fn allow_pending(&self, thread_id: &str, rule: ApprovalRule) {
         let mut approvals = self.approvals.lock();
         let ids: Vec<String> = approvals
+            .pending
             .iter()
             .filter(|(_, pending)| {
                 pending.thread == thread_id
@@ -2025,7 +2172,7 @@ impl Agent {
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            if let Some(pending) = approvals.remove(&id) {
+            if let Some(pending) = approvals.pending.remove(&id) {
                 let _ = pending.answer.send(true);
             }
         }
@@ -2048,9 +2195,139 @@ impl Agent {
             .await
     }
 
-    /// Shows `text` as a pending approval in `thread_id`, holds the thread
-    /// Waiting, and resolves once the user allows or declines it from the
-    /// Mac or the phone. Stop, Kill, and a restart decline it.
+    /// Declines every live approval sender on `thread_id` (both in-turn and
+    /// outside-turn) and disarms in-turn status restoration when a non-busy
+    /// status commits and sweeps pending approval items in SQLite.
+    fn cancel_all_approvals_on_thread(&self, thread_id: &str) {
+        let mut approvals = self.approvals.lock();
+        let ids: Vec<String> = approvals
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.thread == thread_id && pending.claim.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(pending) = approvals.pending.remove(&id) {
+                let _ = pending.answer.send(false);
+            }
+        }
+        for ((tid, _), lifetime) in &mut approvals.lifetimes {
+            if tid == thread_id {
+                lifetime.persisted = false;
+            }
+        }
+    }
+
+    /// Cancels all live outside-turn approval waiters on `thread_id` (e.g.
+    /// when a real agent turn starts on an `Idle` thread).
+    fn cancel_external_approvals(&self, thread_id: &str) {
+        let mut approvals = self.approvals.lock();
+        let ids: Vec<String> = approvals
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                pending.thread == thread_id && pending.external && pending.claim.is_none()
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(pending) = approvals.pending.remove(&id) {
+                let _ = pending.answer.send(false);
+            }
+        }
+    }
+
+    /// Cancels all live outside-turn approval senders across every thread
+    /// during shutdown without acquiring `store.lock()`.
+    fn cancel_all_external_approvals(&self) {
+        let mut approvals = self.approvals.lock();
+        let ids: Vec<String> = approvals
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.external && pending.claim.is_none())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(pending) = approvals.pending.remove(&id) {
+                let _ = pending.answer.send(false);
+            }
+        }
+    }
+
+    /// Cleanly resolves any persisted outside-turn pending approval items on
+    /// owned non-busy threads to `"Declined"` before daemon exit. Call outside
+    /// `store.lock()` after [`Self::shutdown`].
+    pub fn settle_external_approvals(&self, core: &Core) -> Result<()> {
+        let mut store = core.state.store.lock();
+        // Cancel under `store.lock()` (strict `store -> approvals` order) so any
+        // concurrent `approve_for_thread` claim that held `store.lock()` has
+        // finished before we sweep DB cards and no external sender can strand.
+        self.cancel_all_external_approvals();
+        let pending_threads: Vec<String> = {
+            let mut stmt = store.conn.prepare(
+                "SELECT DISTINCT thread_id FROM items INDEXED BY items_pending_approvals WHERE json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending'",
+            )?;
+            stmt.query_map([], |row| row.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for thread_id in pending_threads {
+            let thread = match store.thread(&thread_id) {
+                Ok(thread) => thread,
+                Err(error) if error.is::<crate::store::Deleted>() => continue,
+                Err(error) => return Err(error),
+            };
+            if !store.owns(&thread) || thread.deleted || thread.status.busy() {
+                continue;
+            }
+            store.atomically("shutdown_external_approval", |store| {
+                store.conn.execute(
+                    "UPDATE items INDEXED BY items_pending_approvals SET body=json_set(body,'$.state','resolved','$.text','Declined','$.doneAt',coalesce(json_extract(body,'$.doneAt'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))) WHERE thread_id=?1 AND json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending'",
+                    [&thread_id],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Atomically fences against shutdown, Stop/Kill epochs, and session kill
+    /// fence while holding `self.approvals.lock()` so a stale waiter can never
+    /// replace or cancel a newer epoch's pending approval.
+    fn try_register_approval(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+        initial_epochs: Epochs,
+        answer: oneshot::Sender<bool>,
+        reason: Option<ApprovalRule>,
+        turn_epoch: Option<u64>,
+    ) -> Option<u64> {
+        let mut approvals = self.approvals.lock();
+        if self.shutting_down()
+            || self.epochs(thread_id) != initial_epochs
+            || session_fenced(self, thread_id, turn_epoch)
+        {
+            return None;
+        }
+        Some(approvals.insert_pending(
+            thread_id,
+            item_id,
+            initial_epochs,
+            answer,
+            reason,
+            turn_epoch.is_some(),
+        ))
+    }
+
+    /// Shows `text` as a pending approval in `thread_id` and resolves once the
+    /// user allows or declines it from the Mac or the phone.
+    ///
+    /// Callers executing inside `thread_id`'s harness `SESSION` hold the
+    /// running turn `Status::Waiting` and restore `Status::Running` on exit.
+    /// All outside-turn callers require an `Idle` thread and keep
+    /// `Status::Idle` on disk (matching pending questions) so crashes and
+    /// rollbacks never misclassify them as interrupted turns. Stop, Kill, turn
+    /// takeover, client cancellation, clean shutdown, and restart decline them.
     pub async fn approval(
         &self,
         core: &Core,
@@ -2059,130 +2336,275 @@ impl Agent {
         text: String,
         reason: Option<ApprovalRule>,
     ) -> bool {
-        let id = format!("{thread_id}:{id}");
-        let (answer, receive) = oneshot::channel();
-        self.approvals.lock().insert(
-            id.clone(),
-            PendingApproval {
-                answer,
-                thread: thread_id.to_owned(),
-                reason,
-                claim: None,
-            },
-        );
-        // A grant for the thread saved after the caller's check, and the sweep of
-        // pending approvals that follows it, may both have run before this one was
-        // registered. Checked again now, a grant is never missed: one saved later
-        // than this finds the approval registered and answers it.
-        if granted(core, thread_id, reason) {
-            self.approvals.lock().remove(&id);
-            return true;
+        if thread_id.is_empty() {
+            return false;
         }
-        emit(
-            core,
+        let item_id = format!("{thread_id}:{id}");
+        let initial_epochs = self.epochs(thread_id);
+        let external_workflow = EXTERNAL_WORKFLOW.try_with(|v| *v).unwrap_or(false);
+        let turn_epoch = (!external_workflow)
+            .then(|| {
+                SESSION
+                    .try_with(|(session_thread, epoch)| {
+                        (session_thread == thread_id).then_some(*epoch)
+                    })
+                    .ok()
+                    .flatten()
+            })
+            .flatten();
+        #[cfg(test)]
+        {
+            let hold = APPROVAL_BEFORE_REGISTER_HOLDS.lock().remove(thread_id);
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
+        let (answer, receive) = oneshot::channel();
+        let Some(generation) = self.try_register_approval(
             thread_id,
-            RuntimeEvent::Item {
-                item: Item {
-                    id: id.clone(),
-                    thread_id: thread_id.to_owned(),
-                    kind: ItemKind::Approval,
-                    text,
-                    state: ItemState::Pending,
-                    request: Some(Request {
-                        id: id.clone(),
-                        question: false,
-                        blocking: None,
-                        questions: Vec::new(),
-                        skip_reason: None,
-                        dismissed: false,
-                        reason,
-                    }),
-                    tool: None,
-                    at: None,
-                    done_at: None,
-                    attachments: Vec::new(),
-                    answer_to: None,
-                    message: None,
-                    from: None,
-                    interrupted_at: None,
-                    display: Default::default(),
-                    notification: false,
-                    answers: None,
-                    needs: Vec::new(),
-                    reply: false,
-                    scheduled: false,
-                    to: None,
-                    peer: None,
-                }
-                .into(),
-            },
-        );
-        emit(
-            core,
-            thread_id,
-            RuntimeEvent::Status {
-                status: Status::Waiting,
-                turn: false,
-                failed_on: None,
-            },
-        );
-        let allow = receive.await.unwrap_or(false);
-        emit(
-            core,
-            thread_id,
-            RuntimeEvent::Item {
-                item: Item {
-                    id,
-                    thread_id: thread_id.to_owned(),
-                    kind: ItemKind::Approval,
-                    text: if allow { "Approved" } else { "Declined" }.to_owned(),
-                    state: ItemState::Resolved,
-                    request: None,
-                    tool: None,
-                    at: None,
-                    done_at: None,
-                    attachments: Vec::new(),
-                    answer_to: None,
-                    message: None,
-                    from: None,
-                    interrupted_at: None,
-                    display: Default::default(),
-                    notification: false,
-                    answers: None,
-                    needs: Vec::new(),
-                    reply: false,
-                    scheduled: false,
-                    to: None,
-                    peer: None,
-                }
-                .into(),
-            },
-        );
-        emit_when(
-            core,
-            thread_id,
-            |status| status == Status::Waiting,
-            RuntimeEvent::Status {
-                status: Status::Running,
-                turn: false,
-                failed_on: None,
-            },
-        );
+            &item_id,
+            initial_epochs,
+            answer,
+            reason,
+            turn_epoch,
+        ) else {
+            return false;
+        };
+        let mut guard = ApprovalGuard {
+            wait: Some(ApprovalWait {
+                core: core.clone(),
+                thread_id: thread_id.to_owned(),
+                item_id,
+                generation,
+                initial_epochs,
+                turn_epoch,
+            }),
+            recorded: false,
+        };
+        #[cfg(test)]
+        {
+            let hold = APPROVAL_BEFORE_RECORD_HOLDS.lock().remove(thread_id);
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
+        #[cfg(test)]
+        gate_hook::run(thread_id, "approval-before-record");
+        // Check grants and persist under one store lock hold AFTER registering
+        // in `self.approvals`, so a grant saved after registration finds this
+        // waiter while an earlier grant or Stop/Kill is never missed.
+        let start = {
+            let wait = guard.wait.as_ref().expect("approval guard is armed");
+            self.record_or_grant_approval(wait, text, reason)
+        };
+        let allow = match start {
+            ApprovalStart::Recorded => {
+                guard.recorded = true;
+                receive.await.unwrap_or(false)
+            }
+            ApprovalStart::Granted => true,
+            ApprovalStart::AlreadyAnswered => receive.await.unwrap_or(false),
+            ApprovalStart::Unavailable => false,
+        };
+        let recorded = guard.recorded;
+        if let Some(wait) = guard.take_for_finish() {
+            finish_approval(wait, allow, recorded);
+        }
         allow
+    }
+
+    /// Validates epochs, thread eligibility, and standing grants, then
+    /// atomically persists the pending approval item (plus `Status::Waiting`
+    /// for in-turn `SESSION` waits; outside-turn waits remain `Status::Idle`).
+    fn record_or_grant_approval(
+        &self,
+        wait: &ApprovalWait,
+        text: String,
+        reason: Option<ApprovalRule>,
+    ) -> ApprovalStart {
+        let core = &wait.core;
+        let thread_id = &wait.thread_id;
+        let mut item_prepared = Prepared::new(
+            thread_id,
+            RuntimeEvent::Item {
+                item: approval_item(
+                    thread_id,
+                    wait.item_id.clone(),
+                    text,
+                    ItemState::Pending,
+                    reason,
+                )
+                .into(),
+            },
+        );
+        let mut status_prepared = wait.turn_epoch.is_some().then(|| {
+            Prepared::new(
+                thread_id,
+                RuntimeEvent::Status {
+                    status: Status::Waiting,
+                    turn: false,
+                    failed_on: None,
+                },
+            )
+        });
+        enum TxOutcome {
+            Recorded(Box<Recorded>),
+            Granted,
+            AlreadyAnswered,
+            Unavailable,
+        }
+        let result = (|| -> Result<TxOutcome> {
+            let mut store = core.state.store.lock();
+            if self.shutting_down()
+                || self.epochs(thread_id) != wait.initial_epochs
+                || session_fenced(self, thread_id, wait.turn_epoch)
+            {
+                return Ok(TxOutcome::Unavailable);
+            }
+            let before = match store.thread(thread_id) {
+                Ok(thread) => thread,
+                Err(_) => return Ok(TxOutcome::Unavailable),
+            };
+            if !store.owns(&before) || store.writable(thread_id).is_err() {
+                return Ok(TxOutcome::Unavailable);
+            }
+            if wait.turn_epoch.is_some() {
+                if !before.status.busy() {
+                    return Ok(TxOutcome::Unavailable);
+                }
+            } else if before.status != Status::Idle || before.active_turn || self.is_busy(thread_id)
+            {
+                return Ok(TxOutcome::Unavailable);
+            }
+            if reason
+                .filter(|rule| rule.grantable())
+                .is_some_and(|rule| before.allowed.contains(&rule))
+            {
+                return Ok(TxOutcome::Granted);
+            }
+            {
+                let approvals = self.approvals.lock();
+                let live = approvals
+                    .pending
+                    .get(&wait.item_id)
+                    .is_some_and(|pending| pending.generation == wait.generation);
+                if !live {
+                    return Ok(TxOutcome::AlreadyAnswered);
+                }
+            }
+            stamp_item_event(&store, thread_id, &mut item_prepared)?;
+            let unsettled = if status_prepared.is_some() {
+                store.unsettled(thread_id)?
+            } else {
+                Vec::new()
+            };
+            let tx_status = store.atomically("record_approval", |store| {
+                let status_tx = if let Some(status_prepared) = status_prepared.as_mut() {
+                    let (completion, retire) = store
+                        .write_event(&status_prepared.value)
+                        .context("Persisting approval status")?;
+                    store
+                        .write_event(&item_prepared.value)
+                        .context("Persisting approval item")?;
+                    let digests = watch_recorded(
+                        store,
+                        thread_id,
+                        before.status,
+                        &mut status_prepared.event,
+                    )?;
+                    Some(StatusTx {
+                        completion,
+                        retire,
+                        digests: Some(digests),
+                    })
+                } else {
+                    store
+                        .write_event(&item_prepared.value)
+                        .context("Persisting approval item")?;
+                    None
+                };
+                Ok(status_tx)
+            })?;
+            {
+                let mut approvals = self.approvals.lock();
+                approvals
+                    .persisted_gen
+                    .insert((thread_id.clone(), wait.item_id.clone()), wait.generation);
+                if wait.turn_epoch.is_some() {
+                    approvals
+                        .lifetimes
+                        .entry((thread_id.clone(), wait.initial_epochs))
+                        .or_default()
+                        .persisted = true;
+                }
+            }
+            store.set_item_seq(&mut item_prepared.value["item"])?;
+            let _ = core.emit("river-pilot-event", &item_prepared.value);
+            let recorded =
+                if let (Some(mut status_prepared), Some(tx)) = (status_prepared, tx_status) {
+                    let recorded = finalize_status_recorded(
+                        core,
+                        &mut store,
+                        thread_id,
+                        &before,
+                        &unsettled,
+                        &mut status_prepared,
+                        tx,
+                    )?;
+                    let _ = core.emit("river-pilot-event", &status_prepared.value);
+                    recorded
+                } else {
+                    Recorded {
+                        event: item_prepared.event,
+                        digests: Vec::new(),
+                        unread_thread: None,
+                        completion: None,
+                        display_failed: None,
+                    }
+                };
+            Ok(TxOutcome::Recorded(Box::new(recorded)))
+        })();
+        match result {
+            Ok(TxOutcome::Recorded(recorded)) => {
+                publish_recorded(core, thread_id, *recorded);
+                if wait.turn_epoch.is_none() {
+                    crate::notify::input_needed(core, thread_id, Some(&wait.item_id));
+                }
+                ApprovalStart::Recorded
+            }
+            Ok(TxOutcome::Granted) => ApprovalStart::Granted,
+            Ok(TxOutcome::AlreadyAnswered) => ApprovalStart::AlreadyAnswered,
+            Ok(TxOutcome::Unavailable) => ApprovalStart::Unavailable,
+            Err(error) if error.is::<crate::store::Deleted>() => {
+                debug!(%thread_id, "dropping approval for a deleted thread");
+                ApprovalStart::Unavailable
+            }
+            Err(error) => {
+                crate::errors::internal(
+                    core,
+                    Some(thread_id),
+                    "Recording agent activity failed",
+                    &error,
+                );
+                ApprovalStart::Unavailable
+            }
+        }
     }
 
     /// Answers every approval of `thread_id` but one being allowed for the
     /// thread, which its claim answers as if it came first.
     fn resolve_all(&self, thread_id: &str, allow: bool) {
-        let prefix = format!("{thread_id}:");
         let mut approvals = self.approvals.lock();
         let ids: Vec<String> = approvals
+            .pending
             .iter()
-            .filter(|(id, pending)| id.starts_with(&prefix) && pending.claim.is_none())
+            .filter(|(_, pending)| pending.thread == thread_id && pending.claim.is_none())
             .map(|(id, _)| id.clone())
             .collect();
         for id in ids {
-            if let Some(pending) = approvals.remove(&id) {
+            if let Some(pending) = approvals.pending.remove(&id) {
                 let _ = pending.answer.send(allow);
             }
         }
@@ -2207,6 +2629,7 @@ impl Agent {
             handle.kill();
         }
         drop(handles);
+        self.cancel_all_external_approvals();
         // A delivery a drain holds gives up, leaving its message queued.
         self.drains_ended.notify_waiters();
         let executors: Vec<_> = self.executors.lock().values().flatten().cloned().collect();
@@ -2825,6 +3248,7 @@ impl Host for RiverPilotHost {
     }
 }
 
+#[derive(Default)]
 struct Live {
     window: u64,
     trigger: u64,
@@ -3603,6 +4027,11 @@ fn end_streaming_calls(core: &Core, thread_id: &str, live: &mut Live) {
 /// owns the thread, whatever the loop left unfinished is settled here, so no
 /// busy status, running tool card, or `sending` queued message outlives the
 /// session that owned it.
+#[cfg(test)]
+pub(crate) async fn finish_idle_session_for_test(core: &Core, thread_id: &str, epoch: u64) {
+    finish_session(core, thread_id, 0, epoch, &mut Live::default()).await;
+}
+
 /// Cleans up after session `session` ends, outside its `SESSION` scope:
 /// what it writes only settles the session's own leftovers. Its
 /// `Disconnected` is fenced by the session's kill epoch `epoch`.
@@ -3720,6 +4149,12 @@ async fn finish_session(core: &Core, thread_id: &str, session: u64, epoch: u64, 
             state
                 .agent
                 .unless_turn_live(store, &_delivery, thread_id, LiveSession::Any, |store| {
+                    if state.agent.kill_epoch(thread_id) != epoch {
+                        return Ok(None);
+                    }
+                    if store.thread(thread_id)?.status.busy() {
+                        state.agent.resolve_all(thread_id, false);
+                    }
                     record_locked(
                         core,
                         store,
@@ -4625,6 +5060,22 @@ tokio::task_local! {
     /// The thread and kill epoch of the session whose work is running:
     /// its event forwarder and its host's tool calls and approvals.
     static SESSION: (String, u64);
+    /// True while running a local user `Request::Workflow` extension tool
+    /// outside an agent turn (`session::handle_in_with_session_policy`).
+    static EXTERNAL_WORKFLOW: bool;
+}
+
+pub(crate) async fn with_external_workflow<F: std::future::Future>(f: F) -> F::Output {
+    EXTERNAL_WORKFLOW.scope(true, f).await
+}
+
+#[cfg(test)]
+pub(crate) async fn with_session_for_test<F: std::future::Future>(
+    thread_id: &str,
+    epoch: u64,
+    f: F,
+) -> F::Output {
+    SESSION.scope((thread_id.to_owned(), epoch), f).await
 }
 
 /// Records and publishes `event`; false when it was dropped. When `fenced`,
@@ -4725,21 +5176,25 @@ fn record_locked(
         debug!(thread_id, "discarding HEAD observation for deleted thread");
         return Ok(None);
     }
-    if let RuntimeEvent::Status { status, .. } = &mut event
-        && *status == Status::Running
-        && state.agent.awaits_approval(thread_id)
-    {
-        *status = Status::Waiting;
-        value["status"] = json!(Status::Waiting);
-    }
-    if let RuntimeEvent::Item { item } | RuntimeEvent::Notification { item, .. } = &event {
-        let now = store.now().unwrap_or_default();
-        value["item"]["at"] = json!(item.at.clone().unwrap_or_else(|| now.clone()));
-        if matches!(item.state, ItemState::Complete | ItemState::Resolved) {
-            value["item"]["doneAt"] = json!(item.done_at.clone().unwrap_or(now));
+    let mut cancel_all_approvals = false;
+    let mut cancel_external = false;
+    if let RuntimeEvent::Status { status, turn, .. } = &mut event {
+        if !status.busy() {
+            cancel_all_approvals = true;
+        } else if *turn {
+            cancel_external = state.agent.has_external_approval(thread_id);
         }
-        value["item"]["rev"] = json!(next_rev(store.item_rev(thread_id, &item.id)?));
+        if *status == Status::Running && state.agent.awaits_turn_approval(thread_id) {
+            *status = Status::Waiting;
+            value["status"] = json!(Status::Waiting);
+        }
     }
+    let mut prepared = Prepared { event, value };
+    stamp_item_event(store, thread_id, &mut prepared)?;
+    let Prepared {
+        mut event,
+        mut value,
+    } = prepared;
     // Fast path for steady-state streaming updates to an already-running item:
     // avoids redundant full-row `Thread` deserializations and extra queries on
     // every 33ms tick across 100+ active threads.
@@ -4773,56 +5228,64 @@ fn record_locked(
         store.address_answer(thread_id, &mut value)?;
     }
     let before = store.thread(thread_id)?;
+    let sweep_takeover_approvals = matches!(
+        &event,
+        RuntimeEvent::Status {
+            status,
+            turn: true,
+            ..
+        } if status.busy()
+    ) && !before.status.busy()
+        && !before.active_turn;
     let check_unread = matches!(&event, RuntimeEvent::Notification { .. });
     let unsettled = if value.get("status").is_some() {
         store.unsettled(thread_id)?
     } else {
         Vec::new()
     };
-    let (completion, retire, digests) = store.atomically("record_event", |store| {
+    let tx = store.atomically("record_event", |store| {
         let (completion, retire) = store
             .write_event(&value)
             .context("Persisting runtime event")?;
-        if retire.is_some() {
-            return Ok((completion, retire, None));
+        if sweep_takeover_approvals {
+            store.conn.execute(
+                "UPDATE items INDEXED BY items_pending_approvals SET body=json_set(body,'$.state','resolved','$.text','Declined','$.doneAt',coalesce(json_extract(body,'$.doneAt'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))) WHERE thread_id=?1 AND json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending'",
+                [thread_id],
+            )?;
         }
-        let digests = watch_recorded(store, thread_id, before.status, &mut event)?;
-        Ok((completion, None, Some(digests)))
+        let digests = if retire.is_some() {
+            None
+        } else {
+            Some(watch_recorded(store, thread_id, before.status, &mut event)?)
+        };
+        Ok(StatusTx {
+            completion,
+            retire,
+            digests,
+        })
     })?;
-    if let Some(actor) = retire {
-        store.retire_after_event(thread_id, actor)?;
+    if cancel_all_approvals {
+        state.agent.cancel_all_approvals_on_thread(thread_id);
+    } else if cancel_external {
+        state.agent.cancel_external_approvals(thread_id);
     }
-    let mut digests = match digests {
-        Some(digests) => digests,
-        None => watch_recorded(store, thread_id, before.status, &mut event)?,
-    };
-    let after = store.thread(thread_id)?;
-    if let RuntimeEvent::Status { status, .. } = &event {
-        value["status"] = json!(*status);
-    }
-    let settled = store.settled_by(thread_id, &unsettled)?;
-    if value.get("status").is_some() && value["items"].is_null() {
-        value["items"] = json!(settled);
-    }
-    let retired = before.placement != crate::model::Placement::Retired
-        && after.placement == crate::model::Placement::Retired;
-    if retired {
-        digests.extend(store.watch_retired(thread_id)?);
-        sweep_tmpdirs(core);
-        crate::simulator::lifecycle::threads_retired(core);
-    }
-    if let Some(reply) = &completion {
-        value["completionReplyId"] = json!(reply.id);
-    }
+    let mut prepared = Prepared { event, value };
+    let mut recorded = finalize_status_recorded(
+        core,
+        store,
+        thread_id,
+        &before,
+        &unsettled,
+        &mut prepared,
+        tx,
+    )?;
+    let Prepared { event, mut value } = prepared;
     if let RuntimeEvent::Reply {
         item_id: Some(item_id),
         ..
     } = &event
     {
         value["marked"] = json!(store.item_is_reply(thread_id, item_id)?);
-    }
-    if matches!(event, RuntimeEvent::Status { .. }) {
-        value["outstandingRequests"] = json!(store.outstanding_requests()?);
     }
     if matches!(event, RuntimeEvent::Compaction { .. }) {
         value["compactions"] = json!(store.compaction_count(thread_id)?);
@@ -4841,12 +5304,10 @@ fn record_locked(
             None
         })
     })();
-    let mut display_failed = None;
-    let unread_thread = match delivery {
-        Ok(thread) => thread,
+    match delivery {
+        Ok(thread) => recorded.unread_thread = thread,
         Err(error) if matches!(event, RuntimeEvent::Notification { .. }) => {
-            display_failed = Some(error);
-            None
+            recorded.display_failed = Some(error);
         }
         Err(error) => return Err(error),
     };
@@ -4866,13 +5327,8 @@ fn record_locked(
     ) {
         let _ = core.emit("river-pilot-event", &value);
     }
-    Ok(Some(Recorded {
-        event,
-        digests,
-        unread_thread,
-        completion,
-        display_failed,
-    }))
+    recorded.event = event;
+    Ok(Some(recorded))
 }
 
 /// Sets a status `event` to the status `store` recorded, then stores the
@@ -4989,6 +5445,384 @@ pub fn test_mode() -> bool {
 /// notifications, no clipboard. Callers that would, log an error and skip.
 pub fn hands_off() -> bool {
     test_mode() || std::env::var_os("RIVER_PILOT_BACKGROUND").is_some_and(|value| value == "1")
+}
+
+struct StatusTx {
+    completion: Option<Item>,
+    retire: Option<crate::journal::JournalActor>,
+    digests: Option<Vec<(String, crate::delegation::PeerEvent)>>,
+}
+
+fn stamp_item_event(
+    store: &crate::store::Store,
+    thread_id: &str,
+    prepared: &mut Prepared,
+) -> Result<()> {
+    if let RuntimeEvent::Item { item } | RuntimeEvent::Notification { item, .. } = &prepared.event {
+        let now = store.now().unwrap_or_default();
+        prepared.value["item"]["at"] = json!(item.at.clone().unwrap_or_else(|| now.clone()));
+        if matches!(item.state, ItemState::Complete | ItemState::Resolved) {
+            prepared.value["item"]["doneAt"] = json!(item.done_at.clone().unwrap_or(now));
+        }
+        prepared.value["item"]["rev"] = json!(next_rev(store.item_rev(thread_id, &item.id)?));
+    }
+    Ok(())
+}
+
+fn finalize_status_recorded(
+    core: &Core,
+    store: &mut crate::store::Store,
+    thread_id: &str,
+    before: &Thread,
+    unsettled: &[Value],
+    prepared: &mut Prepared,
+    tx: StatusTx,
+) -> Result<Recorded> {
+    if let Some(actor) = tx.retire {
+        store.retire_after_event(thread_id, actor)?;
+    }
+    let mut digests = match tx.digests {
+        Some(digests) => digests,
+        None => watch_recorded(store, thread_id, before.status, &mut prepared.event)?,
+    };
+    let after = store.thread(thread_id)?;
+    if let RuntimeEvent::Status { status, .. } = &prepared.event {
+        prepared.value["status"] = json!(*status);
+    }
+    let settled = store.settled_by(thread_id, unsettled)?;
+    if prepared.value.get("status").is_some() && prepared.value["items"].is_null() {
+        prepared.value["items"] = json!(settled);
+    }
+    if before.placement != crate::model::Placement::Retired
+        && after.placement == crate::model::Placement::Retired
+    {
+        digests.extend(store.watch_retired(thread_id)?);
+        sweep_tmpdirs(core);
+        crate::simulator::lifecycle::threads_retired(core);
+    }
+    if let Some(reply) = &tx.completion {
+        prepared.value["completionReplyId"] = json!(reply.id);
+    }
+    if matches!(prepared.event, RuntimeEvent::Status { .. }) {
+        prepared.value["outstandingRequests"] = json!(store.outstanding_requests()?);
+    }
+    Ok(Recorded {
+        event: prepared.event.clone(),
+        digests,
+        unread_thread: None,
+        completion: tx.completion,
+        display_failed: None,
+    })
+}
+
+enum ApprovalStart {
+    Recorded,
+    Granted,
+    AlreadyAnswered,
+    Unavailable,
+}
+
+struct ApprovalWait {
+    core: Core,
+    thread_id: String,
+    item_id: String,
+    generation: u64,
+    initial_epochs: Epochs,
+    turn_epoch: Option<u64>,
+}
+
+struct ApprovalGuard {
+    wait: Option<ApprovalWait>,
+    recorded: bool,
+}
+
+impl ApprovalGuard {
+    fn take_for_finish(&mut self) -> Option<ApprovalWait> {
+        self.wait.take()
+    }
+}
+
+impl Drop for ApprovalGuard {
+    fn drop(&mut self) {
+        let Some(wait) = self.wait.take() else {
+            return;
+        };
+        let agent = &wait.core.state.agent;
+        let recorded = self.recorded;
+        if agent.shutting_down() {
+            agent.approvals.lock().release_waiter(&wait, recorded);
+            return;
+        }
+        let needs_async = {
+            let mut approvals = agent.approvals.lock();
+            if approvals.pending.get(&wait.item_id).is_some_and(|pending| {
+                pending.generation == wait.generation && pending.claim.is_none()
+            }) {
+                approvals.pending.remove(&wait.item_id);
+            }
+            let last_of_persisted = wait.turn_epoch.is_some()
+                && approvals
+                    .lifetimes
+                    .get(&(wait.thread_id.clone(), wait.initial_epochs))
+                    .is_some_and(|lifetime| lifetime.persisted && lifetime.waiters <= 1);
+            if recorded || last_of_persisted {
+                true
+            } else {
+                approvals.release_waiter(&wait, recorded);
+                false
+            }
+        };
+        if needs_async {
+            struct CleanupTask {
+                wait: Option<ApprovalWait>,
+                recorded: bool,
+            }
+            impl Drop for CleanupTask {
+                fn drop(&mut self) {
+                    if let Some(wait) = self.wait.take() {
+                        wait.core
+                            .state
+                            .agent
+                            .approvals
+                            .lock()
+                            .release_waiter(&wait, self.recorded);
+                    }
+                }
+            }
+            let runtime = wait.core.runtime().clone();
+            let mut task = CleanupTask {
+                wait: Some(wait),
+                recorded,
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                runtime.spawn(async move {
+                    if let Some(wait) = task.wait.take() {
+                        finish_approval(wait, false, task.recorded);
+                    }
+                });
+            }));
+        }
+    }
+}
+
+fn session_fenced(agent: &Agent, thread_id: &str, turn_epoch: Option<u64>) -> bool {
+    turn_epoch.is_some_and(|epoch| agent.kill_epoch(thread_id) != epoch)
+}
+
+fn approval_item(
+    thread_id: &str,
+    id: String,
+    text: String,
+    state: ItemState,
+    reason: Option<ApprovalRule>,
+) -> Item {
+    let request = (state == ItemState::Pending).then(|| Request {
+        id: id.clone(),
+        question: false,
+        blocking: None,
+        questions: Vec::new(),
+        skip_reason: None,
+        dismissed: false,
+        reason,
+    });
+    Item {
+        id,
+        thread_id: thread_id.to_owned(),
+        kind: ItemKind::Approval,
+        text,
+        state,
+        request,
+        tool: None,
+        at: None,
+        done_at: None,
+        attachments: Vec::new(),
+        answer_to: None,
+        message: None,
+        from: None,
+        interrupted_at: None,
+        display: Default::default(),
+        notification: false,
+        answers: None,
+        needs: Vec::new(),
+        reply: false,
+        scheduled: false,
+        to: None,
+        peer: None,
+    }
+}
+
+fn finish_approval(wait: ApprovalWait, allow: bool, recorded_item: bool) {
+    let core = &wait.core;
+    let thread_id = &wait.thread_id;
+    let agent = &core.state.agent;
+    #[cfg(test)]
+    gate_hook::run(thread_id, "approval-before-finish");
+    if !recorded_item {
+        let mut approvals = agent.approvals.lock();
+        let needs_store = wait.turn_epoch.is_some()
+            && approvals
+                .lifetimes
+                .get(&(wait.thread_id.clone(), wait.initial_epochs))
+                .is_some_and(|lifetime| lifetime.persisted && lifetime.waiters <= 1);
+        if !needs_store {
+            approvals.release_waiter(&wait, false);
+            return;
+        }
+    }
+    let mut item_prepared = recorded_item.then(|| {
+        Prepared::new(
+            thread_id,
+            RuntimeEvent::Item {
+                item: approval_item(
+                    thread_id,
+                    wait.item_id.clone(),
+                    if allow { "Approved" } else { "Declined" }.to_owned(),
+                    ItemState::Resolved,
+                    None,
+                )
+                .into(),
+            },
+        )
+    });
+    let mut resolved_recorded = None;
+    let mut status_recorded = None;
+    let mut internal_errors: Vec<(&'static str, anyhow::Error)> = Vec::new();
+    {
+        let mut store = core.state.store.lock();
+        let release = agent.approvals.lock().release_waiter(&wait, recorded_item);
+        if !agent.shutting_down() && !session_fenced(agent, thread_id, wait.turn_epoch) {
+            let write_item = release.is_persisted_owner;
+            let restore_running =
+                release.restore_running && agent.epochs(thread_id) == wait.initial_epochs;
+            if write_item || restore_running {
+                let settled = (|| -> Result<()> {
+                    let before = store.thread(thread_id)?;
+                    if !store.owns(&before) {
+                        return Ok(());
+                    }
+                    store.writable(thread_id)?;
+                    let mut status_prepared = (restore_running && before.status == Status::Waiting)
+                        .then(|| {
+                            Prepared::new(
+                                thread_id,
+                                RuntimeEvent::Status {
+                                    status: Status::Running,
+                                    turn: false,
+                                    failed_on: None,
+                                },
+                            )
+                        });
+                    if !write_item && status_prepared.is_none() {
+                        return Ok(());
+                    }
+                    if write_item && let Some(item_prepared) = item_prepared.as_mut() {
+                        stamp_item_event(&store, thread_id, item_prepared)?;
+                    }
+                    let unsettled = if status_prepared.is_some() {
+                        store.unsettled(thread_id)?
+                    } else {
+                        Vec::new()
+                    };
+                    let tx_status = store.atomically("finish_approval", |store| {
+                        if write_item && let Some(item_prepared) = item_prepared.as_ref() {
+                            store
+                                .write_event(&item_prepared.value)
+                                .context("Persisting approval resolution")?;
+                        }
+                        if let Some(status_prepared) = status_prepared.as_mut() {
+                            let (completion, retire) = store
+                                .write_event(&status_prepared.value)
+                                .context("Persisting approval status restore")?;
+                            let digests = if retire.is_some() {
+                                None
+                            } else {
+                                Some(watch_recorded(
+                                    store,
+                                    thread_id,
+                                    before.status,
+                                    &mut status_prepared.event,
+                                )?)
+                            };
+                            Ok(Some(StatusTx {
+                                completion,
+                                retire,
+                                digests,
+                            }))
+                        } else {
+                            Ok(None)
+                        }
+                    })?;
+                    if write_item && let Some(mut item_prepared) = item_prepared.take() {
+                        store.set_item_seq(&mut item_prepared.value["item"])?;
+                        let _ = core.emit("river-pilot-event", &item_prepared.value);
+                        resolved_recorded = Some(Recorded {
+                            event: item_prepared.event,
+                            digests: Vec::new(),
+                            unread_thread: None,
+                            completion: None,
+                            display_failed: None,
+                        });
+                    }
+                    if let (Some(mut status_prepared), Some(tx)) = (status_prepared, tx_status) {
+                        let recorded = finalize_status_recorded(
+                            core,
+                            &mut store,
+                            thread_id,
+                            &before,
+                            &unsettled,
+                            &mut status_prepared,
+                            tx,
+                        )?;
+                        let _ = core.emit("river-pilot-event", &status_prepared.value);
+                        status_recorded = Some(recorded);
+                    }
+                    Ok(())
+                })();
+                match settled {
+                    Ok(()) => {}
+                    Err(error) if error.is::<crate::store::Deleted>() => {
+                        debug!(%thread_id, "dropping approval settlement for a deleted thread");
+                    }
+                    Err(error) => {
+                        internal_errors.push(("Recording agent activity failed", error));
+                    }
+                }
+            }
+        }
+    }
+    for (message, error) in internal_errors {
+        crate::errors::internal(core, Some(thread_id), message, &error);
+    }
+    if let Some(recorded) = resolved_recorded {
+        publish_recorded(core, thread_id, recorded);
+    }
+    if let Some(recorded) = status_recorded {
+        publish_recorded(core, thread_id, recorded);
+    }
+}
+
+fn take_pending(
+    approvals: &mut HashMap<String, PendingApproval>,
+    thread_id: Option<&str>,
+    id: &str,
+) -> Result<PendingApproval> {
+    if let Some(pending) = approvals.get(id) {
+        if let Some(expected) = thread_id
+            && pending.thread != expected
+        {
+            bail!("This request is no longer pending");
+        }
+        if pending.claim.is_some() {
+            bail!("This request is being allowed for its thread");
+        }
+        if pending.answer.is_closed() {
+            approvals.remove(id);
+            bail!("This request is no longer pending");
+        }
+    }
+    approvals
+        .remove(id)
+        .context("This request is no longer pending")
 }
 
 /// The rule the user may allow for all of `thread_id` by answering its

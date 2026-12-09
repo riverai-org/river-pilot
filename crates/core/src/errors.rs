@@ -128,6 +128,21 @@ pub fn to_agent(core: &Core, thread: &str, message: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Overflow target metadata on a free-tier quota limit card (`Notice`),
+/// enabling a 1-click continue-with-wallet action (sign in, top up, or
+/// switch this thread privately onto wallet credits and resume).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OverflowNotice {
+    /// Target wallet preset id.
+    pub preset: String,
+    /// Bare model id that hit the free-tier limit.
+    pub model: String,
+    /// Thread id to switch and resume, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+}
+
 /// A Needs-you card for something only the user can do. `text` says what
 /// to do, never just what failed.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -159,6 +174,9 @@ pub struct Notice {
     /// refuses an outdated client build with `client_required`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub open_update: bool,
+    /// Overflow action metadata when a free/trace-shared provider exhausts quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow_target: Option<OverflowNotice>,
     /// The sign-in account or scoped account status key whose readiness or
     /// recovery supersedes this card (`withdraw_account`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,6 +222,7 @@ pub(crate) fn insert_notice_locked(notices: &mut Vec<Notice>, notice: Notice) {
             shown.sign_in = notice.sign_in;
             shown.open_providers = notice.open_providers;
             shown.open_update = notice.open_update;
+            shown.overflow_target = notice.overflow_target;
         } else {
             notices.push(notice);
         }
@@ -216,10 +235,16 @@ pub(crate) fn insert_notice_locked(notices: &mut Vec<Notice>, notice: Notice) {
                 && shown.sign_in == notice.sign_in
                 && shown.open_providers == notice.open_providers
                 && shown.open_update == notice.open_update
+                && shown.overflow_target.as_ref().map(|t| t.preset.as_str())
+                    == notice.overflow_target.as_ref().map(|t| t.preset.as_str())
         }) {
             Some(shown) => {
                 shown.url = notice.url;
                 shown.url_label = notice.url_label;
+                // Keep one provider-level limit card while updating its target
+                // to the latest affected thread (each thread also renders its
+                // own inline failed-turn overflow CTA).
+                shown.overflow_target = notice.overflow_target;
             }
             None => notices.push(notice),
         }
@@ -348,6 +373,26 @@ pub fn withdraw_account(core: &Core, account: &str) {
         let mut notices = core.state.notices.lock();
         let before = notices.len();
         notices.retain(|notice| notice.account.as_deref() != Some(account));
+        if notices.len() == before {
+            return;
+        }
+    }
+    emit_notices(core);
+}
+
+/// Removes any overflow limit card (`overflow_target.is_some()`) targeting
+/// `thread_id`, or all overflow limit cards when `thread_id` is `None`.
+pub fn withdraw_overflow(core: &Core, thread_id: Option<&str>) {
+    {
+        let mut notices = core.state.notices.lock();
+        let before = notices.len();
+        notices.retain(|notice| match &notice.overflow_target {
+            Some(target) => match thread_id {
+                Some(id) => target.thread_id.as_deref() != Some(id),
+                None => false,
+            },
+            None => true,
+        });
         if notices.len() == before {
             return;
         }

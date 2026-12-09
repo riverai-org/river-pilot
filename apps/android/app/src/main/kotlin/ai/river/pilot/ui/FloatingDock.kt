@@ -68,7 +68,7 @@ internal fun FloatingDock(tab: AppTab, waitingCount: Int, onTab: (AppTab) -> Uni
                         contentAlignment = Alignment.Center,
                     ) {
                         BadgedBox(badge = {
-                            if (waiting) Badge(Modifier.clearAndSetSemantics {}, containerColor = StatusColors.waiting, contentColor = colors.surface) {
+                            if (waiting) Badge(Modifier.clearAndSetSemantics {}, containerColor = RiverPilotPalette.needsYou, contentColor = RiverPilotPalette.needsYouInk) {
                                 Text(waitingCount.toString(), style = MaterialTheme.typography.labelSmall)
                             }
                         }) {

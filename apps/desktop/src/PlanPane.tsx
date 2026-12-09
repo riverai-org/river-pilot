@@ -18,24 +18,20 @@ import { DocumentMarkdown } from './DocumentMarkdown';
 import { DocumentReaderLayout } from './DocumentOutline';
 import { PlanTasks } from './PlanTasks';
 import {
-  autosaveDelay,
   documentViewActions,
-  DocumentViewSwitch,
+  DocumentViewToggle,
   useDocumentView,
   type DocumentMode,
 } from './DocumentView';
 import type { Artifact, PlanTask, Thread } from './types';
 import {
-  cancelScheduled,
-  flushSaves,
   lastSaved,
   saveNow,
   saveReturned,
-  saveSoon,
-  savesPending,
+  savesRunning,
   savesWaiting,
   useDocumentSaves,
-} from './liveSave';
+} from './documentSaves';
 import { workspacePath } from './workspace';
 import { fileHost } from './hosts';
 import { FileHost, FileThread } from './hooks';
@@ -55,7 +51,7 @@ import {
   RICH_HTML_BRIEFS_CAPABILITY,
   supportsRichHtmlPreview,
 } from './briefHtml';
-import { RichHtmlBrief, RichHtmlBriefViewSwitch } from './RichHtmlBrief';
+import { RichHtmlBrief } from './RichHtmlBrief';
 
 const PlanEditor = lazy(() => import('./PlanEditor'));
 
@@ -148,7 +144,7 @@ function PlanSession({
     setDraftState(value);
   };
   const [editing, setEditing] = useState(!plan || !!recovery);
-  const [storedMode, setMode] = useDocumentView(
+  const [storedMode, storeMode] = useDocumentView(
     `${storageKey}-view`,
     !plan || !!recovery || !['plan', 'brief'].includes(plan.kind) ? 'editor' : 'preview',
   );
@@ -184,15 +180,14 @@ function PlanSession({
   const currentSource = editing ? draft.plan : (savedHtmlBrief ?? latest?.text ?? '');
   const renderHtmlInline = !editing ? isRichHtmlBrief : isHtmlBrief(draft.plan);
   const canRenderInlineHtml = renderHtmlInline && supportsRichHtmlPreview();
-  // Live preview saves a Markdown plan/brief that exists; a new plan is created
-  // from Editor first, and Rich HTML briefs use Rendered/Source without Live.
-  const mode =
-    storedMode === 'live' && (!latest || isRichHtmlBrief)
-      ? isRichHtmlBrief
-        ? 'preview'
-        : 'editor'
-      : storedMode;
-  const showEditor = mode !== 'preview';
+  // A plan not yet created opens on its source until the user picks a view.
+  const [picked, setPicked] = useState(false);
+  const mode = latest || picked ? storedMode : 'editor';
+  const setMode = (next: DocumentMode) => {
+    setPicked(true);
+    storeMode(next);
+  };
+  const showEditor = mode === 'editor';
   const isPlan = !plan || plan.kind === 'plan';
   const preview = useRef<HTMLDivElement>(null);
   const [renderedText, setRenderedText] = useState<string>();
@@ -215,8 +210,7 @@ function PlanSession({
     }
   }, []);
   // The draft is stored a moment after the last edit, and at once whenever a
-  // save may read it: in live preview, while a save is pending, and before
-  // an explicit save. Closing stores it too (below).
+  // save may read it: while a save is pending, and before an explicit save. Closing stores it too (below).
   useEffect(() => {
     cancelDraftTimer();
     // Synchronous edits, flushes, discards, and saves update `pending.current`
@@ -232,7 +226,7 @@ function PlanSession({
     draftTimer.current = setTimeout(() => {
       draftTimer.current = undefined;
       const current = pending.current;
-      if (current && current.key === storageKey && !savesPending(storageKey))
+      if (current && current.key === storageKey && !savesRunning(storageKey))
         localStorage.setItem(current.key, JSON.stringify(current.draft));
     }, 250);
     return cancelDraftTimer;
@@ -284,8 +278,7 @@ function PlanSession({
     // While a save runs the draft stays even when it matches the saved plan,
     // so a revert outlasts it.
     if (changed || queued) {
-      if (mode === 'live' || savesPending(storageKey))
-        localStorage.setItem(storageKey, JSON.stringify(next));
+      if (savesRunning(storageKey)) localStorage.setItem(storageKey, JSON.stringify(next));
     } else localStorage.removeItem(storageKey);
     setDraft(next);
     setEditing(changed || queued);
@@ -369,7 +362,6 @@ function PlanSession({
     };
     storeNow();
     const before = localStorage.getItem(storageKey);
-    cancelScheduled(storageKey);
     saveNow(storageKey, async () => {
       setError('');
       try {
@@ -409,15 +401,13 @@ function PlanSession({
     commitRecovery(editing ? currentDraft.current.plan : latest.text, 'markdown');
   };
   /**
-   * Saves the stored draft over the revision it names, with `text` as the
-   * plan when given: live preview saves the text it saw, not Editor edits
-   * made after leaving it. The draft left over takes the new revision.
+   * Saves the stored draft over the revision it names. The draft left over
+   * takes the new revision.
    */
-  const saveStored = (text?: string) => async () => {
+  const saveStored = () => async () => {
     const stored = localStorage.getItem(storageKey);
     if (!stored || !latest) return;
-    const draft = JSON.parse(stored) as Draft;
-    const submitted = text === undefined ? draft : { ...draft, plan: text };
+    const submitted = JSON.parse(stored) as Draft;
     // Never submit raw HTML to an owning daemon that lacks `rich_html_briefs`:
     // an older/rolled-back daemon writes `plan` straight into `text` and drops
     // `html`, overwriting the readable Markdown fallback for older readers.
@@ -433,7 +423,7 @@ function PlanSession({
       return;
     }
     // Require an explicit Restore HTML / Keep Markdown choice before ordinary
-    // saves or Live autosaves can dismiss an unresolved rollback recovery.
+    // saves can dismiss an unresolved rollback recovery.
     if (
       !isPlan &&
       latest.kind === 'brief' &&
@@ -503,10 +493,7 @@ function PlanSession({
       setBusy(false);
     }
   };
-  /**
-   * An explicit save writes the latest draft, which covers any scheduled
-   * live save; whether a save ran.
-   */
+  /** An explicit save writes the latest draft; whether a save ran. */
   const persist = () => {
     if (requesting || conflict || !dirty) return false;
     if (!latest) {
@@ -514,32 +501,9 @@ function PlanSession({
       return true;
     }
     storeNow();
-    cancelScheduled(storageKey);
     saveNow(storageKey, saveStored());
     return true;
   };
-  /** Leaving live preview saves its edits at once, after any save in flight. */
-  const changeMode = (next: DocumentMode) => {
-    if (mode === 'live' && next !== 'live') flushSaves(storageKey);
-    // Entering live preview with unsaved edits saves them after the pause.
-    if (next === 'live' && mode !== 'live' && dirty && !conflict && !hasUnresolvedRecovery) {
-      storeNow();
-      saveSoon(storageKey, saveStored(currentDraft.current.plan), autosaveDelay);
-    }
-    setMode(next);
-  };
-  // A plan reopened in live preview with unsaved edits saves them after the pause.
-  const resume = useEffectEvent(() => {
-    if (
-      mode === 'live' &&
-      dirty &&
-      !conflict &&
-      !hasUnresolvedRecovery &&
-      !savesPending(storageKey)
-    )
-      saveSoon(storageKey, saveStored(currentDraft.current.plan), autosaveDelay);
-  });
-  useEffect(() => resume(), []);
   /** Build, on the view's own button or in the tab's menu. */
   const buildClicked = () => buildPlanClicked(() => void build());
   /**
@@ -618,13 +582,7 @@ function PlanSession({
     flushDraft: storeNow,
     rename,
     actions: [
-      ...(isRichHtmlBrief
-        ? [
-            mode === 'editor'
-              ? { label: 'View rendered', run: () => changeMode('preview') }
-              : { label: 'View source', run: () => changeMode('editor') },
-          ]
-        : documentViewActions(mode, changeMode, !!latest)),
+      ...documentViewActions(mode, setMode),
       {
         label: 'Discard changes',
         disabled: !dirty || busy,
@@ -686,14 +644,6 @@ function PlanSession({
       {viewActions &&
         createPortal(
           <>
-            {isRichHtmlBrief ? (
-              <RichHtmlBriefViewSwitch
-                view={mode === 'editor' ? 'source' : 'rendered'}
-                onChange={(next) => changeMode(next === 'source' ? 'editor' : 'preview')}
-              />
-            ) : (
-              <DocumentViewSwitch mode={mode} onChange={changeMode} live={!!latest} />
-            )}
             {isPlan && latest && !completed && (
               <button
                 type="button"
@@ -713,6 +663,7 @@ function PlanSession({
                 Build
               </button>
             )}
+            <DocumentViewToggle mode={mode} onChange={setMode} />
           </>,
           viewActions,
         )}
@@ -753,16 +704,12 @@ function PlanSession({
         </p>
       )}
       {showEditor ? (
-        <div className={mode === 'live' ? 'document-body plan-preview plan-live' : 'plan-source'}>
-          {mode === 'live' && overview}
+        <div className="plan-source">
           <Suspense fallback={<p role="status">Opening editor…</p>}>
             <PlanEditor
               initialValue={currentSource}
               onChange={(text) => {
                 change({ ...(!editing ? draftOf(latest) : {}), plan: text });
-                // Live preview saves after a pause; a scheduled save still runs once the view closes.
-                if (mode === 'live' && !conflict && !hasUnresolvedRecovery)
-                  saveSoon(storageKey, saveStored(text), autosaveDelay);
               }}
               label={
                 isPlan
@@ -773,13 +720,8 @@ function PlanSession({
                       : 'Brief Markdown'
                     : 'Note Markdown'
               }
-              live={!isRichHtmlBrief && mode === 'live'}
-              cwd={workspacePath(thread)}
-              host={fileHost(thread) ?? null}
-              openDocument={view}
             />
           </Suspense>
-          {mode === 'live' && taskList}
         </div>
       ) : canRenderInlineHtml ? (
         <div className="document-body file-preview html-file-preview rich-html-brief">

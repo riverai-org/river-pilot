@@ -9,6 +9,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
@@ -181,8 +183,12 @@ class UtilityScreensTest {
         second.assertTextContains("Design")
         publishTitle("Shared plans")
         first.assertTextContains("Shared plans")
+        // IME Done saves the edited warp in place without closing the sheet; toolbar Done closes it.
         second.performClick().performImeAction()
         compose.runOnIdle { decisions.trySend(true).getOrThrow() }
+        compose.waitForIdle()
+        assertFalse(closed)
+        compose.onNodeWithText("Done").performClick()
         compose.waitForIdle()
         assertTrue(closed)
         assertEquals(
@@ -302,6 +308,64 @@ class UtilityScreensTest {
         compose.runOnIdle { gate.trySend(true).getOrThrow() }
         val design = compose.onNodeWithTag("warp-name-w1")
         assertTrue(release.getBoundsInRoot().top < design.getBoundsInRoot().top)
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h420dp")
+    fun overflowingWarpListDragAutoScrollsAndLandsOnScrolledTarget() {
+        val many =
+            (0 until 15).map { i ->
+                val thread =
+                    RiverPilotThread(
+                        "thread-$i",
+                        "Warp $i",
+                        "",
+                        "",
+                        Placement.Active,
+                        i,
+                        status = ThreadStatus.Idle,
+                        unread = false,
+                    )
+                WarpSection(
+                    "w$i",
+                    "studio",
+                    "w$i",
+                    Placement.Active,
+                    "Warp $i",
+                    i,
+                    listOf(ThreadRow("studio", "Studio Mac", true, thread, Attention.Idle, "Warp $i")),
+                )
+            }
+        val moves = mutableListOf<Action>()
+        compose.setContent {
+            RiverPilotTheme {
+                ArrangeWarpsForm(
+                    Placement.Active,
+                    many,
+                    online = true,
+                    act = {
+                        moves.add(it)
+                        true
+                    },
+                    refresh = {},
+                    onClose = {},
+                )
+            }
+        }
+        val start = compose.onNodeWithContentDescription("Reorder Warp 0").fetchSemanticsNode().boundsInRoot.center
+        val sheetRoot = compose.onAllNodes(isRoot()).onLast()
+        // Drag warp 0 into the bottom edge zone, then hold the pointer stationary so the continuous
+        // auto-scroll loop scrolls Warp 0 completely out of composition to the end of the 15-warp
+        // list before release.
+        sheetRoot.performTouchInput {
+            down(start)
+            moveBy(Offset(0f, 300f))
+        }
+        compose.mainClock.advanceTimeBy(1_500L)
+        compose.waitForIdle()
+        sheetRoot.performTouchInput { up() }
+        compose.waitForIdle()
+        assertEquals(listOf(Action.MoveWarp("w0", Placement.Active, before = null)), moves)
     }
 
     @Test

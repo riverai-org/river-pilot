@@ -22,6 +22,8 @@ mod browser;
 mod compose;
 mod daemon;
 mod dock_icon;
+#[cfg(target_os = "macos")]
+mod dock_menu;
 mod file_dialog;
 #[cfg(target_os = "linux")]
 mod file_drop;

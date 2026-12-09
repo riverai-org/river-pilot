@@ -25,6 +25,8 @@ import { modelCount, problemLabel, problemText } from './providerCheck';
 import { providerGroups } from './providerGroups';
 import { ProviderLimitsCard, ProviderLimitsInline } from './UsageLimits';
 import { refreshProviderLimits, useAccountLimits } from './providerLimits';
+import { ProviderWalletCard, ProviderWalletInline } from './ProviderWallet';
+import { refreshProviderWallets, useAccountWallet } from './providerWallets';
 import { markPreset, ProviderIcon } from './ProviderIcon';
 import { SettingsGroup, useSettingsSearching } from './settingsSearch';
 import type {
@@ -390,6 +392,8 @@ export function ProviderSettings({
   save,
   signIns,
   saveSignIn,
+  autoOverflowToWallet,
+  saveAutoOverflowToWallet,
   chatgpt,
   catalog,
   threads,
@@ -406,6 +410,10 @@ export function ProviderSettings({
   signIns: Record<string, SignInConfig>;
   /** Saves the sign-in a preset adds, before its providers; true once the host has it. */
   saveSignIn(account: string, signIn: SignInConfig): Promise<boolean>;
+  /** Opt-in auto-overflow from a free provider to wallet credits (`provider-overflow.toml`). */
+  autoOverflowToWallet?: boolean;
+  /** Saves `autoOverflowToWallet`; true once the host has it. */
+  saveAutoOverflowToWallet?(enabled: boolean): Promise<boolean>;
   chatgpt: ChatgptAccount;
   catalog: ProviderCatalog;
   /** The threads there are, to say which use a provider about to go. */
@@ -419,6 +427,7 @@ export function ProviderSettings({
   const { addable, leftOut, chatgptOffered } = useAddable(presets);
   useEffect(() => {
     void refreshProviderLimits();
+    void refreshProviderWallets();
   }, []);
   const [adding, setAdding] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
@@ -631,6 +640,8 @@ export function ProviderSettings({
                   account={account}
                   label={label}
                   unavailable={unavailable}
+                  autoOverflowToWallet={autoOverflowToWallet}
+                  saveAutoOverflowToWallet={saveAutoOverflowToWallet}
                 />
               );
             })}
@@ -704,6 +715,8 @@ function AccountRow({
   label,
   connectLabel,
   unavailable,
+  autoOverflowToWallet,
+  saveAutoOverflowToWallet,
   ...row
 }: RowProps & {
   account: ChatgptAccount;
@@ -712,10 +725,14 @@ function AccountRow({
   connectLabel?: string;
   /** Shown in place of account controls while its sign-in is missing or still being checked. */
   unavailable?: { status?: RowStatus; notice?: ReactNode };
+  autoOverflowToWallet?: boolean;
+  saveAutoOverflowToWallet?(enabled: boolean): Promise<boolean>;
 }) {
   const { status, act } = account;
   const signedIn = !unavailable && !!status?.signedIn && status.ready;
   const limits = useAccountLimits(signedIn ? accountId : undefined);
+  const wallet = useAccountWallet(signedIn ? accountId : undefined);
+  const supportsWallet = !!row.preset?.wallet;
   if (unavailable)
     return <ProviderRow {...row} status={unavailable.status} notice={unavailable.notice} />;
   return (
@@ -723,7 +740,13 @@ function AccountRow({
       {...row}
       status={rowStatus(row.group, row.catalog, account)}
       summaryExtra={
-        !row.open && signedIn && limits ? <ProviderLimitsInline limits={limits} /> : undefined
+        !row.open && signedIn ? (
+          wallet ? (
+            <ProviderWalletInline wallet={wallet} />
+          ) : limits ? (
+            <ProviderLimitsInline limits={limits} />
+          ) : undefined
+        ) : undefined
       }
       action={
         // Open, the row shows the account's own controls instead.
@@ -757,6 +780,20 @@ function AccountRow({
             connectLabel={connectLabel}
             heading={false}
           />
+          {signedIn && wallet && (
+            <ProviderWalletCard
+              wallet={wallet}
+              autoOverflow={supportsWallet ? autoOverflowToWallet : undefined}
+              onAutoOverflowChange={
+                supportsWallet && saveAutoOverflowToWallet
+                  ? (enabled) => {
+                      void saveAutoOverflowToWallet(enabled);
+                    }
+                  : undefined
+              }
+              savingOverflow={row.saving}
+            />
+          )}
           {signedIn && limits && <ProviderLimitsCard limits={limits} />}
         </>
       }
@@ -768,11 +805,15 @@ function AccountRow({
 function OAuthRow({
   account,
   unavailable,
+  autoOverflowToWallet,
+  saveAutoOverflowToWallet,
   ...row
 }: RowProps & {
   account: string;
   label: string;
   unavailable?: { status?: RowStatus; notice?: ReactNode };
+  autoOverflowToWallet?: boolean;
+  saveAutoOverflowToWallet?(enabled: boolean): Promise<boolean>;
 }) {
   return (
     <AccountRow
@@ -780,6 +821,8 @@ function OAuthRow({
       account={useSignIn(account, !unavailable)}
       accountId={account}
       unavailable={unavailable}
+      autoOverflowToWallet={autoOverflowToWallet}
+      saveAutoOverflowToWallet={saveAutoOverflowToWallet}
     />
   );
 }

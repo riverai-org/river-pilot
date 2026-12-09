@@ -1,7 +1,7 @@
 use std::{future::Future, path::Path, pin::Pin, time::Duration};
 
 use anyhow::Result;
-use schemars::{JsonSchema, schema_for};
+use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -301,6 +301,7 @@ pub trait Host: Send + Sync {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct BashArgs {
     /// The shell command to execute with bash -lc in the workspace.
     command: String,
@@ -317,6 +318,7 @@ struct BashArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ReadFileArgs {
     /// File path, absolute or relative to the workspace.
     path: String,
@@ -332,6 +334,7 @@ struct ReadFileArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EditFileArgs {
     #[serde(default)]
     path: Option<String>,
@@ -345,9 +348,6 @@ struct EditFileArgs {
     edits: Vec<EditArgs>,
 }
 
-/// Schema advertised to models for `edit_file`. Requiring `edits` avoids an
-/// empty `required: []` top-level object while `translate` keeps accepting
-/// legacy single-edit arguments for backwards compatibility.
 #[derive(JsonSchema)]
 struct EditFileSchema {
     /// Ordered list of exact string replacements to apply atomically.
@@ -356,6 +356,7 @@ struct EditFileSchema {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct EditArgs {
     /// File path, absolute or relative to the workspace.
     path: String,
@@ -379,6 +380,7 @@ impl From<EditArgs> for Edit {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct WriteFileArgs {
     /// File path, absolute or relative to the workspace. Parent directories are created.
     path: String,
@@ -386,12 +388,14 @@ struct WriteFileArgs {
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ViewImageArgs {
     /// Image path, absolute or relative to the workspace.
     path: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SkillUseArgs {
     /// Exact name of a listed skill.
     name: String,
@@ -401,12 +405,148 @@ struct SkillUseArgs {
 #[serde(deny_unknown_fields)]
 struct CompactArgs {}
 
-fn parameters(mut schema: Value) -> Value {
-    if let Some(object) = schema.as_object_mut() {
-        object.remove("$schema");
-        object.remove("title");
+/// `T`'s JSON Schema as a tool's parameters: subschemas inline rather than
+/// behind `$ref`, and an `Option` field typed as its value without the `null`
+/// schemars adds (`drop_null`); schemars already leaves it out of `required`.
+/// The generator's own keys are dropped too: `$schema`, `title`, and the
+/// type's doc comment as a top-level `description` (the tool's description is
+/// `Spec::description`).
+pub fn parameters_of<T: JsonSchema>() -> Value {
+    let schema = SchemaSettings::draft2020_12()
+        .with(|settings| settings.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<T>();
+    let mut value = serde_json::to_value(schema).expect("a JSON Schema serializes");
+    if let Some(object) = value.as_object_mut() {
+        for key in ["$schema", "title", "description"] {
+            object.remove(key);
+        }
     }
-    schema
+    drop_null(&mut value);
+    value
+}
+
+/// Keywords whose value is one subschema, and those whose value is a list or
+/// a map of them; every other keyword holds a literal or an annotation.
+const SUBSCHEMA: [&str; 9] = [
+    "items",
+    "additionalProperties",
+    "unevaluatedProperties",
+    "contains",
+    "propertyNames",
+    "not",
+    "if",
+    "then",
+    "else",
+];
+const SUBSCHEMAS: [&str; 6] = [
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "prefixItems",
+    "properties",
+    "patternProperties",
+];
+
+/// Takes the `null` schemars adds for an `Option` out of every property its
+/// object leaves out of `required` with no default but `null`, where omitting
+/// the key means what `null` does. A required property, one whose default is
+/// another value, an array's items, and literal values keep theirs.
+fn drop_null(schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    let required: Vec<String> = object
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|key| key.as_str().map(str::to_owned))
+        .collect();
+    if let Some(Value::Object(properties)) = object.get_mut("properties") {
+        for (name, property) in properties.iter_mut() {
+            if !required.contains(name) && property.get("default").is_none_or(Value::is_null) {
+                drop_option_null(property);
+            }
+        }
+    }
+    for key in SUBSCHEMA {
+        if let Some(subschema) = object.get_mut(key) {
+            drop_null(subschema);
+        }
+    }
+    for key in SUBSCHEMAS {
+        match object.get_mut(key) {
+            Some(Value::Array(subschemas)) => subschemas.iter_mut().for_each(drop_null),
+            Some(Value::Object(subschemas)) => subschemas.values_mut().for_each(drop_null),
+            _ => {}
+        }
+    }
+}
+
+/// Keywords that describe a schema without constraining it: an outer one may
+/// replace an arm's.
+const ANNOTATIONS: [&str; 6] = [
+    "description",
+    "title",
+    "default",
+    "examples",
+    "deprecated",
+    "format",
+];
+
+/// Undoes what schemars' `allow_null` does to an `Option`'s schema: `null` in
+/// its `type` list or `enum`, a `default: null`, or an `anyOf` of the value's
+/// schema and `{"type": "null"}`, which becomes the value's schema under the
+/// outer annotations when the outer schema holds nothing else.
+fn drop_option_null(schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    if object.get("default").is_some_and(Value::is_null) {
+        object.remove("default");
+    }
+    let null = json!("null");
+    if let Some(Value::Array(types)) = object.get_mut("type") {
+        types.retain(|kind| *kind != null);
+        if let [kind] = types.as_slice() {
+            let kind = kind.clone();
+            object.insert("type".to_owned(), kind);
+        }
+    }
+    if let Some(Value::Array(values)) = object.get_mut("enum") {
+        values.retain(|value| !value.is_null());
+    }
+    let Some(Value::Array(arms)) = object.get("anyOf") else {
+        return;
+    };
+    let null_arm = json!({"type": "null"});
+    let mut kept: Vec<Value> = arms
+        .iter()
+        .filter(|arm| **arm != null_arm)
+        .cloned()
+        .collect();
+    if kept.len() == arms.len() || kept.is_empty() {
+        return;
+    }
+    let lone = match kept.as_slice() {
+        [Value::Object(arm)] => Some(arm.clone()),
+        _ => None,
+    };
+    match lone {
+        Some(mut arm)
+            if object
+                .keys()
+                .all(|key| key == "anyOf" || ANNOTATIONS.contains(&key.as_str())) =>
+        {
+            object.remove("anyOf");
+            arm.append(object);
+            *object = arm;
+        }
+        _ => {
+            object.insert("anyOf".to_owned(), Value::Array(std::mem::take(&mut kept)));
+        }
+    }
 }
 
 pub fn builtin_specs() -> Vec<Spec> {
@@ -419,49 +559,49 @@ pub fn builtin_specs() -> Vec<Spec> {
         Spec {
             name: "bash".into(),
             description: bash_description.into(),
-            parameters: parameters(serde_json::to_value(schema_for!(BashArgs)).unwrap_or_default()),
+            parameters: parameters_of::<BashArgs>(),
             class: Class::Shell,
         },
         Spec {
             name: "search".into(),
             description: "Search file contents with ripgrep. Prefer this over shell grep for repository searches. Returns JSON with workspace root, paths, 1-based lines and UTF-16 columns, match/context text, and explicit truncation. Uses ripgrep ignore/glob rules, includes hidden files except .git, and does not follow directory symlinks. Requires rg on PATH.".into(),
-            parameters: parameters(serde_json::to_value(schema_for!(crate::search::Args)).unwrap_or_default()),
+            parameters: parameters_of::<crate::search::Args>(),
             class: Class::Read,
         },
         Spec {
             name: "read_file".into(),
             description: "Read a text file, optionally a line range. Prefer this over cat for files you intend to edit.".into(),
-            parameters: parameters(serde_json::to_value(schema_for!(ReadFileArgs)).unwrap_or_default()),
+            parameters: parameters_of::<ReadFileArgs>(),
             class: Class::Read,
         },
         Spec {
             name: "edit_file".into(),
             description: "Replace exact strings in files you have read; old_string must match exactly once unless replace_all is true. Pass one or more changes, in one or more files, in edits: they apply in order, and if one fails, no file changes.".into(),
-            parameters: parameters(serde_json::to_value(schema_for!(EditFileSchema)).unwrap_or_default()),
+            parameters: parameters_of::<EditFileSchema>(),
             class: Class::Edit,
         },
         Spec {
             name: "write_file".into(),
             description: "Create or overwrite a file with the given content.".into(),
-            parameters: parameters(serde_json::to_value(schema_for!(WriteFileArgs)).unwrap_or_default()),
+            parameters: parameters_of::<WriteFileArgs>(),
             class: Class::Edit,
         },
         Spec {
             name: "view_image".into(),
             description: "View a local PNG, JPEG, GIF, or WebP image. The image arrives in your next turn.".into(),
-            parameters: parameters(serde_json::to_value(schema_for!(ViewImageArgs)).unwrap_or_default()),
+            parameters: parameters_of::<ViewImageArgs>(),
             class: Class::Read,
         },
         Spec {
             name: "compact".into(),
             description: "Request context compaction at the next safe model-call boundary, without stopping running tools. Bypasses the automatic usage threshold. The result reports whether compaction was requested, not completed; short history may have nothing to compact. Continue unfinished work after compaction.".into(),
-            parameters: parameters(serde_json::to_value(schema_for!(CompactArgs)).unwrap_or_default()),
+            parameters: parameters_of::<CompactArgs>(),
             class: Class::Read,
         },
         Spec {
             name: "skill_use".into(),
             description: "Load the full instructions of a listed skill by name.".into(),
-            parameters: parameters(serde_json::to_value(schema_for!(SkillUseArgs)).unwrap_or_default()),
+            parameters: parameters_of::<SkillUseArgs>(),
             class: Class::Read,
         },
     ]
@@ -595,8 +735,13 @@ pub fn translate(
                 max_output: DEFAULT_MAX_OUTPUT - 512,
             }
         }
-        // Without `edits`, the single-edit form decodes as it always has.
+        // Without `edits`, the single-edit form decodes as it always has; a
+        // null `edits` is no edits.
         "edit_file" if value.get("edits").is_none_or(Value::is_null) => {
+            let mut value = value;
+            if let Some(object) = value.as_object_mut() {
+                object.remove("edits");
+            }
             let args: EditArgs = serde_json::from_value(value).map_err(decode)?;
             Operation::EditFile {
                 edits: vec![args.into()],
@@ -762,15 +907,25 @@ mod tests {
         ] {
             assert!(edits(invalid).is_err(), "{invalid}");
         }
-        // The single-edit form reports a bad argument as its decoder does.
+        // The single-edit form reports a bad argument as its decoder does; a
+        // null `edits` is no edits.
         let legacy = |arguments: &str| {
             let error = translate(&specs, "edit_file", arguments).unwrap_err();
-            let value: Value = serde_json::from_str(arguments).unwrap();
+            let mut value: Value = serde_json::from_str(arguments).unwrap();
+            value.as_object_mut().unwrap().remove("edits");
             let decoded = serde_json::from_value::<EditArgs>(value).err().unwrap();
             assert_eq!(error, format!("edit_file: invalid arguments: {decoded}"));
         };
         legacy(r#"{"path":"a","old_string":"x"}"#);
         legacy(r#"{"path":"a","old_string":"x","new_string":null,"edits":null}"#);
+        assert!(
+            translate(
+                &specs,
+                "edit_file",
+                r#"{"path":"a","old_string":"x","new_string":"y","edits":null}"#
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -783,7 +938,6 @@ mod tests {
         assert_eq!(edit_spec.parameters["required"], json!(["edits"]));
         let item_props = edit_spec.parameters["properties"]["edits"]["items"]["properties"]
             .as_object()
-            .or_else(|| edit_spec.parameters["$defs"]["EditArgs"]["properties"].as_object())
             .expect("edit item properties");
         let keys: Vec<&str> = item_props.keys().map(String::as_str).collect();
         assert_eq!(
@@ -963,5 +1117,254 @@ mod tests {
         assert!(bounded.contains("80 characters omitted; full output at /tmp/x.out"));
         assert!(bounded.ends_with(&text[90..]));
         assert_eq!(bound_output("short", 20, None), "short");
+    }
+
+    /// Fails on anything in `schema`, at any depth, that a model would have
+    /// to resolve or could read as an invitation to send `null`.
+    fn assert_plain(tool: &str, schema: &Value) {
+        match schema {
+            Value::Object(object) => {
+                for key in ["$defs", "definitions", "$ref", "nullable"] {
+                    assert!(!object.contains_key(key), "{tool}: {key} in {schema}");
+                }
+                let types = match &object.get("type") {
+                    Some(Value::Array(types)) => types.iter().collect(),
+                    Some(one) => vec![*one],
+                    None => Vec::new(),
+                };
+                assert!(
+                    !types.contains(&&json!("null")),
+                    "{tool}: null type in {schema}"
+                );
+                assert!(
+                    !object
+                        .get("enum")
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| values.contains(&Value::Null)),
+                    "{tool}: null in an enum in {schema}"
+                );
+                assert!(
+                    object.get("default") != Some(&Value::Null),
+                    "{tool}: default null in {schema}"
+                );
+                if let Some(required) = object.get("required") {
+                    let properties = object.get("properties").and_then(Value::as_object);
+                    for key in required.as_array().into_iter().flatten() {
+                        let key = key.as_str().unwrap_or_default();
+                        assert!(
+                            properties.is_some_and(|properties| properties.contains_key(key)),
+                            "{tool}: required {key} is not a property in {schema}"
+                        );
+                    }
+                }
+                object.values().for_each(|value| assert_plain(tool, value));
+            }
+            Value::Array(items) => items.iter().for_each(|item| assert_plain(tool, item)),
+            _ => {}
+        }
+    }
+
+    /// Arguments that fill exactly the required keys of `schema`, recursively.
+    fn sample(schema: &Value) -> Value {
+        match schema["type"].as_str() {
+            Some("object") => Value::Object(
+                schema["required"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(|key| (key.to_owned(), sample(&schema["properties"][key])))
+                    .collect(),
+            ),
+            Some("array") => json!([sample(&schema["items"])]),
+            Some("string") => json!("x"),
+            Some("integer" | "number") => json!(1),
+            Some("boolean") => json!(false),
+            other => panic!("no sample for type {other:?} in {schema}"),
+        }
+    }
+
+    #[test]
+    fn builtin_schemas_are_inline_and_never_offer_null() {
+        for spec in builtin_specs() {
+            assert_plain(&spec.name, &spec.parameters);
+            assert!(
+                spec.parameters.get("description").is_none(),
+                "{}: the tool's description is Spec::description, not a doc comment: {}",
+                spec.name,
+                spec.parameters
+            );
+        }
+    }
+
+    #[test]
+    fn a_builtin_requires_exactly_the_keys_its_decoder_demands() {
+        let specs = builtin_specs();
+        for spec in &specs {
+            let minimal = sample(&spec.parameters);
+            let decode = |arguments: &Value| translate(&specs, &spec.name, &arguments.to_string());
+            assert!(
+                decode(&minimal).is_ok(),
+                "{}: {minimal} must decode: {:?}",
+                spec.name,
+                decode(&minimal)
+            );
+            let properties = spec.parameters["properties"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            for (key, property) in &properties {
+                let mut arguments = minimal.clone();
+                if arguments.get(key).is_some() {
+                    arguments.as_object_mut().unwrap().remove(key);
+                    assert!(
+                        decode(&arguments).is_err(),
+                        "{}: decoded without required {key}",
+                        spec.name
+                    );
+                } else {
+                    arguments[key] = sample(property);
+                    assert!(
+                        decode(&arguments).is_ok(),
+                        "{}: rejects its optional {key}: {:?}",
+                        spec.name,
+                        decode(&arguments)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_key_fails_naming_the_tool_and_the_key() {
+        let specs = builtin_specs();
+        for spec in &specs {
+            let mut arguments = sample(&spec.parameters);
+            arguments["offest"] = json!(1);
+            let error = translate(&specs, &spec.name, &arguments.to_string()).expect_err(&format!(
+                "{}: an unknown key must not be dropped silently",
+                spec.name
+            ));
+            assert!(
+                error.contains(&spec.name) && error.contains("offest"),
+                "{}: {error}",
+                spec.name
+            );
+        }
+        // A key a model misspells inside an edit names it too.
+        let error = translate(
+            &specs,
+            "edit_file",
+            r#"{"edits":[{"path":"a","old_string":"x","new_string":"y","new_string_unused":"z"}]}"#,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("edit_file") && error.contains("new_string_unused"),
+            "{error}"
+        );
+    }
+
+    #[derive(JsonSchema)]
+    #[serde(untagged)]
+    #[expect(dead_code)]
+    enum TextOrNothing {
+        Text(String),
+        Nothing(()),
+    }
+
+    #[derive(JsonSchema)]
+    #[expect(dead_code)]
+    struct Inner {
+        size: u32,
+        note: Option<String>,
+    }
+
+    fn ten() -> Option<u32> {
+        Some(10)
+    }
+
+    #[derive(JsonSchema)]
+    #[expect(dead_code)]
+    struct Probe {
+        #[serde(rename = "anyOf")]
+        any_of: String,
+        #[schemars(extend("examples" = [{"default": null, "enum": [null, "x"]}]))]
+        literal: String,
+        /// An inner object.
+        inner: Option<Inner>,
+        counts: Vec<Option<i64>>,
+        either: TextOrNothing,
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default = "ten")]
+        page: Option<u32>,
+    }
+
+    #[test]
+    fn only_an_omittable_options_null_is_dropped() {
+        let schema = parameters_of::<Probe>();
+        assert_eq!(
+            schema["required"],
+            json!(["anyOf", "literal", "counts", "either"])
+        );
+        let properties = &schema["properties"];
+        assert_eq!(properties["anyOf"], json!({"type": "string"}));
+        assert_eq!(
+            properties["literal"]["examples"],
+            json!([{"default": null, "enum": [null, "x"]}])
+        );
+        let inner = &properties["inner"];
+        assert!(inner.get("anyOf").is_none(), "{inner}");
+        assert_eq!(inner["type"], "object");
+        assert_eq!(inner["description"], "An inner object.");
+        assert_eq!(inner["required"], json!(["size"]));
+        assert_eq!(inner["properties"]["note"], json!({"type": "string"}));
+        assert_eq!(
+            properties["counts"]["items"]["type"],
+            json!(["integer", "null"])
+        );
+        assert!(
+            properties["either"].to_string().contains("null"),
+            "{}",
+            properties["either"]
+        );
+        assert_eq!(properties["limit"]["type"], "integer");
+        assert!(
+            properties["limit"].get("default").is_none(),
+            "{}",
+            properties["limit"]
+        );
+        // Omitted, `page` is 10; null, it is none: the schema keeps both.
+        assert_eq!(properties["page"]["type"], json!(["integer", "null"]));
+        assert_eq!(properties["page"]["default"], 10);
+    }
+
+    #[test]
+    fn a_lone_arm_is_merged_only_when_nothing_conflicts() {
+        let mut conflicting =
+            json!({"type": "integer", "anyOf": [{"type": "string"}, {"type": "null"}]});
+        drop_option_null(&mut conflicting);
+        assert_eq!(
+            conflicting,
+            json!({"type": "integer", "anyOf": [{"type": "string"}]})
+        );
+        let mut constrained = json!({
+            "additionalProperties": false,
+            "anyOf": [{"type": "object", "properties": {"x": {"type": "string"}}}, {"type": "null"}]
+        });
+        drop_option_null(&mut constrained);
+        assert_eq!(
+            constrained,
+            json!({
+                "additionalProperties": false,
+                "anyOf": [{"type": "object", "properties": {"x": {"type": "string"}}}]
+            })
+        );
+        let mut only_null = json!({"anyOf": [{"type": "null"}]});
+        drop_option_null(&mut only_null);
+        assert_eq!(only_null, json!({"anyOf": [{"type": "null"}]}));
+        let mut described = json!({"description": "d", "anyOf": [{"type": "object", "description": "inner"}, {"type": "null"}]});
+        drop_option_null(&mut described);
+        assert_eq!(described, json!({"type": "object", "description": "d"}));
     }
 }

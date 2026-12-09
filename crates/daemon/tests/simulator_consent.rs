@@ -10,12 +10,14 @@
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
 use river_pilot_core::action::{Action, Actor, dispatch};
 use river_pilot_core::app::{Core, Events, Install, NoopPlatform, State};
 use river_pilot_core::config::Config;
-use river_pilot_core::model::{ApprovalRule, Workspace};
+use river_pilot_core::model::{ApprovalRule, Status, Workspace};
+use river_pilot_core::provider::{Api, Provider};
+use river_pilot_core::queue::Delivery;
 use river_pilot_core::simulator::lifecycle::LIFECYCLE_CAPABILITY;
 use river_pilot_core::simulator::permissions::{
     self, CONSENT_CAPABILITY, CONSENT_FILE, LocalProbe,
@@ -23,6 +25,7 @@ use river_pilot_core::simulator::permissions::{
 use river_pilot_core::store::Store;
 use river_pilot_daemon::run;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 mod common;
 mod simulator;
@@ -37,6 +40,111 @@ impl Events for Recorded {
         self.0.lock().push((name.to_owned(), payload));
         Ok(())
     }
+}
+
+/// Runs the launch through a real harness turn so its approval carries the
+/// session's kill epoch. A stored Running status alone is not a live session.
+struct LaunchModel {
+    url: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LaunchModel {
+    async fn start() -> Result<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/v1", listener.local_addr()?);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let received = requests.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 8192];
+                let head = loop {
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    assert_ne!(count, 0, "model request ended before its headers");
+                    bytes.extend_from_slice(&buffer[..count]);
+                };
+                let length: usize = String::from_utf8_lossy(&bytes[..head])
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                while bytes.len() < head + length {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    assert_ne!(count, 0, "model request ended before its body");
+                    bytes.extend_from_slice(&buffer[..count]);
+                }
+                let body: Value = serde_json::from_slice(&bytes[head..head + length]).unwrap();
+                let index = {
+                    let mut requests = received.lock();
+                    let index = requests.len();
+                    requests.push(body);
+                    index
+                };
+                let output = if index.is_multiple_of(2) {
+                    json!({"type": "function_call", "id": format!("fc_{index}"),
+                        "call_id": format!("call_{index}"), "name": "simulator",
+                        "arguments": json!({"action": "launch", "udid": DEVICE,
+                            "bundle_id": "ai.example.app/.MainActivity"}).to_string()})
+                } else {
+                    json!({"type": "message", "id": format!("msg_{index}"),
+                        "role": "assistant", "content": [{"type": "output_text", "text": "Done."}]})
+                };
+                let sse: String = [
+                    json!({"type": "response.created", "response": {"id": format!("resp_{index}")}}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": output}),
+                    json!({"type": "response.completed", "response": {"id": format!("resp_{index}"),
+                        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}}),
+                ].iter().map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())).collect();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}", sse.len()).as_bytes()).await.unwrap();
+            }
+        });
+        Ok(Self {
+            url,
+            requests,
+            task,
+        })
+    }
+
+    fn output(&self, request: usize) -> Result<String> {
+        let requests = self.requests.lock();
+        let output = requests[request]["input"]
+            .as_array()
+            .context("model input")?
+            .iter()
+            .rev()
+            .find(|item| item["type"] == "function_call_output")
+            .context("simulator tool output")?;
+        Ok(output["output"]
+            .as_str()
+            .context("serialized tool output")?
+            .to_owned())
+    }
+}
+
+async fn launch_turn(core: &Core, thread_id: &str) -> Result<()> {
+    dispatch(
+        core,
+        Actor::User,
+        Action::Send {
+            id: thread_id.to_owned(),
+            request: None,
+            prompt: "Launch the fixture app".into(),
+            skills: Vec::new(),
+            attachments: Vec::new(),
+            delivery: Delivery::Now,
+            page: None,
+        },
+    )
+    .await?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -360,6 +468,18 @@ async fn daemon_enforces_simulator_consent_local_probe_and_part2_compat() -> Res
     fs_err::create_dir_all(&core_root)?;
     let store = Store::open(&core_root)?;
     let events = Arc::new(Recorded::default());
+    let model = LaunchModel::start().await?;
+    let config = Config {
+        default_model: "gpt-simulator-test".into(),
+        providers: vec![Provider::new(
+            "fixture",
+            Api::Responses,
+            model.url.clone(),
+            river_pilot_harness::Credential::Token("fixture".into()),
+        )],
+        keep_awake: false,
+        ..Config::default()
+    };
     let state = Arc::new(State::new(
         Install {
             root: core_root.clone(),
@@ -368,7 +488,7 @@ async fn daemon_enforces_simulator_consent_local_probe_and_part2_compat() -> Res
             version: "test-build".into(),
         },
         store,
-        Config::default(),
+        config,
         None,
     )?);
     let core = Core::new(state, events.clone(), Arc::new(NoopPlatform));
@@ -388,31 +508,12 @@ async fn daemon_enforces_simulator_consent_local_probe_and_part2_compat() -> Res
                 remote: None,
             },
         )?;
-        store.event(&json!({
-            "kind": "status",
-            "threadId": thread_id,
-            "status": "running",
-            "turn": true,
-        }))?;
     }
 
     // Even with a legacy window guard held, unconsented `launch` blocks on `SimulatorDevice`
     // and is denied when declined.
     let _legacy = river_pilot_core::simulator::lifecycle::legacy_window(&core.state.root);
-    let blocked = {
-        let core = core.clone();
-        let thread_id = thread_id.clone();
-        tokio::spawn(async move {
-            river_pilot_core::workflow::execute(
-                &core,
-                &thread_id,
-                "simulator",
-                json!({"action": "launch", "udid": DEVICE, "bundle_id": "ai.example.app"}),
-                true,
-            )
-            .await
-        })
-    };
+    launch_turn(&core, &thread_id).await?;
     let req_id = simulator::until("device consent approval", || {
         events.0.lock().iter().any(|(name, payload)| {
             name == "river-pilot-event"
@@ -448,11 +549,23 @@ async fn daemon_enforces_simulator_consent_local_probe_and_part2_compat() -> Res
         },
     )
     .await?;
+    simulator::until("declined launch turn finishes", || {
+        model.requests.lock().len() >= 2
+            && core
+                .state
+                .store
+                .lock()
+                .thread(&thread_id)
+                .is_ok_and(|thread| thread.status == Status::Idle)
+    })
+    .await?;
     ensure!(
-        tokio::time::timeout(simulator::WAIT, blocked)
-            .await??
-            .is_err(),
+        model.output(1)?.starts_with("Error: "),
         "unconsented launch must be denied when declined"
+    );
+    ensure!(
+        !adb(&machine.log).contains("ai.example.app"),
+        "declined launch must not call adb"
     );
 
     // Once device consent and `SimulatorAction` are allowed, `launch` runs `adb` and opens the
@@ -462,14 +575,18 @@ async fn daemon_enforces_simulator_consent_local_probe_and_part2_compat() -> Res
         .store
         .lock()
         .set_allowed(&thread_id, ApprovalRule::SimulatorAction, true)?;
-    let launched = river_pilot_core::workflow::execute(
-        &core,
-        &thread_id,
-        "simulator",
-        json!({"action": "launch", "udid": DEVICE, "bundle_id": "ai.example.app/.MainActivity"}),
-        true,
-    )
+    launch_turn(&core, &thread_id).await?;
+    simulator::until("allowed launch turn finishes", || {
+        model.requests.lock().len() >= 4
+            && core
+                .state
+                .store
+                .lock()
+                .thread(&thread_id)
+                .is_ok_and(|thread| thread.status == Status::Idle)
+    })
     .await?;
+    let launched: Value = serde_json::from_str(&model.output(3)?)?;
     ensure!(
         launched == json!({"launched": "ai.example.app/.MainActivity"}),
         "{launched}"
@@ -491,6 +608,9 @@ async fn daemon_enforces_simulator_consent_local_probe_and_part2_compat() -> Res
             .any(|(name, payload)| name == "river-pilot-open-document" && payload == &thread_id),
         "launch must emit river-pilot-open-document"
     );
+
+    core.state.agent.shutdown();
+    model.task.abort();
 
     river_pilot_harness::stop_signal::report_from_this_process(
         rustix::process::Signal::TERM.as_raw(),

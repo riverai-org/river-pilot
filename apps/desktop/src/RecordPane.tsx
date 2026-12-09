@@ -427,9 +427,9 @@ export interface WorkspaceFindHandle {
 
 const WORKSPACE_SCROLLER_SELECTOR = [
   ':scope > .document-body:not(p):not(.html-file-preview)',
-  ':scope > .plan-pane .document-body:not(p):not(.plan-live):not(.html-file-preview)',
+  ':scope > .plan-pane .document-body:not(p):not(.html-file-preview)',
   ':scope > .reader-pane .document-body:not(p)',
-  ':scope > .file-editor .document-body:not(p):not(.code-editor-live):not(.html-file-preview)',
+  ':scope > .file-editor .document-body:not(p):not(.html-file-preview)',
   ':scope > .daily',
   ':scope > .memory',
   ':scope > .changes',
@@ -580,6 +580,39 @@ export function RecordPane({
   });
   const [tabSearchOpen, setTabSearchOpen] = useState(false);
   const tabSearchButtonRef = useRef<HTMLButtonElement>(null);
+  const [stripOverflowAt, setStripOverflowAt] = useState<MenuPlace>();
+  const stripOverflowButtonRef = useRef<HTMLButtonElement>(null);
+  const tabSearchAnchorRef = useRef<HTMLElement | null>(null);
+  const syncTabSearchAnchor = (preferred?: HTMLElement | null) => {
+    const primary = tabSearchButtonRef.current;
+    const primaryBox = primary?.getBoundingClientRect();
+    if (primary && primaryBox && (primaryBox.width > 0 || primaryBox.height > 0)) {
+      tabSearchAnchorRef.current = primary;
+      return;
+    }
+    const overflow = stripOverflowButtonRef.current;
+    const overflowBox = overflow?.getBoundingClientRect();
+    if (overflow && overflowBox && (overflowBox.width > 0 || overflowBox.height > 0)) {
+      tabSearchAnchorRef.current = overflow;
+      return;
+    }
+    tabSearchAnchorRef.current = preferred ?? primary ?? overflow;
+  };
+  useEffect(() => {
+    if (!stripOverflowAt || typeof ResizeObserver !== 'function') return;
+    const button = stripOverflowButtonRef.current;
+    const header = button?.closest('.workspace-header');
+    if (!header || !button) return;
+    const observer = new ResizeObserver(() => {
+      const headerBox = header.getBoundingClientRect();
+      const buttonBox = button.getBoundingClientRect();
+      if (headerBox.width > 0 && buttonBox.width === 0 && buttonBox.height === 0) {
+        setStripOverflowAt(undefined);
+      }
+    });
+    observer.observe(header);
+    return () => observer.disconnect();
+  }, [stripOverflowAt]);
   const latestWorkspace = useRef(workspace);
   useLayoutEffect(() => {
     latestWorkspace.current = workspace;
@@ -594,6 +627,8 @@ export function RecordPane({
     setHandledDestination(destination);
   }
   const [viewActions, setViewActions] = useState<HTMLDivElement | null>(null);
+  /** In the active brief's bar, left of its icons: where the brief's view toggle goes. */
+  const [briefView, setBriefView] = useState<HTMLDivElement | null>(null);
   /** The right of the document's action row, beside Reveal, for a document's own icons. */
   const [documentIcons, setDocumentIcons] = useState<HTMLDivElement | null>(null);
   const [dirty, setDirty] = useState<Record<string, boolean>>({});
@@ -990,7 +1025,7 @@ export function RecordPane({
       activeTab.kind === 'new-plan' ||
       (activeTab.kind === 'briefs' && activeTab.briefId)
     ) {
-      if (panel.querySelector('.plan-preview:not(.plan-live), .html-file-preview')) return false;
+      if (panel.querySelector('.plan-preview, .html-file-preview')) return false;
       const artifactId =
         activeTab.kind === 'plan'
           ? activeTab.artifactId
@@ -998,19 +1033,14 @@ export function RecordPane({
             ? activeTab.briefId
             : undefined;
       return !!(
-        panel.querySelector('.plan-source, .plan-live, [role="status"]') ||
+        panel.querySelector('.plan-source, [role="status"]') ||
         (artifactId && !openPlans.plan(artifactId).plan)
       );
     }
     if (activeTab.kind === 'file') {
-      if (
-        panel.querySelector(
-          '.file-preview:not(.code-editor-live), .html-file-preview, .document-error',
-        )
-      )
-        return false;
+      if (panel.querySelector('.file-preview, .html-file-preview, .document-error')) return false;
       return !!panel.querySelector(
-        '.code-editor:not([hidden]), .code-editor-live:not([hidden]), [role="status"], .file-editor > p.muted',
+        '.code-editor:not([hidden]), [role="status"], .file-editor > p.muted',
       );
     }
     return false;
@@ -1495,14 +1525,13 @@ export function RecordPane({
       ).owner
     : undefined;
   // Explicit visibility flag avoids WebKit's stale `:has(:not(:empty))` invalidation
-  // when PlanPane or FileEditor portals Preview/Live/Editor into `.document-view-actions`.
+  // when PlanPane or FileEditor portals the view toggle into `.document-view-actions`.
+  // A brief's toggle goes in its own bar instead.
   const hasViewActions = Boolean(
     activeTab &&
     ((activeTab.kind === 'new-plan' && !!activePlanOwner) ||
-      (activeTab.kind === 'plan' && !!activePlanOwner && !!activePlan && !activePlan.trashed) ||
-      (activeTab.kind === 'briefs' &&
-        !!thread &&
-        !!activeTab.briefId &&
+      (activeTab.kind === 'plan' &&
+        artifactKind(activeTab) !== 'brief' &&
         !!activePlanOwner &&
         !!activePlan &&
         !activePlan.trashed) ||
@@ -2043,6 +2072,8 @@ export function RecordPane({
       setTabSearchOpen(false);
       return;
     }
+    setStripOverflowAt(undefined);
+    syncTabSearchAnchor();
     if (!visible) reveal();
     setTabSearchOpen(true);
   });
@@ -2528,6 +2559,44 @@ export function RecordPane({
   const hintSeen = (next: 'plus' | 'seen') => {
     hintStrip(next);
   };
+  const findShortcut = keyLabel(config, 'find_in_chat');
+  const canFindInPane = Boolean(
+    activeTab && activeTab.kind !== 'browser' && activeTab.kind !== 'image',
+  );
+  const stripOverflowActions: MenuAction[] = [
+    {
+      label: 'Search tabs',
+      icon: 'M5 8l5 5 5-5',
+      shortcut: tabSearchShortcut || undefined,
+      run: () => {
+        syncTabSearchAnchor(stripOverflowButtonRef.current);
+        if (!visible) reveal();
+        setTabSearchOpen(true);
+      },
+    },
+    ...(canFindInPane
+      ? [
+          {
+            label: 'Find in pane',
+            icon: 'M8.5 3a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11 M13 13l4 4',
+            shortcut: findShortcut || undefined,
+            run: () => {
+              openActiveFind();
+            },
+          },
+        ]
+      : []),
+    {
+      label: 'Quick Open',
+      icon: FILE_ICON,
+      shortcut: searchShortcut,
+      unavailable: thread ? undefined : 'Open a thread to search workspace files',
+      run: () => {
+        reveal();
+        setFilePicker(true);
+      },
+    },
+  ];
   /** The file search's button: at the far end of the strip, or in the title bar without one. */
   const quickOpen = (className: string) => (
     <button
@@ -2944,7 +3013,7 @@ export function RecordPane({
             <button
               ref={tabSearchButtonRef}
               type="button"
-              className="pane-menu-toggle strip-tool"
+              className="pane-menu-toggle strip-tool strip-tool-secondary"
               aria-label="Search tabs"
               aria-haspopup="dialog"
               aria-expanded={tabSearchOpen}
@@ -2952,6 +3021,7 @@ export function RecordPane({
               onClick={() => {
                 if (tabSearchOpen) setTabSearchOpen(false);
                 else {
+                  syncTabSearchAnchor(tabSearchButtonRef.current);
                   if (!visible) reveal();
                   setTabSearchOpen(true);
                 }
@@ -2961,16 +3031,12 @@ export function RecordPane({
                 <path d="M4 6.5 8 10.5 12 6.5" />
               </svg>
             </button>
-            {activeTab && activeTab.kind !== 'browser' && activeTab.kind !== 'image' && (
+            {canFindInPane && (
               <button
                 type="button"
-                className="pane-menu-toggle strip-tool"
+                className="pane-menu-toggle strip-tool strip-tool-secondary"
                 aria-label="Find in pane"
-                title={
-                  keyLabel(config, 'find_in_chat')
-                    ? `Find (${keyLabel(config, 'find_in_chat')})`
-                    : 'Find'
-                }
+                title={findShortcut ? `Find (${findShortcut})` : 'Find'}
                 onClick={() => openActiveFind()}
               >
                 <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -2979,7 +3045,36 @@ export function RecordPane({
                 </svg>
               </button>
             )}
-            {quickOpen('pane-menu-toggle strip-tool')}
+            {quickOpen('pane-menu-toggle strip-tool strip-tool-secondary')}
+            <button
+              ref={stripOverflowButtonRef}
+              type="button"
+              className="pane-menu-toggle strip-tool strip-tool-overflow"
+              aria-label="More workspace tools"
+              title="More workspace tools"
+              aria-haspopup="menu"
+              aria-expanded={!!stripOverflowAt}
+              onClick={(event) => {
+                if (tabSearchOpen) setTabSearchOpen(false);
+                setStripOverflowAt(stripOverflowAt ? undefined : belowEnd(event.currentTarget));
+              }}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <circle cx="3.5" cy="8" r="1.1" fill="currentColor" stroke="none" />
+                <circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none" />
+                <circle cx="12.5" cy="8" r="1.1" fill="currentColor" stroke="none" />
+              </svg>
+            </button>
+            {stripOverflowAt && (
+              <ActionMenu
+                at={stripOverflowAt}
+                label="Workspace tools"
+                className="view-menu-items"
+                actions={stripOverflowActions}
+                toggle={stripOverflowButtonRef}
+                close={() => setStripOverflowAt(undefined)}
+              />
+            )}
             {/* At the strip's far end, in a window with room for both: sidebar or tabs. */}
             {placePane && roomForSidebar && (
               <button
@@ -3258,6 +3353,7 @@ export function RecordPane({
                               ? () => moveBriefToNewTab(briefMeta)
                               : undefined
                           }
+                          viewSlot={workspace.active === tab.id ? setBriefView : undefined}
                         />
                         {owner && plan ? (
                           mountBriefEditor && (
@@ -3266,8 +3362,8 @@ export function RecordPane({
                               thread={owner}
                               plan={plan}
                               commands={commandsFor(tab.id)}
-                              viewActions={workspace.active === tab.id ? viewActions : null}
-                              documentActions={workspace.active === tab.id ? documentIcons : null}
+                              viewActions={workspace.active === tab.id ? briefView : null}
+                              documentActions={workspace.active === tab.id ? briefView : null}
                               active={visible && workspace.active === tab.id}
                               changed={(dirty) => editorChanged(tab.id, dirty)}
                               view={(path) => void view(path, owner).catch(fail)}
@@ -3426,6 +3522,7 @@ export function RecordPane({
                             ? (archived) => archiveBrief(briefMeta, archived, tab)
                             : undefined
                         }
+                        viewSlot={workspace.active === tab.id ? setBriefView : undefined}
                       />
                     )}
                     {owner && (plan || tab.kind === 'new-plan') ? (
@@ -3461,8 +3558,20 @@ export function RecordPane({
                             thread={owner}
                             plan={plan}
                             commands={commandsFor(tab.id)}
-                            viewActions={workspace.active === tab.id ? viewActions : null}
-                            documentActions={workspace.active === tab.id ? documentIcons : null}
+                            viewActions={
+                              workspace.active !== tab.id
+                                ? null
+                                : isBriefTab
+                                  ? briefView
+                                  : viewActions
+                            }
+                            documentActions={
+                              workspace.active !== tab.id
+                                ? null
+                                : isBriefTab
+                                  ? briefView
+                                  : documentIcons
+                            }
                             active={visible && workspace.active === tab.id}
                             changed={(dirty, name) => editorChanged(tab.id, dirty, name)}
                             view={(path) => void view(path, owner).catch(fail)}
@@ -3635,7 +3744,7 @@ export function RecordPane({
         </div>
         {tabSearchOpen && (
           <TabSearch
-            anchor={tabSearchButtonRef}
+            anchor={tabSearchAnchorRef}
             openTabs={openTabSearchEntries}
             closedTabs={closedTabSearchEntries}
             onSelectOpen={(id) => {

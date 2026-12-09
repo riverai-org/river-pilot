@@ -63,6 +63,7 @@ internal fun SettingsForm(
     model: AppModel,
     modifier: Modifier,
     scroll: ScrollState,
+    onAddComputer: () -> Unit,
     onAdvanced: () -> Unit,
     onLicenses: () -> Unit,
 ) {
@@ -95,6 +96,7 @@ internal fun SettingsForm(
             statuses = pairingStatuses,
             selected = model.orderingHost.ifEmpty { entries.firstOrNull()?.id.orEmpty() },
             onSelect = model::chooseOrderingHost,
+            onAddComputer = onAddComputer,
         )
         SettingsSection("Appearance") { AppearancePicker(model.appearance, model::chooseAppearance) }
         SettingsSection {
@@ -156,6 +158,7 @@ private fun ComputersSection(
     statuses: Map<String, PairingConnectionStatus>,
     selected: String,
     onSelect: (String) -> Unit,
+    onAddComputer: () -> Unit,
 ) {
     var forgettingId by rememberSaveable { mutableStateOf<String?>(null) }
     val forgettingName = hosts.firstOrNull { it.id == forgettingId }?.name ?: forgettingId?.let { model.pairingFor(it)?.hostName }
@@ -205,7 +208,10 @@ private fun ComputersSection(
             }
         }
         if (hosts.isNotEmpty()) SettingsDivider()
-        PairAnother(model)
+        SettingsRow(Modifier.testTag("add-computer").clickable(role = Role.Button, onClick = onAddComputer)) {
+            Text("Add a computer", Modifier.weight(1f))
+            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
     if (forgettingId != null && forgettingName != null) {
         val targetId = forgettingId!!

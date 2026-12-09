@@ -187,6 +187,12 @@ pub struct Peer {
     /// emitted it; the hub shows the union.
     pub needs_human: Mutex<Value>,
     pub repo_urls: Mutex<Value>,
+    /// Monotonic counters bumped under `needs_human` / `repo_urls` whenever a
+    /// live `river-pilot-needs-human` or `river-pilot-repo-urls` event arrives
+    /// from the peer, so a buffered paged boot tail never overwrites fresher
+    /// live updates that arrived between continuation pages.
+    live_needs_seq: std::sync::atomic::AtomicU64,
+    live_repos_seq: std::sync::atomic::AtomicU64,
     /// Set once this end has the peer's threads and their items.
     pub synced: std::sync::atomic::AtomicBool,
     /// The remote daemon's `emitSeq` sampled before the last applied snapshot,
@@ -199,11 +205,6 @@ pub struct Peer {
     /// non-retired thread skipped by partial `SnapshotSince`, or
     /// `complete_before_read`). Cleared on `start_sync`.
     pub(crate) thread_item_fences: Mutex<HashMap<String, u64>>,
-    /// Deferred non-retired replicas whose `replica_complete` marker was cleared
-    /// on disk (so rollback to an older build fetches them whole and never skips
-    /// missing history), mapped to their pre-reconciliation incremental `CatchUp`
-    /// cursor so `complete_before_read` on this build still fetches incrementally.
-    pub(crate) deferred_cursors: Mutex<HashMap<String, replica::CatchUp>>,
     /// Live events that arrived before the catch-up computed what it must
     /// fetch; applied after it, so an item that lands early cannot hide
     /// the ones before it.
@@ -218,6 +219,8 @@ pub struct Peer {
     /// Threads whose transcript a reader is fetching whole from the owner;
     /// their live events wait in `held` until the fetch has landed.
     pub fetching: Mutex<std::collections::HashSet<String>>,
+    pub(crate) completing: Mutex<HashMap<String, replica::Completion>>,
+    pub(crate) completion_failed: Mutex<HashMap<String, std::time::Instant>>,
     /// When the peer was listed under its host. Its hello may have waited
     /// in `Peers::admit`, so its link's silence counts from here.
     listed: Mutex<tokio::time::Instant>,
@@ -463,16 +466,19 @@ impl Peer {
             session,
             needs_human: Mutex::new(json!([])),
             repo_urls: Mutex::new(json!({})),
+            live_needs_seq: std::sync::atomic::AtomicU64::new(0),
+            live_repos_seq: std::sync::atomic::AtomicU64::new(0),
             synced: std::sync::atomic::AtomicBool::new(false),
             snapshot_emit_seq: std::sync::atomic::AtomicU64::new(0),
             snapshot_open_items: std::sync::atomic::AtomicBool::new(false),
             thread_item_fences: Mutex::new(HashMap::new()),
-            deferred_cursors: Mutex::new(HashMap::new()),
             held: Mutex::new(Held::default()),
             syncing: Arc::new(tokio::sync::Mutex::new(())),
             generation: std::sync::atomic::AtomicU64::new(0),
             retry: Mutex::new(Backoff::default()),
             fetching: Mutex::new(std::collections::HashSet::new()),
+            completing: Mutex::new(HashMap::new()),
+            completion_failed: Mutex::new(HashMap::new()),
             listed: Mutex::new(tokio::time::Instant::now()),
             tail_dirty: std::sync::atomic::AtomicBool::new(false),
             tail_running: std::sync::atomic::AtomicBool::new(false),
@@ -490,18 +496,6 @@ impl Peer {
             .entry(thread_id.to_owned())
             .and_modify(|cur| *cur = (*cur).max(fence))
             .or_insert(fence);
-    }
-
-    pub(crate) fn deferred_cursor(&self, thread_id: &str) -> Option<replica::CatchUp> {
-        self.deferred_cursors.lock().get(thread_id).cloned()
-    }
-
-    pub(crate) fn is_deferred(&self, thread_id: &str) -> bool {
-        self.deferred_cursors.lock().contains_key(thread_id)
-    }
-
-    pub(crate) fn clear_deferred(&self, thread_id: &str) {
-        self.deferred_cursors.lock().remove(thread_id);
     }
 
     /// Starts a new selection epoch and clears any prior `Focus` confirmation.
@@ -545,54 +539,6 @@ impl Peer {
         confirmed
             .as_ref()
             .is_some_and(|(seq, id)| *seq == current && id == thread_id)
-    }
-
-    /// Replaces the deferred set from a snapshot while preserving any earlier
-    /// non-full incremental cursor for a thread that was already deferred.
-    pub(crate) fn set_deferred(&self, entries: Vec<(String, replica::CatchUp)>) {
-        let mut deferred = self.deferred_cursors.lock();
-        let prev = std::mem::take(&mut *deferred);
-        for (id, cu) in entries {
-            let kept = if cu.full()
-                && let Some(earlier) = prev.get(&id)
-                && !earlier.full()
-            {
-                earlier.clone()
-            } else {
-                cu
-            };
-            deferred.insert(id, kept);
-        }
-    }
-
-    /// Defers the item catch-ups of `entries` to their next read
-    /// (`replica::complete_before_read`), merged with a catch-up already
-    /// deferred: the earlier cursor stays, with every item either names.
-    pub(crate) fn defer(&self, entries: Vec<(String, replica::CatchUp)>) {
-        let mut deferred = self.deferred_cursors.lock();
-        for (id, cu) in entries {
-            // A thread deferred again keeps the cursor it had: its copy has
-            // been incomplete since, so a cursor read now would be whole.
-            match deferred.get_mut(&id) {
-                Some(held) if !held.full() && !cu.full() => {
-                    held.after_seq = held.after_seq.min(cu.after_seq);
-                    for item in cu.refresh {
-                        if !held.refresh.contains(&item) {
-                            held.refresh.push(item);
-                        }
-                    }
-                    for item in cu.confirm {
-                        if !held.confirm.contains(&item) {
-                            held.confirm.push(item);
-                        }
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    deferred.insert(id, cu);
-                }
-            }
-        }
     }
 
     /// How long the peer has sent nothing over a link it opened, since it
@@ -1659,7 +1605,7 @@ fn confirm_selection(core: &Core, peer: &Arc<Peer>, thread_id: String, seq: u64)
                 // raced before Focus took effect, so defer incrementally again.
                 let already_deferred = {
                     let store = core.state.store.lock();
-                    !store.replica_complete(&id)? || peer.is_deferred(&id)
+                    !store.replica_complete(&id)?
                 };
                 if already_deferred {
                     Ok(())
@@ -2879,27 +2825,73 @@ fn filter_peer_needs(store: &crate::store::Store, host: &str, payload: &Value) -
     Value::Array(theirs)
 }
 
+fn apply_peer_needs(
+    core: &Core,
+    host: &str,
+    payload: &Value,
+    live: bool,
+    expected_seq: Option<u64>,
+) -> Result<()> {
+    let own = {
+        let store = core.state.store.lock();
+        let theirs = filter_peer_needs(&store, host, payload);
+        if let Some(peer) = core.state.peers.get(host) {
+            let mut guard = peer.needs_human.lock();
+            if live {
+                peer.live_needs_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                *guard = theirs;
+            } else if expected_seq.is_none_or(|seq| {
+                peer.live_needs_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == seq
+            }) {
+                *guard = theirs;
+            } else {
+                return Ok(());
+            }
+        }
+        store.needs_human(None)?
+    };
+    crate::needs_human::relayed(core);
+    core.emit_from(
+        host,
+        "river-pilot-needs-human",
+        merged_needs(core, json!(own)),
+    )
+}
+
+fn apply_peer_repo_urls(
+    core: &Core,
+    host: &str,
+    payload: &Value,
+    live: bool,
+    expected_seq: Option<u64>,
+) -> Result<()> {
+    if let Some(peer) = core.state.peers.get(host) {
+        let mut guard = peer.repo_urls.lock();
+        if live {
+            peer.live_repos_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            *guard = payload.clone();
+        } else if expected_seq.is_none_or(|seq| {
+            peer.live_repos_seq
+                .load(std::sync::atomic::Ordering::Acquire)
+                == seq
+        }) {
+            *guard = payload.clone();
+        } else {
+            return Ok(());
+        }
+    }
+    crate::repo_urls::to_windows(core)
+}
+
 /// Applies one event a linked peer sent, from either kind of session.
 pub fn receive(core: &Core, host: &str, event: &str, payload: &Value) -> Result<()> {
     match event {
-        "river-pilot-needs-human" => {
-            let own = {
-                let store = core.state.store.lock();
-                let theirs = filter_peer_needs(&store, host, payload);
-                if let Some(peer) = core.state.peers.get(host) {
-                    *peer.needs_human.lock() = theirs;
-                }
-                store.needs_human(None)?
-            };
-            crate::needs_human::relayed(core);
-            core.emit_from(host, event, merged_needs(core, json!(own)))
-        }
-        "river-pilot-repo-urls" => {
-            if let Some(peer) = core.state.peers.get(host) {
-                *peer.repo_urls.lock() = payload.clone();
-            }
-            crate::repo_urls::to_windows(core)
-        }
+        "river-pilot-needs-human" => apply_peer_needs(core, host, payload, true, None),
+        "river-pilot-repo-urls" => apply_peer_repo_urls(core, host, payload, true, None),
         // A shared daemon opens nothing here: no menu action, and a
         // document only of a thread it owns.
         "river-pilot-file-action" => {
@@ -3815,7 +3807,6 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
             if !thread.deleted
                 && thread.placement != crate::model::Placement::Retired
                 && !catch_up_ids.contains(thread.id.as_str())
-                && !peer.is_deferred(&thread.id)
                 && store.replica_complete(&thread.id)?
             {
                 thread_fences.insert(thread.id, sf);
@@ -3884,7 +3875,6 @@ pub(crate) async fn sync(core: &Core, peer: &Arc<Peer>, generation: u64) -> Resu
                         return Ok(None);
                     }
                     store.replica_mark_complete(&apply_tid)?;
-                    apply_peer.clear_deferred(&apply_tid);
                 }
                 Ok(Some(applied))
             })
@@ -4098,7 +4088,7 @@ pub const PEER_HEAD: &str = "river-pilot-peer-head";
 /// `{"host": "<owner>", "threads": ["<threadId>", ...]}`.
 pub const TRANSCRIPT_STALE: &str = "river-pilot-transcript-stale";
 
-fn emit_transcript_stale(core: &Core, host: &str, threads: &[String]) {
+pub(crate) fn emit_transcript_stale(core: &Core, host: &str, threads: &[String]) {
     if threads.is_empty() {
         return;
     }
@@ -4190,9 +4180,14 @@ fn refresh(core: &Core, peer: &Arc<Peer>) {
                             ) {
                                 warn!(host = %peer.host, error = %format!("{error:#}"), "emitting peer-synced after peer log boot");
                             }
-                        } else if !tailed.stale_threads.is_empty() {
-                            let stale: Vec<String> = tailed.stale_threads.into_iter().collect();
-                            emit_transcript_stale(&core, &peer.host, &stale);
+                        } else {
+                            if !tailed.stale_threads.is_empty() {
+                                let stale: Vec<String> = tailed.stale_threads.into_iter().collect();
+                                emit_transcript_stale(&core, &peer.host, &stale);
+                            }
+                            if let Some((gap_id, target_seq)) = tailed.shown_gap {
+                                schedule_shown_gap_reconcile(&core, &peer, gap_id, target_seq);
+                            }
                         }
                         crate::peer_rows::pull(&core, &peer);
                     }
@@ -4221,6 +4216,47 @@ fn refresh(core: &Core, peer: &Arc<Peer>) {
             {
                 return;
             }
+        }
+    });
+}
+
+const SHOWN_GAP_RECONCILE: Duration = Duration::from_millis(1500);
+
+fn allows_proactive_stale_reconcile(core: &Core, thread_id: &str) -> bool {
+    core.state
+        .legacy_stale_windows
+        .load(std::sync::atomic::Ordering::Acquire)
+        == 0
+        && core.state.allow_stale_threads.lock().contains(thread_id)
+}
+
+fn schedule_shown_gap_reconcile(core: &Core, peer: &Arc<Peer>, thread_id: String, target_seq: i64) {
+    let (core, peer) = (core.clone(), peer.clone());
+    core.runtime().clone().spawn(async move {
+        tokio::time::sleep(SHOWN_GAP_RECONCILE).await;
+        if !listed(&core, &peer)
+            || !peer.synced()
+            || !allows_proactive_stale_reconcile(&core, &thread_id)
+            || core.state.view.lock().selected.as_deref() != Some(thread_id.as_str())
+        {
+            return;
+        }
+        let still_behind = {
+            let store = core.state.reader.lock();
+            match store.replica_complete(&thread_id) {
+                Ok(false) => store
+                    .conn
+                    .query_row(
+                        "SELECT coalesce(max(seq), 0) FROM items INDEXED BY items_thread_seq WHERE thread_id=?1",
+                        [&thread_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .is_ok_and(|held| held < target_seq),
+                _ => false,
+            }
+        };
+        if still_behind {
+            drop(replica::start_completion(&core, &peer, &thread_id, true));
         }
     });
 }
@@ -4276,6 +4312,7 @@ pub(crate) struct Tailed {
     /// refresh (unselected warm threads, split-view panes, unconfirmed
     /// selections, or settled turns).
     pub(crate) stale_threads: std::collections::BTreeSet<String>,
+    pub(crate) shown_gap: Option<(String, i64)>,
     /// Whether the pass took every thread from the start.
     pub(crate) booted: bool,
     /// The peer's `emitSeq` before its last read: every event it sent up
@@ -4289,10 +4326,30 @@ pub(crate) struct Tailed {
 /// whole of the small tables, the needs and the repository URLs: the
 /// first pass after the link comes up.
 pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Result<Tailed> {
+    tail_pass_with_limit(core, peer, full, TAIL_CALLS).await
+}
+
+#[cfg(test)]
+pub(crate) async fn tail_pass_with_cap(
+    core: &Core,
+    peer: &Arc<Peer>,
+    full: bool,
+    max_calls: usize,
+) -> Result<Tailed> {
+    tail_pass_with_limit(core, peer, full, max_calls).await
+}
+
+async fn tail_pass_with_limit(
+    core: &Core,
+    peer: &Arc<Peer>,
+    full: bool,
+    max_calls: usize,
+) -> Result<Tailed> {
     let host = peer.host.clone();
     let mut tailed = Tailed::default();
     let mut full = full;
     let flags_digest = flag_capability_digest(peer);
+    let mut cursor_advanced = false;
     loop {
         let (cursor, unconfirmed) = {
             let store = core.state.store.lock();
@@ -4326,14 +4383,24 @@ pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Resu
             (true, true) => (None, Vec::new()),
         };
         let Some((generation, after)) = cursor else {
-            boot(core, peer, &mut tailed, &flags_digest).await?;
+            boot(core, peer, &mut tailed, &flags_digest, max_calls).await?;
+            cursor_advanced = true;
             full = false;
             continue;
         };
         let mut extra_ids: Vec<String> = Vec::new();
+        let call_seqs = (
+            peer.live_needs_seq
+                .load(std::sync::atomic::Ordering::Acquire),
+            peer.live_repos_seq
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
         let reply = tail_call(
+            core,
             peer,
             &mut tailed,
+            max_calls,
+            !cursor_advanced,
             json!({
                 "replica": true,
                 "generation": generation,
@@ -4342,6 +4409,7 @@ pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Resu
                 "refresh": refresh,
                 "limitBytes": TAIL_PAGE,
                 "pagedExtra": true,
+                "pagedFlagged": true,
             }),
         )
         .await?;
@@ -4362,7 +4430,8 @@ pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Resu
             .as_str()
             .context("a replica reply names no generation")?
             .to_owned();
-        apply_tail(core, &host, reply.clone(), &mut tailed).await?;
+        let live_seqs = (reply["needs"] == true).then_some(call_seqs);
+        apply_tail(core, &host, reply.clone(), &mut tailed, live_seqs).await?;
         if let Some(remaining) = reply["extraRemaining"].as_array() {
             extra_ids = remaining
                 .iter()
@@ -4370,12 +4439,16 @@ pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Resu
                 .map(str::to_owned)
                 .collect();
         }
+        let mut flagged_next = reply["flaggedNext"].as_str().map(str::to_owned);
         let mut rebased_in_extra = false;
         let mut cont_has_more = false;
         while !extra_ids.is_empty() {
             let cont = tail_call(
+                core,
                 peer,
                 &mut tailed,
+                max_calls,
+                !cursor_advanced,
                 json!({
                     "replica": true,
                     "generation": &generation,
@@ -4396,7 +4469,7 @@ pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Resu
             if cont["more"] == true {
                 cont_has_more = true;
             }
-            apply_tail(core, &host, cont.clone(), &mut tailed).await?;
+            apply_tail(core, &host, cont.clone(), &mut tailed, None).await?;
             extra_ids = cont["extraRemaining"]
                 .as_array()
                 .map(|arr| {
@@ -4406,6 +4479,34 @@ pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Resu
                         .collect()
                 })
                 .unwrap_or_default();
+        }
+        while !rebased_in_extra && let Some(flagged_after) = flagged_next.take() {
+            let cont = tail_call(
+                core,
+                peer,
+                &mut tailed,
+                max_calls,
+                !cursor_advanced,
+                json!({
+                    "replica": true,
+                    "generation": &generation,
+                    "after": through,
+                    "limitBytes": TAIL_PAGE,
+                    "pagedExtra": true,
+                    "pagedFlagged": true,
+                    "flaggedAfter": flagged_after,
+                }),
+            )
+            .await?;
+            if cont["rebase"] == true {
+                rebased_in_extra = true;
+                break;
+            }
+            if cont["more"] == true {
+                cont_has_more = true;
+            }
+            apply_tail(core, &host, cont.clone(), &mut tailed, None).await?;
+            flagged_next = cont["flaggedNext"].as_str().map(str::to_owned);
         }
         if rebased_in_extra {
             info!(%host, "rebase during extra pagination; discarding cursor and booting");
@@ -4417,17 +4518,58 @@ pub(crate) async fn tail_pass(core: &Core, peer: &Arc<Peer>, full: bool) -> Resu
             continue;
         }
         save_cursor(core, &host, &generation, through, &flags_digest)?;
+        if through > after {
+            cursor_advanced = true;
+        }
         if reply["more"] != true && !cont_has_more {
             return Ok(tailed);
         }
     }
 }
 
-async fn tail_call(peer: &Peer, tailed: &mut Tailed, args: Value) -> Result<Value> {
+async fn tail_call(
+    core: &Core,
+    peer: &Peer,
+    tailed: &mut Tailed,
+    max_calls: usize,
+    clear_cursor_on_cap: bool,
+    args: Value,
+) -> Result<Value> {
     tailed.calls += 1;
-    if tailed.calls > TAIL_CALLS {
+    if tailed.calls > max_calls {
+        if clear_cursor_on_cap {
+            // Fail safe when the pass hit the cap without advancing the cursor:
+            // clear the saved cursor so the next pass starts a clean bounded
+            // `boot()` rather than retrying a stalled pass forever. Healthy
+            // multi-pass catch-ups that already advanced and saved `through`
+            // preserve their cursor so the next pass resumes from it.
+            warn!(
+                host = %peer.host,
+                calls = max_calls,
+                "tail pass hit call cap without advancing cursor; clearing peer cursor so the next pass boots cleanly"
+            );
+            if let Err(error) = core
+                .state
+                .store
+                .lock()
+                .conn
+                .execute("DELETE FROM peer_cursors WHERE host=?1", [&peer.host])
+            {
+                warn!(
+                    host = %peer.host,
+                    ?error,
+                    "failed to clear peer cursor after hitting call cap"
+                );
+            }
+        } else {
+            warn!(
+                host = %peer.host,
+                calls = max_calls,
+                "tail pass hit call cap after advancing cursor; preserving saved progress for the next pass"
+            );
+        }
         bail!(
-            "a pass over {}'s log made {TAIL_CALLS} calls and stopped",
+            "a pass over {}'s log made {max_calls} calls and stopped",
             peer.name
         );
     }
@@ -4474,6 +4616,7 @@ async fn boot(
     peer: &Arc<Peer>,
     tailed: &mut Tailed,
     flags_digest: &str,
+    max_calls: usize,
 ) -> Result<()> {
     let host = peer.host.clone();
     tailed.booted = true;
@@ -4485,21 +4628,35 @@ async fn boot(
         .into_iter()
         .map(|thread| thread.id)
         .collect();
-    let (mut next, mut through, mut generation) = (String::new(), None::<i64>, String::new());
+    let (mut next, mut boot_tail, mut through, mut generation) =
+        (String::new(), None::<String>, None::<i64>, String::new());
     let mut listed = HashSet::new();
+    let mut buffered_tail: Vec<Value> = Vec::new();
+    let mut tail_live_seqs: Option<(u64, u64)> = None;
     loop {
-        let reply = tail_call(
-            peer,
-            tailed,
-            json!({
-                "replica": true,
-                "boot": next,
-                "through": through,
-                "generation": generation,
-                "limitBytes": TAIL_PAGE,
-            }),
-        )
-        .await?;
+        let call_seqs = (
+            peer.live_needs_seq
+                .load(std::sync::atomic::Ordering::Acquire),
+            peer.live_repos_seq
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        let mut args = json!({
+            "replica": true,
+            "boot": next,
+            "through": through,
+            "generation": generation,
+            "limitBytes": TAIL_PAGE,
+            "pagedBootTail": true,
+        });
+        if let Some(ref cursor) = boot_tail {
+            args["bootTail"] = json!(cursor);
+        }
+        // Never delete a pre-existing cursor if a boot hits the call cap: a
+        // refresh-triggered boot (`unconfirmed.len() > TAIL_REFRESH`) can enter
+        // `boot()` with a valid cursor still stored, and applied boot pages
+        // confirm replicas as they go so the next pass can resume incrementally
+        // from that cursor instead of restarting boot from scratch.
+        let mut reply = tail_call(core, peer, tailed, max_calls, false, args).await?;
         if reply["rebase"] == true {
             bail!(
                 "{} started another store while its threads were taken",
@@ -4517,7 +4674,45 @@ async fn boot(
             }
         }
         let last = reply["next"].as_str().map(str::to_owned);
-        apply_tail(core, &host, reply, tailed).await?;
+        let tail_next = reply["bootTailNext"].as_str().map(str::to_owned);
+        if reply["bootTailPartial"] == true {
+            if tail_live_seqs.is_none() {
+                tail_live_seqs = Some(call_seqs);
+            }
+            // Buffer partial tail entries until the final boot page arrives so
+            // whole-set replacement in `apply_tail` runs once atomically.
+            if let Some(entries) = reply["entries"].as_array_mut() {
+                let mut rest = Vec::with_capacity(entries.len());
+                for entry in entries.drain(..) {
+                    if matches!(
+                        entry["tbl"].as_str(),
+                        Some("request" | "warp" | "dissolved" | "need" | "repo")
+                    ) {
+                        buffered_tail.push(entry);
+                    } else {
+                        rest.push(entry);
+                    }
+                }
+                *entries = rest;
+            }
+            if reply["entries"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty())
+            {
+                apply_tail(core, &host, reply, tailed, None).await?;
+            }
+            boot_tail = Some(tail_next.context("a partial boot tail names no cursor")?);
+            continue;
+        }
+        if !buffered_tail.is_empty()
+            && let Some(entries) = reply["entries"].as_array_mut()
+        {
+            let mut combined = std::mem::take(&mut buffered_tail);
+            combined.append(entries);
+            *entries = combined;
+        }
+        let live_seqs = tail_live_seqs.or_else(|| (reply["needs"] == true).then_some(call_seqs));
+        apply_tail(core, &host, reply, tailed, live_seqs).await?;
         match last {
             Some(last) => next = last,
             None => break,
@@ -4547,25 +4742,43 @@ async fn boot(
 /// Writes one `sync::replica` reply into this daemon's copies of `host`'s
 /// threads, as the runtime events that would have said the same, so each
 /// write is shown to the windows as a live event is.
-async fn apply_tail(core: &Core, host: &str, reply: Value, tailed: &mut Tailed) -> Result<()> {
+async fn apply_tail(
+    core: &Core,
+    host: &str,
+    reply: Value,
+    tailed: &mut Tailed,
+    live_seqs: Option<(u64, u64)>,
+) -> Result<()> {
     let (core, host) = (core.clone(), host.to_owned());
-    let (threads, deferred, stale_threads) =
-        tokio::task::spawn_blocking(move || apply_tail_blocking(&core, &host, &reply))
+    let (threads, deferred, stale_threads, shown_gap) =
+        tokio::task::spawn_blocking(move || apply_tail_blocking(&core, &host, &reply, live_seqs))
             .await
             .context("joining a peer log apply")??;
     tailed.threads += threads;
     tailed.deferred += deferred;
     if !tailed.booted {
         tailed.stale_threads.extend(stale_threads);
+        if let Some((id, seq)) = shown_gap {
+            match &mut tailed.shown_gap {
+                Some((held_id, held_seq)) if held_id == &id => *held_seq = (*held_seq).max(seq),
+                _ => tailed.shown_gap = Some((id, seq)),
+            }
+        }
     }
     Ok(())
 }
+
+type ShownGap = (String, i64);
+type OpenItemsRow = (String, Vec<Value>, bool, Option<i64>);
+type TailApplied = (usize, usize, Vec<String>, Option<ShownGap>);
+type DeferredOpen = (usize, Vec<String>, Option<ShownGap>);
 
 fn apply_tail_blocking(
     core: &Core,
     host: &str,
     reply: &Value,
-) -> Result<(usize, usize, Vec<String>)> {
+    live_seqs: Option<(u64, u64)>,
+) -> Result<TailApplied> {
     let entries: &[Value] = reply["entries"].as_array().map_or(&[], Vec::as_slice);
     let of = |table: &'static str| {
         entries
@@ -4585,7 +4798,7 @@ fn apply_tail_blocking(
     };
     let mut payloads = Vec::new();
     let mut written = Vec::new();
-    let mut items: Vec<(String, Vec<Value>, bool)> = Vec::new();
+    let mut items: Vec<OpenItemsRow> = Vec::new();
     for (id, row) in of("thread") {
         // A row withheld (a thread whose flags this daemon cannot keep) is gone.
         if row.is_null() || row["gone"] == true {
@@ -4612,7 +4825,12 @@ fn apply_tail_blocking(
             for item in open {
                 payloads.push(json!({"kind": "item", "threadId": id, "item": item}));
             }
-            items.push((id.to_owned(), open.clone(), row["items"] == true));
+            items.push((
+                id.to_owned(),
+                open.clone(),
+                row["items"] == true,
+                row["maxItemSeq"].as_i64(),
+            ));
         }
     }
     // Each queue is its `queue` entry and the `queued` entries of its
@@ -4739,7 +4957,7 @@ fn apply_tail_blocking(
             )
         })?;
     }
-    let (deferred, stale_threads) = defer_open(core, host, items)?;
+    let (deferred, stale_threads, shown_gap) = defer_open(core, host, items)?;
     // The owner's own rows: a catch-up from a build before this one need
     // not ask for them again.
     core.state.store.lock().conn.execute(
@@ -4828,40 +5046,49 @@ fn apply_tail_blocking(
             .filter(|(_, row)| row.is_object())
             .map(|(_, row)| row.clone())
             .collect();
-        receive(core, host, "river-pilot-needs-human", &Value::Array(needs))?;
+        apply_peer_needs(
+            core,
+            host,
+            &Value::Array(needs),
+            false,
+            live_seqs.map(|(n, _)| n),
+        )?;
         let repos: serde_json::Map<String, Value> = of("repo")
             .filter(|(_, row)| !row.is_null())
             .map(|(id, row)| (id.to_owned(), row.clone()))
             .collect();
-        receive(core, host, "river-pilot-repo-urls", &Value::Object(repos))?;
+        apply_peer_repo_urls(
+            core,
+            host,
+            &Value::Object(repos),
+            false,
+            live_seqs.map(|(_, r)| r),
+        )?;
     }
-    Ok((written.len(), deferred, stale_threads))
+    Ok((written.len(), deferred, stale_threads, shown_gap))
 }
 
 /// For each thread a reply carries the open items of: its copy's open items
 /// become the owner's (`open`). When its items changed, or the copy held
 /// open items the owner has settled, the rest waits for the thread's next
 /// read, which catches up from where its copy was complete. Returns the count
-/// of deferred threads and the ids whose cached transcripts windows should
-/// invalidate.
-fn defer_open(
-    core: &Core,
-    host: &str,
-    items: Vec<(String, Vec<Value>, bool)>,
-) -> Result<(usize, Vec<String>)> {
+/// of deferred threads, the ids whose cached transcripts windows should
+/// invalidate, and any unstreamed seq gap on the shown running thread.
+fn defer_open(core: &Core, host: &str, items: Vec<OpenItemsRow>) -> Result<DeferredOpen> {
     if items.is_empty() {
-        return Ok((0, Vec::new()));
+        return Ok((0, Vec::new(), None));
     }
     let Some(peer) = core.state.peers.get(host) else {
-        return Ok((0, Vec::new()));
+        return Ok((0, Vec::new(), None));
     };
     let mut deferred = Vec::new();
     let mut discarded = Vec::new();
     let mut notify = Vec::new();
+    let mut shown_gap = None;
     let selected = core.state.view.lock().selected.clone();
     let count = {
-        let store = core.state.store.lock();
-        for (id, open, changed) in items {
+        let mut store = core.state.store.lock();
+        for (id, open, changed, max_item_seq) in items {
             let Some(thread) = store
                 .find_thread(&id)?
                 .filter(|thread| thread.host == host && !thread.deleted)
@@ -4888,53 +5115,51 @@ fn defer_open(
                     crate::model::Status::Running | crate::model::Status::Delegating
                 );
             if !changed && stale.is_empty() {
-                // If an earlier mid-turn pass deferred this thread without
-                // notifying (while streaming on screen) and this pass settled
-                // it, notify windows now so any missed final items are read.
-                if settled && (!store.replica_complete(&id)? || peer.is_deferred(&id)) {
+                if settled && !store.replica_complete(&id)? {
                     notify.push(id);
                 }
                 continue;
             }
-            // Read before the stale open items go, so the read refreshes them.
             let catch_up = store.replica_catch_up(&id)?;
             store.replica_clear_complete(&id)?;
-            // The shown thread's own live events keep its open items current
-            // while `peer.held` buffers them across `tail_pass`, so only
-            // unselected, unconfirmed, or settled threads need a reread here.
             if !stale.is_empty() && !is_selected {
                 discarded.push((id.clone(), stale));
             }
             if !is_selected || !peer.selection_confirmed(&id) || settled {
                 notify.push(id.clone());
+            } else if let Some(owner_max) = max_item_seq
+                && allows_proactive_stale_reconcile(core, &id)
+            {
+                let held_max: i64 = store.conn.query_row(
+                    "SELECT coalesce(max(seq), 0) FROM items INDEXED BY items_thread_seq WHERE thread_id=?1",
+                    [&id],
+                    |r| r.get(0),
+                )?;
+                if held_max < owner_max {
+                    shown_gap = Some((id.clone(), owner_max));
+                }
             }
             deferred.push((id, catch_up));
         }
-        // Keep `replica_clear_complete` and `peer.defer` atomic under
-        // `store.lock()`, matching `replica::complete_before_read_inner`
-        // (`replica_mark_complete` + `clear_deferred`) so concurrent reads
-        // cannot drop an incremental cursor.
         let count = deferred.len();
-        peer.defer(deferred);
+        store.replica_defer(deferred)?;
         count
     };
-    // Settled on the owner: windows drop them until the read brings them back as they are.
     let payloads: Vec<Value> = discarded
         .into_iter()
         .map(|(id, stale)| json!({"kind": "retry", "threadId": id, "discarded": stale}))
         .collect();
-    // As a row that failed to write, a removal that failed fails the page.
     for result in replica::apply_runtime(core, host, payloads) {
         result.with_context(|| format!("dropping {host}'s settled open items"))?;
     }
-    Ok((count, notify))
+    Ok((count, notify, shown_gap))
 }
 
 /// Defers the item catch-ups of `threads`, copies of `peer`'s threads, to
 /// their next read.
 fn defer_items(core: &Core, peer: &Peer, threads: &[String]) -> Result<()> {
     let mut deferred = Vec::new();
-    let store = core.state.store.lock();
+    let mut store = core.state.store.lock();
     for id in threads {
         if !store
             .find_thread(id)?
@@ -4946,8 +5171,7 @@ fn defer_items(core: &Core, peer: &Peer, threads: &[String]) -> Result<()> {
         store.replica_clear_complete(id)?;
         deferred.push((id.clone(), catch_up));
     }
-    peer.defer(deferred);
-    Ok(())
+    store.replica_defer(deferred)
 }
 
 /// `sync`, for a peer whose log this daemon tails (`tails`): no snapshot,

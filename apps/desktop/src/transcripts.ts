@@ -23,12 +23,19 @@ export function shouldStartupPrefetch(attach: AttachState): boolean {
   return true;
 }
 
+export interface TranscriptStale {
+  host: string;
+  state?: 'offline' | 'syncing' | 'fetching';
+  since?: string;
+}
+
 export interface TranscriptPage {
   threadId: string;
   items: Item[];
   related?: Item[];
   before: number | null;
   latestReplyId?: string | null;
+  stale?: TranscriptStale;
 }
 
 export interface TranscriptState {
@@ -37,6 +44,7 @@ export interface TranscriptState {
   loading: boolean;
   before: number | null;
   latestReplyId?: string | null;
+  stale?: TranscriptStale;
   error?: string;
 }
 
@@ -412,6 +420,7 @@ export function createTranscriptCache(
           before: page.before,
           latestReplyId:
             page.latestReplyId === undefined ? target.state.latestReplyId : page.latestReplyId,
+          stale: earlier ? target.state.stale : page.stale,
           loaded: true,
           loading: false,
         };
@@ -432,7 +441,13 @@ export function createTranscriptCache(
         if (entries.get(threadId) !== target) return;
         notify(threadId);
         if (!target.again) return;
-        const nextMode = target.again;
+        const staleGap =
+          target.state.stale?.state === 'fetching' ||
+          (!!target.state.stale && !target.state.stale.state);
+        const nextMode =
+          target.again === 'rebuild' || target.stale === 'rebuild' || staleGap
+            ? 'rebuild'
+            : target.again;
         target.again = undefined;
         void load(threadId, [], false, undefined, nextMode);
       });
@@ -652,24 +667,23 @@ export function createTranscriptCache(
      * Unsubscribed warm entries are marked to refresh in the background on
      * their next visit so reconnects do not fire a burst of RPCs.
      */
-    reread(threadIds: Iterable<string> = entries.keys()) {
+    reread(threadIds: Iterable<string> = entries.keys(), rebuild = false) {
       for (const threadId of [...threadIds]) {
         const entry = entries.get(threadId);
         if (!entry) continue;
+        if (rebuild) entry.stale = 'rebuild';
+        const staleGap =
+          rebuild ||
+          entry.stale === 'rebuild' ||
+          entry.state.stale?.state === 'fetching' ||
+          (!!entry.state.stale && !entry.state.stale.state);
         if (entry.held) entry.heldReread = true;
         else if (!listeners.has(threadId)) {
           if (entry.request || entry.state.loaded || entry.state.error) entry.needsRefresh = true;
         } else if (entry.request) {
-          entry.again =
-            entry.again === 'rebuild' || entry.stale === 'rebuild' ? 'rebuild' : 'latest';
+          entry.again = entry.again === 'rebuild' || staleGap ? 'rebuild' : 'latest';
         } else if (entry.state.loaded) {
-          void load(
-            threadId,
-            [],
-            false,
-            undefined,
-            entry.stale === 'rebuild' ? 'rebuild' : 'latest',
-          );
+          void load(threadId, [], false, undefined, staleGap ? 'rebuild' : 'latest');
         } else if (entry.state.error) void load(threadId, [], false);
       }
     },

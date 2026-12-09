@@ -272,6 +272,9 @@ pub mod provider;
 pub mod provider_limits;
 #[cfg(test)]
 mod provider_limits_tests;
+pub mod provider_wallet;
+#[cfg(test)]
+mod provider_wallet_tests;
 pub mod providers;
 pub mod purge;
 #[cfg(test)]

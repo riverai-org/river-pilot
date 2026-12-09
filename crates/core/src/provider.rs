@@ -570,6 +570,11 @@ pub struct Preset {
     /// sign-in preset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
+    /// Pay-as-you-go wallet balance and credit top-up endpoints exposed by a
+    /// sign-in preset's service (`crate::provider_wallet`). Kept separate from
+    /// `limits` so percentage-only usage meters never carry dollar amounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallet: Option<Wallet>,
     /// Its providers send `prompt_cache_key` on Chat Completions
     /// (`Dialect::chat_cache_key`), for a service that keeps a conversation
     /// on the replica holding its prompt cache by that field. Here rather
@@ -637,6 +642,20 @@ pub struct Sharing {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Limits {
     pub url: String,
+}
+
+/// Where a sign-in preset's service exposes pay-as-you-go wallet balance and
+/// credit top-up actions (`crate::provider_wallet`): `GET` reads the wallet
+/// snapshot and `POST` initiates saved-card or Checkout top-ups, all with the
+/// account's OAuth session.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Wallet {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub checkout_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub saved_card_url: String,
 }
 
 /// Checks that `icon` is the `d` of one SVG path on the 24×24 grid an icon
@@ -859,6 +878,27 @@ pub(crate) fn parse(file: &str, text: &str) -> Result<Preset> {
             url.scheme() == "https",
             "presets/{file}.toml: limits.url must be https"
         );
+    }
+    if let Some(wallet) = &preset.wallet {
+        ensure!(
+            preset.connect == Connect::SignIn && preset.oauth.is_some(),
+            "presets/{file}.toml: only a preset that signs in through [oauth] exposes a wallet"
+        );
+        for (field, raw) in [
+            ("wallet.url", wallet.url.as_str()),
+            ("wallet.checkoutUrl", wallet.checkout_url.as_str()),
+            ("wallet.savedCardUrl", wallet.saved_card_url.as_str()),
+        ] {
+            if field != "wallet.url" && raw.is_empty() {
+                continue;
+            }
+            let url = reqwest::Url::parse(raw)
+                .with_context(|| format!("presets/{file}.toml: {field} is not a URL"))?;
+            ensure!(
+                url.scheme() == "https",
+                "presets/{file}.toml: {field} must be https"
+            );
+        }
     }
     for provider in &mut preset.providers {
         provider.preset = preset.id.clone();

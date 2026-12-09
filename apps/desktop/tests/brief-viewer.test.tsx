@@ -227,12 +227,19 @@ it('opens briefs in-place inside the Briefs tab (Gmail-style), supports icon act
   expect(container.querySelectorAll('.editor-tab.brief-tab')).toHaveLength(0);
   expect(document.getElementById('tab-briefs')?.textContent).toBe('Briefs');
   expect(history.getState().current.title).toBe('Morning brief');
+  // The view toggle sits in the brief's own bar, left of its icons; no row of its own shows.
   expect(
     container.querySelector('.workspace-document-actions')?.getAttribute('data-view-actions'),
-  ).toBe('shown');
+  ).toBeNull();
+  expect(container.querySelector('.document-view-actions')?.childElementCount).toBe(0);
+  const briefActions = container.querySelector('.brief-bar .brief-bar-actions')!;
+  expect(briefActions.firstElementChild?.className).toBe('brief-bar-view');
   expect(
-    [...container.querySelectorAll('.document-view-actions button')].map((b) => b.textContent),
-  ).toEqual(['Preview', 'Live', 'Editor']);
+    [...briefActions.querySelectorAll('.brief-bar-view button')].map((b) => b.textContent),
+  ).toEqual(['Editor']);
+  expect(
+    briefActions.querySelector('.brief-bar-view + [aria-label="Find in brief"]'),
+  ).not.toBeNull();
 
   // Opening an unread brief automatically marks it read.
   expect(workflow).toHaveBeenCalledWith('worker', 'set_brief_state', {

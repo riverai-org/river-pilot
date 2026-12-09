@@ -233,6 +233,14 @@ pub struct Thread {
     /// older build ignores it and shows the plain failed setup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_removed: Option<RemovedWorktree>,
+    /// Durable marker set once this thread overflows from a free/trace-shared
+    /// provider onto private wallet credits (either via 1-click user action
+    /// or opt-in auto-overflow). Guarantees the thread never silently reverts
+    /// to a trace-shared route when free rolling windows reset. An older
+    /// daemon drops this field when it rewrites the thread row, though the
+    /// explicit `<wallet-provider>/<model>` reference in `model` remains set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub privacy_locked: bool,
     /// The thread was deleted: the row stays, retired and emptied, and
     /// every write to it or its rows fails with `store::Deleted`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

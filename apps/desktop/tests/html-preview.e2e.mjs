@@ -161,7 +161,10 @@ describe('HTML file preview', () => {
       });
 
       await frame().waitForDisplayed();
-      assert.equal(await $('button[aria-pressed="true"]=Preview').isExisting(), true);
+      assert.equal(
+        await $('.document-view-actions button[aria-label="Open editor"]').isExisting(),
+        true,
+      );
       const attributes = await browser.execute((selector) => {
         const element = document.querySelector(selector);
         const { width, height } = element.getBoundingClientRect();

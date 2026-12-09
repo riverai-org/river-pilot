@@ -352,6 +352,7 @@ class ThreadStore(
     private val loads = HashMap<ThreadKey, TranscriptLoad>()
     private val activeTranscripts = HashSet<ThreadKey>()
     private val cachedOrder = ArrayList<ThreadKey>()
+    private val workDetailAnchors = HashMap<Pair<ThreadKey, String>, String>()
     private val cachedBytes = HashMap<ThreadKey, Int>()
     private val deferredReloads = HashSet<ThreadKey>()
     private val bufferedTranscriptEvents = HashMap<ThreadKey, MutableList<RuntimeEvent>>()
@@ -1587,6 +1588,21 @@ class ThreadStore(
         if (current.scrollAnchor != next.scrollAnchor || current.floor != next.floor) setTranscript(key, next)
     }
 
+    /** Saved top visible step ID inside a work-detail sheet, including fetched folded-run children. */
+    fun workDetailAnchor(
+        key: ThreadKey,
+        entryId: String,
+    ): String? = workDetailAnchors[key to entryId]
+
+    fun setWorkDetailAnchor(
+        key: ThreadKey,
+        entryId: String,
+        itemId: String?,
+    ) {
+        if (itemId == null) workDetailAnchors.remove(key to entryId)
+        else workDetailAnchors[key to entryId] = itemId
+    }
+
     private fun metadata(
         host: HostState?,
         thread: String,
@@ -1902,6 +1918,7 @@ class ThreadStore(
     /** Keeps recently viewed transcripts ready when the reader returns. */
     fun releaseTranscript(key: ThreadKey) {
         setTranscriptAnchor(key, entryId = null)
+        workDetailAnchors.keys.removeAll { it.first == key }
         activeTranscripts.remove(key)
         cachedOrder.remove(key)
         cacheReleasedTranscript(key)
@@ -1950,6 +1967,9 @@ class ThreadStore(
 
         /** The largest file `saveAttachment` sends: with base64 it stays under the socket's 16 MiB send queue. */
         const val ATTACHMENT_LIMIT = 8 * 1024 * 1024
+
+        /** Total disk budget across saved sidebars and cached thread previews. */
+        const val CACHE_BUDGET_BYTES: Long = PhoneStorage.CACHE_BUDGET_BYTES
 
         /** How long a picked file waits for its host to load before it is refused. */
         const val READY_WAIT = 30_000L

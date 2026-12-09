@@ -52,10 +52,15 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.CenterAlignedTopAppBar
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.text.format.Formatter
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Surface
+import ai.river.pilot.kit.ThreadStore
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -276,11 +281,17 @@ fun SettingsScreen(
     onDone: () -> Unit,
 ) {
     var advanced by rememberSaveable { mutableStateOf(false) }
+    var addingComputer by rememberSaveable { mutableStateOf(false) }
     val formScroll = rememberScrollState()
     var showLicenses by remember { mutableStateOf(false) }
     if (showLicenses) {
         BackHandler { showLicenses = false }
         ThirdPartyLicensesScreen(onBack = { showLicenses = false })
+        return
+    }
+    if (addingComputer) {
+        BackHandler { addingComputer = false }
+        AddComputerScreen(model, onBack = { addingComputer = false })
         return
     }
     BackHandler(enabled = advanced) { advanced = false }
@@ -297,9 +308,17 @@ fun SettingsScreen(
         },
     ) { padding ->
         if (!advanced) {
-            SettingsForm(model, Modifier.padding(padding), formScroll, onAdvanced = { advanced = true }, onLicenses = { showLicenses = true })
+            SettingsForm(
+                model,
+                Modifier.padding(padding),
+                formScroll,
+                onAddComputer = { addingComputer = true },
+                onAdvanced = { advanced = true },
+                onLicenses = { showLicenses = true },
+            )
             return@Scaffold
         }
+        val context = LocalContext.current
         val store = model.store
         val hosts by store.hosts.collectAsStateWithLifecycle()
         val connection by store.connection.collectAsStateWithLifecycle()
@@ -309,6 +328,13 @@ fun SettingsScreen(
         val error by store.error.collectAsStateWithLifecycle()
         val dashboardErrors by model.dashboard.errors.collectAsStateWithLifecycle()
         val now = System.currentTimeMillis()
+        var copiedDiagnostics by remember { mutableStateOf(false) }
+        LaunchedEffect(copiedDiagnostics) {
+            if (copiedDiagnostics) {
+                kotlinx.coroutines.delay(1_500)
+                copiedDiagnostics = false
+            }
+        }
         LazyColumn(Modifier.padding(padding).fillMaxSize(), contentPadding = pagePadding, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val pairedList = model.pairings
             item { SavedConversations(model) }
@@ -332,6 +358,7 @@ fun SettingsScreen(
                     val status = pairingStatuses[pairing.hostId]
                     val state = status?.state ?: connection
                     val failure = status?.lastFailure
+                    val endpointDiag = model.endpointDiagnostics(pairing.hostId)
                     item(key = "heading-${pairing.hostId}") { Heading(pairing.hostName) }
                     pairing.pinned?.let { pinned ->
                         item(key = "addr-${pairing.hostId}") { Field("Address", address(pinned.url)) }
@@ -340,6 +367,12 @@ fun SettingsScreen(
                         item(key = "ep-${pairing.hostId}") { Field("Endpoint", iroh.endpointId.take(16) + "…") }
                         item(key = "path-${pairing.hostId}") {
                             Field("Path", irohPaths[iroh.endpointId]?.description ?: "Not connected over Iroh")
+                        }
+                        item(key = "relay-${pairing.hostId}") {
+                            Field("Relay", endpointDiag?.homeRelay ?: "none")
+                        }
+                        endpointDiag?.lastError?.let { lastErr ->
+                            item(key = "diag-err-${pairing.hostId}") { Field("Last error", lastErr) }
                         }
                     }
                     item(key = "conn-${pairing.hostId}") {
@@ -365,18 +398,44 @@ fun SettingsScreen(
                         )
                     }
                 }
+                item(key = "copy-diagnostics") {
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                context.getSystemService(ClipboardManager::class.java)
+                                    ?.setPrimaryClip(ClipData.newPlainText("River Pilot diagnostics", model.diagnosticsReport()))
+                                copiedDiagnostics = true
+                            }
+                        },
+                        modifier = Modifier.testTag("copy-diagnostics"),
+                    ) {
+                        Text(
+                            stringResource(
+                                if (copiedDiagnostics) R.string.settings_diagnostics_copied
+                                else R.string.settings_copy_diagnostics,
+                            ),
+                        )
+                    }
+                }
             }
 
             val diagnostics = listOfNotNull(model.startupError, error) + hosts.mapNotNull { it.error } + dashboardErrors.toSortedMap().values
-            if (diagnostics.isNotEmpty()) {
-                item { Heading("Diagnostics") }
+            item(key = "diagnostics-heading") { Heading("Diagnostics") }
+            if (diagnostics.isEmpty()) {
+                item(key = "diagnostics-empty") {
+                    Caption(stringResource(R.string.settings_diagnostics_empty))
+                }
+            } else {
                 items(diagnostics) { line -> SelectionContainer { Text(line, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace) } }
-                item {
-                    TextButton(onClick = {
+            }
+            item(key = "diagnostics-reconnect") {
+                TextButton(
+                    onClick = {
                         model.reconnect()
                         store.resync()
-                    }) { Text("Refresh") }
-                }
+                    },
+                    modifier = Modifier.testTag("advanced-reconnect"),
+                ) { Text(stringResource(R.string.settings_reconnect)) }
             }
 
             item { Heading("Build") }
@@ -398,7 +457,16 @@ private fun SavedConversations(model: AppModel) {
     LaunchedEffect(model) { readSize() }
     Column {
         Heading(stringResource(R.string.settings_saved_conversations))
-        size?.let { Field(stringResource(R.string.settings_cache), Formatter.formatFileSize(context, it)) }
+        size?.let {
+            Field(
+                stringResource(R.string.settings_cache),
+                stringResource(
+                    R.string.settings_cache_usage,
+                    Formatter.formatFileSize(context, it),
+                    Formatter.formatFileSize(context, ThreadStore.CACHE_BUDGET_BYTES),
+                ),
+            )
+        }
         TextButton(
             enabled = !clearing && (size ?: 0L) > 0,
             onClick = {
@@ -704,24 +772,66 @@ private fun PairingOffline(model: AppModel) {
     )
 }
 
+/** Dedicated "Add a computer" screen pushed from Settings, with full instructions and auto-dismiss on completion. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun PairAnother(model: AppModel) {
-    var open by rememberSaveable { mutableStateOf(false) }
+internal fun AddComputerScreen(
+    model: AppModel,
+    onBack: () -> Unit,
+) {
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     var link by rememberPairingLinkDraft(model)
-    val scan = rememberScanner(model)
-    if (!open) {
-        SettingsRow(Modifier.testTag("add-computer").clickable(role = Role.Button) { open = true }) {
-            Text("Add a computer", Modifier.weight(1f))
-            Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    } else {
-        Column(Modifier.padding(16.dp)) {
-            PairingForm(
-                model = model,
-                link = link,
-                onLinkChange = { link = it },
-                scan = scan,
+    val initialCompletions = remember { model.pairingCompletions }
+    LaunchedEffect(model.pairingCompletions) {
+        if (model.pairingCompletions != initialCompletions) onBack()
+    }
+    val scrollToTop: () -> Unit = { scope.launch { listState.scrollToItem(0) } }
+    val scan = rememberScanner(model, onScanned = scrollToTop)
+    val state = model.pairingState
+    LaunchedEffect(state) {
+        if (state !is AppModel.PairingState.Idle) listState.scrollToItem(0)
+    }
+    Scaffold(
+        topBar = {
+            CenterAlignedTopAppBar(
+                expandedHeight = RiverPilotMetrics.topBarHeight,
+                title = { Text("Add a computer", style = MaterialTheme.typography.titleMedium) },
+                navigationIcon = {
+                    IconButton(onClick = onBack, modifier = Modifier.testTag("add-computer-back")) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.inbox_back))
+                    }
+                },
             )
+        },
+    ) { padding ->
+        LazyColumn(
+            Modifier.padding(padding).fillMaxSize().testTag("add-computer-list"),
+            state = listState,
+            contentPadding = pagePadding,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (state !is AppModel.PairingState.Idle) {
+                item(key = "pairing-status") { PairingStatus(model, state) }
+            }
+            item(key = "on-your-computer") { Heading("On your computer") }
+            item(key = "step-1") { Text("1. In River Pilot, open Settings → Phones.") }
+            item(key = "step-2") {
+                Text(
+                    "2. Turn on Allow phones to connect. An older River Pilot also asks for an address this phone can reach: the same Wi-Fi, Tailscale or WireGuard.",
+                )
+            }
+            item(key = "step-3") { Text("3. Choose Pair a phone.") }
+            item(key = "on-this-phone") { Heading("On this phone") }
+            item(key = "pairing-form") {
+                PairingForm(
+                    model = model,
+                    link = link,
+                    onLinkChange = { link = it },
+                    scan = scan,
+                    onSubmitted = scrollToTop,
+                )
+            }
         }
     }
 }
@@ -752,39 +862,52 @@ fun OfferedLinkDialog(
     )
 }
 
-/** A pairing attempt's progress or failure, over the screens of a River Pilot still paired. */
+/**
+ * Non-blocking top banner showing a pairing attempt's progress, 6-digit approval code, or failure
+ * over the screens of already-paired computers so they remain usable.
+ */
 @Composable
-fun PairingProgressDialog(model: AppModel) {
-    when (val state = model.pairingState) {
-        AppModel.PairingState.Idle -> {}
-        is AppModel.PairingState.Pairing ->
-            AlertDialog(
-                onDismissRequest = {},
-                title = { Text("Pairing with ${state.name}") },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        val digits = state.digits
+fun PairingBanner(model: AppModel) {
+    val state = model.pairingState
+    if (state is AppModel.PairingState.Idle) return
+    Surface(
+        modifier = Modifier.fillMaxWidth().testTag("pairing-banner"),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
+        Column(Modifier.statusBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            when (state) {
+                AppModel.PairingState.Idle -> Unit
+                is AppModel.PairingState.Pairing -> {
+                    val digits = state.digits
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (digits == null) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                                Text("Connecting…")
-                            }
-                            PairingOffline(model)
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("Pairing with ${state.name}…", Modifier.weight(1f))
                         } else {
-                            ConfirmOnComputer(state.name, digits)
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("Confirm on ${state.name}. It should show", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    digits.chunked(3).joinToString(" "),
+                                    Modifier.testTag("pairing-digits").semantics { contentDescription = digits.toList().joinToString(" ") },
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
                         }
+                        TextButton(onClick = model::cancelPairing, modifier = Modifier.testTag("pairing-cancel")) { Text("Cancel") }
                     }
-                },
-                confirmButton = {},
-                dismissButton = { TextButton(onClick = model::cancelPairing) { Text("Cancel") } },
-            )
-        is AppModel.PairingState.Failed ->
-            AlertDialog(
-                onDismissRequest = model::dismissPairingFailure,
-                title = { Text("Couldn’t pair") },
-                text = { Text(state.reason) },
-                confirmButton = { TextButton(onClick = model::dismissPairingFailure) { Text("OK") } },
-            )
+                    if (digits == null) PairingOffline(model)
+                }
+                is AppModel.PairingState.Failed -> {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(state.reason, Modifier.weight(1f).testTag("pairing-error"), color = MaterialTheme.colorScheme.error)
+                        TextButton(onClick = model::dismissPairingFailure, modifier = Modifier.testTag("pairing-dismiss")) { Text("OK") }
+                    }
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = RiverPilotPalette.border)
+        }
     }
 }
 

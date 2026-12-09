@@ -1906,7 +1906,6 @@ nav {
 .markdown p {
   margin: 10px 0;
 }
-/* Keeps the 2px vertical footprint matched to Live preview's `.cm-lp-rule`. */
 .markdown hr {
   box-sizing: border-box;
   height: 2px;
@@ -6552,6 +6551,67 @@ body,
   font-size: 11px;
   color: var(--muted);
 }
+.usage-wallet-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.usage-wallet-amount {
+  font-size: 16px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.usage-wallet-amount[data-tone='warn'] {
+  color: var(--warning);
+}
+.usage-wallet-amount[data-tone='exhausted'] {
+  color: var(--error);
+}
+.route-privacy-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.route-privacy-pill[data-privacy='private'] {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+  color: var(--text);
+}
+.route-privacy-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+  flex: none;
+}
+.route-privacy-pill[data-privacy='private'] .route-privacy-dot {
+  background: var(--accent);
+}
+.overflow-cta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.overflow-cta-meta,
+.overflow-cta-status {
+  margin: 0;
+  font-size: 12px;
+}
+.error-overflow-actions {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
 .context-menu.usage-limits-menu .usage-limits-footer {
   border-top: 1px solid var(--border);
   padding: 4px;
@@ -7810,10 +7870,13 @@ body,
   min-width: 0;
   border-bottom: 1px solid var(--border);
   background: var(--canvas);
+  container-type: inline-size;
+  container-name: workspace-header;
 }
 .workspace-document-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
   flex: none;
   min-width: 0;
@@ -7827,7 +7890,6 @@ body,
   display: none;
 }
 .workspace-document-actions > .workspace-file-actions {
-  margin-left: auto;
   padding: 0;
 }
 /* A document's own icons, at the right of the row beside Reveal, spaced as
@@ -7837,7 +7899,6 @@ body,
   align-items: center;
   gap: 4px;
   flex: none;
-  margin-left: auto;
 }
 .document-file-actions:empty {
   display: none;
@@ -7845,11 +7906,13 @@ body,
 .document-file-actions:not(:empty) + .workspace-file-actions {
   margin-left: -2px;
 }
+/* At the right of the row, immediately left of the document's icons. */
 .document-view-actions {
   display: flex;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  margin-left: auto;
 }
 .plan-build {
   --accent: var(--warning);
@@ -7861,27 +7924,26 @@ body,
 .document-view-actions:not([data-view-actions='shown']):empty {
   display: none;
 }
-.document-view-switch {
-  display: flex;
-  gap: 2px;
-  padding: 2px;
+.document-view-toggle {
+  flex: none;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
   border-radius: 6px;
-  background: var(--surface);
-}
-.document-view-switch button {
-  border: 0;
   background: transparent;
   color: var(--muted);
-  padding: 3px 7px;
   font-size: 11px;
 }
-.document-view-switch button:hover {
+.document-view-toggle:hover {
   background: var(--hover);
   color: var(--text);
 }
-.document-view-switch button[aria-pressed='true'] {
-  background: var(--selected);
-  color: var(--text);
+.brief-bar-view {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.brief-bar-view:empty {
+  display: none;
 }
 .workspace-shortcuts {
   display: flex;
@@ -7997,13 +8059,14 @@ body,
   opacity: 0.12;
   user-select: none;
 }
-/* The tabs and the + button beside them share the space between chat-tab and strip-tools. */
+/* The tabs and the + button beside them share the space between chat-tab and strip-tools.
+   Never shrink below the Views (+) button's own width so strip-tools can never paint over it. */
 .workspace-tab-area {
   display: flex;
   align-items: center;
   flex: 1 1 0;
   height: 100%;
-  min-width: 0;
+  min-width: calc(var(--tab-height) + 6px);
   container-type: inline-size;
 }
 .editor-tabstrip {
@@ -8012,7 +8075,8 @@ body,
   flex: 0 1 auto;
   height: 100%;
   min-width: 0;
-  max-width: 100%;
+  max-width: calc(100% - var(--tab-height) - 6px);
+  overflow: hidden;
 }
 /* Pinned tabs stay fixed on the left even while unpinned tabs scroll; cap their width in narrow panes. */
 .editor-tabs-pinned {
@@ -8114,12 +8178,15 @@ body,
 .chat-tab + .workspace-tab-area .editor-tabs {
   padding-left: 0;
 }
-/* The chat, the first tab of the strip while the pane is in the chat's place. It stays put. */
+/* The chat, the first tab of the strip while the pane is in the chat's place. It stays put,
+   shrinking only when a narrow takeover column would otherwise push strip tools out of reach. */
 .chat-tab {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
   height: var(--tab-height);
   margin-left: 6px;
   padding: 0 10px;
@@ -8141,6 +8208,7 @@ body,
   background: var(--hover);
 }
 .chat-tab > span {
+  min-width: 0;
   max-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -8173,6 +8241,20 @@ body,
   height: var(--tab-height);
   padding: 0;
   border-radius: 8px;
+}
+.strip-tool-overflow {
+  display: none;
+}
+/* In narrow panes, collapse secondary strip tools (Search tabs, Find in pane, Quick Open) into
+   the overflow menu so tabs, Views (+), and pane placement stay unobstructed and every tool
+   remains reachable by mouse. */
+@container workspace-header (max-width: 240px) {
+  .strip-tool-secondary {
+    display: none;
+  }
+  .strip-tool-overflow {
+    display: grid;
+  }
 }
 /* A quiet tab strip: names side by side with a hairline between, the open one a soft pill. */
 .editor-tab {
@@ -9490,203 +9572,6 @@ body,
   flex-direction: column;
   flex: 1;
   min-height: 0;
-}
-/* Live preview sits in the preview's own container and grows with the document. */
-.plan-editor.live {
-  flex: none;
-  overflow: visible;
-  background: transparent;
-}
-.code-editor-live {
-  min-height: 0;
-}
-
-/* Live preview: the editor reads like the document preview (`.markdown`). */
-.cm-editor.cm-live-preview {
-  height: auto;
-  background: transparent;
-  /* The preview's block margins, from `.markdown` and the browser's defaults;
-     a heading's are in its own font size. Live has no margin collapsing, so
-     the blank line between two blocks takes the larger of their margins. */
-  --lp-h1-top: calc(0.67 * 24px);
-  --lp-h1-bottom: calc(0.67 * 24px);
-  --lp-h2-top: calc(1.8 * 18px);
-  --lp-h2-bottom: calc(0.83 * 18px);
-  --lp-h3-top: 15px;
-  --lp-h3-bottom: 15px;
-  --lp-h4-top: calc(1.33 * var(--font-reading));
-  --lp-h4-bottom: calc(1.33 * var(--font-reading));
-  --lp-h5-top: calc(1.67 * 0.83 * var(--font-reading));
-  --lp-h5-bottom: calc(1.67 * 0.83 * var(--font-reading));
-  --lp-h6-top: calc(2.33 * 0.67 * var(--font-reading));
-  --lp-h6-bottom: calc(2.33 * 0.67 * var(--font-reading));
-  --lp-block-top: var(--font-reading);
-  --lp-block-bottom: var(--font-reading);
-  --lp-rule-top: calc(0.5 * var(--font-reading));
-  --lp-rule-bottom: calc(0.5 * var(--font-reading));
-}
-.cm-editor.cm-live-preview .cm-scroller {
-  overflow: visible;
-  font-family: inherit;
-  font-size: var(--font-reading);
-  line-height: 1.65;
-}
-.cm-editor.cm-live-preview .cm-gutters {
-  display: none;
-}
-.cm-editor.cm-live-preview .cm-content {
-  padding: 0;
-}
-.cm-editor.cm-live-preview .cm-placeholder {
-  color: var(--muted);
-  font-style: italic;
-}
-/* Unset margins are a paragraph's. */
-.cm-editor.cm-live-preview .cm-line.cm-lp-blank {
-  line-height: max(var(--lp-above, 10px), var(--lp-below, 10px));
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-gap {
-  padding-top: max(var(--lp-above, 10px), var(--lp-below, 10px));
-}
-/* The first block's top margin collapses with any margin above the editor,
-   such as a plan overview's 20px. */
-.cm-editor.cm-live-preview .cm-line.cm-lp-start {
-  padding-top: calc(max(var(--lp-lead, 0px), var(--lp-below, 10px)) - var(--lp-lead, 0px));
-}
-.plan-live:has(> .plan-overview) {
-  --lp-lead: 20px;
-}
-.cm-editor.cm-live-preview .cm-activeLine {
-  background: transparent;
-}
-.cm-editor.cm-live-preview .tok-link {
-  color: inherit;
-}
-.cm-editor.cm-live-preview .cm-lp-syntax,
-.cm-editor.cm-live-preview .cm-lp-list-source {
-  color: var(--muted);
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-heading {
-  font-weight: 600;
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-h1 {
-  font-size: 24px;
-  line-height: 1.35;
-  letter-spacing: -0.015em;
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-h2 {
-  font-size: 18px;
-  letter-spacing: -0.01em;
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-h3 {
-  font-size: 15px;
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-h5 {
-  font-size: 0.83em;
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-h6 {
-  font-size: 0.67em;
-  color: var(--muted);
-}
-.cm-editor.cm-live-preview .cm-lp-link,
-.cm-editor.cm-live-preview .cm-lp-link .tok-link {
-  color: var(--accent);
-  text-decoration: underline;
-  text-decoration-color: var(--accent);
-}
-.cm-editor.cm-live-preview .cm-lp-inline-code,
-.cm-editor.cm-live-preview .cm-line.cm-lp-code,
-.cm-editor.cm-live-preview .cm-line.cm-lp-table-source,
-.cm-editor.cm-live-preview .cm-lp-list-source,
-.cm-editor.cm-live-preview .cm-lp-indent {
-  font-family: var(--mono);
-}
-.cm-editor.cm-live-preview .cm-lp-inline-code {
-  font-size: 0.9em;
-  padding: 1px 5px;
-  border: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-  border-radius: 4px;
-  background: var(--surface);
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-code {
-  padding: 0 14px;
-  border: solid var(--border);
-  border-width: 0 1px;
-  background: var(--panel);
-  /* The preview's `pre` lines (11px) around `code` text at 0.9em. */
-  font-size: calc(0.9 * 11px);
-  line-height: calc(1.65 * 11px);
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-code-first {
-  padding-top: 14px;
-  border-top-width: 1px;
-  border-top-left-radius: 5px;
-  border-top-right-radius: 5px;
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-code-last {
-  padding-bottom: 14px;
-  border-bottom-width: 1px;
-  border-bottom-left-radius: 5px;
-  border-bottom-right-radius: 5px;
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-fence {
-  font-size: 0;
-  line-height: 0;
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-table-source {
-  font-size: 0.9em;
-}
-/* A rule is as tall as the preview's `hr`. */
-.cm-editor.cm-live-preview .cm-line.cm-lp-rule {
-  font-size: 0;
-  line-height: 2px;
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-quote {
-  padding-left: 14px;
-  border-left: 2px solid color-mix(in srgb, var(--accent) 55%, var(--border));
-  color: var(--muted);
-}
-.cm-editor.cm-live-preview .cm-line.cm-lp-list {
-  padding-left: var(--lp-indent);
-  text-indent: calc(-1 * var(--lp-indent));
-}
-.cm-editor.cm-live-preview .cm-lp-list-marker,
-.cm-editor.cm-live-preview .cm-lp-indent {
-  display: inline-block;
-  text-indent: 0;
-}
-.cm-editor.cm-live-preview .cm-lp-list-marker {
-  box-sizing: border-box;
-  width: var(--lp-indent);
-  padding-right: 0.25em;
-  text-align: right;
-}
-.cm-editor.cm-live-preview .cm-lp-bullet {
-  display: list-item;
-  width: 0;
-  margin-left: calc(100% + 0.25em);
-  list-style-position: outside;
-}
-.cm-editor.cm-live-preview .cm-lp-task {
-  margin: 0 4px 0 1px;
-  vertical-align: -2px;
-}
-.cm-editor.cm-live-preview .cm-lp-hr {
-  display: inline-block;
-  width: 100%;
-  vertical-align: middle;
-  border-top: 1px solid var(--border);
-}
-.cm-editor.cm-live-preview .cm-lp-block {
-  padding: 2px 0;
-  white-space: normal;
-  cursor: text;
-}
-.cm-editor.cm-live-preview .cm-lp-block > :first-child {
-  margin-top: 0;
-}
-.cm-editor.cm-live-preview .cm-lp-block > :last-child {
-  margin-bottom: 0;
 }
 .editor-tab .close-tab {
   position: relative;

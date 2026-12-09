@@ -103,7 +103,8 @@ type ItemsHook = Box<dyn Fn(&str) + Send + Sync>;
 type ReplyHook = Box<dyn Fn(&mut Value) + Send + Sync>;
 
 struct LiveSession {
-    remote: Core,
+    remote: Mutex<Option<Core>>,
+    remote_host: String,
     hub_host: String,
     connected: AtomicBool,
     capabilities: Vec<String>,
@@ -125,6 +126,17 @@ struct LiveSession {
     policy: Mutex<crate::session::CallPolicy>,
     /// Rewrites each replica reply on its way back, as a damaged one would be.
     reply_hook: Mutex<Option<ReplyHook>>,
+    /// Rewrites each replica request's `args` before the owner handles it (e.g. to simulate an older owner).
+    args_hook: Mutex<Option<ReplyHook>>,
+    /// Optional one-shot gate pausing the first non-empty `bootTail` pull so a
+    /// test can cleanly restart the owner via `stop_all_tests::reopen_with`
+    /// between continuation pages.
+    boot_tail_gate: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     items_hook: Mutex<Option<ItemsHook>>,
 }
 
@@ -141,8 +153,10 @@ impl LiveSession {
     }
 
     fn with(remote: Core, hub_host: String, tails: bool) -> Arc<Self> {
+        let remote_host = remote.state.host.clone();
         Arc::new(Self {
-            remote,
+            remote: Mutex::new(Some(remote)),
+            remote_host,
             hub_host,
             connected: AtomicBool::new(true),
             capabilities: crate::peers::dial_capabilities()
@@ -162,6 +176,8 @@ impl LiveSession {
             fail_replica: AtomicUsize::new(0),
             policy: Mutex::new(crate::session::CallPolicy::default()),
             reply_hook: Mutex::new(None),
+            args_hook: Mutex::new(None),
+            boot_tail_gate: Mutex::new(None),
             items_hook: Mutex::new(None),
         })
     }
@@ -170,11 +186,17 @@ impl LiveSession {
 impl Session for LiveSession {
     fn request(
         &self,
-        request: Request,
+        mut request: Request,
     ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
         Box::pin(async move {
             if !self.connected.load(Ordering::Relaxed) {
                 bail!("{}remote offline", crate::link::LINK_ERROR);
+            }
+            if let Request::Pull { args, .. } = &mut request
+                && args["replica"] == true
+                && let Some(hook) = self.args_hook.lock().as_ref()
+            {
+                hook(args);
             }
             match &request {
                 Request::Pull { args, .. } if args["replica"] == true => {
@@ -191,6 +213,18 @@ impl Session for LiveSession {
                     }
                     if let Some(hook) = self.tail_hook.lock().as_ref() {
                         hook();
+                    }
+                    let gate = if args["bootTail"]
+                        .as_str()
+                        .is_some_and(|cursor| !cursor.is_empty())
+                    {
+                        self.boot_tail_gate.lock().take()
+                    } else {
+                        None
+                    };
+                    if let Some((ready, resume)) = gate {
+                        let _ = ready.send(());
+                        let _ = resume.await;
                     }
                 }
                 Request::Snapshot | Request::SnapshotSince { .. } => {
@@ -225,9 +259,14 @@ impl Session for LiveSession {
                 tokio::time::sleep(rtt).await;
             }
             let policy = self.policy.lock().clone();
+            let remote = self
+                .remote
+                .lock()
+                .clone()
+                .expect("LiveSession remote core taken");
             let replica = matches!(&request, Request::Pull { args, .. } if args["replica"] == true);
             let mut reply = crate::session::handle_in_with_policy(
-                &self.remote,
+                &remote,
                 Actor::Peer(self.hub_host.clone()),
                 request,
                 None,
@@ -252,7 +291,7 @@ impl Session for LiveSession {
             "state": if self.connected() { "connected" } else { "reconnecting" },
             "data": if self.connected() { "up" } else { "down" },
             "daemon": {
-                "host": self.remote.state.host,
+                "host": self.remote_host,
                 "capabilities": self.capabilities,
             }
         })
@@ -742,12 +781,8 @@ async fn partial_snapshot_since_skips_unchanged_threads_and_superseded_sync_abor
         "deferred changed thread must clear replica_complete on disk for rollback safety"
     );
     assert!(
-        hub.state
-            .peers
-            .get(&remote_host)
-            .unwrap()
-            .is_deferred(&ids[1]),
-        "unselected changed thread must preserve incremental cursor in peer.deferred_cursors"
+        hub.state.store.lock().replica_deferred(&ids[1])?.is_some(),
+        "unselected changed thread must preserve incremental cursor in replica_deferred"
     );
     assert!(
         hub.state.store.lock().replica_complete(&ids[2])?,
@@ -1652,7 +1687,8 @@ async fn mixed_version_peer_without_agent_reads_marks_unsynced_stale_and_preserv
     // Register peer WITHOUT `PEER_AGENT_READS` capability (older LINK_LEVEL=2 daemon)
     // and with `synced = false` (simulating lag/catch-up).
     let session = Arc::new(LiveSession {
-        remote: remote.clone(),
+        remote_host: remote.state.host.clone(),
+        remote: Mutex::new(Some(remote.clone())),
         hub_host: hub.state.host.clone(),
         connected: AtomicBool::new(true),
         capabilities: vec![crate::link::SNAPSHOT_SINCE.to_owned()],
@@ -1669,6 +1705,8 @@ async fn mixed_version_peer_without_agent_reads_marks_unsynced_stale_and_preserv
         fail_replica: AtomicUsize::new(0),
         policy: Mutex::new(crate::session::CallPolicy::default()),
         reply_hook: Mutex::new(None),
+        args_hook: Mutex::new(None),
+        boot_tail_gate: Mutex::new(None),
         items_hook: Mutex::new(None),
     });
     let peer = Arc::new(Peer::new(
@@ -4649,7 +4687,7 @@ async fn peer_tail_notices_bring_each_change() -> Result<()> {
         store.create(&b, "B", ws("/work", None, None))?;
     }
     let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
-    let peer = link(&hub, &remote, session.clone()).await?;
+    link(&hub, &remote, session.clone()).await?;
 
     let c = Uuid::new_v4().to_string();
     {
@@ -4678,7 +4716,7 @@ async fn peer_tail_notices_bring_each_change() -> Result<()> {
     })
     .await?;
     assert!(
-        peer.is_deferred(&a),
+        hub.state.store.lock().replica_deferred(&a)?.is_some(),
         "a thread whose items changed waits for its read"
     );
     assert!(hub.state.store.lock().item(&a, "r1")?.is_none());
@@ -5439,12 +5477,8 @@ async fn peer_tail_a_delayed_event_does_not_undo_a_pass() -> Result<()> {
     );
     crate::peers::notice(&hub, &host);
     until("the settled question", || {
-        Ok(hub.state.store.lock().item(&id, "q")?.is_none()
-            && hub
-                .state
-                .peers
-                .get(&host)
-                .is_some_and(|peer| peer.is_deferred(&id)))
+        let store = hub.state.store.lock();
+        Ok(store.item(&id, "q")?.is_none() && store.replica_deferred(&id)?.is_some())
     })
     .await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -5501,11 +5535,7 @@ async fn peer_tail_an_event_during_a_pass_does_not_undo_it() -> Result<()> {
     }
     crate::peers::notice(&hub, &host);
     until("the pass", || {
-        Ok(hub
-            .state
-            .peers
-            .get(&host)
-            .is_some_and(|peer| peer.is_deferred(&id)))
+        Ok(hub.state.store.lock().replica_deferred(&id)?.is_some())
     })
     .await?;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -5669,7 +5699,7 @@ async fn peer_tail_reconnect_reads_running_items_again() -> Result<()> {
         hub.state.store.lock().item(&id, "r")?.expect("r")["text"],
         "the start"
     );
-    assert!(!peer.is_deferred(&id));
+    assert!(hub.state.store.lock().replica_deferred(&id)?.is_none());
     // While the link is down the item streams on, in place.
     peer.synced.store(false, Ordering::Relaxed);
     crate::agent::emit(
@@ -5679,7 +5709,10 @@ async fn peer_tail_reconnect_reads_running_items_again() -> Result<()> {
     );
     crate::peers::spawn_sync(&hub, &host);
     wait_synced(&hub, &host).await?;
-    assert!(peer.is_deferred(&id), "a running copy waits for its read");
+    assert!(
+        hub.state.store.lock().replica_deferred(&id)?.is_some(),
+        "a running copy waits for its read"
+    );
     crate::replica::complete_before_read(&hub, &id).await?;
     assert_eq!(
         hub.state.store.lock().item(&id, "r")?.expect("r")["text"],
@@ -5693,33 +5726,40 @@ async fn peer_tail_reconnect_reads_running_items_again() -> Result<()> {
 /// would fetch it whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn peer_tail_a_second_deferral_keeps_the_first_cursor() -> Result<()> {
-    let remote_root = tempfile::tempdir()?;
-    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
-    let peer = Peer::new(
-        remote.state.host.clone(),
-        "remote-vm".into(),
-        LiveSession::tailing(remote.clone(), "hub".into()),
-    );
+    let hub_root = tempfile::tempdir()?;
     let incremental = crate::replica::CatchUp {
         after_seq: 7,
         refresh: vec!["a".into()],
         gone_after: Some(("g".into(), 3)),
         confirm: Vec::new(),
     };
-    peer.defer(vec![("t".into(), incremental.clone())]);
-    peer.defer(vec![("t".into(), crate::replica::CatchUp::default())]);
-    assert_eq!(peer.deferred_cursor("t"), Some(incremental.clone()));
-    peer.defer(vec![(
-        "t".into(),
-        crate::replica::CatchUp {
-            after_seq: 9,
-            refresh: vec!["b".into()],
-            ..incremental.clone()
-        },
-    )]);
-    let merged = peer.deferred_cursor("t").expect("deferred");
+    let hub = locked_core(hub_root.path())?;
+    {
+        let mut store = hub.state.store.lock();
+        store.replica_defer(vec![("t".into(), incremental.clone())])?;
+        store.replica_defer(vec![("t".into(), crate::replica::CatchUp::default())])?;
+        assert_eq!(store.replica_deferred("t")?, Some(incremental.clone()));
+        store.replica_defer(vec![(
+            "t".into(),
+            crate::replica::CatchUp {
+                after_seq: 9,
+                refresh: vec!["b".into()],
+                ..incremental.clone()
+            },
+        )])?;
+    }
+    let hub = crate::stop_all_tests::reopen_with(hub, || locked_core(hub_root.path())).await?;
+    let store = hub.state.store.lock();
+    let merged = store
+        .replica_deferred("t")?
+        .expect("deferred cursor survives restart");
     assert_eq!(merged.after_seq, 7);
     assert_eq!(merged.refresh, ["a", "b"]);
+    assert_eq!(merged.gone_after, incremental.gone_after);
+    store
+        .conn
+        .execute("INSERT INTO replica_complete(thread_id) VALUES('t')", [])?;
+    assert_eq!(store.replica_deferred("t")?, None);
     Ok(())
 }
 
@@ -6290,7 +6330,7 @@ async fn peer_tail_selected_active_turn_does_not_spam_stale_until_settled() -> R
     until("hub finished running pass", || {
         Ok(
             hub.state.store.lock().thread(&id)?.status == Status::Running
-                && peer.is_deferred(&id)
+                && hub.state.store.lock().replica_deferred(&id)?.is_some()
                 && peer.tail_idle(),
         )
     })
@@ -6765,5 +6805,1404 @@ async fn peer_tail_selection_preserves_freshness_for_older_desktop_while_ping_is
         Ok(peer.selection_confirmed(&id))
     })
     .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_cursor_survives_restart_and_eager_selection_fetches_incrementally() -> Result<()>
+{
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let (a, b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+    let big_body = "x".repeat(320 * 1024);
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&a, "Deferred Read", ws("/work", None, None))?;
+        store.create(&b, "Deferred Eager", ws("/work", None, None))?;
+    }
+    for tid in [&a, &b] {
+        for idx in 0..3 {
+            crate::agent::emit(
+                &remote,
+                tid,
+                make_item(tid, &format!("seed-{idx}"), &big_body, ItemState::Complete),
+            );
+        }
+    }
+
+    let hub = locked_core(hub_root.path())?;
+    link(
+        &hub,
+        &remote,
+        LiveSession::tailing(remote.clone(), hub.state.host.clone()),
+    )
+    .await?;
+    crate::replica::complete_before_read(&hub, &a).await?;
+    crate::replica::complete_before_read(&hub, &b).await?;
+
+    crate::agent::emit(
+        &remote,
+        &a,
+        make_item(
+            &a,
+            "delta-a",
+            "Incremental after restart",
+            ItemState::Complete,
+        ),
+    );
+    crate::agent::emit(
+        &remote,
+        &b,
+        make_item(
+            &b,
+            "delta-b",
+            "Eager incremental after restart",
+            ItemState::Complete,
+        ),
+    );
+    crate::peers::notice(&hub, &host);
+    until("both threads deferred on disk", || {
+        let store = hub.state.store.lock();
+        Ok(store.replica_deferred(&a)?.is_some() && store.replica_deferred(&b)?.is_some())
+    })
+    .await?;
+
+    let hub = crate::stop_all_tests::reopen_with(hub, || locked_core(hub_root.path())).await?;
+    hub.state.view.lock().selected = Some(b.clone());
+    let snapshot_session = LiveSession::new(remote.clone(), hub.state.host.clone());
+    link(&hub, &remote, snapshot_session.clone()).await?;
+    assert_eq!(
+        snapshot_session.items_since_calls.load(Ordering::Relaxed),
+        1,
+        "selected eager thread must catch up in 1 incremental ItemsSince call after restart, not multi-page full history"
+    );
+    assert!(hub.state.store.lock().item(&b, "delta-b")?.is_some());
+
+    snapshot_session
+        .items_since_calls
+        .store(0, Ordering::Relaxed);
+    let mut page_a = crate::session::transcript_page(&hub, a.clone(), None).await?;
+    if !page_a["stale"].is_null() {
+        until("background completion finishes under load", || {
+            hub.state.store.lock().replica_complete(&a)
+        })
+        .await?;
+        page_a = crate::session::transcript_page(&hub, a.clone(), None).await?;
+    }
+    assert_eq!(
+        snapshot_session.items_since_calls.load(Ordering::Relaxed),
+        1,
+        "unselected deferred thread must catch up in 1 incremental ItemsSince call after restart"
+    );
+    assert!(page_a["stale"].is_null());
+    assert!(serde_json::to_string(&page_a)?.contains("Incremental after restart"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn open_peer_thread_shows_missed_live_push_within_5s_without_user_action() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let capture = Arc::new(Capture::default());
+    let hub = core_with(hub_root.path(), capture.clone())?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Open Running", ws("/work", None, None))?;
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(&id, "r0", "initial", ItemState::Complete),
+    );
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = link(&hub, &remote, session.clone()).await?;
+    let _ = crate::session::transcript_page(&hub, id.clone(), None).await?;
+    hub.state.view.lock().selected = Some(id.clone());
+    let seq = peer.begin_selection();
+    assert!(peer.mark_selection_confirmed(&id, seq));
+
+    crate::agent::emit(
+        &remote,
+        &id,
+        RuntimeEvent::Status {
+            status: Status::Running,
+            turn: true,
+            failed_on: None,
+        },
+    );
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(
+            &id,
+            "missed-live",
+            "Owner emitted while live push missed",
+            ItemState::Complete,
+        ),
+    );
+    session.items_since_calls.store(0, Ordering::Relaxed);
+    capture.events.lock().clear();
+    let started = Instant::now();
+    crate::peers::notice(&hub, &host);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !capture.events.lock().iter().any(|(name, payload)| {
+        name == crate::peers::TRANSCRIPT_STALE
+            && payload["threads"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|tid| tid == &id))
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "open running peer thread must self-heal missed live push within 5 s without user action"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(started.elapsed() <= Duration::from_secs(5));
+    assert_eq!(
+        session.items_since_calls.load(Ordering::Relaxed),
+        1,
+        "missed-push reconcile must complete incrementally in one call"
+    );
+    let page = crate::session::transcript_page(&hub, id.clone(), None).await?;
+    assert!(page["stale"].is_null());
+    assert!(serde_json::to_string(&page)?.contains("Owner emitted while live push missed"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn proactive_gap_reconcile_runs_only_after_window_opts_into_allow_stale() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let capture = Arc::new(Capture::default());
+    let hub = core_with(hub_root.path(), capture.clone())?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let id = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&id, "Open Legacy vs Modern", ws("/work", None, None))?;
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(&id, "r0", "initial", ItemState::Complete),
+    );
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = link(&hub, &remote, session.clone()).await?;
+    let _ = crate::session::handle(
+        &hub,
+        crate::action::Actor::User,
+        crate::session::Request::TranscriptPage {
+            thread_id: id.clone(),
+            before: None,
+            allow_stale: false,
+        },
+    )
+    .await?;
+    hub.state.view.lock().selected = Some(id.clone());
+    let seq = peer.begin_selection();
+    assert!(peer.mark_selection_confirmed(&id, seq));
+
+    crate::agent::emit(
+        &remote,
+        &id,
+        RuntimeEvent::Status {
+            status: Status::Running,
+            turn: true,
+            failed_on: None,
+        },
+    );
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(
+            &id,
+            "missed-legacy",
+            "Legacy window gap",
+            ItemState::Complete,
+        ),
+    );
+    session.items_since_calls.store(0, Ordering::Relaxed);
+    capture.events.lock().clear();
+    crate::peers::notice(&hub, &host);
+    tokio::time::sleep(Duration::from_millis(1900)).await;
+    assert_eq!(
+        session.items_since_calls.load(Ordering::Relaxed),
+        0,
+        "window that never sent allowStale must not trigger proactive gap reconcile"
+    );
+    assert!(
+        !capture
+            .events
+            .lock()
+            .iter()
+            .any(|(name, _)| name == crate::peers::TRANSCRIPT_STALE),
+        "window that never sent allowStale must not receive proactive transcript-stale"
+    );
+
+    let opted_in = crate::session::transcript_page(&hub, id.clone(), None).await?;
+    assert!(serde_json::to_string(&opted_in)?.contains("Legacy window gap"));
+
+    {
+        let _legacy_guard = crate::app::LegacyStaleWindowGuard::track(&hub);
+        crate::agent::emit(
+            &remote,
+            &id,
+            make_item(
+                &id,
+                "missed-mixed",
+                "Mixed legacy window attached",
+                ItemState::Complete,
+            ),
+        );
+        session.items_since_calls.store(0, Ordering::Relaxed);
+        capture.events.lock().clear();
+        crate::peers::notice(&hub, &host);
+        tokio::time::sleep(Duration::from_millis(1900)).await;
+        assert_eq!(
+            session.items_since_calls.load(Ordering::Relaxed),
+            0,
+            "attached legacy window must suppress proactive gap reconcile"
+        );
+        assert!(
+            !capture
+                .events
+                .lock()
+                .iter()
+                .any(|(name, _)| name == crate::peers::TRANSCRIPT_STALE)
+        );
+    }
+
+    crate::agent::emit(
+        &remote,
+        &id,
+        make_item(
+            &id,
+            "missed-modern",
+            "Modern window gap",
+            ItemState::Complete,
+        ),
+    );
+    session.items_since_calls.store(0, Ordering::Relaxed);
+    capture.events.lock().clear();
+    crate::peers::notice(&hub, &host);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !capture.events.lock().iter().any(|(name, payload)| {
+        name == crate::peers::TRANSCRIPT_STALE
+            && payload["threads"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|tid| tid == &id))
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "window that sent allowStale:true must receive proactive transcript-stale"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(session.items_since_calls.load(Ordering::Relaxed), 1);
+    let final_page = crate::session::transcript_page(&hub, id.clone(), None).await?;
+    assert!(serde_json::to_string(&final_page)?.contains("Modern window gap"));
+    Ok(())
+}
+
+/// End-to-end bounded boot tail (`pagedBootTail`) with 1,100 threads having
+/// long repository URLs (~190 KiB of `repo` entries alone), plus interrupted
+/// mid-continuation recovery: dropping the link after partial boot-tail pages
+/// leaves no cursor and performs no partial whole-set replacement, and the
+/// clean retry completes with every single reply `<= 60 KiB` and the complete
+/// thread, warp, and repo URL sets delivered atomically on the final page.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_paged_boot_tail_and_interrupted_recovery() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let capture = Arc::new(Capture::default());
+    let hub = core_with(hub_root.path(), capture.clone())?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let long_url = "https://github.com/acme/very-long-repository-name-for-bounded-boot-tail-paging-test-1234567890";
+    {
+        let mut store = remote.state.store.lock();
+        let workspace = ws("/work", None, None);
+        for n in 0..1100 {
+            let id = format!("{n:08}-0000-4000-8000-000000000000");
+            store.create(&id, &format!("Boot {n}"), workspace.clone())?;
+        }
+        store.conn.execute(
+            "INSERT INTO repo_urls(id, body) VALUES('[null,\"/work\"]', json_object('url', ?1))",
+            [long_url],
+        )?;
+        for n in 0..5 {
+            store.create_warp(&format!("Remote Warp {n}"))?;
+        }
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
+    hub.state.peers.register(peer.clone())?;
+
+    // Record reply sizes and drop the link right after the first partial boot
+    // tail page is delivered (mid-continuation).
+    let partial_seen = Arc::new(AtomicUsize::new(0));
+    let max_reply_bytes = Arc::new(AtomicUsize::new(0));
+    let fail_on_next = Arc::new(AtomicBool::new(false));
+    {
+        let partial_seen = partial_seen.clone();
+        let max_reply_bytes = max_reply_bytes.clone();
+        let fail_on_next = fail_on_next.clone();
+        let session_ref = session.clone();
+        *session.reply_hook.lock() = Some(Box::new(move |reply: &mut Value| {
+            let size = crate::peers::json_bytes(reply);
+            max_reply_bytes.fetch_max(size, Ordering::Relaxed);
+            if reply["bootTailPartial"] == true
+                && partial_seen.fetch_add(1, Ordering::Relaxed) == 0
+                && !fail_on_next.swap(true, Ordering::Relaxed)
+            {
+                let next_call = session_ref.replica_calls.load(Ordering::Relaxed) + 1;
+                session_ref.fail_replica.store(next_call, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    let interrupted = crate::peers::tail_pass(&hub, &peer, true).await;
+    assert!(
+        interrupted.is_err(),
+        "boot must fail when the link drops mid-continuation"
+    );
+    assert!(
+        partial_seen.load(Ordering::Relaxed) >= 1,
+        "test must interrupt after at least one partial boot tail page"
+    );
+    assert!(
+        hub.state.store.lock().peer_cursor(&host)?.is_none(),
+        "interrupted boot must not save a cursor"
+    );
+    assert!(
+        !capture
+            .events
+            .lock()
+            .iter()
+            .any(|(name, _)| name == "river-pilot-repo-urls" || name == "river-pilot-warps"),
+        "whole-set replacement must not run before the final boot tail page"
+    );
+
+    // Clear failure injection and run a fresh clean boot.
+    session.fail_replica.store(0, Ordering::Relaxed);
+    max_reply_bytes.store(0, Ordering::Relaxed);
+    let partial_retry = Arc::new(AtomicUsize::new(0));
+    {
+        let max_reply_bytes = max_reply_bytes.clone();
+        let partial_retry = partial_retry.clone();
+        *session.reply_hook.lock() = Some(Box::new(move |reply: &mut Value| {
+            let size = crate::peers::json_bytes(reply);
+            max_reply_bytes.fetch_max(size, Ordering::Relaxed);
+            if reply["bootTailPartial"] == true {
+                partial_retry.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+    capture.events.lock().clear();
+
+    crate::peers::tail_pass(&hub, &peer, true).await?;
+    assert!(
+        partial_retry.load(Ordering::Relaxed) >= 2,
+        "retry boot must paginate the large repo URL tail"
+    );
+    let max_bytes = max_reply_bytes.load(Ordering::Relaxed);
+    assert!(
+        max_bytes <= 60 * 1024 + 64,
+        "every boot reply (including emitSeq) must stay within 60 KiB page budget (got {max_bytes} B)"
+    );
+    assert!(hub.state.store.lock().peer_cursor(&host)?.is_some());
+    assert_eq!(hub.state.store.lock().replicas_of(&host)?.len(), 1100);
+    let warps = hub.state.store.lock().warps()?;
+    assert_eq!(warps.len(), 5);
+    let repo_events: Vec<Value> = capture
+        .events
+        .lock()
+        .iter()
+        .filter(|(name, _)| name == "river-pilot-repo-urls")
+        .map(|(_, payload)| payload.clone())
+        .collect();
+    assert_eq!(
+        repo_events.len(),
+        1,
+        "repo URLs must be emitted once atomically on the final boot page"
+    );
+    assert_eq!(
+        peer.repo_urls.lock().as_object().map(serde_json::Map::len),
+        Some(1100)
+    );
+    Ok(())
+}
+
+/// Mixed-version compatibility (new hub ↔ old owner): a new hub sends
+/// `pagedBootTail: true`, while an older owner ignores the unknown field and
+/// replies with the legacy single-tail boot shape. Boot completes cleanly with
+/// the full thread, warp, and repo URL sets and nothing dropped or duplicated.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_new_hub_boots_cleanly_from_old_owner_without_paged_boot_tail() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let capture = Arc::new(Capture::default());
+    let hub = core_with(hub_root.path(), capture.clone())?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let long_url = "https://github.com/acme/mixed-version-old-owner-repo";
+    {
+        let mut store = remote.state.store.lock();
+        let workspace = ws("/work", None, None);
+        for n in 0..40 {
+            let id = format!("{n:08}-0000-4000-8000-000000000000");
+            store.create(&id, &format!("Old owner {n}"), workspace.clone())?;
+        }
+        store.conn.execute(
+            "INSERT INTO repo_urls(id, body) VALUES('[null,\"/work\"]', json_object('url', ?1))",
+            [long_url],
+        )?;
+        for n in 0..6 {
+            store.create_warp(&format!("Legacy Warp {n}"))?;
+        }
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let saw_paged_boot_tail = Arc::new(AtomicBool::new(false));
+    {
+        let saw = saw_paged_boot_tail.clone();
+        *session.args_hook.lock() = Some(Box::new(move |args: &mut Value| {
+            if let Some(obj) = args.as_object_mut() {
+                if obj.remove("pagedBootTail").is_some() {
+                    saw.store(true, Ordering::Relaxed);
+                }
+                obj.remove("bootTail");
+            }
+        }));
+    }
+    let peer = link(&hub, &remote, session).await?;
+    assert!(
+        saw_paged_boot_tail.load(Ordering::Relaxed),
+        "new hub must request pagedBootTail"
+    );
+    assert!(hub.state.store.lock().peer_cursor(&host)?.is_some());
+    assert_eq!(hub.state.store.lock().replicas_of(&host)?.len(), 40);
+    assert_eq!(hub.state.store.lock().warps()?.len(), 6);
+    assert_eq!(
+        peer.repo_urls.lock().as_object().map(serde_json::Map::len),
+        Some(40)
+    );
+    Ok(())
+}
+
+/// Privacy regression: when a `private`-flagged thread has a declared need
+/// whose id embeds sensitive text and `pagedBootTail` splits right on that
+/// need, the complete reply envelope (including `bootTailNext`) returned by
+/// `session::handle_in_with_policy` to a peer lacking the `private` flag
+/// capability must never expose the private card text or thread identifier.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_paged_boot_tail_cursor_never_leaks_private_need_text() -> Result<()> {
+    let remote_root = tempfile::tempdir()?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let secret_phrase = "TOP_SECRET_LAUNCH_CODE_9999";
+    let private_tid = Uuid::new_v4().to_string();
+    let public_tid = Uuid::new_v4().to_string();
+    let pad = "padding ".repeat(350);
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&private_tid, "Private Thread", ws("/work", None, None))?;
+        store.set_flag(&private_tid, "private", true)?;
+        store.create(&public_tid, "Public Thread", ws("/work", None, None))?;
+        for (idx, (tid, title, label)) in [
+            (&private_tid, secret_phrase, "Secret"),
+            (&public_tid, "Public Decision A", "PubA"),
+            (&public_tid, "Public Decision B", "PubB"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let need_id = format!("decision:{tid}:thread:{tid}:{title}:{idx}");
+            let body = json!({
+                "id": need_id,
+                "kind": "decision",
+                "title": title,
+                "url": format!("thread:{tid}"),
+                "threadId": tid,
+                "threadTitle": label,
+                "since": "2026-12-09T00:00:00Z",
+                "context": pad,
+            });
+            store.conn.execute(
+                "INSERT INTO human_decisions VALUES(?1,?2,?3)",
+                rusqlite::params![need_id, tid, body.to_string()],
+            )?;
+        }
+    }
+
+    // Peer lacks the `private` thread-flag capability (empty policy).
+    let policy = crate::session::CallPolicy::default();
+    let private_need_id = format!("decision:{private_tid}:thread:{private_tid}:{secret_phrase}:0");
+    let unkeyed_digest = |parts: &[&str]| -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update([3u8]);
+        for part in parts {
+            hasher.update((part.len() as u64).to_be_bytes());
+            hasher.update(part.as_bytes());
+        }
+        hex::encode(hasher.finalize())
+    };
+    let forbidden_digests = [
+        unkeyed_digest(&[&private_tid, &private_need_id, secret_phrase]),
+        unkeyed_digest(&[&private_tid, &private_need_id]),
+        {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(private_need_id.as_bytes()))
+        },
+        {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(secret_phrase.as_bytes()))
+        },
+    ];
+    let (mut next, mut boot_tail, mut through, mut generation) =
+        (String::new(), None::<String>, None::<i64>, String::new());
+    let mut partial_pages = 0usize;
+    let mut public_needs = 0usize;
+    loop {
+        let mut args = json!({
+            "replica": true,
+            "boot": next,
+            "through": through,
+            "generation": generation,
+            "limitBytes": 4096,
+            "pagedBootTail": true,
+        });
+        if let Some(ref cursor) = boot_tail {
+            args["bootTail"] = json!(cursor);
+        }
+        let reply = crate::session::handle_in_with_policy(
+            &remote,
+            Actor::Peer("unprivileged-hub".into()),
+            Request::Pull {
+                call: "sync".into(),
+                args,
+                bulk: true,
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        let serialized = serde_json::to_string(&reply)?;
+        assert!(
+            !serialized.contains(secret_phrase),
+            "withheld private need text leaked into boot reply envelope: {serialized}"
+        );
+        if let Some(cursor) = reply["bootTailNext"].as_str() {
+            assert!(
+                !cursor.contains(&private_tid) && !cursor.contains(secret_phrase),
+                "bootTailNext cursor must be content-free: {cursor}"
+            );
+            for digest in &forbidden_digests {
+                assert!(
+                    !cursor.contains(digest.as_str()),
+                    "bootTailNext cursor must be server-keyed and not match unkeyed SHA-256: {cursor}"
+                );
+            }
+        }
+        through = reply["through"].as_i64();
+        generation = reply["generation"].as_str().unwrap_or_default().to_owned();
+        for entry in reply["entries"].as_array().into_iter().flatten() {
+            if entry["tbl"] == "need" && entry["row"].is_object() {
+                public_needs += 1;
+            }
+        }
+        if reply["bootTailPartial"] == true {
+            partial_pages += 1;
+            boot_tail = Some(
+                reply["bootTailNext"]
+                    .as_str()
+                    .expect("bootTailNext")
+                    .to_owned(),
+            );
+            continue;
+        }
+        if let Some(last) = reply["next"].as_str() {
+            next = last.to_owned();
+            continue;
+        }
+        break;
+    }
+    assert!(
+        partial_pages >= 2,
+        "expected paged boot tail across withheld and public needs (got {partial_pages})"
+    );
+    assert_eq!(public_needs, 2, "both public needs must still be delivered");
+    Ok(())
+}
+
+/// Concurrent live-event regression: if a need is resolved or a repository URL
+/// changes and its live `river-pilot-needs-human` / `river-pilot-repo-urls`
+/// event reaches the hub between paged boot-tail continuation pages, committing
+/// the buffered baseline on the final page must not resurrect the resolved card
+/// or overwrite the fresher repository URL.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_paged_boot_tail_preserves_live_need_and_repo_updates_between_pages() -> Result<()>
+{
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let tid = Uuid::new_v4().to_string();
+    let pad = "context ".repeat(350);
+    let mut need_ids = Vec::new();
+    {
+        let mut store = remote.state.store.lock();
+        store.create(&tid, "Live Update Thread", ws("/work", None, None))?;
+        store.conn.execute(
+            "INSERT INTO repo_urls(id, body) VALUES('[null,\"/work\"]', json_object('url', 'https://github.com/acme/old-repo'))",
+            [],
+        )?;
+        // 30 needs × ~3 KiB = ~90 KiB so `TAIL_PAGE = 60 KiB` splits across 2+ tail pages.
+        for n in 0..30 {
+            let need_id = format!("decision:{tid}:thread:{tid}:Card {n:02}");
+            let body = json!({
+                "id": need_id,
+                "kind": "decision",
+                "title": format!("Card {n:02}"),
+                "url": format!("thread:{tid}"),
+                "threadId": tid,
+                "threadTitle": "Live Update Thread",
+                "since": "2026-12-09T00:00:00Z",
+                "context": pad,
+            });
+            store.conn.execute(
+                "INSERT INTO human_decisions VALUES(?1,?2,?3)",
+                rusqlite::params![need_id, tid, body.to_string()],
+            )?;
+            need_ids.push(need_id);
+        }
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
+    hub.state.peers.register(peer.clone())?;
+
+    // When the first partial boot-tail page returns, resolve one of the needs
+    // that appeared on that page and deliver the live needs + repo-URL events
+    // to the hub before continuation finishes.
+    let resolved_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let partial_pages = Arc::new(AtomicUsize::new(0));
+    {
+        let hub = hub.clone();
+        let remote = remote.clone();
+        let host = host.clone();
+        let tid = tid.clone();
+        let resolved_id = resolved_id.clone();
+        let partial_pages = partial_pages.clone();
+        *session.reply_hook.lock() = Some(Box::new(move |reply: &mut Value| {
+            if reply["bootTailPartial"] == true
+                && partial_pages.fetch_add(1, Ordering::Relaxed) == 0
+            {
+                let first_buffered = reply["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|entry| entry["tbl"] == "need")
+                    .and_then(|entry| entry["row"]["id"].as_str())
+                    .map(str::to_owned)
+                    .expect("first partial boot tail page must carry at least one need");
+                *resolved_id.lock() = Some(first_buffered.clone());
+                let live_needs = {
+                    let store = remote.state.store.lock();
+                    store
+                        .conn
+                        .execute("DELETE FROM human_decisions WHERE id=?1", [&first_buffered])
+                        .expect("resolve need");
+                    store
+                        .listed_needs(None)
+                        .expect("listed needs")
+                        .into_iter()
+                        .map(|n| {
+                            let mut v = serde_json::to_value(n).expect("need json");
+                            v["ownerHost"] = json!(host);
+                            v
+                        })
+                        .collect::<Vec<_>>()
+                };
+                crate::peers::receive(&hub, &host, "river-pilot-needs-human", &json!(live_needs))
+                    .expect("deliver live needs");
+                crate::peers::receive(
+                    &hub,
+                    &host,
+                    "river-pilot-repo-urls",
+                    &json!({ tid.clone(): "https://github.com/acme/updated-repo" }),
+                )
+                .expect("deliver live repo urls");
+            }
+        }));
+    }
+
+    crate::peers::tail_pass(&hub, &peer, true).await?;
+    assert!(
+        partial_pages.load(Ordering::Relaxed) >= 1,
+        "boot must have paged the tail"
+    );
+    let resolved = resolved_id
+        .lock()
+        .clone()
+        .expect("resolved need id recorded");
+    let final_needs = peer.needs_human.lock().clone();
+    let final_ids: Vec<&str> = final_needs
+        .as_array()
+        .expect("needs array")
+        .iter()
+        .filter_map(|need| need["id"].as_str())
+        .collect();
+    assert!(
+        !final_ids.contains(&resolved.as_str()),
+        "resolved buffered need {resolved} must not be resurrected after boot commits"
+    );
+    assert_eq!(
+        final_ids.len(),
+        29,
+        "all 29 remaining unresolved needs must stay present"
+    );
+    assert_eq!(
+        peer.repo_urls.lock()[&tid].as_str(),
+        Some("https://github.com/acme/updated-repo"),
+        "live repo URL update must not be overwritten by stale buffered boot tail"
+    );
+    Ok(())
+}
+
+/// Fail-safe owner-restart regression: if the owner daemon restarts on the
+/// same SQLite database between paged boot-tail continuation pages (even if
+/// the hub reconnects fast enough to send the old-epoch `bootTail` cursor to
+/// the new owner process), the restarted owner detects the epoch mismatch and
+/// answers `{"rebase": true}`. The hub aborts without committing a partial
+/// tail or saving a cursor, and the subsequent boot finishes cleanly with the
+/// complete thread, warp, need, and repository URL sets.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_paged_boot_tail_restarts_cleanly_after_owner_restart_between_pages() -> Result<()>
+{
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let capture = Arc::new(Capture::default());
+    let hub = core_with(hub_root.path(), capture.clone())?;
+    let remote1 = locked_core(remote_root.path())?;
+    let host = remote1.state.host.clone();
+    let long_url =
+        "https://github.com/acme/owner-restart-between-boot-tail-pages-regression-test-1234567890";
+    let pad = "detail ".repeat(350);
+    {
+        let mut store = remote1.state.store.lock();
+        let workspace = ws("/work", None, None);
+        for n in 0..1100 {
+            let id = format!("{n:08}-0000-4000-8000-000000000000");
+            store.create(&id, &format!("Restart {n}"), workspace.clone())?;
+        }
+        store.conn.execute(
+            "INSERT INTO repo_urls(id, body) VALUES('[null,\"/work\"]', json_object('url', ?1))",
+            [long_url],
+        )?;
+        for n in 0..5 {
+            store.create_warp(&format!("Restart Warp {n}"))?;
+        }
+        let first_tid = "00000000-0000-4000-8000-000000000000";
+        for n in 0..4 {
+            let need_id = format!("decision:{first_tid}:thread:{first_tid}:Need {n}");
+            let body = json!({
+                "id": need_id,
+                "kind": "decision",
+                "title": format!("Need {n}"),
+                "url": format!("thread:{first_tid}"),
+                "threadId": first_tid,
+                "threadTitle": "Restart 0",
+                "since": "2026-12-09T00:00:00Z",
+                "context": pad,
+            });
+            store.conn.execute(
+                "INSERT INTO human_decisions VALUES(?1,?2,?3)",
+                rusqlite::params![need_id, first_tid, body.to_string()],
+            )?;
+        }
+    }
+
+    let session = LiveSession::tailing(remote1, hub.state.host.clone());
+    let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
+    hub.state.peers.register(peer.clone())?;
+
+    // Pause right before the first non-empty `bootTail` continuation call so we
+    // can shut down `remote1` cleanly and reopen `remote2` via `reopen_with`
+    // on the same database before that continuation call executes.
+    let (at_continuation_tx, at_continuation_rx) = tokio::sync::oneshot::channel();
+    let (restarted_tx, restarted_rx) = tokio::sync::oneshot::channel();
+    *session.boot_tail_gate.lock() = Some((at_continuation_tx, restarted_rx));
+
+    let saw_rebase = Arc::new(AtomicBool::new(false));
+    {
+        let saw_rebase = saw_rebase.clone();
+        *session.reply_hook.lock() = Some(Box::new(move |reply: &mut Value| {
+            if reply["rebase"] == true {
+                saw_rebase.store(true, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    let boot_task = {
+        let hub = hub.clone();
+        let peer = peer.clone();
+        tokio::spawn(async move { crate::peers::tail_pass(&hub, &peer, true).await })
+    };
+
+    at_continuation_rx
+        .await
+        .expect("boot never reached non-empty bootTail continuation");
+    let old_remote = session
+        .remote
+        .lock()
+        .take()
+        .expect("old remote core missing");
+    let remote2 =
+        crate::stop_all_tests::reopen_with(old_remote, || locked_core(remote_root.path())).await?;
+    assert_eq!(remote2.state.host, host);
+    *session.remote.lock() = Some(remote2);
+    let _ = restarted_tx.send(());
+
+    let first_attempt = boot_task.await?;
+    assert!(
+        first_attempt.is_err(),
+        "boot must abort cleanly on epoch mismatch after owner restart"
+    );
+    assert!(
+        saw_rebase.load(Ordering::Relaxed),
+        "restarted owner must answer rebase=true on stale-epoch bootTail cursor"
+    );
+    assert!(
+        hub.state.store.lock().peer_cursor(&host)?.is_none(),
+        "aborted boot must not save a cursor"
+    );
+    assert!(
+        !capture.events.lock().iter().any(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "river-pilot-repo-urls" | "river-pilot-warps" | "river-pilot-needs-human"
+            )
+        }),
+        "no partial tail whole-set replacement may commit before rebase"
+    );
+
+    // Next boot starts fresh against `remote2` and delivers the full set atomically.
+    *session.reply_hook.lock() = None;
+    capture.events.lock().clear();
+    crate::peers::tail_pass(&hub, &peer, true).await?;
+    assert!(hub.state.store.lock().peer_cursor(&host)?.is_some());
+    assert_eq!(hub.state.store.lock().replicas_of(&host)?.len(), 1100);
+    assert_eq!(hub.state.store.lock().warps()?.len(), 5);
+    assert_eq!(peer.needs_human.lock().as_array().map(Vec::len), Some(4));
+    assert_eq!(
+        peer.repo_urls.lock().as_object().map(serde_json::Map::len),
+        Some(1100)
+    );
+    Ok(())
+}
+
+/// Shared helper verifying that reconnecting with a valid cursor against
+/// `target` flagged threads never collapses to 1 thread/reply, never forces an
+/// unnecessary rebase, stays within `<= 64 KiB` per reply via `pagedFlagged`,
+/// and delivers the full set in bounded calls.
+async fn assert_large_flagged_reconnect(target: usize) -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let flags: std::collections::BTreeSet<String> = ["private".to_owned()].into();
+    let workspace = ws("/work", None, None);
+
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    *session.policy.lock() = crate::session::CallPolicy {
+        peer_supports_thread_flags: true,
+        peer_supported_flags: ["private".to_owned()].into(),
+        ..Default::default()
+    };
+    let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
+    hub.state.peers.register(peer.clone())?;
+
+    let template_body: String = {
+        let mut store = remote.state.store.lock();
+        let id = "00000000-0000-4000-8000-000000000000";
+        store.create_in_with_flags(id, "Flagged 0", workspace.clone(), None, flags.clone())?;
+        store
+            .conn
+            .query_row("SELECT body FROM threads WHERE id=?1", [id], |row| {
+                row.get(0)
+            })?
+    };
+    {
+        let store = remote.state.store.lock();
+        {
+            let tx = store.conn.unchecked_transaction()?;
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO threads(id, body) VALUES(?1, json_set(?2, '$.id', ?1, '$.title', ?3))",
+            )?;
+            for n in 1..target {
+                let id = format!("{n:08}-0000-4000-8000-000000000000");
+                stmt.execute(rusqlite::params![
+                    &id,
+                    &template_body,
+                    format!("Flagged {n}")
+                ])?;
+            }
+            drop(stmt);
+            tx.commit()?;
+        }
+        store.reload_flagged_threads_cache()?;
+    }
+
+    let (generation, head) = {
+        let store = remote.state.store.lock();
+        (
+            crate::log::generation(&store.conn)?,
+            crate::log::head(&store.conn)?.0,
+        )
+    };
+    let digest = crate::peers::flag_capability_digest(&peer);
+    hub.state.store.lock().conn.execute(
+        "INSERT INTO peer_cursors(host,generation,seq,flags) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(host) DO UPDATE SET generation=excluded.generation, seq=excluded.seq, flags=excluded.flags",
+        rusqlite::params![&host, &generation, head, &digest],
+    )?;
+
+    let max_wire_bytes = Arc::new(AtomicUsize::new(0));
+    {
+        let max_wire_bytes = max_wire_bytes.clone();
+        *session.reply_hook.lock() = Some(Box::new(move |reply: &mut Value| {
+            let wire = serde_json::to_vec(reply).map(|b| b.len()).unwrap_or(0);
+            max_wire_bytes.fetch_max(wire, Ordering::Relaxed);
+        }));
+    }
+
+    let tailed = crate::peers::tail_pass(&hub, &peer, true).await?;
+    assert!(
+        !tailed.booted,
+        "{target} flagged threads should page incrementally without rebasing to boot"
+    );
+    assert!(
+        tailed.calls < 500,
+        "{target} flagged threads took too many calls: {}",
+        tailed.calls
+    );
+    let peak = max_wire_bytes.load(Ordering::Relaxed);
+    assert!(
+        peak <= 65_536,
+        "{target} flagged threads emitted a reply exceeding 64 KiB: {peak} B"
+    );
+    assert_eq!(
+        hub.state.store.lock().replicas_of(&host)?.len(),
+        target,
+        "{target} flagged threads must all be replicated with nothing dropped"
+    );
+    assert!(
+        hub.state.store.lock().peer_cursor(&host)?.is_some(),
+        "cursor must be saved after clean reconnect of {target} flagged threads"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_flagged_1500_reconnects_cleanly() -> Result<()> {
+    assert_large_flagged_reconnect(1_500).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_flagged_6000_reconnects_cleanly() -> Result<()> {
+    assert_large_flagged_reconnect(6_000).await
+}
+
+/// Pit Crew regression case: valid cursor on an owner with 900 small flagged
+/// threads plus 5,000 huge unchanged unflagged threads (~40 KiB each, so a full
+/// boot would exceed `TAIL_CALLS = 4096`). Both a new hub (`pagedFlagged`) and
+/// an existing `a3fcb65249b` hub (`pagedExtra` without `pagedFlagged`) must
+/// refresh all 900 flagged threads cleanly without rebasing or touching the
+/// 5,000 unchanged unflagged threads.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_flagged_900_with_5000_huge_unflagged_reconnects_for_new_and_existing_hubs()
+-> Result<()> {
+    let remote_root = tempfile::tempdir()?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let flags: std::collections::BTreeSet<String> = ["private".to_owned()].into();
+    let workspace = ws("/work", None, None);
+
+    let (flagged_template, huge_plain_template): (String, String) = {
+        let mut store = remote.state.store.lock();
+        let fid = "f0000000-0000-4000-8000-000000000000";
+        store.create_in_with_flags(fid, "Flagged 0", workspace.clone(), None, flags)?;
+        let pid = "a0000000-0000-4000-8000-000000000000";
+        let huge_title = "unchanged-huge-".repeat(2_700); // ~40 KiB per row -> >5,000 boot pages
+        store.create(pid, &huge_title, workspace)?;
+        (
+            store
+                .conn
+                .query_row("SELECT body FROM threads WHERE id=?1", [fid], |row| {
+                    row.get(0)
+                })?,
+            store
+                .conn
+                .query_row("SELECT body FROM threads WHERE id=?1", [pid], |row| {
+                    row.get(0)
+                })?,
+        )
+    };
+    {
+        let store = remote.state.store.lock();
+        {
+            let tx = store.conn.unchecked_transaction()?;
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO threads(id, body) VALUES(?1, json_set(?2, '$.id', ?1, '$.title', ?3))",
+            )?;
+            for n in 1..900usize {
+                let id = format!("f{n:07}-0000-4000-8000-000000000000");
+                stmt.execute(rusqlite::params![
+                    &id,
+                    &flagged_template,
+                    format!("Flagged {n}")
+                ])?;
+            }
+            let mut plain_stmt = tx.prepare_cached(
+                "INSERT INTO threads(id, body) VALUES(?1, json_set(?2, '$.id', ?1))",
+            )?;
+            for n in 1..5_000usize {
+                let id = format!("a{n:07}-0000-4000-8000-000000000000");
+                plain_stmt.execute(rusqlite::params![&id, &huge_plain_template])?;
+            }
+            drop(stmt);
+            drop(plain_stmt);
+            tx.commit()?;
+        }
+        store.reload_flagged_threads_cache()?;
+    }
+
+    let (generation, head) = {
+        let store = remote.state.store.lock();
+        (
+            crate::log::generation(&store.conn)?,
+            crate::log::head(&store.conn)?.0,
+        )
+    };
+
+    for simulate_existing_hub in [false, true] {
+        let hub_root = tempfile::tempdir()?;
+        let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+        let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+        *session.policy.lock() = crate::session::CallPolicy {
+            peer_supports_thread_flags: true,
+            peer_supported_flags: ["private".to_owned()].into(),
+            ..Default::default()
+        };
+        if simulate_existing_hub {
+            // Simulate a hub at `a3fcb65249b`: sends `pagedExtra: true` without `pagedFlagged`.
+            *session.args_hook.lock() = Some(Box::new(|args: &mut Value| {
+                if let Some(obj) = args.as_object_mut() {
+                    obj.remove("pagedFlagged");
+                    obj.remove("flaggedAfter");
+                }
+            }));
+        }
+        let max_wire_bytes = Arc::new(AtomicUsize::new(0));
+        {
+            let max_wire_bytes = max_wire_bytes.clone();
+            *session.reply_hook.lock() = Some(Box::new(move |reply: &mut Value| {
+                let wire = serde_json::to_vec(reply).map(|b| b.len()).unwrap_or(0);
+                max_wire_bytes.fetch_max(wire, Ordering::Relaxed);
+            }));
+        }
+        let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
+        hub.state.peers.register(peer.clone())?;
+        let digest = crate::peers::flag_capability_digest(&peer);
+        hub.state.store.lock().conn.execute(
+            "INSERT INTO peer_cursors(host,generation,seq,flags) VALUES(?1,?2,?3,?4)
+                ON CONFLICT(host) DO UPDATE SET generation=excluded.generation, seq=excluded.seq, flags=excluded.flags",
+            rusqlite::params![&host, &generation, head, &digest],
+        )?;
+
+        let tailed = crate::peers::tail_pass(&hub, &peer, true).await?;
+        assert!(
+            !tailed.booted,
+            "simulate_existing_hub={simulate_existing_hub}: must not rebase over 5,000 unchanged huge threads"
+        );
+        assert!(
+            tailed.calls < 60,
+            "simulate_existing_hub={simulate_existing_hub}: expected <60 calls, got {}",
+            tailed.calls
+        );
+        if !simulate_existing_hub {
+            assert!(
+                max_wire_bytes.load(Ordering::Relaxed) <= 65_536,
+                "new hub replies must stay <= 64 KiB"
+            );
+        }
+        let replicas = hub.state.store.lock().replicas_of(&host)?;
+        assert_eq!(
+            replicas.len(),
+            900,
+            "simulate_existing_hub={simulate_existing_hub}: only the 900 flagged threads should be replicated"
+        );
+    }
+    Ok(())
+}
+
+/// Completed boot cursor preservation: if a one-page boot consumes the entire
+/// call budget (`max_calls = 1`), the subsequent mandatory incremental call
+/// hits the cap and fails, but the newly saved boot cursor must be preserved so
+/// the next pass resumes incrementally without re-booting.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_call_cap_preserves_completed_boot_cursor() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    {
+        let mut store = remote.state.store.lock();
+        store.create(
+            "00000000-0000-4000-8000-000000000000",
+            "One Page Boot",
+            ws("/work", None, None),
+        )?;
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
+    hub.state.peers.register(peer.clone())?;
+
+    let err = crate::peers::tail_pass_with_cap(&hub, &peer, true, 1)
+        .await
+        .err()
+        .expect("follow-up incremental call after 1-call boot should hit cap");
+    assert!(err.to_string().contains("made 1 calls and stopped"));
+    assert!(
+        hub.state.store.lock().peer_cursor(&host)?.is_some(),
+        "completed boot cursor must survive cap hit on the follow-up incremental call"
+    );
+
+    let resumed = crate::peers::tail_pass(&hub, &peer, false).await?;
+    assert!(
+        !resumed.booted,
+        "next pass must resume from the saved boot cursor without booting again"
+    );
+    assert_eq!(hub.state.store.lock().replicas_of(&host)?.len(), 1);
+    Ok(())
+}
+
+/// If a refresh-triggered boot (`unconfirmed.len() > TAIL_REFRESH`) hits the
+/// call cap mid-boot, `boot()` must preserve the valid pre-existing cursor so
+/// the next pass can resume incrementally once earlier pages confirmed enough
+/// replicas, instead of deleting the cursor and restarting boot forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_call_cap_preserves_cursor_during_unconfirmed_refresh_boot() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let workspace = ws("/work", None, None);
+    {
+        let mut store = remote.state.store.lock();
+        for n in 0..300 {
+            let id = format!("{n:08}-0000-4000-8000-000000000000");
+            store.create(&id, &format!("Refresh {n}"), workspace.clone())?;
+        }
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
+    hub.state.peers.register(peer.clone())?;
+
+    // Initial boot establishes a valid cursor and all 300 replicas.
+    crate::peers::tail_pass(&hub, &peer, true).await?;
+    let saved_cursor = hub
+        .state
+        .store
+        .lock()
+        .peer_cursor(&host)?
+        .expect("initial cursor");
+
+    // Mark all 300 replicas unconfirmed (> TAIL_REFRESH = 256) so `full: true`
+    // enters `boot()` while the valid cursor is still stored.
+    hub.state.store.lock().conn.execute(
+        "INSERT OR IGNORE INTO replica_unconfirmed(thread_id) SELECT id FROM threads WHERE json_extract(body,'$.host')=?1",
+        [&host],
+    )?;
+    assert_eq!(hub.state.store.lock().unconfirmed(&host)?.len(), 300);
+
+    // Cap at 2 calls: boot applies 2 pages (~150 threads confirmed -> <= 256
+    // remaining) before hitting the cap on page 3.
+    let err = crate::peers::tail_pass_with_cap(&hub, &peer, true, 2)
+        .await
+        .err()
+        .expect("reduced cap must interrupt the multi-page refresh boot");
+    assert!(err.to_string().contains("made 2 calls and stopped"));
+    assert_eq!(
+        hub.state.store.lock().peer_cursor(&host)?,
+        Some(saved_cursor),
+        "partial refresh boot must preserve the valid pre-boot cursor"
+    );
+    let remaining_unconfirmed = hub.state.store.lock().unconfirmed(&host)?.len();
+    assert!(
+        remaining_unconfirmed > 0 && remaining_unconfirmed <= 256,
+        "expected partial boot to confirm enough replicas to drop to incremental refresh (got {remaining_unconfirmed})"
+    );
+
+    // Next pass resumes incrementally using the retained cursor instead of re-booting.
+    let resumed = crate::peers::tail_pass(&hub, &peer, true).await?;
+    assert!(
+        !resumed.booted,
+        "next pass should refresh remaining unconfirmed copies incrementally using retained cursor"
+    );
+    assert!(hub.state.store.lock().unconfirmed(&host)?.is_empty());
+    assert_eq!(hub.state.store.lock().replicas_of(&host)?.len(), 300);
+    Ok(())
+}
+
+/// Belt-and-braces fail-safe: if any `tail_pass` ever exhausts the call cap
+/// without advancing its cursor, `tail_call` discards `peer_cursors` for that
+/// host before bailing so the next pass starts a clean bounded `boot()` instead
+/// of retrying a stalled incremental request forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_call_cap_clears_cursor_and_recovers_via_boot() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    {
+        let mut store = remote.state.store.lock();
+        let workspace = ws("/work", None, None);
+        for n in 0..10 {
+            let id = format!("{n:08}-0000-4000-8000-000000000000");
+            store.create(&id, &format!("Cap {n}"), workspace.clone())?;
+        }
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
+    hub.state.peers.register(peer.clone())?;
+
+    // Initial boot establishes a valid cursor.
+    crate::peers::tail_pass(&hub, &peer, true).await?;
+    assert!(hub.state.store.lock().peer_cursor(&host)?.is_some());
+
+    // Simulate a stalled pass that loops on `more: true` without advancing
+    // `through` past the saved cursor and exhausts the call cap.
+    *session.reply_hook.lock() = Some(Box::new(|reply: &mut Value| {
+        reply["more"] = json!(true);
+    }));
+    let err = crate::peers::tail_pass_with_cap(&hub, &peer, true, 3)
+        .await
+        .err()
+        .expect("call cap must fail the pass");
+    assert!(
+        err.to_string().contains("made 3 calls and stopped"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        hub.state.store.lock().peer_cursor(&host)?.is_none(),
+        "stalled call-cap exhaustion must clear peer_cursors so the next pass boots cleanly"
+    );
+
+    // Clear the stall and verify the very next pass recovers via a clean boot.
+    *session.reply_hook.lock() = None;
+    {
+        let mut store = remote.state.store.lock();
+        store.create(
+            "00000010-0000-4000-8000-000000000000",
+            "After Recovery",
+            ws("/work", None, None),
+        )?;
+    }
+    let recovered = crate::peers::tail_pass(&hub, &peer, true).await?;
+    assert!(
+        recovered.booted,
+        "next pass after call-cap reset must run a clean boot"
+    );
+    assert_eq!(hub.state.store.lock().replicas_of(&host)?.len(), 11);
+    assert!(hub.state.store.lock().peer_cursor(&host)?.is_some());
+    Ok(())
+}
+
+/// When a multi-page incremental pass genuinely advances and saves its cursor
+/// before hitting the call cap, `tail_call` must preserve that saved progress
+/// so the next pass resumes from the advanced cursor instead of restarting a
+/// full boot from scratch.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_call_cap_preserves_advancing_cursor_and_resumes() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let workspace = ws("/work", None, None);
+    {
+        let mut store = remote.state.store.lock();
+        store.create(
+            "00000000-0000-4000-8000-000000000000",
+            "Seed",
+            workspace.clone(),
+        )?;
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = Arc::new(Peer::new(host.clone(), "remote-vm".into(), session.clone()));
+    hub.state.peers.register(peer.clone())?;
+
+    crate::peers::tail_pass(&hub, &peer, true).await?;
+    let initial_seq = hub
+        .state
+        .store
+        .lock()
+        .peer_cursor(&host)?
+        .expect("initial cursor")
+        .1;
+
+    // Create 12 large-titled threads (~45 KiB each -> 1 thread per 60 KiB page,
+    // so genuine incremental catch-up needs > 3 calls while advancing `through`
+    // on every page).
+    let long_title = "advancing-page-".repeat(3_000);
+    {
+        let mut store = remote.state.store.lock();
+        for n in 1..=12 {
+            let id = format!("{n:08}-0000-4000-8000-000000000000");
+            store.create(&id, &format!("{long_title}{n}"), workspace.clone())?;
+        }
+    }
+
+    // Pass 1 hits reduced cap of 3 calls after advancing & saving 3 pages.
+    let err = crate::peers::tail_pass_with_cap(&hub, &peer, false, 3)
+        .await
+        .err()
+        .expect("reduced call cap should stop the first pass");
+    assert!(err.to_string().contains("made 3 calls and stopped"));
+    let saved_after_pass1 = hub
+        .state
+        .store
+        .lock()
+        .peer_cursor(&host)?
+        .expect("advancing cursor must be preserved on cap");
+    assert!(
+        saved_after_pass1.1 > initial_seq,
+        "saved cursor seq {} must have advanced past initial seq {initial_seq}",
+        saved_after_pass1.1
+    );
+
+    // Subsequent normal pass resumes from the saved cursor without re-booting
+    // and delivers all 13 threads.
+    let resumed = crate::peers::tail_pass(&hub, &peer, false).await?;
+    assert!(
+        !resumed.booted,
+        "resuming from preserved cursor must not discard progress into a full boot"
+    );
+    assert_eq!(hub.state.store.lock().replicas_of(&host)?.len(), 13);
     Ok(())
 }

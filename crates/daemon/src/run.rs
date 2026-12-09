@@ -505,8 +505,7 @@ pub async fn run_daemon(
         for link in &dialed {
             link.ended().await;
         }
-        let restart = stopped?;
-        if !restart {
+        if !matches!(stopped, Ok(true)) {
             // A stop: the programs this daemon runs in groups of their own
             // (a git, a gh) get it too, as they did when they shared its
             // group, so a hung one cannot hold up what the shutdown waits
@@ -521,9 +520,25 @@ pub async fn run_daemon(
         // and come back at once to the next one.
         river_pilot_core::phones::stopping().await;
         core.state.agent.shutdown();
+        let settled = core.state.agent.settle_external_approvals(&core);
         river_pilot_core::process::record_stop(&core);
         drop(sessions);
         fs_err::remove_file(&dirs.socket).ok();
+        let restart = match stopped {
+            Ok(restart) => {
+                settled?;
+                restart
+            }
+            Err(error) => {
+                if let Err(settle_error) = settled {
+                    tracing::warn!(
+                        error = %format!("{settle_error:#}"),
+                        "settling outside-turn approvals during error shutdown"
+                    );
+                }
+                return Err(error);
+            }
+        };
         Ok(if restart {
             Stopped::Restart
         } else {
@@ -1347,56 +1362,71 @@ async fn serve(
         line if line.starts_with('{') => {
             // One call per line, answered in order until the client closes:
             // `river-pilot` makes all of a command's calls on one connection.
-            // A command ends with the connection that asked for it
-            // (`host_exec`): while one runs, the connection is read on, its
-            // later calls held in `held`, so its closing is seen. Once it
-            // closed, a held call still runs, as any call sent before a
-            // close does, but a held command does not: no one would read it.
+            // Long-running or approval-gated calls (`host_run` and opted-in
+            // extension workflows) end with the connection that asked for them:
+            // while one runs, the connection is read on, its later calls held
+            // in `held`, so its closing is seen. Once the client closes, any
+            // already-received ordinary call still runs to completion (with
+            // replies discarded if the writer is gone), while held
+            // cancel-on-disconnect calls are skipped: no one would read them.
             let mut held = std::collections::VecDeque::<String>::new();
-            let mut closed = false;
+            let mut read_closed = false;
+            let mut write_closed = false;
             let mut line = line.to_owned();
             loop {
-                let (task_core, task_out) = (core.clone(), out.clone());
-                let host_run = serde_json::from_str::<Value>(&line)
-                    .is_ok_and(|call| call["request"] == "host_run");
-                if host_run && closed {
-                    match held.pop_front() {
-                        Some(next) if next.starts_with('{') => {
-                            line = next;
-                            continue;
-                        }
-                        _ => break,
-                    }
-                }
-                let mut task = core.runtime().spawn(async move {
-                    session::answer_call(&task_core, &line, &task_out, Actor::User, None).await
-                });
-                while host_run && !closed {
-                    tokio::select! {
-                        done = &mut task => {
-                            done.context("the call task failed")??;
-                            break;
-                        }
-                        next = lines.next_line() => match next {
-                            Ok(Some(next)) => held.push_back(next),
-                            Ok(None) | Err(_) => {
-                                task.abort();
-                                closed = true;
+                let cancel_on_eof = session::cancel_on_disconnect(&line);
+                if !(cancel_on_eof && (read_closed || write_closed)) {
+                    let task_core = core.clone();
+                    let mut task = core.runtime().spawn(async move {
+                        session::eval_call(&task_core, &line, Actor::User, None).await
+                    });
+                    let mut completed = false;
+                    while cancel_on_eof && !read_closed && !write_closed {
+                        tokio::select! {
+                            done = &mut task => {
+                                completed = true;
+                                let reply = done.context("the call task failed")??;
+                                if !write_closed && out.send(reply).await.is_err() {
+                                    write_closed = true;
+                                }
+                                break;
                             }
-                        },
+                            () = out.closed() => {
+                                task.abort();
+                                write_closed = true;
+                            }
+                            next = lines.next_line() => match next {
+                                Ok(Some(next)) => held.push_back(next),
+                                Ok(None) | Err(_) => {
+                                    task.abort();
+                                    read_closed = true;
+                                }
+                            },
+                        }
                     }
-                }
-                if !task.is_finished() || !host_run {
-                    match task.await {
-                        Ok(answered) => answered?,
-                        Err(error) if error.is_cancelled() => {}
-                        Err(error) => return Err(error).context("the call task failed"),
+                    if !completed {
+                        match task.await {
+                            Ok(answered) => {
+                                let reply = answered?;
+                                if !write_closed && out.send(reply).await.is_err() {
+                                    write_closed = true;
+                                }
+                            }
+                            Err(error) if error.is_cancelled() => {}
+                            Err(error) => return Err(error).context("the call task failed"),
+                        }
                     }
                 }
                 let next = match held.pop_front() {
                     Some(next) => Some(next),
-                    None if closed => None,
-                    None => lines.next_line().await?,
+                    None if read_closed => None,
+                    None => match lines.next_line().await {
+                        Ok(Some(next)) => Some(next),
+                        Ok(None) | Err(_) => {
+                            read_closed = true;
+                            None
+                        }
+                    },
                 };
                 match next {
                     Some(next) if next.starts_with('{') => line = next,
@@ -1404,7 +1434,12 @@ async fn serve(
                 }
             }
             drop(out);
-            return writing.await?.map_err(Into::into);
+            let write_result = writing.await?;
+            return if read_closed || write_closed {
+                Ok(())
+            } else {
+                write_result.map_err(Into::into)
+            };
         }
         other => {
             let line = other.to_owned();
@@ -1908,6 +1943,8 @@ async fn serve_link(
         window: hello.host.is_empty(),
         ..focus
     };
+    let _legacy_stale_window =
+        river_pilot_core::app::LegacyStaleWindowGuard::track_hello(core, &hello);
     let served = match reply.role {
         Role::Control => {
             let _app_conn = client_only.then(|| {
@@ -2441,6 +2478,295 @@ mod protocol_tests {
             peer.generation.load(Ordering::Relaxed) > gen_before,
             "overflowing PEER_FRAME_QUEUE must wake consumer and trigger peer RESYNC"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_control_disconnect_with_open_data_link_suppresses_proactive_reconcile()
+    -> Result<()> {
+        struct OwnerSession {
+            owner: Core,
+            hub_host: String,
+            items_calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl peers::Session for OwnerSession {
+            fn request(
+                &self,
+                request: river_pilot_core::session::Request,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+            {
+                let is_items = matches!(
+                    &request,
+                    river_pilot_core::session::Request::ItemsSince { .. }
+                );
+                let items_calls = self.items_calls.clone();
+                let owner = self.owner.clone();
+                let hub_host = self.hub_host.clone();
+                Box::pin(async move {
+                    if is_items {
+                        items_calls.fetch_add(1, Ordering::SeqCst);
+                    }
+                    river_pilot_core::session::handle(&owner, Actor::Peer(hub_host), request).await
+                })
+            }
+            fn connected(&self) -> bool {
+                true
+            }
+            fn state(&self) -> Value {
+                json!({
+                    "state": "connected",
+                    "daemon": {
+                        "capabilities": [
+                            river_pilot_core::link::SNAPSHOT_SINCE,
+                            wire::PEER_TAIL,
+                        ]
+                    }
+                })
+            }
+        }
+
+        let hub_root = tempfile::tempdir()?;
+        let owner_root = tempfile::tempdir()?;
+        let make_core = |dir: &Path| -> Result<(Core, Arc<Broadcast>)> {
+            let store = Store::open(&dir.join("store.sqlite"))?;
+            let install = Install {
+                root: dir.to_path_buf(),
+                resource_dir: dir.to_path_buf(),
+                system_config_dir: dir.to_path_buf(),
+                version: "0.0.0".into(),
+            };
+            let state = Arc::new(State::new(
+                install,
+                store,
+                river_pilot_core::config::Config::default(),
+                None,
+            )?);
+            let broadcast = Arc::new(Broadcast::for_daemon(tokio::runtime::Handle::current()));
+            Ok((
+                Core::new(state, broadcast.clone(), broadcast.clone()),
+                broadcast,
+            ))
+        };
+        let (hub, broadcast) = make_core(hub_root.path())?;
+        let (owner, _) = make_core(owner_root.path())?;
+        let tid = "00000000-0000-4000-8000-000000000042".to_owned();
+        owner.state.store.lock().create(
+            &tid,
+            "Legacy Data Open",
+            river_pilot_core::model::Workspace {
+                cwd: "/work".into(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        owner.state.store.lock().event(&json!({
+            "threadId": tid,
+            "kind": "item",
+            "item": {
+                "id": "seed-1",
+                "threadId": tid,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "Seed"
+            }
+        }))?;
+        let items_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer_host = owner.state.host.clone();
+        let peer = Arc::new(peers::Peer::new(
+            peer_host.clone(),
+            "devbox".into(),
+            Arc::new(OwnerSession {
+                owner: owner.clone(),
+                hub_host: hub.state.host.clone(),
+                items_calls: items_calls.clone(),
+            }),
+        ));
+        hub.state.peers.admit(peer.clone()).await?;
+        peers::spawn_sync(&hub, &peer_host);
+        let sync_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !peer.synced() {
+            assert!(
+                tokio::time::Instant::now() < sync_deadline,
+                "initial peer sync must finish"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let sock_path = hub_root.path().join("control.sock");
+        let mut listener = AsyncLocalListener::bind(&sock_path)?;
+        let clients = Arc::new(Clients::default());
+        let accept_hub = hub.clone();
+        let accept_broadcast = broadcast.clone();
+        let accept_clients = clients.clone();
+        let server = tokio::spawn(async move {
+            let mut next_session = 1_u64;
+            while let Ok(stream) = listener.accept().await {
+                let core = accept_hub.clone();
+                let events = accept_broadcast.subscribe();
+                let focus = Focus {
+                    platform: accept_broadcast.clone(),
+                    session: next_session,
+                    revoked: Arc::new(AtomicBool::new(false)),
+                    window: false,
+                };
+                next_session += 1;
+                let host = core.state.host.clone();
+                let clients = accept_clients.clone();
+                tokio::spawn(async move {
+                    let _ = serve(
+                        stream,
+                        &core,
+                        events,
+                        |_| None,
+                        focus,
+                        &host,
+                        "0.0.0",
+                        clients,
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let legacy_client = wire::ClientId::fresh();
+        let connect_legacy = |role: Role| {
+            let sock_path = sock_path.clone();
+            let client = legacy_client.clone();
+            async move {
+                let mut stream = crate::ipc::AsyncLocalStream::connect(&sock_path).await?;
+                let hello = Hello {
+                    role,
+                    client,
+                    protocol: PROTOCOL,
+                    host: String::new(),
+                    name: "legacy-desktop".into(),
+                    version: "0.0.0".into(),
+                    instance: String::new(),
+                    capabilities: vec![
+                        session::HOSTS_CAPABILITY.into(),
+                        tail::TAIL.into(),
+                        river_pilot_core::link::RIVER_PILOT_EVENTS.into(),
+                    ],
+                    link_level: wire::LINK_LEVEL,
+                    shared: false,
+                    os: None,
+                    home: None,
+                };
+                let line = match role {
+                    Role::Control => serde_json::to_string(&Line::<ControlMsg>::Hello(hello))?,
+                    Role::Data => serde_json::to_string(&Line::<DataMsg>::Hello(hello))?,
+                };
+                stream.write_all(line.as_bytes()).await?;
+                stream.write_all(b"\n").await?;
+                stream.flush().await?;
+                let (reader, writer) = stream.into_split();
+                let mut reader = BufReader::new(reader);
+                let mut welcome = String::new();
+                reader.read_line(&mut welcome).await?;
+                assert!(
+                    welcome.contains("\"hello\""),
+                    "unexpected welcome: {welcome}"
+                );
+                Ok::<_, anyhow::Error>((reader, writer))
+            }
+        };
+
+        let legacy_control = connect_legacy(Role::Control).await?;
+        let legacy_data = connect_legacy(Role::Data).await?;
+        let mut rx = broadcast.subscribe();
+        assert_eq!(hub.state.legacy_stale_windows.load(Ordering::Acquire), 2);
+
+        hub.state.view.lock().selected = Some(tid.clone());
+        peers::selection_changed(&hub, Some(&tid));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = session::transcript_page(&hub, tid.clone(), None).await?;
+
+        drop(legacy_control);
+        let drop_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while hub.state.legacy_stale_windows.load(Ordering::Acquire) != 1 {
+            assert!(
+                tokio::time::Instant::now() < drop_deadline,
+                "control disconnect must leave data connection's legacy guard active"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        owner.state.store.lock().event(&json!({
+            "threadId": tid,
+            "kind": "status",
+            "status": "running",
+            "turn": true
+        }))?;
+        owner.state.store.lock().event(&json!({
+            "threadId": tid,
+            "kind": "item",
+            "item": {
+                "id": "missed-while-data-open",
+                "threadId": tid,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "Should stay deferred while legacy data link is open"
+            }
+        }))?;
+        items_calls.store(0, Ordering::SeqCst);
+        while rx.try_recv().is_ok() {}
+        peers::notice(&hub, &peer_host);
+        tokio::time::sleep(std::time::Duration::from_millis(1900)).await;
+        assert_eq!(
+            items_calls.load(Ordering::SeqCst),
+            0,
+            "proactive reconcile must remain suppressed while legacy data connection stays open"
+        );
+        while let Ok(frame) = rx.try_recv() {
+            assert!(
+                !frame.contains(peers::TRANSCRIPT_STALE),
+                "unexpected transcript-stale while legacy data connection is open: {frame}"
+            );
+        }
+
+        drop(legacy_data);
+        let data_drop_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while hub.state.legacy_stale_windows.load(Ordering::Acquire) != 0 {
+            assert!(
+                tokio::time::Instant::now() < data_drop_deadline,
+                "closing legacy data connection must release remaining guard"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        owner.state.store.lock().event(&json!({
+            "threadId": tid,
+            "kind": "item",
+            "item": {
+                "id": "missed-after-legacy-gone",
+                "threadId": tid,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "Reconciles once legacy data link closes"
+            }
+        }))?;
+        peers::notice(&hub, &peer_host);
+        let stale_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_stale = false;
+        while tokio::time::Instant::now() < stale_deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
+                Ok(Ok(frame)) if frame.contains(peers::TRANSCRIPT_STALE) => {
+                    saw_stale = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_stale,
+            "proactive reconcile must resume once both legacy control and data links close"
+        );
+        server.abort();
         Ok(())
     }
 }

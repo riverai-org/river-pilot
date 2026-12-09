@@ -61,7 +61,7 @@ pub enum WarpOp {
         warp: String,
     },
     Assign {
-        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; null stops reporting to any thread.
+        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; omit it to stop reporting to any thread.
         thread: Option<String>,
         /// Warp id or name. dissolve: the warp to remove; threads, parent relationships, files, and worktrees are preserved. assign: omit to take the thread out of its warp. spawn: the warp to spawn into; omit for this thread's warp. Another warp than this thread's needs relationship=top_level and a thread that acts for the user.
         warp: Option<String>,
@@ -100,17 +100,17 @@ pub enum WarpOp {
         role: Option<SpawnRole>,
     },
     Finish {
-        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; null stops reporting to any thread.
+        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; omit it to stop reporting to any thread.
         thread: String,
     },
     Acknowledge {
-        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; null stops reporting to any thread.
+        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; omit it to stop reporting to any thread.
         thread: String,
         /// acknowledge: the result reviewed, as the child's delivery id (shown by read_thread and warp wait while it awaits review). A result the child has since replaced is refused, so review the current one first.
         delivery: String,
     },
     Act {
-        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; null stops reporting to any thread.
+        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; omit it to stop reporting to any thread.
         thread: String,
         /// act: what the user could do on that thread, as {"action": name, ...fields}: resume (request), stop, kill_thread, kill_thread_and_tools, cancel_tool (call), send_queued/edit_queued/delete_queued (request), set_placement (placement), set_hold (hold), set_persistent (persistent), set_unread (unread), dismiss_alert, dismiss_error, retry_setup, dismiss_setup, recreate_worktree; and, only when you act for the user, build_plan (id, revision), approve, set_model, set_title, set_instructions, make_independent, set_reports_to (thread, or null to clear), dismiss_need, restore_need, move_thread (position among the placement's other threads; warp, omit to keep its warp) and move_warp (warp, the thread's warp; placement; before, a thread outside the warp, or null for last).
         action: Value,
@@ -118,12 +118,12 @@ pub enum WarpOp {
         host: Option<String>,
     },
     Report {
-        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; null stops reporting to any thread.
+        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; omit it to stop reporting to any thread.
         #[serde(default)]
         thread: Option<String>,
     },
     Send {
-        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; null stops reporting to any thread.
+        /// Thread ID. assign: omit for this thread. finish: your delegated child whose result you accept; no history or files are removed. acknowledge: your delegated child whose latest delivery you reviewed; the delegation continues and its next delivery awaits review again. act: the thread to act on. send: any thread, in any warp. report: the thread this one answers to; omit it to stop reporting to any thread.
         thread: String,
         /// send: the message.
         text: String,

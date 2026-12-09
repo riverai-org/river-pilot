@@ -92,6 +92,75 @@ fn every_tool_schema_is_an_object_at_the_top_level() {
     }
 }
 
+/// The problems in `schema`, at any depth, that a model would have to resolve
+/// or could read as an invitation to send `null`.
+fn schema_problems(schema: &Value, at: &str, problems: &mut Vec<String>) {
+    match schema {
+        Value::Object(object) => {
+            for key in ["$defs", "definitions", "$ref", "nullable"] {
+                if object.contains_key(key) {
+                    problems.push(format!("{at}: {key}"));
+                }
+            }
+            let null = json!("null");
+            let offers_null = match object.get("type") {
+                Some(Value::Array(types)) => types.contains(&null),
+                Some(one) => *one == null,
+                None => false,
+            };
+            let enum_null = object
+                .get("enum")
+                .and_then(Value::as_array)
+                .is_some_and(|values| values.contains(&Value::Null));
+            if offers_null || enum_null || object.get("default") == Some(&Value::Null) {
+                problems.push(format!("{at}: null"));
+            }
+            let properties = object.get("properties").and_then(Value::as_object);
+            for key in object
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let key = key.as_str().unwrap_or_default();
+                if !properties.is_some_and(|properties| properties.contains_key(key)) {
+                    problems.push(format!("{at}: required {key} is not a property"));
+                }
+            }
+            for (key, value) in object {
+                schema_problems(value, &format!("{at}.{key}"), problems);
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                schema_problems(item, &format!("{at}[{index}]"), problems);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn every_tool_schema_is_inline_and_never_offers_null() {
+    let mut problems = Vec::new();
+    for spec in specs(
+        true,
+        true,
+        crate::memory::Participation {
+            consume: true,
+            capture: true,
+        },
+        true,
+        true,
+    ) {
+        schema_problems(&spec.parameters, &spec.name, &mut problems);
+        if spec.parameters.get("description").is_some() {
+            problems.push(format!("{}: a doc comment as its description", spec.name));
+        }
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
 #[test]
 fn a_field_several_operations_share_keeps_every_operations_description() {
     // `schema` merges a tagged enum's variants into one object, keeping one

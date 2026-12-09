@@ -56,12 +56,14 @@ fun OfflineSheet(model: AppModel, hostId: String?, onDismiss: () -> Unit, onSett
                 )
                 TextButton(onClick = onSettings) { Text(stringResource(R.string.settings_title)) }
             }
-            if (host != null && host.lastSeen > 0) {
-                val summary =
-                    listOfNotNull(
-                        stringResource(R.string.offline_last_seen, ThreadGrouping.timeAgo(host.lastSeen, System.currentTimeMillis())),
-                        stringResource(R.string.offline_keeps_sends).takeIf { host.snapshot?.capabilities?.commands == true },
-                    ).joinToString(" ")
+            val summary =
+                listOfNotNull(
+                    host?.takeIf { it.lastSeen > 0 }?.let {
+                        stringResource(R.string.offline_last_seen, ThreadGrouping.timeAgo(it.lastSeen, System.currentTimeMillis()))
+                    },
+                    stringResource(R.string.offline_keeps_sends).takeIf { host?.snapshot?.capabilities?.commands == true },
+                ).joinToString(" ")
+            if (summary.isNotEmpty()) {
                 Text(
                     summary,
                     style = MaterialTheme.typography.bodyMedium,

@@ -235,9 +235,56 @@ describe('Link budget', () => {
     });
     await $(`.thread-row[data-thread="${chief}"] .thread-select`).click();
     await $('.messages[data-history-loaded="true"]').waitForExist({ timeout: 60_000 });
+    const peerHost = (await invoke('snapshot')).threads.find((t) => t.id === chief)?.host;
+    assert.ok(peerHost, 'expected chief thread host in initial snapshot');
+    const seedOffset = readFileSync(peerLog, 'utf8').length;
     seedRealStore(chief);
+    // `seedRealStore` writes directly to SQLite outside the owner daemon process, so toggle
+    // `chief`'s hold state (harmless test setup) to fire `log::COMMITTED` immediately rather
+    // than waiting for the 30 s `PEER_HEAD_REPEAT` tick.
+    await invoke('act', { action: { action: 'set_hold', id: chief, hold: 'seeding' } });
+    await invoke('act', { action: { action: 'set_hold', id: chief, hold: '' } });
     await openView('Status board');
     await $('.hosts-block table').waitForDisplayed();
+    await browser.waitUntil(
+      async () =>
+        (await invoke('snapshot')).threads.filter((thread) => thread.host === peerHost).length >=
+        1101,
+      {
+        timeout: 60_000,
+        interval: 500,
+        timeoutMsg: 'the hub never finished backfilling the 1,100 seeded baseline threads',
+      },
+    );
+    // Wait for the owner's 10 s LaneStats window covering the backfill to flush to peer-daemon.log
+    // so the backfill itself is checked against the 64 KiB single-reply cap and does not bleed
+    // into the steady-state measurement window.
+    const syncedOffset = readFileSync(peerLog, 'utf8').length;
+    await browser.waitUntil(() => laneWindows(syncedOffset).length >= 1, {
+      timeout: 25_000,
+      interval: 500,
+      timeoutMsg: 'the owner never logged a data lane window after the baseline backfill',
+    });
+    const backfillWindows = laneWindows(seedOffset);
+    const backfillPullBytes = backfillWindows.reduce(
+      (sum, { kinds }) =>
+        sum + kinds.filter((k) => k.kind === 'reply:pull').reduce((s, k) => s + k.bytes, 0),
+      0,
+    );
+    assert.ok(
+      backfillPullBytes > 0,
+      `expected baseline backfill reply:pull traffic in peer log:\n${byKind(backfillWindows)}`,
+    );
+    const backfillLongest = backfillWindows.reduce((top, window) =>
+      window.longest > top.longest ? window : top,
+    );
+    process.stdout.write(
+      `link budget backfill: ${backfillPullBytes} B reply:pull across ${backfillWindows.length} windows; longest reply ${backfillLongest.longest} B (${backfillLongest.longestKind})\n`,
+    );
+    assert.ok(
+      backfillLongest.longest <= LONGEST_REPLY_BYTES,
+      `baseline backfill exceeded ${LONGEST_REPLY_BYTES} B per reply (${backfillLongest.longest} B, ${backfillLongest.longestKind}):\n${byKind(backfillWindows)}`,
+    );
     await slowLink(control);
     const offset = readFileSync(peerLog, 'utf8').length;
     for (let turn = 0, end = Date.now() + IDLE_MS; Date.now() < end; turn++) {

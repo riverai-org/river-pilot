@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -62,9 +63,11 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -301,8 +304,57 @@ internal fun WorkSheet(
                 Icon(Icons.Filled.Close, stringResource(R.string.work_close))
             }
         }
+        val workListState = rememberLazyListState()
+        val entry = current ?: work
+        val entryId = entry.id
+        val currentRows by rememberUpdatedState(rows)
+        val currentEntry by rememberUpdatedState(entry)
+        val rowIds = remember(rows) { rows.map { it.id } }
+        val isReloading = remember(rows) { rows.any { it is WorkRow.Loading } }
+        val currentReloading by rememberUpdatedState(isReloading)
+        var needsRestore by remember(entryId) { mutableStateOf(true) }
+        val currentNeedsRestore by rememberUpdatedState(needsRestore)
+        val savedAnchor = store.workDetailAnchor(key, entryId) ?: transcript.scrollAnchor?.takeIf { it.entryId == entryId }?.itemId
+        val currentSavedAnchor by rememberUpdatedState(savedAnchor)
+        LaunchedEffect(entryId, isReloading) {
+            // Re-arm restoration whenever a run's range grows and its steps temporarily reload.
+            if (isReloading) needsRestore = true
+        }
+        LaunchedEffect(entryId, rowIds, savedAnchor, needsRestore, isReloading) {
+            if (!needsRestore) return@LaunchedEffect
+            if (savedAnchor == null) {
+                needsRestore = false
+                return@LaunchedEffect
+            }
+            val targetIndex = currentRows.indexOfFirst { it.id == savedAnchor }
+            if (targetIndex >= 0) {
+                workListState.scrollToItem(targetIndex)
+                needsRestore = false
+            } else if (!isReloading) {
+                // Reload finished and the previously saved step is gone; resume normal tracking.
+                needsRestore = false
+            }
+        }
+        LaunchedEffect(entryId, workListState) {
+            snapshotFlow {
+                val index = workListState.firstVisibleItemIndex
+                val offset = workListState.firstVisibleItemScrollOffset
+                index to offset
+            }.collect { (index, _) ->
+                // Never overwrite the saved anchor while any run is reloading (clamping onto a
+                // surviving step would replace the restore target) or before a pending restore finishes.
+                if (currentReloading || (currentNeedsRestore && currentSavedAnchor != null)) return@collect
+                val row = currentRows.getOrNull(index) as? WorkRow.Step ?: return@collect
+                val visibleId = row.id
+                store.setWorkDetailAnchor(key, entryId, visibleId)
+                if (visibleId in currentEntry.itemIds) {
+                    store.setTranscriptAnchor(key, entryId, visibleId)
+                }
+            }
+        }
         LazyColumn(
             Modifier.fillMaxSize().testTag("work-details"),
+            state = workListState,
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {

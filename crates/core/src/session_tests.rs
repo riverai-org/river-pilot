@@ -275,6 +275,7 @@ fn calls_the_user_waits_on_travel_on_control_and_large_replies_on_data() {
         Request::TranscriptPage {
             thread_id: "t".into(),
             before: None,
+            allow_stale: false,
         },
         Request::ReadDocument {
             host: None,
@@ -542,6 +543,7 @@ async fn a_thread_created_on_a_peer_reads_its_transcript_while_a_catch_up_holds_
             Request::TranscriptPage {
                 thread_id: id.into(),
                 before: None,
+                allow_stale: false,
             },
         ),
     )
@@ -562,6 +564,7 @@ async fn a_thread_created_on_a_peer_reads_its_transcript_while_a_catch_up_holds_
         Request::TranscriptPage {
             thread_id: id.into(),
             before: None,
+            allow_stale: false,
         },
     )
     .await?;
@@ -3715,6 +3718,13 @@ async fn peer_and_non_user_actors_are_restricted_to_backend_allowlist() -> Resul
         "host_install",
         "host_install_cancel",
         "provider_limits",
+        "provider_wallets",
+        "refresh_provider_wallets",
+        "top_up_provider_wallet_saved_card",
+        "poll_provider_wallet_saved_card",
+        "create_provider_wallet_checkout",
+        "overflow_thread_to_wallet",
+        "ensure_wallet_preset",
         "provider_sharing",
         "provider_sharing_set",
         "delete_local_history",
@@ -4591,6 +4601,13 @@ async fn shared_client_policy_refuses_host_admin_and_peer_only_rpcs() -> Result<
         "web_search_set_key",
         "web_search_remove_key",
         "provider_sharing_set",
+        "provider_wallets",
+        "refresh_provider_wallets",
+        "top_up_provider_wallet_saved_card",
+        "poll_provider_wallet_saved_card",
+        "create_provider_wallet_checkout",
+        "overflow_thread_to_wallet",
+        "ensure_wallet_preset",
         "linked_sign_ins",
         "linked_sign_in_offer",
         "linked_sign_in_release",
@@ -6679,6 +6696,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
                 Request::TranscriptPage {
                     thread_id: private_id.clone(),
                     before: None,
+                    allow_stale: false,
                 },
                 None,
                 policy.clone(),
@@ -7277,6 +7295,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
             Request::TranscriptPage {
                 thread_id: race_tid2.clone(),
                 before: None,
+                allow_stale: false,
             },
             None,
             oss_peer.clone(),
@@ -7335,6 +7354,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
             Request::TranscriptPage {
                 thread_id: race_tid3.clone(),
                 before: None,
+                allow_stale: false,
             },
             None,
             oss_peer.clone(),
@@ -7352,6 +7372,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
             Request::TranscriptPage {
                 thread_id: race_tid3.clone(),
                 before: None,
+                allow_stale: false,
             },
             None,
             oss_peer.clone(),
@@ -8050,6 +8071,7 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
         Request::TranscriptPage {
             thread_id: relay_tid.clone(),
             before: None,
+            allow_stale: false,
         },
         None,
         oss_peer.clone(),

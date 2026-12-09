@@ -995,10 +995,30 @@ impl Store {
     }
 
     pub fn save_thread(&self, thread: &Thread) -> Result<()> {
-        let body = serde_json::to_string(thread)?;
         let now_flagged = !thread.flags.is_empty();
         crate::store::atomically_conn(&self.conn, "save_thread", |conn| {
             self.writable(&thread.id)?;
+            // Preserve one-way `privacy_locked` and its locked model if a stale
+            // snapshot attempts to clear `privacy_locked` after an overflow,
+            // checking only the two JSON fields at SQL cost.
+            let existing_lock: Option<(Option<bool>, Option<String>)> = if !thread.privacy_locked {
+                conn.query_row(
+                    "SELECT json_extract(body, '$.privacyLocked'), json_extract(body, '$.model') FROM threads WHERE id=?1",
+                    params![thread.id],
+                    |row| Ok((row.get::<_, Option<bool>>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            let body = if let Some((Some(true), Some(locked_model))) = existing_lock {
+                let mut preserved = thread.clone();
+                preserved.privacy_locked = true;
+                preserved.model = locked_model;
+                serde_json::to_string(&preserved)?
+            } else {
+                serde_json::to_string(thread)?
+            };
             let was_flagged = if now_flagged {
                 false
             } else {

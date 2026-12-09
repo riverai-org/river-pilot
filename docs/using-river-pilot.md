@@ -302,20 +302,15 @@ to 1,000 steps per expression, and explicit sizes are capped at 20 em.
 
 ## Previewing files
 
-Markdown and HTML files open in the workspace pane as a preview; **Editor** shows
-the source and **Preview** returns to the rendered view. The preview follows unsaved
-edits. HTML renders in a sandboxed frame without scripts, forms, or network access,
-isolated from River Pilot, so pages with inline styles and `data:` images display fully,
-while images, stylesheets, and scripts loaded from other files or URLs do not.
+Markdown and HTML files, plans, and briefs open in the workspace pane as a preview.
+One button at the right of the document's header row switches between the preview and
+the source: **Editor** shows the source and **Preview** returns to the rendered view.
+The preview follows every change, unsaved edits included, and keeps its outline. Each
+document remembers its view.
 
-Markdown documents — files, plans, notes, thread instructions, and the scratchpad —
-also offer **Live**, an editable preview like Obsidian's Live Preview. The document
-stays rendered, and the Markdown under the cursor shows as source: the whole line
-for headings, quotes, and rules; the span for emphasis, inline code, and links; the
-block for tables, Mermaid and math blocks, and images. Click a rendered table or
-diagram to edit its source, click a task's checkbox to toggle it, and ⌘-click a link
-to open it. Live saves on its own a moment after you stop typing, and at once when
-you leave it; **Editor** keeps its explicit save. Each document remembers its view.
+HTML renders in a sandboxed frame without scripts, forms, or network access, isolated
+from River Pilot, so pages with inline styles and `data:` images display fully, while
+images, stylesheets, and scripts loaded from other files or URLs do not.
 
 ## Answering questions
 

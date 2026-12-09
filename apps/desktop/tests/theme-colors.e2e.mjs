@@ -129,7 +129,8 @@ async function assertSyntaxColors(threadId, path) {
     ['Preview', '.file-preview pre code'],
     ['Editor', '.file-editor .cm-content'],
   ]) {
-    await $('.document-view-switch').$(`button=${mode}`).click();
+    const toggle = $('button.document-view-toggle');
+    if ((await toggle.getText()) === mode) await toggle.click();
     await $(`${selector} .tok-function`).waitForExist();
     const tokens = await browser.execute((selector) => {
       const code = document.querySelector(selector);
@@ -201,7 +202,7 @@ async function assertSyntaxColors(threadId, path) {
   assert.equal(completion.selectedText, completion.primary);
   assert.equal(completion.selectedBackground, completion.selection);
   await browser.keys('Escape');
-  await $('.document-view-switch').$('button=Preview').click();
+  await $('button.document-view-toggle=Preview').click();
 }
 
 describe('Theme text colors', () => {

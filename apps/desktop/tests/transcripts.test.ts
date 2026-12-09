@@ -1160,6 +1160,111 @@ describe('transcript cache', () => {
     stop();
   });
 
+  it('tracks page.stale and rebuilds contiguously across multi-page catch-up when stale clears', async () => {
+    const cached = Array.from({ length: 100 }, (_, i) =>
+      item(i + 1, { threadId: 'peer', text: `cached-${i + 1}` }),
+    );
+    const newest = Array.from({ length: 100 }, (_, i) =>
+      item(i + 202, { threadId: 'peer', text: `fresh-${i + 202}` }),
+    );
+    const middle = Array.from({ length: 100 }, (_, i) =>
+      item(i + 102, { threadId: 'peer', text: `middle-${i + 102}` }),
+    );
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce({
+        ...page(cached, null, 'peer'),
+        stale: { host: 'devbox', state: 'fetching' },
+      })
+      .mockResolvedValueOnce(page(newest, 202, 'peer'))
+      .mockResolvedValueOnce(page([item(101, { threadId: 'peer' }), ...middle], 101, 'peer'));
+
+    const cache = createTranscriptCache(fetch);
+    const stop = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    expect(cache.get('peer').stale).toEqual({ host: 'devbox', state: 'fetching' });
+
+    cache.reread(['peer']);
+    await vi.waitFor(() => expect(cache.get('peer').stale).toBeUndefined());
+    expect(cache.get('peer').before).toBe(202);
+    expect(cache.get('peer').items.map((entry) => entry.seq)).toEqual(
+      newest.map((entry) => entry.seq),
+    );
+
+    await cache.earlier('peer');
+    expect(fetch).toHaveBeenLastCalledWith('peer', 202);
+    expect(cache.get('peer').items[0]?.seq).toBe(101);
+    stop();
+  });
+
+  it('upgrades a queued reread to rebuild when completion notification precedes the in-flight stale response', async () => {
+    const cached = Array.from({ length: 100 }, (_, i) =>
+      item(i + 1, { threadId: 'peer', text: `cached-${i + 1}` }),
+    );
+    const newest = Array.from({ length: 100 }, (_, i) =>
+      item(i + 202, { threadId: 'peer', text: `fresh-${i + 202}` }),
+    );
+    const first = deferred<TranscriptPage>();
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValueOnce(page(newest, 202, 'peer'));
+
+    const cache = createTranscriptCache(fetch);
+    const stop = cache.subscribe('peer', vi.fn());
+    const loading = cache.ensure('peer');
+    cache.reread(['peer']);
+    first.resolve({
+      ...page(cached, null, 'peer'),
+      stale: { host: 'devbox', state: 'fetching' },
+    });
+    await loading;
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(cache.get('peer').stale).toBeUndefined());
+    expect(cache.get('peer').before).toBe(202);
+    expect(cache.get('peer').items.map((entry) => entry.seq)).toEqual(
+      newest.map((entry) => entry.seq),
+    );
+    stop();
+  });
+
+  it('reread with rebuild=true rebuilds contiguously even without a prior page.stale marker, while offline stale keeps scrollback', async () => {
+    const cached = Array.from({ length: 100 }, (_, i) =>
+      item(i + 1, { threadId: 'peer', text: `cached-${i + 1}` }),
+    );
+    const newest = Array.from({ length: 100 }, (_, i) =>
+      item(i + 202, { threadId: 'peer', text: `fresh-${i + 202}` }),
+    );
+    const fetch = vi
+      .fn<(threadId: string, before?: number) => Promise<TranscriptPage>>()
+      .mockResolvedValueOnce(page(cached, null, 'peer'))
+      .mockResolvedValueOnce(page(newest, 202, 'peer'))
+      .mockResolvedValueOnce({
+        ...page(newest, 202, 'peer'),
+        stale: { host: 'devbox', state: 'offline' },
+      })
+      .mockResolvedValueOnce(page([item(302, { threadId: 'peer' })], 302, 'peer'));
+
+    const cache = createTranscriptCache(fetch);
+    const stop = cache.subscribe('peer', vi.fn());
+    await cache.ensure('peer');
+    expect(cache.get('peer').stale).toBeUndefined();
+
+    cache.reread(['peer'], true);
+    await vi.waitFor(() => expect(cache.get('peer').before).toBe(202));
+    expect(cache.get('peer').items.map((entry) => entry.seq)).toEqual(
+      newest.map((entry) => entry.seq),
+    );
+
+    cache.reread(['peer']);
+    await vi.waitFor(() => expect(cache.get('peer').stale?.state).toBe('offline'));
+    cache.reread(['peer']);
+    await vi.waitFor(() => expect(cache.get('peer').stale).toBeUndefined());
+    expect(cache.get('peer').items[0]?.seq).toBe(202);
+    expect(cache.get('peer').items.at(-1)?.seq).toBe(302);
+    stop();
+  });
+
   it('takes the copy that arrived last from a daemon that sends no rev', async () => {
     const { cache, stop } = await watch();
     const running = item(2, { state: 'running', text: 'The build passed' });

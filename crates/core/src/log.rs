@@ -145,6 +145,7 @@ pub const LOCAL: &[&str] = &[
     // pairs with one daemon, never with its peers.
     "paired_phones",
     "replica_complete",
+    "replica_deferred",
     "replica_inbox",
     "search_settings",
     // Which shared daemon owns each of its warps here, and which of them it

@@ -141,26 +141,34 @@ pub(crate) const REPLAY: &[(&str, Replay)] = &[
     ("refresh_prs", Replay::Unsafe),
 ];
 
-/// Workflow operation `operation`'s `Replay`; `None` for a name that is no
-/// operation.
-pub(crate) fn replay(operation: &str) -> Option<Replay> {
+/// Built-in workflow operation `operation`'s `Replay`; `None` for any name
+/// outside [`REPLAY`].
+pub(crate) fn builtin_replay(operation: &str) -> Option<Replay> {
     REPLAY
         .iter()
         .find(|(name, _)| *name == operation)
         .map(|(_, replay)| *replay)
 }
 
-/// Refuses `operation` if no table declares it (`REPLAY`, `replay`), before
-/// anything runs it: `execute` and `execute_in_turn` ask this first, so an
-/// operation answers only once declared, whoever calls it (a link, the
-/// agent's own turn, a phone, the daemon itself), and `session::handle_in`
-/// before it forwards one to another host.
+/// Workflow operation `operation`'s `Replay`; `None` for a name that is no
+/// operation. Extension workflow tools registered via [`crate::modules`] are
+/// always [`Replay::Unsafe`].
+pub(crate) fn replay(operation: &str) -> Option<Replay> {
+    builtin_replay(operation)
+        .or_else(|| crate::modules::has_workflow_tool(operation).then_some(Replay::Unsafe))
+}
+
+/// Refuses `operation` if no built-in table declares it (`REPLAY`,
+/// `builtin_replay`), before anything runs it: `execute` and `execute_in_turn`
+/// ask this first, so an operation answers only once declared, whoever calls it
+/// (a link, the agent's own turn, a phone, the daemon itself), and
+/// `session::handle_in` before it forwards one to another host.
 pub(crate) fn declared(operation: &str) -> Result<()> {
     #[cfg(test)]
     let undeclared = undeclare::has(operation);
     #[cfg(not(test))]
     let undeclared = false;
-    if replay(operation).is_some() && !undeclared {
+    if builtin_replay(operation).is_some() && !undeclared {
         return Ok(());
     }
     Err(crate::session::refuse_undeclared(

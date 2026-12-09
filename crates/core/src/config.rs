@@ -152,6 +152,12 @@ pub struct Config {
     /// `config.toml` schema.
     #[serde(skip_deserializing)]
     pub send_after_turn: SendAfterTurn,
+    /// Opt-in automatic overflow from a free/trace-shared provider to wallet
+    /// credits when the source hits `429 quota_exhausted` (`provider-overflow.toml`).
+    /// Always `false` by default so users are never silently charged. Sent to
+    /// clients, never in `config.toml`; older builds ignore the file.
+    #[serde(skip_deserializing)]
+    pub auto_overflow_to_wallet: bool,
     /// Opt-in agent memory from `memory.toml` (`crate::memory`), a live
     /// setting like `send_after_turn`: sent to clients, never in
     /// `config.toml`; older builds ignore the file.
@@ -834,6 +840,35 @@ impl SendAfterTurn {
 
     fn patch(config_path: &Path, patch: Value) -> Result<()> {
         patch_side_file::<Self>(&Self::path(config_path), patch, "send-after-turn")
+    }
+}
+
+/// Opt-in overflow preferences (`provider-overflow.toml`), kept in its own
+/// file beside `config.toml` so older strict `config.toml` readers remain
+/// rollback-compatible. Defaults to `false` so users are never silently
+/// charged.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct ProviderOverflow {
+    auto_overflow_to_wallet: bool,
+}
+
+impl ProviderOverflow {
+    fn path(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("provider-overflow.toml")
+    }
+
+    fn load(config_path: &Path) -> Result<Self> {
+        load_side_file(&Self::path(config_path))
+    }
+
+    fn patch_auto_overflow(config_path: &Path, value: Value) -> Result<()> {
+        ensure!(value.is_boolean(), "autoOverflowToWallet must be a boolean");
+        patch_side_file::<Self>(
+            &Self::path(config_path),
+            serde_json::json!({ "autoOverflowToWallet": value }),
+            "provider-overflow",
+        )
     }
 }
 
@@ -1682,6 +1717,7 @@ impl Default for Config {
             phones_moved: false,
             worktrees: Worktrees::default(),
             send_after_turn: SendAfterTurn::default(),
+            auto_overflow_to_wallet: false,
             memory: Memory::default(),
             memory_agent: MemoryAgent::default(),
             worktree_cleanup: WorktreeCleanup::default(),
@@ -2194,6 +2230,7 @@ fn load_locked(path: &Path) -> Result<Config> {
     config.worktree_timeout = WorktreeTimeout::load(path)?;
     config.steering = Steering::load(path)?;
     config.send_after_turn = SendAfterTurn::load(path)?;
+    config.auto_overflow_to_wallet = ProviderOverflow::load(path)?.auto_overflow_to_wallet;
     config.review_effort = ReviewEffort::load(path)?;
     config.memory = Memory::load(path)?;
     config.memory_agent = MemoryAgent::load(path)?;
@@ -2261,6 +2298,7 @@ fn resolve_config(mut settings: Value) -> Result<Config> {
     root.remove("keys");
     root.remove("keybindings");
     root.remove("sendAfterTurn");
+    root.remove("autoOverflowToWallet");
     root.remove("reviewEffort");
     root.remove("memory");
     root.remove("memoryAgent");
@@ -4265,6 +4303,7 @@ impl WatchedSettings {
                 path.to_path_buf(),
                 crate::keybindings::file(path),
                 SendAfterTurn::path(path),
+                ProviderOverflow::path(path),
                 ReviewEffort::path(path),
                 Memory::path(path),
                 MemoryAgent::path(path),
@@ -5094,6 +5133,12 @@ fn patch_locked(
     {
         SendAfterTurn::patch(path, setting)?;
     }
+    if let Some(value) = patch
+        .as_object_mut()
+        .and_then(|root| root.remove("autoOverflowToWallet"))
+    {
+        ProviderOverflow::patch_auto_overflow(path, value)?;
+    }
     if let Some(setting) = patch
         .as_object_mut()
         .and_then(|root| root.remove("reviewEffort"))
@@ -5258,6 +5303,7 @@ fn patch_locked(
     config.worktree_timeout = WorktreeTimeout::load(path)?;
     config.steering = Steering::load(path)?;
     config.send_after_turn = SendAfterTurn::load(path)?;
+    config.auto_overflow_to_wallet = ProviderOverflow::load(path)?.auto_overflow_to_wallet;
     config.review_effort = ReviewEffort::load(path)?;
     config.memory = Memory::load(path)?;
     config.memory_agent = MemoryAgent::load(path)?;

@@ -77,6 +77,10 @@ pub struct Store {
     /// that a host was not removed since its link started without discarding
     /// shared-pin observations across routine redials.
     pub(crate) shared_pin_epochs: Arc<parking_lot::Mutex<HashMap<String, u64>>>,
+    /// Per-process random epoch and HMAC-SHA256 secret for `sync::replica`
+    /// paged boot-tail cursors (`BootTailKey`). Fresh on every daemon open so
+    /// a continuation cursor from before a restart triggers a clean `rebase`.
+    pub(crate) boot_tail_key: Arc<crate::sync::BootTailKey>,
 }
 
 /// The store's lock as a handle every connection to the store's database
@@ -657,6 +661,7 @@ impl Store {
             nudge_after_secs: crate::config::Nudge::default().after_secs(),
             replicas: Arc::default(),
             shared_pin_epochs: Arc::default(),
+            boot_tail_key: Arc::new(crate::sync::BootTailKey::random()),
         };
         watch.lap("daily, watch, welcome schema");
         let last_activity: Option<String> =
@@ -857,6 +862,10 @@ impl Store {
                 '$.state','complete',
                 '$.doneAt',coalesce(json_extract(body,'$.doneAt'),json_extract(body,'$.at'))
             ) WHERE thread_id IN owned AND json_extract(body,'$.kind')='tool' AND json_extract(body,'$.state') IN ('pending','running')",
+            [],
+        )?;
+        store.conn.execute(
+            "UPDATE items INDEXED BY items_pending_approvals SET body=json_set(body,'$.state','resolved','$.text','Declined','$.doneAt',coalesce(json_extract(body,'$.doneAt'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))) WHERE thread_id IN owned AND json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending'",
             [],
         )?;
         watch.lap("running items");
@@ -1118,6 +1127,7 @@ impl Store {
             nudge_after_secs: self.nudge_after_secs,
             replicas: self.replicas.clone(),
             shared_pin_epochs: self.shared_pin_epochs.clone(),
+            boot_tail_key: self.boot_tail_key.clone(),
         })
     }
 
@@ -2159,6 +2169,7 @@ impl Store {
             acknowledged: None,
             restart_notice_at: None,
             worktree_removed: None,
+            privacy_locked: false,
             deleted: false,
         })
     }
@@ -2629,6 +2640,7 @@ impl Store {
                 "window",
                 "contextWindow",
                 "userModelAt",
+                "privacyLocked",
                 "untitled",
                 "instructions",
                 "instructionsFile",
@@ -2647,6 +2659,9 @@ impl Store {
         }
         let mut thread: Thread =
             serde_json::from_value(value).context("invalid thread settings")?;
+        if old.privacy_locked && !thread.privacy_locked {
+            bail!("Cannot clear privacy lock on a thread that overflowed to wallet credits");
+        }
         if thread.title.trim().is_empty() {
             bail!("Thread title must not be empty");
         }
@@ -3826,10 +3841,8 @@ impl Store {
             }
             conn.execute("INSERT INTO items VALUES(?1,?2,?3,?4) ON CONFLICT(thread_id,id) DO UPDATE SET body=json_patch(json_set(excluded.body,'$.at',coalesce(json_extract(items.body,'$.at'),json_extract(excluded.body,'$.at')),'$.doneAt',coalesce(json_extract(items.body,'$.doneAt'),json_extract(excluded.body,'$.doneAt'))),json_object('completedSeq',coalesce(json_extract(items.body,'$.completedSeq'),json_extract(excluded.body,'$.completedSeq'))))",params![id,item_id,item.to_string(),seq])?;
         }
-        if !thread.status.busy() {
-            conn.execute("UPDATE items INDEXED BY items_pending_approvals SET body=json_set(body,'$.state','resolved') WHERE thread_id=?1 AND json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending'",[id])?;
-        }
         if event.get("status").is_some() && !thread.status.busy() {
+            conn.execute("UPDATE items INDEXED BY items_pending_approvals SET body=json_set(body,'$.state','resolved') WHERE thread_id=?1 AND json_extract(body,'$.kind')='approval' AND json_extract(body,'$.state')='pending'",[id])?;
             conn.execute("UPDATE items INDEXED BY items_running_messages SET body=json_set(body,'$.state','complete','$.doneAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE thread_id=?1 AND json_extract(body,'$.kind') IN ('reasoning','assistant') AND json_extract(body,'$.state')='running'",[id])?;
         }
         let changed = serde_json::to_string(&thread)?;

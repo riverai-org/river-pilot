@@ -4,7 +4,9 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { workflow } from '../src/api';
 import { canRestore } from '../src/SessionRestore';
+import { hostsSnapshot, setHostsForTest } from '../src/hosts';
 import { ThreadNotice } from '../src/ThreadNotice';
+import type { TranscriptStale } from '../src/transcripts';
 import {
   NOTICE_PRIORITY,
   threadNotice,
@@ -152,6 +154,7 @@ describe('the notice strip', () => {
   function show(
     value: Thread,
     options: {
+      stale?: TranscriptStale;
       save?: () => Promise<Thread>;
       fail?: (error: unknown) => void;
     } = {},
@@ -164,6 +167,7 @@ describe('the notice strip', () => {
       root!.render(
         <ThreadNotice
           thread={value}
+          stale={options.stale}
           save={options.save ?? (() => Promise.resolve(value))}
           fail={options.fail ?? (() => {})}
         />,
@@ -226,5 +230,51 @@ describe('the notice strip', () => {
     const host = show(thread({ status: 'disconnected', movedTo: moved }));
     expect(host.querySelector('.thread-notice')?.getAttribute('data-kind')).toBe('moved');
     expect(host.querySelector('button')).toBeNull();
+  });
+
+  it('shows not-up-to-date syncing and offline notices for behind peer transcripts and hides when current', () => {
+    const prior = hostsSnapshot();
+    try {
+      act(() =>
+        setHostsForTest({
+          ...prior,
+          self: { id: 'mac', name: 'Mac' },
+          hosts: [{ id: 'vm', name: 'devbox', state: 'connected', synced: true }],
+        }),
+      );
+      const remote = thread({ host: 'vm' });
+      const host = show(remote, { stale: { host: 'vm', state: 'fetching' } });
+      expect(host.querySelector('.thread-notice')?.getAttribute('data-kind')).toBe('syncing');
+      expect(host.textContent).toContain('Not up to date — syncing with devbox');
+
+      show(remote, { stale: undefined });
+      expect(host.childElementCount).toBe(0);
+
+      act(() =>
+        setHostsForTest({
+          ...prior,
+          self: { id: 'mac', name: 'Mac' },
+          hosts: [
+            {
+              id: 'vm',
+              name: 'devbox',
+              state: 'reconnecting',
+              since: new Date(Date.now() - 5_000).toISOString(),
+            },
+          ],
+        }),
+      );
+      show(remote, { stale: { host: 'devbox', state: 'fetching' } });
+      expect(host.querySelector('.thread-notice')?.getAttribute('data-kind')).toBe('offline');
+      expect(host.textContent).toContain('devbox is unreachable.');
+
+      show(thread({ host: 'vm', placement: 'retired' }), {
+        stale: { host: 'devbox', state: 'fetching' },
+      });
+      expect(host.querySelector('.thread-notice')?.getAttribute('data-kind')).toBe('retired');
+      expect(host.querySelector('button')?.textContent).toBe('Restore');
+    } finally {
+      act(() => setHostsForTest(prior));
+    }
   });
 });

@@ -1,0 +1,69 @@
+# River API: pay-as-you-go River API token balance via River Console OAuth.
+#
+# Positioned beside River just as OpenAI sits beside ChatGPT: personal or team
+# wallets, private / zero-data-retention inference, and the full River model
+# catalog billed per token from your River API balance.
+id = "river-api"
+name = "River API"
+description = "Pay-as-you-go River API token balance with personal or team wallets, private zero-data-retention inference, and the full River model catalog."
+connect = "sign-in"
+signIn = "river-api"
+order = 6
+# Its logo in Settings: River's mark as River's own site draws it, its four
+# segments without the wordmark, scaled onto the 24-unit grid. River's
+# trademark, shown only to say which provider this is
+# (LICENSES/LicenseRef-Provider-Mark.txt).
+# SPDX-SnippetBegin
+# SPDX-SnippetCopyrightText: Copyright 2026 River AI Inc.
+# SPDX-License-Identifier: LicenseRef-Provider-Mark
+icon = "M24 4.653C24 8.701 20.721 11.99 16.657 11.99H10.946L11.57 9.49C11.793 8.596 12.597 7.968 13.518 7.968H16.657C18.494 7.968 19.983 6.483 19.983 4.65V4.252C19.983 4.085 20.118 3.95 20.285 3.95L23.699 3.956C23.865 3.956 24 4.091 24 4.257V4.653ZM0 11.287C0 7.239 3.279 3.95 7.343 3.95H12.568C12.764 3.95 12.908 4.134 12.86 4.324L12.102 7.363C12.012 7.721 11.691 7.972 11.322 7.972H7.343C5.506 7.972 4.017 9.457 4.017 11.29V11.685C4.017 11.852 3.882 11.987 3.716 11.987H0.301C0.135 11.987 0 11.852 0 11.685V11.287ZM0 19.347C0 15.299 3.279 12.01 7.343 12.01L10.946 11.983 10.092 15.399C10.003 15.753 9.687 16.003 9.322 16.008L7.343 16.032C5.506 16.032 4.017 17.518 4.017 19.35V19.749C4.017 19.915 3.882 20.05 3.715 20.05L0.301 20.044C0.135 20.044 0 19.909 0 19.743V19.347ZM24 12.686C24 16.735 20.721 20.023 16.657 20.023H8.937L9.466 17.904C9.746 16.786 10.75 16.002 11.902 16.002H16.657C18.494 16.002 19.983 14.516 19.983 12.684V12.285C19.983 12.118 20.118 11.984 20.285 11.984L23.699 11.989C23.865 11.99 24 12.125 24 12.291V12.686Z"
+# SPDX-SnippetEnd
+# Open-weights models River serves emit SSE comment keepalives while
+# prefilling or thinking, extending the stream idle timer up to the silence
+# cap without weakening timeouts for other models.
+progressKeepaliveOwners = ["river"]
+# Open-weights models River serves render tool declarations only when
+# `tool_choice` is not `"none"`, so compaction keeps `"tool_choice": "auto"`
+# to preserve the cached prompt prefix and retries once with `"none"` if a
+# summary call unexpectedly emits tool calls.
+preserveToolChoiceOnCompactionOwners = ["river"]
+# Open-weights chat templates coalesce mid-conversation `developer`/`system`
+# messages into the leading system block ahead of tool declarations, so send
+# in-conversation developer updates as `user` messages to keep prefixes cached.
+inlineDeveloperAsUserOwners = ["river"]
+
+[oauth]
+name = "River API"
+issuer = "https://console.river.ai/oauth/river-pilot"
+clientId = "river-pilot"
+
+# Pay-as-you-go wallet balance and top-up endpoints on River Console,
+# separate from `[limits]` so percentage-only meters stay strictly dollar-free.
+[wallet]
+url = "https://console.river.ai/api/oauth/river-pilot/wallet"
+checkoutUrl = "https://console.river.ai/api/oauth/river-pilot/topup/checkout"
+savedCardUrl = "https://console.river.ai/api/oauth/river-pilot/topup/saved-card"
+
+[[providers]]
+id = "river-api"
+name = "River API"
+api = "responses"
+baseUrl = "https://api.river.ai/v1"
+auth = "bearer"
+credential = "session:river-api"
+
+[providers.dialect]
+cacheBreakpoints = true
+annotations = true
+hostedSearch = true
+efforts = ["low", "medium", "high", "xhigh"]
+
+[providers.models]
+url = "https://api.river.ai/v1/models"
+
+# Models River serves on its own open-weights inference: plaintext reasoning,
+# and a late tool result as a second tool message.
+[providers.ownerDialects.river]
+reasoningText = true
+lateToolOutputs = "tool"
+efforts = ["low", "high", "max"]

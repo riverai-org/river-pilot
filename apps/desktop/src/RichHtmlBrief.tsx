@@ -26,41 +26,6 @@ export function useDocumentTheme(): BriefTheme {
   );
 }
 
-export type RichHtmlBriefView = 'rendered' | 'source';
-
-/**
- * Header switch for Rich HTML briefs: toggles between the rendered inline HTML
- * report and raw HTML source inspection/editing.
- */
-export function RichHtmlBriefViewSwitch({
-  view,
-  onChange,
-}: {
-  view: RichHtmlBriefView;
-  onChange(view: RichHtmlBriefView): void;
-}) {
-  return (
-    <div className="document-view-switch" role="group" aria-label="Brief view">
-      <button
-        type="button"
-        title="Read the rendered HTML brief"
-        aria-pressed={view === 'rendered'}
-        onClick={() => onChange('rendered')}
-      >
-        Rendered
-      </button>
-      <button
-        type="button"
-        title="Inspect or edit the HTML source"
-        aria-pressed={view === 'source'}
-        onClick={() => onChange('source')}
-      >
-        Source
-      </button>
-    </div>
-  );
-}
-
 /**
  * Renders a self-contained HTML brief inline inside an opaque-origin,
  * zero-network `river-pilot-page:` frame (`sandbox="allow-scripts"`, never

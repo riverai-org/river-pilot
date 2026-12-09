@@ -57,6 +57,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
@@ -146,7 +147,14 @@ fun SearchScreen(
     val boards by model.dashboard.snapshots.collectAsStateWithLifecycle()
     val errors by model.dashboard.errors.collectAsStateWithLifecycle()
     val connection by model.store.connection.collectAsStateWithLifecycle()
-    val loaded = hosts.isNotEmpty() && hosts.all { it.id in boards && it.id !in errors }
+    val anyDashboardLoading =
+        hosts.any { host ->
+            connection == ConnectionState.Open &&
+                host.online &&
+                host.snapshot?.capabilities?.dashboard == true &&
+                host.id !in boards &&
+                host.id !in errors
+        }
 
     val locale = LocalConfiguration.current.locales[0]
     val prs = remember(hosts, boards) { model.dashboard.pullRequests(model.store) }
@@ -169,8 +177,9 @@ fun SearchScreen(
     val dayFormat = remember(locale) { DateTimeFormatter.ofPattern(android.text.format.DateFormat.getBestDateTimePattern(locale, "EEEEddMMM"), locale) }
     val days = remember(history, zone) { HostedHistory.byDay(history, zone) }
     val scope = rememberCoroutineScope()
+    val dismissOnScroll = rememberDismissKeyboardOnScroll()
     Refreshable(onRefresh = { scope.launch { model.dashboard.refresh(model.store) } }) {
-        LazyColumn(Modifier.fillMaxSize(), state = rememberRootListState(onHeaderScrolled), contentPadding = dashboardPadding(bottomClearance)) {
+        LazyColumn(Modifier.fillMaxSize().nestedScroll(dismissOnScroll), state = rememberRootListState(onHeaderScrolled), contentPadding = dashboardPadding(bottomClearance)) {
             item {
                 Column(Modifier.padding(bottom = 22.dp)) {
                     SmallLabel(stringResource(R.string.tab_search), Modifier.padding(bottom = 6.dp))
@@ -198,7 +207,7 @@ fun SearchScreen(
             }
             if (querying) {
                 if (results != null) {
-                    if (results.count == 0 && loaded) item { Unavailable(stringResource(R.string.search_no_matches)) }
+                    if (results.count == 0 && !anyDashboardLoading) item { Unavailable(stringResource(R.string.search_no_matches)) }
                     if (results.threads.isNotEmpty()) {
                         item { DashboardSectionLabel(stringResource(R.string.tab_threads), stringResource(R.string.dashboard_count, results.threads.size)) }
                         itemsIndexed(results.threads, key = { _, row -> "thread/${row.id}" }) { i, row ->
@@ -226,7 +235,7 @@ fun SearchScreen(
                     }
                 }
             } else {
-                if (history.isEmpty() && loaded) item {
+                if (history.isEmpty() && !anyDashboardLoading) item {
                     Unavailable(stringResource(R.string.search_no_results), description = stringResource(R.string.search_no_results_detail))
                 }
                 val today = now.atZone(zone).toLocalDate()

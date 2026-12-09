@@ -143,6 +143,7 @@ function scene(
     commands: { ...startup, ...state.commands, rows: state.rows, snapshot: state.snapshot },
     backend: {
       provider_limits: { accounts: [], limits: [] },
+      provider_wallets: { accounts: [], wallets: [] },
       ...(state.backend ?? recorded.backend),
     },
     transcripts: Object.fromEntries(

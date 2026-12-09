@@ -1055,4 +1055,92 @@ describe('RecordPane tab management', () => {
       delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
     }
   });
+
+  it('exposes Search tabs, Find in pane, and Quick Open from the narrow-pane overflow menu and closes it when widened', async () => {
+    const observers: { callback: ResizeObserverCallback; targets: Set<Element> }[] = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        #entry: { callback: ResizeObserverCallback; targets: Set<Element> };
+        constructor(callback: ResizeObserverCallback) {
+          this.#entry = { callback, targets: new Set() };
+          observers.push(this.#entry);
+        }
+        observe(target: Element) {
+          this.#entry.targets.add(target);
+        }
+        disconnect() {
+          this.#entry.targets.clear();
+        }
+      },
+    );
+    await renderPane({
+      tabs: [{ id: 'work', kind: 'work' }],
+      active: 'work',
+      document: '',
+    });
+
+    const overflow = container.querySelector<HTMLButtonElement>(
+      '.strip-tools button[aria-label="More workspace tools"]',
+    )!;
+    expect(overflow).toBeTruthy();
+
+    // Open the overflow menu and inspect its items.
+    await act(async () => overflow.click());
+    const menu = () =>
+      document.querySelector<HTMLElement>('[role="menu"][aria-label="Workspace tools"]');
+    expect(menu()).toBeTruthy();
+    const item = (label: string) =>
+      [...menu()!.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) =>
+        button.textContent?.startsWith(label),
+      );
+    expect(item('Search tabs')).toBeTruthy();
+    expect(item('Find in pane')).toBeTruthy();
+    expect(item('Quick Open')).toBeTruthy();
+
+    // Choosing Search tabs opens the TabSearch popover.
+    await act(async () => item('Search tabs')!.click());
+    expect(menu()).toBeNull();
+    expect(document.querySelector('.tab-search')).toBeTruthy();
+
+    // Clicking the overflow trigger while TabSearch is open closes TabSearch and opens the menu.
+    await act(async () => overflow.click());
+    expect(document.querySelector('.tab-search')).toBeNull();
+    expect(menu()).toBeTruthy();
+
+    // Choosing Find in pane opens pane find.
+    await act(async () => item('Find in pane')!.click());
+    expect(menu()).toBeNull();
+    expect(container.querySelector('.chat-find')).toBeTruthy();
+
+    // Choosing Quick Open opens the file picker dialog.
+    await act(async () => overflow.click());
+    await act(async () => item('Quick Open')!.click());
+    expect(menu()).toBeNull();
+    expect(document.querySelector('.file-picker')).toBeTruthy();
+
+    // Widening the header so the overflow trigger collapses to 0×0 closes an open overflow menu.
+    await act(async () => overflow.click());
+    expect(menu()).toBeTruthy();
+    const header = container.querySelector<HTMLElement>('.workspace-header')!;
+    header.getBoundingClientRect = () => new DOMRect(0, 0, 420, 41);
+    overflow.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+    const headerObserver = observers.find((entry) => entry.targets.has(header))!;
+    expect(headerObserver).toBeTruthy();
+    await act(async () => {
+      headerObserver.callback(
+        [
+          {
+            target: header,
+            contentRect: new DOMRect(0, 0, 420, 41),
+            borderBoxSize: [],
+            contentBoxSize: [],
+            devicePixelContentBoxSize: [],
+          },
+        ],
+        {} as ResizeObserver,
+      );
+    });
+    expect(menu()).toBeNull();
+  });
 });

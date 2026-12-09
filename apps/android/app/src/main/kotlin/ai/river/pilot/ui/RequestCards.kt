@@ -14,6 +14,7 @@ import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.ThreadStore
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,12 +42,14 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -146,13 +149,32 @@ private fun QuestionContent(
                     SheetValue.Hidden,
                     setOf(SheetValue.Hidden, SheetValue.Expanded),
                 ),
+            containerColor = RiverPilotPalette.page,
         ) {
-            Box(
+            Column(
                 Modifier.fillMaxWidth()
                     .imePadding()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
                     .testTag("expanded-question")
             ) {
+                Box(
+                    Modifier.fillMaxWidth()
+                        .heightIn(min = RiverPilotMetrics.touchTarget)
+                        .padding(horizontal = 8.dp),
+                ) {
+                    Text(
+                        stringResource(R.string.needs_kind_question),
+                        Modifier.align(Alignment.Center)
+                            .padding(horizontal = RiverPilotMetrics.touchTarget)
+                            .semantics { heading() },
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    IconButton(
+                        onClick = { reading = false },
+                        modifier = Modifier.align(Alignment.CenterEnd).testTag("close-question-sheet"),
+                    ) {
+                        Icon(Icons.Filled.Close, stringResource(R.string.work_close))
+                    }
+                }
                 QuestionContent(item, hostId, store, drafts, QuestionPlacement.Sheet, stepState)
             }
         }
@@ -161,14 +183,17 @@ private fun QuestionContent(
     val surface = RiverPilotPalette.card
     val background = if (docked) lerp(surface, RiverPilotPalette.needsYou, 0.14f) else surface
     val shape = RoundedCornerShape(22.dp)
-    Column(
+    val sheet = placement == QuestionPlacement.Sheet
+    val cardModifier =
         Modifier.fillMaxWidth()
             .then(if (docked) Modifier.testTag("docked-question") else Modifier)
-            .clip(shape)
-            .background(background)
-            .border(0.5.dp, RiverPilotPalette.border, shape)
-            .padding(if (docked) 16.dp else 14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .then(
+                if (sheet) Modifier.padding(horizontal = RiverPilotMetrics.pageMargin, vertical = 8.dp)
+                else Modifier.clip(shape).background(background).border(0.5.dp, RiverPilotPalette.border, shape).padding(if (docked) 14.dp else 14.dp),
+            )
+    Column(
+        cardModifier,
+        verticalArrangement = Arrangement.spacedBy(if (docked) 6.dp else 8.dp),
     ) {
         if (item.state != ItemState.Pending) {
             if (item.from != null) Note(stringResource(R.string.question_answered_for_you))
@@ -393,9 +418,14 @@ private fun DockedQuestionPrompt(text: String, background: Color, onExpand: () -
             )
     }
     if (clipped)
-        TextButton(onClick = onExpand, modifier = Modifier.testTag("read-question")) {
-            Text(stringResource(R.string.question_read_full))
-        }
+        Text(
+            stringResource(R.string.question_read_full),
+            Modifier.clickable(role = Role.Button, onClick = onExpand)
+                .padding(vertical = 4.dp)
+                .testTag("read-question"),
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
 }
 
 @Composable

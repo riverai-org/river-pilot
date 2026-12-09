@@ -155,7 +155,11 @@ fn rows() -> Vec<Row> {
     vec![
         Row {
             name: "Responses in OpenAI's shape, on a key or a gateway, GPT-6.2 and later",
-            routes: &["openai/openai", "gateway/gateway"],
+            routes: &[
+                "openai/openai",
+                "gateway/gateway",
+                "gateway-api/gateway-api",
+            ],
             api: Api::Responses,
             shape: openai.clone(),
             seat: false,
@@ -165,7 +169,11 @@ fn rows() -> Vec<Row> {
         },
         Row {
             name: "Responses in OpenAI's shape, on a key or a gateway, before GPT-6.2",
-            routes: &["openai/openai", "gateway/gateway"],
+            routes: &[
+                "openai/openai",
+                "gateway/gateway",
+                "gateway-api/gateway-api",
+            ],
             api: Api::Responses,
             shape: openai.clone(),
             seat: false,
@@ -205,7 +213,7 @@ fn rows() -> Vec<Row> {
         },
         Row {
             name: "Responses from open weights: plaintext reasoning, late results as tool output",
-            routes: &["gateway/gateway@gateway"],
+            routes: &["gateway/gateway@gateway", "gateway-api/gateway-api@gateway"],
             api: Api::Responses,
             shape: open_weights,
             seat: false,
@@ -319,12 +327,13 @@ fn is_seat(provider: &Provider) -> bool {
 /// build without them.
 const VENDOR_SIGN_INS: [&str; 1] = ["chatgpt"];
 
-/// The hosted gateway's preset: the one sign-in preset that is not a
-/// vendor's own. The routes name it `gateway`, so its name stays in its
-/// preset file.
+/// The hosted gateway's preset: the one non-vendor sign-in preset marked
+/// `gateway = true` (separate from direct sign-in presets).
+/// The routes name it `gateway`, so its name stays in its preset file.
 fn gateway() -> &'static str {
     let mut gateways = presets().iter().filter(|preset| {
         preset.connect == crate::provider::Connect::SignIn
+            && preset.gateway
             && !VENDOR_SIGN_INS.contains(&preset.id.as_str())
     });
     let gateway = gateways.next().expect("the hosted gateway's preset");

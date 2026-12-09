@@ -1,7 +1,8 @@
 import { act } from './api';
 import { PageLink, SharingReview, SignInAgain } from './ProviderSharing';
+import { ContinueWithWalletCta } from './ProviderWallet';
 import { useProviderSharing } from './sharingOffers';
-import type { NeedsYouNotice } from './types';
+import type { Config, NeedsYouNotice } from './types';
 
 /**
  * Needs-you cards for things only the user can do, each with its fix. A
@@ -52,6 +53,7 @@ export function NoticeCards({
   settingUp = false,
   openProviders,
   checkUpdate,
+  config,
 }: {
   notices: NeedsYouNotice[];
   fail(error: unknown): void;
@@ -62,6 +64,8 @@ export function NoticeCards({
   openProviders?(): void;
   /** Checks for a River Pilot update when the updater is available in this build. */
   checkUpdate?(): void;
+  /** Current host config, used by overflow actions such as continuing with wallet credits. */
+  config?: Config;
 }) {
   // Keeps the providers' data sharing read while the window shows, for the
   // model menu to ask what a model needs and the refusals' fixes to show it.
@@ -80,6 +84,16 @@ export function NoticeCards({
             </p>
           )}
           <div className="notice-actions">
+            {notice.overflowTarget?.threadId && (
+              <ContinueWithWalletCta
+                model={notice.overflowTarget.model}
+                threadId={notice.overflowTarget.threadId}
+                targetPreset={notice.overflowTarget.preset}
+                config={config}
+                openProviders={openProviders}
+                fail={fail}
+              />
+            )}
             {notice.sharing && <SharingReview account={notice.sharing} />}
             {notice.signIn && <SignInAgain account={notice.signIn} />}
             {notice.openUpdate && checkUpdate && (
@@ -96,7 +110,7 @@ export function NoticeCards({
             {notice.openProviders && openProviders && (
               <button
                 type="button"
-                className="primary"
+                className={notice.overflowTarget?.threadId ? undefined : 'primary'}
                 onClick={() => {
                   openProviders();
                 }}

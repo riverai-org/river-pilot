@@ -251,6 +251,7 @@ internal class PhoneStorage(root: File, relay: String) {
         private const val COUNT = 8
         private const val THREAD_BYTES = 512 * 1024
         private const val SIDEBAR_BYTES = 8 * 1024 * 1024
+        const val CACHE_BUDGET_BYTES: Long = COUNT.toLong() * (SIDEBAR_BYTES + THREAD_BYTES)
         private fun fileId(value: String) = UUID.nameUUIDFromBytes(value.toByteArray()).toString()
     }
 }

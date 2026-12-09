@@ -239,15 +239,7 @@ impl ChatClient {
                     if self.dialect.progress_keepalives
                         && frame.lines().any(|line| line.starts_with(':'))
                     {
-                        let max_silence = self
-                            .retry
-                            .first_byte_timeout
-                            .max(self.retry.first_event_timeout)
-                            .max(self.retry.thinking_timeout)
-                            .max(self.retry.idle_timeout);
-                        deadline = (tokio::time::Instant::now() + self.retry.idle_timeout)
-                            .max(deadline)
-                            .min(last_event_at + max_silence);
+                        deadline = self.retry.keepalive_deadline(deadline, last_event_at);
                     }
                     continue;
                 }

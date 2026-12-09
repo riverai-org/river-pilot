@@ -58,11 +58,16 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -142,10 +147,32 @@ fun RiverPilotTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable 
             surfaceContainerHigh = if (dark) Color(0xFF2B2C27) else Color(0xFFEAE9E3),
             surfaceContainerHighest = if (dark) Color(0xFF34352F) else Color(0xFFE2E2DA),
             outlineVariant = if (dark) Color(0xFF46483E) else Color(0xFFD6D7CC),
+            tertiaryContainer = if (dark) Color(0xFF342A16) else Color(0xFFF6ECD6),
+            onTertiaryContainer = if (dark) Color(0xFFF3DDA8) else Color(0xFF3A2600),
+            errorContainer = if (dark) Color(0xFF331D18) else Color(0xFFF4E4DF),
+            onErrorContainer = if (dark) Color(0xFFF7C9BD) else Color(0xFF4A1B12),
         )
     }
     MaterialExpressiveTheme(colorScheme = colors, typography = riverPilotTypography) {
         ProvideTextStyle(riverPilotTypography.bodyMedium, content)
+    }
+}
+
+/** Dismisses the soft keyboard and clears text focus when the user starts scrolling a list. */
+@Composable
+internal fun rememberDismissKeyboardOnScroll(): NestedScrollConnection {
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    return remember(focus, keyboard) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y != 0f) {
+                    focus.clearFocus()
+                    keyboard?.hide()
+                }
+                return Offset.Zero
+            }
+        }
     }
 }
 

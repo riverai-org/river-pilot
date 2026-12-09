@@ -126,7 +126,7 @@ function clampedInsideRange(range: Range, elementRange: Range): Range | null {
 /**
  * Whether `target` is an editable control that keeps the native OS editing
  * context menu (Cut / Copy / Paste / Spelling). Respects nested
- * `contenteditable="false"` islands (such as CodeMirror Live Preview widgets)
+ * `contenteditable="false"` islands (such as CodeMirror widgets)
  * inside an editable ancestor.
  */
 export function isEditableTarget(target: EventTarget | null): boolean {
