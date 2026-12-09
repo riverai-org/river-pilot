@@ -3435,3 +3435,328 @@ fn read_thread_on_a_reader_leaves_a_settled_need_for_the_writer() -> Result<()> 
     assert!(reader.settled_needs()?.is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn resolved_decisions_carry_recorded_answer_payload_and_backfill_legacy_rows() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let owner = create(&mut store, root.path())?;
+    let pr_url = pr(9010)["url"].as_str().unwrap().to_owned();
+    store.declare_needs(
+        &owner,
+        Some("n1"),
+        &[
+            DeclaredNeed {
+                options: vec!["Option A".into(), "Option B".into()],
+                context: Some("See brief:11111111-2222-3333-4444-555555555555".into()),
+                ..declaration(&format!("thread:{owner}"), "Pick rollout strategy")
+            },
+            DeclaredNeed {
+                options: vec!["Yes".into(), "No".into()],
+                ..declaration(&format!("thread:{owner}"), "Skip this decision")
+            },
+            approval(&pr_url, "Merge PR"),
+        ],
+    )?;
+    let open = store.needs_human(Some(&owner))?;
+    let answered_need = open
+        .iter()
+        .find(|n| n.title == "Pick rollout strategy")
+        .unwrap()
+        .clone();
+    let skipped_need = open
+        .iter()
+        .find(|n| n.title == "Skip this decision")
+        .unwrap()
+        .clone();
+    let pr_need = open.iter().find(|n| n.title == "Merge PR").unwrap().clone();
+
+    let ans_item: Item = serde_json::from_value(answered_need.question.clone().unwrap())?;
+    let ans_qid = ans_item.request.unwrap().questions[0].id.clone();
+    store.answer_question(
+        &owner,
+        &ans_item.id,
+        std::collections::BTreeMap::from([(
+            ans_qid,
+            serde_json::from_value(json!({
+                "selected": ["Option A"],
+                "text": "Ship after soak"
+            }))?,
+        )]),
+    )?;
+
+    let skip_item: Item = serde_json::from_value(skipped_need.question.clone().unwrap())?;
+    let skip_qid = skip_item.request.unwrap().questions[0].id.clone();
+    store.answer_question(
+        &owner,
+        &skip_item.id,
+        std::collections::BTreeMap::from([(
+            skip_qid,
+            serde_json::from_value(json!({
+                "selected": [],
+                "text": "",
+                "skipped": true
+            }))?,
+        )]),
+    )?;
+
+    store.resolve_need(
+        &owner,
+        ResolveNeed {
+            need: pr_need.id.clone(),
+        },
+    )?;
+
+    let state = State::new(
+        Install {
+            root: root.path().into(),
+            resource_dir: root.path().into(),
+            system_config_dir: root.path().into(),
+            version: "test".into(),
+        },
+        store,
+        Default::default(),
+        None,
+    )?;
+    let (events, _) = tokio::sync::watch::channel(Value::Null);
+    let core = Core::new(
+        Arc::new(state),
+        Arc::new(DisplayedNeeds(events)),
+        Arc::new(NoopPlatform),
+    );
+
+    let resolved =
+        crate::workflow::execute(&core, &owner, "resolved_decisions", json!({}), false).await?;
+    let list = resolved.as_array().unwrap();
+    assert_eq!(
+        list.len(),
+        2,
+        "resolved_decisions returns only decision cards, not pr_approval"
+    );
+    let first = list
+        .iter()
+        .find(|entry| entry["id"] == answered_need.id)
+        .unwrap();
+    assert_eq!(first["resolution"], "answered");
+    assert_eq!(
+        first["answer"],
+        json!({"selected": ["Option A"], "text": "Ship after soak"})
+    );
+    let second = list
+        .iter()
+        .find(|entry| entry["id"] == skipped_need.id)
+        .unwrap();
+    assert_eq!(second["resolution"], "answered");
+    assert_eq!(
+        second["answer"],
+        json!({"selected": [], "text": "", "skipped": true})
+    );
+
+    // Pre-upgrade resolved rows that lack `$.answer` on `human_decisions.body`
+    // still backfill `answer` from the stored resolved question item.
+    core.state.store.lock().conn.execute(
+        "UPDATE human_decisions SET body = json_remove(body, '$.answer') WHERE id = ?1",
+        [&answered_need.id],
+    )?;
+    let backfilled =
+        crate::workflow::execute(&core, &owner, "resolved_decisions", json!({}), false).await?;
+    let backfilled_first = backfilled
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == answered_need.id)
+        .unwrap();
+    assert_eq!(
+        backfilled_first["answer"],
+        json!({"selected": ["Option A"], "text": "Ship after soak"})
+    );
+
+    // Re-declaring an open decision overwrites its `human_decisions` row with a new
+    // `questionId`, while `resolved_decisions` still returns a synthetic withdrawal
+    // entry for the replaced `questionId` so `questionId`-bound briefs recover on reopen.
+    core.state.store.lock().declare_needs(
+        &owner,
+        Some("n-redecl-1"),
+        &[DeclaredNeed {
+            options: vec!["Go".into(), "Stop".into()],
+            ..declaration(&format!("thread:{owner}"), "Replaceable decision")
+        }],
+    )?;
+    let old_q_id = core
+        .state
+        .store
+        .lock()
+        .needs_human(Some(&owner))?
+        .into_iter()
+        .find(|n| n.title == "Replaceable decision")
+        .unwrap()
+        .question
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    core.state.store.lock().declare_needs(
+        &owner,
+        Some("n-redecl-2"),
+        &[DeclaredNeed {
+            options: vec!["Go now".into(), "Stop".into()],
+            ..declaration(&format!("thread:{owner}"), "Replaceable decision")
+        }],
+    )?;
+    let after_replace =
+        crate::workflow::execute(&core, &owner, "resolved_decisions", json!({}), false).await?;
+    let replaced_entry = after_replace
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["questionId"] == old_q_id)
+        .expect("replaced question ID must appear in resolved_decisions");
+    assert_eq!(replaced_entry["resolution"], "resolved_by_thread");
+    assert_eq!(
+        replaced_entry["id"],
+        format!("decision:{owner}:replaced:{old_q_id}")
+    );
+
+    // Answering Q1 and then re-declaring the same question as Q2 overwrites the
+    // `human_decisions` row, while `resolved_decisions` still recovers Q1's recorded
+    // answer under its distinct synthetic ID so `questionId`/`q.id`-bound briefs
+    // hydrate Q1's answer and never fall through to Q2 after restart.
+    let active_redecl = core
+        .state
+        .store
+        .lock()
+        .needs_human(Some(&owner))?
+        .into_iter()
+        .find(|n| n.title == "Replaceable decision")
+        .unwrap()
+        .question
+        .unwrap();
+    let answered_q_id = active_redecl["id"].as_str().unwrap().to_owned();
+    let answered_field_id = active_redecl["request"]["questions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    core.state.store.lock().answer_question(
+        &owner,
+        &answered_q_id,
+        std::collections::BTreeMap::from([(
+            answered_field_id,
+            serde_json::from_value(json!({"selected": ["Go now"], "text": "Approved v1"}))?,
+        )]),
+    )?;
+    core.state.store.lock().declare_needs(
+        &owner,
+        Some("n-redecl-3"),
+        &[DeclaredNeed {
+            options: vec!["Go v2".into(), "Stop".into()],
+            ..declaration(&format!("thread:{owner}"), "Replaceable decision")
+        }],
+    )?;
+    let after_redeclare_answered =
+        crate::workflow::execute(&core, &owner, "resolved_decisions", json!({}), false).await?;
+    let historical_answered = after_redeclare_answered
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["questionId"] == answered_q_id)
+        .expect("answered Q1 must still appear in resolved_decisions after re-declaration as Q2");
+    assert_eq!(historical_answered["resolution"], "answered");
+    assert_eq!(
+        historical_answered["answer"],
+        json!({"selected": ["Go now"], "text": "Approved v1"})
+    );
+    assert_eq!(
+        historical_answered["id"],
+        format!("decision:{owner}:replaced:{answered_q_id}")
+    );
+
+    // Capability and replay contract for linked-host routing of `resolved_decisions`,
+    // plus offline/older-peer fallback reading from the local replica without erroring.
+    let remote_req = crate::session::Request::Workflow {
+        thread_id: owner.clone(),
+        operation: "resolved_decisions".into(),
+        input: Some(json!({})),
+    };
+    assert_eq!(remote_req.requires(), Some(crate::link::RESOLVED_DECISIONS));
+    assert!(crate::peers::DIAL_CAPABILITIES.contains(&crate::link::RESOLVED_DECISIONS));
+
+    let hub_root = tempfile::tempdir()?;
+    let mut hub_store = Store::open(hub_root.path())?;
+    let remote_thread = core.state.store.lock().thread(&owner)?;
+    hub_store.replica_put_thread(&remote_thread)?;
+    let hub_state = State::new(
+        Install {
+            root: hub_root.path().into(),
+            resource_dir: hub_root.path().into(),
+            system_config_dir: hub_root.path().into(),
+            version: "test".into(),
+        },
+        hub_store,
+        Default::default(),
+        None,
+    )?;
+    let (hub_events, _) = tokio::sync::watch::channel(Value::Null);
+    let hub = Core::new(
+        Arc::new(hub_state),
+        Arc::new(DisplayedNeeds(hub_events)),
+        Arc::new(NoopPlatform),
+    );
+    let offline_reply =
+        crate::session::handle(&hub, crate::action::Actor::User, remote_req.clone()).await?;
+    assert_eq!(
+        offline_reply,
+        json!([]),
+        "an offline owning peer falls back cleanly to the local replica"
+    );
+
+    // Connected peer lacking `RESOLVED_DECISIONS` also falls back to local without calling peer;
+    // a connected peer advertising `RESOLVED_DECISIONS` receives the forwarded call.
+    struct MockPeer {
+        caps: parking_lot::Mutex<Vec<&'static str>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+    impl crate::peers::Session for MockPeer {
+        fn request(
+            &self,
+            _request: crate::session::Request,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>>
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(json!([{"id": "remote-decision", "resolved": true}])) })
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn state(&self) -> Value {
+            json!({"state": "connected", "daemon": {"capabilities": self.caps.lock().clone()}})
+        }
+    }
+
+    let peer = Arc::new(MockPeer {
+        caps: parking_lot::Mutex::new(vec![]),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    hub.state.peers.register(Arc::new(crate::peers::Peer::new(
+        remote_thread.host.clone(),
+        "remote-peer".into(),
+        peer.clone(),
+    )))?;
+    let old_peer_reply =
+        crate::session::handle(&hub, crate::action::Actor::User, remote_req.clone()).await?;
+    assert_eq!(old_peer_reply, json!([]));
+    assert_eq!(
+        peer.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a connected peer lacking RESOLVED_DECISIONS must not be asked"
+    );
+
+    peer.caps.lock().push(crate::link::RESOLVED_DECISIONS);
+    let capable_reply =
+        crate::session::handle(&hub, crate::action::Actor::User, remote_req).await?;
+    assert_eq!(
+        capable_reply,
+        json!([{"id": "remote-decision", "resolved": true}])
+    );
+    assert_eq!(peer.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    Ok(())
+}

@@ -556,6 +556,70 @@ export function useHeldAnswers(threadId: string): ReadonlySet<string> {
 }
 
 /**
+ * The unrefused answers this Mac holds for questions in `threadId`, keyed by
+ * question item id. Lets an open Rich HTML brief reflect an answer submitted
+ * from Needs you or DecisionDock on the very next frame (<16 ms).
+ */
+export function useThreadHeldAnswerValues(
+  threadId: string | undefined,
+): ReadonlyMap<string, Record<string, Answer>> {
+  const snapshot = () => {
+    if (!threadId) return '';
+    const questions = new Set<string>();
+    for (const answer of storedAnswers) {
+      if (answer.threadId === threadId) questions.add(answer.question);
+    }
+    for (const answer of deliveredAnswers.values()) {
+      if (answer.threadId === threadId) questions.add(answer.question);
+    }
+    for (const key of savingAnswers.keys()) {
+      const sep = key.indexOf('\u0000');
+      if (sep > 0 && key.slice(0, sep) === threadId) questions.add(key.slice(sep + 1));
+    }
+    if (!questions.size) return '';
+    const entries: Array<[string, Record<string, Answer>]> = [];
+    for (const question of [...questions].sort()) {
+      const state = answerSnapshot(threadId, question);
+      if (state && state.state !== 'refused') entries.push([question, state.answers]);
+    }
+    return entries.length ? JSON.stringify(entries) : '';
+  };
+  const raw = useSyncExternalStore(subscribe, snapshot, snapshot);
+  return useMemo(() => {
+    const map = new Map<string, Record<string, Answer>>();
+    if (!raw) return map;
+    for (const [question, answers] of JSON.parse(raw) as Array<[string, Record<string, Answer>]>) {
+      map.set(question, answers);
+    }
+    return map;
+  }, [raw]);
+}
+
+/**
+ * Question item IDs in `threadId` whose local outbox answer was refused by the
+ * owning host. Lets a reopened Rich HTML brief invalidate a stale optimistic
+ * answer even when the replaced question was overwritten or the owner predates
+ * `resolved_decisions`.
+ */
+export function useThreadRefusedAnswerQuestionIds(
+  threadId: string | undefined,
+): ReadonlySet<string> {
+  const snapshot = () => {
+    if (!threadId) return '';
+    const ids: string[] = [];
+    for (const answer of storedAnswers) {
+      if (answer.threadId !== threadId) continue;
+      if (answerSnapshot(threadId, answer.question)?.state === 'refused') {
+        ids.push(answer.question);
+      }
+    }
+    return ids.length ? [...new Set(ids)].sort().join('\u0000') : '';
+  };
+  const raw = useSyncExternalStore(subscribe, snapshot, snapshot);
+  return useMemo(() => new Set(raw ? raw.split('\u0000') : []), [raw]);
+}
+
+/**
  * Every `(threadId, questionId)` pair this Mac holds an unrefused answer for,
  * keyed by `threadId`. Keeps sidebar badge counts in step with each thread's
  * DecisionDock from the frame of Submit before the host confirms.

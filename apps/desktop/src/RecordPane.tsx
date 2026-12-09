@@ -3369,6 +3369,7 @@ export function RecordPane({
                               view={(path) => void view(path, owner).catch(fail)}
                               quoteTarget={quoteTarget}
                               pageReplies={config.pageReplies}
+                              needsHuman={needsHuman}
                               openPalette={() => {
                                 select(owner.id);
                                 openPalette();
@@ -3577,6 +3578,7 @@ export function RecordPane({
                             view={(path) => void view(path, owner).catch(fail)}
                             quoteTarget={quoteTarget}
                             pageReplies={config.pageReplies}
+                            needsHuman={needsHuman}
                             openPalette={() => {
                               select(owner.id);
                               openPalette();

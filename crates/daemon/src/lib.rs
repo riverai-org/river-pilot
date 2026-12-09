@@ -19,6 +19,8 @@ pub mod cli;
 mod cli_tests;
 pub mod client;
 pub mod control;
+#[cfg(test)]
+mod control_calls_tests;
 pub mod dirs;
 pub mod host_install;
 pub mod hosts;

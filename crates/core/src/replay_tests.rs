@@ -81,6 +81,7 @@ fn replay_safe_before(request: &Request) -> bool {
                 | "projects"
                 | "thread_diff"
                 | "answer_question"
+                | "resolved_decisions"
         ),
         Request::Backend { method, .. } => matches!(
             method.as_str(),

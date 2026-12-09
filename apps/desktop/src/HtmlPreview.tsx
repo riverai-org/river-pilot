@@ -5,6 +5,7 @@ import {
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -12,8 +13,8 @@ import {
 import { textMatcher, type FindStatus, type TextIndex } from './findInChat';
 import { registerFrameFind } from './frameFind';
 import { onFrameKey } from './frameKeys';
-import { backend } from './api';
-import { DaemonCapabilities, FileHost, FileThread, ThreadTitles } from './hooks';
+import { backend, workflow } from './api';
+import { Actions, DaemonCapabilities, FileHost, FileThread, ThreadTitles } from './hooks';
 import { useOwnerSupports } from './HostChip';
 import { ThreadReference } from './ThreadReference';
 import { fileArgs, selfHostId } from './hosts';
@@ -23,6 +24,7 @@ import { KeyConfig } from './keys';
 import { openLink, opensLink } from './openLink';
 import { useLinkOpeners } from './useLinkOpeners';
 import {
+  briefIdFromPagePath,
   CANONICAL_DOCUMENT_PATHS_CAPABILITY,
   canonicalPagePath,
   decidePage,
@@ -44,16 +46,31 @@ import {
   type PageGrant,
   type ParsedPageMessage,
 } from './pageBridge';
+import {
+  buildDecisionSyncEntries,
+  describeDecisionResolution,
+  extractBriefCardDescriptors,
+  extractBriefExplicitDecisionIds,
+  formatUnmatchedBriefReply,
+  matchBriefSubmissionToOpenNeeds,
+  type BriefCardDescriptor,
+  type MatchedDecisionResolution,
+} from './briefDecisions';
 import { onPagePreview, WORKSPACE_FRAME_INTERACT } from './pagePreview';
 import {
+  answerRefused,
+  answerSnapshot,
   outboxSnapshot,
   REQUEST_OUTCOMES,
   retrySubmission,
   submit as submitOutbox,
+  useThreadHeldAnswerValues,
+  useThreadRefusedAnswerQuestionIds,
 } from './outbox';
 import { quotePreviewSelection, type QuoteTarget } from './QuoteSelection';
 import { report } from './report';
 import { rowsStore } from './rows';
+import type { Answer, Item, NeedsHuman } from './types';
 
 /** What `page_preview_open` answers: the session, its URL, and the SHA-256 of the bytes it serves. */
 interface PreviewOpen {
@@ -90,6 +107,73 @@ interface PageReplyDraft {
   data?: unknown;
   /** Optional bounded correlation token echoed in `river-pilot.ack`. */
   nonce?: string;
+  /** Stable digest of user-authored brief answers/note (omitting retry-only `completedQuestionIds`) stored alongside the standard `payloadKey` for backwards-compatible ledger matching. */
+  stablePayloadKey?: string;
+  /** Matched open decision cards remaining to resolve for this draft. */
+  linkedResolutions?: MatchedDecisionResolution[];
+  /** All originally matched decision cards for this draft so host Retry can re-run refused answers. */
+  allLinkedResolutions?: MatchedDecisionResolution[];
+  /** Linked resolution IDs already submitted by this draft itself (distinguishes own retries from external answers). */
+  submittedResolutionIds?: Set<string>;
+  /** True once the brief-only chat half of a mixed draft has been submitted. */
+  chatSubmitted?: boolean;
+  /** True when every submitted question was backed by a matched open decision card (no outbox send). */
+  skipOutbox?: boolean;
+}
+
+class StaleLinkedDecisionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StaleLinkedDecisionError';
+  }
+}
+
+function singleAnswerMatches(
+  actual: { selected?: readonly string[]; text?: string; skipped?: boolean } | undefined,
+  expected: Answer | undefined,
+): boolean {
+  if (!actual || !expected) return false;
+  if (Boolean(actual.skipped) !== Boolean(expected.skipped)) return false;
+  if ((actual.text ?? '').trim() !== expected.text.trim()) return false;
+  const aSel = actual.selected ?? [];
+  if (aSel.length !== expected.selected.length) return false;
+  return aSel.every((val, idx) => val === expected.selected[idx]);
+}
+
+function answerMapsMatch(
+  actual: Record<string, Answer>,
+  expected: Record<string, Answer>,
+): boolean {
+  const keys = Object.keys(expected);
+  if (Object.keys(actual).length !== keys.length) return false;
+  return keys.every((key) => singleAnswerMatches(actual[key], expected[key]));
+}
+
+/**
+ * Stable payload digest for `<section data-rp-questions>` submissions that
+ * ignores retry-only `completedQuestionIds` bookkeeping and summary text so
+ * partial retries for the same nonce always keep the same ledger identity.
+ */
+function stableReplyPayloadKey(text: string, data: unknown): string {
+  if (
+    isPlainObject(data) &&
+    (data.action === 'send' || data.action === 'ignore') &&
+    (Array.isArray(data.answers) || Array.isArray(data.items) || Array.isArray(data.questions))
+  ) {
+    return replyPayloadKey('', {
+      action: data.action,
+      ...(typeof data.cardId === 'string' ? { cardId: data.cardId } : {}),
+      ...(typeof data.cardFp === 'string' ? { cardFp: data.cardFp } : {}),
+      ...(typeof data.decisionId === 'string' ? { decisionId: data.decisionId } : {}),
+      ...(typeof data.needId === 'string' ? { needId: data.needId } : {}),
+      ...(typeof data.questionId === 'string' ? { questionId: data.questionId } : {}),
+      ...(Array.isArray(data.answers) ? { answers: data.answers } : {}),
+      ...(Array.isArray(data.items) ? { items: data.items } : {}),
+      ...(Array.isArray(data.questions) ? { questions: data.questions } : {}),
+      ...(typeof data.note === 'string' ? { note: data.note } : {}),
+    });
+  }
+  return replyPayloadKey(text, data);
 }
 
 /** What a page hears back about a reply. */
@@ -109,14 +193,27 @@ interface RecordedNonceAck {
   nonce: string;
   /** Fixed-size 128-bit digest of `(text, data)` so reused nonces with different payloads never collide. */
   payloadKey?: string;
+  /** Optional stable digest of user-authored brief answers/note for partial-retry correlation across `completedQuestionIds` changes (kept alongside `payloadKey` for backwards compatibility). */
+  stableKey?: string;
   /** Host-side decision-card identity so recovery succeeds even if a crash precedes the iframe's async localStorage flush. */
   card?: BriefCardRecoveryMeta;
+  /** Linked decisions resolved by this ack; revalidated on reload so a later refusal downgrades `'sent'` to `'failed'`. */
+  linkedNeeds?: PendingLinkedNeed[];
+  /** True when the chat/outbox half of a mixed submission already succeeded, so a post-crash retry after linked refusal never duplicates chat. */
+  chatDelivered?: boolean;
+}
+interface PendingLinkedNeed {
+  needId: string;
+  questionItemId?: string;
 }
 interface PersistedPendingRequest {
   nonce: string;
   requestId: string;
   payloadKey?: string;
+  stableKey?: string;
   card?: BriefCardRecoveryMeta;
+  /** Linked decisions submitted with this mixed request; reload recovery only promotes `'sent'` once none are refused or still open. */
+  linkedNeeds?: PendingLinkedNeed[];
 }
 
 function parseCardMeta(raw: unknown): BriefCardRecoveryMeta | undefined {
@@ -130,15 +227,32 @@ function parseCardMeta(raw: unknown): BriefCardRecoveryMeta | undefined {
     ...(typeof raw.cardFp === 'string' && raw.cardFp ? { cardFp: raw.cardFp } : {}),
   };
 }
+interface CompletedLinkedRecord {
+  briefQuestionId: string;
+  needId: string;
+  questionItemId?: string;
+}
 const completedNonceAcks = new Map<string, RecordedNonceAck[]>();
 const persistedPendingRequests = new Map<string, PersistedPendingRequest[]>();
+/** Completed linked brief questions per `(docKey, nonce)` with need/question identity so refused answers invalidate cleanly. */
+const completedLinkedQuestions = new Map<string, CompletedLinkedRecord[]>();
+/** Cached per-thread resolved decision cards loaded via `resolved_decisions`. */
+const resolvedDecisionsCache = new Map<string, NeedsHuman[]>();
 /** Threads deleted in this session whose late unmount/async callbacks must never recreate ledger entries. */
 const deletedAckThreads = new Set<string>();
 let completedAcksLoaded = false;
 const inFlightNonces = new Map<string, Set<string>>();
 const activeDocAckListeners = new Map<
   string,
-  Set<(status: PageAck, nonce: string, originSession: string, card?: BriefCardRecoveryMeta) => void>
+  Set<
+    (
+      status: PageAck,
+      nonce: string,
+      originSession: string,
+      card?: BriefCardRecoveryMeta,
+      chatDelivered?: boolean,
+    ) => void
+  >
 >();
 
 function ackDocKey(threadId: string | undefined, host: string | null, path: string): string {
@@ -195,11 +309,20 @@ function loadCompletedNonceAcks(): void {
               item.status === 'failed')
           ) {
             const card = parseCardMeta(item.card);
+            const linkedNeeds = Array.isArray(item.linkedNeeds)
+              ? item.linkedNeeds.filter(
+                  (ln): ln is PendingLinkedNeed =>
+                    isPlainObject(ln) && typeof ln.needId === 'string' && ln.needId.length > 0,
+                )
+              : undefined;
             valid.push({
               status: item.status,
               nonce: item.nonce,
               ...(typeof item.payloadKey === 'string' ? { payloadKey: item.payloadKey } : {}),
+              ...(typeof item.stableKey === 'string' ? { stableKey: item.stableKey } : {}),
               ...(card ? { card } : {}),
+              ...(linkedNeeds?.length ? { linkedNeeds } : {}),
+              ...(item.chatDelivered === true ? { chatDelivered: true } : {}),
             });
           }
         }
@@ -217,16 +340,48 @@ function loadCompletedNonceAcks(): void {
             typeof item.requestId === 'string'
           ) {
             const card = parseCardMeta(item.card);
+            const linkedNeeds = Array.isArray(item.linkedNeeds)
+              ? item.linkedNeeds.filter(
+                  (ln): ln is PendingLinkedNeed =>
+                    isPlainObject(ln) && typeof ln.needId === 'string' && ln.needId.length > 0,
+                )
+              : undefined;
             valid.push({
               nonce: item.nonce,
               requestId: item.requestId,
               ...(typeof item.payloadKey === 'string' ? { payloadKey: item.payloadKey } : {}),
+              ...(typeof item.stableKey === 'string' ? { stableKey: item.stableKey } : {}),
               ...(card ? { card } : {}),
+              ...(linkedNeeds?.length ? { linkedNeeds } : {}),
             });
           }
         }
         if (valid.length)
           persistedPendingRequests.set(docKey, valid.slice(-MAX_RECORDED_ACKS_PER_DOC));
+      }
+    }
+    if (isPlainObject(parsed.linked)) {
+      for (const [linkedKey, entries] of Object.entries(parsed.linked)) {
+        if (!Array.isArray(entries)) continue;
+        const clean: CompletedLinkedRecord[] = [];
+        for (const entry of entries) {
+          if (
+            isPlainObject(entry) &&
+            typeof entry.briefQuestionId === 'string' &&
+            entry.briefQuestionId &&
+            typeof entry.needId === 'string' &&
+            entry.needId
+          ) {
+            clean.push({
+              briefQuestionId: entry.briefQuestionId,
+              needId: entry.needId,
+              ...(typeof entry.questionItemId === 'string' && entry.questionItemId
+                ? { questionItemId: entry.questionItemId }
+                : {}),
+            });
+          }
+        }
+        if (clean.length) completedLinkedQuestions.set(linkedKey, clean.slice(-32));
       }
     }
   } catch {
@@ -238,7 +393,11 @@ function loadCompletedNonceAcks(): void {
 function persistAckLedger(): boolean {
   try {
     if (typeof localStorage === 'undefined') return false;
-    if (completedNonceAcks.size === 0 && persistedPendingRequests.size === 0) {
+    if (
+      completedNonceAcks.size === 0 &&
+      persistedPendingRequests.size === 0 &&
+      completedLinkedQuestions.size === 0
+    ) {
       localStorage.removeItem(ACK_LEDGER_STORAGE_KEY);
       return true;
     }
@@ -247,7 +406,9 @@ function persistAckLedger(): boolean {
       for (const [key, list] of completedNonceAcks) acks[key] = list;
       const pending: Record<string, PersistedPendingRequest[]> = {};
       for (const [key, list] of persistedPendingRequests) pending[key] = list;
-      return JSON.stringify({ acks, pending });
+      const linked: Record<string, CompletedLinkedRecord[]> = {};
+      for (const [key, list] of completedLinkedQuestions) linked[key] = list;
+      return JSON.stringify({ acks, pending, linked });
     };
     let encoded = serialize();
     while (encoded.length > MAX_ACK_LEDGER_BYTES && completedNonceAcks.size > 1) {
@@ -271,24 +432,79 @@ function persistAckLedger(): boolean {
  * persistence (disabled or quota exceeded), keeps the mapping in memory so
  * sends and in-session retries still work rather than looping on failure.
  */
+function hasUnsettledLinkedNeeds(
+  threadId: string,
+  linkedNeeds: readonly PendingLinkedNeed[] | undefined,
+  threadNeeds: readonly NeedsHuman[],
+): boolean {
+  if (!linkedNeeds?.length) return false;
+  for (const entry of linkedNeeds) {
+    if (entry.questionItemId) {
+      const outboxState = answerSnapshot(threadId, entry.questionItemId);
+      if (outboxState?.state === 'refused') return true;
+      if (outboxState) continue;
+    }
+    const stillOpen = threadNeeds.some(
+      (need) =>
+        need.id === entry.needId &&
+        !need.resolved &&
+        !need.dismissed &&
+        (!entry.questionItemId ||
+          (need.question?.state === 'pending' && need.question.id === entry.questionItemId)),
+    );
+    if (stillOpen) return true;
+  }
+  return false;
+}
+
+function ledgerKeyMatches(
+  entry: { payloadKey?: string; stableKey?: string },
+  payloadKey: string,
+  stableKey?: string,
+): boolean {
+  if (entry.payloadKey === undefined || entry.payloadKey === payloadKey) return true;
+  if (stableKey && (entry.stableKey === stableKey || entry.payloadKey === stableKey)) return true;
+  return false;
+}
+
 function getOrRecordNonceRequestId(
   docKey: string,
   nonce: string,
   payloadKey: string,
   card?: BriefCardRecoveryMeta,
+  linkedNeeds?: readonly PendingLinkedNeed[],
+  stableKey?: string,
 ): string | null {
   if (!docKey || !nonce || deletedAckThreads.has(ackKeyThreadId(docKey))) return null;
   loadCompletedNonceAcks();
   const list = persistedPendingRequests.get(docKey) ?? [];
   const existing = list.find(
-    (entry) =>
-      entry.nonce === nonce && (entry.payloadKey === undefined || entry.payloadKey === payloadKey),
+    (entry) => entry.nonce === nonce && ledgerKeyMatches(entry, payloadKey, stableKey),
   );
-  if (existing) return existing.requestId;
+  if (existing) {
+    let updated = false;
+    if (linkedNeeds?.length && !existing.linkedNeeds?.length) {
+      existing.linkedNeeds = [...linkedNeeds];
+      updated = true;
+    }
+    if (stableKey && !existing.stableKey) {
+      existing.stableKey = stableKey;
+      updated = true;
+    }
+    if (updated) persistAckLedger();
+    return existing.requestId;
+  }
   const requestId = crypto.randomUUID();
   const next = [
     ...list.filter((entry) => entry.nonce !== nonce),
-    { nonce, requestId, payloadKey, ...(card ? { card } : {}) },
+    {
+      nonce,
+      requestId,
+      payloadKey,
+      ...(stableKey ? { stableKey } : {}),
+      ...(card ? { card } : {}),
+      ...(linkedNeeds?.length ? { linkedNeeds: [...linkedNeeds] } : {}),
+    },
   ].slice(-MAX_RECORDED_ACKS_PER_DOC);
   persistedPendingRequests.delete(docKey);
   persistedPendingRequests.set(docKey, next);
@@ -304,6 +520,7 @@ function getOrRecordNonceRequestId(
 function reconcilePendingRequestsWithOutbox(
   docKey: string,
   threadId: string,
+  threadNeeds: readonly NeedsHuman[],
 ): PersistedPendingRequest[] {
   loadCompletedNonceAcks();
   const pending = persistedPendingRequests.get(docKey);
@@ -313,7 +530,7 @@ function reconcilePendingRequestsWithOutbox(
   const inFlight = inFlightNonces.get(docKey);
   const unresolved: PersistedPendingRequest[] = [];
   for (const entry of [...pending]) {
-    const { nonce, requestId, payloadKey, card } = entry;
+    const { nonce, requestId, payloadKey, stableKey, card, linkedNeeds } = entry;
     if (inFlight?.has(nonce)) continue;
     const found = byId.get(requestId);
     if (!found) {
@@ -322,18 +539,123 @@ function reconcilePendingRequestsWithOutbox(
     }
     if (found.state === 'saving') continue;
     if (found.state === 'failed') {
-      recordNonceAck(docKey, 'failed', nonce, '', false, payloadKey, card);
+      recordNonceAck(docKey, 'failed', nonce, '', false, payloadKey, card, linkedNeeds, false, stableKey);
+    } else if (hasUnsettledLinkedNeeds(threadId, linkedNeeds, threadNeeds)) {
+      recordNonceAck(docKey, 'failed', nonce, '', false, payloadKey, card, linkedNeeds, true, stableKey);
     } else {
-      recordNonceAck(docKey, 'sent', nonce, '', true, payloadKey, card);
+      recordNonceAck(docKey, 'sent', nonce, '', true, payloadKey, card, linkedNeeds, true, stableKey);
     }
   }
   return unresolved;
 }
 
-/** Removes persisted nonce ack outcomes and pending request mappings for a deleted thread. */
+function linkedProgressKey(docKey: string, nonce: string | undefined): string {
+  return docKey && nonce ? `${docKey}\0${nonce}` : '';
+}
+
+function getCompletedLinkedQuestions(
+  docKey: string,
+  nonce: string | undefined,
+  threadId: string,
+  threadNeeds: readonly NeedsHuman[],
+): ReadonlySet<string> {
+  const key = linkedProgressKey(docKey, nonce);
+  if (!key) return new Set();
+  loadCompletedNonceAcks();
+  const list = completedLinkedQuestions.get(key);
+  if (!list?.length) return new Set();
+  const stillValid: CompletedLinkedRecord[] = [];
+  let pruned = false;
+  for (const entry of list) {
+    if (entry.questionItemId) {
+      const outboxState = answerSnapshot(threadId, entry.questionItemId);
+      if (outboxState?.state === 'refused') {
+        pruned = true;
+        continue;
+      }
+      if (!outboxState) {
+        const stillOpen = threadNeeds.some(
+          (need) =>
+            need.id === entry.needId &&
+            !need.resolved &&
+            !need.dismissed &&
+            need.question?.state === 'pending' &&
+            need.question.id === entry.questionItemId,
+        );
+        if (stillOpen) {
+          pruned = true;
+          continue;
+        }
+      }
+    }
+    stillValid.push(entry);
+  }
+  if (pruned) {
+    if (stillValid.length) completedLinkedQuestions.set(key, stillValid);
+    else completedLinkedQuestions.delete(key);
+    persistAckLedger();
+  }
+  return new Set(stillValid.map((entry) => entry.briefQuestionId));
+}
+
+function recordCompletedLinkedQuestion(
+  docKey: string,
+  nonce: string | undefined,
+  resolution: MatchedDecisionResolution,
+): void {
+  const key = linkedProgressKey(docKey, nonce);
+  if (!key || !resolution.briefQuestionId || deletedAckThreads.has(ackKeyThreadId(docKey))) return;
+  loadCompletedNonceAcks();
+  const prev = completedLinkedQuestions.get(key) ?? [];
+  const filtered = prev.filter((entry) => entry.briefQuestionId !== resolution.briefQuestionId);
+  const next: CompletedLinkedRecord = {
+    briefQuestionId: resolution.briefQuestionId,
+    needId: resolution.need.id,
+    ...(resolution.kind === 'answer' ? { questionItemId: resolution.questionItemId } : {}),
+  };
+  completedLinkedQuestions.delete(key);
+  completedLinkedQuestions.set(key, [...filtered, next].slice(-32));
+  while (completedLinkedQuestions.size > MAX_RECORDED_ACK_DOCS) {
+    const oldest = completedLinkedQuestions.keys().next().value;
+    if (oldest !== undefined) completedLinkedQuestions.delete(oldest);
+    else break;
+  }
+  persistAckLedger();
+}
+
+function removeCompletedLinkedQuestion(
+  docKey: string,
+  nonce: string | undefined,
+  briefQuestionId: string,
+): void {
+  const key = linkedProgressKey(docKey, nonce);
+  if (!key) return;
+  loadCompletedNonceAcks();
+  const prev = completedLinkedQuestions.get(key);
+  if (!prev?.length) return;
+  const remaining = prev.filter((entry) => entry.briefQuestionId !== briefQuestionId);
+  if (remaining.length === prev.length) return;
+  if (remaining.length) completedLinkedQuestions.set(key, remaining);
+  else completedLinkedQuestions.delete(key);
+  persistAckLedger();
+}
+
+function setResolvedDecisionsCache(threadId: string, list: NeedsHuman[]): void {
+  if (!threadId || deletedAckThreads.has(threadId)) return;
+  resolvedDecisionsCache.delete(threadId);
+  resolvedDecisionsCache.set(threadId, list);
+  while (resolvedDecisionsCache.size > MAX_RECORDED_ACK_DOCS) {
+    const oldest = resolvedDecisionsCache.keys().next().value;
+    if (oldest !== undefined) resolvedDecisionsCache.delete(oldest);
+    else break;
+  }
+}
+
+/** Removes persisted nonce ack outcomes, pending request mappings, and cached resolved decisions for a deleted thread. */
 export function deleteThreadNonceAcks(threadId: string): void {
   if (!threadId) return;
   deletedAckThreads.add(threadId);
+  resolvedDecisionsCache.delete(threadId);
   if (deletedAckThreads.size > MAX_RECORDED_ACK_DOCS) {
     const oldest = deletedAckThreads.values().next().value;
     if (oldest !== undefined) deletedAckThreads.delete(oldest);
@@ -353,6 +675,12 @@ export function deleteThreadNonceAcks(threadId: string): void {
       changed = true;
     }
   }
+  for (const key of [...completedLinkedQuestions.keys()]) {
+    if (key.startsWith(prefix)) {
+      completedLinkedQuestions.delete(key);
+      changed = true;
+    }
+  }
   for (const key of [...inFlightNonces.keys()]) {
     if (key.startsWith(prefix)) inFlightNonces.delete(key);
   }
@@ -363,6 +691,8 @@ export function deleteThreadNonceAcks(threadId: string): void {
 export function resetNonceAckCacheForTest(): void {
   completedNonceAcks.clear();
   persistedPendingRequests.clear();
+  completedLinkedQuestions.clear();
+  resolvedDecisionsCache.clear();
   inFlightNonces.clear();
   deletedAckThreads.clear();
   completedAcksLoaded = false;
@@ -404,16 +734,56 @@ function recordNonceAck(
   clearPending = false,
   payloadKey?: string,
   card?: BriefCardRecoveryMeta,
+  linkedNeeds?: readonly PendingLinkedNeed[],
+  chatDelivered = false,
+  stableKey?: string,
 ): void {
   if (!key || !nonce || deletedAckThreads.has(ackKeyThreadId(key))) return;
   loadCompletedNonceAcks();
   const list = completedNonceAcks.get(key) ?? [];
+  const prior = list.find((entry) => entry.nonce === nonce);
   const filtered = list.filter((entry) => entry.nonce !== nonce);
+  const priorMatchesPayload = Boolean(
+    prior &&
+      (payloadKey !== undefined
+        ? ledgerKeyMatches(prior, payloadKey, stableKey)
+        : prior.payloadKey === undefined),
+  );
+  const keepChatDelivered =
+    chatDelivered || (priorMatchesPayload && prior?.chatDelivered === true);
+  const keepStableKey = stableKey ?? (priorMatchesPayload ? prior?.stableKey : undefined);
+  const mergedLinkedMap = new Map<string, PendingLinkedNeed>();
+  if (priorMatchesPayload) {
+    for (const entry of prior?.linkedNeeds ?? []) {
+      mergedLinkedMap.set(entry.needId, entry);
+    }
+  }
+  // `addInFlightNonce` removes the prior failed ack while a retry is in flight,
+  // so merge persisted `completedLinkedQuestions` whenever no conflicting prior
+  // payload exists.
+  if (!prior || priorMatchesPayload) {
+    const progressKey = linkedProgressKey(key, nonce);
+    if (progressKey) {
+      for (const entry of completedLinkedQuestions.get(progressKey) ?? []) {
+        mergedLinkedMap.set(entry.needId, {
+          needId: entry.needId,
+          ...(entry.questionItemId ? { questionItemId: entry.questionItemId } : {}),
+        });
+      }
+    }
+  }
+  for (const entry of linkedNeeds ?? []) {
+    mergedLinkedMap.set(entry.needId, entry);
+  }
+  const keepLinkedNeeds = [...mergedLinkedMap.values()];
   filtered.push({
     status,
     nonce,
     ...(payloadKey !== undefined ? { payloadKey } : {}),
+    ...(keepStableKey ? { stableKey: keepStableKey } : {}),
     ...(card ? { card } : {}),
+    ...(keepLinkedNeeds.length ? { linkedNeeds: keepLinkedNeeds } : {}),
+    ...(keepChatDelivered ? { chatDelivered: true } : {}),
   });
   if (filtered.length > MAX_RECORDED_ACKS_PER_DOC) {
     filtered.splice(0, filtered.length - MAX_RECORDED_ACKS_PER_DOC);
@@ -432,11 +802,15 @@ function recordNonceAck(
       if (remaining.length) persistedPendingRequests.set(key, remaining);
       else persistedPendingRequests.delete(key);
     }
+    const progressKey = linkedProgressKey(key, nonce);
+    if (progressKey) completedLinkedQuestions.delete(progressKey);
   }
   persistAckLedger();
   const listeners = activeDocAckListeners.get(key);
   if (listeners) {
-    for (const listener of listeners) listener(status, nonce, originSession, card);
+    for (const listener of listeners) {
+      listener(status, nonce, originSession, card, keepChatDelivered);
+    }
   }
 }
 
@@ -491,6 +865,7 @@ export function HtmlPreview({
   pageReplies = false,
   pageStateEnabled = true,
   syntheticIdentity = false,
+  needsHuman,
   toolbar,
 }: {
   html: string;
@@ -532,11 +907,18 @@ export function HtmlPreview({
    */
   syntheticIdentity?: boolean;
   /**
+   * Needs-you decision cards (open, dismissed, and optionally resolved) used to
+   * link interactive `<section data-rp-questions>` cards in Rich HTML briefs
+   * bidirectionally with native Needs-you / DecisionDock cards.
+   */
+  needsHuman?: NeedsHuman[];
+  /**
    * The document's action row, where the icon for the page's answer goes;
    * absent, the icon gets a row of its own above the page.
    */
   toolbar?: HTMLElement | null;
 }) {
+  const actions = useContext(Actions);
   const keys = useContext(KeyConfig);
   const thread = useContext(FileThread);
   const threadHost = useContext(FileHost);
@@ -587,11 +969,15 @@ export function HtmlPreview({
   /** The page's first reply, held while the stripe asks whether to allow the page. */
   const [asking, setAsking] = useState<PageReplyDraft | null>(null);
   const askingRef = useRef<PageReplyDraft | null>(null);
+  /** A linked decision answer held for trusted host UI confirmation of the exact choice. */
+  const [confirming, setConfirming] = useState<PageReplyDraft | null>(null);
+  const confirmingRef = useRef<PageReplyDraft | null>(null);
   const unacceptedTimers = useRef(new Set<ReturnType<typeof setTimeout>>());
   const acceptedNonces = useRef(new Set<string>());
   useLayoutEffect(() => {
     askingRef.current = asking;
-  }, [asking]);
+    confirmingRef.current = confirming;
+  }, [asking, confirming]);
   /** Replies that could not be saved, kept for Retry. */
   const [failed, setFailed] = useState<PageReplyDraft[]>([]);
   /** The page passed the rate limit in this session: until when. */
@@ -627,7 +1013,14 @@ export function HtmlPreview({
     !!shown && draft.session === shown.session && draft.epoch === pageEpoch(draft);
   const ofThisPage = (draft: PageReplyDraft) =>
     !!here && standing(draft) && draft.threadId === target?.threadId;
-  const question = asking && !decision && typedReplies && ofThisPage(asking) ? asking : null;
+  const question =
+    asking && !decision && (typedReplies || asking.skipOutbox) && ofThisPage(asking)
+      ? asking
+      : null;
+  const pendingConfirm =
+    confirming && (typedReplies || confirming.skipOutbox) && ofThisPage(confirming)
+      ? confirming
+      : null;
   const failedHere = failed.filter(ofThisPage);
   /** No place left: the page's next reply is refused until some are sent or dismissed. */
   const full = !!here && failedHere.length + sendingShown >= MAX_QUEUED_REPLIES;
@@ -640,6 +1033,291 @@ export function HtmlPreview({
   );
   const stateThreadId = target?.threadId ?? thread;
   const syntheticBrief = syntheticIdentity && !dir && isBriefPagePath(canonicalStatePath);
+  const briefId = syntheticBrief ? briefIdFromPagePath(canonicalStatePath) : undefined;
+  const [programmaticBindings, setProgrammaticBindings] = useState<{
+    session: string;
+    ids: string[];
+    cards: BriefCardDescriptor[];
+  }>({ session: '', ids: [], cards: [] });
+  const programmaticBindingsRef = useRef(programmaticBindings);
+  useLayoutEffect(() => {
+    programmaticBindingsRef.current = programmaticBindings;
+  }, [programmaticBindings]);
+  const hasBriefQuestions = useMemo(
+    () =>
+      syntheticBrief &&
+      (html.includes('data-rp-questions') ||
+        html.includes('RiverPilotBrief') ||
+        (shown !== null &&
+          programmaticBindings.session === shown.session &&
+          (programmaticBindings.ids.length > 0 || programmaticBindings.cards.length > 0))),
+    [syntheticBrief, html, shown, programmaticBindings],
+  );
+  const heldAnswers = useThreadHeldAnswerValues(hasBriefQuestions ? stateThreadId : undefined);
+  const refusedQuestionIds = useThreadRefusedAnswerQuestionIds(
+    hasBriefQuestions ? stateThreadId : undefined,
+  );
+  const [fetchedResolved, setFetchedResolved] = useState<{
+    threadId: string;
+    items: NeedsHuman[];
+  }>(() => ({
+    threadId: stateThreadId ?? '',
+    items:
+      hasBriefQuestions && stateThreadId ? (resolvedDecisionsCache.get(stateThreadId) ?? []) : [],
+  }));
+  const [liveResolved, setLiveResolved] = useState<{ threadId: string; items: NeedsHuman[] }>({
+    threadId: stateThreadId ?? '',
+    items: [],
+  });
+  const seenNeedsByQuestion = useRef(new Map<string, NeedsHuman>());
+  const prevOpenNeedIds = useRef<Set<string>>(new Set());
+  const resolvedFetchSeq = useRef(0);
+
+  // Remember open decision cards seen on this thread so a live resolution
+  // arriving via `rowsStore` or `outbox` stays linked with zero gap while
+  // `resolved_decisions` refreshes in the background.
+  const threadNeeds = useMemo(
+    () =>
+      syntheticBrief && stateThreadId && needsHuman?.length
+        ? needsHuman.filter((need) => need.threadId === stateThreadId)
+        : [],
+    [syntheticBrief, stateThreadId, needsHuman],
+  );
+  const openNeedSignature = useMemo(
+    () =>
+      threadNeeds
+        .filter((need) => !need.resolved && !need.dismissed)
+        .map((need) => need.id)
+        .sort()
+        .join('\n'),
+    [threadNeeds],
+  );
+
+  const refreshResolvedDecisions = useEffectEvent((tid: string) => {
+    const seq = ++resolvedFetchSeq.current;
+    void workflow<NeedsHuman[]>(tid, 'resolved_decisions', {}).then(
+      (list) => {
+        if (seq !== resolvedFetchSeq.current || !Array.isArray(list)) return;
+        setResolvedDecisionsCache(tid, list);
+        if (stateThreadId === tid) {
+          setFetchedResolved({ threadId: tid, items: list });
+          // Drop live entries now covered by authoritative results (by `id` or
+          // `questionId`), while retaining live user answers captured from peer
+          // item events when an older linked owner lacks `RESOLVED_DECISIONS`
+          // and returns `[]`.
+          const fetchedIds = new Set(list.map((entry) => entry.id));
+          const fetchedQids = new Set(
+            list
+              .map((entry) => entry.question?.id ?? entry.questionId)
+              .filter((qid): qid is string => Boolean(qid)),
+          );
+          if (fetchedIds.size > 0 || fetchedQids.size > 0) {
+            setLiveResolved((current) => {
+              if (current.threadId !== tid || !current.items.length) return current;
+              const kept = current.items.filter((entry) => {
+                if (fetchedIds.has(entry.id)) return false;
+                const qid = entry.question?.id ?? entry.questionId;
+                return !(qid && fetchedQids.has(qid));
+              });
+              return kept.length === current.items.length
+                ? current
+                : { threadId: tid, items: kept };
+            });
+          }
+        }
+      },
+      () => {
+        // Older daemon or offline host: fall back cleanly to live `needsHuman` + `heldAnswers`.
+      },
+    );
+  });
+
+  useEffect(() => {
+    if (!hasBriefQuestions || !stateThreadId) return;
+    seenNeedsByQuestion.current.clear();
+    prevOpenNeedIds.current = new Set();
+    refreshResolvedDecisions(stateThreadId);
+    return rowsStore.onChanges((changes) => {
+      const candidateItems: Item[] = [...changes.items];
+      for (const ev of changes.events) {
+        if (ev.threadId !== stateThreadId) continue;
+        if (ev.body?.kind === 'item' && isPlainObject(ev.body.item)) {
+          candidateItems.push(ev.body.item as unknown as Item);
+        }
+      }
+      let sawResolvedQuestion = false;
+      for (const item of candidateItems) {
+        if (item.threadId !== stateThreadId || item.kind !== 'question' || item.state !== 'resolved')
+          continue;
+        sawResolvedQuestion = true;
+        // Agent withdrawals (`resolve_need`) and replacements set `request.skipReason`
+        // with a synthetic skipped answer. Record withdrawals under `prior.id` and
+        // replacements under `decision:${stateThreadId}:replaced:${item.id}`
+        // (matching `Store::resolved_decisions`) so live and fetched records
+        // share one identity without colliding with the new open replacement card.
+        const skipReason = item.request?.skipReason;
+        const isReplacement = Boolean(skipReason && skipReason.includes('replaced'));
+        const prior = seenNeedsByQuestion.current.get(item.id);
+        if (prior) {
+          const resolvedNeed: NeedsHuman = {
+            ...prior,
+            id: isReplacement ? `decision:${stateThreadId}:replaced:${item.id}` : prior.id,
+            question: item,
+            resolved: true,
+            resolution: skipReason
+              ? 'resolved_by_thread'
+              : item.request?.dismissed
+                ? 'not answered'
+                : 'answered',
+            resolvedAt: item.doneAt ?? new Date().toISOString(),
+            answer: skipReason
+              ? undefined
+              : item.request?.dismissed
+                ? { selected: [], text: '', skipped: true }
+                : item.request?.questions?.[0]?.answer,
+          };
+          setLiveResolved((current) => {
+            const base = current.threadId === stateThreadId ? current.items : [];
+            return {
+              threadId: stateThreadId,
+              items: [...base.filter((entry) => entry.id !== resolvedNeed.id), resolvedNeed],
+            };
+          });
+        }
+      }
+      const snapshotReloaded =
+        changes.everything === true ||
+        Boolean(changes.reloaded?.includes(stateThreadId)) ||
+        Boolean(
+          changes.touched.get('items')?.has(stateThreadId) &&
+            changes.items.length === 0 &&
+            changes.events.length === 0,
+        );
+      if (sawResolvedQuestion || snapshotReloaded) refreshResolvedDecisions(stateThreadId);
+    });
+  }, [hasBriefQuestions, stateThreadId]);
+
+  useEffect(() => {
+    if (!hasBriefQuestions || !stateThreadId) return;
+    const currentOpen = new Set<string>();
+    for (const need of threadNeeds) {
+      const qid = need.question?.id ?? need.questionId ?? need.itemId;
+      if (qid) seenNeedsByQuestion.current.set(qid, need);
+      if (!need.resolved && !need.dismissed) currentOpen.add(need.id);
+    }
+    let dropped = false;
+    for (const priorId of prevOpenNeedIds.current) {
+      if (!currentOpen.has(priorId)) {
+        dropped = true;
+        break;
+      }
+    }
+    prevOpenNeedIds.current = currentOpen;
+    if (dropped) refreshResolvedDecisions(stateThreadId);
+  }, [hasBriefQuestions, stateThreadId, threadNeeds, openNeedSignature]);
+
+  const activeFetchedResolved = useMemo(
+    () =>
+      hasBriefQuestions && stateThreadId
+        ? fetchedResolved.threadId === stateThreadId
+          ? fetchedResolved.items
+          : (resolvedDecisionsCache.get(stateThreadId) ?? [])
+        : [],
+    [hasBriefQuestions, stateThreadId, fetchedResolved],
+  );
+  const activeLiveResolved = useMemo(
+    () =>
+      hasBriefQuestions && stateThreadId && liveResolved.threadId === stateThreadId
+        ? liveResolved.items
+        : [],
+    [hasBriefQuestions, stateThreadId, liveResolved],
+  );
+
+  const briefCardDescriptors = useMemo(() => {
+    const prog =
+      shown && programmaticBindings.session === shown.session ? programmaticBindings.cards : [];
+    // Once the iframe runtime has registered its mounted cards (covering both
+    // programmatic and declarative cards with their exact allocated `cardId`s),
+    // prefer that authoritative list over static HTML extraction so mixed
+    // mounts never duplicate or collide on anonymous `card-1` IDs.
+    if (prog.length > 0) return prog;
+    const base = hasBriefQuestions ? extractBriefCardDescriptors(html) : [];
+    return base.length ? base : undefined;
+  }, [hasBriefQuestions, html, shown, programmaticBindings]);
+  const explicitDecisionIds = useMemo(() => {
+    const base = hasBriefQuestions ? new Set(extractBriefExplicitDecisionIds(html)) : new Set<string>();
+    if (shown && programmaticBindings.session === shown.session) {
+      for (const id of programmaticBindings.ids) base.add(id);
+    }
+    return base.size > 0 ? base : undefined;
+  }, [hasBriefQuestions, html, shown, programmaticBindings]);
+
+  const decisionSyncEntries = useMemo(() => {
+    if (!hasBriefQuestions || !briefId || !stateThreadId) return [];
+    // Live resolved items from `rowsStore` / `rowsStore.peer` supersede a lagging
+    // open `needsHuman` snapshot of the exact same `question.id` immediately.
+    const liveByQuestionId = new Map<string, NeedsHuman>();
+    for (const resolved of activeLiveResolved) {
+      const qid = resolved.question?.id ?? resolved.questionId;
+      if (qid) liveByQuestionId.set(qid, resolved);
+    }
+    const effectiveThreadNeeds = threadNeeds.map((need) => {
+      const qid = need.question?.id ?? need.questionId;
+      return !need.resolved && qid && liveByQuestionId.has(qid) ? liveByQuestionId.get(qid)! : need;
+    });
+    const combined = [...effectiveThreadNeeds, ...activeLiveResolved, ...activeFetchedResolved];
+    return buildDecisionSyncEntries(
+      briefId,
+      stateThreadId,
+      combined,
+      heldAnswers,
+      explicitDecisionIds,
+      refusedQuestionIds,
+    );
+  }, [
+    hasBriefQuestions,
+    briefId,
+    stateThreadId,
+    threadNeeds,
+    activeLiveResolved,
+    activeFetchedResolved,
+    heldAnswers,
+    explicitDecisionIds,
+    refusedQuestionIds,
+  ]);
+
+  const decisionSyncKey = useMemo(
+    () => (decisionSyncEntries.length ? JSON.stringify(decisionSyncEntries) : ''),
+    [decisionSyncEntries],
+  );
+  const decisionSyncEntriesRef = useRef(decisionSyncEntries);
+  useLayoutEffect(() => {
+    decisionSyncEntriesRef.current = decisionSyncEntries;
+  }, [decisionSyncEntries]);
+
+  // Retain every native `questionId` ever synced to this brief session so an
+  // implicitly linked question whose need disappears on a snapshot-only
+  // reconnect still receives its refusal invalidation from `refusedQuestionIds`.
+  useEffect(() => {
+    if (!shown || !decisionSyncEntries.length) return;
+    const syncedQids: string[] = [];
+    for (const entry of decisionSyncEntries) {
+      if (entry.questionId) syncedQids.push(entry.questionId);
+    }
+    if (!syncedQids.length) return;
+    setProgrammaticBindings((prev) => {
+      const baseIds = prev.session === shown.session ? prev.ids : [];
+      const baseSet = new Set(baseIds);
+      const added = syncedQids.filter((id) => !baseSet.has(id));
+      if (!added.length) return prev;
+      const mergedIds = [...baseIds, ...added].slice(0, 128);
+      const baseCards = prev.session === shown.session ? prev.cards : [];
+      const next = { session: shown.session, ids: mergedIds, cards: baseCards };
+      programmaticBindingsRef.current = next;
+      return next;
+    });
+  }, [shown, decisionSyncEntries]);
+
   const storageAllowed =
     allowScripts &&
     pageStateEnabled &&
@@ -652,14 +1330,15 @@ export function HtmlPreview({
     () => () => {
       for (const timer of unacceptedTimers.current) clearTimeout(timer);
       unacceptedTimers.current.clear();
-      const abandoned = askingRef.current;
-      if (abandoned?.nonce) {
-        recordNonceAck(
-          ackDocKey(abandoned.threadId, abandoned.host, abandoned.path),
-          'dismissed',
-          abandoned.nonce,
-          abandoned.session,
-        );
+      for (const abandoned of [askingRef.current, confirmingRef.current]) {
+        if (abandoned?.nonce) {
+          recordNonceAck(
+            ackDocKey(abandoned.threadId, abandoned.host, abandoned.path),
+            'dismissed',
+            abandoned.nonce,
+            abandoned.session,
+          );
+        }
       }
     },
     [],
@@ -698,6 +1377,7 @@ export function HtmlPreview({
         selection.current = '';
         gate.reset(Date.now());
         setAsking((held) => (held?.session === opened.session ? held : null));
+        setConfirming((held) => (held?.session === opened.session ? held : null));
         setFailed((list) => list.filter((draft) => draft.session === opened.session));
         setLimited(null);
         setUnsupported(null);
@@ -755,15 +1435,32 @@ export function HtmlPreview({
     clearPending = false,
     payloadKey?: string,
     card?: BriefCardRecoveryMeta,
+    linkedNeeds?: readonly PendingLinkedNeed[],
+    chatDelivered = false,
+    stableKey?: string,
   ) => {
     if (recordKey && nonce)
-      recordNonceAck(recordKey, status, nonce, session, clearPending, payloadKey, card);
+      recordNonceAck(
+        recordKey,
+        status,
+        nonce,
+        session,
+        clearPending,
+        payloadKey,
+        card,
+        linkedNeeds,
+        chatDelivered,
+        stableKey,
+      );
     if (activeSession.current !== session) return;
     frame.current?.contentWindow?.postMessage(
       {
         type: 'river-pilot.ack',
         status,
         ...(nonce ? { nonce } : {}),
+        ...((status === 'failed' || status === 'dismissed') && chatDelivered
+          ? { chatDelivered: true }
+          : {}),
         ...(card
           ? {
               cardId: card.cardId,
@@ -776,6 +1473,70 @@ export function HtmlPreview({
     );
   };
 
+  const checkLinkedResolutionStatus = (
+    draft: PageReplyDraft,
+    resolution: MatchedDecisionResolution,
+  ): 'open' | 'already_matched' | 'stale_conflict' => {
+    if (resolution.kind === 'answer') {
+      const matchingNeed = threadNeeds.find((need) => need.id === resolution.need.id);
+      if (matchingNeed && !matchingNeed.resolved && !matchingNeed.dismissed) {
+        if (
+          matchingNeed.version !== resolution.need.version ||
+          matchingNeed.question?.id !== resolution.questionItemId
+        ) {
+          return 'stale_conflict';
+        }
+      }
+      const synced = decisionSyncEntriesRef.current.find(
+        (entry) => entry.needId === resolution.need.id,
+      );
+      const expectedFirst = Object.values(resolution.answers)[0];
+      const syncedIsAuthoritativeNonOpen =
+        synced !== undefined && synced.state !== 'open' && !heldAnswers.has(resolution.questionItemId);
+      if (syncedIsAuthoritativeNonOpen) {
+        if (synced.state === 'withdrawn') return 'stale_conflict';
+        return singleAnswerMatches(
+          synced.answer ??
+            (synced.state === 'skipped' || synced.state === 'dismissed'
+              ? { selected: [], text: '', skipped: true }
+              : undefined),
+          expectedFirst,
+        )
+          ? 'already_matched'
+          : 'stale_conflict';
+      }
+      const outboxState = answerSnapshot(draft.threadId, resolution.questionItemId);
+      if (outboxState?.state === 'saving' || outboxState?.state === 'waiting') {
+        return answerMapsMatch(outboxState.answers, resolution.answers)
+          ? 'already_matched'
+          : 'stale_conflict';
+      }
+      if (
+        matchingNeed &&
+        !matchingNeed.resolved &&
+        !matchingNeed.dismissed &&
+        matchingNeed.question?.state === 'pending'
+      ) {
+        return 'open';
+      }
+      if (outboxState?.state === 'refused') return 'stale_conflict';
+      if (draft.submittedResolutionIds?.has(resolution.questionItemId)) return 'already_matched';
+      return 'stale_conflict';
+    }
+    const matchingNeed = threadNeeds.find((need) => need.id === resolution.need.id);
+    if (matchingNeed && !matchingNeed.resolved && !matchingNeed.dismissed) {
+      return matchingNeed.version === resolution.need.version ? 'open' : 'stale_conflict';
+    }
+    if (draft.submittedResolutionIds?.has(resolution.need.id)) return 'already_matched';
+    const synced = decisionSyncEntriesRef.current.find(
+      (entry) => entry.needId === resolution.need.id,
+    );
+    if (synced && (synced.state === 'dismissed' || synced.state === 'skipped')) {
+      return 'already_matched';
+    }
+    return 'stale_conflict';
+  };
+
   /**
    * Saves `draft` to the outbox as a page reply, within the rate limit. The
    * page hears `sent` once it is saved, `limited` past the limit, and `failed`
@@ -785,22 +1546,50 @@ export function HtmlPreview({
     if (!shown) return false;
     const docKey = ackDocKey(draft.threadId, draft.host, draft.path);
     const payloadKey = replyPayloadKey(draft.text, draft.data);
+    const stableKey = draft.stablePayloadKey;
     const cardMeta = parseCardMeta(draft.data);
     if (draft.nonce) {
       loadCompletedNonceAcks();
+      const completedHit = completedNonceAcks
+        .get(docKey)
+        ?.find(
+          (entry) =>
+            entry.nonce === draft.nonce &&
+            entry.status === 'sent' &&
+            ledgerKeyMatches(entry, payloadKey, stableKey) &&
+            !hasUnsettledLinkedNeeds(draft.threadId, entry.linkedNeeds, threadNeeds),
+        );
+      if (completedHit) {
+        setFailed((list) => list.filter((kept) => kept.nonce !== draft.nonce));
+        acknowledge(
+          draft.session,
+          'sent',
+          draft.nonce,
+          docKey,
+          true,
+          payloadKey,
+          cardMeta,
+          completedHit.linkedNeeds,
+          completedHit.chatDelivered === true,
+          stableKey ?? completedHit.stableKey,
+        );
+        return true;
+      }
+      // If a previous attempt already delivered the chat half before a crash
+      // and a linked-answer refusal downgraded the ack to `failed`, do not
+      // resend the chat reply on retry.
       if (
+        !draft.skipOutbox &&
         completedNonceAcks
           .get(docKey)
           ?.some(
             (entry) =>
               entry.nonce === draft.nonce &&
-              entry.status === 'sent' &&
-              (entry.payloadKey === undefined || entry.payloadKey === payloadKey),
+              entry.chatDelivered === true &&
+              ledgerKeyMatches(entry, payloadKey, stableKey),
           )
       ) {
-        setFailed((list) => list.filter((kept) => kept.nonce !== draft.nonce));
-        acknowledge(draft.session, 'sent', draft.nonce, docKey, true, payloadKey, cardMeta);
-        return true;
+        draft.chatSubmitted = true;
       }
     }
     if (draft.nonce && inFlightNonces.get(docKey)?.has(draft.nonce)) {
@@ -812,20 +1601,39 @@ export function HtmlPreview({
       return false;
     }
     let requestId = draft.id;
+    const linkedNeedsForPending: PendingLinkedNeed[] | undefined = draft.allLinkedResolutions?.length
+      ? draft.allLinkedResolutions.map((resolution) => ({
+          needId: resolution.need.id,
+          ...(resolution.kind === 'answer' ? { questionItemId: resolution.questionItemId } : {}),
+        }))
+      : undefined;
     if (draft.nonce) {
       if (deletedAckThreads.has(draft.threadId)) {
         acknowledge(draft.session, 'failed', draft.nonce, docKey, false, payloadKey, cardMeta);
         return false;
       }
-      requestId = getOrRecordNonceRequestId(docKey, draft.nonce, payloadKey, cardMeta) ?? draft.id;
+      if (!draft.skipOutbox) {
+        requestId =
+          getOrRecordNonceRequestId(
+            docKey,
+            draft.nonce,
+            payloadKey,
+            cardMeta,
+            linkedNeedsForPending,
+            stableKey,
+          ) ?? draft.id;
+      }
     }
-    const existingOutbox = outboxSnapshot(draft.threadId).find(
-      (entry) => entry.item.id === requestId,
-    );
+    const existingOutbox = draft.skipOutbox
+      ? undefined
+      : outboxSnapshot(draft.threadId).find((entry) => entry.item.id === requestId);
     if (existingOutbox?.state === 'saving') {
       return true;
     }
-    if (existingOutbox && existingOutbox.state !== 'failed') {
+    const hasLinkedResolutions = Boolean(
+      draft.allLinkedResolutions?.length || draft.linkedResolutions?.length,
+    );
+    if (existingOutbox && existingOutbox.state !== 'failed' && !hasLinkedResolutions) {
       if (draft.nonce) {
         setFailed((list) => list.filter((kept) => kept.nonce !== draft.nonce));
       }
@@ -836,10 +1644,63 @@ export function HtmlPreview({
     addInFlightNonce(docKey, draft.nonce);
     // The machine the file is on, named outright so the reply's source opens there.
     const recordedHost = shown.host ?? (selfHostId() || undefined);
-    const request =
-      existingOutbox?.state === 'failed'
-        ? retrySubmission(requestId)
-        : submitOutbox(
+    const runDraft = async () => {
+      const submittedLinked: MatchedDecisionResolution[] = [];
+      const submittedAnswerIds = new Map<string, string>();
+      const candidateResolutions = draft.allLinkedResolutions ?? draft.linkedResolutions ?? [];
+      if (candidateResolutions.length) {
+        const remaining: MatchedDecisionResolution[] = [];
+        let firstError: unknown;
+        for (const resolution of candidateResolutions) {
+          const status = checkLinkedResolutionStatus(draft, resolution);
+          if (status === 'stale_conflict') {
+            throw new StaleLinkedDecisionError(
+              'Decision was already updated or answered differently.',
+            );
+          }
+          if (status === 'already_matched') {
+            submittedLinked.push(resolution);
+            continue;
+          }
+          removeCompletedLinkedQuestion(docKey, draft.nonce, resolution.briefQuestionId);
+          try {
+            if (resolution.kind === 'answer') {
+              const answerId = await actions.answer(
+                draft.threadId,
+                resolution.questionItemId,
+                resolution.answers,
+              );
+              if (typeof answerId === 'string' && answerId) {
+                submittedAnswerIds.set(resolution.questionItemId, answerId);
+              }
+              (draft.submittedResolutionIds ??= new Set()).add(resolution.questionItemId);
+            } else {
+              await actions.act({
+                action: 'dismiss_need',
+                id: resolution.need.threadId,
+                need: resolution.need.id,
+                version: resolution.need.version,
+              });
+              (draft.submittedResolutionIds ??= new Set()).add(resolution.need.id);
+            }
+            submittedLinked.push(resolution);
+            recordCompletedLinkedQuestion(docKey, draft.nonce, resolution);
+          } catch (error) {
+            remaining.push(resolution);
+            if (firstError === undefined) firstError = error;
+          }
+        }
+        draft.linkedResolutions = remaining;
+        if (firstError !== undefined) throw firstError;
+      }
+      if (!draft.skipOutbox && !draft.chatSubmitted) {
+        if (existingOutbox && existingOutbox.state !== 'failed') {
+          draft.chatSubmitted = true;
+        } else if (existingOutbox?.state === 'failed') {
+          await retrySubmission(requestId);
+          draft.chatSubmitted = true;
+        } else {
+          await submitOutbox(
             {
               id: requestId,
               threadId: draft.threadId,
@@ -859,18 +1720,77 @@ export function HtmlPreview({
             },
             null,
           );
-    void request.then(
+          draft.chatSubmitted = true;
+        }
+      }
+      // Revalidate every submitted linked answer before acknowledging `sent`:
+      // another client may have answered differently (or the owner may have
+      // refused and cleaned up the outbox entry) while chat was saving.
+      const refusedNow: MatchedDecisionResolution[] = [];
+      for (const resolution of submittedLinked) {
+        if (resolution.kind !== 'answer') continue;
+        const answerId = submittedAnswerIds.get(resolution.questionItemId);
+        const wasRefused =
+          (answerId !== undefined && answerRefused(answerId)) ||
+          answerSnapshot(draft.threadId, resolution.questionItemId)?.state === 'refused';
+        const postStatus = checkLinkedResolutionStatus(draft, resolution);
+        if (postStatus === 'stale_conflict') {
+          removeCompletedLinkedQuestion(docKey, draft.nonce, resolution.briefQuestionId);
+          throw new StaleLinkedDecisionError(
+            'Decision was already updated or answered differently.',
+          );
+        }
+        if (wasRefused) {
+          refusedNow.push(resolution);
+        }
+      }
+      if (refusedNow.length > 0) {
+        for (const resolution of refusedNow) {
+          removeCompletedLinkedQuestion(docKey, draft.nonce, resolution.briefQuestionId);
+        }
+        draft.linkedResolutions = refusedNow;
+        draft.skipOutbox = true;
+        throw new Error('Linked decision answer was refused by the thread host.');
+      }
+    };
+    void runDraft().then(
       () => {
         bumpSending(draft.session, -1);
         removeInFlightNonce(docKey, draft.nonce);
         if (draft.nonce) {
           setFailed((list) => list.filter((kept) => kept.nonce !== draft.nonce));
         }
-        acknowledge(draft.session, 'sent', draft.nonce, docKey, true, payloadKey, cardMeta);
+        acknowledge(
+          draft.session,
+          'sent',
+          draft.nonce,
+          docKey,
+          true,
+          payloadKey,
+          cardMeta,
+          linkedNeedsForPending,
+          draft.chatSubmitted === true,
+          stableKey,
+        );
       },
       (error: unknown) => {
         bumpSending(draft.session, -1);
         removeInFlightNonce(docKey, draft.nonce);
+        if (error instanceof StaleLinkedDecisionError) {
+          acknowledge(
+            draft.session,
+            'dismissed',
+            draft.nonce,
+            docKey,
+            !draft.chatSubmitted,
+            payloadKey,
+            cardMeta,
+            linkedNeedsForPending,
+            draft.chatSubmitted === true,
+            stableKey,
+          );
+          return;
+        }
         report(error, draft.threadId);
         // A reset of the page's answer while it was on its way dropped it: the
         // page hears so, and nothing is kept for Retry.
@@ -891,7 +1811,18 @@ export function HtmlPreview({
             ),
             draft,
           ]);
-        acknowledge(draft.session, 'failed', draft.nonce, docKey, false, payloadKey, cardMeta);
+        acknowledge(
+          draft.session,
+          'failed',
+          draft.nonce,
+          docKey,
+          false,
+          payloadKey,
+          cardMeta,
+          linkedNeedsForPending,
+          draft.chatSubmitted === true,
+          stableKey,
+        );
       },
     );
     return true;
@@ -921,7 +1852,62 @@ export function HtmlPreview({
       acknowledge(session, 'dismissed', nonce);
       return;
     }
-    if (!typedReplies) {
+    // Direction 2: When a Rich HTML brief submits `<section data-rp-questions>`
+    // (`send` or `ignore`) whose questions match open Needs-you decision card(s)
+    // on `target.threadId`, resolve those decision cards natively via
+    // `actions.answer` / `dismiss_need` (through the same Always/Never consent,
+    // lock, and rate-limit gates) so DecisionDock & Needs you close immediately
+    // without sending a duplicate `From <brief>:` outbox message.
+    const docKeyForMatch = ackDocKey(target.threadId, shown.host, shown.path);
+    const completedIds = new Set(
+      getCompletedLinkedQuestions(docKeyForMatch, nonce, target.threadId, threadNeeds),
+    );
+    if (
+      message.type === 'river-pilot.reply' &&
+      isPlainObject(message.data) &&
+      Array.isArray(message.data.completedQuestionIds)
+    ) {
+      for (const id of message.data.completedQuestionIds) {
+        if (typeof id === 'string' && id.trim()) completedIds.add(id.trim());
+      }
+    }
+    const linkedMatch =
+      syntheticBrief &&
+      briefId &&
+      message.type === 'river-pilot.reply' &&
+      (message.action === 'send' || message.action === 'ignore')
+        ? matchBriefSubmissionToOpenNeeds(
+            briefId,
+            target.threadId,
+            message.action,
+            message.data,
+            [...threadNeeds, ...activeLiveResolved, ...activeFetchedResolved],
+            heldAnswers,
+            completedIds,
+            briefCardDescriptors,
+          )
+        : null;
+    if (
+      message.type === 'river-pilot.reply' &&
+      linkedMatch &&
+      linkedMatch.matchedCount === 0 &&
+      linkedMatch.skippedCompletedCount > 0 &&
+      linkedMatch.unmatched.length === 0 &&
+      !linkedMatch.unattachedNote
+    ) {
+      const payloadKey = replyPayloadKey(message.text, message.data);
+      const cardMeta = parseCardMeta(message.data);
+      acknowledge(session, 'sent', nonce, docKeyForMatch, true, payloadKey, cardMeta);
+      return;
+    }
+    const isFullyLinked = Boolean(
+      message.type === 'river-pilot.reply' &&
+        linkedMatch &&
+        linkedMatch.matchedCount > 0 &&
+        linkedMatch.unmatched.length === 0 &&
+        !linkedMatch.unattachedNote,
+    );
+    if (!typedReplies && !isFullyLinked) {
       setUnsupported(session);
       if (nonce) acknowledge(session, 'failed', nonce);
       return;
@@ -933,20 +1919,34 @@ export function HtmlPreview({
             cardFp: message.cardFp,
           })
         : null;
-    const replyText = explained ? explained.text : (message as { text: string }).text;
+    const mixedUnmatched =
+      linkedMatch &&
+      (linkedMatch.matchedCount > 0 || linkedMatch.skippedCompletedCount > 0) &&
+      (linkedMatch.unmatched.length > 0 || Boolean(linkedMatch.unattachedNote)) &&
+      message.type === 'river-pilot.reply' &&
+      (message.action === 'send' || message.action === 'ignore')
+        ? formatUnmatchedBriefReply(message.action, linkedMatch)
+        : null;
+    const replyText = explained
+      ? explained.text
+      : mixedUnmatched
+        ? mixedUnmatched.text
+        : (message as { text: string }).text;
     const rawReplyData = explained
       ? explained.data
-      : message.type === 'river-pilot.reply' && message.action === 'ignore'
-        ? {
-            ...(isPlainObject(message.data) ? message.data : {}),
-            action: 'ignore',
-            skipped: true,
-          }
-        : message.type === 'river-pilot.reply' && message.action && isPlainObject(message.data)
-          ? { action: message.action, ...message.data }
-          : message.type === 'river-pilot.reply'
-            ? message.data
-            : undefined;
+      : mixedUnmatched
+        ? mixedUnmatched.data
+        : message.type === 'river-pilot.reply' && message.action === 'ignore'
+          ? {
+              ...(isPlainObject(message.data) ? message.data : {}),
+              action: 'ignore',
+              skipped: true,
+            }
+          : message.type === 'river-pilot.reply' && message.action && isPlainObject(message.data)
+            ? { action: message.action, ...message.data }
+            : message.type === 'river-pilot.reply'
+              ? message.data
+              : undefined;
     const replyData =
       rawReplyData !== undefined &&
       !explained &&
@@ -954,6 +1954,10 @@ export function HtmlPreview({
       new TextEncoder().encode(JSON.stringify(rawReplyData)).length > MAX_PAGE_REPLY_DATA_BYTES
         ? message.data
         : rawReplyData;
+    const stablePayloadKey =
+      message.type === 'river-pilot.reply'
+        ? stableReplyPayloadKey(message.text, message.data)
+        : undefined;
     const draft: PageReplyDraft = {
       id: crypto.randomUUID(),
       session,
@@ -965,8 +1969,31 @@ export function HtmlPreview({
       text: replyText,
       ...(replyData !== undefined ? { data: replyData } : {}),
       ...(nonce ? { nonce } : {}),
+      ...(stablePayloadKey ? { stablePayloadKey } : {}),
+      ...(linkedMatch && linkedMatch.matchedCount > 0
+        ? {
+            linkedResolutions: [...linkedMatch.resolutions],
+            allLinkedResolutions: [...linkedMatch.resolutions],
+            ...(isFullyLinked ? { skipOutbox: true } : {}),
+          }
+        : {}),
     };
     const placesTaken = failedHere.length + (sending.current.get(session) ?? 0);
+    // Native Needs-you decision answers ALWAYS require trusted host UI review
+    // of the exact matched decision(s) and chosen answer(s), even if the brief
+    // already holds a reply-only `Always` grant.
+    if (draft.linkedResolutions?.length) {
+      if ((asking && ofThisPage(asking)) || (confirming && ofThisPage(confirming))) {
+        if (nonce) acknowledge(session, 'dismissed', nonce);
+        return;
+      }
+      if (placesTaken >= MAX_QUEUED_REPLIES) {
+        if (nonce) acknowledge(session, 'failed', nonce);
+        return;
+      }
+      setConfirming(draft);
+      return;
+    }
     if (answer === 'always') {
       if (placesTaken >= MAX_QUEUED_REPLIES) {
         if (nonce) acknowledge(session, 'failed', nonce);
@@ -976,7 +2003,7 @@ export function HtmlPreview({
       return;
     }
     // Unanswered: the first reply waits for the answer, and later ones until then are not taken.
-    if (asking && ofThisPage(asking)) {
+    if ((asking && ofThisPage(asking)) || (confirming && ofThisPage(confirming))) {
       if (nonce) acknowledge(session, 'dismissed', nonce);
       return;
     }
@@ -1168,19 +2195,36 @@ export function HtmlPreview({
     if (!shown || !stateThreadId) return;
     const docKey = ackDocKey(stateThreadId, shown.host, shown.path);
     if (!docKey) return;
-    const unresolvedAfterOutbox = reconcilePendingRequestsWithOutbox(docKey, stateThreadId);
+    const unresolvedAfterOutbox = reconcilePendingRequestsWithOutbox(
+      docKey,
+      stateThreadId,
+      threadNeeds,
+    );
     const replayAndSync = () => {
       if (activeSession.current !== shown.session || frame.current !== targetFrame) return;
       const recordedAcks = completedNonceAcks.get(docKey);
       const activeSet = inFlightNonces.get(docKey);
       if (recordedAcks?.length) {
+        let downgraded = false;
         for (const ack of recordedAcks) {
           if (activeSet?.has(ack.nonce)) continue;
+          let status = ack.status;
+          if (
+            status === 'sent' &&
+            hasUnsettledLinkedNeeds(stateThreadId, ack.linkedNeeds, threadNeeds)
+          ) {
+            status = 'failed';
+            ack.status = 'failed';
+            downgraded = true;
+          }
           targetFrame.contentWindow?.postMessage(
             {
               type: 'river-pilot.ack',
-              status: ack.status,
+              status,
               nonce: ack.nonce,
+              ...((status === 'failed' || status === 'dismissed') && ack.chatDelivered
+                ? { chatDelivered: true }
+                : {}),
               ...(ack.card
                 ? {
                     cardId: ack.card.cardId,
@@ -1192,6 +2236,7 @@ export function HtmlPreview({
             '*',
           );
         }
+        if (downgraded) persistAckLedger();
       }
       targetFrame.contentWindow?.postMessage(
         {
@@ -1200,8 +2245,73 @@ export function HtmlPreview({
         },
         '*',
       );
+      if (syntheticBrief && briefId && stateThreadId) {
+        let entries = decisionSyncEntriesRef.current;
+        const reg = programmaticBindingsRef.current;
+        if (reg.session === shown.session && reg.ids.length > 0) {
+          const mergedIds = new Set(explicitDecisionIds ?? []);
+          for (const id of reg.ids) mergedIds.add(id);
+          const liveByQuestionId = new Map<string, NeedsHuman>();
+          for (const resolved of activeLiveResolved) {
+            const qid = resolved.question?.id ?? resolved.questionId;
+            if (qid) liveByQuestionId.set(qid, resolved);
+          }
+          const effectiveThreadNeeds = threadNeeds.map((need) => {
+            const qid = need.question?.id ?? need.questionId;
+            return !need.resolved && qid && liveByQuestionId.has(qid)
+              ? liveByQuestionId.get(qid)!
+              : need;
+          });
+          entries = buildDecisionSyncEntries(
+            briefId,
+            stateThreadId,
+            [...effectiveThreadNeeds, ...activeLiveResolved, ...activeFetchedResolved],
+            heldAnswers,
+            mergedIds,
+            refusedQuestionIds,
+          );
+        }
+        if (entries.length > 0) {
+          targetFrame.contentWindow?.postMessage(
+            {
+              type: 'river-pilot.decisions.sync',
+              decisions: entries,
+            },
+            '*',
+          );
+        }
+      }
     };
     if (unresolvedAfterOutbox.length > 0) {
+      const recordReconciledChatDelivery = (entry: PersistedPendingRequest) => {
+        if (hasUnsettledLinkedNeeds(stateThreadId, entry.linkedNeeds, threadNeeds)) {
+          recordNonceAck(
+            docKey,
+            'failed',
+            entry.nonce,
+            '',
+            false,
+            entry.payloadKey,
+            entry.card,
+            entry.linkedNeeds,
+            true,
+            entry.stableKey,
+          );
+        } else {
+          recordNonceAck(
+            docKey,
+            'sent',
+            entry.nonce,
+            '',
+            true,
+            entry.payloadKey,
+            entry.card,
+            entry.linkedNeeds,
+            true,
+            entry.stableKey,
+          );
+        }
+      };
       const reconcileRemote = async () => {
         const ids = unresolvedAfterOutbox.map((entry) => entry.requestId);
         if (supportsRequestOutcomes) {
@@ -1209,12 +2319,20 @@ export function HtmlPreview({
             threadId: stateThreadId,
             ids,
           });
-          for (const { nonce, requestId, payloadKey, card } of unresolvedAfterOutbox) {
-            const stands = outcomes?.[requestId];
+          for (const entry of unresolvedAfterOutbox) {
+            const stands = outcomes?.[entry.requestId];
             if (stands === 'queued' || stands === 'accepted') {
-              recordNonceAck(docKey, 'sent', nonce, '', true, payloadKey, card);
+              recordReconciledChatDelivery(entry);
             } else if (stands === 'canceled') {
-              recordNonceAck(docKey, 'dismissed', nonce, '', true, payloadKey, card);
+              recordNonceAck(
+                docKey,
+                'dismissed',
+                entry.nonce,
+                '',
+                true,
+                entry.payloadKey,
+                entry.card,
+              );
             }
           }
           return;
@@ -1228,7 +2346,7 @@ export function HtmlPreview({
           if (row.threadId !== stateThreadId) continue;
           const entry = remaining.get(row.id);
           if (entry) {
-            recordNonceAck(docKey, 'sent', entry.nonce, '', true, entry.payloadKey, entry.card);
+            recordReconciledChatDelivery(entry);
             remaining.delete(entry.requestId);
           }
         }
@@ -1241,7 +2359,7 @@ export function HtmlPreview({
               if (row?.threadId !== stateThreadId || !row.id) continue;
               const entry = remaining.get(row.id);
               if (entry) {
-                recordNonceAck(docKey, 'sent', entry.nonce, '', true, entry.payloadKey, entry.card);
+                recordReconciledChatDelivery(entry);
                 remaining.delete(entry.requestId);
               }
             }
@@ -1261,7 +2379,7 @@ export function HtmlPreview({
           for (const item of page?.items ?? []) {
             const entry = remaining.get(item.id);
             if (entry) {
-              recordNonceAck(docKey, 'sent', entry.nonce, '', true, entry.payloadKey, entry.card);
+              recordReconciledChatDelivery(entry);
               remaining.delete(entry.requestId);
             }
           }
@@ -1285,6 +2403,74 @@ export function HtmlPreview({
     // Preview iframes run in an opaque `"null"` origin (`sandbox="allow-scripts"`).
     if (event.origin !== 'null') return;
     const raw = event.data as { type?: unknown } | null;
+    if (raw?.type === 'river-pilot.decisions.register') {
+      if (!syntheticBrief) return;
+      const rawBindings = (raw as { bindings?: unknown }).bindings;
+      const validBindings = Array.isArray(rawBindings)
+        ? rawBindings
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            .map((id) => id.trim())
+            .slice(0, 128)
+        : [];
+      const rawCards = (raw as { cards?: unknown }).cards;
+      const validCards: BriefCardDescriptor[] = [];
+      if (Array.isArray(rawCards)) {
+        for (const item of rawCards.slice(0, 32)) {
+          if (!isPlainObject(item) || !Array.isArray(item.questions)) continue;
+          const qs = item.questions
+            .slice(0, 32)
+            .filter((q): q is Record<string, unknown> => isPlainObject(q))
+            .map((q, qi) => ({
+              id: typeof q.id === 'string' && q.id.trim() ? q.id.trim() : `q${qi + 1}`,
+              question: typeof q.question === 'string' ? q.question.trim() : '',
+              options: Array.isArray(q.options)
+                ? q.options.filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+                : [],
+              ...(typeof q.needId === 'string' && q.needId.trim()
+                ? { needId: q.needId.trim() }
+                : {}),
+              ...(typeof q.decisionId === 'string' && q.decisionId.trim()
+                ? { decisionId: q.decisionId.trim() }
+                : {}),
+              ...(typeof q.questionId === 'string' && q.questionId.trim()
+                ? { questionId: q.questionId.trim() }
+                : {}),
+            }))
+            .filter((q) => q.question.length > 0);
+          if (!qs.length) continue;
+          validCards.push({
+            ...(typeof item.cardId === 'string' && item.cardId.trim()
+              ? { cardId: item.cardId.trim() }
+              : {}),
+            ...(typeof item.decisionId === 'string' && item.decisionId.trim()
+              ? { decisionId: item.decisionId.trim() }
+              : {}),
+            ...(typeof item.needId === 'string' && item.needId.trim()
+              ? { needId: item.needId.trim() }
+              : {}),
+            ...(typeof item.questionId === 'string' && item.questionId.trim()
+              ? { questionId: item.questionId.trim() }
+              : {}),
+            questions: qs,
+          });
+        }
+      }
+      if (validBindings.length > 0 || validCards.length > 0) {
+        const prev = programmaticBindingsRef.current;
+        const baseIds = prev.session === shown.session ? prev.ids : [];
+        const mergedIds = [...new Set([...baseIds, ...validBindings])].slice(0, 128);
+        const baseCards = prev.session === shown.session ? prev.cards : [];
+        const cardMap = new Map<string, BriefCardDescriptor>();
+        for (const c of [...baseCards, ...validCards]) {
+          if (c.cardId) cardMap.set(c.cardId, c);
+        }
+        const mergedCards = [...cardMap.values()].slice(0, 32);
+        const next = { session: shown.session, ids: mergedIds, cards: mergedCards };
+        programmaticBindingsRef.current = next;
+        setProgrammaticBindings(next);
+      }
+      return;
+    }
     if (raw?.type === 'river-pilot.ack.sync.request') {
       syncAckLedgerToFrame(targetFrame);
       return;
@@ -1324,6 +2510,21 @@ export function HtmlPreview({
     return () => window.removeEventListener('message', listener);
   }, [shown]);
 
+  // Direction 1: Push linked decision card states into open Rich HTML briefs
+  // whenever Needs-you decisions, optimistic outbox answers, or resolved
+  // decisions change.
+  useEffect(() => {
+    if (!syntheticBrief || !shown || !decisionSyncKey) return;
+    if (activeSession.current !== shown.session) return;
+    frame.current?.contentWindow?.postMessage(
+      {
+        type: 'river-pilot.decisions.sync',
+        decisions: decisionSyncEntriesRef.current,
+      },
+      '*',
+    );
+  }, [syntheticBrief, shown, decisionSyncKey]);
+
   // Forward nonce-bearing acks that originated from an earlier session of the
   // same document (e.g. user switched away or toggled theme before submission finished).
   useEffect(() => {
@@ -1335,6 +2536,7 @@ export function HtmlPreview({
       nonce: string,
       originSession: string,
       card?: BriefCardRecoveryMeta,
+      chatDelivered?: boolean,
     ) => {
       if (originSession === shown.session || activeSession.current !== shown.session) return;
       frame.current?.contentWindow?.postMessage(
@@ -1342,6 +2544,9 @@ export function HtmlPreview({
           type: 'river-pilot.ack',
           status,
           nonce,
+          ...((status === 'failed' || status === 'dismissed') && chatDelivered
+          ? { chatDelivered: true }
+          : {}),
           ...(card
             ? {
                 cardId: card.cardId,
@@ -1404,7 +2609,11 @@ export function HtmlPreview({
    */
   const tellLapsed = useEffectEvent(() => {
     if (!shown) return;
-    for (const draft of [...(asking ? [asking] : []), ...failed]) {
+    for (const draft of [
+      ...(asking ? [asking] : []),
+      ...(confirming ? [confirming] : []),
+      ...failed,
+    ]) {
       if (draft.session !== shown.session || standing(draft) || lapsed.current.has(draft)) continue;
       lapsed.current.add(draft);
       acknowledge(
@@ -1415,7 +2624,7 @@ export function HtmlPreview({
       );
     }
   });
-  useEffect(() => tellLapsed(), [answersVersion, asking, failed, shown]);
+  useEffect(() => tellLapsed(), [answersVersion, asking, confirming, failed, shown]);
 
   // Turning replies off or on, or the keyboard leaving the frame, voids every
   // gesture before it and every waiting message; turning them off also drops
@@ -1508,9 +2717,56 @@ export function HtmlPreview({
     }
   };
 
+  const confirmLinked = () => {
+    if (!shown || !pendingConfirm || !target || target.locked) return;
+    const resolutions =
+      pendingConfirm.allLinkedResolutions ?? pendingConfirm.linkedResolutions ?? [];
+    if (
+      resolutions.some(
+        (resolution) => checkLinkedResolutionStatus(pendingConfirm, resolution) === 'stale_conflict',
+      )
+    ) {
+      cancelLinked();
+      return;
+    }
+    if (!pendingConfirm.skipOutbox && decision !== 'always') {
+      if (!decidePage(grantOf(shown, pendingConfirm.threadId), 'always')) {
+        reportPersistFailure(pendingConfirm.threadId, 'allow');
+      }
+    }
+    setConfirming(null);
+    send(pendingConfirm);
+  };
+
+  const cancelLinked = () => {
+    if (!shown || !pendingConfirm) return;
+    setConfirming(null);
+    acknowledge(
+      pendingConfirm.session,
+      'dismissed',
+      pendingConfirm.nonce,
+      ackDocKey(pendingConfirm.threadId, pendingConfirm.host, pendingConfirm.path),
+    );
+  };
+
+  const blockFromLinked = () => {
+    if (!shown || !pendingConfirm) return;
+    if (!decidePage(grantOf(shown, pendingConfirm.threadId), 'never')) {
+      reportPersistFailure(pendingConfirm.threadId, 'block');
+    }
+    setConfirming(null);
+    acknowledge(
+      pendingConfirm.session,
+      'dismissed',
+      pendingConfirm.nonce,
+      ackDocKey(pendingConfirm.threadId, pendingConfirm.host, pendingConfirm.path),
+    );
+  };
+
   const retryFailed = () => {
-    // Only while the page is still allowed to reply, and the thread takes it.
-    if (!allowed || !target || target.locked) return;
+    // Only while the page is still allowed to reply (or retrying fully-linked decisions), and the thread takes it.
+    if (!target || target.locked) return;
+    if (!allowed && !failedHere.every((draft) => draft.skipOutbox)) return;
     const retrying = failedHere;
     setFailed((list) => list.filter((draft) => !retrying.includes(draft)));
     for (const draft of retrying) if (!send(draft)) setFailed((list) => [...list, draft]);
@@ -1562,15 +2818,57 @@ export function HtmlPreview({
         ) : (
           <div className="html-preview-toolbar">{repliesToggle}</div>
         ))}
+      {pendingConfirm && here && (
+        <div
+          className="html-preview-permission html-preview-decision-confirm"
+          role="region"
+          aria-label="Confirm decision answer"
+        >
+          <RepliesIcon className="html-preview-permission-icon" />
+          <span className="html-preview-permission-question">
+            {(pendingConfirm.linkedResolutions ?? []).map(describeDecisionResolution).join('; ')}
+            {!pendingConfirm.skipOutbox && pendingConfirm.text
+              ? ` · Also send reply: ${pendingConfirm.text}`
+              : ''}
+          </span>
+          <span className="html-preview-permission-actions">
+            <button
+              type="button"
+              className="primary"
+              disabled={!target || target.locked}
+              onClick={confirmLinked}
+            >
+              {!pendingConfirm.skipOutbox && decision !== 'always'
+                ? 'Always & Confirm'
+                : 'Confirm'}
+            </button>
+            <button type="button" onClick={cancelLinked}>
+              Cancel
+            </button>
+            {!pendingConfirm.skipOutbox && decision !== 'always' && (
+              <button type="button" onClick={blockFromLinked}>
+                Never
+              </button>
+            )}
+          </span>
+        </div>
+      )}
       {question && here && (
         <div className="html-preview-permission" role="region" aria-label="Page permission">
           <RepliesIcon className="html-preview-permission-icon" />
           <span className="html-preview-permission-question">
             {syntheticBrief && target ? (
-              <>
-                Allow this brief to send replies to{' '}
-                <ThreadReference id={target.threadId} label={titles[target.threadId]} />?
-              </>
+              question.linkedResolutions?.length ? (
+                <>
+                  Allow this brief to answer decisions and send replies to{' '}
+                  <ThreadReference id={target.threadId} label={titles[target.threadId]} />?
+                </>
+              ) : (
+                <>
+                  Allow this brief to send replies to{' '}
+                  <ThreadReference id={target.threadId} label={titles[target.threadId]} />?
+                </>
+              )
             ) : (
               'Allow this page to interact with chat?'
             )}
@@ -1607,12 +2905,16 @@ export function HtmlPreview({
       {here && failedHere.length > 0 && (
         <p className="html-preview-notice" role="alert">
           <span>River Pilot could not send {replies(failedHere.length)} from this page.</span>
-          <button
-            type="button"
-            className="link"
-            disabled={!allowed || !target || target.locked}
-            onClick={retryFailed}
-          >
+            <button
+              type="button"
+              className="link"
+              disabled={
+                !target ||
+                target.locked ||
+                (!allowed && !failedHere.every((draft) => draft.skipOutbox))
+              }
+              onClick={retryFailed}
+            >
             Retry
           </button>
           <button

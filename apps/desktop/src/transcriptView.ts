@@ -23,6 +23,8 @@ export interface CollapsedSpan {
   lastTool?: string;
   /** The first item of the work a span read from `turns` rows stands for; it holds no entries. */
   itemId?: string;
+  /** The seqs of the first and last item of the work a span read from `turns` rows stands for. */
+  seqs?: { seq: number; through: number };
 }
 
 /** A run of work in a `turns` row: the tool calls, reasoning and notices between two entries. */
@@ -47,10 +49,11 @@ export type TurnEntry = Omit<Item, 'threadId'> | TurnWork;
 /**
  * A thread's turns as its transcript shows them before its items load: each
  * item entry, or the window's own copy of it, and each run of work as a span
- * that does not expand. An entry still running or pending shows only as the
- * window's copy: a streaming reply's row holds no text, and an approval or a
- * question is answered from the whole item, not one cut at 1 KiB. Held items
- * newer than every row follow, but not tools, whose work the rows count.
+ * with no entries, which opens to its work once the items load. An entry
+ * still running or pending shows only as the window's copy: a streaming
+ * reply's row holds no text, and an approval or a question is answered from
+ * the whole item, not one cut at 1 KiB. Held items newer than every row
+ * follow, but not tools, whose work the rows count.
  */
 export function fromTurns(
   threadId: string,
@@ -68,6 +71,7 @@ export function fromTurns(
         kind: 'collapsed',
         id: `collapsed-${entry.id}`,
         itemId: entry.id,
+        seqs: { seq: entry.seq, through: entry.through },
         entries: [],
         events: entry.events,
         startAt: entry.startAt ?? undefined,
@@ -89,7 +93,8 @@ export function fromTurns(
 function withText(entry: Omit<Item, 'threadId'>): Item['message'] {
   const { message } = entry;
   if (!message) return message;
-  if (message.type === 'text' || message.type === 'request') return { ...message, text: entry.text };
+  if (message.type === 'text' || message.type === 'request')
+    return { ...message, text: entry.text };
   return message;
 }
 

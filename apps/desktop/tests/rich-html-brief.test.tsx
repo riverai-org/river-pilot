@@ -18,14 +18,32 @@ import { patchBriefSummary, rememberSavedPlan } from '../src/planStore';
 import { RecordPane } from '../src/RecordPane';
 import { RichHtmlBrief } from '../src/RichHtmlBrief';
 import {
+  briefReferenceMatches,
+  buildDecisionSyncEntries,
+  extractBriefCardDescriptors,
+  extractBriefExplicitDecisionIds,
+  formatUnmatchedBriefReply,
+  matchBriefSubmissionToOpenNeeds,
+  matchOptionLabel,
+  normalizeQuestionText,
+} from '../src/briefDecisions';
+import {
   BRIEF_HTML_CSP,
   briefMarkdownFallback,
   isHtmlBrief,
   prepareBriefHtml,
   RICH_HTML_BRIEFS_CAPABILITY,
 } from '../src/briefHtml';
+import { rowsStore } from '../src/rows';
 import { Settings } from '../src/Settings';
-import { defaultConfig, type Artifact, type PageReply, type Thread, type Warp } from '../src/types';
+import {
+  defaultConfig,
+  type Artifact,
+  type NeedsHuman,
+  type PageReply,
+  type Thread,
+  type Warp,
+} from '../src/types';
 import type { Updates } from '../src/UpdateControls';
 
 import { parseMarkdownTree } from '../src/markdownTree';
@@ -3976,5 +3994,4788 @@ describe('Settings toggle for Rich HTML briefs', () => {
       );
     });
     expect(container.querySelector('label[data-search="briefs.richHtml"]')).toBeNull();
+  });
+});
+
+describe('Two-way linking between Needs-you decision cards and interactive HTML briefs', () => {
+  const BRIEF_UUID = 'a1b2c3d4-5678-4abc-9def-0123456789ab';
+
+  function makeDecisionNeed(overrides: Partial<NeedsHuman> = {}): NeedsHuman {
+    return {
+      id: `decision:${owner.id}:q-item-1`,
+      kind: 'decision',
+      declaredKind: 'decision',
+      dismissed: false,
+      version: 'q-item-1',
+      title: '[Storage][decision][P1] Which rollout mode should we use?',
+      url: `thread:${owner.id}`,
+      threadId: owner.id,
+      threadTitle: owner.title,
+      since: '2026-12-08T22:00:00Z',
+      itemId: 'q-item-1',
+      questionId: 'q-item-1',
+      context: `Full trade-offs in brief:${BRIEF_UUID.slice(0, 8)} before we cut over.`,
+      question: {
+        id: 'q-item-1',
+        threadId: owner.id,
+        kind: 'question',
+        state: 'pending',
+        text: '[Storage][decision][P1] Which rollout mode should we use?',
+        request: {
+          id: 'q-item-1',
+          question: true,
+          blocking: false,
+          questions: [
+            {
+              id: 'q-field-1',
+              question: '[Storage][decision][P1] Which rollout mode should we use?',
+              options: [
+                'A (Recommended — lowest risk): Canary rollout',
+                'B: Full cutover now',
+              ],
+              multiple: false,
+              recommendation: 'A (Recommended — lowest risk): Canary rollout',
+            },
+          ],
+        },
+      },
+      ...overrides,
+    };
+  }
+
+  it('normalizes [Lane][type][Pn] prefixes, brief:<prefix> references, and Option A vs A (Recommended) labels', () => {
+    expect(briefReferenceMatches(`See brief:${BRIEF_UUID}`, BRIEF_UUID)).toBe(true);
+    expect(briefReferenceMatches(`See brief:${BRIEF_UUID.slice(0, 8)} for details`, BRIEF_UUID)).toBe(
+      true,
+    );
+    expect(briefReferenceMatches('See brief:a1b2c3d (too short)', BRIEF_UUID)).toBe(false);
+    expect(normalizeQuestionText('[Storage][decision][P1] Pick a rollout mode?')).toBe(
+      'pick a rollout mode?',
+    );
+    expect(
+      matchOptionLabel('Option A: Canary rollout', [
+        'A (Recommended — lowest risk): Canary rollout',
+        'B: Full cutover now',
+      ]),
+    ).toBe('A (Recommended — lowest risk): Canary rollout');
+    expect(
+      matchOptionLabel('A (Recommended — lowest risk): Canary rollout', [
+        'Option A: Canary rollout',
+        'Option B: Full cutover now',
+      ]),
+    ).toBe('Option A: Canary rollout');
+    // Conflicting descriptive bodies, semantic qualifiers, and descriptive multi-word names
+    // (like "Python 3" vs "Ruby 3") must NEVER match!
+    expect(matchOptionLabel('A: Do not deploy', ['A: Deploy', 'B: Cancel'])).toBe(undefined);
+    expect(
+      matchOptionLabel('A: Deploy (staging only)', ['A: Deploy (production)', 'B: Cancel']),
+    ).toBe(undefined);
+    expect(
+      matchOptionLabel('Deploy (staging only)', ['Deploy (production)', 'Cancel']),
+    ).toBe(undefined);
+    expect(matchOptionLabel('Python 3', ['Ruby 3', 'Ruby 2'])).toBe(undefined);
+    // Standalone choice codes without descriptive body still match cleanly:
+    expect(matchOptionLabel('A', ['A (Recommended): Canary rollout', 'B: Full cutover'])).toBe(
+      'A (Recommended): Canary rollout',
+    );
+    // Anonymous card ID indexing matches runtime DOM order even after an empty skipped section:
+    const skippedFirstHtml = `<!DOCTYPE html><html><body>
+      <section data-rp-questions><script type="application/json">{"questions":[]}</script></section>
+      <section data-rp-questions><script type="application/json">{"questions":[{"id":"q1","question":"Proceed?","options":["Yes","No"]}]}</script></section>
+    </body></html>`;
+    expect(extractBriefCardDescriptors(skippedFirstHtml)[0]?.cardId).toBe('card-2');
+
+    // Ordinary English sentences starting with "A " are not misclassified as prefix "A".
+    expect(matchOptionLabel('A simple fix', ['Option A: Complex path', 'Option B: Other'])).toBe(
+      undefined,
+    );
+
+    // Multilingual structural matching (no English-word dependency) + citation markers.
+    expect(
+      matchOptionLabel('选项 A（推荐）：Canary rollout', [
+        'Option A: Canary rollout',
+        'Option B: Full cutover now',
+      ]),
+    ).toBe('Option A: Canary rollout');
+    expect(
+      matchOptionLabel('Option A: Canary rollout \uE200cite\uE202turn0search0\uE201', [
+        'A (Recommended — lowest risk): Canary rollout',
+        'B: Full cutover now',
+      ]),
+    ).toBe('A (Recommended — lowest risk): Canary rollout');
+
+    // Unrelated Yes/No open decision on the same thread must NOT match by option list alone.
+    const unrelatedYesNo = makeDecisionNeed({
+      id: `decision:${owner.id}:q-unrelated-yn`,
+      questionId: 'q-unrelated-yn',
+      title: 'Delete the old bucket?',
+      context: 'Unrelated cleanup task',
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'q-unrelated-yn',
+        text: 'Delete the old bucket?',
+        request: {
+          id: 'q-unrelated-yn',
+          question: true,
+          blocking: false,
+          questions: [
+            {
+              id: 'qf-yn',
+              question: 'Delete the old bucket?',
+              options: ['Yes', 'No'],
+            },
+          ],
+        },
+      },
+    });
+    const unrelatedMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        briefQuestionCount: 1,
+        answers: [
+          {
+            id: 'deploy',
+            question: 'Proceed with deploy?',
+            options: ['Yes', 'No'],
+            selected: ['Yes'],
+          },
+        ],
+      },
+      [unrelatedYesNo],
+    );
+    expect(unrelatedMatch?.matchedCount).toBe(0);
+    expect(unrelatedMatch?.unmatched).toHaveLength(1);
+
+    // Multi-question ask_question items must NOT match a single brief question and silently skip the rest.
+    const multiQNeed = makeDecisionNeed({
+      id: `decision:${owner.id}:q-multi`,
+      questionId: 'q-multi',
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'q-multi',
+        request: {
+          id: 'q-multi',
+          question: true,
+          blocking: false,
+          questions: [
+            {
+              id: 'mq-1',
+              question: 'Which rollout mode should we use?',
+              options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+            },
+            {
+              id: 'mq-2',
+              question: 'Notify stakeholders?',
+              options: ['Yes', 'No'],
+            },
+          ],
+        },
+      },
+    });
+    const multiQMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        briefQuestionCount: 1,
+        answers: [
+          {
+            id: 'mode',
+            question: 'Which rollout mode should we use?',
+            options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+            selected: ['Option A: Canary rollout'],
+          },
+        ],
+      },
+      [multiQNeed],
+    );
+    expect(multiQMatch?.matchedCount).toBe(0);
+    expect(buildDecisionSyncEntries(BRIEF_UUID, owner.id, [multiQNeed])).toEqual([]);
+
+    // Ambiguous option-only matches (two Yes/No decisions referencing the same brief)
+    // must be rejected, and exact question-text matches on later questions must reserve
+    // their decision BEFORE weaker option-only passes run.
+    const briefYesNo1 = makeDecisionNeed({
+      id: `decision:${owner.id}:brief-yn-1`,
+      questionId: 'brief-yn-1',
+      title: 'Enable shadow traffic?',
+      context: `See brief:${BRIEF_UUID}`,
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'brief-yn-1',
+        text: 'Enable shadow traffic?',
+        request: {
+          id: 'brief-yn-1',
+          question: true,
+          blocking: false,
+          questions: [
+            { id: 'byn-1', question: 'Enable shadow traffic?', options: ['Yes', 'No'] },
+          ],
+        },
+      },
+    });
+    const briefYesNo2 = makeDecisionNeed({
+      id: `decision:${owner.id}:brief-yn-2`,
+      questionId: 'brief-yn-2',
+      title: 'Freeze migrations?',
+      context: `See brief:${BRIEF_UUID}`,
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'brief-yn-2',
+        text: 'Freeze migrations?',
+        request: {
+          id: 'brief-yn-2',
+          question: true,
+          blocking: false,
+          questions: [
+            { id: 'byn-2', question: 'Freeze migrations?', options: ['Yes', 'No'] },
+          ],
+        },
+      },
+    });
+    // Paraphrased q1 must NOT steal briefYesNo2 from q2 (which matches briefYesNo2 by text);
+    // once q2 reserves briefYesNo2, q1 uniquely matches briefYesNo1 by options.
+    const reservedMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        briefQuestionCount: 2,
+        answers: [
+          { id: 'q1', question: 'Turn on shadow mode?', options: ['Yes', 'No'], selected: ['No'] },
+          { id: 'q2', question: 'Freeze migrations?', options: ['Yes', 'No'], selected: ['Yes'] },
+        ],
+      },
+      [briefYesNo2, briefYesNo1],
+    );
+    expect(reservedMatch?.matchedCount).toBe(2);
+    expect(reservedMatch?.resolutions.find((r) => r.briefQuestionId === 'q2')).toMatchObject({
+      kind: 'answer',
+      questionItemId: 'brief-yn-2',
+      answers: { 'byn-2': { selected: ['Yes'], text: '' } },
+    });
+    expect(reservedMatch?.resolutions.find((r) => r.briefQuestionId === 'q1')).toMatchObject({
+      kind: 'answer',
+      questionItemId: 'brief-yn-1',
+      answers: { 'byn-1': { selected: ['No'], text: '' } },
+    });
+    // When both Yes/No decisions remain ambiguous for a single paraphrased question, leave unresolved.
+    const ambiguousMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        briefQuestionCount: 2,
+        answers: [
+          { id: 'q1', question: 'Paraphrased question?', options: ['Yes', 'No'], selected: ['Yes'] },
+        ],
+      },
+      [briefYesNo1, briefYesNo2],
+    );
+    expect(ambiguousMatch?.matchedCount).toBe(0);
+    expect(ambiguousMatch?.unmatched).toHaveLength(1);
+
+    // A same-thread decision whose url/context never mentions `brief:<id>` (and is not
+    // explicitly referenced by ID) is excluded from sync and never auto-matched by text alone.
+    const unlinkedSameText = makeDecisionNeed({
+      id: `decision:${owner.id}:q-other-lane`,
+      questionId: 'q-other-lane',
+      title: 'Which rollout mode should we use?',
+      context: 'Produced by an unrelated lane without referencing this brief',
+    });
+    expect(buildDecisionSyncEntries(BRIEF_UUID, owner.id, [unlinkedSameText])).toEqual([]);
+    expect(
+      buildDecisionSyncEntries(
+        BRIEF_UUID,
+        owner.id,
+        [unlinkedSameText],
+        new Map(),
+        new Set([unlinkedSameText.id]),
+      ),
+    ).toHaveLength(1);
+    const unlinkedTextMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        briefQuestionCount: 1,
+        answers: [
+          {
+            id: 'mode',
+            question: 'Which rollout mode should we use?',
+            options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+            selected: ['Option A: Canary rollout'],
+          },
+        ],
+      },
+      [unlinkedSameText],
+    );
+    expect(unlinkedTextMatch?.matchedCount).toBe(0);
+    expect(unlinkedTextMatch?.unmatched).toHaveLength(1);
+
+    // Multi-card brief: separate "Deploy release?" (Yes/No) and "Include appendix?" (Yes/No)
+    // cards with one open brief-referencing "Deploy release?" decision. Submitting the appendix
+    // card must NOT match the deploy decision by options because global matching reserves it
+    // for the deploy card!
+    const multiCardBriefHtml = `<!DOCTYPE html><html><body>
+      <section data-rp-questions>
+        <script type="application/json">
+        {"id":"card-deploy","questions":[{"id":"deploy","question":"Deploy release?","options":["Yes","No"]}]}
+        </script>
+      </section>
+      <section data-rp-questions>
+        <script type="application/json">
+        {"id":"card-appendix","questions":[{"id":"appendix","question":"Include appendix?","options":["Yes","No"]}]}
+        </script>
+      </section>
+    </body></html>`;
+    const deployDecision = makeDecisionNeed({
+      id: `decision:${owner.id}:deploy-yn`,
+      questionId: 'deploy-yn',
+      title: 'Deploy release?',
+      context: `See brief:${BRIEF_UUID}`,
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'deploy-yn',
+        text: 'Deploy release?',
+        request: {
+          id: 'deploy-yn',
+          question: true,
+          blocking: false,
+          questions: [{ id: 'dq-1', question: 'Deploy release?', options: ['Yes', 'No'] }],
+        },
+      },
+    });
+    const multiCards = extractBriefCardDescriptors(multiCardBriefHtml);
+    const appendixMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        cardId: 'card-appendix',
+        briefQuestionCount: 2,
+        answers: [
+          { id: 'appendix', question: 'Include appendix?', options: ['Yes', 'No'], selected: ['Yes'] },
+        ],
+      },
+      [deployDecision],
+      new Map(),
+      undefined,
+      multiCards,
+    );
+    expect(appendixMatch?.matchedCount).toBe(0);
+    expect(appendixMatch?.unmatched.map((q) => q.id)).toEqual(['appendix']);
+    // Submitting the deploy card itself DOES match the deploy decision cleanly.
+    const deployMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        cardId: 'card-deploy',
+        briefQuestionCount: 2,
+        answers: [
+          { id: 'deploy', question: 'Deploy release?', options: ['Yes', 'No'], selected: ['Yes'] },
+        ],
+      },
+      [deployDecision],
+      new Map(),
+      undefined,
+      multiCards,
+    );
+    expect(deployMatch?.matchedCount).toBe(1);
+    expect(deployMatch?.resolutions[0]).toMatchObject({
+      kind: 'answer',
+      questionItemId: 'deploy-yn',
+    });
+
+    // Anonymous `<section data-rp-questions>` card (no JSON `id`) with a >160-char question:
+    // `extractBriefCardDescriptors` derives `card-1` identically to `briefHtml.ts` so the card
+    // never reserves its own native decision as a sibling when the submitted question text is truncated.
+    const longQ = `Should we migrate the distributed checkpoint compaction worker to the new tiered storage engine across all clusters before the quarterly freeze? ${'details '.repeat(12)}`;
+    const anonLongHtml = `<!DOCTYPE html><html><body>
+      <section data-rp-questions>
+        <script type="application/json">
+        {"questions":[{"id":"q1","question":${JSON.stringify(longQ)},"options":["Migrate now","Wait"]}]}
+        </script>
+      </section>
+    </body></html>`;
+    const longDecision = makeDecisionNeed({
+      id: `decision:${owner.id}:long-q`,
+      questionId: 'long-q',
+      title: longQ,
+      context: `See brief:${BRIEF_UUID}`,
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'long-q',
+        text: longQ,
+        request: {
+          id: 'long-q',
+          question: true,
+          blocking: false,
+          questions: [{ id: 'lq-1', question: longQ, options: ['Migrate now', 'Wait'] }],
+        },
+      },
+    });
+    const anonCards = extractBriefCardDescriptors(anonLongHtml);
+    expect(anonCards[0]?.cardId).toBe('card-1');
+    const longMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        cardId: 'card-1',
+        briefQuestionCount: 1,
+        answers: [
+          {
+            id: 'q1',
+            question: `${longQ.slice(0, 159)}…`,
+            options: ['Migrate now', 'Wait'],
+            selected: ['Migrate now'],
+          },
+        ],
+      },
+      [longDecision],
+      new Map(),
+      undefined,
+      anonCards,
+    );
+    expect(longMatch?.matchedCount).toBe(1);
+    expect(longMatch?.resolutions[0]).toMatchObject({ kind: 'answer', questionItemId: 'long-q' });
+
+    // A card with TWO >160-char Yes/No questions and NO explicit IDs recovers full question
+    // text from `briefCards` descriptors so both match their exact native decisions!
+    const longYesNo1 = `Should we enable multi-region active-active replication for all checkpoint metadata tables across both primary and failover clusters before the next maintenance window? (${'alpha '.repeat(8)})`;
+    const longYesNo2 = `Should we enable multi-region active-active replication for all checkpoint metadata tables across both primary and failover clusters before the next maintenance window? (${'beta '.repeat(8)})`;
+    const twoLongHtml = `<!DOCTYPE html><html><body>
+      <section data-rp-questions>
+        <script type="application/json">
+        {"id":"two-long","questions":[
+          {"id":"q1","question":${JSON.stringify(longYesNo1)},"options":["Yes","No"]},
+          {"id":"q2","question":${JSON.stringify(longYesNo2)},"options":["Yes","No"]}
+        ]}
+        </script>
+      </section>
+    </body></html>`;
+    const longYnNeed1 = makeDecisionNeed({
+      id: `decision:${owner.id}:long-yn-1`,
+      questionId: 'long-yn-1',
+      title: longYesNo1,
+      context: `See brief:${BRIEF_UUID}`,
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'long-yn-1',
+        text: longYesNo1,
+        request: {
+          id: 'long-yn-1',
+          question: true,
+          blocking: false,
+          questions: [{ id: 'lyn-1', question: longYesNo1, options: ['Yes', 'No'] }],
+        },
+      },
+    });
+    const longYnNeed2 = makeDecisionNeed({
+      id: `decision:${owner.id}:long-yn-2`,
+      questionId: 'long-yn-2',
+      title: longYesNo2,
+      context: `See brief:${BRIEF_UUID}`,
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'long-yn-2',
+        text: longYesNo2,
+        request: {
+          id: 'long-yn-2',
+          question: true,
+          blocking: false,
+          questions: [{ id: 'lyn-2', question: longYesNo2, options: ['Yes', 'No'] }],
+        },
+      },
+    });
+    const twoLongMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        cardId: 'two-long',
+        briefQuestionCount: 2,
+        answers: [
+          { id: 'q1', question: `${longYesNo1.slice(0, 159)}…`, options: ['Yes', 'No'], selected: ['Yes'] },
+          { id: 'q2', question: `${longYesNo2.slice(0, 159)}…`, options: ['Yes', 'No'], selected: ['No'] },
+        ],
+      },
+      [longYnNeed1, longYnNeed2],
+      new Map(),
+      undefined,
+      extractBriefCardDescriptors(twoLongHtml),
+    );
+    expect(twoLongMatch?.matchedCount).toBe(2);
+    expect(twoLongMatch?.resolutions.find((r) => r.briefQuestionId === 'q1')).toMatchObject({
+      questionItemId: 'long-yn-1',
+    });
+    expect(twoLongMatch?.resolutions.find((r) => r.briefQuestionId === 'q2')).toMatchObject({
+      questionItemId: 'long-yn-2',
+    });
+
+    // Retrying when all linked questions were already skipped/completed (`completedQuestionIds`)
+    // MUST still preserve `unattachedNote` so an unsent note is retried instead of discarded.
+    const retrySkippedWithNote = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        briefQuestionCount: 1,
+        answers: [
+          {
+            id: 'mode',
+            question: 'Which rollout mode should we use?',
+            selected: [],
+            skipped: true,
+          },
+        ],
+        note: 'Need benchmark numbers before deciding',
+      },
+      [],
+      new Map(),
+      new Set(['mode']),
+    );
+    expect(retrySkippedWithNote?.skippedCompletedCount).toBe(1);
+    expect(retrySkippedWithNote?.unattachedNote).toBe('Need benchmark numbers before deciding');
+
+    // Mixed completion + unsent note: Q1 was already answered via Needs you (`selected: ['Yes']`),
+    // Q2 was skipped natively, and the note save failed. Retrying with both questions in
+    // `completedQuestionIds` MUST still preserve `unattachedNote`!
+    const retryMixedAnsweredAndSkippedWithNote = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        briefQuestionCount: 2,
+        answers: [
+          { id: 'q1', question: 'First?', selected: ['Yes'], skipped: false },
+          { id: 'q2', question: 'Second?', selected: [], skipped: true },
+        ],
+        note: 'Explaining why Q2 was skipped',
+      },
+      [],
+      new Map(),
+      new Set(['q1', 'q2']),
+    );
+    expect(retryMixedAnsweredAndSkippedWithNote?.skippedCompletedCount).toBe(2);
+    expect(retryMixedAnsweredAndSkippedWithNote?.unattachedNote).toBe(
+      'Explaining why Q2 was skipped',
+    );
+
+    // Multiple selections mapped to a single-select native decision preserve every extra
+    // choice in `text` instead of silently dropping choices after the first!
+    const multiToSingleMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        briefQuestionCount: 1,
+        answers: [
+          {
+            id: 'mode',
+            question: 'Which rollout mode should we use?',
+            options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+            selected: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+          },
+        ],
+      },
+      [makeDecisionNeed()],
+    );
+    expect(multiToSingleMatch?.resolutions[0]).toMatchObject({
+      kind: 'answer',
+      answers: {
+        'q-field-1': {
+          selected: ['A (Recommended — lowest risk): Canary rollout'],
+          text: 'B: Full cutover now',
+        },
+      },
+    });
+
+    // A question using a native question ID directly as `q.id` (with no `brief:` reference)
+    // is included in `extractBriefExplicitDecisionIds` so sync covers it symmetrically.
+    const qidOnlyHtml = `<!DOCTYPE html><html><body>
+      <section data-rp-questions>
+        <script type="application/json">
+        {"id":"qid-card","questions":[{"id":"q-direct-id","question":"Confirm?","options":["Yes","No"]}]}
+        </script>
+      </section>
+    </body></html>`;
+    const qidOnlyIds = extractBriefExplicitDecisionIds(qidOnlyHtml);
+    expect(qidOnlyIds.has('q-direct-id')).toBe(true);
+    expect(
+      buildDecisionSyncEntries(
+        BRIEF_UUID,
+        owner.id,
+        [
+          makeDecisionNeed({
+            id: `decision:${owner.id}:q-direct-id`,
+            questionId: 'q-direct-id',
+            itemId: 'q-direct-id',
+            context: 'No brief reference',
+            question: { ...makeDecisionNeed().question!, id: 'q-direct-id' },
+          }),
+        ],
+        new Map(),
+        qidOnlyIds,
+      ),
+    ).toHaveLength(1);
+
+    // Explicit `q.id` targeting a resolved decision A must NOT fall through to match open decision B!
+    const resolvedTargetA = makeDecisionNeed({
+      id: `decision:${owner.id}:resolved-a`,
+      questionId: 'q-resolved-a',
+      resolved: true,
+      resolution: 'answered',
+      question: undefined,
+      answer: { selected: ['Yes'], text: '' },
+    });
+    const otherOpenB = makeDecisionNeed({
+      id: `decision:${owner.id}:open-b`,
+      questionId: 'q-open-b',
+      title: 'Other decision?',
+      context: `See brief:${BRIEF_UUID}`,
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'q-open-b',
+        request: {
+          id: 'q-open-b',
+          question: true,
+          blocking: false,
+          questions: [{ id: 'qb-1', question: 'Other decision?', options: ['Yes', 'No'] }],
+        },
+      },
+    });
+    const qidBindingNoFallback = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        briefQuestionCount: 1,
+        answers: [{ id: 'q-resolved-a', question: 'Old question?', options: ['Yes', 'No'], selected: ['No'] }],
+      },
+      [resolvedTargetA, otherOpenB],
+    );
+    expect(qidBindingNoFallback?.matchedCount).toBe(0);
+    expect(qidBindingNoFallback?.unmatched.map((q) => q.id)).toEqual(['q-resolved-a']);
+
+    // Unseen programmatic sibling (`briefQuestionCount: 2` with no sibling descriptor) disables
+    // heuristic text matching so card B cannot steal a decision explicitly reserved by programmatic card A!
+    const unseenSiblingMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        cardId: 'card-b',
+        briefQuestionCount: 2,
+        answers: [
+          {
+            id: 'q1',
+            question: 'Which rollout mode should we use?',
+            options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+            selected: ['Option A: Canary rollout'],
+          },
+        ],
+      },
+      [makeDecisionNeed()],
+    );
+    expect(unseenSiblingMatch?.matchedCount).toBe(0);
+
+    // Reconstructed mixed replies enforce MAX_PAGE_REPLY_TEXT_CHARS (2000) and byte bounds
+    // even when 13+ unlinked questions have long 160-character labels.
+    const manyUnlinked = Array.from({ length: 14 }, (_, idx) => ({
+      id: `u${idx + 1}`,
+      question: `Question ${idx + 1} ${'x'.repeat(150)}`,
+      selected: [`Choice ${idx + 1} ${'y'.repeat(60)}`],
+      text: '',
+      skipped: false,
+    }));
+    const boundedMixed = formatUnmatchedBriefReply('send', {
+      resolutions: [],
+      unmatched: manyUnlinked,
+      matchedCount: 1,
+      skippedCompletedCount: 0,
+      totalCount: 15,
+      note: 'Final summary note',
+      unattachedNote: '',
+      cardId: 'big-mixed',
+    });
+    expect([...boundedMixed.text].length).toBeLessThanOrEqual(2000);
+    expect(new TextEncoder().encode(boundedMixed.text).length).toBeLessThanOrEqual(4096);
+    expect(new TextEncoder().encode(JSON.stringify(boundedMixed.data)).length).toBeLessThanOrEqual(
+      8192,
+    );
+
+    // When all linked questions are skipped on Send but the user entered an Additional note,
+    // `unattachedNote` preserves the note so the host delivers it instead of silently dropping it.
+    const skippedWithNote = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        briefQuestionCount: 1,
+        answers: [
+          {
+            id: 'mode',
+            question: 'Which rollout mode should we use?',
+            selected: [],
+            skipped: true,
+          },
+        ],
+        note: 'Need benchmark numbers before deciding',
+      },
+      [makeDecisionNeed()],
+    );
+    expect(skippedWithNote?.matchedCount).toBe(1);
+    expect(skippedWithNote?.unmatched).toHaveLength(0);
+    expect(skippedWithNote?.unattachedNote).toBe('Need benchmark numbers before deciding');
+    const noteReply = formatUnmatchedBriefReply('send', skippedWithNote!);
+    expect(noteReply.text).toBe('Need benchmark numbers before deciding');
+
+    // Agent withdrawal (`request.skipReason` with synthetic skipped answer)
+    // emits explicit `withdrawn` (never `skipped` / `answered`) so open cards stay open
+    // while stale optimistic tokens invalidate cleanly.
+    const withdrawnNeed = makeDecisionNeed({
+      id: `decision:${owner.id}:withdrawn-1`,
+      questionId: 'withdrawn-1',
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'withdrawn-1',
+        state: 'resolved',
+        request: {
+          id: 'withdrawn-1',
+          question: true,
+          blocking: false,
+          skipReason: 'Needs you: resolved_by_thread',
+          questions: [
+            {
+              id: 'qw-1',
+              question: 'Which rollout mode should we use?',
+              options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+              answer: { selected: [], text: '', skipped: true },
+            },
+          ],
+        },
+      },
+    });
+    expect(buildDecisionSyncEntries(BRIEF_UUID, owner.id, [withdrawnNeed])).toEqual([
+      expect.objectContaining({ needId: withdrawnNeed.id, state: 'withdrawn' }),
+    ]);
+
+    // Active decision with optimistic held answer (no resolvedAt) MUST sort ahead of
+    // historical resolved decisions with the same normalized question text!
+    const oldResolvedDeploy = makeDecisionNeed({
+      id: `decision:${owner.id}:deploy-old`,
+      questionId: 'q-deploy-old',
+      title: 'Deploy?',
+      context: `See brief:${BRIEF_UUID}`,
+      resolved: true,
+      resolvedAt: '2026-12-08T20:00:00Z',
+      resolution: 'answered',
+      question: undefined,
+      answer: { selected: ['No'], text: 'Old answer' },
+    });
+    const activeDeployWithHeld = makeDecisionNeed({
+      id: `decision:${owner.id}:deploy-new`,
+      questionId: 'q-deploy-new',
+      title: '[P1] Deploy?',
+      context: `See brief:${BRIEF_UUID}`,
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'q-deploy-new',
+        request: {
+          id: 'q-deploy-new',
+          question: true,
+          blocking: false,
+          questions: [{ id: 'qd-new', question: '[P1] Deploy?', options: ['Yes', 'No'] }],
+        },
+      },
+    });
+    const syncedOrder = buildDecisionSyncEntries(
+      BRIEF_UUID,
+      owner.id,
+      [oldResolvedDeploy, activeDeployWithHeld],
+      new Map([['q-deploy-new', { 'qd-new': { selected: ['Yes'], text: 'Pending answer' } }]]),
+    );
+    expect(syncedOrder[0]).toMatchObject({
+      needId: activeDeployWithHeld.id,
+      state: 'answered',
+      answer: { selected: ['Yes'], text: 'Pending answer' },
+    });
+
+    // Two separate sections with the SAME normalized question text and ONE matching decision:
+    // submitting section 2 must NOT ambiguously match the single decision!
+    const dupTextHtml = `<!DOCTYPE html><html><body>
+      <section data-rp-questions>
+        <script type="application/json">
+        {"id":"sec-1","questions":[{"id":"q1","question":"Deploy release?","options":["Yes","No"]}]}
+        </script>
+      </section>
+      <section data-rp-questions>
+        <script type="application/json">
+        {"id":"sec-2","questions":[{"id":"q1","question":"Deploy release?","options":["Yes","No"]}]}
+        </script>
+      </section>
+    </body></html>`;
+    const dupTextMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        cardId: 'sec-2',
+        briefQuestionCount: 2,
+        answers: [
+          { id: 'q1', question: 'Deploy release?', options: ['Yes', 'No'], selected: ['No'] },
+        ],
+      },
+      [deployDecision],
+      new Map(),
+      undefined,
+      extractBriefCardDescriptors(dupTextHtml),
+    );
+    expect(dupTextMatch?.matchedCount).toBe(0);
+
+    // Two Yes/No sections: A matches an already-answered decision by text, B matches an
+    // open decision by options (different wording). Submitting B must reserve A against
+    // its resolved decision so B uniquely matches its open decision!
+    const sectionABHtml = `<!DOCTYPE html><html><body>
+      <section data-rp-questions>
+        <script type="application/json">
+        {"id":"sec-a","questions":[{"id":"qa","question":"Deploy release?","options":["Yes","No"]}]}
+        </script>
+      </section>
+      <section data-rp-questions>
+        <script type="application/json">
+        {"id":"sec-b","questions":[{"id":"qb","question":"Different brief wording?","options":["Yes","No"]}]}
+        </script>
+      </section>
+    </body></html>`;
+    const resolvedA = makeDecisionNeed({
+      id: `decision:${owner.id}:resolved-sec-a`,
+      questionId: 'q-sec-a',
+      title: 'Deploy release?',
+      context: `See brief:${BRIEF_UUID}`,
+      resolved: true,
+      resolvedAt: '2026-12-08T21:00:00Z',
+      resolution: 'answered',
+      question: undefined,
+      declaration: {
+        kind: 'decision',
+        title: 'Deploy release?',
+        question: 'Deploy release?',
+        context: `See brief:${BRIEF_UUID}`,
+        options: ['Yes', 'No'],
+      },
+      answer: { selected: ['Yes'], text: '' },
+    });
+    const openB = makeDecisionNeed({
+      id: `decision:${owner.id}:open-sec-b`,
+      questionId: 'q-sec-b',
+      title: 'Native card wording for B?',
+      context: `See brief:${BRIEF_UUID}`,
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'q-sec-b',
+        request: {
+          id: 'q-sec-b',
+          question: true,
+          blocking: false,
+          questions: [{ id: 'qbf-1', question: 'Native card wording for B?', options: ['Yes', 'No'] }],
+        },
+      },
+    });
+    const secBMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        cardId: 'sec-b',
+        briefQuestionCount: 2,
+        answers: [{ id: 'qb', question: 'Different brief wording?', options: ['Yes', 'No'], selected: ['No'] }],
+      },
+      [resolvedA, openB],
+      new Map(),
+      undefined,
+      extractBriefCardDescriptors(sectionABHtml),
+    );
+    expect(secBMatch?.matchedCount).toBe(1);
+    expect(secBMatch?.resolutions[0]).toMatchObject({ kind: 'answer', questionItemId: 'q-sec-b' });
+
+    // Same when section A's decision has an answer awaiting delivery in `heldAnswers`:
+    // section A still reserves its held decision so section B uniquely matches `openB`!
+    const heldA = makeDecisionNeed({
+      id: `decision:${owner.id}:held-sec-a`,
+      questionId: 'q-held-sec-a',
+      title: 'Deploy release?',
+      context: `See brief:${BRIEF_UUID}`,
+      question: {
+        ...makeDecisionNeed().question!,
+        id: 'q-held-sec-a',
+        request: {
+          id: 'q-held-sec-a',
+          question: true,
+          blocking: false,
+          questions: [{ id: 'qha-1', question: 'Deploy release?', options: ['Yes', 'No'] }],
+        },
+      },
+    });
+    const secBWithHeldAMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        cardId: 'sec-b',
+        briefQuestionCount: 2,
+        answers: [{ id: 'qb', question: 'Different brief wording?', options: ['Yes', 'No'], selected: ['No'] }],
+      },
+      [heldA, openB],
+      new Map([['q-held-sec-a', { 'qha-1': { selected: ['Yes'], text: '' } }]]),
+      undefined,
+      extractBriefCardDescriptors(sectionABHtml),
+    );
+    expect(secBWithHeldAMatch?.matchedCount).toBe(1);
+    expect(secBWithHeldAMatch?.resolutions[0]).toMatchObject({
+      kind: 'answer',
+      questionItemId: 'q-sec-b',
+    });
+
+    // Editing an already-resolved card ("Deploy release?") when another open Yes/No decision
+    // references the same brief MUST keep the submitted question bound to its resolved decision
+    // and NOT fall through to answer the other open decision by options or singleton fallback!
+    const editResolvedMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        cardId: 'sec-a',
+        briefQuestionCount: 1,
+        answers: [{ id: 'qa', question: 'Deploy release?', options: ['Yes', 'No'], selected: ['No'] }],
+      },
+      [resolvedA, openB],
+    );
+    expect(editResolvedMatch?.matchedCount).toBe(0);
+    expect(editResolvedMatch?.unmatched.map((q) => q.id)).toEqual(['qa']);
+
+    // Same when decision A was withdrawn (`resolved_by_thread`): submitting A's question
+    // must NOT fall through to answer another open Yes/No decision referencing the brief!
+    const withdrawnA: NeedsHuman = {
+      ...resolvedA,
+      resolution: 'resolved_by_thread',
+      answer: undefined,
+    };
+    const withdrawnNoFallback = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        cardId: 'sec-a',
+        briefQuestionCount: 1,
+        answers: [{ id: 'qa', question: 'Deploy release?', options: ['Yes', 'No'], selected: ['Yes'] }],
+      },
+      [withdrawnA, openB],
+    );
+    expect(withdrawnNoFallback?.matchedCount).toBe(0);
+    expect(withdrawnNoFallback?.unmatched.map((q) => q.id)).toEqual(['qa']);
+
+    // Explicit decision IDs are strictly binding: if a question declares an explicit
+    // `decisionId`/`needId`/`questionId` whose target is already resolved/absent, it must
+    // NEVER fall through to heuristically match another open brief-referencing card!
+    const staleExplicitMatch = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        briefQuestionCount: 1,
+        answers: [
+          {
+            id: 'mode',
+            needId: `decision:${owner.id}:already-resolved-id`,
+            question: 'Which rollout mode should we use?',
+            options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+            selected: ['Option A: Canary rollout'],
+          },
+        ],
+      },
+      [makeDecisionNeed()],
+    );
+    expect(staleExplicitMatch?.matchedCount).toBe(0);
+    expect(staleExplicitMatch?.unmatched).toHaveLength(1);
+
+    // Explicit `questionId` / `needId` matching takes precedence even when wording differs.
+    const explicitNeed = makeDecisionNeed({
+      context: 'Unrelated context',
+      title: 'Completely different headline',
+      question: {
+        ...makeDecisionNeed().question!,
+        request: {
+          id: 'q-item-1',
+          question: true,
+          blocking: false,
+          questions: [
+            {
+              id: 'q-field-1',
+              question: 'Completely different headline',
+              options: ['Alpha', 'Beta'],
+            },
+          ],
+        },
+      },
+    });
+    const matched = matchBriefSubmissionToOpenNeeds(
+      BRIEF_UUID,
+      owner.id,
+      'send',
+      {
+        action: 'send',
+        decisionId: explicitNeed.id,
+        answers: [{ id: 'choice', question: 'Brief wording', selected: ['Alpha'] }],
+        note: 'Ship tonight',
+      },
+      [explicitNeed],
+    );
+    expect(matched?.matchedCount).toBe(1);
+    expect(matched?.unmatched).toHaveLength(0);
+    expect(matched?.resolutions[0]).toMatchObject({
+      kind: 'answer',
+      questionItemId: 'q-item-1',
+      answers: { 'q-field-1': { selected: ['Alpha'], text: 'Ship tonight' } },
+    });
+  });
+
+  it('Direction 1: answering, ignoring, or dismissing on a Decision Card updates an open brief live and hydrates an unopened brief with choice + note', async () => {
+    const decisionBriefHtml = `<!DOCTYPE html>
+<html><head><title>Rollout Decision</title></head>
+<body>
+  <section data-rp-questions>
+    <script type="application/json">
+    {
+      "id": "rollout-decision",
+      "questions": [
+        {
+          "id": "mode",
+          "question": "Which rollout mode should we use?",
+          "options": ["Option A: Canary rollout", "Option B: Full cutover now"],
+          "recommendation": "Option A: Canary rollout"
+        }
+      ]
+    }
+    </script>
+  </section>
+</body></html>`;
+
+    const openNeed = makeDecisionNeed();
+    const resolvedNeed: NeedsHuman = {
+      ...openNeed,
+      resolved: true,
+      resolvedAt: '2026-12-08T22:10:00Z',
+      resolution: 'answered',
+      question: undefined,
+      declaration: {
+        kind: 'decision',
+        title: openNeed.title,
+        question: '[Storage][decision][P1] Which rollout mode should we use?',
+        context: openNeed.context,
+        options: ['A (Recommended — lowest risk): Canary rollout', 'B: Full cutover now'],
+      },
+      answer: {
+        selected: ['A (Recommended — lowest risk): Canary rollout'],
+        text: 'Monitor p99 for 30m first',
+      },
+    };
+
+    // 1a. Host side (`RichHtmlBrief` -> `HtmlPreview`): pushes `river-pilot.decisions.sync`
+    // live when a linked `NeedsHuman` changes, and hydrates an unopened brief from `resolved_decisions`.
+    const postedToFrame: unknown[] = [];
+    vi.mocked(workflow).mockImplementation((_tid, op) => {
+      if (op === 'resolved_decisions') return Promise.resolve([resolvedNeed]);
+      return new Promise(() => {});
+    });
+
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+          <RichHtmlBrief
+            briefId={BRIEF_UUID}
+            html={decisionBriefHtml}
+            title="Rollout Decision"
+            pageReplies={true}
+            replyTarget={{ threadId: owner.id, locked: false }}
+            needsHuman={[openNeed]}
+          />
+        </DaemonCapabilities.Provider>,
+      );
+    });
+    const iframe = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+    vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => {
+      postedToFrame.push(msg);
+    });
+
+    // Simulate iframe boot requesting sync -> receives `river-pilot.decisions.sync`.
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: iframe.contentWindow,
+          origin: 'null',
+          data: { type: 'river-pilot.ack.sync.request' },
+        }),
+      );
+    });
+    const initialSync = postedToFrame.find(
+      (m): m is { type: string; decisions: Array<{ state: string; referencesBrief: boolean }> } =>
+        typeof m === 'object' &&
+        m !== null &&
+        (m as { type?: string }).type === 'river-pilot.decisions.sync',
+    );
+    expect(initialSync).toBeDefined();
+    expect(initialSync!.decisions[0]).toMatchObject({
+      state: 'open',
+      referencesBrief: true,
+    });
+
+    // User answers the Decision Card on Needs you -> openNeed leaves `needsHuman`,
+    // `resolved_decisions` returns `resolvedNeed` -> open brief receives live `answered` sync!
+    postedToFrame.length = 0;
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+          <RichHtmlBrief
+            briefId={BRIEF_UUID}
+            html={decisionBriefHtml}
+            title="Rollout Decision"
+            pageReplies={true}
+            replyTarget={{ threadId: owner.id, locked: false }}
+            needsHuman={[]}
+          />
+        </DaemonCapabilities.Provider>,
+      );
+    });
+    const liveAnsweredSync = postedToFrame.find(
+      (
+        m,
+      ): m is {
+        type: string;
+        decisions: Array<{
+          state: string;
+          answer?: { selected: string[]; text: string };
+        }>;
+      } =>
+        typeof m === 'object' &&
+        m !== null &&
+        (m as { type?: string }).type === 'river-pilot.decisions.sync',
+    );
+    expect(liveAnsweredSync).toBeDefined();
+    expect(liveAnsweredSync!.decisions[0]).toMatchObject({
+      state: 'answered',
+      answer: {
+        selected: ['A (Recommended — lowest risk): Canary rollout'],
+        text: 'Monitor p99 for 30m first',
+      },
+    });
+
+    // Live peer item event (`rowsStore.peer` -> `changes.events`) on an older linked owner
+    // whose `resolved_decisions` returns `[]` MUST still update the open brief and be retained!
+    postedToFrame.length = 0;
+    vi.mocked(workflow).mockImplementation((_tid, op) => {
+      if (op === 'resolved_decisions') return Promise.resolve([]);
+      return new Promise(() => {});
+    });
+    const peerNeed = makeDecisionNeed({
+      id: `decision:${owner.id}:peer-q-1`,
+      questionId: 'peer-q-1',
+      itemId: 'peer-q-1',
+      question: {
+        ...openNeed.question!,
+        id: 'peer-q-1',
+      },
+    });
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+          <RichHtmlBrief
+            briefId={BRIEF_UUID}
+            html={decisionBriefHtml}
+            title="Rollout Decision"
+            pageReplies={true}
+            replyTarget={{ threadId: owner.id, locked: false }}
+            needsHuman={[peerNeed]}
+          />
+        </DaemonCapabilities.Provider>,
+      );
+    });
+    const peerFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+    const peerPosted: unknown[] = [];
+    vi.spyOn(peerFrame.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => {
+      peerPosted.push(msg);
+    });
+    await act(async () => {
+      rowsStore.peer({
+        threadId: owner.id,
+        changed: false,
+        event: {
+          kind: 'item',
+          threadId: owner.id,
+          item: {
+            ...peerNeed.question!,
+            state: 'resolved',
+            request: {
+              ...peerNeed.question!.request!,
+              questions: [
+                {
+                  ...peerNeed.question!.request!.questions![0],
+                  answer: { selected: ['B: Full cutover now'], text: 'Answered on peer' },
+                },
+              ],
+            },
+          },
+        },
+      });
+    });
+    const peerSync = peerPosted.find(
+      (
+        m,
+      ): m is {
+        type: string;
+        decisions: Array<{ needId: string; state: string; answer?: { selected: string[]; text: string } }>;
+      } =>
+        typeof m === 'object' &&
+        m !== null &&
+        (m as { type?: string }).type === 'river-pilot.decisions.sync' &&
+        (m as { decisions?: Array<{ state: string }> }).decisions?.some(
+          (d) => d.state === 'answered',
+        ) === true,
+    );
+    expect(peerSync?.decisions[0]).toMatchObject({
+      needId: peerNeed.id,
+      state: 'answered',
+      answer: { selected: ['B: Full cutover now'], text: 'Answered on peer' },
+    });
+
+    // Snapshot recovery without item events (`rowsStore.invalidate()` / `rowsStore.peersLoaded`):
+    // if initial `resolved_decisions` returned empty while offline, reconnecting triggers a
+    // refresh and syncs the resolved decision into the already-open brief!
+    const snapshotResolvedNeed = makeDecisionNeed({
+      id: `decision:${owner.id}:snap-q-1`,
+      questionId: 'snap-q-1',
+      resolved: true,
+      resolution: 'answered',
+      question: undefined,
+      answer: { selected: ['B: Full cutover now'], text: 'Resolved while offline' },
+    });
+    vi.mocked(workflow).mockImplementation((_tid, op) => {
+      if (op === 'resolved_decisions') return Promise.resolve([snapshotResolvedNeed]);
+      return new Promise(() => {});
+    });
+    peerPosted.length = 0;
+    await act(async () => {
+      rowsStore.peersLoaded([owner.id]);
+    });
+    expect(
+      peerPosted.some(
+        (m) =>
+          typeof m === 'object' &&
+          m !== null &&
+          (m as { type?: string }).type === 'river-pilot.decisions.sync' &&
+          (m as { decisions?: Array<{ needId: string; state: string }> }).decisions?.some(
+            (d) => d.needId === snapshotResolvedNeed.id && d.state === 'answered',
+          ) === true,
+      ),
+    ).toBe(true);
+
+    // Programmatic `RiverPilotBrief.mountQuestions` binding (decision has NO `brief:` reference):
+    // sending `bindings` in `river-pilot.ack.sync.request` registers the explicit ID so
+    // `HtmlPreview` includes that decision in `river-pilot.decisions.sync` immediately!
+    const progNeed = makeDecisionNeed({
+      id: `decision:${owner.id}:prog-q-1`,
+      questionId: 'prog-q-1',
+      context: 'No brief reference — linked only via programmatic mountQuestions',
+      resolved: true,
+      resolution: 'answered',
+      question: undefined,
+      answer: { selected: ['B: Full cutover now'], text: 'Programmatic answer' },
+    });
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+          <RichHtmlBrief
+            briefId={BRIEF_UUID}
+            html={`<!DOCTYPE html><html><body><div id="mount"></div><script>window.RiverPilotBrief.mountQuestions(document.getElementById('mount'), {questions:[{id:'p1',question:'Pick',options:['Option A: Canary rollout','Option B: Full cutover now'],needId:'${progNeed.id}'}]});</script></body></html>`}
+            title="Programmatic Brief"
+            pageReplies={true}
+            replyTarget={{ threadId: owner.id, locked: false }}
+            needsHuman={[progNeed]}
+          />
+        </DaemonCapabilities.Provider>,
+      );
+    });
+    const progFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+    const progPosted: unknown[] = [];
+    vi.spyOn(progFrame.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => {
+      progPosted.push(msg);
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: progFrame.contentWindow,
+          origin: 'null',
+          data: { type: 'river-pilot.decisions.register', bindings: [progNeed.id] },
+        }),
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: progFrame.contentWindow,
+          origin: 'null',
+          data: { type: 'river-pilot.ack.sync.request' },
+        }),
+      );
+    });
+    const progSync = progPosted.find(
+      (m): m is { type: string; decisions: Array<{ needId: string; state: string }> } =>
+        typeof m === 'object' &&
+        m !== null &&
+        (m as { type?: string }).type === 'river-pilot.decisions.sync',
+    );
+    expect(progSync?.decisions).toContainEqual(
+      expect.objectContaining({ needId: progNeed.id, state: 'answered' }),
+    );
+
+    // 1b. Brief runtime (`BRIEF_QUESTIONS_RUNTIME`): receiving `river-pilot.decisions.sync`
+    // updates the DOM + `localStorage` (`rp-questions`) to Answered (with mapped option + note)
+    // both live AND when an unopened brief boots after the decision was already answered/ignored.
+    const prepared = prepareBriefHtml(decisionBriefHtml, 'light', { replies: true });
+    const parsedDoc = new DOMParser().parseFromString(prepared, 'text/html');
+    const runtimeCode = parsedDoc.head.querySelector('script[data-river-pilot-brief-ui="true"]')?.textContent;
+    expect(runtimeCode).toBeTruthy();
+
+    const mountRoot = document.createElement('div');
+    mountRoot.append(parsedDoc.querySelector('[data-rp-questions]')!.cloneNode(true));
+    document.body.append(mountRoot);
+    const fakeParent = { postMessage: vi.fn() };
+    const origParent = Object.getOwnPropertyDescriptor(window, 'parent');
+    Object.defineProperty(window, 'parent', { configurable: true, value: fakeParent });
+    localStorage.removeItem('rp-questions');
+    delete (window as unknown as Record<string, unknown>).RiverPilotBrief;
+
+    try {
+      new Function(runtimeCode!)();
+      expect(mountRoot.querySelector('.rp-question-card')).not.toBeNull();
+
+      // Deliver live answered sync from host (with normalized option label + note).
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: liveAnsweredSync,
+        }),
+      );
+      const answeredBox = mountRoot.querySelector('.rp-question-answered');
+      expect(answeredBox).not.toBeNull();
+      expect(answeredBox!.textContent).toContain('Answered');
+      expect(answeredBox!.textContent).toContain('Option A: Canary rollout');
+      expect(answeredBox!.textContent).toContain('Monitor p99 for 30m first');
+      const persisted = JSON.parse(localStorage.getItem('rp-questions') ?? '{}') as {
+        _rpQuestions?: Record<
+          string,
+          { status?: string; note?: string; answers?: Record<string, { selected: string[] }> }
+        >;
+      };
+      expect(persisted._rpQuestions?.['rollout-decision']?.status).toBe('answered');
+      expect(persisted._rpQuestions?.['rollout-decision']?.answers?.mode?.selected).toEqual([
+        'Option A: Canary rollout',
+      ]);
+      expect(persisted._rpQuestions?.['rollout-decision']?.note).toBe('Monitor p99 for 30m first');
+
+      // Clicking Edit and receiving a re-sync with the SAME answer but a newer `resolvedAt`
+      // must keep the reopened editor intact instead of clobbering it.
+      mountRoot.querySelector<HTMLButtonElement>('.rp-question-edit')!.click();
+      expect(mountRoot.querySelector('.rp-question-card')).not.toBeNull();
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                ...liveAnsweredSync!.decisions[0],
+                resolvedAt: '2026-12-08T22:11:30Z',
+              },
+            ],
+          },
+        }),
+      );
+      expect(mountRoot.querySelector('.rp-question-card')).not.toBeNull();
+      expect(mountRoot.querySelector('.rp-question-answered')).toBeNull();
+
+      // Optimistic answer withdrawn (e.g. save failed or refused -> sync reverts to `open`)
+      // must restore the card to open AND recover the user's pre-sync draft!
+      const rp = (
+        window as unknown as {
+          RiverPilotBrief: {
+            mountQuestions: (
+              el: Element,
+              spec: unknown,
+            ) => {
+              setSelected: (qId: string, values: string[]) => void;
+              setNote: (text: string) => void;
+              getValues: () => {
+                status: string;
+                note: string;
+                answers: Record<string, { selected: string[] }>;
+              };
+            };
+          };
+        }
+      ).RiverPilotBrief;
+      const optimisticEl = document.createElement('div');
+      mountRoot.append(optimisticEl);
+      const optimisticHandle = rp.mountQuestions(optimisticEl, {
+        id: 'optimistic-rollback-card',
+        questions: [
+          {
+            id: 'q1',
+            question: 'Keep cache warm?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-opt`,
+          },
+        ],
+      });
+      optimisticHandle.setSelected('q1', ['No']);
+      optimisticHandle.setNote('My unsent draft');
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-opt`,
+                title: 'Keep cache warm?',
+                question: 'Keep cache warm?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Yes'], text: 'Optimistic' },
+              },
+            ],
+          },
+        }),
+      );
+      expect(optimisticHandle.getValues().status).toBe('answered');
+      // Now the optimistic answer fails/is refused and sync reports `open` again:
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-opt`,
+                title: 'Keep cache warm?',
+                question: 'Keep cache warm?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'open',
+              },
+            ],
+          },
+        }),
+      );
+      expect(optimisticHandle.getValues().status).toBe('open');
+      expect(optimisticHandle.getValues().answers.q1.selected).toEqual(['No']);
+      expect(optimisticHandle.getValues().note).toBe('My unsent draft');
+
+      // Sequence: brief Send -> optimistic sync -> local-outbox `sent` ack -> owning-host refusal (`open` sync).
+      // The `sent` ack must preserve rollback state so refusal still reopens the card with the user's draft!
+      const refusedEl = document.createElement('div');
+      mountRoot.append(refusedEl);
+      const refusedHandle = rp.mountQuestions(refusedEl, {
+        id: 'refused-after-ack-card',
+        questions: [
+          {
+            id: 'q1',
+            question: 'Apply hotfix?',
+            options: ['Apply', 'Defer'],
+            needId: `decision:${owner.id}:q-refused`,
+          },
+        ],
+      });
+      refusedHandle.setSelected('q1', ['Apply']);
+      refusedHandle.setNote('Wait for canary green');
+      fakeParent.postMessage.mockClear();
+      refusedEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const refusedReply = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(refusedReply?.nonce).toBeTruthy();
+      // 1. Optimistic sync arrives while `pendingAction === 'send'`: stays pending until host ack.
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-refused`,
+                title: 'Apply hotfix?',
+                question: 'Apply hotfix?',
+                options: ['Apply', 'Defer'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Apply'], text: 'Wait for canary green' },
+              },
+            ],
+          },
+        }),
+      );
+      expect(refusedHandle.getValues().status).toBe('open');
+      // 2. Local-outbox `sent` ack arrives.
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'sent', nonce: refusedReply!.nonce },
+        }),
+      );
+      expect(refusedHandle.getValues().status).toBe('answered');
+      // 3. Owning host refuses delivery -> sync reports decision `open` again -> card reopens with draft!
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-refused`,
+                title: 'Apply hotfix?',
+                question: 'Apply hotfix?',
+                options: ['Apply', 'Defer'],
+                referencesBrief: true,
+                state: 'open',
+              },
+            ],
+          },
+        }),
+      );
+      expect(refusedHandle.getValues().status).toBe('open');
+      expect(refusedHandle.getValues().answers.q1.selected).toEqual(['Apply']);
+      expect(refusedHandle.getValues().note).toBe('Wait for canary green');
+
+      // Mixed card sequence: mixed submission (1 linked decision + 1 brief-only question)
+      // -> optimistic sync for the linked question -> local-outbox `sent` ack -> owning-host
+      // refusal (`open` sync). Card must reopen with drafts preserved AND mark the already-sent
+      // brief-only question in `completedQuestionIds` so retry does NOT re-send it to chat!
+      const mixedRefusedEl = document.createElement('div');
+      mountRoot.append(mixedRefusedEl);
+      const mixedRefusedHandle = rp.mountQuestions(mixedRefusedEl, {
+        id: 'mixed-refused-card',
+        questions: [
+          {
+            id: 'linked',
+            question: 'Scale cluster?',
+            options: ['Scale up', 'Keep current'],
+            needId: `decision:${owner.id}:q-mixed-refused`,
+          },
+          {
+            id: 'briefOnly',
+            question: 'Brief-only note?',
+            options: ['Add chart', 'Skip chart'],
+          },
+        ],
+      });
+      mixedRefusedHandle.setSelected('linked', ['Scale up']);
+      mixedRefusedHandle.setSelected('briefOnly', ['Add chart']);
+      fakeParent.postMessage.mockClear();
+      mixedRefusedEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const mixedInitReply = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(mixedInitReply?.nonce).toBeTruthy();
+      // 1. Optimistic sync resolves ONLY `linked` (1 of 2 questions).
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-mixed-refused`,
+                title: 'Scale cluster?',
+                question: 'Scale cluster?',
+                options: ['Scale up', 'Keep current'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Scale up'], text: '' },
+              },
+            ],
+          },
+        }),
+      );
+      // 2. Local-outbox `sent` ack marks the mixed card Answered.
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'sent', nonce: mixedInitReply!.nonce },
+        }),
+      );
+      expect(mixedRefusedHandle.getValues().status).toBe('answered');
+      // 3. Owning host refuses `linked` -> sync reports `open` -> card reopens with drafts
+      // intact and tags `briefOnly` in `completedQuestionIds` on resend!
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-mixed-refused`,
+                title: 'Scale cluster?',
+                question: 'Scale cluster?',
+                options: ['Scale up', 'Keep current'],
+                referencesBrief: true,
+                state: 'open',
+              },
+            ],
+          },
+        }),
+      );
+      expect(mixedRefusedHandle.getValues().status).toBe('open');
+      expect(mixedRefusedHandle.getValues().answers.linked.selected).toEqual(['Scale up']);
+      expect(mixedRefusedHandle.getValues().answers.briefOnly.selected).toEqual(['Add chart']);
+      fakeParent.postMessage.mockClear();
+      mixedRefusedEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const mixedRetryReply = fakeParent.postMessage.mock.calls
+        .map(
+          (call) =>
+            call[0] as { type?: string; data?: { completedQuestionIds?: string[] } },
+        )
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(mixedRetryReply?.data?.completedQuestionIds).toEqual(['briefOnly']);
+      // If the user edits `briefOnly` after refusal, its completion snapshot invalidates
+      // so the edited answer IS delivered instead of being silently dropped!
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'failed', nonce: (mixedRetryReply as { nonce?: string })?.nonce },
+        }),
+      );
+      mixedRefusedHandle.setSelected('briefOnly', ['Skip chart']);
+      fakeParent.postMessage.mockClear();
+      mixedRefusedEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const mixedEditedReply = fakeParent.postMessage.mock.calls
+        .map(
+          (call) =>
+            call[0] as { type?: string; data?: { completedQuestionIds?: string[] } },
+        )
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(mixedEditedReply?.data?.completedQuestionIds).toBeUndefined();
+
+      // Pre-ack refusal order: optimistic sync -> refusal/open sync -> local-outbox `sent` ack.
+      // Card must stay `open` with draft intact and mark `briefOnly` completed so retry only
+      // retries the refused linked decision.
+      const preAckEl = document.createElement('div');
+      mountRoot.append(preAckEl);
+      const preAckHandle = rp.mountQuestions(preAckEl, {
+        id: 'pre-ack-refusal-card',
+        questions: [
+          {
+            id: 'linked',
+            question: 'Flip feature flag?',
+            options: ['On', 'Off'],
+            needId: `decision:${owner.id}:q-pre-ack`,
+          },
+          {
+            id: 'briefOnly',
+            question: 'Include appendix?',
+            options: ['Yes', 'No'],
+          },
+        ],
+      });
+      preAckHandle.setSelected('linked', ['On']);
+      preAckHandle.setSelected('briefOnly', ['Yes']);
+      fakeParent.postMessage.mockClear();
+      preAckEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const preAckReply = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      // 1. Optimistic sync arrives while `pendingAction === 'send'`.
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-pre-ack`,
+                title: 'Flip feature flag?',
+                question: 'Flip feature flag?',
+                options: ['On', 'Off'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['On'], text: '' },
+              },
+            ],
+          },
+        }),
+      );
+      // 2. Refusal/open sync arrives BEFORE the final `sent` ack.
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-pre-ack`,
+                title: 'Flip feature flag?',
+                question: 'Flip feature flag?',
+                options: ['On', 'Off'],
+                referencesBrief: true,
+                state: 'open',
+              },
+            ],
+          },
+        }),
+      );
+      // 3. Final `sent` ack arrives: card stays open (NOT Answered) and records `briefOnly` completed.
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'sent', nonce: preAckReply!.nonce },
+        }),
+      );
+      expect(preAckHandle.getValues().status).toBe('open');
+      expect(preAckHandle.getValues().answers.linked.selected).toEqual(['On']);
+      fakeParent.postMessage.mockClear();
+      preAckEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const preAckResend = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; data?: { completedQuestionIds?: string[] } })
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(preAckResend?.data?.completedQuestionIds).toEqual(['briefOnly']);
+
+      // Failure -> host Retry -> success: refusal during pending followed by `failed` ack
+      // MUST clear `refusedDuringPending` so a subsequent host Retry `sent` ack (without
+      // calling `startPending()` in the iframe) cleanly marks the card Answered!
+      const hostRetryClearEl = document.createElement('div');
+      mountRoot.append(hostRetryClearEl);
+      const hostRetryClearHandle = rp.mountQuestions(hostRetryClearEl, {
+        id: 'host-retry-clear-card',
+        questions: [
+          {
+            id: 'linked',
+            question: 'Retry flag?',
+            options: ['On', 'Off'],
+            needId: `decision:${owner.id}:q-hr-clear`,
+          },
+          {
+            id: 'briefOnly',
+            question: 'Include summary?',
+            options: ['Yes', 'No'],
+          },
+        ],
+      });
+      hostRetryClearHandle.setSelected('linked', ['On']);
+      hostRetryClearHandle.setSelected('briefOnly', ['Yes']);
+      fakeParent.postMessage.mockClear();
+      hostRetryClearEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const hrReply = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-hr-clear`,
+                title: 'Retry flag?',
+                question: 'Retry flag?',
+                options: ['On', 'Off'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['On'], text: '' },
+              },
+            ],
+          },
+        }),
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-hr-clear`,
+                title: 'Retry flag?',
+                question: 'Retry flag?',
+                options: ['On', 'Off'],
+                referencesBrief: true,
+                state: 'open',
+              },
+            ],
+          },
+        }),
+      );
+      // Host emits `failed` ack (clearing `refusedDuringPending`):
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'failed', nonce: hrReply!.nonce },
+        }),
+      );
+      // Host Retry button succeeds directly and emits `sent` ack for the same nonce:
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'sent', nonce: hrReply!.nonce },
+        }),
+      );
+      expect(hostRetryClearHandle.getValues().status).toBe('answered');
+
+      // Sibling linked preservation: 2 linked decisions + 1 brief-only question where D1 succeeds
+      // and D2 is refused after ack. Recovery preserves BOTH D1 and briefOnly in `completedQuestionIds`
+      // so resend only retries D2 and never re-sends D1 to chat!
+      const siblingEl = document.createElement('div');
+      mountRoot.append(siblingEl);
+      const siblingHandle = rp.mountQuestions(siblingEl, {
+        id: 'sibling-mixed-card',
+        questions: [
+          {
+            id: 'd1',
+            question: 'Keep backups?',
+            options: ['Keep', 'Drop'],
+            needId: `decision:${owner.id}:q-sib-1`,
+          },
+          {
+            id: 'd2',
+            question: 'Rotate keys?',
+            options: ['Rotate', 'Skip'],
+            needId: `decision:${owner.id}:q-sib-2`,
+          },
+          {
+            id: 'noteQ',
+            question: 'Brief-only preference?',
+            options: ['Short', 'Detailed'],
+          },
+        ],
+      });
+      siblingHandle.setSelected('d1', ['Keep']);
+      siblingHandle.setSelected('d2', ['Rotate']);
+      siblingHandle.setSelected('noteQ', ['Short']);
+      fakeParent.postMessage.mockClear();
+      siblingEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const siblingReply = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-sib-1`,
+                title: 'Keep backups?',
+                question: 'Keep backups?',
+                options: ['Keep', 'Drop'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Keep'], text: '' },
+              },
+              {
+                needId: `decision:${owner.id}:q-sib-2`,
+                title: 'Rotate keys?',
+                question: 'Rotate keys?',
+                options: ['Rotate', 'Skip'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Rotate'], text: '' },
+              },
+            ],
+          },
+        }),
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'sent', nonce: siblingReply!.nonce },
+        }),
+      );
+      expect(siblingHandle.getValues().status).toBe('answered');
+      // D1 stays answered while D2 is refused (`open`).
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-sib-1`,
+                title: 'Keep backups?',
+                question: 'Keep backups?',
+                options: ['Keep', 'Drop'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Keep'], text: '' },
+              },
+              {
+                needId: `decision:${owner.id}:q-sib-2`,
+                title: 'Rotate keys?',
+                question: 'Rotate keys?',
+                options: ['Rotate', 'Skip'],
+                referencesBrief: true,
+                state: 'open',
+              },
+            ],
+          },
+        }),
+      );
+      expect(siblingHandle.getValues().status).toBe('open');
+      fakeParent.postMessage.mockClear();
+      siblingEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const siblingResend = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; data?: { completedQuestionIds?: string[] } })
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(siblingResend?.data?.completedQuestionIds?.sort()).toEqual(['d1', 'noteQ']);
+
+      // Explicit IDs are binding in the brief runtime too: a card explicitly targeting
+      // `decision:...:stale` must NOT heuristically hydrate from a different brief-referencing decision.
+      const bindingEl = document.createElement('div');
+      mountRoot.append(bindingEl);
+      const bindingHandle = rp.mountQuestions(bindingEl, {
+        id: 'binding-explicit-card',
+        questions: [
+          {
+            id: 'q1',
+            question: 'Which rollout mode should we use?',
+            options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+            needId: `decision:${owner.id}:already-gone`,
+          },
+        ],
+      });
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:other-brief-card`,
+                title: 'Which rollout mode should we use?',
+                question: 'Which rollout mode should we use?',
+                options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Option A: Canary rollout'], text: 'Wrong card' },
+              },
+            ],
+          },
+        }),
+      );
+      expect(bindingHandle.getValues().status).toBe('open');
+
+      // Partially completed open mixed card:
+      // 1. Optimistic sync overwrites `linked` while card stays `open`, user edits sibling
+      //    `briefOnly`, then refusal (`open` sync) restores `linked`'s pre-sync draft while
+      //    preserving the user's edits to `briefOnly`.
+      // 2. When `linked` IS answered on Needs you (stays answered while card stays `open`),
+      //    submitting the card excludes the unchanged synced `linked` answer via
+      //    `completedQuestionIds` (unless the user deliberately edits `linked`!).
+      const partialEl = document.createElement('div');
+      mountRoot.append(partialEl);
+      const partialHandle = rp.mountQuestions(partialEl, {
+        id: 'partial-sync-card',
+        questions: [
+          {
+            id: 'linked',
+            question: 'Enable alerts?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-partial`,
+          },
+          {
+            id: 'briefOnly',
+            question: 'Chart style?',
+            options: ['Chart A', 'Chart B'],
+          },
+        ],
+      });
+      partialHandle.setSelected('linked', ['No']);
+      partialHandle.setSelected('briefOnly', ['Chart A']);
+      // Optimistic sync overwrites `linked` while card stays open:
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-partial`,
+                title: 'Enable alerts?',
+                question: 'Enable alerts?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Yes'], text: '' },
+              },
+            ],
+          },
+        }),
+      );
+      expect(partialHandle.getValues().status).toBe('open');
+      expect(partialHandle.getValues().answers.linked.selected).toEqual(['Yes']);
+      // User edits sibling while card is open:
+      partialHandle.setSelected('briefOnly', ['Chart B']);
+      // Refusal arrives (`open` sync) -> restores `linked` to 'No', keeps sibling 'Chart B'!
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-partial`,
+                title: 'Enable alerts?',
+                question: 'Enable alerts?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'open',
+              },
+            ],
+          },
+        }),
+      );
+      expect(partialHandle.getValues().status).toBe('open');
+      expect(partialHandle.getValues().answers.linked.selected).toEqual(['No']);
+      expect(partialHandle.getValues().answers.briefOnly.selected).toEqual(['Chart B']);
+
+      // Now Needs you really answers `linked` -> card stays open -> user clicks Send ->
+      // unchanged synchronized `linked` is marked in `completedQuestionIds` so host sends ONLY `briefOnly`!
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-partial`,
+                title: 'Enable alerts?',
+                question: 'Enable alerts?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Yes'], text: '' },
+              },
+            ],
+          },
+        }),
+      );
+      fakeParent.postMessage.mockClear();
+      partialEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const partialReply = fakeParent.postMessage.mock.calls
+        .map(
+          (call) =>
+            call[0] as {
+              type?: string;
+              text?: string;
+              data?: { completedQuestionIds?: string[] };
+            },
+        )
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(partialReply?.data?.completedQuestionIds).toEqual(['linked']);
+      expect(partialReply?.text).toBe('Chart B');
+      // Feed the iframe's exact emitted reply directly into `matchBriefSubmissionToOpenNeeds`
+      // (after `linked` closed on Needs you): only `briefOnly` remains unmatched!
+      const partialHostMatch = matchBriefSubmissionToOpenNeeds(
+        BRIEF_UUID,
+        owner.id,
+        'send',
+        partialReply!.data,
+        [],
+        new Map(),
+        new Set(partialReply!.data?.completedQuestionIds ?? []),
+      );
+      expect(partialHostMatch?.unmatched.map((q) => q.id)).toEqual(['briefOnly']);
+
+      // Changing a card's explicit `needId`/`decisionId` binding while keeping the same
+      // question text and options MUST change its fingerprint and invalidate stale Answered state!
+      const rebindEl1 = document.createElement('div');
+      mountRoot.append(rebindEl1);
+      const rebind1 = rp.mountQuestions(rebindEl1, {
+        id: 'rebind-card',
+        questions: [
+          {
+            id: 'q1',
+            question: 'Approve cutover?',
+            options: ['Approve', 'Hold'],
+            needId: `decision:${owner.id}:old-cutover`,
+          },
+        ],
+      });
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:old-cutover`,
+                title: 'Approve cutover?',
+                question: 'Approve cutover?',
+                options: ['Approve', 'Hold'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Approve'], text: '' },
+              },
+            ],
+          },
+        }),
+      );
+      expect(rebind1.getValues().status).toBe('answered');
+      // Mount a revised card with the SAME cardId, question, and options, but a NEW `needId`:
+      const rebindEl2 = document.createElement('div');
+      mountRoot.append(rebindEl2);
+      // Clear allocated card IDs by reusing the same card storage slot via fresh runtime mount
+      // or direct persisted check: mount under a new element after resetting `usedCardIds`
+      // is verified by checking `rp-questions` fingerprint mismatch on a fresh boot.
+      const savedBeforeRebind = JSON.parse(localStorage.getItem('rp-questions') ?? '{}') as {
+        _rpQuestions?: Record<string, { fingerprint?: string }>;
+      };
+      const oldFp = savedBeforeRebind._rpQuestions?.['rebind-card']?.fingerprint;
+      expect(oldFp).toContain(`decision:${owner.id}:old-cutover`);
+      rebindEl2.remove();
+
+      // Skip-all linked card + Additional note: optimistic `skipped` sync must NOT close
+      // the card while the separate note chat save is still pending, and a `failed` ack
+      // must keep the card open with the note and visible error!
+      const skipNoteEl = document.createElement('div');
+      mountRoot.append(skipNoteEl);
+      const skipNoteHandle = rp.mountQuestions(skipNoteEl, {
+        id: 'skip-with-note-card',
+        questions: [
+          {
+            id: 'q1',
+            question: 'Deploy Friday?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-skip-note`,
+          },
+        ],
+      });
+      skipNoteHandle.setNote('Deferring until benchmarks finish');
+      fakeParent.postMessage.mockClear();
+      skipNoteEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const skipNoteReply = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(skipNoteReply?.nonce).toBeTruthy();
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-skip-note`,
+                title: 'Deploy Friday?',
+                question: 'Deploy Friday?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'skipped',
+                answer: { selected: [], text: '', skipped: true },
+              },
+            ],
+          },
+        }),
+      );
+      // Card remains open/pending while waiting on the note ack!
+      expect(skipNoteHandle.getValues().status).toBe('open');
+      expect(skipNoteHandle.getValues().note).toBe('Deferring until benchmarks finish');
+      // Note outbox save fails -> card stays open with visible error and preserved note.
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'failed', nonce: skipNoteReply!.nonce },
+        }),
+      );
+      expect(skipNoteHandle.getValues().status).toBe('open');
+      expect(skipNoteHandle.getValues().note).toBe('Deferring until benchmarks finish');
+      expect(skipNoteEl.textContent).toContain('Could not send');
+
+      // Mixed card where Q1 was answered on Needs you, user skips Q2 + adds a note:
+      // `allResolvedSkipped` is false, yet the card MUST stay pending until the note's
+      // host ack arrives (never prematurely closing as Answered before note saves).
+      const q1AnsQ2SkipNoteEl = document.createElement('div');
+      mountRoot.append(q1AnsQ2SkipNoteEl);
+      const q1AnsQ2SkipNoteHandle = rp.mountQuestions(q1AnsQ2SkipNoteEl, {
+        id: 'q1-ans-q2-skip-note',
+        questions: [
+          {
+            id: 'q1',
+            question: 'First gate?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-mix-note-1`,
+          },
+          {
+            id: 'q2',
+            question: 'Second gate?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-mix-note-2`,
+          },
+        ],
+      });
+      // Q1 answered via Needs you:
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-mix-note-1`,
+                title: 'First gate?',
+                question: 'First gate?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Yes'], text: '' },
+              },
+            ],
+          },
+        }),
+      );
+      // User skips Q2 (second per-question Skip toggle) and adds a note, then clicks Send:
+      [...q1AnsQ2SkipNoteEl.querySelectorAll<HTMLButtonElement>('button')]
+        .filter((b) => b.textContent?.includes('Skip'))[1]!
+        .click();
+      q1AnsQ2SkipNoteHandle.setNote('Explaining Q2 skip');
+      fakeParent.postMessage.mockClear();
+      q1AnsQ2SkipNoteEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      expect(
+        fakeParent.postMessage.mock.calls.some(
+          (call) => (call[0] as { type?: string })?.type === 'river-pilot.reply',
+        ),
+      ).toBe(true);
+      // Optimistic sync resolves Q2 as skipped while note chat save is still in flight:
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-mix-note-1`,
+                title: 'First gate?',
+                question: 'First gate?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Yes'], text: '' },
+              },
+              {
+                needId: `decision:${owner.id}:q-mix-note-2`,
+                title: 'Second gate?',
+                question: 'Second gate?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'skipped',
+                answer: { selected: [], text: '', skipped: true },
+              },
+            ],
+          },
+        }),
+      );
+      expect(q1AnsQ2SkipNoteHandle.getValues().status).toBe('open');
+      expect(q1AnsQ2SkipNoteHandle.getValues().note).toBe('Explaining Q2 skip');
+
+      // Failed-before-sync ordering + late refusal after note delivery on a 2-question
+      // skipped-with-note card:
+      const twoSkipNoteEl = document.createElement('div');
+      mountRoot.append(twoSkipNoteEl);
+      const twoSkipNoteHandle = rp.mountQuestions(twoSkipNoteEl, {
+        id: 'two-skip-note-card',
+        questions: [
+          {
+            id: 's1',
+            question: 'Skip gate 1?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-skip-1`,
+          },
+          {
+            id: 's2',
+            question: 'Skip gate 2?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-skip-2`,
+          },
+        ],
+      });
+      for (const skipBtn of [...twoSkipNoteEl.querySelectorAll<HTMLButtonElement>('button')].filter(
+        (b) => b.textContent?.includes('Skip'),
+      )) {
+        skipBtn.click();
+      }
+      twoSkipNoteHandle.setNote('Holding both gates pending soak');
+      fakeParent.postMessage.mockClear();
+      twoSkipNoteEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const twoSkipReply1 = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      // Case A: `failed` ack arrives BEFORE the first `decisions.sync`!
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'failed', nonce: twoSkipReply1!.nonce },
+        }),
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-skip-1`,
+                title: 'Skip gate 1?',
+                question: 'Skip gate 1?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'skipped',
+                answer: { selected: [], text: '', skipped: true },
+              },
+              {
+                needId: `decision:${owner.id}:q-skip-2`,
+                title: 'Skip gate 2?',
+                question: 'Skip gate 2?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'skipped',
+                answer: { selected: [], text: '', skipped: true },
+              },
+            ],
+          },
+        }),
+      );
+      expect(twoSkipNoteHandle.getValues().status).toBe('open');
+      expect(twoSkipNoteEl.textContent).toContain('Could not send');
+
+      // Case B: Retry succeeds (`sent` ack delivers the note), then `s2` is later refused (`open` sync).
+      // Card reopens preserving BOTH `s1` completion AND `noteDelivered: true` so retry does NOT resend the note!
+      fakeParent.postMessage.mockClear();
+      twoSkipNoteEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const twoSkipReply2 = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'sent', nonce: twoSkipReply2!.nonce },
+        }),
+      );
+      expect(twoSkipNoteHandle.getValues().status).toBe('answered');
+      // `s2` is later refused (`open`):
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-skip-1`,
+                title: 'Skip gate 1?',
+                question: 'Skip gate 1?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'skipped',
+                answer: { selected: [], text: '', skipped: true },
+              },
+              {
+                needId: `decision:${owner.id}:q-skip-2`,
+                title: 'Skip gate 2?',
+                question: 'Skip gate 2?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'open',
+              },
+            ],
+          },
+        }),
+      );
+      expect(twoSkipNoteHandle.getValues().status).toBe('open');
+      fakeParent.postMessage.mockClear();
+      twoSkipNoteEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const twoSkipResend = fakeParent.postMessage.mock.calls
+        .map(
+          (call) =>
+            call[0] as {
+              type?: string;
+              data?: { completedQuestionIds?: string[]; noteDelivered?: boolean };
+            },
+        )
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(twoSkipResend?.data?.completedQuestionIds).toEqual(['s1']);
+      expect(twoSkipResend?.data?.noteDelivered).toBe(true);
+      // Feeding the exact emitted retry into `matchBriefSubmissionToOpenNeeds` only resolves `s2`
+      // with `unattachedNote === ''` (no duplicate note chat!).
+      const s2OpenNeed = makeDecisionNeed({
+        id: `decision:${owner.id}:q-skip-2`,
+        questionId: 'q-skip-2',
+        title: 'Skip gate 2?',
+        context: `See brief:${BRIEF_UUID}`,
+        question: {
+          ...openNeed.question!,
+          id: 'q-skip-2',
+          request: {
+            id: 'q-skip-2',
+            question: true,
+            blocking: false,
+            questions: [{ id: 'sq-2', question: 'Skip gate 2?', options: ['Yes', 'No'] }],
+          },
+        },
+      });
+      const twoSkipHostMatch = matchBriefSubmissionToOpenNeeds(
+        BRIEF_UUID,
+        owner.id,
+        'send',
+        twoSkipResend!.data,
+        [s2OpenNeed],
+        new Map(),
+        new Set(twoSkipResend!.data?.completedQuestionIds ?? []),
+      );
+      expect(twoSkipHostMatch?.matchedCount).toBe(1);
+      expect(twoSkipHostMatch?.unmatched).toHaveLength(0);
+      expect(twoSkipHostMatch?.unattachedNote).toBe('');
+
+      // Large Ignore payload (25 questions >24 and >8 KiB combined) includes EVERY question's
+      // ID and explicit `needId` binding in `items` rather than truncating at 24!
+      const largeIgnoreEl = document.createElement('div');
+      mountRoot.append(largeIgnoreEl);
+      rp.mountQuestions(largeIgnoreEl, {
+        id: 'large-ignore-card',
+        questions: Array.from({ length: 25 }, (_, idx) => ({
+          id: `custom-id-${idx + 1}`,
+          question: `Long decision question #${idx + 1}: ${'detail '.repeat(55)}`,
+          options: ['Yes', 'No'],
+          needId: `decision:${owner.id}:large-ign-${idx + 1}`,
+        })),
+      });
+      fakeParent.postMessage.mockClear();
+      [...largeIgnoreEl.querySelectorAll<HTMLButtonElement>('button')]
+        .find((b) => b.textContent === 'Ignore')!
+        .click();
+      const largeIgnoreMsg = fakeParent.postMessage.mock.calls
+        .map(
+          (call) =>
+            call[0] as {
+              type?: string;
+              action?: string;
+              data?: { items?: Array<{ id?: string; needId?: string }> };
+            },
+        )
+        .find((m) => m?.type === 'river-pilot.reply' && m.action === 'ignore');
+      expect(largeIgnoreMsg?.data?.items).toHaveLength(25);
+      expect(largeIgnoreMsg?.data?.items?.[24]).toMatchObject({
+        id: 'custom-id-25',
+        needId: `decision:${owner.id}:large-ign-25`,
+      });
+
+      // Single-question card: `failed` ack BEFORE `skipped` sync must preserve BOTH open status AND note!
+      const singleFailedNoteEl = document.createElement('div');
+      mountRoot.append(singleFailedNoteEl);
+      const singleFailedNoteHandle = rp.mountQuestions(singleFailedNoteEl, {
+        id: 'single-failed-note-card',
+        questions: [
+          {
+            id: 'q1',
+            question: 'Ship today?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-single-fail-note`,
+          },
+        ],
+      });
+      singleFailedNoteHandle.setNote('Keep note intact after failed ack');
+      fakeParent.postMessage.mockClear();
+      singleFailedNoteEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const singleFailedReply = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'failed', nonce: singleFailedReply!.nonce },
+        }),
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-single-fail-note`,
+                title: 'Ship today?',
+                question: 'Ship today?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'skipped',
+                answer: { selected: [], text: '', skipped: true },
+              },
+            ],
+          },
+        }),
+      );
+      expect(singleFailedNoteHandle.getValues().status).toBe('open');
+      expect(singleFailedNoteHandle.getValues().note).toBe('Keep note intact after failed ack');
+
+      // Completed submission (`sent` ack already applied, nonce removed from `trackedNonces`,
+      // NO `appliedDecisionTokens` as after a crash before sync flush) MUST reopen cleanly
+      // when the host replays a correlated `failed` downgrade ack!
+      const downgradeEl = document.createElement('div');
+      mountRoot.append(downgradeEl);
+      const downgradeHandle = rp.mountQuestions(downgradeEl, {
+        id: 'downgrade-after-sent-card',
+        questions: [
+          {
+            id: 'q1',
+            question: 'Deploy v3?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-downgrade`,
+          },
+        ],
+      });
+      downgradeHandle.setSelected('q1', ['Yes']);
+      fakeParent.postMessage.mockClear();
+      downgradeEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const downgradeReply = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      // 1. Host acknowledges `sent` (removes nonce from `trackedNonces`, adds to `appliedNonces`).
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'sent', nonce: downgradeReply!.nonce },
+        }),
+      );
+      expect(downgradeHandle.getValues().status).toBe('answered');
+      // 2. Host later downgrades that exact nonce to `failed` (without any prior `appliedDecisionTokens`):
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.ack',
+            status: 'failed',
+            nonce: downgradeReply!.nonce,
+            cardId: 'downgrade-after-sent-card',
+            cardAction: 'send',
+          },
+        }),
+      );
+      expect(downgradeHandle.getValues().status).toBe('open');
+      expect(downgradeHandle.getValues().answers.q1.selected).toEqual(['Yes']);
+      expect(downgradeEl.textContent).toContain('Could not send');
+
+      // Historical failure replay: submission A fails, user edits to B and B succeeds;
+      // replaying A's failure later MUST NOT reopen the card or overwrite B!
+      const histEl = document.createElement('div');
+      mountRoot.append(histEl);
+      const histHandle = rp.mountQuestions(histEl, {
+        id: 'historical-fail-card',
+        questions: [{ id: 'q1', question: 'Pick env?', options: ['Staging', 'Prod'] }],
+      });
+      histHandle.setSelected('q1', ['Staging']);
+      fakeParent.postMessage.mockClear();
+      histEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const histReplyA = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'failed', nonce: histReplyA!.nonce },
+        }),
+      );
+      histHandle.setSelected('q1', ['Prod']);
+      fakeParent.postMessage.mockClear();
+      histEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const histReplyB = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'sent', nonce: histReplyB!.nonce },
+        }),
+      );
+      expect(histHandle.getValues().status).toBe('answered');
+      // Replay stale failure from A -> must NOT reopen or revert B!
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'failed', nonce: histReplyA!.nonce },
+        }),
+      );
+      expect(histHandle.getValues().status).toBe('answered');
+      expect(histHandle.getValues().answers.q1.selected).toEqual(['Prod']);
+
+      // Historical resolved decision -> answered brief -> newer active decision with different
+      // `needId` opens -> card MUST reopen cleanly with cleared selection, and once the newer
+      // decision resolves, the newest resolution updates the brief cleanly!
+      const supersededEl = document.createElement('div');
+      mountRoot.append(supersededEl);
+      const supersededHandle = rp.mountQuestions(supersededEl, {
+        id: 'superseded-brief-card',
+        questions: [{ id: 'q1', question: 'Deploy?', options: ['Yes', 'No'] }],
+      });
+      // 1. First, the brief displays the answered old v1 decision.
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:deploy-v1`,
+                title: 'Deploy?',
+                question: 'Deploy?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'answered',
+                resolvedAt: '2026-12-08T20:00:00Z',
+                answer: { selected: ['No'], text: 'Old v1 answer' },
+              },
+            ],
+          },
+        }),
+      );
+      expect(supersededHandle.getValues().status).toBe('answered');
+      expect(supersededHandle.getValues().answers.q1.selected).toEqual(['No']);
+      // 2. Now a newer active "[P1] Deploy?" (different needId) opens referencing the same brief:
+      // card MUST reopen cleanly without keeping the obsolete v1 answer!
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:deploy-v2`,
+                title: '[P1] Deploy?',
+                question: '[P1] Deploy?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'open',
+              },
+              {
+                needId: `decision:${owner.id}:deploy-v1`,
+                title: 'Deploy?',
+                question: 'Deploy?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'answered',
+                resolvedAt: '2026-12-08T20:00:00Z',
+                answer: { selected: ['No'], text: 'Old v1 answer' },
+              },
+            ],
+          },
+        }),
+      );
+      expect(supersededHandle.getValues().status).toBe('open');
+      expect(supersededHandle.getValues().answers.q1.selected).toEqual([]);
+      expect(supersededHandle.getValues().note).toBe('');
+      // Now the newer v2 decision is answered with 'Yes' (sorted newest first):
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:deploy-v2`,
+                title: '[P1] Deploy?',
+                question: '[P1] Deploy?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'answered',
+                resolvedAt: '2026-12-08T22:30:00Z',
+                answer: { selected: ['Yes'], text: 'New v2 answer' },
+              },
+              {
+                needId: `decision:${owner.id}:deploy-v1`,
+                title: 'Deploy?',
+                question: 'Deploy?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'answered',
+                resolvedAt: '2026-12-08T20:00:00Z',
+                answer: { selected: ['No'], text: 'Old v1 answer' },
+              },
+            ],
+          },
+        }),
+      );
+      expect(supersededHandle.getValues().status).toBe('answered');
+      expect(supersededHandle.getValues().answers.q1.selected).toEqual(['Yes']);
+      expect(supersededHandle.getValues().note).toBe('New v2 answer');
+
+      // Mixed-card Ignore succeeded in chat, then linked skip was refused (`open` sync):
+      // clicking Send on the reopened card with preserved selections MUST NOT suppress
+      // the brief-only question's selections as already delivered!
+      const ignoreThenSendEl = document.createElement('div');
+      mountRoot.append(ignoreThenSendEl);
+      const ignoreThenSendHandle = rp.mountQuestions(ignoreThenSendEl, {
+        id: 'ignore-then-send-card',
+        questions: [
+          {
+            id: 'linked',
+            question: 'Enable alerts?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-ign-send`,
+          },
+          {
+            id: 'briefOnly',
+            question: 'Chart style?',
+            options: ['Chart A', 'Chart B'],
+          },
+        ],
+      });
+      ignoreThenSendHandle.setSelected('linked', ['Yes']);
+      ignoreThenSendHandle.setSelected('briefOnly', ['Chart A']);
+      fakeParent.postMessage.mockClear();
+      [...ignoreThenSendEl.querySelectorAll<HTMLButtonElement>('button')]
+        .find((b) => b.textContent === 'Ignore')!
+        .click();
+      const ignReply = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      // Optimistic skipped sync + sent ack closes card as Skipped:
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-ign-send`,
+                title: 'Enable alerts?',
+                question: 'Enable alerts?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'skipped',
+                answer: { selected: [], text: '', skipped: true },
+              },
+            ],
+          },
+        }),
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'sent', nonce: ignReply!.nonce },
+        }),
+      );
+      expect(ignoreThenSendHandle.getValues().status).toBe('skipped');
+      // Now linked skip is refused (`open` sync) -> card reopens with preserved selections!
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-ign-send`,
+                title: 'Enable alerts?',
+                question: 'Enable alerts?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'open',
+              },
+            ],
+          },
+        }),
+      );
+      expect(ignoreThenSendHandle.getValues().status).toBe('open');
+      // User now clicks Send (delivering preserved `Chart A` selection) -> `briefOnly` MUST NOT be in completedQuestionIds!
+      fakeParent.postMessage.mockClear();
+      ignoreThenSendEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const sendAfterIgnore = fakeParent.postMessage.mock.calls
+        .map(
+          (call) =>
+            call[0] as { type?: string; data?: { completedQuestionIds?: string[] } },
+        )
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(sendAfterIgnore?.data?.completedQuestionIds).toBeUndefined();
+
+      // Failed mixed ack with `chatDelivered: true`: even if the user edits the refused
+      // linked answer (creating a NEW nonce!), the iframe persists `completedOutboxSnapshots`
+      // for the already-delivered brief-only question and note so retry does NOT resend them!
+      const failedChatDeliveredEl = document.createElement('div');
+      mountRoot.append(failedChatDeliveredEl);
+      const failedChatDeliveredHandle = rp.mountQuestions(failedChatDeliveredEl, {
+        id: 'failed-chat-delivered-card',
+        questions: [
+          {
+            id: 'linked',
+            question: 'Deploy target?',
+            options: ['Canary', 'Full'],
+            needId: `decision:${owner.id}:q-fcd`,
+          },
+          {
+            id: 'briefOnly',
+            question: 'Extra note choice?',
+            options: ['Brief A', 'Brief B'],
+          },
+        ],
+      });
+      // Establish `latestMatchedState` via initial open sync:
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-fcd`,
+                title: 'Deploy target?',
+                question: 'Deploy target?',
+                options: ['Canary', 'Full'],
+                referencesBrief: true,
+                state: 'open',
+              },
+            ],
+          },
+        }),
+      );
+      failedChatDeliveredHandle.setSelected('linked', ['Canary']);
+      failedChatDeliveredHandle.setSelected('briefOnly', ['Brief A']);
+      failedChatDeliveredHandle.setNote('Keep metrics dashboard open');
+      fakeParent.postMessage.mockClear();
+      failedChatDeliveredEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const fcdReply1 = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      // Host reports `failed` with `chatDelivered: true` (linked answer refused while chat succeeded):
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.ack',
+            status: 'failed',
+            nonce: fcdReply1!.nonce,
+            chatDelivered: true,
+          },
+        }),
+      );
+      // User edits the refused linked answer (new nonce!), leaving `briefOnly` and `note` unchanged:
+      failedChatDeliveredHandle.setSelected('linked', ['Full']);
+      fakeParent.postMessage.mockClear();
+      failedChatDeliveredEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const fcdReply2 = fakeParent.postMessage.mock.calls
+        .map(
+          (call) =>
+            call[0] as {
+              type?: string;
+              nonce?: string;
+              data?: { completedQuestionIds?: string[]; noteDelivered?: boolean };
+            },
+        )
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(fcdReply2?.nonce).not.toBe(fcdReply1?.nonce);
+      expect(fcdReply2?.data?.completedQuestionIds).toEqual(['briefOnly']);
+      expect(fcdReply2?.data?.noteDelivered).toBe(true);
+      // Editing `briefOnly` to 'Brief B' and replaying the old failure ack MUST still record
+      // the original snapshot 'Brief A', so the edit 'Brief B' is NOT suppressed as delivered!
+      failedChatDeliveredHandle.setSelected('briefOnly', ['Brief B']);
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.ack',
+            status: 'failed',
+            nonce: fcdReply1!.nonce,
+            chatDelivered: true,
+          },
+        }),
+      );
+      fakeParent.postMessage.mockClear();
+      failedChatDeliveredEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const fcdReply3 = fakeParent.postMessage.mock.calls
+        .map(
+          (call) =>
+            call[0] as {
+              type?: string;
+              data?: { completedQuestionIds?: string[] };
+            },
+        )
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(fcdReply3?.data?.completedQuestionIds).toBeUndefined();
+
+      // Withdrawn question after Send -> optimistic sync -> local `sent` ack:
+      // 1. An empty `decisions: []` sync (e.g. older peer lacking `RESOLVED_DECISIONS` or
+      //    100-row cap) MUST preserve persisted Answered state!
+      // 2. An explicit `state: 'withdrawn'` sync (agent withdrew / server refused queued
+      //    answer) MUST reopen the card and restore the user's pre-sync draft, even after
+      //    local-outbox `sent` ack!
+      const withdrawnOptEl = document.createElement('div');
+      mountRoot.append(withdrawnOptEl);
+      const withdrawnOptHandle = rp.mountQuestions(withdrawnOptEl, {
+        id: 'withdrawn-optimistic-card',
+        questions: [
+          {
+            id: 'q1',
+            question: 'Run migration?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-withdrawn-opt`,
+          },
+        ],
+      });
+      withdrawnOptHandle.setSelected('q1', ['No']);
+      fakeParent.postMessage.mockClear();
+      withdrawnOptEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const withdrawnSendReply = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      // Optimistic sync arrives while pending, then local `sent` ack marks card Answered:
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-withdrawn-opt`,
+                title: 'Run migration?',
+                question: 'Run migration?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['No'], text: '' },
+              },
+            ],
+          },
+        }),
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'sent', nonce: withdrawnSendReply!.nonce },
+        }),
+      );
+      expect(withdrawnOptHandle.getValues().status).toBe('answered');
+      // Empty `decisions: []` from older peer MUST preserve Answered state:
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.decisions.sync', decisions: [] },
+        }),
+      );
+      expect(withdrawnOptHandle.getValues().status).toBe('answered');
+      // Explicit `state: 'withdrawn'` reopens the card cleanly and preserves the draft!
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-withdrawn-opt`,
+                title: 'Run migration?',
+                question: 'Run migration?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'withdrawn',
+              },
+            ],
+          },
+        }),
+      );
+      expect(withdrawnOptHandle.getValues().status).toBe('open');
+      expect(withdrawnOptHandle.getValues().answers.q1.selected).toEqual(['No']);
+
+      // Explicit `questionId`-bound card: optimistic answer via Needs you marks card Answered,
+      // then re-declaration replaces the question with a new ID and emits `withdrawn` with
+      // `replacesNeedId` for the old `questionId` -> card reopens and restores pre-sync draft!
+      const replacedQidEl = document.createElement('div');
+      mountRoot.append(replacedQidEl);
+      const replacedQidHandle = rp.mountQuestions(replacedQidEl, {
+        id: 'replaced-qid-card',
+        questions: [
+          {
+            id: 'q1',
+            question: 'Confirm release?',
+            options: ['Yes', 'No'],
+            questionId: 'q-old-v1',
+          },
+        ],
+      });
+      replacedQidHandle.setSelected('q1', ['No']);
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:redecl-card`,
+                questionId: 'q-old-v1',
+                title: 'Confirm release?',
+                question: 'Confirm release?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Yes'], text: 'Queued optimistic answer' },
+              },
+            ],
+          },
+        }),
+      );
+      expect(replacedQidHandle.getValues().status).toBe('answered');
+      // Decision is re-declared with `q-new-v2` across a restart: Rust `resolved_decisions`
+      // emits synthetic `decision:<thread>:replaced:q-old-v1` (with `questionId: 'q-old-v1'`,
+      // NO `replacesNeedId` needed!) -> matched via persisted `appliedDecisionQids` -> card
+      // reopens and restores pre-sync draft!
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:redecl-card`,
+                questionId: 'q-new-v2',
+                title: 'Confirm release?',
+                question: 'Confirm release?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'open',
+              },
+              {
+                needId: `decision:${owner.id}:replaced:q-old-v1`,
+                questionId: 'q-old-v1',
+                title: 'Confirm release?',
+                question: 'Confirm release?',
+                options: ['Yes', 'No'],
+                referencesBrief: false,
+                state: 'withdrawn',
+              },
+            ],
+          },
+        }),
+      );
+      expect(replacedQidHandle.getValues().status).toBe('open');
+      expect(replacedQidHandle.getValues().answers.q1.selected).toEqual(['No']);
+
+      // And `buildDecisionSyncEntries` synthesizes a `withdrawn` entry for refused outbox
+      // question IDs matching explicit brief bindings even on older peers returning `[]`.
+      const refusedSync = buildDecisionSyncEntries(
+        BRIEF_UUID,
+        owner.id,
+        [],
+        new Map(),
+        new Set(['q-old-v1']),
+        new Set(['q-old-v1']),
+      );
+      expect(refusedSync).toContainEqual(
+        expect.objectContaining({
+          questionId: 'q-old-v1',
+          state: 'withdrawn',
+          referencesBrief: false,
+        }),
+      );
+
+      // Replacement + history refresh + refusal with a held answer: even if live and fetched
+      // replacement records carry distinct synthetic `needId`s for the same `questionId`,
+      // `buildDecisionSyncEntries` deduplicates by `questionId` so only one withdrawal is emitted!
+      const liveReplacedNeed = makeDecisionNeed({
+        id: `decision:${owner.id}:orig:replaced:q-dup-1`,
+        questionId: 'q-dup-1',
+        resolved: true,
+        resolution: 'resolved_by_thread',
+        question: {
+          ...openNeed.question!,
+          id: 'q-dup-1',
+          state: 'resolved',
+          request: {
+            ...openNeed.question!.request!,
+            skipReason: 'Needs you: replaced',
+          },
+        },
+      });
+      const fetchedReplacedNeed = makeDecisionNeed({
+        id: `decision:${owner.id}:replaced:q-dup-1`,
+        questionId: 'q-dup-1',
+        resolved: true,
+        resolution: 'resolved_by_thread',
+        question: liveReplacedNeed.question,
+      });
+      // First while held answer exists: single answered entry (deduped by questionId).
+      const dedupedHeld = buildDecisionSyncEntries(
+        BRIEF_UUID,
+        owner.id,
+        [liveReplacedNeed, fetchedReplacedNeed],
+        new Map([['q-dup-1', { 'q-field-1': { selected: ['Option A'], text: '' } }]]),
+        new Set(['q-dup-1']),
+      );
+      expect(dedupedHeld.filter((e) => e.questionId === 'q-dup-1')).toHaveLength(1);
+      expect(dedupedHeld[0].state).toBe('answered');
+      // After refusal clears held answer: single withdrawn entry (deduped by questionId)!
+      const dedupedWithdrawn = buildDecisionSyncEntries(
+        BRIEF_UUID,
+        owner.id,
+        [liveReplacedNeed, fetchedReplacedNeed],
+        new Map(),
+        new Set(['q-dup-1']),
+      );
+      expect(dedupedWithdrawn.filter((e) => e.questionId === 'q-dup-1')).toHaveLength(1);
+      expect(dedupedWithdrawn[0].state).toBe('withdrawn');
+
+      // Implicitly linked card (ordinary `q.id = 'q1'`, NO explicit `questionId` in spec)
+      // on an older host: optimistic answer persists `appliedDecisionQids['q1'] = 'q-implicit-99'`,
+      // and on reopen the refused `withdrawn` entry matches via Pass 4 `appliedQid` and restores draft!
+      const implRefusedEl = document.createElement('div');
+      mountRoot.append(implRefusedEl);
+      const implRefusedHandle = rp.mountQuestions(implRefusedEl, {
+        id: 'implicit-refused-card',
+        questions: [{ id: 'q1', question: 'Keep replica?', options: ['Yes', 'No'] }],
+      });
+      implRefusedHandle.setSelected('q1', ['No']);
+      fakeParent.postMessage.mockClear();
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:impl-99`,
+                questionId: 'q-implicit-99',
+                title: 'Keep replica?',
+                question: 'Keep replica?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'answered',
+                answer: { selected: ['Yes'], text: 'Offline answer' },
+              },
+            ],
+          },
+        }),
+      );
+      expect(implRefusedHandle.getValues().status).toBe('answered');
+      // Learning `q-implicit-99` republishes `river-pilot.decisions.register` with the learned UUID!
+      expect(fakeParent.postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'river-pilot.decisions.register',
+          bindings: expect.arrayContaining(['q-implicit-99']),
+        }),
+        '*',
+      );
+      // Older host withdrew & refused `q-implicit-99` -> only the refused `withdrawn` entry arrives:
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:replaced:q-implicit-99`,
+                questionId: 'q-implicit-99',
+                title: '',
+                question: '',
+                options: [],
+                referencesBrief: false,
+                state: 'withdrawn',
+              },
+            ],
+          },
+        }),
+      );
+      expect(implRefusedHandle.getValues().status).toBe('open');
+      expect(implRefusedHandle.getValues().answers.q1.selected).toEqual(['No']);
+
+      // Replayed `sent` ack BEFORE first skipped-decision sync on a 2-question skipped+note
+      // card must preserve acknowledged provenance (`autoResolvedFromSync` stays false) so a
+      // later refusal still records `noteDelivered: true` on resend!
+      const sentBeforeSyncEl = document.createElement('div');
+      mountRoot.append(sentBeforeSyncEl);
+      const sentBeforeSyncHandle = rp.mountQuestions(sentBeforeSyncEl, {
+        id: 'sent-before-sync-card',
+        questions: [
+          {
+            id: 'a1',
+            question: 'Gate A?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-sbs-1`,
+          },
+          {
+            id: 'a2',
+            question: 'Gate B?',
+            options: ['Yes', 'No'],
+            needId: `decision:${owner.id}:q-sbs-2`,
+          },
+        ],
+      });
+      for (const skipBtn of [...sentBeforeSyncEl.querySelectorAll<HTMLButtonElement>('button')].filter(
+        (b) => b.textContent?.includes('Skip'),
+      )) {
+        skipBtn.click();
+      }
+      sentBeforeSyncHandle.setNote('Already delivered note');
+      fakeParent.postMessage.mockClear();
+      sentBeforeSyncEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const sbsReply1 = fakeParent.postMessage.mock.calls
+        .map((call) => call[0] as { type?: string; nonce?: string })
+        .find((m) => m?.type === 'river-pilot.reply');
+      // 1. `sent` ack arrives BEFORE any `decisions.sync`:
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.ack', status: 'sent', nonce: sbsReply1!.nonce },
+        }),
+      );
+      expect(sentBeforeSyncHandle.getValues().status).toBe('answered');
+      // 2. First skipped `decisions.sync` arrives AFTER `sent` ack:
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-sbs-1`,
+                title: 'Gate A?',
+                question: 'Gate A?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'skipped',
+                answer: { selected: [], text: '', skipped: true },
+              },
+              {
+                needId: `decision:${owner.id}:q-sbs-2`,
+                title: 'Gate B?',
+                question: 'Gate B?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'skipped',
+                answer: { selected: [], text: '', skipped: true },
+              },
+            ],
+          },
+        }),
+      );
+      // 3. `a2` is later refused (`open` sync): card reopens AND preserves `noteDelivered: true`!
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: {
+            type: 'river-pilot.decisions.sync',
+            decisions: [
+              {
+                needId: `decision:${owner.id}:q-sbs-1`,
+                title: 'Gate A?',
+                question: 'Gate A?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'skipped',
+                answer: { selected: [], text: '', skipped: true },
+              },
+              {
+                needId: `decision:${owner.id}:q-sbs-2`,
+                title: 'Gate B?',
+                question: 'Gate B?',
+                options: ['Yes', 'No'],
+                referencesBrief: true,
+                state: 'open',
+              },
+            ],
+          },
+        }),
+      );
+      expect(sentBeforeSyncHandle.getValues().status).toBe('open');
+      fakeParent.postMessage.mockClear();
+      sentBeforeSyncEl.querySelector<HTMLButtonElement>('.rp-btn-primary')!.click();
+      const sbsReply2 = fakeParent.postMessage.mock.calls
+        .map(
+          (call) =>
+            call[0] as {
+              type?: string;
+              data?: { completedQuestionIds?: string[]; noteDelivered?: boolean };
+            },
+        )
+        .find((m) => m?.type === 'river-pilot.reply');
+      expect(sbsReply2?.data?.completedQuestionIds).toEqual(['a1']);
+      expect(sbsReply2?.data?.noteDelivered).toBe(true);
+
+      // An unrelated resolved Yes/No decision on the same thread must NOT mark a
+      // freshly opened brief card Answered when question texts differ.
+      const unrelatedEl = document.createElement('div');
+      mountRoot.append(unrelatedEl);
+      const unrelatedHandle = rp.mountQuestions(unrelatedEl, {
+        id: 'unrelated-yn-card',
+        questions: [{ id: 'q1', question: 'Proceed with deploy?', options: ['Yes', 'No'] }],
+      });
+      const unrelatedResolvedEntries = buildDecisionSyncEntries(BRIEF_UUID, owner.id, [
+        makeDecisionNeed({
+          id: `decision:${owner.id}:q-old-bucket`,
+          questionId: 'q-old-bucket',
+          title: 'Delete the old bucket?',
+          context: 'Unrelated cleanup decision',
+          resolved: true,
+          resolvedAt: '2026-12-08T21:00:00Z',
+          resolution: 'answered',
+          question: undefined,
+          declaration: {
+            kind: 'decision',
+            title: 'Delete the old bucket?',
+            question: 'Delete the old bucket?',
+            options: ['Yes', 'No'],
+          },
+          answer: { selected: ['Yes'], text: '' },
+        }),
+      ]);
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.decisions.sync', decisions: unrelatedResolvedEntries },
+        }),
+      );
+      expect(unrelatedHandle.getValues().status).toBe('open');
+      expect(unrelatedEl.querySelector('.rp-question-answered')).toBeNull();
+
+      // Dismissed / skipped on Decision Card hydrates an unopened brief as Skipped.
+      const ignoredEl = document.createElement('div');
+      mountRoot.append(ignoredEl);
+      const ignoredHandle = rp.mountQuestions(ignoredEl, {
+        id: 'ignored-brief-card',
+        questions: [{ id: 'q1', question: 'Freeze schema?', options: ['Yes', 'No'] }],
+      });
+      const dismissedEntries = buildDecisionSyncEntries(BRIEF_UUID, owner.id, [
+        makeDecisionNeed({
+          id: `decision:${owner.id}:q-dismissed`,
+          questionId: 'q-dismissed',
+          title: '[DB][decision][P2] Freeze schema?',
+          context: `See brief:${BRIEF_UUID.slice(0, 8)} for schema freeze details`,
+          dismissed: true,
+          question: {
+            ...openNeed.question!,
+            id: 'q-dismissed',
+            request: {
+              id: 'q-dismissed',
+              question: true,
+              blocking: false,
+              questions: [{ id: 'qf-d', question: '[DB][decision][P2] Freeze schema?', options: ['Yes', 'No'] }],
+            },
+          },
+        }),
+      ]);
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeParent as unknown as MessageEventSource,
+          data: { type: 'river-pilot.decisions.sync', decisions: dismissedEntries },
+        }),
+      );
+      expect(ignoredHandle.getValues().status).toBe('skipped');
+      expect(ignoredEl.querySelector('.rp-question-answered')?.textContent).toContain('Skipped');
+    } finally {
+      mountRoot.remove();
+      localStorage.removeItem('rp-questions');
+      delete (window as unknown as Record<string, unknown>).RiverPilotBrief;
+      if (origParent) Object.defineProperty(window, 'parent', origParent);
+      else delete (window as unknown as Record<string, unknown>).parent;
+    }
+  });
+
+  it('Direction 2: Send and Ignore in a brief close linked open Decision Cards via native IPC without duplicate outbox messages, while unlinked and mixed cards still route brief-only questions to outbox', async () => {
+    const answerSpy = vi.fn(async () => 'ans-id-1');
+    const actSpy = vi.fn(async () => undefined);
+    const openNeed = makeDecisionNeed();
+    const legacyNeed = makeDecisionNeed({
+      id: `decision:${owner.id}:legacy-1`,
+      questionId: undefined,
+      question: undefined,
+      legacy: true,
+      title: 'Legacy decision to ignore',
+      context: `Legacy card referencing brief:${BRIEF_UUID.slice(0, 8)}`,
+    });
+
+    vi.mocked(workflow).mockImplementation((_tid, op) => {
+      if (op === 'resolved_decisions') return Promise.resolve([]);
+      return new Promise(() => {});
+    });
+
+    await act(async () => {
+      root.render(
+        <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+          <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+            <RichHtmlBrief
+              briefId={BRIEF_UUID}
+              html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+              title="Rollout Decision"
+              pageReplies={true}
+              replyTarget={{ threadId: owner.id, locked: false }}
+              needsHuman={[openNeed, legacyNeed]}
+            />
+          </DaemonCapabilities.Provider>
+        </Actions.Provider>,
+      );
+    });
+
+    const iframe = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+    const session = openedSessions[openedSessions.length - 1].session;
+    const acks: unknown[] = [];
+    vi.spyOn(iframe.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => {
+      acks.push(msg);
+    });
+    iframe.focus();
+
+    // 2a. Send on a linked decision card requires trusted host UI confirmation showing
+    // the exact decision title, mapped option, and note text — calling neither `actions.answer`
+    // nor `submitOutbox` until the user clicks Confirm; once confirmed, calls `actions.answer`,
+    // skips duplicate `submitOutbox`, and acks `sent` immediately.
+    submitOutbox.mockClear();
+    const t0 = Date.now();
+    await act(async () => {
+      deliverPagePreview({ kind: 'interact', session, at: t0 });
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: iframe.contentWindow,
+          origin: 'null',
+          data: {
+            type: 'river-pilot.reply',
+            action: 'send',
+            nonce: 'rpb:linked-send:1',
+            text: 'Option A: Canary rollout\nAdditional note: Start at 5%',
+            data: {
+              action: 'send',
+              cardId: 'rollout-decision',
+              briefQuestionCount: 1,
+              answers: [
+                {
+                  id: 'mode',
+                  question: 'Which rollout mode should we use?',
+                  options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+                  selected: ['Option A: Canary rollout'],
+                },
+              ],
+              note: 'Start at 5%',
+            },
+          },
+        }),
+      );
+    });
+    expect(answerSpy).not.toHaveBeenCalled();
+    expect(submitOutbox).not.toHaveBeenCalled();
+    const confirmBar = container.querySelector('.html-preview-decision-confirm');
+    expect(confirmBar?.textContent).toContain('Which rollout mode should we use?');
+    expect(confirmBar?.textContent).toContain('A (Recommended — lowest risk): Canary rollout');
+    expect(confirmBar?.textContent).toContain('Start at 5%');
+    await act(async () => {
+      confirmBar!.querySelector<HTMLButtonElement>('button.primary')!.click();
+    });
+    expect(answerSpy).toHaveBeenCalledTimes(1);
+    expect(answerSpy).toHaveBeenCalledWith(owner.id, 'q-item-1', {
+      'q-field-1': {
+        selected: ['A (Recommended — lowest risk): Canary rollout'],
+        text: 'Start at 5%',
+      },
+    });
+    expect(submitOutbox).not.toHaveBeenCalled();
+    expect(acks).toContainEqual(
+      expect.objectContaining({
+        type: 'river-pilot.ack',
+        status: 'sent',
+        nonce: 'rpb:linked-send:1',
+      }),
+    );
+
+    // 2b. Ignore on a linked decision card also requires trusted confirmation, then calls
+    // `actions.answer` with `skipped: true` (and `dismiss_need` for a legacy card) without
+    // calling `submitOutbox`.
+    answerSpy.mockClear();
+    actSpy.mockClear();
+    submitOutbox.mockClear();
+    acks.length = 0;
+    await act(async () => {
+      deliverPagePreview({ kind: 'interact', session, at: Date.now() });
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: iframe.contentWindow,
+          origin: 'null',
+          data: {
+            type: 'river-pilot.reply',
+            action: 'ignore',
+            nonce: 'rpb:linked-ignore:1',
+            text: 'Ignored: Which rollout mode should we use?',
+            data: {
+              action: 'ignore',
+              skipped: true,
+              cardId: 'rollout-decision',
+              briefQuestionCount: 1,
+              questions: ['Which rollout mode should we use?'],
+              items: [
+                {
+                  id: 'mode',
+                  question: 'Which rollout mode should we use?',
+                  options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+                },
+              ],
+            },
+          },
+        }),
+      );
+    });
+    expect(answerSpy).not.toHaveBeenCalled();
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('.html-preview-decision-confirm button.primary')!
+        .click();
+    });
+    expect(answerSpy).toHaveBeenCalledTimes(1);
+    expect(answerSpy).toHaveBeenCalledWith(owner.id, 'q-item-1', {
+      'q-field-1': { selected: [], text: '', skipped: true },
+    });
+    expect(submitOutbox).not.toHaveBeenCalled();
+    expect(acks).toContainEqual(
+      expect.objectContaining({
+        type: 'river-pilot.ack',
+        status: 'sent',
+        nonce: 'rpb:linked-ignore:1',
+      }),
+    );
+
+    // Legacy decision card Ignore uses `dismiss_need` after confirmation.
+    await act(async () => {
+      deliverPagePreview({ kind: 'interact', session, at: Date.now() });
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: iframe.contentWindow,
+          origin: 'null',
+          data: {
+            type: 'river-pilot.reply',
+            action: 'ignore',
+            nonce: 'rpb:legacy-ignore:1',
+            text: 'Ignored: Legacy decision to ignore',
+            data: {
+              action: 'ignore',
+              skipped: true,
+              cardId: 'legacy-card',
+              questions: ['Legacy decision to ignore'],
+            },
+          },
+        }),
+      );
+    });
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('.html-preview-decision-confirm button.primary')!
+        .click();
+    });
+    expect(actSpy).toHaveBeenCalledWith({
+      action: 'dismiss_need',
+      id: owner.id,
+      need: legacyNeed.id,
+      version: legacyNeed.version,
+    });
+    expect(submitOutbox).not.toHaveBeenCalled();
+
+    // 2c. Mixed multi-question brief card (1 linked open decision + 1 unlinked brief-only question):
+    // confirms BOTH the linked decision answer and the brief reply, resolves the matched decision
+    // via `actions.answer` FIRST, then sends ONLY the unlinked brief-only question via `submitOutbox`.
+    // If `submitOutbox` fails, retrying from INSIDE THE BRIEF (same nonce, even when `openNeed`
+    // is no longer open) sends ONLY the unlinked brief-only question and NEVER duplicates `mode`!
+    answerSpy.mockClear();
+    submitOutbox.mockClear();
+    submitOutbox.mockRejectedValueOnce(new Error('transient outbox error'));
+    acks.length = 0;
+    const mixedPayload = {
+      type: 'river-pilot.reply',
+      action: 'send',
+      nonce: 'rpb:mixed:1',
+      text: 'Which rollout mode should we use?: Option B: Full cutover now\nBrief-only follow-up?: Add chart',
+      data: {
+        action: 'send',
+        cardId: 'mixed-card',
+        briefQuestionCount: 2,
+        answers: [
+          {
+            id: 'mode',
+            question: 'Which rollout mode should we use?',
+            options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+            selected: ['Option B: Full cutover now'],
+          },
+          {
+            id: 'extra',
+            question: 'Brief-only follow-up?',
+            selected: [],
+            text: 'Add chart',
+          },
+        ],
+      },
+    };
+    await act(async () => {
+      deliverPagePreview({ kind: 'interact', session, at: Date.now() });
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: iframe.contentWindow,
+          origin: 'null',
+          data: mixedPayload,
+        }),
+      );
+    });
+    const mixedConfirm = container.querySelector('.html-preview-decision-confirm');
+    expect(mixedConfirm?.textContent).toContain('B: Full cutover now');
+    expect(mixedConfirm?.textContent).toContain('Add chart');
+    await act(async () => {
+      mixedConfirm!.querySelector<HTMLButtonElement>('button.primary')!.click();
+    });
+    expect(answerSpy).toHaveBeenCalledTimes(1);
+    expect(answerSpy).toHaveBeenCalledWith(owner.id, 'q-item-1', {
+      'q-field-1': { selected: ['B: Full cutover now'], text: '' },
+    });
+    expect(submitOutbox).toHaveBeenCalledTimes(1);
+    const mixedSubmission = submitOutbox.mock.calls[0]?.[0] as unknown as {
+      prompt: string;
+      page?: { text: string; data?: { answers?: Array<{ id: string }> } };
+    };
+    expect(mixedSubmission.prompt).toContain('Add chart');
+    expect(mixedSubmission.prompt).not.toContain('Full cutover now');
+    expect(mixedSubmission.page?.data?.answers?.map((a) => a.id)).toEqual(['extra']);
+
+    // Retry from INSIDE THE BRIEF after `openNeed` has already closed (and after an in-memory
+    // cache reset simulating reload): only `extra` goes to `submitOutbox`, never `mode`!
+    resetNonceAckCacheForTest();
+    submitOutbox.mockClear();
+    submitOutbox.mockResolvedValueOnce(undefined);
+    await act(async () => {
+      root.render(
+        <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+          <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+            <RichHtmlBrief
+              briefId={BRIEF_UUID}
+              html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+              title="Rollout Decision"
+              pageReplies={true}
+              replyTarget={{ threadId: owner.id, locked: false }}
+              needsHuman={[]}
+            />
+          </DaemonCapabilities.Provider>
+        </Actions.Provider>,
+      );
+    });
+    const retryFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+    const retrySession = openedSessions[openedSessions.length - 1].session;
+    retryFrame.focus();
+    await act(async () => {
+      deliverPagePreview({ kind: 'interact', session: retrySession, at: Date.now() });
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: retryFrame.contentWindow,
+          origin: 'null',
+          data: mixedPayload,
+        }),
+      );
+    });
+    expect(answerSpy).toHaveBeenCalledTimes(1);
+    expect(submitOutbox).toHaveBeenCalledTimes(1);
+    const retriedSubmission = submitOutbox.mock.calls[0]?.[0] as unknown as {
+      prompt: string;
+      page?: { text: string; data?: { answers?: Array<{ id: string }> } };
+    };
+    expect(retriedSubmission.prompt).toContain('Add chart');
+    expect(retriedSubmission.prompt).not.toContain('Full cutover now');
+    expect(retriedSubmission.page?.data?.answers?.map((a) => a.id)).toEqual(['extra']);
+
+    // Even with an existing reply-only `Always` grant now saved for this brief, another linked
+    // decision submission STILL requires trusted host confirmation (cannot silently forge answers).
+    await act(async () => {
+      root.render(
+        <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+          <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+            <RichHtmlBrief
+              briefId={BRIEF_UUID}
+              html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+              title="Rollout Decision"
+              pageReplies={true}
+              replyTarget={{ threadId: owner.id, locked: false }}
+              needsHuman={[openNeed]}
+            />
+          </DaemonCapabilities.Provider>
+        </Actions.Provider>,
+      );
+    });
+    const grantedFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+    const grantedSession = openedSessions[openedSessions.length - 1].session;
+    grantedFrame.focus();
+    answerSpy.mockClear();
+    await act(async () => {
+      deliverPagePreview({ kind: 'interact', session: grantedSession, at: Date.now() });
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: grantedFrame.contentWindow,
+          origin: 'null',
+          data: {
+            type: 'river-pilot.reply',
+            action: 'send',
+            nonce: 'rpb:granted-still-confirms:1',
+            text: 'Option B: Full cutover now',
+            data: {
+              action: 'send',
+              cardId: 'rollout-decision',
+              briefQuestionCount: 1,
+              answers: [
+                {
+                  id: 'mode',
+                  question: 'Which rollout mode should we use?',
+                  options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+                  selected: ['Option B: Full cutover now'],
+                },
+              ],
+            },
+          },
+        }),
+      );
+    });
+    expect(answerSpy).not.toHaveBeenCalled();
+    expect(container.querySelector('.html-preview-decision-confirm')).not.toBeNull();
+    // Cancel dismisses without calling `actions.answer`.
+    await act(async () => {
+      container
+        .querySelectorAll<HTMLButtonElement>('.html-preview-decision-confirm button')[1]!
+        .click();
+    });
+    expect(answerSpy).not.toHaveBeenCalled();
+
+    // 2d. Rate-limiting applies to linked sends too (5 replies/min already used by 2a..2c+retry),
+    // and once the window clears, an unlinked brief-only `<section data-rp-questions>`
+    // continues using `submitOutbox` unchanged.
+    await act(async () => {
+      root.render(
+        <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+          <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+            <RichHtmlBrief
+              briefId={BRIEF_UUID}
+              html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+              title="Rollout Decision"
+              pageReplies={true}
+              replyTarget={{ threadId: owner.id, locked: false }}
+              needsHuman={[]}
+            />
+          </DaemonCapabilities.Provider>
+        </Actions.Provider>,
+      );
+    });
+    const unlinkedFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+    const unlinkedSession = openedSessions[openedSessions.length - 1].session;
+    const unlinkedAcks: unknown[] = [];
+    vi.spyOn(unlinkedFrame.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => {
+      unlinkedAcks.push(msg);
+    });
+    unlinkedFrame.focus();
+    answerSpy.mockClear();
+    submitOutbox.mockClear();
+    // 6th send inside the same 60s window is rate-limited.
+    await act(async () => {
+      deliverPagePreview({ kind: 'interact', session: unlinkedSession, at: Date.now() });
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: unlinkedFrame.contentWindow,
+          origin: 'null',
+          data: {
+            type: 'river-pilot.reply',
+            action: 'send',
+            nonce: 'rpb:rate-limited:1',
+            text: 'Keep table layout',
+            data: {
+              action: 'send',
+              cardId: 'brief-only-card',
+              briefQuestionCount: 1,
+              answers: [
+                {
+                  id: 'layout',
+                  question: 'Preferred chart layout?',
+                  options: ['Keep table layout', 'Stacked bars'],
+                  selected: ['Keep table layout'],
+                },
+              ],
+            },
+          },
+        }),
+      );
+    });
+    expect(submitOutbox).not.toHaveBeenCalled();
+    expect(unlinkedAcks).toContainEqual(
+      expect.objectContaining({
+        type: 'river-pilot.ack',
+        status: 'limited',
+        nonce: 'rpb:rate-limited:1',
+      }),
+    );
+
+    const afterWindow = Date.now() + 65_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(afterWindow);
+    try {
+      await act(async () => {
+        deliverPagePreview({ kind: 'interact', session: unlinkedSession, at: afterWindow });
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            source: unlinkedFrame.contentWindow,
+            origin: 'null',
+            data: {
+              type: 'river-pilot.reply',
+              action: 'send',
+              nonce: 'rpb:unlinked:1',
+              text: 'Keep table layout',
+              data: {
+                action: 'send',
+                cardId: 'brief-only-card',
+                briefQuestionCount: 1,
+                answers: [
+                  {
+                    id: 'layout',
+                    question: 'Preferred chart layout?',
+                    options: ['Keep table layout', 'Stacked bars'],
+                    selected: ['Keep table layout'],
+                  },
+                ],
+              },
+            },
+          }),
+        );
+      });
+    } finally {
+      nowSpy.mockRestore();
+    }
+    expect(answerSpy).not.toHaveBeenCalled();
+    expect(submitOutbox).toHaveBeenCalledTimes(1);
+
+    // 2e. Mixed card resend after linked-answer refusal (`completedQuestionIds: ['extra']`):
+    // skips already-delivered brief-only `extra` and resolves ONLY the linked decision via `actions.answer`
+    // without calling `submitOutbox` a second time.
+    await act(async () => {
+      root.render(
+        <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+          <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+            <RichHtmlBrief
+              briefId={BRIEF_UUID}
+              html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+              title="Rollout Decision"
+              pageReplies={true}
+              replyTarget={{ threadId: owner.id, locked: false }}
+              needsHuman={[openNeed]}
+            />
+          </DaemonCapabilities.Provider>
+        </Actions.Provider>,
+      );
+    });
+    const mixedRetryFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+    const mixedRetrySession = openedSessions[openedSessions.length - 1].session;
+    mixedRetryFrame.focus();
+    submitOutbox.mockClear();
+    answerSpy.mockClear();
+    const afterWindow2 = afterWindow + 1_000;
+    const nowSpy2 = vi.spyOn(Date, 'now').mockReturnValue(afterWindow2);
+    try {
+      await act(async () => {
+        deliverPagePreview({ kind: 'interact', session: mixedRetrySession, at: afterWindow2 });
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            source: mixedRetryFrame.contentWindow,
+            origin: 'null',
+            data: {
+              ...mixedPayload,
+              nonce: 'rpb:mixed-refused-retry:1',
+              data: {
+                ...mixedPayload.data,
+                completedQuestionIds: ['extra'],
+              },
+            },
+          }),
+        );
+      });
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>('.html-preview-decision-confirm button.primary')!
+          .click();
+      });
+    } finally {
+      nowSpy2.mockRestore();
+    }
+    expect(answerSpy).toHaveBeenCalledTimes(1);
+    expect(submitOutbox).not.toHaveBeenCalled();
+
+    // 2f. Progress invalidation on refusal: when a mixed submission's native answer reached
+    // local outbox (`mode` recorded in `completedLinkedQuestions`), the chat reply failed,
+    // AND the owning host later refused `mode` (so `openNeed` remains open & unheld in
+    // `needsHuman`), retrying the same nonce invalidates `mode`'s stale progress so BOTH
+    // `mode` (via `actions.answer` after confirmation) AND `extra` (via `submitOutbox`) retry!
+    const afterWindow3 = afterWindow2 + 65_000;
+    const nowSpy3 = vi.spyOn(Date, 'now').mockReturnValue(afterWindow3);
+    try {
+      let rejectDeferredOutbox!: (err: Error) => void;
+      submitOutbox.mockClear();
+      answerSpy.mockClear();
+      submitOutbox.mockImplementationOnce(
+        () =>
+          new Promise<undefined>((_resolve, reject) => {
+            rejectDeferredOutbox = reject;
+          }),
+      );
+      const refusalRetryPayload = {
+        ...mixedPayload,
+        nonce: 'rpb:refused-progress-invalidation:1',
+      };
+      await act(async () => {
+        deliverPagePreview({ kind: 'interact', session: mixedRetrySession, at: afterWindow3 });
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            source: mixedRetryFrame.contentWindow,
+            origin: 'null',
+            data: refusalRetryPayload,
+          }),
+        );
+      });
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>('.html-preview-decision-confirm button.primary')!
+          .click();
+      });
+      expect(answerSpy).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        rejectDeferredOutbox(new Error('chat outbox failed'));
+      });
+      // `openNeed` is still open & unheld (owning host refused the native answer).
+      // Same-nonce retry MUST invalidate `mode` progress and ask confirmation for `mode` again!
+      answerSpy.mockClear();
+      submitOutbox.mockClear();
+      submitOutbox.mockResolvedValueOnce(undefined);
+      await act(async () => {
+        deliverPagePreview({ kind: 'interact', session: mixedRetrySession, at: afterWindow3 });
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            source: mixedRetryFrame.contentWindow,
+            origin: 'null',
+            data: refusalRetryPayload,
+          }),
+        );
+      });
+      const retryConfirm = container.querySelector('.html-preview-decision-confirm');
+      expect(retryConfirm).not.toBeNull();
+      await act(async () => {
+        retryConfirm!.querySelector<HTMLButtonElement>('button.primary')!.click();
+      });
+      expect(answerSpy).toHaveBeenCalledTimes(1);
+      expect(submitOutbox).toHaveBeenCalledTimes(1);
+
+      // 2g. Host Retry button + reload recovery:
+      // (i) When `actions.answer` wrote to local outbox, `submitOutbox` failed, AND `openNeed`
+      //     was refused (still open & unheld), clicking the host Retry button MUST re-run BOTH
+      //     `actions.answer` and `submitOutbox`.
+      answerSpy.mockClear();
+      submitOutbox.mockClear();
+      submitOutbox.mockRejectedValueOnce(new Error('transient chat save failure'));
+      const hostRetryPayload = {
+        ...mixedPayload,
+        nonce: 'rpb:host-retry-refused:1',
+      };
+      await act(async () => {
+        deliverPagePreview({ kind: 'interact', session: mixedRetrySession, at: afterWindow3 });
+        window.dispatchEvent(
+          new MessageEvent('message', {
+            source: mixedRetryFrame.contentWindow,
+            origin: 'null',
+            data: hostRetryPayload,
+          }),
+        );
+      });
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>('.html-preview-decision-confirm button.primary')!
+          .click();
+      });
+      expect(answerSpy).toHaveBeenCalledTimes(1);
+      expect(submitOutbox).toHaveBeenCalledTimes(1);
+      // Click the host Retry button while `openNeed` is still open & unheld (refused):
+      answerSpy.mockClear();
+      submitOutbox.mockClear();
+      submitOutbox.mockResolvedValueOnce(undefined);
+      await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>('.html-preview-notice[role="alert"] button.link')!
+          .click();
+      });
+      expect(answerSpy).toHaveBeenCalledTimes(1);
+      expect(submitOutbox).toHaveBeenCalledTimes(1);
+
+      // (ii) Reload recovery when chat half succeeded in outbox (`state: 'waiting'`) while the
+      //      linked decision is still open/refused: reopening the brief MUST replay `failed`
+      //      (never `sent`) so the card stays open, and retrying the same nonce only re-runs
+      //      `actions.answer` without resending `submitOutbox`!
+      const rawLedger = JSON.parse(
+        localStorage.getItem('river-pilot-brief-ack-ledger') ?? '{}',
+      ) as {
+        acks?: Record<string, unknown[]>;
+        pending?: Record<string, unknown[]>;
+        linked?: Record<string, unknown[]>;
+      };
+      const reloadNonce = 'rpb:reload-mixed-partial:1';
+      const reloadReqId = 'req-reload-mixed-1';
+      const docKey = Object.keys(rawLedger.acks ?? {})[0]!;
+      rawLedger.pending = {
+        ...(rawLedger.pending ?? {}),
+        [docKey]: [
+          {
+            nonce: reloadNonce,
+            requestId: reloadReqId,
+            linkedNeeds: [{ needId: openNeed.id, questionItemId: 'q-item-1' }],
+          },
+        ],
+      };
+      localStorage.setItem('river-pilot-brief-ack-ledger', JSON.stringify(rawLedger));
+      resetNonceAckCacheForTest();
+      outboxSnapshotMock.mockReturnValue([
+        {
+          item: {
+            id: reloadReqId,
+            threadId: owner.id,
+            prompt: 'From Rollout Decision: Add chart',
+            skills: [],
+            attachments: [],
+            delivery: 'steer',
+          },
+          state: 'waiting',
+        } as unknown as ReturnType<typeof outboxSnapshotMock>[number],
+      ]);
+      try {
+        await act(async () => {
+          root.render(
+            <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+              <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+                <RichHtmlBrief
+                  briefId={BRIEF_UUID}
+                  html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+                  title="Rollout Decision"
+                  pageReplies={true}
+                  replyTarget={{ threadId: owner.id, locked: false }}
+                  needsHuman={[openNeed]}
+                />
+              </DaemonCapabilities.Provider>
+            </Actions.Provider>,
+          );
+        });
+        const reloadedFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+        const reloadedSession = openedSessions[openedSessions.length - 1].session;
+        const reloadAcks: unknown[] = [];
+        vi.spyOn(reloadedFrame.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => {
+          reloadAcks.push(msg);
+        });
+        await act(async () => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: reloadedFrame.contentWindow,
+              origin: 'null',
+              data: { type: 'river-pilot.ack.sync.request' },
+            }),
+          );
+        });
+        expect(reloadAcks).toContainEqual(
+          expect.objectContaining({
+            type: 'river-pilot.ack',
+            status: 'failed',
+            nonce: reloadNonce,
+          }),
+        );
+        expect(reloadAcks).not.toContainEqual(
+          expect.objectContaining({
+            type: 'river-pilot.ack',
+            status: 'sent',
+            nonce: reloadNonce,
+          }),
+        );
+        // Retrying the same nonce after reopen re-runs ONLY `actions.answer` (no duplicate chat!).
+        reloadedFrame.focus();
+        answerSpy.mockClear();
+        submitOutbox.mockClear();
+        await act(async () => {
+          deliverPagePreview({ kind: 'interact', session: reloadedSession, at: afterWindow3 });
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: reloadedFrame.contentWindow,
+              origin: 'null',
+              data: {
+                ...mixedPayload,
+                nonce: reloadNonce,
+              },
+            }),
+          );
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('.html-preview-decision-confirm button.primary')!
+            .click();
+        });
+        expect(answerSpy).toHaveBeenCalledTimes(1);
+        expect(submitOutbox).not.toHaveBeenCalled();
+
+        // (iii) Crash recovery of a completed `sent` ack whose linked decision was later refused:
+        // `replayAndSync` revalidates `ack.linkedNeeds` and downgrades `'sent'` -> `'failed'`
+        // so a reopened brief never displays a refused decision as Answered!
+        const completedLedger = JSON.parse(
+          localStorage.getItem('river-pilot-brief-ack-ledger') ?? '{}',
+        ) as {
+          acks?: Record<string, unknown[]>;
+          pending?: Record<string, unknown[]>;
+          linked?: Record<string, unknown[]>;
+        };
+        const crashNonce = 'rpb:crash-after-sent-ack:1';
+        completedLedger.acks = {
+          ...(completedLedger.acks ?? {}),
+          [docKey]: [
+            {
+              status: 'sent',
+              nonce: crashNonce,
+              linkedNeeds: [{ needId: openNeed.id, questionItemId: 'q-item-1' }],
+              chatDelivered: true,
+            },
+          ],
+        };
+        localStorage.setItem('river-pilot-brief-ack-ledger', JSON.stringify(completedLedger));
+        resetNonceAckCacheForTest();
+        // Simulate outbox already pruned after chat delivery: `chatDelivered: true` on the
+        // downgraded ack MUST still prevent duplicating `submitOutbox` on retry!
+        outboxSnapshotMock.mockReturnValue([]);
+        const crashAcks: unknown[] = [];
+        vi.spyOn(reloadedFrame.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => {
+          crashAcks.push(msg);
+        });
+        await act(async () => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: reloadedFrame.contentWindow,
+              origin: 'null',
+              data: { type: 'river-pilot.ack.sync.request' },
+            }),
+          );
+        });
+        expect(crashAcks).toContainEqual(
+          expect.objectContaining({
+            type: 'river-pilot.ack',
+            status: 'failed',
+            nonce: crashNonce,
+          }),
+        );
+        expect(crashAcks).not.toContainEqual(
+          expect.objectContaining({
+            type: 'river-pilot.ack',
+            status: 'sent',
+            nonce: crashNonce,
+          }),
+        );
+        // Retrying after crash-downgrade with empty outbox ONLY re-runs `actions.answer` (no duplicate chat!).
+        const afterWindow4 = afterWindow3 + 65_000;
+        nowSpy3.mockReturnValue(afterWindow4);
+        reloadedFrame.focus();
+        answerSpy.mockClear();
+        submitOutbox.mockClear();
+        await act(async () => {
+          deliverPagePreview({ kind: 'interact', session: reloadedSession, at: afterWindow4 });
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: reloadedFrame.contentWindow,
+              origin: 'null',
+              data: { ...mixedPayload, nonce: crashNonce },
+            }),
+          );
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('.html-preview-decision-confirm button.primary')!
+            .click();
+        });
+        expect(answerSpy).toHaveBeenCalledTimes(1);
+        expect(submitOutbox).not.toHaveBeenCalled();
+
+        // (iv) Replaying the original mixed submission AFTER its native decision closed
+        // must still hit the original-message `payloadKey` in `completedNonceAcks` and NOT
+        // send a duplicate chat submission!
+        await act(async () => {
+          root.render(
+            <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+              <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+                <RichHtmlBrief
+                  briefId={BRIEF_UUID}
+                  html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+                  title="Rollout Decision"
+                  pageReplies={true}
+                  replyTarget={{ threadId: owner.id, locked: false }}
+                  needsHuman={[]}
+                />
+              </DaemonCapabilities.Provider>
+            </Actions.Provider>,
+          );
+        });
+        const replayClosedFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+        const replayClosedSession = openedSessions[openedSessions.length - 1].session;
+        replayClosedFrame.focus();
+        answerSpy.mockClear();
+        submitOutbox.mockClear();
+        await act(async () => {
+          deliverPagePreview({ kind: 'interact', session: replayClosedSession, at: afterWindow4 });
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: replayClosedFrame.contentWindow,
+              origin: 'null',
+              data: { ...mixedPayload, nonce: crashNonce },
+            }),
+          );
+        });
+        expect(answerSpy).not.toHaveBeenCalled();
+        expect(submitOutbox).not.toHaveBeenCalled();
+
+        // (v) Stale confirmation conflict: user submits Option A from the brief, leaves the
+        // confirmation stripe pending, then answers Option B through Needs you (closing/resolving
+        // `openNeed` with B). Clicking Confirm on the stale stripe must dismiss (NOT ack `sent`
+        // for A and NOT call `actions.answer`)!
+        await act(async () => {
+          root.render(
+            <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+              <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+                <RichHtmlBrief
+                  briefId={BRIEF_UUID}
+                  html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+                  title="Rollout Decision"
+                  pageReplies={true}
+                  replyTarget={{ threadId: owner.id, locked: false }}
+                  needsHuman={[openNeed]}
+                />
+              </DaemonCapabilities.Provider>
+            </Actions.Provider>,
+          );
+        });
+        const staleFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+        const staleSession = openedSessions[openedSessions.length - 1].session;
+        const staleAcks: unknown[] = [];
+        vi.spyOn(staleFrame.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => {
+          staleAcks.push(msg);
+        });
+        staleFrame.focus();
+        answerSpy.mockClear();
+        await act(async () => {
+          deliverPagePreview({ kind: 'interact', session: staleSession, at: afterWindow4 });
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: staleFrame.contentWindow,
+              origin: 'null',
+              data: {
+                type: 'river-pilot.reply',
+                action: 'send',
+                nonce: 'rpb:stale-confirm:1',
+                text: 'Option A: Canary rollout',
+                data: {
+                  action: 'send',
+                  cardId: 'rollout-decision',
+                  briefQuestionCount: 1,
+                  answers: [
+                    {
+                      id: 'mode',
+                      question: 'Which rollout mode should we use?',
+                      options: ['Option A: Canary rollout', 'Option B: Full cutover now'],
+                      selected: ['Option A: Canary rollout'],
+                    },
+                  ],
+                },
+              },
+            }),
+          );
+        });
+        expect(container.querySelector('.html-preview-decision-confirm')).not.toBeNull();
+        // Before user clicks Confirm, Needs you resolves `openNeed` with Option B instead!
+        await act(async () => {
+          root.render(
+            <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+              <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+                <RichHtmlBrief
+                  briefId={BRIEF_UUID}
+                  html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+                  title="Rollout Decision"
+                  pageReplies={true}
+                  replyTarget={{ threadId: owner.id, locked: false }}
+                  needsHuman={[
+                    {
+                      ...openNeed,
+                      resolved: true,
+                      resolution: 'answered',
+                      question: undefined,
+                      answer: { selected: ['B: Full cutover now'], text: '' },
+                    },
+                  ]}
+                />
+              </DaemonCapabilities.Provider>
+            </Actions.Provider>,
+          );
+        });
+        // Clicking Confirm on the stale A stripe must dismiss (NOT ack `sent` for A).
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('.html-preview-decision-confirm button.primary')!
+            .click();
+        });
+        expect(answerSpy).not.toHaveBeenCalled();
+        expect(staleAcks).toContainEqual(
+          expect.objectContaining({
+            type: 'river-pilot.ack',
+            status: 'dismissed',
+            nonce: 'rpb:stale-confirm:1',
+          }),
+        );
+        expect(staleAcks).not.toContainEqual(
+          expect.objectContaining({
+            type: 'river-pilot.ack',
+            status: 'sent',
+            nonce: 'rpb:stale-confirm:1',
+          }),
+        );
+
+        // (vi) Partial retry with modified `completedQuestionIds` and shortened summary `text`:
+        // `stableReplyPayloadKey` keeps the same ledger identity so `chatDelivered: true`
+        // recorded on a failed mixed attempt prevents duplicating `submitOutbox` on retry!
+        const partialRetryNonce = 'rpb:partial-stable-key:1';
+        await act(async () => {
+          root.render(
+            <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+              <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+                <RichHtmlBrief
+                  briefId={BRIEF_UUID}
+                  html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+                  title="Rollout Decision"
+                  pageReplies={true}
+                  replyTarget={{ threadId: owner.id, locked: false }}
+                  needsHuman={[openNeed]}
+                />
+              </DaemonCapabilities.Provider>
+            </Actions.Provider>,
+          );
+        });
+        const stableFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+        const stableSession = openedSessions[openedSessions.length - 1].session;
+        stableFrame.focus();
+        // Record a prior failed attempt where chat succeeded (`chatDelivered: true`) under the
+        // original mixed payload, then retry with added `completedQuestionIds` and shortened text:
+        const afterWindow5 = afterWindow4 + 65_000;
+        nowSpy3.mockReturnValue(afterWindow5);
+        answerSpy.mockClear();
+        submitOutbox.mockClear();
+        submitOutbox.mockResolvedValueOnce(undefined);
+        // Simulate attempt 1 succeeding on `submitOutbox` and persisting `chatDelivered: true`
+        // before retrying with `completedQuestionIds: []` / shortened summary text:
+        await act(async () => {
+          deliverPagePreview({ kind: 'interact', session: stableSession, at: afterWindow5 });
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: stableFrame.contentWindow,
+              origin: 'null',
+              data: { ...mixedPayload, nonce: partialRetryNonce },
+            }),
+          );
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('.html-preview-decision-confirm button.primary')!
+            .click();
+        });
+        expect(answerSpy).toHaveBeenCalledTimes(1);
+        expect(submitOutbox).toHaveBeenCalledTimes(1);
+        // Now downgrade the ack to `failed` (as if `openNeed` was later refused) and retry with
+        // a shortened summary `text` + `completedQuestionIds: ['other']` on the same nonce:
+        const ledgerAfter = JSON.parse(
+          localStorage.getItem('river-pilot-brief-ack-ledger') ?? '{}',
+        ) as { acks?: Record<string, Array<{ nonce?: string; status?: string }>> };
+        for (const ack of ledgerAfter.acks?.[docKey] ?? []) {
+          if (ack.nonce === partialRetryNonce) ack.status = 'failed';
+        }
+        localStorage.setItem('river-pilot-brief-ack-ledger', JSON.stringify(ledgerAfter));
+        resetNonceAckCacheForTest();
+        answerSpy.mockClear();
+        submitOutbox.mockClear();
+        await act(async () => {
+          deliverPagePreview({ kind: 'interact', session: stableSession, at: afterWindow5 });
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: stableFrame.contentWindow,
+              origin: 'null',
+              data: {
+                ...mixedPayload,
+                nonce: partialRetryNonce,
+                text: 'Option B: Full cutover now',
+                data: {
+                  ...mixedPayload.data,
+                  completedQuestionIds: ['other'],
+                },
+              },
+            }),
+          );
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('.html-preview-decision-confirm button.primary')!
+            .click();
+        });
+        expect(answerSpy).toHaveBeenCalledTimes(1);
+        expect(submitOutbox).not.toHaveBeenCalled();
+
+        // (vii) Re-declared decision (same `needId`, NEW `question.id` `'q-item-redeclared'`):
+        // a completed `sent` ack for the OLD `questionItemId: 'q-item-1'` must NOT be downgraded!
+        const redeclaredNeed: NeedsHuman = {
+          ...openNeed,
+          version: 'q-item-redeclared',
+          itemId: 'q-item-redeclared',
+          questionId: 'q-item-redeclared',
+          question: {
+            ...openNeed.question!,
+            id: 'q-item-redeclared',
+          },
+        };
+        const redeclNonce = 'rpb:redeclared-stays-sent:1';
+        const redeclLedger = JSON.parse(
+          localStorage.getItem('river-pilot-brief-ack-ledger') ?? '{}',
+        ) as { acks?: Record<string, unknown[]> };
+        redeclLedger.acks = {
+          ...(redeclLedger.acks ?? {}),
+          [docKey]: [
+            {
+              status: 'sent',
+              nonce: redeclNonce,
+              linkedNeeds: [{ needId: openNeed.id, questionItemId: 'q-item-1' }],
+            },
+          ],
+        };
+        localStorage.setItem('river-pilot-brief-ack-ledger', JSON.stringify(redeclLedger));
+        resetNonceAckCacheForTest();
+        await act(async () => {
+          root.render(
+            <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+              <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+                <RichHtmlBrief
+                  briefId={BRIEF_UUID}
+                  html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+                  title="Rollout Decision"
+                  pageReplies={true}
+                  replyTarget={{ threadId: owner.id, locked: false }}
+                  needsHuman={[redeclaredNeed]}
+                />
+              </DaemonCapabilities.Provider>
+            </Actions.Provider>,
+          );
+        });
+        const redeclFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+        const redeclAcks: unknown[] = [];
+        vi.spyOn(redeclFrame.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => {
+          redeclAcks.push(msg);
+        });
+        await act(async () => {
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: redeclFrame.contentWindow,
+              origin: 'null',
+              data: { type: 'river-pilot.ack.sync.request' },
+            }),
+          );
+        });
+        expect(redeclAcks).toContainEqual(
+          expect.objectContaining({
+            type: 'river-pilot.ack',
+            status: 'sent',
+            nonce: redeclNonce,
+          }),
+        );
+
+        // (viii) Nonce reuse with a DIFFERENT payload after A succeeded (`chatDelivered: true`):
+        // if revised reply B fails to save, B MUST NOT inherit A's `chatDelivered: true`, so
+        // retrying B actually calls `submitOutbox` instead of dropping B!
+        const reuseNonce = 'rpb:reuse-diff-payload:1';
+        const afterWindow6 = afterWindow5 + 65_000;
+        nowSpy3.mockReturnValue(afterWindow6);
+        await act(async () => {
+          root.render(
+            <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+              <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+                <RichHtmlBrief
+                  briefId={BRIEF_UUID}
+                  html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+                  title="Rollout Decision"
+                  pageReplies={true}
+                  replyTarget={{ threadId: owner.id, locked: false }}
+                  needsHuman={[]}
+                />
+              </DaemonCapabilities.Provider>
+            </Actions.Provider>,
+          );
+        });
+        const reuseFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+        reuseFrame.focus();
+        const reuseSession = openedSessions[openedSessions.length - 1].session;
+        submitOutbox.mockClear();
+        submitOutbox.mockResolvedValueOnce(undefined);
+        await act(async () => {
+          deliverPagePreview({ kind: 'interact', session: reuseSession, at: afterWindow6 });
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: reuseFrame.contentWindow,
+              origin: 'null',
+              data: {
+                type: 'river-pilot.reply',
+                action: 'send',
+                nonce: reuseNonce,
+                text: 'Reply A',
+                data: { action: 'send', cardId: 'brief-only-reuse', answers: [{ id: 'x', selected: ['A'] }] },
+              },
+            }),
+          );
+        });
+        expect(submitOutbox).toHaveBeenCalledTimes(1);
+        // Revised reply B reuses `reuseNonce` with DIFFERENT content and fails transiently:
+        submitOutbox.mockClear();
+        submitOutbox.mockRejectedValueOnce(new Error('save B failed'));
+        const replyB = {
+          type: 'river-pilot.reply',
+          action: 'send',
+          nonce: reuseNonce,
+          text: 'Reply B',
+          data: { action: 'send', cardId: 'brief-only-reuse', answers: [{ id: 'x', selected: ['B'] }] },
+        };
+        await act(async () => {
+          deliverPagePreview({ kind: 'interact', session: reuseSession, at: afterWindow6 });
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: reuseFrame.contentWindow,
+              origin: 'null',
+              data: replyB,
+            }),
+          );
+        });
+        expect(submitOutbox).toHaveBeenCalledTimes(1);
+        // Retrying B MUST still call `submitOutbox` (never inheriting A's `chatDelivered: true`)!
+        submitOutbox.mockClear();
+        submitOutbox.mockResolvedValueOnce(undefined);
+        await act(async () => {
+          deliverPagePreview({ kind: 'interact', session: reuseSession, at: afterWindow6 });
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: reuseFrame.contentWindow,
+              origin: 'null',
+              data: replyB,
+            }),
+          );
+        });
+        expect(submitOutbox).toHaveBeenCalledTimes(1);
+
+        // (ix) Replacement while a failed mixed draft remains retryable: if `actions.answer`
+        // saved locally, `submitOutbox` failed, then the host replaced `openNeed` with a new
+        // version/question ID and refused the obsolete answer, clicking host Retry MUST treat
+        // the draft as a stale conflict (dismissing without calling `actions.answer` or acking `sent`).
+        const replaceRetryNonce = 'rpb:replaced-while-retryable:1';
+        const afterWindow7 = afterWindow6 + 65_000;
+        nowSpy3.mockReturnValue(afterWindow7);
+        await act(async () => {
+          root.render(
+            <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+              <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+                <RichHtmlBrief
+                  briefId={BRIEF_UUID}
+                  html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+                  title="Rollout Decision"
+                  pageReplies={true}
+                  replyTarget={{ threadId: owner.id, locked: false }}
+                  needsHuman={[openNeed]}
+                />
+              </DaemonCapabilities.Provider>
+            </Actions.Provider>,
+          );
+        });
+        const replFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+        const replSession = openedSessions[openedSessions.length - 1].session;
+        const replAcks: unknown[] = [];
+        vi.spyOn(replFrame.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => {
+          replAcks.push(msg);
+        });
+        replFrame.focus();
+        answerSpy.mockClear();
+        submitOutbox.mockClear();
+        submitOutbox.mockRejectedValueOnce(new Error('chat save failed'));
+        await act(async () => {
+          deliverPagePreview({ kind: 'interact', session: replSession, at: afterWindow7 });
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: replFrame.contentWindow,
+              origin: 'null',
+              data: { ...mixedPayload, nonce: replaceRetryNonce },
+            }),
+          );
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('.html-preview-decision-confirm button.primary')!
+            .click();
+        });
+        expect(answerSpy).toHaveBeenCalledTimes(1);
+        expect(submitOutbox).toHaveBeenCalledTimes(1);
+        // Host replaces `openNeed` with a new version & question ID and refuses the old answer:
+        const replacedNeed: NeedsHuman = {
+          ...openNeed,
+          version: 'q-item-replaced-v2',
+          itemId: 'q-item-replaced-v2',
+          questionId: 'q-item-replaced-v2',
+          question: { ...openNeed.question!, id: 'q-item-replaced-v2' },
+        };
+        await act(async () => {
+          root.render(
+            <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+              <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+                <RichHtmlBrief
+                  briefId={BRIEF_UUID}
+                  html={`<!DOCTYPE html><html><body>Brief</body></html>`}
+                  title="Rollout Decision"
+                  pageReplies={true}
+                  replyTarget={{ threadId: owner.id, locked: false }}
+                  needsHuman={[replacedNeed]}
+                />
+              </DaemonCapabilities.Provider>
+            </Actions.Provider>,
+          );
+        });
+        answerSpy.mockClear();
+        submitOutbox.mockClear();
+        replAcks.length = 0;
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('.html-preview-notice[role="alert"] button.link')!
+            .click();
+        });
+        expect(answerSpy).not.toHaveBeenCalled();
+        expect(submitOutbox).not.toHaveBeenCalled();
+        expect(replAcks).toContainEqual(
+          expect.objectContaining({
+            type: 'river-pilot.ack',
+            status: 'dismissed',
+            nonce: replaceRetryNonce,
+          }),
+        );
+
+        // (x) Authoritative conflict before host Retry: mixed draft queued Option B locally,
+        // chat save failed, then another client answered Option A (resolving `openNeed` with A)
+        // and B's refused outbox entry was cleared. Clicking host Retry MUST detect the
+        // authoritative A resolution vs B and dismiss (NOT ack `sent` for B)!
+        const conflictRetryNonce = 'rpb:conflict-after-refusal-cleanup:1';
+        const afterWindow8 = afterWindow7 + 65_000;
+        nowSpy3.mockReturnValue(afterWindow8);
+        await act(async () => {
+          root.render(
+            <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+              <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+                <RichHtmlBrief
+                  briefId={BRIEF_UUID}
+                  html={`<!DOCTYPE html><html><body><section data-rp-questions><script type="application/json">{"id":"mixed-card","questions":[{"id":"mode","question":"Which rollout mode should we use?","options":["Option A: Canary rollout","Option B: Full cutover now"]},{"id":"extra","question":"Brief-only follow-up?","options":["Add chart"]}]}</script></section></body></html>`}
+                  title="Rollout Decision"
+                  pageReplies={true}
+                  replyTarget={{ threadId: owner.id, locked: false }}
+                  needsHuman={[openNeed]}
+                />
+              </DaemonCapabilities.Provider>
+            </Actions.Provider>,
+          );
+        });
+        const conflictFrame = container.querySelector<HTMLIFrameElement>('iframe.html-preview')!;
+        const conflictSession = openedSessions[openedSessions.length - 1].session;
+        const conflictAcks: unknown[] = [];
+        vi.spyOn(conflictFrame.contentWindow!, 'postMessage').mockImplementation((msg: unknown) => {
+          conflictAcks.push(msg);
+        });
+        conflictFrame.focus();
+        answerSpy.mockClear();
+        submitOutbox.mockClear();
+        submitOutbox.mockRejectedValueOnce(new Error('chat save failed'));
+        await act(async () => {
+          deliverPagePreview({ kind: 'interact', session: conflictSession, at: afterWindow8 });
+          window.dispatchEvent(
+            new MessageEvent('message', {
+              source: conflictFrame.contentWindow,
+              origin: 'null',
+              data: { ...mixedPayload, nonce: conflictRetryNonce },
+            }),
+          );
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('.html-preview-decision-confirm button.primary')!
+            .click();
+        });
+        expect(answerSpy).toHaveBeenCalledTimes(1);
+        // Another client resolves `openNeed` with Option A (not Option B!) and outbox is empty:
+        await act(async () => {
+          root.render(
+            <Actions.Provider value={{ ...localActions, answer: answerSpy, act: actSpy }}>
+              <DaemonCapabilities.Provider value={['page_reply', RICH_HTML_BRIEFS_CAPABILITY]}>
+                <RichHtmlBrief
+                  briefId={BRIEF_UUID}
+                  html={`<!DOCTYPE html><html><body><section data-rp-questions><script type="application/json">{"id":"mixed-card","questions":[{"id":"mode","question":"Which rollout mode should we use?","options":["Option A: Canary rollout","Option B: Full cutover now"]},{"id":"extra","question":"Brief-only follow-up?","options":["Add chart"]}]}</script></section></body></html>`}
+                  title="Rollout Decision"
+                  pageReplies={true}
+                  replyTarget={{ threadId: owner.id, locked: false }}
+                  needsHuman={[
+                    {
+                      ...openNeed,
+                      resolved: true,
+                      resolution: 'answered',
+                      question: undefined,
+                      answer: {
+                        selected: ['A (Recommended — lowest risk): Canary rollout'],
+                        text: 'Answered elsewhere',
+                      },
+                    },
+                  ]}
+                />
+              </DaemonCapabilities.Provider>
+            </Actions.Provider>,
+          );
+        });
+        answerSpy.mockClear();
+        submitOutbox.mockClear();
+        conflictAcks.length = 0;
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('.html-preview-notice[role="alert"] button.link')!
+            .click();
+        });
+        expect(answerSpy).not.toHaveBeenCalled();
+        expect(submitOutbox).not.toHaveBeenCalled();
+        expect(conflictAcks).toContainEqual(
+          expect.objectContaining({
+            type: 'river-pilot.ack',
+            status: 'dismissed',
+            nonce: conflictRetryNonce,
+          }),
+        );
+      } finally {
+        outboxSnapshotMock.mockReturnValue([]);
+      }
+    } finally {
+      nowSpy3.mockRestore();
+    }
   });
 });

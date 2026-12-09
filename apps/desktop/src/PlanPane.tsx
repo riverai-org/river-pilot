@@ -23,7 +23,7 @@ import {
   useDocumentView,
   type DocumentMode,
 } from './DocumentView';
-import type { Artifact, PlanTask, Thread } from './types';
+import type { Artifact, NeedsHuman, PlanTask, Thread } from './types';
 import {
   lastSaved,
   saveNow,
@@ -63,6 +63,8 @@ export function PlanPane(props: {
   quoteTarget?: QuoteTarget;
   /** Opt-in (`config.pageReplies`) enabling interactive Rich HTML brief replies. */
   pageReplies?: boolean;
+  /** Needs-you decision cards for two-way linking with inline brief decision cards. */
+  needsHuman?: NeedsHuman[];
   /** Whether this tab is currently visible; defaults to true. */
   active?: boolean;
   openPalette(): void;
@@ -108,6 +110,7 @@ function PlanSession({
   view,
   quoteTarget,
   pageReplies = false,
+  needsHuman,
   active = true,
   openPalette,
   saved,
@@ -122,6 +125,7 @@ function PlanSession({
   view(path: string): void;
   quoteTarget?: QuoteTarget;
   pageReplies?: boolean;
+  needsHuman?: NeedsHuman[];
   active?: boolean;
   saved(plan: Artifact): void;
   trashed(plan: Artifact): void;
@@ -735,6 +739,7 @@ function PlanSession({
               quoteTarget={quoteTarget}
               replyTarget={replyTarget}
               pageReplies={pageReplies}
+              needsHuman={needsHuman}
               toolbar={documentActions}
             />
           )}

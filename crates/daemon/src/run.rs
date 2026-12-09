@@ -1360,79 +1360,8 @@ async fn serve(
             json!({"error": "river-pilot-daemon takes no stop on its control socket; stop its service (systemctl --user stop river-pilot-daemon, launchctl bootout) or send SIGTERM"})
         }
         line if line.starts_with('{') => {
-            // One call per line, answered in order until the client closes:
-            // `river-pilot` makes all of a command's calls on one connection.
-            // Long-running or approval-gated calls (`host_run` and opted-in
-            // extension workflows) end with the connection that asked for them:
-            // while one runs, the connection is read on, its later calls held
-            // in `held`, so its closing is seen. Once the client closes, any
-            // already-received ordinary call still runs to completion (with
-            // replies discarded if the writer is gone), while held
-            // cancel-on-disconnect calls are skipped: no one would read them.
-            let mut held = std::collections::VecDeque::<String>::new();
-            let mut read_closed = false;
-            let mut write_closed = false;
-            let mut line = line.to_owned();
-            loop {
-                let cancel_on_eof = session::cancel_on_disconnect(&line);
-                if !(cancel_on_eof && (read_closed || write_closed)) {
-                    let task_core = core.clone();
-                    let mut task = core.runtime().spawn(async move {
-                        session::eval_call(&task_core, &line, Actor::User, None).await
-                    });
-                    let mut completed = false;
-                    while cancel_on_eof && !read_closed && !write_closed {
-                        tokio::select! {
-                            done = &mut task => {
-                                completed = true;
-                                let reply = done.context("the call task failed")??;
-                                if !write_closed && out.send(reply).await.is_err() {
-                                    write_closed = true;
-                                }
-                                break;
-                            }
-                            () = out.closed() => {
-                                task.abort();
-                                write_closed = true;
-                            }
-                            next = lines.next_line() => match next {
-                                Ok(Some(next)) => held.push_back(next),
-                                Ok(None) | Err(_) => {
-                                    task.abort();
-                                    read_closed = true;
-                                }
-                            },
-                        }
-                    }
-                    if !completed {
-                        match task.await {
-                            Ok(answered) => {
-                                let reply = answered?;
-                                if !write_closed && out.send(reply).await.is_err() {
-                                    write_closed = true;
-                                }
-                            }
-                            Err(error) if error.is_cancelled() => {}
-                            Err(error) => return Err(error).context("the call task failed"),
-                        }
-                    }
-                }
-                let next = match held.pop_front() {
-                    Some(next) => Some(next),
-                    None if read_closed => None,
-                    None => match lines.next_line().await {
-                        Ok(Some(next)) => Some(next),
-                        Ok(None) | Err(_) => {
-                            read_closed = true;
-                            None
-                        }
-                    },
-                };
-                match next {
-                    Some(next) if next.starts_with('{') => line = next,
-                    _ => break,
-                }
-            }
+            let (read_closed, write_closed) =
+                serve_json_calls(core, line.to_owned(), &mut lines, &out).await?;
             drop(out);
             let write_result = writing.await?;
             return if read_closed || write_closed {
@@ -1464,6 +1393,95 @@ async fn serve(
     out.send(answer.to_string().into()).await?;
     drop(out);
     writing.await?.map_err(Into::into)
+}
+
+/// Processes one newline-delimited JSON call session starting at `first` and
+/// continuing through `lines`, forwarding replies onto `out` and returning
+/// `(read_closed, write_closed)`.
+///
+/// One call per line is answered in order until the client closes:
+/// `river-pilot` makes all of a command's calls on one connection.
+/// Long-running or approval-gated calls (`host_run` and opted-in extension
+/// workflows) end with the connection that asked for them: while one runs, the
+/// connection is read on, its later calls held in `held`, so its closing is
+/// seen; if the writer exits (`out.closed()`), the in-flight call is likewise
+/// cancelled. Once either half closes, already-received ordinary calls still
+/// run to completion (with replies discarded if the writer is gone), while held
+/// cancel-on-disconnect calls are skipped: no one would read them.
+pub(crate) async fn serve_json_calls<R: tokio::io::AsyncRead + Unpin>(
+    core: &Core,
+    first: String,
+    lines: &mut tokio::io::Lines<BufReader<R>>,
+    out: &mpsc::Sender<Arc<str>>,
+) -> Result<(bool, bool)> {
+    let mut held = std::collections::VecDeque::<String>::new();
+    let mut read_closed = false;
+    let mut write_closed = false;
+    let mut line = first;
+    loop {
+        if !write_closed && out.is_closed() {
+            write_closed = true;
+        }
+        let cancel_on_eof = session::cancel_on_disconnect(&line);
+        if !(cancel_on_eof && (read_closed || write_closed)) {
+            let task_core = core.clone();
+            let mut task = core.runtime().spawn(async move {
+                session::eval_call(&task_core, &line, Actor::User, None).await
+            });
+            let mut completed = false;
+            while cancel_on_eof && !read_closed && !write_closed {
+                tokio::select! {
+                    done = &mut task => {
+                        completed = true;
+                        let reply = done.context("the call task failed")??;
+                        if !write_closed && out.send(reply).await.is_err() {
+                            write_closed = true;
+                        }
+                        break;
+                    }
+                    () = out.closed() => {
+                        task.abort();
+                        write_closed = true;
+                    }
+                    next = lines.next_line() => match next {
+                        Ok(Some(next)) => held.push_back(next),
+                        Ok(None) | Err(_) => {
+                            task.abort();
+                            read_closed = true;
+                        }
+                    },
+                }
+            }
+            if !completed {
+                match task.await {
+                    Ok(answered) => {
+                        let reply = answered?;
+                        if !write_closed && out.send(reply).await.is_err() {
+                            write_closed = true;
+                        }
+                    }
+                    Err(error) if error.is_cancelled() => {}
+                    Err(error) => return Err(error).context("the call task failed"),
+                }
+            }
+        }
+        let next = match held.pop_front() {
+            Some(next) => Some(next),
+            None if read_closed => None,
+            None => match lines.next_line().await {
+                Ok(Some(next)) => Some(next),
+                Ok(None) | Err(_) => {
+                    read_closed = true;
+                    None
+                }
+            },
+        };
+        match next {
+            Some(next) if next.starts_with('{') => line = next,
+            _ => break,
+        }
+    }
+    Ok((read_closed, write_closed))
 }
 
 /// Reads one newline-delimited line up to `max_bytes`, preserving any

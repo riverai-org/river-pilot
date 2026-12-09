@@ -4742,6 +4742,92 @@ async fn peer_tail_notices_bring_each_change() -> Result<()> {
     Ok(())
 }
 
+/// A whole transcript fetch lets a log pass waiting on `peer.syncing` run
+/// between its pages: a thread the owner starts while a long transcript is
+/// read reaches the hub before that read ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn peer_tail_pass_runs_between_pages_of_a_whole_transcript_fetch() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let long = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&long, "Long", ws("/work", None, None))?;
+    for n in 0..4 {
+        crate::agent::emit(
+            &remote,
+            &long,
+            make_item(
+                &long,
+                &format!("i{n}"),
+                &"x".repeat(300 * 1024),
+                ItemState::Complete,
+            ),
+        );
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    let peer = link(&hub, &remote, session.clone()).await?;
+    hub.state.store.lock().replica_clear_complete(&long)?;
+
+    let (gate, opened) = tokio::sync::watch::channel(false);
+    let gate = Arc::new(gate);
+    let pages = Arc::new(AtomicUsize::new(0));
+    *session.items_gate.lock() = Some(opened);
+    *session.items_hook.lock() = Some(Box::new({
+        let (gate, pages) = (gate.clone(), pages.clone());
+        move |_| {
+            if pages.load(Ordering::SeqCst) == 1 {
+                gate.send_replace(false);
+            }
+            pages.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let read = tokio::spawn({
+        let (hub, long) = (hub.clone(), long.clone());
+        async move { crate::replica::complete_before_read(&hub, &long).await }
+    });
+    until("the first page asked for", || {
+        Ok(pages.load(Ordering::SeqCst) == 1)
+    })
+    .await?;
+
+    let new = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&new, "New", ws("/work", None, None))?;
+    crate::peers::notice(&hub, &host);
+    until("the log pass waiting", || Ok(peer.tail_waiting())).await?;
+    gate.send_replace(true);
+    until("the new thread on the hub", || {
+        Ok(hub.state.store.lock().find_thread(&new)?.is_some())
+    })
+    .await?;
+    assert!(
+        !hub.state.store.lock().replica_complete(&long)?,
+        "the long read is still under way"
+    );
+
+    until("the read asked for its next page", || {
+        Ok(pages.load(Ordering::SeqCst) >= 2)
+    })
+    .await?;
+    gate.send_replace(true);
+    read.await??;
+    let store = hub.state.store.lock();
+    assert!(store.replica_complete(&long)?);
+    for n in 0..4 {
+        assert!(store.item(&long, &format!("i{n}"))?.is_some(), "item i{n}");
+    }
+    Ok(())
+}
+
 /// `PEER_TAIL` hub ↔ owner from before it: the hub falls back to snapshots.
 #[tokio::test(flavor = "multi_thread")]
 async fn peer_tail_hub_falls_back_to_snapshots_for_an_older_owner() -> Result<()> {

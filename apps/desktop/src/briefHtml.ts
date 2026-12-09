@@ -1063,6 +1063,139 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
   const restoreListeners = [];
   const cards = [];
   const usedCardIds = new Set();
+  let lastSyncedDecisions = null;
+
+  const totalBriefQuestions = () =>
+    cards.reduce((sum, card) => sum + (card.questionCount || 0), 0);
+
+  const stripCitationMarkers = (raw) =>
+    String(raw || '').replace(/\\uE200[a-z_]+\\uE202[^\\uE200\\uE201\\n]*\\uE201/g, '');
+
+  const normalizeQText = (raw) =>
+    stripCitationMarkers(raw)
+      .replace(/^(?:\\s*\\[[^\\]]+\\]\\s*)+/, '')
+      .replace(/^[:\\-—–\\s]+/, '')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+
+  const stripQEnd = (s) => s.replace(/[?.!？。！]+$/, '').trim();
+
+  const qTextsMatch = (a, b) => {
+    const na = normalizeQText(a);
+    const nb = normalizeQText(b);
+    if (!na || !nb) return false;
+    if (na === nb) return true;
+    const pa = stripQEnd(na);
+    const pb = stripQEnd(nb);
+    return Boolean(pa && pb && pa === pb);
+  };
+
+  const QUAL_RE = /\\s*(?:\\([^)]*\\)|\\[[^\\]]*\\]|（[^）]*）|【[^】]*】)/g;
+  const HEAD_CODE_RE = /^(?:[^\\s]+\\s+)?([a-z]|\\d{1,2})$/i;
+  const BARE_CODE_RE = /^([a-z]|\\d{1,2})$/i;
+
+  const cleanOptRaw = (raw) =>
+    stripCitationMarkers(raw)
+      .replace(/\\*\\*|__|\\x60/g, '')
+      .replace(/\\s+/g, ' ')
+      .trim();
+
+  const splitOptHeadBody = (cleaned) => {
+    let depth = 0;
+    for (let i = 0; i < cleaned.length; i += 1) {
+      const ch = cleaned[i];
+      if (ch === '(' || ch === '[' || ch === '（' || ch === '【') {
+        depth += 1;
+        continue;
+      }
+      if (ch === ')' || ch === ']' || ch === '）' || ch === '】') {
+        if (depth > 0) {
+          depth -= 1;
+          continue;
+        }
+        if (ch === ')' && i + 1 < cleaned.length && /\\s/.test(cleaned[i + 1])) {
+          const h = cleaned.slice(0, i).trim();
+          const b = cleaned.slice(i + 1).trim();
+          if (h && b) return [h, b];
+        }
+        continue;
+      }
+      if (depth > 0) continue;
+      if (ch === ':' || ch === '：' || ch === '—' || ch === '–') {
+        const h = cleaned.slice(0, i).trim();
+        const b = cleaned.slice(i + 1).trim();
+        if (h && b) return [h, b];
+      } else if (ch === '.' && i + 1 < cleaned.length && /\\s/.test(cleaned[i + 1])) {
+        const h = cleaned.slice(0, i).trim();
+        const b = cleaned.slice(i + 1).trim();
+        if (h && b) return [h, b];
+      } else if (
+        ch === '-' &&
+        i > 0 &&
+        i + 1 < cleaned.length &&
+        /\\s/.test(cleaned[i - 1]) &&
+        /\\s/.test(cleaned[i + 1])
+      ) {
+        const h = cleaned.slice(0, i).trim();
+        const b = cleaned.slice(i + 1).trim();
+        if (h && b) return [h, b];
+      }
+    }
+    return null;
+  };
+
+  const parseOptLabel = (raw) => {
+    const cleaned = cleanOptRaw(raw);
+    const full = cleaned.toLowerCase();
+    const split = splitOptHeadBody(cleaned);
+    if (split) {
+      const head = split[0].replace(QUAL_RE, '').replace(/\\s+/g, ' ').trim();
+      const body = split[1].replace(/\\s+/g, ' ').trim().toLowerCase();
+      const code = HEAD_CODE_RE.exec(head);
+      if (code) return { full, prefix: code[1].toLowerCase(), body };
+      return { full, prefix: null, body: full };
+    }
+    const headOnly = cleaned.replace(QUAL_RE, '').replace(/\\s+/g, ' ').trim();
+    const codeOnly = BARE_CODE_RE.exec(headOnly);
+    if (codeOnly) return { full, prefix: codeOnly[1].toLowerCase(), body: '' };
+    return { full, prefix: null, body: full };
+  };
+
+  const matchOptLabel = (source, targets) => {
+    if (!Array.isArray(targets) || !targets.length) return null;
+    const exact = targets.find((t) => t === source);
+    if (exact !== undefined) return exact;
+    const ps = parseOptLabel(source);
+    const pt = targets.map((raw) => ({ raw, p: parseOptLabel(raw) }));
+    const fullHits = pt.filter((e) => e.p.full === ps.full);
+    if (fullHits.length === 1) return fullHits[0].raw;
+    if (ps.body) {
+      const bodyHits = pt.filter((e) => e.p.body && e.p.body === ps.body);
+      if (bodyHits.length === 1) return bodyHits[0].raw;
+    }
+    if (ps.prefix) {
+      const prefixHits = pt.filter(
+        (e) => e.p.prefix === ps.prefix && (!ps.body || !e.p.body),
+      );
+      if (prefixHits.length === 1) return prefixHits[0].raw;
+    }
+    return null;
+  };
+
+  const optListsMatch = (a, b) => {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length < 2 || a.length !== b.length) return false;
+    const used = new Set();
+    for (const opt of a) {
+      const hit = matchOptLabel(opt, b);
+      if (!hit || used.has(hit)) return false;
+      used.add(hit);
+    }
+    return used.size === b.length;
+  };
+
+  const readOptId = (obj, key) =>
+    obj && typeof obj[key] === 'string' && obj[key].trim() ? obj[key].trim() : '';
 
   const cloneObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? { ...v } : {});
 
@@ -1184,8 +1317,36 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
     return candidate;
   };
 
-  const fingerprintQuestions = (qs) =>
-    JSON.stringify(qs.map((q) => [q.id, q.question, q.options, q.multiple]));
+  const fingerprintQuestions = (qs, cardBindings) => {
+    const hasBindings =
+      Boolean(cardBindings && (cardBindings.decisionId || cardBindings.needId || cardBindings.questionId)) ||
+      qs.some((q) => Boolean(q.decisionId || q.needId || q.questionId));
+    const base = qs.map((q) =>
+      hasBindings
+        ? [
+            q.id,
+            q.question,
+            q.options,
+            q.multiple,
+            q.decisionId || '',
+            q.needId || '',
+            q.questionId || '',
+          ]
+        : [q.id, q.question, q.options, q.multiple],
+    );
+    return JSON.stringify(
+      hasBindings
+        ? {
+            card: [
+              cardBindings?.decisionId || '',
+              cardBindings?.needId || '',
+              cardBindings?.questionId || '',
+            ],
+            questions: base,
+          }
+        : base,
+    );
+  };
 
   const makeMark = (multiple, checked) => {
     const svg = document.createElementNS(SVG_NS, 'svg');
@@ -1251,6 +1412,9 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
           options,
           multiple: Boolean(item.multiple),
           recommendation,
+          needId: readOptId(item, 'needId'),
+          decisionId: readOptId(item, 'decisionId'),
+          questionId: readOptId(item, 'questionId'),
           placeholder:
             typeof item.placeholder === 'string' && item.placeholder.trim()
               ? item.placeholder.trim()
@@ -1260,12 +1424,20 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
       .filter(Boolean);
     if (!questions.length) return null;
 
+    const cardDecisionId = readOptId(spec, 'decisionId');
+    const cardNeedId = readOptId(spec, 'needId');
+    const cardQuestionId = readOptId(spec, 'questionId');
+
     const rawCardId =
       typeof spec.id === 'string' && spec.id.trim()
         ? spec.id.trim()
         : container.getAttribute('data-rp-questions') || 'card-' + (fallbackIndex + 1);
     const cardId = allocateCardId(rawCardId);
-    const fingerprint = fingerprintQuestions(questions);
+    const fingerprint = fingerprintQuestions(questions, {
+      decisionId: cardDecisionId,
+      needId: cardNeedId,
+      questionId: cardQuestionId,
+    });
     const cardFp = (() => {
       let h1 = 0x811c9dc5;
       let h2 = 0x9e3779b1;
@@ -1307,7 +1479,50 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
     // historical ack can outlive a card's record of already-applied nonces.
     const MAX_APPLIED_NONCES = 32;
     let appliedNonces = [];
+    let completedByNonce = null;
+    let appliedDecisionTokens = {};
+    let appliedDecisionQids = {};
+    let autoResolvedFromSync = false;
+    let preSyncDraft = null;
+    let preSyncQuestionDrafts = {};
+    let preSyncNote = null;
+    let syncedAnswerSnapshots = {};
+    let completedOutboxSnapshots = {};
+    let completedOutboxNoteSnapshot = null;
+    let refusedDuringPending = new Set();
+    let latestMatchedState = {};
     const trackedNonces = new Map();
+
+    const answerSignature = (a) =>
+      JSON.stringify({
+        selected: Array.isArray(a?.selected) ? [...a.selected] : [],
+        text: typeof a?.text === 'string' ? a.text.trim() : '',
+        skipped: a?.skipped === true,
+      });
+
+    const cloneSingleAnswer = (a) => ({
+      selected: Array.isArray(a?.selected) ? [...a.selected] : [],
+      text: typeof a?.text === 'string' ? a.text : '',
+      skipped: a?.skipped === true,
+    });
+
+    const IGNORED_SIGNATURE = answerSignature({ selected: [], text: '', skipped: true });
+
+    const effectiveCompletedQuestionIds = (forAction) => {
+      const done = new Set();
+      for (const q of questions) {
+        const curSig = forAction === 'ignore' ? IGNORED_SIGNATURE : answerSignature(answers[q.id]);
+        const outboxSnap = completedOutboxSnapshots[q.id];
+        const syncedSnap = syncedAnswerSnapshots[q.id];
+        if (
+          (typeof outboxSnap === 'string' && outboxSnap && outboxSnap === curSig) ||
+          (typeof syncedSnap === 'string' && syncedSnap && syncedSnap === curSig)
+        ) {
+          done.add(q.id);
+        }
+      }
+      return [...done];
+    };
 
     const recordAppliedNonce = (nonce) => {
       if (typeof nonce !== 'string' || !nonce) return;
@@ -1335,6 +1550,16 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
         explained = false;
         recoveredWithoutSnapshot = false;
         appliedNonces = [];
+        completedByNonce = null;
+        appliedDecisionTokens = {};
+        appliedDecisionQids = {};
+        autoResolvedFromSync = false;
+        preSyncDraft = null;
+        preSyncQuestionDrafts = {};
+        preSyncNote = null;
+        syncedAnswerSnapshots = {};
+        completedOutboxSnapshots = {};
+        completedOutboxNoteSnapshot = null;
         return;
       }
       const next = emptyAnswers();
@@ -1363,6 +1588,58 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
             .filter((n) => typeof n === 'string' && n)
             .slice(-MAX_APPLIED_NONCES)
         : [];
+      completedByNonce =
+        status !== 'open' && typeof saved.completedByNonce === 'string' && saved.completedByNonce
+          ? saved.completedByNonce
+          : null;
+      appliedDecisionTokens = {};
+      if (saved.appliedDecisionTokens && typeof saved.appliedDecisionTokens === 'object') {
+        for (const q of questions) {
+          const tok = saved.appliedDecisionTokens[q.id];
+          if (typeof tok === 'string' && tok) appliedDecisionTokens[q.id] = tok;
+        }
+      }
+      appliedDecisionQids = {};
+      if (saved.appliedDecisionQids && typeof saved.appliedDecisionQids === 'object') {
+        for (const q of questions) {
+          const qid = saved.appliedDecisionQids[q.id];
+          if (typeof qid === 'string' && qid) appliedDecisionQids[q.id] = qid;
+        }
+      }
+      autoResolvedFromSync = saved.autoResolvedFromSync === true;
+      preSyncDraft =
+        saved.preSyncDraft && typeof saved.preSyncDraft === 'object' && saved.preSyncDraft.answers
+          ? {
+              answers: cloneAnswers(saved.preSyncDraft.answers),
+              note: typeof saved.preSyncDraft.note === 'string' ? saved.preSyncDraft.note : '',
+            }
+          : null;
+      preSyncQuestionDrafts = {};
+      if (saved.preSyncQuestionDrafts && typeof saved.preSyncQuestionDrafts === 'object') {
+        for (const q of questions) {
+          const d = saved.preSyncQuestionDrafts[q.id];
+          if (d && typeof d === 'object') preSyncQuestionDrafts[q.id] = cloneSingleAnswer(d);
+        }
+      }
+      preSyncNote = typeof saved.preSyncNote === 'string' ? saved.preSyncNote : null;
+      syncedAnswerSnapshots = {};
+      if (saved.syncedAnswerSnapshots && typeof saved.syncedAnswerSnapshots === 'object') {
+        for (const q of questions) {
+          const snap = saved.syncedAnswerSnapshots[q.id];
+          if (typeof snap === 'string' && snap) syncedAnswerSnapshots[q.id] = snap;
+        }
+      }
+      completedOutboxSnapshots = {};
+      if (saved.completedOutboxSnapshots && typeof saved.completedOutboxSnapshots === 'object') {
+        for (const q of questions) {
+          const snap = saved.completedOutboxSnapshots[q.id];
+          if (typeof snap === 'string' && snap) completedOutboxSnapshots[q.id] = snap;
+        }
+      }
+      completedOutboxNoteSnapshot =
+        typeof saved.completedOutboxNoteSnapshot === 'string' && saved.completedOutboxNoteSnapshot
+          ? saved.completedOutboxNoteSnapshot
+          : null;
       const restoreEntry = (rawEntry) => {
         const entry = cloneObj(rawEntry);
         if (
@@ -1444,6 +1721,16 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
         explained,
         ...(recoveredWithoutSnapshot ? { recoveredWithoutSnapshot: true } : {}),
         ...(appliedNonces.length ? { appliedNonces } : {}),
+        ...(completedByNonce ? { completedByNonce } : {}),
+        ...(Object.keys(appliedDecisionTokens).length ? { appliedDecisionTokens } : {}),
+        ...(Object.keys(appliedDecisionQids).length ? { appliedDecisionQids } : {}),
+        ...(autoResolvedFromSync ? { autoResolvedFromSync: true } : {}),
+        ...(preSyncDraft ? { preSyncDraft } : {}),
+        ...(Object.keys(preSyncQuestionDrafts).length ? { preSyncQuestionDrafts } : {}),
+        ...(preSyncNote !== null ? { preSyncNote } : {}),
+        ...(Object.keys(syncedAnswerSnapshots).length ? { syncedAnswerSnapshots } : {}),
+        ...(Object.keys(completedOutboxSnapshots).length ? { completedOutboxSnapshots } : {}),
+        ...(completedOutboxNoteSnapshot ? { completedOutboxNoteSnapshot } : {}),
         ...(pendingEntry ? { pending: pendingEntry } : {}),
         ...(boundedRetryable.length ? { retryable: boundedRetryable } : {}),
         ...(lastRecovered ? { recovered: lastRecovered } : {}),
@@ -1497,6 +1784,7 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
         reusableNonce || 'rpb:' + nonceSeq + ':' + Math.random().toString(36).slice(2, 10);
       pendingAction = action;
       activeNonce = nonce;
+      refusedDuringPending = new Set();
       trackedNonces.set(nonce, { action, snapshot: snapshot || null });
       errorMsg = '';
       if (!save()) {
@@ -1513,14 +1801,20 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
 
     const triggerSend = () => {
       if (repliesDisabled() || pendingAction || !isComplete()) return;
+      const completedIds = effectiveCompletedQuestionIds('send');
+      const completedSet = new Set(completedIds);
+      const unsentQuestions = questions.filter((q) => !completedSet.has(q.id));
+      const summaryQuestions = unsentQuestions.length > 0 ? unsentQuestions : questions;
       const lines = [];
       const labelLimit =
-        questions.length > 1 ? Math.max(24, Math.min(80, Math.floor(1400 / questions.length))) : 80;
-      for (const q of questions) {
+        summaryQuestions.length > 1
+          ? Math.max(24, Math.min(80, Math.floor(1400 / summaryQuestions.length)))
+          : 80;
+      for (const q of summaryQuestions) {
         const a = answers[q.id];
         const parts = [...a.selected, a.text.trim()].filter(Boolean);
         const value = a.skipped ? 'Skipped' : parts.join(' · ');
-        if (questions.length > 1) {
+        if (summaryQuestions.length > 1) {
           const shortQ =
             [...q.question].length > labelLimit
               ? [...q.question].slice(0, labelLimit - 1).join('').trimEnd() + '…'
@@ -1533,7 +1827,9 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
       const trimmedNote = note.trim();
       if (trimmedNote) {
         lines.push(
-          questions.length > 1 || lines.length > 0 ? noteLabelText + ': ' + trimmedNote : trimmedNote,
+          summaryQuestions.length > 1 || lines.length > 0
+            ? noteLabelText + ': ' + trimmedNote
+            : trimmedNote,
         );
       }
       const text = lines.join('\\n');
@@ -1543,32 +1839,42 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
         render();
         return;
       }
-      const buildAnswers = (includeQuestion) =>
+      const buildAnswers = (includeQuestion, includeOptions) =>
         questions.map((q) => {
           const a = answers[q.id];
           return {
             id: q.id,
             ...(includeQuestion ? { question: trimToLimit(q.question, 160, 480) } : {}),
+            ...(includeOptions && q.options.length ? { options: q.options } : {}),
+            ...(q.needId ? { needId: q.needId } : {}),
+            ...(q.decisionId ? { decisionId: q.decisionId } : {}),
+            ...(q.questionId ? { questionId: q.questionId } : {}),
             selected: [...a.selected],
             ...(a.text.trim() ? { text: a.text.trim() } : {}),
             ...(a.skipped ? { skipped: true } : {}),
           };
         });
-      let data = {
+      const noteAlreadyDelivered = Boolean(
+        trimmedNote && completedOutboxNoteSnapshot !== null && completedOutboxNoteSnapshot === trimmedNote,
+      );
+      const baseMeta = {
         action: 'send',
         cardId,
         cardFp,
-        answers: buildAnswers(true),
+        briefQuestionCount: totalBriefQuestions(),
+        ...(cardDecisionId ? { decisionId: cardDecisionId } : {}),
+        ...(cardNeedId ? { needId: cardNeedId } : {}),
+        ...(cardQuestionId ? { questionId: cardQuestionId } : {}),
+        ...(completedIds.length ? { completedQuestionIds: completedIds } : {}),
+        ...(noteAlreadyDelivered ? { noteDelivered: true } : {}),
         ...(trimmedNote ? { note: trimmedNote } : {}),
       };
+      let data = { ...baseMeta, answers: buildAnswers(true, true) };
       if (byteLen(JSON.stringify(data)) > MAX_DATA_BYTES) {
-        data = {
-          action: 'send',
-          cardId,
-          cardFp,
-          answers: buildAnswers(false),
-          ...(trimmedNote ? { note: trimmedNote } : {}),
-        };
+        data = { ...baseMeta, answers: buildAnswers(true, false) };
+      }
+      if (byteLen(JSON.stringify(data)) > MAX_DATA_BYTES) {
+        data = { ...baseMeta, answers: buildAnswers(false, false) };
       }
       if (byteLen(JSON.stringify(data)) > MAX_DATA_BYTES) {
         errorMsg = 'Selection exceeds the structured payload size limit; shorten your reply.';
@@ -1591,19 +1897,56 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
       const rawText =
         qs.length === 1 ? 'Ignored: ' + qs[0] : 'Ignored ' + qs.length + ' questions';
       const text = trimToLimit(rawText, MAX_TEXT_CHARS, MAX_TEXT_BYTES);
-      const boundedQs = [];
-      for (const q of qs) {
-        const candidate = [...boundedQs, q];
-        if (
-          byteLen(
-            JSON.stringify({ action: 'ignore', skipped: true, cardId, cardFp, questions: candidate }),
-          ) > MAX_DATA_BYTES
-        ) {
-          break;
+      const completedIgnoreIds = effectiveCompletedQuestionIds('ignore');
+      const ignoreBase = {
+        action: 'ignore',
+        skipped: true,
+        cardId,
+        cardFp,
+        briefQuestionCount: totalBriefQuestions(),
+        ...(cardDecisionId ? { decisionId: cardDecisionId } : {}),
+        ...(cardNeedId ? { needId: cardNeedId } : {}),
+        ...(cardQuestionId ? { questionId: cardQuestionId } : {}),
+        ...(completedIgnoreIds.length ? { completedQuestionIds: completedIgnoreIds } : {}),
+      };
+      const buildIgnoreItems = (includeQuestion, includeOptions) =>
+        questions.map((q) => ({
+          id: q.id,
+          ...(includeQuestion ? { question: trimToLimit(q.question, 160, 480) } : {}),
+          ...(includeOptions && q.options.length ? { options: q.options } : {}),
+          ...(q.needId ? { needId: q.needId } : {}),
+          ...(q.decisionId ? { decisionId: q.decisionId } : {}),
+          ...(q.questionId ? { questionId: q.questionId } : {}),
+        }));
+      const compactItems = buildIgnoreItems(false, false);
+      const boundedQsFor = (baseObj) => {
+        const out = [];
+        for (const q of qs) {
+          const candidate = [...out, q];
+          if (byteLen(JSON.stringify({ ...baseObj, questions: candidate })) > MAX_DATA_BYTES) {
+            break;
+          }
+          out.push(q);
         }
-        boundedQs.push(q);
+        return out;
+      };
+      const boundedQs = boundedQsFor(ignoreBase);
+      let data = { ...ignoreBase, questions: boundedQs, items: buildIgnoreItems(true, true) };
+      if (byteLen(JSON.stringify(data)) > MAX_DATA_BYTES) {
+        data = { ...ignoreBase, questions: boundedQs, items: buildIgnoreItems(true, false) };
       }
-      const data = { action: 'ignore', skipped: true, cardId, cardFp, questions: boundedQs };
+      if (byteLen(JSON.stringify(data)) > MAX_DATA_BYTES) {
+        data = { ...ignoreBase, questions: boundedQs, items: compactItems };
+      }
+      if (byteLen(JSON.stringify(data)) > MAX_DATA_BYTES) {
+        // Shrink redundant questions text first so per-question IDs and
+        // explicit decision bindings for every question in items are preserved.
+        const shrunkQs = boundedQsFor({ ...ignoreBase, items: compactItems });
+        data = { ...ignoreBase, questions: shrunkQs, items: compactItems };
+      }
+      if (byteLen(JSON.stringify(data)) > MAX_DATA_BYTES) {
+        data = { ...ignoreBase, questions: [], items: compactItems };
+      }
       if (byteLen(JSON.stringify(data)) > MAX_DATA_BYTES) {
         errorMsg = 'Card payload exceeds the structured payload size limit.';
         render();
@@ -1661,6 +2004,20 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
             snapshot: null,
             fromHostFallback: true,
           };
+        } else if (
+          ackStatus === 'failed' &&
+          completedByNonce &&
+          ackNonce === completedByNonce &&
+          appliedNonces.includes(ackNonce)
+        ) {
+          // Host downgraded the exact submission that owns the current completed
+          // state after a later refusal (e.g. crash recovery before optimistic
+          // token flush): remove it so the card reopens cleanly for retry.
+          appliedNonces = appliedNonces.filter((n) => n !== ackNonce);
+          entry = {
+            action: (ackMeta && ackMeta.cardAction) || 'send',
+            snapshot: { answers: cloneAnswers(answers), note },
+          };
         } else {
           return false;
         }
@@ -1673,33 +2030,106 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
         clearSlowTimer();
       }
       const action = entry && entry.action;
+      const recordDeliveredChatPortion = () => {
+        if (!ackMeta || ackMeta.chatDelivered !== true) return;
+        const srcAnswers = (entry && entry.snapshot && entry.snapshot.answers) || answers;
+        const srcNote =
+          entry && entry.snapshot && typeof entry.snapshot.note === 'string'
+            ? entry.snapshot.note
+            : note;
+        let hasBriefOnly = false;
+        let hasNonSkippedLinked = false;
+        for (const q of questions) {
+          const srcA = srcAnswers[q.id] || answers[q.id];
+          if (!latestMatchedState[q.id]) {
+            hasBriefOnly = true;
+            completedOutboxSnapshots[q.id] =
+              entry && entry.action === 'ignore' ? IGNORED_SIGNATURE : answerSignature(srcA);
+          } else if (!srcA.skipped) {
+            hasNonSkippedLinked = true;
+          }
+        }
+        if (
+          (!entry || entry.action === 'send') &&
+          srcNote.trim() &&
+          (hasBriefOnly || !hasNonSkippedLinked)
+        ) {
+          completedOutboxNoteSnapshot = srcNote.trim();
+        }
+      };
       if (ackStatus === 'sent') {
         recordAppliedNonce(ackNonce);
         if (lastRecovered && (!ackNonce || lastRecovered.nonce === ackNonce)) {
           lastRecovered = null;
         }
         if (action === 'send') {
-          if (entry && entry.snapshot) {
-            answers = cloneAnswers(entry.snapshot.answers);
-            note = entry.snapshot.note;
+          if (refusedDuringPending.size > 0) {
+            if (entry && entry.snapshot) {
+              answers = cloneAnswers(entry.snapshot.answers);
+              note = entry.snapshot.note;
+            }
+            for (const q of questions) {
+              if (!refusedDuringPending.has(q.id) && latestMatchedState[q.id] !== 'open') {
+                completedOutboxSnapshots[q.id] = answerSignature(answers[q.id]);
+              }
+            }
+            refusedDuringPending = new Set();
+            status = 'open';
+            autoResolvedFromSync = false;
+            preSyncDraft = null;
             recoveredWithoutSnapshot = false;
-          } else if (entry && entry.fromHostFallback) {
-            recoveredWithoutSnapshot = true;
+            errorMsg = 'A linked decision answer was not accepted. Review and try again.';
           } else {
-            recoveredWithoutSnapshot = false;
+            if (entry && entry.snapshot) {
+              answers = cloneAnswers(entry.snapshot.answers);
+              note = entry.snapshot.note;
+              if (!preSyncDraft) {
+                preSyncDraft = {
+                  answers: cloneAnswers(entry.snapshot.answers),
+                  note: entry.snapshot.note,
+                };
+              }
+              recoveredWithoutSnapshot = false;
+            } else if (entry && entry.fromHostFallback) {
+              recoveredWithoutSnapshot = true;
+            } else {
+              recoveredWithoutSnapshot = false;
+            }
+            status = 'answered';
+            completedByNonce = typeof ackNonce === 'string' && ackNonce ? ackNonce : null;
+            trackedNonces.clear();
+            errorMsg = '';
           }
-          status = 'answered';
-          errorMsg = '';
         } else if (action === 'ignore') {
-          status = 'skipped';
-          recoveredWithoutSnapshot = false;
-          errorMsg = '';
+          if (refusedDuringPending.size > 0) {
+            for (const q of questions) {
+              if (!refusedDuringPending.has(q.id) && latestMatchedState[q.id] !== 'open') {
+                completedOutboxSnapshots[q.id] = IGNORED_SIGNATURE;
+              }
+            }
+            refusedDuringPending = new Set();
+            status = 'open';
+            autoResolvedFromSync = false;
+            preSyncDraft = null;
+            recoveredWithoutSnapshot = false;
+            errorMsg = 'A linked decision action was not accepted. Review and try again.';
+          } else {
+            if (!preSyncDraft) {
+              preSyncDraft = { answers: cloneAnswers(answers), note };
+            }
+            status = 'skipped';
+            completedByNonce = typeof ackNonce === 'string' && ackNonce ? ackNonce : null;
+            trackedNonces.clear();
+            recoveredWithoutSnapshot = false;
+            errorMsg = '';
+          }
         } else if (action === 'explain') {
           explained = true;
           errorMsg = '';
         }
         save();
       } else if (ackStatus === 'limited') {
+        refusedDuringPending = new Set();
         if (entry && typeof ackNonce === 'string' && ackNonce) {
           lastRecovered = {
             key: entry.action + ':' + JSON.stringify(entry.snapshot || null),
@@ -1712,12 +2142,20 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
         errorMsg = 'Too many replies sent recently. Wait a moment and try again.';
         save();
       } else if (ackStatus === 'dismissed') {
+        refusedDuringPending = new Set();
         if (lastRecovered && (!ackNonce || lastRecovered.nonce === ackNonce)) {
           lastRecovered = null;
         }
+        recordDeliveredChatPortion();
         errorMsg = '';
         save();
       } else {
+        refusedDuringPending = new Set();
+        if (status !== 'open' && (!completedByNonce || ackNonce !== completedByNonce)) {
+          // Ignore replayed historical failure from an obsolete submission once a
+          // newer submission owns the current completed state.
+          return true;
+        }
         if (entry && typeof ackNonce === 'string' && ackNonce) {
           lastRecovered = {
             key: entry.action + ':' + JSON.stringify(entry.snapshot || null),
@@ -1727,6 +2165,17 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
           };
           trackedNonces.set(ackNonce, { action: entry.action, snapshot: entry.snapshot || null });
         }
+        if (status !== 'open') {
+          if (entry && entry.snapshot) {
+            answers = cloneAnswers(entry.snapshot.answers);
+            note = entry.snapshot.note;
+          }
+          status = 'open';
+          completedByNonce = null;
+          autoResolvedFromSync = false;
+          recoveredWithoutSnapshot = false;
+        }
+        recordDeliveredChatPortion();
         errorMsg = 'Could not send. Try again.';
         save();
       }
@@ -1784,6 +2233,14 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
         editBtn.textContent = status === 'skipped' ? 'Reopen' : 'Edit';
         editBtn.addEventListener('click', () => {
           status = 'open';
+          completedByNonce = null;
+          autoResolvedFromSync = false;
+          preSyncDraft = null;
+          preSyncQuestionDrafts = {};
+          preSyncNote = null;
+          syncedAnswerSnapshots = {};
+          completedOutboxSnapshots = {};
+          completedOutboxNoteSnapshot = null;
           recoveredWithoutSnapshot = false;
           errorMsg = '';
           save();
@@ -2113,6 +2570,247 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
       render();
     };
 
+    const getSyncDescriptors = () =>
+      questions.map((q) => ({
+        cardId,
+        q,
+        appliedQid: appliedDecisionQids[q.id] || '',
+        isSingleCard: questions.length === 1,
+        cardNeedId,
+        cardDecisionId,
+        cardQuestionId,
+      }));
+
+    const applyMatchedDecisions = (matchedByQid) => {
+      let changed = false;
+      let learnedNewQid = false;
+      let resolvedCount = 0;
+      let newlyAppliedCount = 0;
+      let allResolvedSkipped = true;
+      let reopenedFromOptimistic = false;
+      const hasPendingOrFailedNote =
+        Boolean(pendingAction === 'send' && activeNonce && note.trim()) ||
+        Boolean(
+          lastRecovered &&
+            lastRecovered.action === 'send' &&
+            lastRecovered.snapshot &&
+            typeof lastRecovered.snapshot.note === 'string' &&
+            lastRecovered.snapshot.note.trim(),
+        );
+      const reopenedQids = new Set();
+      for (const q of questions) {
+        const hit = matchedByQid.get(q.id);
+        latestMatchedState[q.id] = hit ? hit.state : null;
+        if (!hit) continue;
+        if (hit.state === 'withdrawn') {
+          // Explicit agent withdrawal (resolve_need) or question replacement:
+          // only invalidate when this card had previously applied an optimistic/
+          // local answer for this decision; never falsely mark an unanswered card
+          // Skipped and never infer withdrawal from absence (older peers / 100-row cap).
+          const token = appliedDecisionTokens[q.id];
+          const matchesApplied =
+            typeof token === 'string' &&
+            (token.startsWith(hit.needId + ':') ||
+              (hit.replacesNeedId && token.startsWith(hit.replacesNeedId + ':')) ||
+              (hit.questionId && appliedDecisionQids[q.id] === hit.questionId));
+          if (matchesApplied) {
+            delete appliedDecisionTokens[q.id];
+            delete appliedDecisionQids[q.id];
+            delete syncedAnswerSnapshots[q.id];
+            delete completedOutboxSnapshots[q.id];
+            reopenedFromOptimistic = true;
+            reopenedQids.add(q.id);
+            if (pendingAction !== null) refusedDuringPending.add(q.id);
+            if (preSyncQuestionDrafts[q.id]) {
+              answers[q.id] = cloneSingleAnswer(preSyncQuestionDrafts[q.id]);
+              delete preSyncQuestionDrafts[q.id];
+            } else if (preSyncDraft?.answers?.[q.id]) {
+              answers[q.id] = cloneSingleAnswer(preSyncDraft.answers[q.id]);
+            }
+            if (questions.length === 1 && preSyncNote !== null) {
+              note = preSyncNote;
+              preSyncNote = null;
+            } else if (questions.length === 1 && preSyncDraft) {
+              note = preSyncDraft.note;
+            }
+            changed = true;
+          }
+          continue;
+        }
+        if (hit.state === 'open') {
+          if (completedOutboxSnapshots[q.id]) {
+            delete completedOutboxSnapshots[q.id];
+            changed = true;
+          }
+          if (syncedAnswerSnapshots[q.id]) {
+            delete syncedAnswerSnapshots[q.id];
+            changed = true;
+          }
+          if (typeof appliedDecisionTokens[q.id] === 'string' && appliedDecisionTokens[q.id]) {
+            const sameNeed = appliedDecisionTokens[q.id].startsWith(hit.needId + ':');
+            delete appliedDecisionTokens[q.id];
+            delete appliedDecisionQids[q.id];
+            reopenedFromOptimistic = true;
+            reopenedQids.add(q.id);
+            if (sameNeed) {
+              if (pendingAction !== null) refusedDuringPending.add(q.id);
+              // Restore this question's pre-sync draft independently of whole-card
+              // status so partially completed open cards never keep a refused answer
+              // while preserving edits made to sibling questions.
+              if (preSyncQuestionDrafts[q.id]) {
+                answers[q.id] = cloneSingleAnswer(preSyncQuestionDrafts[q.id]);
+                delete preSyncQuestionDrafts[q.id];
+              } else if (preSyncDraft?.answers?.[q.id]) {
+                answers[q.id] = cloneSingleAnswer(preSyncDraft.answers[q.id]);
+              }
+              if (questions.length === 1 && preSyncNote !== null) {
+                note = preSyncNote;
+                preSyncNote = null;
+              } else if (questions.length === 1 && preSyncDraft) {
+                note = preSyncDraft.note;
+              }
+            } else {
+              // A newer open decision superseded the previously answered decision:
+              // reset this question to a clean open state so the user can answer it.
+              answers[q.id] = { selected: [], text: '', skipped: false };
+              delete preSyncQuestionDrafts[q.id];
+              if (questions.length === 1) {
+                note = '';
+                preSyncNote = null;
+              }
+            }
+            changed = true;
+          }
+          continue;
+        }
+        resolvedCount += 1;
+        if (hit.state !== 'skipped' && hit.state !== 'dismissed') {
+          allResolvedSkipped = false;
+        }
+        const token = hit.needId + ':' + hit.state + ':' + JSON.stringify(hit.answer || null);
+        if (appliedDecisionTokens[q.id] === token) continue;
+        if (status === 'open' && !preSyncDraft) {
+          preSyncDraft = { answers: cloneAnswers(answers), note };
+        }
+        if (!preSyncQuestionDrafts[q.id]) {
+          preSyncQuestionDrafts[q.id] = cloneSingleAnswer(answers[q.id]);
+        }
+        if (questions.length === 1 && q.options.length > 0 && preSyncNote === null) {
+          preSyncNote = note;
+        }
+        appliedDecisionTokens[q.id] = token;
+        if (typeof hit.questionId === 'string' && hit.questionId) {
+          if (appliedDecisionQids[q.id] !== hit.questionId) learnedNewQid = true;
+          appliedDecisionQids[q.id] = hit.questionId;
+        }
+        refusedDuringPending.delete(q.id);
+        newlyAppliedCount += 1;
+        changed = true;
+        if (hit.state === 'skipped' || hit.state === 'dismissed') {
+          answers[q.id] = { selected: [], text: '', skipped: true };
+          if (questions.length === 1 && !hasPendingOrFailedNote) note = '';
+        } else {
+          const rawAns = hit.answer && typeof hit.answer === 'object' ? hit.answer : {};
+          const rawSel = Array.isArray(rawAns.selected)
+            ? rawAns.selected.filter((v) => typeof v === 'string' && v.trim())
+            : [];
+          const mappedSel = [];
+          const unmapped = [];
+          for (const chosen of rawSel) {
+            const mapped = q.options.length ? matchOptLabel(chosen, q.options) : null;
+            if (mapped) {
+              if (!mappedSel.includes(mapped)) mappedSel.push(mapped);
+            } else {
+              unmapped.push(chosen);
+            }
+          }
+          let finalSel = mappedSel;
+          if (!q.multiple && mappedSel.length > 1) {
+            finalSel = [mappedSel[0]];
+            unmapped.push(...mappedSel.slice(1));
+          }
+          const rawText = typeof rawAns.text === 'string' ? rawAns.text.trim() : '';
+          if (questions.length === 1 && q.options.length > 0) {
+            answers[q.id] = {
+              selected: finalSel,
+              text: unmapped.join(' · '),
+              skipped: false,
+            };
+            note = rawText;
+          } else {
+            const combined = [...unmapped, rawText].filter(Boolean).join('\\n');
+            answers[q.id] = {
+              selected: finalSel,
+              text: combined,
+              skipped: false,
+            };
+          }
+        }
+        syncedAnswerSnapshots[q.id] = answerSignature(answers[q.id]);
+      }
+      if (reopenedFromOptimistic && (autoResolvedFromSync || status !== 'open')) {
+        let hasUnmatchedBriefOnly = false;
+        let reopenedHadNonSkipped = false;
+        for (const q of questions) {
+          if (reopenedQids.has(q.id)) {
+            delete completedOutboxSnapshots[q.id];
+            if (!answers[q.id].skipped) reopenedHadNonSkipped = true;
+            continue;
+          }
+          const sibling = matchedByQid.get(q.id);
+          if (sibling) {
+            // Preserve sibling linked decisions that already succeeded so resend never
+            // reclassifies them as unmatched chat replies (unless the user edits them).
+            if (sibling.state !== 'open') {
+              completedOutboxSnapshots[q.id] = answerSignature(answers[q.id]);
+            }
+          } else if (!autoResolvedFromSync && status !== 'open') {
+            hasUnmatchedBriefOnly = true;
+            completedOutboxSnapshots[q.id] =
+              status === 'skipped' ? IGNORED_SIGNATURE : answerSignature(answers[q.id]);
+          }
+        }
+        // When the earlier sent ack delivered the note via chat outbox (either
+        // alongside brief-only questions or because all linked questions were
+        // skipped), remember the delivered note so retrying the refused linked
+        // decision does not resend the note unless the user edits it.
+        if (
+          !autoResolvedFromSync &&
+          status !== 'open' &&
+          note.trim() &&
+          (hasUnmatchedBriefOnly || !reopenedHadNonSkipped)
+        ) {
+          completedOutboxNoteSnapshot = note.trim();
+        }
+        status = 'open';
+        completedByNonce = null;
+        autoResolvedFromSync = false;
+        preSyncDraft = null;
+        recoveredWithoutSnapshot = false;
+        errorMsg = '';
+      } else if (resolvedCount === questions.length && newlyAppliedCount > 0) {
+        // While a brief submission is pending its host ack OR retains a failed
+        // or recovered unsent note, keep the card open until that note's own
+        // successful acknowledgement arrives. If the card was ALREADY closed by
+        // a sent ack, preserve its acknowledged provenance (autoResolvedFromSync
+        // stays false) so a later refusal still records delivered-note state.
+        if (status === 'open' && !(pendingAction !== null && activeNonce) && !hasPendingOrFailedNote) {
+          pendingAction = null;
+          activeNonce = null;
+          clearSlowTimer();
+          recoveredWithoutSnapshot = false;
+          errorMsg = '';
+          autoResolvedFromSync = true;
+          status = allResolvedSkipped ? 'skipped' : 'answered';
+        }
+      }
+      if (changed) {
+        save();
+        render();
+      }
+      return learnedNewQid;
+    };
+
     const initialSaved = getCardStore(cardId);
     if (Object.keys(initialSaved).length) {
       normalizeSaved(initialSaved);
@@ -2120,6 +2818,7 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
 
     const cardHandle = {
       id: cardId,
+      questionCount: questions.length,
       hydrate: () => {
         if (dirty) return;
         const saved = getCardStore(cardId);
@@ -2130,6 +2829,8 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
       },
       handleAck,
       reconcileActiveNonces,
+      getSyncDescriptors,
+      applyMatchedDecisions,
       setSelected: (qid, values) => {
         const q = questions.find((item) => item.id === qid);
         if (!q) return;
@@ -2285,6 +2986,156 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
     }
   };
 
+  const syncAllCardsDecisions = (decisionList) => {
+    if (!Array.isArray(decisionList)) return;
+    lastSyncedDecisions = decisionList;
+    const allSlots = [];
+    for (const card of cards) {
+      for (const desc of card.getSyncDescriptors()) {
+        allSlots.push({ card, desc });
+      }
+    }
+    if (!allSlots.length || !decisionList.length) return;
+    const totalQs = allSlots.length;
+    const claimed = new Set();
+    const matchedSlot = new Map();
+    const briefRefs = decisionList.filter((d) => d && d.referencesBrief === true);
+
+    const tryUnique = (slotIdx, pool, pred) => {
+      const hits = pool.filter((d) => d && !claimed.has(d.needId) && pred(d));
+      if (hits.length !== 1) return false;
+      claimed.add(hits[0].needId);
+      matchedSlot.set(slotIdx, hits[0]);
+      return true;
+    };
+
+    // Pass 1: Explicit IDs reserved across all cards first. Explicit targets
+    // are binding: a question declaring decisionId/needId/questionId
+    // never falls through to heuristically match a different decision.
+    const explicitSlots = new Set();
+    for (let i = 0; i < allSlots.length; i += 1) {
+      const { q, isSingleCard, cardNeedId, cardDecisionId, cardQuestionId } = allSlots[i].desc;
+      const explicitIds = [
+        q.needId,
+        q.decisionId,
+        q.questionId,
+        ...(isSingleCard ? [cardNeedId, cardDecisionId, cardQuestionId] : []),
+      ].filter(Boolean);
+      const qIdIsDecisionBinding = decisionList.some((d) => {
+        if (!d) return false;
+        const qIds = Array.isArray(d.questionIds) ? d.questionIds : [];
+        return q.id === d.needId || (d.questionId && q.id === d.questionId) || qIds.includes(q.id);
+      });
+      if (explicitIds.length > 0 || qIdIsDecisionBinding) explicitSlots.add(i);
+      tryUnique(i, decisionList, (d) => {
+        const qIds = Array.isArray(d.questionIds) ? d.questionIds : [];
+        for (const id of explicitIds) {
+          if (id === d.needId || (d.questionId && id === d.questionId) || qIds.includes(id)) {
+            return true;
+          }
+        }
+        return q.id === d.needId || (d.questionId && q.id === d.questionId) || qIds.includes(q.id);
+      });
+    }
+
+    const openBriefRefs = briefRefs.filter((d) => d.state === 'open');
+    const resolvedBriefRefs = briefRefs.filter((d) => d.state !== 'open');
+
+    // Pass 2: Brief-referencing exact/normalized question text matches. Active
+    // open decisions take priority over historical resolved ones; among
+    // historical resolutions of the same question text, the newest (first in
+    // sorted order) wins. Reject ambiguous matches when multiple slots match
+    // the same decision by text.
+    const runTextPass = (pool, pickFirst) => {
+      const textMatches = new Map();
+      const textCounts = new Map();
+      for (let i = 0; i < allSlots.length; i += 1) {
+        if (matchedSlot.has(i) || explicitSlots.has(i)) continue;
+        const q = allSlots[i].desc.q;
+        const hits = pool.filter(
+          (d) =>
+            d &&
+            !claimed.has(d.needId) &&
+            (qTextsMatch(q.question, d.question) || qTextsMatch(q.question, d.title)),
+        );
+        const chosen = pickFirst ? hits[0] : hits.length === 1 ? hits[0] : null;
+        if (chosen) {
+          textMatches.set(i, chosen);
+          textCounts.set(chosen.needId, (textCounts.get(chosen.needId) || 0) + 1);
+        }
+      }
+      for (const [slotIdx, hit] of textMatches.entries()) {
+        if (textCounts.get(hit.needId) === 1 && !claimed.has(hit.needId)) {
+          claimed.add(hit.needId);
+          matchedSlot.set(slotIdx, hit);
+        }
+      }
+    };
+    runTextPass(openBriefRefs, false);
+    runTextPass(resolvedBriefRefs, true);
+
+    // Pass 3: Strictly unambiguous brief-referencing option-list matches & 1:1
+    // singleton, preferring active open candidates over historical resolutions.
+    const runOptionPass = (pool) => {
+      const optMatches = new Map();
+      const optCounts = new Map();
+      for (let i = 0; i < allSlots.length; i += 1) {
+        if (matchedSlot.has(i) || explicitSlots.has(i)) continue;
+        const q = allSlots[i].desc.q;
+        const hits = pool.filter(
+          (d) => d && !claimed.has(d.needId) && optListsMatch(q.options, d.options),
+        );
+        if (hits.length === 1) {
+          optMatches.set(i, hits[0]);
+          optCounts.set(hits[0].needId, (optCounts.get(hits[0].needId) || 0) + 1);
+        }
+      }
+      for (const [slotIdx, hit] of optMatches.entries()) {
+        if (optCounts.get(hit.needId) === 1 && !claimed.has(hit.needId)) {
+          claimed.add(hit.needId);
+          matchedSlot.set(slotIdx, hit);
+        }
+      }
+    };
+    runOptionPass(openBriefRefs);
+    runOptionPass(resolvedBriefRefs);
+    if (totalQs === 1 && !matchedSlot.has(0) && !explicitSlots.has(0)) {
+      const remainingOpen = openBriefRefs.filter((d) => d && !claimed.has(d.needId));
+      const remainingResolved = resolvedBriefRefs.filter((d) => d && !claimed.has(d.needId));
+      if (remainingOpen.length === 1) {
+        claimed.add(remainingOpen[0].needId);
+        matchedSlot.set(0, remainingOpen[0]);
+      } else if (remainingOpen.length === 0 && remainingResolved.length === 1) {
+        claimed.add(remainingResolved[0].needId);
+        matchedSlot.set(0, remainingResolved[0]);
+      }
+    }
+
+    const withdrawnPool = decisionList.filter((d) => d && d.state === 'withdrawn');
+    if (withdrawnPool.length > 0) {
+      for (let i = 0; i < allSlots.length; i += 1) {
+        if (matchedSlot.has(i)) continue;
+        const appliedQid = allSlots[i].desc.appliedQid;
+        if (!appliedQid) continue;
+        tryUnique(i, withdrawnPool, (d) => Boolean(d.questionId && d.questionId === appliedQid));
+      }
+    }
+
+    const byCard = new Map();
+    for (const card of cards) byCard.set(card, new Map());
+    for (const [slotIdx, hit] of matchedSlot.entries()) {
+      const slot = allSlots[slotIdx];
+      byCard.get(slot.card).set(slot.desc.q.id, hit);
+    }
+    let learnedAnyQid = false;
+    for (const card of cards) {
+      if (card.applyMatchedDecisions(byCard.get(card))) {
+        learnedAnyQid = true;
+      }
+    }
+    if (learnedAnyQid) registerCardBindings();
+  };
+
   window.addEventListener('message', (event) => {
     if (event.source !== window.parent || !event.data || typeof event.data !== 'object') return;
     if (event.data.type === 'river-pilot.ack') {
@@ -2303,12 +3154,79 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
         card.reconcileActiveNonces(event.data.activeNonces);
       }
       reconcileRetiredSync(event.data.activeNonces);
+      return;
+    }
+    if (event.data.type === 'river-pilot.decisions.sync') {
+      syncAllCardsDecisions(event.data.decisions);
     }
   });
 
+  const collectCardBindings = () => {
+    const ids = new Set();
+    for (const card of cards) {
+      for (const desc of card.getSyncDescriptors()) {
+        for (const id of [
+          desc.cardNeedId,
+          desc.cardDecisionId,
+          desc.cardQuestionId,
+          desc.appliedQid,
+          desc.q.id,
+          desc.q.needId,
+          desc.q.decisionId,
+          desc.q.questionId,
+        ]) {
+          if (id && ids.size < 128) ids.add(id);
+        }
+      }
+    }
+    return [...ids];
+  };
+
+  const collectCardDescriptors = () => {
+    const out = [];
+    for (const card of cards) {
+      if (out.length >= 32) break;
+      const descs = card.getSyncDescriptors();
+      if (!descs.length) continue;
+      const first = descs[0];
+      out.push({
+        cardId: first.cardId,
+        ...(first.cardDecisionId ? { decisionId: first.cardDecisionId } : {}),
+        ...(first.cardNeedId ? { needId: first.cardNeedId } : {}),
+        ...(first.cardQuestionId ? { questionId: first.cardQuestionId } : {}),
+        questions: descs.slice(0, 32).map((d) => ({
+          id: d.q.id,
+          question: String(d.q.question || ''),
+          options: Array.isArray(d.q.options) ? d.q.options.slice(0, 32) : [],
+          ...(d.q.needId ? { needId: d.q.needId } : {}),
+          ...(d.q.decisionId ? { decisionId: d.q.decisionId } : {}),
+          ...(d.q.questionId ? { questionId: d.q.questionId } : {}),
+        })),
+      });
+    }
+    return out;
+  };
+
   let booted = false;
+  const registerCardBindings = () => {
+    try {
+      const bindings = collectCardBindings();
+      const descriptors = collectCardDescriptors();
+      if (bindings.length || descriptors.length) {
+        window.parent.postMessage(
+          {
+            type: 'river-pilot.decisions.register',
+            ...(bindings.length ? { bindings } : {}),
+            ...(descriptors.length ? { cards: descriptors } : {}),
+          },
+          '*',
+        );
+      }
+    } catch {}
+  };
   const requestAckSync = () => {
     try {
+      registerCardBindings();
       window.parent.postMessage({ type: 'river-pilot.ack.sync.request' }, '*');
     } catch {}
   };
@@ -2341,6 +3259,9 @@ const BRIEF_QUESTIONS_RUNTIME = `(() => {
   window.RiverPilotBrief = {
     mountQuestions: (el, spec) => {
       const handle = mountQuestions(el, spec, cards.length);
+      if (handle && lastSyncedDecisions) {
+        syncAllCardsDecisions(lastSyncedDecisions);
+      }
       if (handle && booted) requestAckSync();
       return handle;
     },

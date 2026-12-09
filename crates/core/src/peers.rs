@@ -229,6 +229,9 @@ pub struct Peer {
     tail_dirty: std::sync::atomic::AtomicBool,
     /// A task runs the passes notices ask for (`refresh`).
     tail_running: std::sync::atomic::AtomicBool,
+    /// A `refresh` pass is queued on `syncing`; a whole transcript fetch
+    /// lets it go first between pages (`replica::complete_from`).
+    tail_waiting: std::sync::atomic::AtomicBool,
     /// Monotonic counter bumped on every selection change or control reconnect,
     /// so a `confirm_selection` barrier only confirms the latest selection.
     selection_seq: std::sync::atomic::AtomicU64,
@@ -482,6 +485,7 @@ impl Peer {
             listed: Mutex::new(tokio::time::Instant::now()),
             tail_dirty: std::sync::atomic::AtomicBool::new(false),
             tail_running: std::sync::atomic::AtomicBool::new(false),
+            tail_waiting: std::sync::atomic::AtomicBool::new(false),
             selection_seq: std::sync::atomic::AtomicU64::new(0),
             confirmed_selection: Mutex::new(None),
             sent_capabilities: Mutex::new(dial_capabilities()),
@@ -527,6 +531,11 @@ impl Peer {
     pub(crate) fn tail_idle(&self) -> bool {
         !self.tail_running.load(std::sync::atomic::Ordering::Acquire)
             && !self.tail_dirty.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether a log pass waits for `syncing`.
+    pub(crate) fn tail_waiting(&self) -> bool {
+        self.tail_waiting.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Whether the owner has confirmed `ControlMsg::Focus` for `thread_id`
@@ -1904,6 +1913,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::KEEP_AWAKE_STATE,
     link::CLOSE_IF_UNTITLED,
     link::THREAD_DIFF,
+    link::RESOLVED_DECISIONS,
     link::APPROVE_FOR_THREAD,
     link::LINKED_SIGN_IN,
     link::REQUEST_OUTCOMES,
@@ -4146,7 +4156,9 @@ fn refresh(core: &Core, peer: &Arc<Peer>) {
     core.runtime().clone().spawn(async move {
         loop {
             while peer.tail_dirty.swap(false, Ordering::AcqRel) {
+                peer.tail_waiting.store(true, Ordering::Release);
                 let _one_at_a_time = peer.syncing.lock().await;
+                peer.tail_waiting.store(false, Ordering::Release);
                 if !listed(&core, &peer) || !peer.synced() {
                     break;
                 }

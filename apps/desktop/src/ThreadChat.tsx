@@ -1,4 +1,5 @@
 import {
+  createContext,
   Fragment,
   memo,
   useCallback,
@@ -2363,6 +2364,7 @@ export const Transcript = memo(function Transcript({
   totals?: string;
 }) {
   const heldAnswers = useHeldAnswers(threadId);
+  const [openedPreviews] = useState<OpenedPreviews>(() => new Map());
   const toolFiles = useMemo(() => ({ cwd, open: openDocument }), [cwd, openDocument]);
   const references = useContext(ThreadRepositories);
   const briefs = useContext(DecisionBriefs);
@@ -2630,36 +2632,38 @@ export const Transcript = memo(function Transcript({
     );
   return (
     <CutText.Provider value={!!listed}>
-      <ToolFiles.Provider value={toolFiles}>
-        {delivered.map((item) => (
-          <DeliveredAnswer key={item.id} threadId={threadId} question={item.id} />
-        ))}
-        {rows.flatMap((row) =>
-          row.kind === 'collapsed'
-            ? [
-                <CollapsedUpdates
-                  key={row.id}
-                  span={row}
-                  cwd={cwd}
-                  references={references}
-                  liveTasks={liveTasks}
-                  openDocument={openDocument}
-                  fail={fail}
-                  fork={fork}
-                />,
-              ]
-            : sends.get(row.id)?.state === 'failed'
+      <OpenedPreviews value={openedPreviews}>
+        <ToolFiles.Provider value={toolFiles}>
+          {delivered.map((item) => (
+            <DeliveredAnswer key={item.id} threadId={threadId} question={item.id} />
+          ))}
+          {rows.flatMap((row) =>
+            row.kind === 'collapsed'
               ? [
-                  render(row),
-                  <PendingSendError
-                    key={`${row.id}:send-error`}
-                    send={sends.get(row.id)!}
+                  <CollapsedUpdates
+                    key={row.id}
+                    span={row}
+                    cwd={cwd}
+                    references={references}
+                    liveTasks={liveTasks}
+                    openDocument={openDocument}
                     fail={fail}
+                    fork={fork}
                   />,
                 ]
-              : [render(row)],
-        )}
-      </ToolFiles.Provider>
+              : sends.get(row.id)?.state === 'failed'
+                ? [
+                    render(row),
+                    <PendingSendError
+                      key={`${row.id}:send-error`}
+                      send={sends.get(row.id)!}
+                      fail={fail}
+                    />,
+                  ]
+                : [render(row)],
+          )}
+        </ToolFiles.Provider>
+      </OpenedPreviews>
     </CutText.Provider>
   );
 });
@@ -2852,6 +2856,18 @@ function CollapsedEntry({
   );
 }
 
+type OpenedPreviews = Map<string, { seq: number; through: number }>;
+
+/** The items of each turns-preview span left open in this transcript, by its first item: each loaded span holding one opens. */
+const OpenedPreviews = createContext<OpenedPreviews>(new Map());
+
+function openedPreview(opened: OpenedPreviews, item: Item) {
+  if (opened.has(item.id)) return item.id;
+  if (item.seq === undefined) return;
+  for (const [id, { seq, through }] of opened)
+    if (item.seq >= seq && item.seq <= through) return id;
+}
+
 const CollapsedUpdates = memo(
   function CollapsedUpdates({
     span,
@@ -2883,6 +2899,15 @@ const CollapsedUpdates = memo(
     // Finished work says what it did; nothing is counted while any of it runs.
     const unfinished = items.some((item) => item.state === 'running' || item.state === 'pending');
     const done = span.active || unfinished ? '' : workDone(items);
+    const openedPreviews = useContext(OpenedPreviews);
+    if (!expanded && items.some((item) => openedPreview(openedPreviews, item))) setExpanded(true);
+    useEffect(() => {
+      if (!expanded) return;
+      for (const item of items) {
+        const id = openedPreview(openedPreviews, item);
+        if (id) openedPreviews.delete(id);
+      }
+    });
     return (
       <details
         ref={element}
@@ -2901,12 +2926,16 @@ const CollapsedUpdates = memo(
         data-complete="true"
         data-active={span.active || undefined}
         open={expanded}
-        onToggle={(event) => setExpanded(event.currentTarget.open)}
+        onToggle={(event) => {
+          const { open } = event.currentTarget;
+          if (span.itemId && span.seqs) {
+            if (open) openedPreviews.set(span.itemId, span.seqs);
+            else openedPreviews.delete(span.itemId);
+          }
+          setExpanded(open);
+        }}
       >
-        <summary
-          title={localTimestamp(span.startAt)}
-          onClick={span.entries.length ? closeWithMotion : (event) => event.preventDefault()}
-        >
+        <summary title={localTimestamp(span.startAt)} onClick={closeWithMotion}>
           <span>
             {span.events} {span.events === 1 ? 'event' : 'events'}
             {span.active ? (
@@ -2929,6 +2958,7 @@ const CollapsedUpdates = memo(
         </summary>
         {expanded && (
           <div className="work-content">
+            {!span.entries.length && <p role="status">Loading events…</p>}
             {span.entries.map((entry) =>
               entry.kind === 'work' ? (
                 <WorkContent key={entry.id} run={entry} />

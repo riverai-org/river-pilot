@@ -3,6 +3,7 @@ import { HtmlPreview } from './HtmlPreview';
 import type { QuoteTarget } from './QuoteSelection';
 import { prepareBriefHtml, type BriefTheme } from './briefHtml';
 import { briefPagePath } from './pageBridge';
+import type { NeedsHuman } from './types';
 
 function currentDocumentTheme(): BriefTheme {
   return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
@@ -44,6 +45,7 @@ export function RichHtmlBrief({
   quoteTarget,
   replyTarget,
   pageReplies = false,
+  needsHuman,
   toolbar,
 }: {
   /** Persisted brief artifact ID; absent on unsaved drafts (keeps replies & state off). */
@@ -58,6 +60,8 @@ export function RichHtmlBrief({
   replyTarget?: QuoteTarget;
   /** Opt-in (`config.pageReplies`) enabling gesture-gated replies from this brief. */
   pageReplies?: boolean;
+  /** Needs-you decision cards for two-way linking with inline `<section data-rp-questions>` cards. */
+  needsHuman?: NeedsHuman[];
   /** Action row target where the brief's reply-permission toggle icon portals once answered. */
   toolbar?: HTMLElement | null;
 }) {
@@ -85,6 +89,7 @@ export function RichHtmlBrief({
       pageReplies={repliesActive}
       pageStateEnabled={hasPersistedBrief}
       syntheticIdentity={hasPersistedBrief}
+      needsHuman={needsHuman}
       toolbar={toolbar}
     />
   );

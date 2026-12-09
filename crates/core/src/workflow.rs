@@ -97,6 +97,7 @@ pub(crate) const REPLAY: &[(&str, Replay)] = &[
     ("import", Replay::Unsafe),
     ("board", Replay::Unsafe),
     ("resolve_need", Replay::Unsafe),
+    ("resolved_decisions", Replay::Safe),
     ("ask_question", Replay::Unsafe),
     ("answer_question", Replay::Safe),
     ("dismiss_question", Replay::Unsafe),
@@ -1940,6 +1941,11 @@ pub async fn execute(
             crate::needs_human::emit(core)?;
             resolved
         }
+        "resolved_decisions" => {
+            crate::needs_human::reconcile(core)?;
+            let reader = state.reader.lock();
+            json!(reader.resolved_decisions(id)?)
+        }
         "ask_question" => {
             let needs = state.store.lock().ask(id, input)?;
             crate::needs_human::emit(core)?;
@@ -3235,6 +3241,7 @@ pub async fn execute(
         "worktrees",
         "worktree_defaults",
         "thread_diff",
+        "resolved_decisions",
     ]
     .contains(&operation)
     {

@@ -591,6 +591,7 @@ impl Request {
                         | "pr_index"
                         | "import_candidates"
                         | "thread_diff"
+                        | "resolved_decisions"
                 ) =>
             {
                 Lane::Data
@@ -646,6 +647,9 @@ impl Request {
             }
             Request::Workflow { operation, .. } if operation == "thread_diff" => {
                 Some(crate::link::THREAD_DIFF)
+            }
+            Request::Workflow { operation, .. } if operation == "resolved_decisions" => {
+                Some(crate::link::RESOLVED_DECISIONS)
             }
             // A daemon from before would record the answer without its
             // pictures and say it was answered.
@@ -3646,6 +3650,17 @@ fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>>
                     peer.session.connected() && peer.runs(crate::link::THREAD_DIFF)
                 });
                 return Ok(asks.then(|| (host, request.clone())));
+            }
+            if operation == "resolved_decisions"
+                && let crate::peers::Owner::Peer(host) = crate::peers::owner(core, thread_id)
+            {
+                let asks = peers.get(&host).is_some_and(|peer| {
+                    peer.session.connected() && peer.runs(crate::link::RESOLVED_DECISIONS)
+                });
+                return Ok(asks.then(|| (host, request.clone())));
+            }
+            if operation == "resolved_decisions" {
+                return Ok(None);
             }
             if matches!(operation.as_str(), "details" | "activity")
                 && let crate::peers::Owner::Peer(host) = crate::peers::owner(core, thread_id)

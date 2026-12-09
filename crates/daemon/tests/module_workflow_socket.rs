@@ -391,17 +391,20 @@ async fn control_socket_extension_cancellation_pipelined_drain_race_and_shared_c
             .is_none()
     );
 
-    // 3. Writer failure while client's write half stays OPEN (`Shutdown::Read`):
-    //    an earlier large echo reply hits broken pipe in the writer task while
-    //    the subsequent gated workflow is running; `out.closed()` cancels the
-    //    workflow even with no read EOF, and still drains the trailing mutation.
-    let writer_item = format!("{thread_id}:writer-dead");
-    let std_stream = std::os::unix::net::UnixStream::connect(&dirs.socket)?;
-    std_stream.set_nonblocking(true)?;
-    let mut half_closed = UnixStream::from_std(std_stream)?;
+    // 3a. Backpressured large reply on a real Unix socket (all Unix OSes):
+    //     a 300 KiB echo reply exceeds both macOS's 8 KiB and Linux's ~180 KiB
+    //     AF_UNIX socket buffers, leaving the writer task backpressured while
+    //     the subsequent gated workflow persists its approval. Closing the
+    //     client cancels the gated workflow and drains the trailing ordinary
+    //     mutation without wedging on the stalled reply. (Cross-platform
+    //     dead-writer cancellation without read EOF is verified
+    //     deterministically in `control_calls_tests` because macOS XNU AF_UNIX
+    //     `SHUT_RD` never signals EPIPE or `EVFILT_WRITE` wakeup to the peer.)
+    let backpressure_item = format!("{thread_id}:writer-backpressure");
+    let mut backpressured = connect_socket(&dirs).await?;
     let big_payload = "x".repeat(300 * 1024);
-    let mut half_wire = String::new();
-    half_wire.push_str(&wire_call(
+    let mut bp_wire = String::new();
+    bp_wire.push_str(&wire_call(
         60,
         Request::Workflow {
             thread_id: thread_id.clone(),
@@ -409,42 +412,105 @@ async fn control_socket_extension_cancellation_pipelined_drain_race_and_shared_c
             input: Some(json!({"blob": big_payload})),
         },
     )?);
-    half_wire.push_str(&wire_call(
+    bp_wire.push_str(&wire_call(
         61,
         Request::Workflow {
             thread_id: thread_id.clone(),
             operation: "ext_socket_gated".into(),
-            input: Some(json!({"id": "writer-dead", "text": "Cancel on dead writer"})),
+            input: Some(json!({
+                "id": "writer-backpressure",
+                "text": "Cancel with backpressured writer",
+            })),
         },
     )?);
-    half_wire.push_str(&wire_call(
+    bp_wire.push_str(&wire_call(
         62,
         Request::Act {
             action: Action::SetTitle {
                 id: thread_id.clone(),
-                title: "After Dead Writer".into(),
+                title: "After Backpressured Close".into(),
             },
         },
     )?);
-    half_closed.write_all(half_wire.as_bytes()).await?;
-    half_closed.flush().await?;
-    // Close ONLY our read half (`SHUT_RD`): daemon's writer gets EPIPE on the
-    // 300 KB reply while our write half stays open (daemon sees NO read EOF).
-    let std_half = half_closed.into_std()?;
-    std_half.shutdown(std::net::Shutdown::Read)?;
+    backpressured.write_all(bp_wire.as_bytes()).await?;
+    backpressured.flush().await?;
+    until("writer-backpressure approval persisted", || async {
+        Ok(thread_row(&dirs, &thread_id).await?["status"] == "idle"
+            && item_row(&dirs, &thread_id, &backpressure_item)
+                .await?
+                .is_some_and(|item| item["state"] == "pending"))
+    })
+    .await?;
+    drop(backpressured);
     until(
-        "dead writer cancels gated workflow without read EOF and drains trailing mutation",
+        "backpressured close cancels gated workflow and drains trailing mutation",
         || async {
             let row = thread_row(&dirs, &thread_id).await?;
             Ok(row["status"] == "idle"
-                && row["title"] == "After Dead Writer"
-                && item_row(&dirs, &thread_id, &writer_item)
+                && row["title"] == "After Backpressured Close"
+                && item_row(&dirs, &thread_id, &backpressure_item)
                     .await?
-                    .is_none_or(|item| item["state"] == "resolved" && item["text"] == "Declined"))
+                    .is_some_and(|item| item["state"] == "resolved" && item["text"] == "Declined"))
         },
     )
     .await?;
-    drop(std_half);
+
+    // 3b. Linux AF_UNIX `Shutdown::Read` before writing: shutting down our read
+    //     half before sending the echo request ensures Linux returns EPIPE on
+    //     the first write (avoiding the race where a pre-filled buffer parks
+    //     the writer in epoll_wait, which `SHUT_RD` does not wake) while our
+    //     write half stays open (daemon sees NO read EOF).
+    #[cfg(target_os = "linux")]
+    {
+        let writer_item = format!("{thread_id}:writer-dead");
+        let std_stream = connect_socket(&dirs).await?.into_std()?;
+        std_stream.shutdown(std::net::Shutdown::Read)?;
+        std_stream.set_nonblocking(true)?;
+        let mut half_closed = UnixStream::from_std(std_stream)?;
+        let mut half_wire = String::new();
+        half_wire.push_str(&wire_call(
+            63,
+            Request::Workflow {
+                thread_id: thread_id.clone(),
+                operation: "ext_socket_echo".into(),
+                input: Some(json!({"ping": true})),
+            },
+        )?);
+        half_wire.push_str(&wire_call(
+            64,
+            Request::Workflow {
+                thread_id: thread_id.clone(),
+                operation: "ext_socket_gated".into(),
+                input: Some(json!({"id": "writer-dead", "text": "Cancel on dead writer"})),
+            },
+        )?);
+        half_wire.push_str(&wire_call(
+            65,
+            Request::Act {
+                action: Action::SetTitle {
+                    id: thread_id.clone(),
+                    title: "After Dead Writer".into(),
+                },
+            },
+        )?);
+        half_closed.write_all(half_wire.as_bytes()).await?;
+        half_closed.flush().await?;
+        until(
+            "dead writer cancels gated workflow without read EOF and drains trailing mutation",
+            || async {
+                let row = thread_row(&dirs, &thread_id).await?;
+                Ok(row["status"] == "idle"
+                    && row["title"] == "After Dead Writer"
+                    && item_row(&dirs, &thread_id, &writer_item)
+                        .await?
+                        .is_none_or(|item| {
+                            item["state"] == "resolved" && item["text"] == "Declined"
+                        }))
+            },
+        )
+        .await?;
+        drop(half_closed);
+    }
 
     // 4a. Completion-first ordering: approve completes, client reads reply and
     //     immediately disconnects while a trailing retained mutation drains.

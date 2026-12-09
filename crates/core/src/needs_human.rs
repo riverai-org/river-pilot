@@ -1234,7 +1234,7 @@ impl Store {
         };
         writable(&tx, thread)?;
         tx.execute(
-            "UPDATE human_decisions SET body=json_remove(body,'$.resolved','$.resolvedAt','$.resolution','$.proposalOf') WHERE id=?1",
+            "UPDATE human_decisions SET body=json_remove(body,'$.resolved','$.resolvedAt','$.resolution','$.proposalOf','$.answer') WHERE id=?1",
             [id],
         )?;
         tx.execute(
@@ -1298,6 +1298,127 @@ impl Store {
             "SELECT body FROM human_decisions WHERE (?1 IS NULL OR thread_id=?1) AND json_extract(body,'$.resolved')=1 ORDER BY json_extract(body,'$.resolvedAt') DESC LIMIT 100",
             [thread],
         )
+    }
+
+    /// Resolved decision cards for one thread, newest first (bounded to 100),
+    /// each enriched with the recorded user `answer` (`selected`, `text`,
+    /// `skipped`) when available, plus synthetic entries for replaced question
+    /// items whose `human_decisions` row was overwritten by re-declaration.
+    /// Safe on a read-only connection.
+    pub(crate) fn resolved_decisions(&self, thread: &str) -> Result<Vec<Value>> {
+        let mut items = rows(
+            &self.conn,
+            "SELECT body FROM human_decisions \
+             WHERE thread_id=?1 \
+               AND json_extract(body,'$.resolved')=1 \
+               AND coalesce(json_extract(body,'$.declaredKind'),'decision')='decision' \
+               AND json_extract(body,'$.declaredAction') IS NOT 1 \
+             ORDER BY json_extract(body,'$.resolvedAt') DESC LIMIT 100",
+            [thread],
+        )?;
+        let mut seen_questions = std::collections::HashSet::new();
+        for item in &mut items {
+            self.attach_resolution_answer(item)?;
+            if let Some(qid) = item["questionId"].as_str() {
+                seen_questions.insert(qid.to_owned());
+            }
+        }
+        let historical_items = rows(
+            &self.conn,
+            "SELECT body FROM items \
+             WHERE thread_id=?1 \
+               AND json_extract(body,'$.kind')='question' \
+               AND json_extract(body,'$.state')='resolved' \
+               AND coalesce(json_extract(body,'$.request.blocking'), 0)=0 \
+             ORDER BY seq DESC LIMIT 100",
+            [thread],
+        )?;
+        for q_item in historical_items {
+            let Some(qid) = q_item["id"].as_str() else {
+                continue;
+            };
+            if seen_questions.contains(qid) {
+                continue;
+            }
+            let skip_reason = q_item["request"]["skipReason"].as_str();
+            let (resolution, answer) = if let Some(reason) = skip_reason {
+                if reason != "Needs you: replaced" && reason != "Needs you: resolved_by_thread" {
+                    continue;
+                }
+                ("resolved_by_thread", None)
+            } else if q_item["request"]["dismissed"] == true {
+                (
+                    "not answered",
+                    Some(json!({"selected": [], "text": "", "skipped": true})),
+                )
+            } else if let Some(ans) = q_item
+                .pointer("/request/questions/0/answer")
+                .filter(|v| v.is_object())
+                .cloned()
+            {
+                let res = if ans["skipped"] == true {
+                    "not answered"
+                } else {
+                    "answered"
+                };
+                (res, Some(ans))
+            } else {
+                continue;
+            };
+            seen_questions.insert(qid.to_owned());
+            let mut synthetic = json!({
+                "id": format!("decision:{thread}:replaced:{qid}"),
+                "kind": "decision",
+                "declaredKind": "decision",
+                "dismissed": false,
+                "version": qid,
+                "title": q_item["text"].as_str().unwrap_or_default(),
+                "threadId": thread,
+                "questionId": qid,
+                "itemId": qid,
+                "resolved": true,
+                "resolvedAt": q_item["doneAt"],
+                "resolution": resolution,
+                "question": q_item,
+            });
+            if let Some(ans) = answer {
+                synthetic["answer"] = ans;
+            }
+            items.push(synthetic);
+        }
+        Ok(items)
+    }
+
+    /// Backfills `$.answer` on a resolved decision row from its stored question
+    /// item when the row was resolved before `resolve_need_row` persisted the
+    /// answer payload directly.
+    pub(crate) fn attach_resolution_answer(&self, decision: &mut Value) -> Result<()> {
+        if decision["resolved"] != true
+            || decision.get("answer").is_some()
+            || !matches!(
+                decision["resolution"].as_str(),
+                Some("answered" | "not answered")
+            )
+        {
+            return Ok(());
+        }
+        let (Some(thread_id), Some(question_id)) = (
+            decision["threadId"].as_str(),
+            decision["questionId"].as_str(),
+        ) else {
+            return Ok(());
+        };
+        if let Some(item) = rows(
+            &self.conn,
+            "SELECT body FROM items WHERE thread_id=?1 AND id=?2",
+            params![thread_id, question_id],
+        )?
+        .pop()
+            && let Some(answer) = extract_question_answer(&item)
+        {
+            decision["answer"] = answer;
+        }
+        Ok(())
     }
 
     /// The user marks a declared action done: the card resolves, as the
@@ -1477,6 +1598,36 @@ impl Store {
     }
 }
 
+fn extract_question_answer(item: &Value) -> Option<Value> {
+    let request = item.get("request")?;
+    if request["dismissed"] == true {
+        return Some(json!({"selected": [], "text": "", "skipped": true}));
+    }
+    let questions = request.get("questions")?.as_array()?;
+    if questions.len() != 1 {
+        return None;
+    }
+    let answer = questions[0].get("answer").filter(|a| a.is_object())?;
+    let selected: Vec<Value> = answer
+        .get("selected")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let text = answer
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let skipped = answer["skipped"] == true;
+    let mut obj = json!({
+        "selected": selected,
+        "text": text,
+    });
+    if skipped {
+        obj["skipped"] = json!(true);
+    }
+    Some(obj)
+}
+
 pub(crate) fn resolve_need_row(
     conn: &Connection,
     need: &Value,
@@ -1527,6 +1678,13 @@ pub(crate) fn resolve_need_row(
             conn.execute(
                 "UPDATE items SET body=?3 WHERE thread_id=?1 AND id=?2",
                 params![need["threadId"].as_str(), question, item.to_string()],
+            )?;
+        } else if matches!(reason, "answered" | "not answered")
+            && let Some(answer) = extract_question_answer(&item)
+        {
+            conn.execute(
+                "UPDATE human_decisions SET body=json_set(body,'$.answer',json(?2)) WHERE id=?1",
+                params![need["id"].as_str(), answer.to_string()],
             )?;
         }
         changed_question = Some(item);
@@ -1601,7 +1759,7 @@ fn restore_dropped_decisions(conn: &Connection) -> Result<()> {
                 )?;
             }
             tx.execute(
-                "UPDATE human_decisions SET body=json_remove(body,'$.resolved','$.resolvedAt','$.resolution') WHERE id=?1",
+                "UPDATE human_decisions SET body=json_remove(body,'$.resolved','$.resolvedAt','$.resolution','$.answer') WHERE id=?1",
                 [id],
             )?;
             Ok(true)

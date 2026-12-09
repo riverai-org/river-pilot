@@ -2480,6 +2480,31 @@ pub async fn fetch_items(
     thread_id: &str,
     catch_up: &CatchUp,
 ) -> Result<Option<Fetched>> {
+    fetch(core, peer, thread_id, catch_up, false).await
+}
+
+/// A whole fetch stopped between its pages because a log pass waits for
+/// `peer.syncing`; its pages stay staged and the next fetch continues them.
+#[derive(Debug)]
+struct YieldedToTail;
+
+impl std::fmt::Display for YieldedToTail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a whole transcript fetch stopped for a waiting log pass")
+    }
+}
+
+impl std::error::Error for YieldedToTail {}
+
+/// `fetch_items`; with `yield_to_tail`, a whole fetch stops after a staged
+/// page while a log pass waits (`YieldedToTail`).
+async fn fetch(
+    core: &Core,
+    peer: &crate::peers::Peer,
+    thread_id: &str,
+    catch_up: &CatchUp,
+    yield_to_tail: bool,
+) -> Result<Option<Fetched>> {
     let kept = |core: &Core| core.state.store.lock().thread(thread_id).is_ok();
     let fetched = |answer: Value, brought: Brought, bytes: usize| {
         Ok(kept(core).then_some(Fetched {
@@ -2572,6 +2597,9 @@ pub async fn fetch_items(
         )?;
         if !more {
             break (token, cursor, reached);
+        }
+        if yield_to_tail && peer.tail_waiting() {
+            return Err(YieldedToTail.into());
         }
         staged = Some((token, cursor, reached));
     };
@@ -2889,36 +2917,48 @@ async fn complete_from(
 ) -> Result<()> {
     let host = peer.host.clone();
     let peer = peer.clone();
-    let one_at_a_time = peer.syncing.clone().lock_owned().await;
-    if core.state.store.lock().replica_complete(thread_id)? {
-        return Ok(());
-    }
-    // Ends the fetch however this ends: cancelled (the window's call was
-    // dropped during `fetch_items`), failed, or after the apply/drain task
-    // finishes below.
-    let mut ends = EndsFetch {
-        peer: peer.clone(),
-        thread_id: thread_id.to_owned(),
-        armed: true,
-    };
-    let (catch_up, generation) = {
-        let _held = peer.held.lock();
-        peer.fetching.lock().insert(thread_id.to_owned());
-        let store = core.state.store.lock();
-        let catch_up = match store.replica_deferred(thread_id)? {
-            Some(cu) if !cu.full() && cu.gone_after.is_some() => {
-                store.replica_refresh_deferred_catch_up(thread_id, cu)?
-            }
-            _ => store.replica_catch_up(thread_id)?,
+    let fetching = std::time::Instant::now();
+    let (one_at_a_time, mut ends, catch_up, generation, fetched) = loop {
+        let one_at_a_time = peer.syncing.clone().lock_owned().await;
+        if core.state.store.lock().replica_complete(thread_id)? {
+            return Ok(());
+        }
+        // Ends the fetch however this ends: cancelled (the window's call was
+        // dropped during `fetch_items`), failed, or after the apply/drain task
+        // finishes below.
+        let ends = EndsFetch {
+            peer: peer.clone(),
+            thread_id: thread_id.to_owned(),
+            armed: true,
         };
-        (
-            catch_up,
-            peer.generation.load(std::sync::atomic::Ordering::Relaxed),
-        )
+        let (catch_up, generation) = {
+            let _held = peer.held.lock();
+            peer.fetching.lock().insert(thread_id.to_owned());
+            let store = core.state.store.lock();
+            let catch_up = match store.replica_deferred(thread_id)? {
+                Some(cu) if !cu.full() && cu.gone_after.is_some() => {
+                    store.replica_refresh_deferred_catch_up(thread_id, cu)?
+                }
+                _ => store.replica_catch_up(thread_id)?,
+            };
+            (
+                catch_up,
+                peer.generation.load(std::sync::atomic::Ordering::Relaxed),
+            )
+        };
+        let fetched = fetch(core, &peer, thread_id, &catch_up, true).await;
+        if fetched
+            .as_ref()
+            .is_err_and(|error| error.is::<YieldedToTail>())
+        {
+            debug!(%thread_id, "a whole transcript fetch let a waiting log pass go first");
+            drop(ends);
+            drop(one_at_a_time);
+            continue;
+        }
+        break (one_at_a_time, ends, catch_up, generation, fetched);
     };
     let is_full = catch_up.full();
-    let fetching = std::time::Instant::now();
-    let fetched = fetch_items(core, &peer, thread_id, &catch_up).await;
     if peer.generation.load(std::sync::atomic::Ordering::Relaxed) != generation {
         let mut held = peer.held.lock();
         peer.fetching.lock().remove(thread_id);

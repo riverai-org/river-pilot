@@ -912,6 +912,29 @@ export interface NeedsHuman {
   body?: string;
   /** For an action: when it is due, RFC 3339. */
   due?: string;
+  /** Question item ID linked to a declared decision card (persisted on resolved rows). */
+  questionId?: string;
+  /** Whether a declared decision has been resolved. */
+  resolved?: boolean;
+  /** RFC 3339 timestamp when a declared decision was resolved. */
+  resolvedAt?: string;
+  /** Resolution reason (e.g. `'answered'`, `'not answered'`, `'replaced'`). */
+  resolution?: string;
+  /** Persisted declaration snapshot on `human_decisions` rows. */
+  declaration?: {
+    kind?: 'decision' | 'pr_approval' | 'action';
+    url?: string;
+    title?: string;
+    question?: string;
+    blocked_on?: string;
+    context?: string;
+    options?: string[];
+    multiple?: boolean;
+    recommendation?: string;
+    recommendations?: string[];
+  };
+  /** Recorded user answer when a decision card has been resolved (`selected`, `text`, `skipped`). */
+  answer?: Answer;
 }
 
 /** Overflow target metadata on a free-tier quota limit card (`NeedsYouNotice`). */
