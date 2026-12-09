@@ -277,6 +277,14 @@ import {
 import { threadWaitLabel } from './ThreadWaits';
 import { DestinationNav, DestinationPage } from './DestinationPage';
 import { CONVERSATION_MIN, layoutMode, useLayoutMode, useSheets } from './layoutMode';
+import {
+  buildTrayState,
+  pendingTrayControlsKey,
+  trayStateKey,
+  type PendingTrayControl,
+  type TrayOpenTarget,
+  type TrayStatePayload,
+} from './trayMenu';
 import { destinationName, inboxCounts, type Destination } from './destinations';
 import { shownNeed } from './citationMarkers';
 import {
@@ -1698,6 +1706,38 @@ export function App() {
   useEffect(() => {
     if (initialized) void invoke('attach_badge', { count: waiting || null }).catch(fail);
   }, [initialized, waiting, fail]);
+  // System tray notification dot and dynamic menu (Needs you + 3 most recent threads).
+  const trayPendingControlsKey = useMemo(() => pendingTrayControlsKey(state.items), [state.items]);
+  const trayKey = useMemo(
+    () =>
+      trayStateKey(
+        buildTrayState({
+          threads: state.threads,
+          needsHuman: state.needsHuman ?? [],
+          closableIds: closable,
+          pendingControls: trayPendingControlsKey
+            ? (JSON.parse(trayPendingControlsKey) as PendingTrayControl[])
+            : [],
+          heldAnswers: allHeldAnswers,
+          resolvedControls,
+          isUnread: (t) => shownUnread(t, viewedId, markedUnread),
+        }),
+      ),
+    [
+      state.threads,
+      state.needsHuman,
+      closable,
+      trayPendingControlsKey,
+      allHeldAnswers,
+      resolvedControls,
+      viewedId,
+      markedUnread,
+    ],
+  );
+  useEffect(() => {
+    if (!initialized) return;
+    void invoke('set_tray_state', { state: JSON.parse(trayKey) as TrayStatePayload }).catch(fail);
+  }, [initialized, trayKey, fail]);
   /** The window's link returns (`linkReturns`) this effect has acted on. */
   const returnsSeen = useRef(linkReturns());
   /**
@@ -3066,6 +3106,20 @@ export function App() {
       if (payload === 'new-thread-dialog') nativeNewThreadDialog();
       if (payload === 'import-sessions') nativeImportSessions();
       if (payload === 'open_prs') nativeShowPullRequests();
+    });
+    return () => {
+      void listener.then((stop) => stop());
+    };
+  }, []);
+  const openFromTray = useEffectEvent((target: TrayOpenTarget) => {
+    setSettings(false);
+    closeSheet('threads');
+    if (target.itemId || target.needId) openNeed(target.threadId, target.itemId, target.needId);
+    else openLinkedThread(target.threadId);
+  });
+  useEffect(() => {
+    const listener = listen<TrayOpenTarget>('river-pilot-tray-open', ({ payload }) => {
+      openFromTray(payload);
     });
     return () => {
       void listener.then((stop) => stop());

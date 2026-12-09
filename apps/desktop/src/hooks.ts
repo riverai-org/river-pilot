@@ -153,38 +153,72 @@ export function claimEscape(e: KeyboardEvent): boolean {
   return true;
 }
 
-// Dialogs, menus, popovers and sheets open now that close on Escape.
-let escapeOverlays = 0;
+// Blocking dialogs, menus, and popovers (`useEscape`) that take Escape above previews and sheets.
+let escapeModals = 0;
+// In-sheet pane overlays such as a find bar (`useEscapeOverlay`) that take Escape before a sheet.
+let escapePaneOverlays = 0;
+// Hover/peek previews (`useEscapePreview`) that sit above a sheet (`useEscapeBeneath`) but below dialogs/menus (`useEscape`).
+let escapePreviews = 0;
+// Sheets registered with `useEscapeBeneath`.
+let escapeSheets = 0;
 
 export function useEscape(active: boolean, close: () => void) {
   useEffect(() => {
     if (!active) return;
-    escapeOverlays += 1;
+    escapeModals += 1;
     const onKey = (e: KeyboardEvent) => {
       if (claimEscape(e)) close();
     };
     window.addEventListener('keydown', onKey);
     return () => {
-      escapeOverlays -= 1;
+      escapeModals -= 1;
       window.removeEventListener('keydown', onKey);
     };
   }, [active, close]);
 }
 
 /**
- * `useEscape` for a sheet that dialogs and menus open over: while one of them
- * is open the press is theirs, whichever opened first.
+ * `useEscape` for a hover/focus preview that sits above a containing sheet
+ * (`useEscapeBeneath`) and in-pane bars (`useEscapeOverlay`) while yielding
+ * Escape to blocking dialogs and menus (`useEscape`) opened above it.
+ */
+export function useEscapePreview(active: boolean, close: () => void) {
+  useEffect(() => {
+    if (!active) return;
+    escapePreviews += 1;
+    const onKey = (e: KeyboardEvent) => {
+      if (escapeModals === 0 && claimEscape(e)) close();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      escapePreviews -= 1;
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [active, close]);
+}
+
+/**
+ * `useEscape` for a sheet that dialogs, menus, find bars, and previews open
+ * over: while any of them is open the press is theirs, whichever opened first.
  */
 export function useEscapeBeneath(active: boolean, close: () => void) {
   useEffect(() => {
     if (!active) return;
-    escapeOverlays += 1;
+    escapeSheets += 1;
     const onKey = (e: KeyboardEvent) => {
-      if (escapeOverlays === 1 && claimEscape(e)) close();
+      if (
+        escapeModals === 0 &&
+        escapePaneOverlays === 0 &&
+        escapePreviews === 0 &&
+        escapeSheets === 1 &&
+        claimEscape(e)
+      ) {
+        close();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => {
-      escapeOverlays -= 1;
+      escapeSheets -= 1;
       window.removeEventListener('keydown', onKey);
     };
   }, [active, close]);
@@ -194,9 +228,9 @@ export function useEscapeBeneath(active: boolean, close: () => void) {
 export function useEscapeOverlay(active: boolean) {
   useEffect(() => {
     if (!active) return;
-    escapeOverlays += 1;
+    escapePaneOverlays += 1;
     return () => {
-      escapeOverlays -= 1;
+      escapePaneOverlays -= 1;
     };
   }, [active]);
 }

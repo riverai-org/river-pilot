@@ -70,6 +70,22 @@ pub async fn list(cwd: &str, owner: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// `owner`'s repositories as `list` last read them while that read is fresh,
+/// as `owner/name`; `None` otherwise. Never asks GitHub.
+pub fn cached(owner: &str) -> Option<Vec<String>> {
+    let cache = CACHE.lock();
+    let (read, names) = cache.get(&owner.to_ascii_lowercase())?;
+    (read.elapsed() < FRESH).then(|| names.clone())
+}
+
+/// Holds `names` as `owner`'s list, read now, as `list` would.
+#[cfg(test)]
+pub fn remember(owner: &str, names: Vec<String>) {
+    CACHE
+        .lock()
+        .insert(owner.to_ascii_lowercase(), (Instant::now(), names));
+}
+
 /// The names in `gh`'s output, refused when there are `LIMIT` of them: the
 /// owner may have more, so the list may not be complete.
 pub fn complete(owner: &str, output: &str) -> Result<Vec<String>> {

@@ -1,0 +1,209 @@
+{
+  "_comment": "PR references as River Pilot resolves them, read by both crates/core/src/pr_report_tests.rs (status lines) and tests/pr-reference-fixtures.test.tsx (chat links), which must agree. The workspace is `workspace`; `prs` are the thread's PRs (null: not known), `listed` GitHub's list for the owners as owner/name (null: not read); `expected` the PR URLs named, in order.",
+  "workspace": "https://github.com/acme/widgets",
+  "cases": [
+    {
+      "name": "a bare number is the workspace's",
+      "text": "Ready #12.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/widgets/pull/12"]
+    },
+    {
+      "name": "a bare number is the thread's own PR in another repository",
+      "text": "#1137 merged; #12 next.",
+      "prs": ["https://github.com/acme/hardware/pull/1137"],
+      "listed": ["acme/widgets"],
+      "expected": [
+        "https://github.com/acme/hardware/pull/1137",
+        "https://github.com/acme/widgets/pull/12"
+      ]
+    },
+    {
+      "name": "two repositories with that number leave it plain",
+      "text": "#686 merged.",
+      "prs": [
+        "https://github.com/acme/hardware/pull/686",
+        "https://github.com/acme/widgets/pull/686"
+      ],
+      "listed": ["acme/widgets"],
+      "expected": []
+    },
+    {
+      "name": "unknown PRs leave a bare number plain",
+      "text": "#12 merged; acme/infra#3 next.",
+      "prs": null,
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/infra/pull/3"]
+    },
+    {
+      "name": "an unread list leaves a number after a word plain",
+      "text": "PR #12 and hardware #1174; #13.",
+      "prs": [],
+      "listed": null,
+      "expected": ["https://github.com/acme/widgets/pull/13"]
+    },
+    {
+      "name": "a read list without the word makes it prose",
+      "text": "PR #12 merged.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/widgets/pull/12"]
+    },
+    {
+      "name": "a listed name resolves",
+      "text": "hardware#1174 merged.",
+      "prs": [],
+      "listed": ["acme/widgets", "acme/hardware"],
+      "expected": ["https://github.com/acme/hardware/pull/1174"]
+    },
+    {
+      "name": "an unresolved name names nothing",
+      "text": "hardware#1174 merged.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": []
+    },
+    {
+      "name": "a qualified reference makes other numbers ambiguous",
+      "text": "acme/hardware#5 and #6.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/hardware/pull/5"]
+    },
+    {
+      "name": "two numbers are no word and a number",
+      "text": "#1 #2",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": [
+        "https://github.com/acme/widgets/pull/1",
+        "https://github.com/acme/widgets/pull/2"
+      ]
+    },
+    {
+      "name": "emphasis, quotes and brackets of any script",
+      "text": "**#185**, “#186”, （#187） and PR—#188.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": [
+        "https://github.com/acme/widgets/pull/185",
+        "https://github.com/acme/widgets/pull/186",
+        "https://github.com/acme/widgets/pull/187",
+        "https://github.com/acme/widgets/pull/188"
+      ]
+    },
+    {
+      "name": "indented code in a quotation",
+      "text": ">     acme/hardware#1174\n\n#540 next.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/widgets/pull/540"]
+    },
+    {
+      "name": "a fence in a quotation",
+      "text": "> ```\n> acme/hardware#1174\n> ```\n\n#540 next.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/widgets/pull/540"]
+    },
+    {
+      "name": "a fence in a list item",
+      "text": "- Ran:\n\n  ```\n  acme/hardware#1174\n  ```\n\n#540 next.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/widgets/pull/540"]
+    },
+    {
+      "name": "indented code after a list",
+      "text": "- item\n\nDone.\n\n    acme/hardware#1174\n\n#540 next.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/widgets/pull/540"]
+    },
+    {
+      "name": "a list item's continuation is prose",
+      "text": "- Merged:\n\n    acme/hardware#1174 today.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/hardware/pull/1174"]
+    },
+    {
+      "name": "HTML",
+      "text": "<div>acme/hardware#1174</div>\n\n#540 next.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/widgets/pull/540"]
+    },
+    {
+      "name": "math",
+      "text": "$acme/hardware#1174$ and #540 next.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/widgets/pull/540"]
+    },
+    {
+      "name": "an escaped number",
+      "text": "\\#109 and #111.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/widgets/pull/111"]
+    },
+    {
+      "name": "a text with an entity",
+      "text": "&#35;110 and #111.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": []
+    },
+    {
+      "name": "a heading holds no reference",
+      "text": "# Heading #101\n\n#102 next.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/widgets/pull/102"]
+    },
+    {
+      "name": "a heading names a repository",
+      "text": "# acme/hardware\n\n#540 next.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": []
+    },
+    {
+      "name": "a path in code names nothing",
+      "text": "Edited `src/main.rs` and `origin/main`; #12 is up.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/widgets/pull/12"]
+    },
+    {
+      "name": "a file link names nothing",
+      "text": "[spec](docs/spec.md#2) and #15.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/widgets/pull/15"]
+    },
+    {
+      "name": "a GitHub link's target names its PR",
+      "text": "See [the fix](https://github.com/acme/hardware/pull/5); #14 next.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": ["https://github.com/acme/hardware/pull/5"]
+    },
+    {
+      "name": "a repository named at a sentence's end",
+      "text": "Merged in hardware. #540 is next.",
+      "prs": ["https://github.com/acme/hardware/pull/1"],
+      "listed": ["acme/widgets"],
+      "expected": []
+    },
+    {
+      "name": "a two-part path in prose",
+      "text": "Edited hardware/src; #540 next.",
+      "prs": [],
+      "listed": ["acme/widgets"],
+      "expected": []
+    }
+  ]
+}

@@ -643,6 +643,75 @@ async fn record_reads_run_on_a_reader_and_leave_the_write_connection_free() -> R
     Ok(())
 }
 
+/// The `details` a chat reads carry the PRs its references resolve against
+/// (`referencePrs`): every PR the thread attached, a delegated child's held
+/// by its top-level ancestor, also after Make independent. A replica's,
+/// served while the owner is offline, are unknown (`null`), never none.
+#[tokio::test]
+async fn a_chats_details_carry_its_prs_from_its_owner_and_none_from_a_replica() -> Result<()> {
+    struct Quiet;
+    impl Events for Quiet {
+        fn emit(&self, _: &str, _: Value) -> Result<()> {
+            Ok(())
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let state = Arc::new(State::new(
+        Install {
+            root: root.path().into(),
+            resource_dir: root.path().into(),
+            system_config_dir: root.path().into(),
+            version: "test".into(),
+        },
+        Store::open(root.path())?,
+        Config::default(),
+        None,
+    )?);
+    let core = Core::new(state, Arc::new(Quiet), Arc::new(NoopPlatform));
+    let merged = "https://github.com/acme/hardware/pull/1137";
+    let (parent, child) = {
+        let mut store = core.state.store.lock();
+        let parent = crate::store_tests::create(&mut store, root.path())?;
+        let child = crate::store_tests::create(&mut store, root.path())?;
+        let warp = store.create_warp("Hardware")?;
+        for id in [&parent, &child] {
+            store.assign_warp(id, Some(&warp.id))?;
+        }
+        store.delegate(&child, &parent)?;
+        store.save_pr(
+            &child,
+            json!({"id": merged, "url": merged, "state": "MERGED"}),
+        )?;
+        (parent, child)
+    };
+    let details = async |id: &str| {
+        crate::workflow::execute(&core, id, "details", json!({}), false)
+            .await
+            .map(|details| {
+                (
+                    details["referencePrs"].clone(),
+                    details["ownerOffline"].clone(),
+                )
+            })
+    };
+    // The child attached it; its ancestor holds it.
+    assert_eq!(details(&child).await?.0, json!([merged]));
+    assert_eq!(details(&parent).await?.0, json!([merged]));
+    // Made independent, the child still attached it.
+    core.state.store.lock().make_independent(&child)?;
+    assert_eq!(details(&child).await?.0, json!([merged]));
+    // Another host owns it now, offline: this daemon answers from its replica,
+    // which does not hold that host's PRs.
+    core.state.store.lock().conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.host','offline-host') WHERE id=?1",
+        [&child],
+    )?;
+    core.state.store.lock().reload_replica_owners()?;
+    assert_eq!(details(&child).await?, (Value::Null, json!(true)));
+    core.state.agent.shutdown();
+    Ok(())
+}
+
 /// `read_thread` runs on a reader, which cannot settle a need, so the
 /// `details` read settles them on the writer first: an agent reading a thread
 /// never sees a need its answer already settled.

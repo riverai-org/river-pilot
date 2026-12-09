@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { knownPrs, type PrContext } from '../src/githubRepositories';
 import { Markdown } from '../src/Markdown';
 import { writtenInstant } from '../src/localTimes';
 import { parseMarkdownTree } from '../src/markdownTree';
@@ -10,7 +11,16 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-function render(text: string, props: { at?: string; breaks?: boolean; repoUrl?: string } = {}) {
+function render(
+  text: string,
+  props: {
+    at?: string;
+    breaks?: boolean;
+    repoUrl?: string;
+    prs?: PrContext;
+    listed?: string[];
+  } = {},
+) {
   const container = document.createElement('div');
   container.innerHTML = renderToStaticMarkup(<Markdown text={text} {...props} />);
   return container;
@@ -154,7 +164,12 @@ describe('local time tooltips in Markdown', () => {
 
   it('keeps pull request links working alongside times', () => {
     const repoUrl = 'https://github.com/acme/app';
-    const body = render('#12 lands at 18:53 UTC, after #13.', { at, repoUrl });
+    const body = render('#12 lands at 18:53 UTC, after #13.', {
+      at,
+      repoUrl,
+      prs: knownPrs([]),
+      listed: [],
+    });
     expect([...body.querySelectorAll('a')].map((link) => link.getAttribute('href'))).toEqual([
       `${repoUrl}/pull/12`,
       `${repoUrl}/pull/13`,

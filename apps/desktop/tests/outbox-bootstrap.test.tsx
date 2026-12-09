@@ -156,6 +156,7 @@ beforeEach(() => {
         'attach_sync_progress',
         'attach_resumed',
         'attach_badge',
+        'set_tray_state',
         'tail_from',
         'attach_host',
         'compose_save_draft',

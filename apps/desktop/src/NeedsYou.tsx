@@ -111,7 +111,7 @@ export function openNeeds(needs: readonly NeedsHuman[]): HumanNeed[] {
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
 
-function needControlKey(need: HumanNeed): string | undefined {
+export function needControlKey(need: HumanNeed): string | undefined {
   if (need.kind === 'question' && need.itemId) return `${need.threadId}\0question:${need.itemId}`;
   if (need.kind === 'approval' && need.itemId) return `${need.threadId}\0approval:${need.itemId}`;
   if (need.kind === 'decision' && need.question?.state === 'pending')

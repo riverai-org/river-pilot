@@ -4,9 +4,9 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { workflow } from '../src/api';
-import { RepoUrls, ThreadRepositories } from '../src/githubRepositories';
+import { RepoUrls, ThreadRepositories, knownPrs } from '../src/githubRepositories';
 import { KEPT, useCommit } from '../src/githubCommits';
-import { DaemonCapabilities } from '../src/hooks';
+import { DaemonCapabilities, ThreadDirectory } from '../src/hooks';
 import { Markdown } from '../src/Markdown';
 import { PeerMessage } from '../src/PeerMessage';
 import { groupPeers } from '../src/peerRows';
@@ -17,11 +17,16 @@ import type { Item, NeedsHuman, Thread } from '../src/types';
 
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn().mockResolvedValue(() => {}) }));
-// The PR index lists one PR of `thread`, in gitops, so its chat knows that repository.
+// The PR index lists one PR of `thread`, in gitops, so its chat knows that repository, and one
+// in hardware that `worker`, a delegated child of `chief`, attached for it.
 vi.mock('../src/prIndex', () => ({
+  completeHosts: () => [],
   followPrIndex: (show: (index: object) => void) => {
     show({
-      prs: [{ threadId: 'thread', url: 'https://github.com/acme/gitops/pull/1' }],
+      prs: [
+        { threadId: 'thread', url: 'https://github.com/acme/gitops/pull/1' },
+        { threadId: 'chief', via: 'worker', url: 'https://github.com/acme/hardware/pull/1137' },
+      ],
       threads: [],
     });
     return () => {};
@@ -52,6 +57,8 @@ function github(known: string[]) {
   vi.mocked(workflow).mockImplementation(async (_thread, operation, input = {}) => {
     // A word that could be a plan ID prefix also reads the plan index, once.
     if (operation === 'plans') return { plans: [] };
+    // GitHub lists no other repository for the owner.
+    if (operation === 'github_repositories') return { repositories: [] };
     expect(operation).toBe('github_commits');
     const { shas } = input as { shas: string[] };
     return {
@@ -65,9 +72,20 @@ function github(known: string[]) {
   });
 }
 
+/** The threads the window knows, every one this machine's: the hosts whose PRs it holds. */
+const directory = ['thread', 'receiver', 'gitops-thread', 'chief', 'worker'].map((id) => ({
+  id,
+  title: id,
+  placement: 'active' as const,
+}));
+
 async function render(node: ReactNode, capabilities = ['github_commits']) {
   await act(async () =>
-    root.render(<DaemonCapabilities value={capabilities}>{node}</DaemonCapabilities>),
+    root.render(
+      <DaemonCapabilities value={capabilities}>
+        <ThreadDirectory value={directory}>{node}</ThreadDirectory>
+      </DaemonCapabilities>,
+    ),
   );
   // Lookups leave together after the render; their answers arrive on later turns.
   // A SHA one repository lacks is asked of the next on a later turn.
@@ -325,7 +343,15 @@ it('links references in a pending and an answered question to the thread reposit
   };
   for (const state of ['pending', 'resolved'] as const) {
     await render(
-      <ThreadRepositories value={{ repoUrl: appRepo, repositories: [gitops] }}>
+      // The thread's own PR #215 names its repository though the question names gitops too.
+      <ThreadRepositories
+        value={{
+          repoUrl: appRepo,
+          repositories: [gitops],
+          prs: knownPrs([`${appRepo}/pull/215`]),
+          listed: [],
+        }}
+      >
         <QuestionCard item={{ ...item, state }} fail={fail} />
       </ThreadRepositories>,
     );
@@ -356,6 +382,39 @@ it("links a peer message to its sender's repository, and River Pilot's to this t
     const [row] = groupPeers([peer(from)]);
     await render(
       <RepoUrls value={{ 'gitops-thread': gitops, receiver: appRepo }}>
+        <ThreadRepositories value={{ repoUrl: appRepo, prs: knownPrs([]), listed: [] }}>
+          <PeerMessage row={row as Extract<typeof row, { kind: 'peers' }>} fail={fail} />
+        </ThreadRepositories>
+      </RepoUrls>,
+      ['github_commits', 'github_repositories'],
+    );
+    await act(async () => {
+      const details = container.querySelector('details')!;
+      details.open = true;
+      details.dispatchEvent(new Event('toggle'));
+    });
+    expect(links(container.querySelector('.user-text')!)).toEqual(
+      repository ? [['#42', `${repository}/pull/42`]] : [],
+    );
+  }
+});
+
+it("links a delegated child's number to the PR it attached, which its ancestor holds", async () => {
+  github([]);
+  for (const from of ['worker', 'chief']) {
+    const [row] = groupPeers([
+      {
+        id: `peer-${from}`,
+        threadId: 'receiver',
+        kind: 'peer',
+        state: 'complete',
+        from,
+        text: '#1137 merged.',
+        peer: { kind: 'message' },
+      },
+    ]);
+    await render(
+      <RepoUrls value={{ worker: appRepo, chief: appRepo, receiver: appRepo }}>
         <ThreadRepositories value={{ repoUrl: appRepo }}>
           <PeerMessage row={row as Extract<typeof row, { kind: 'peers' }>} fail={fail} />
         </ThreadRepositories>
@@ -366,9 +425,9 @@ it("links a peer message to its sender's repository, and River Pilot's to this t
       details.open = true;
       details.dispatchEvent(new Event('toggle'));
     });
-    expect(links(container.querySelector('.user-text')!)).toEqual(
-      repository ? [['#42', `${repository}/pull/42`]] : [],
-    );
+    expect(links(container.querySelector('.user-text')!), from).toEqual([
+      ['#1137', 'https://github.com/acme/hardware/pull/1137'],
+    ]);
   }
 });
 

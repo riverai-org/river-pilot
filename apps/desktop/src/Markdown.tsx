@@ -31,6 +31,7 @@ import { ChatFontSize } from './chatTypography';
 import { MermaidDiagram } from './MermaidDiagram';
 import { fencedSource, Tex } from './MarkdownMath';
 import { mathPlugins } from './mathPlugins';
+import type { PrContext } from './githubRepositories';
 import { remarkPrLinks } from './prLinks';
 import { PrLink } from './PrLink';
 import { pullRequestUrl } from './prPreviews';
@@ -122,6 +123,7 @@ export const Markdown = memo(function Markdown({
   threadId,
   repoUrl,
   repositories,
+  prs,
   listed,
   at,
   streaming = false,
@@ -140,6 +142,8 @@ export const Markdown = memo(function Markdown({
   repoUrl?: string;
   /** Other GitHub repositories this thread works with, for `name #N` references. */
   repositories?: readonly string[];
+  /** The thread's PRs, for the repository a bare `#N` means; absent means unknown. */
+  prs?: PrContext;
   /** Repositories GitHub lists for the known owners, for `name #N` with no known repository. */
   listed?: readonly string[];
   /** When the text was written, to place a time of day it names without a date. */
@@ -176,14 +180,14 @@ export const Markdown = memo(function Markdown({
       });
     // Local times split text nodes, so they follow the plugins that read source positions.
     const plugins: PluggableList = [...(breaks ? messagePlugins : remarkPlugins)];
-    if (repoUrl) plugins.push([remarkPrLinks, { repoUrl, repositories, listed }]);
+    if (repoUrl) plugins.push([remarkPrLinks, { repoUrl, repositories, prs, listed }]);
     plugins.push(remarkPlanIds, remarkLocalTimes);
     return (
       <ReactMarkdown remarkPlugins={plugins} urlTransform={markdownUrl} components={components}>
         {text}
       </ReactMarkdown>
     );
-  }, [text, tree, breaks, repoUrl, repositories, listed]);
+  }, [text, tree, breaks, repoUrl, repositories, prs, listed]);
   const [shown] = useState(Date.now);
   const writtenAt = Date.parse(at ?? '');
   return (
@@ -381,6 +385,7 @@ function MarkdownLink({ href, children, node }: ComponentProps<'a'> & ExtraProps
           key={pullRequest}
           url={pullRequest}
           href={href!}
+          text={visible}
           threadId={thread}
           open={(target, options) => {
             open(target, options);

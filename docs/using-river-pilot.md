@@ -253,13 +253,39 @@ anchored popover (**Copy path** and **Find in workspace**) and still reports
 the missing path to the thread's agent so it can fix broken links; an offline
 host shows an offline popover offering the local copy when present.
 
-Agent final replies and `notify_user` messages link bare PR references such as
-`#42` to the thread's cached GitHub repository. Linking does not change the
+Agent final replies and `notify_user` messages link GitHub PR references.
+`owner/repo#42` and a PR's URL link to that repository. `name#42` (or
+`name #42`) links to the one repository called `name` that the thread knows (its
+workspace's, those of its PRs, one the message names) or, failing that, the one
+GitHub lists under that name for their owners. A name that matches no such
+repository, or several, leaves the reference plain text rather than linking it
+to the workspace repository. Until GitHub's list has been read (it loads when
+the thread opens, and cannot while GitHub is unreachable), any word before a
+number may be a repository's name, so `PR #42` stays plain too; once the list
+shows the word names no repository, the number is read as a bare `#42`. A bare `#42` links to the thread's own PR #42 when
+one repository has it, and stays plain when several do, or while the thread's
+PRs are not known for certain. Only the host that runs the thread knows them:
+until its complete list of the thread's PRs (merged and closed ones included)
+arrives, while it does not answer, and while it is offline, a bare number stays
+plain. With no such PR, it
+links to the thread's cached GitHub repository unless the message names another
+repository anywhere in its prose, since then the number could be either's. Code
+(fenced, indented, or inline), images, a link's words, and a link's target off
+GitHub, such as a file's, name no repository, so a path such as `src/main.rs`
+in code changes nothing. River Pilot never guesses a repository: a number it cannot place
+stays plain text. A thread's own PRs include those its delegated children
+attached, and a child's include those it attached, also after it is made
+independent, merged and closed ones included, on this computer and on linked
+hosts. Linking does not change the
 message source or look up GitHub. Without a known repository, the number stays
 plain text. Existing links, headings, code, and escaped references stay
 unchanged.
 
-In the chat, every link to a GitHub pull request ends in a status dot in the
+In the chat, a link to a GitHub pull request whose text does not name its
+repository, such as `#42`, is followed by the repository's name in muted text,
+so a link to another repository than you expect shows at a glance; the name is
+not part of the text you select or copy. Every link to a GitHub pull request
+ends in a status dot in the
 colors of the sidebar's PR icon: green when checks pass, orange while they or
 the CI review are pending, red when they fail or the review blocks it, purple
 once merged, and grey for a draft, a closed PR, or one River Pilot cannot read; it

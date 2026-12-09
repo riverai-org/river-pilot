@@ -1013,6 +1013,7 @@ where
             set_menu_keys,
             set_frame_keys_ready,
             set_thread_menu,
+            set_tray_state,
             crate::platform::installed_font_families,
             crate::browser::browser_show,
             crate::browser::browser_hide,
@@ -2386,6 +2387,13 @@ fn attach_resumed(app: tauri::AppHandle) {
 #[tauri::command]
 fn attach_badge(app: tauri::AppHandle, count: Option<i64>) {
     crate::platform::set_badge(&app, count);
+}
+
+/// Updates the system tray icon notification dot, tooltip, and dynamic menu
+/// (Needs-you items and recent threads).
+#[tauri::command]
+fn set_tray_state(app: tauri::AppHandle, state: crate::tray::TraySnapshot) {
+    crate::tray::update(&app, state);
 }
 
 #[tauri::command]

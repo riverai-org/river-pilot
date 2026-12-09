@@ -56,6 +56,7 @@ vi.mock('../src/markdownParser', () => ({
 const THREAD_ID = 'thread-side-find';
 const MD_BRIEF_ID = 'brief-md';
 const HTML_BRIEF_ID = 'brief-html';
+const OUTLINE_PLAN_ID = 'plan-outline-find';
 
 const MD_BRIEF: Artifact = {
   id: MD_BRIEF_ID,
@@ -87,9 +88,35 @@ const HTML_BRIEF: Artifact = {
   at: '2026-12-07T10:00:00Z',
 };
 
+const OUTLINE_PLAN: Artifact = {
+  id: OUTLINE_PLAN_ID,
+  threadId: THREAD_ID,
+  kind: 'plan',
+  title: 'Outline Find Plan',
+  summary: 'Plan summary',
+  text: [
+    '# Plan Overview',
+    '',
+    'First topaz paragraph.',
+    '',
+    '## Architecture',
+    '',
+    'Second topaz paragraph.',
+    '',
+    '## Rollout',
+    '',
+    'Third topaz paragraph.',
+  ].join('\n'),
+  revision: 1,
+  state: 'active',
+  at: '2026-12-07T11:00:00Z',
+  todos: [],
+};
+
 const ARTIFACTS: Record<string, Artifact> = {
   [MD_BRIEF_ID]: MD_BRIEF,
   [HTML_BRIEF_ID]: HTML_BRIEF,
+  [OUTLINE_PLAN_ID]: OUTLINE_PLAN,
 };
 
 const THREAD_DIFF: ThreadDiff = {
@@ -718,6 +745,223 @@ describe('side-pane search across Briefs, Rich HTML, Markdown, Changes, and ifra
         /^[12] of 2$/,
       );
     });
+  });
+
+  it('activates workspace Find on Cmd+F after clicking a heading in the portaled outline hover preview while chat was active', async () => {
+    const resizeListeners = new Set<() => void>();
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(private readonly cb: ResizeObserverCallback) {
+          resizeListeners.add(() => this.cb([], this as unknown as ResizeObserver));
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+
+    const planTab = {
+      id: `artifact:${OUTLINE_PLAN_ID}`,
+      kind: 'plan',
+      artifactId: OUTLINE_PLAN_ID,
+    };
+    await mountApp({ placement: 'beside', tabs: [planTab], active: planTab.id });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('.document-pane .plan-preview')?.textContent).toContain(
+        'First topaz paragraph',
+      );
+    });
+
+    // Make the plan shell wide enough for the outline rail (>= 1020 px) and collapse the outline.
+    const shell = container.querySelector<HTMLElement>('.document-pane .document-reader-shell')!;
+    const preview = container.querySelector<HTMLElement>('.document-pane .plan-preview')!;
+    Object.defineProperty(shell, 'clientWidth', { get: () => 1200, configurable: true });
+    Object.defineProperty(preview, 'clientWidth', { get: () => 1200, configurable: true });
+    await act(async () => {
+      resizeListeners.forEach((cb) => cb());
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('.document-pane .document-outline-toggle')).not.toBeNull();
+    });
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('.document-pane .document-outline-toggle')!
+        .click();
+    });
+
+    // Focus chat so `lastSurface` is `chat`.
+    const composer = container.querySelector<HTMLElement>(
+      '.conversation textarea[aria-label="Message"]',
+    )!;
+    await act(async () => {
+      composer.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      composer.focus();
+    });
+    expect(container.querySelector<HTMLElement>('.app')?.dataset.activeSurface).toBe('chat');
+
+    // Hover the collapsed outline button to open the portaled popover, then click a heading entry.
+    const reopen = container.querySelector<HTMLButtonElement>(
+      '.document-pane .document-outline-reopen',
+    )!;
+    await act(async () => {
+      reopen.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+      reopen.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false }));
+    });
+    await vi.waitFor(() => {
+      expect(document.querySelector('.document-outline-popover')).not.toBeNull();
+    });
+
+    const headingBtn = [
+      ...document.querySelectorAll<HTMLButtonElement>(
+        '.document-outline-popover .document-outline-list button',
+      ),
+    ].find((btn) => btn.textContent?.includes('Rollout'))!;
+    expect(headingBtn).not.toBeNull();
+    await act(async () => {
+      headingBtn.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      headingBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      headingBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    });
+
+    expect(container.querySelector<HTMLElement>('.app')?.dataset.activeSurface).toBe('workspace');
+
+    // Pressing Cmd+F must now open workspace Find for the navigated plan, not chat Find.
+    await act(async () => pressCmdF());
+    await settle();
+
+    const workspaceFindInput = container.querySelector<HTMLInputElement>(
+      '.document-pane .chat-find input[type="text"]',
+    );
+    expect(workspaceFindInput).not.toBeNull();
+    expect(document.activeElement).toBe(workspaceFindInput);
+    expect(container.querySelector('.conversation .chat-find')).toBeNull();
+  });
+
+  it('dismisses the portaled outline preview, then workspace Find, then the containing workspace sheet on sequential Escape presses', async () => {
+    const resizeListeners = new Set<() => void>();
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(private readonly cb: ResizeObserverCallback) {
+          resizeListeners.add(() => this.cb([], this as unknown as ResizeObserver));
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+
+    // Medium window (1090 px) with left sidebar hidden and wide stored workspace width (1160 px):
+    // `.document-pane` opens as a workspace sheet (`data-sheet="workspace"`), wide enough to show the outline.
+    localStorage.setItem('river-pilot-pane-left', 'hidden');
+    localStorage.setItem('river-pilot-right', '1160');
+
+    const planTab = {
+      id: `artifact:${OUTLINE_PLAN_ID}`,
+      kind: 'plan',
+      artifactId: OUTLINE_PLAN_ID,
+    };
+    await mountApp({ placement: 'beside', tabs: [planTab], active: planTab.id });
+
+    // Switch window to medium (sheet) width and open the workspace sheet (`data-sheet="workspace"`).
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1090 });
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+    });
+    await settle();
+
+    const showRight = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Show right pane"]',
+    )!;
+    expect(showRight).not.toBeNull();
+    await act(async () => showRight.click());
+    await settle();
+    expect(container.querySelector<HTMLElement>('.app')?.dataset.sheet).toBe('workspace');
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('.document-pane .plan-preview')?.textContent).toContain(
+        'First topaz paragraph',
+      );
+    });
+
+    // Make the plan shell wide enough for the outline rail (>= 1020 px) and collapse the outline.
+    const shell = container.querySelector<HTMLElement>('.document-pane .document-reader-shell')!;
+    const preview = container.querySelector<HTMLElement>('.document-pane .plan-preview')!;
+    Object.defineProperty(shell, 'clientWidth', { get: () => 1046, configurable: true });
+    Object.defineProperty(preview, 'clientWidth', { get: () => 1046, configurable: true });
+    await act(async () => {
+      resizeListeners.forEach((cb) => cb());
+    });
+
+    await vi.waitFor(() => {
+      expect(container.querySelector('.document-pane .document-outline-toggle')).not.toBeNull();
+    });
+    await act(async () => {
+      container
+        .querySelector<HTMLButtonElement>('.document-pane .document-outline-toggle')!
+        .click();
+    });
+
+    // Open real workspace Find inside the sheet (`overSheet === true` -> registers `useEscapeOverlay`).
+    await act(async () => pressCmdF());
+    await settle();
+    expect(container.querySelector('.document-pane .chat-find')).not.toBeNull();
+
+    // Focus the collapsed outline rail button to open the preview, then Tab into a portaled heading.
+    const reopen = container.querySelector<HTMLButtonElement>(
+      '.document-pane .document-outline-reopen',
+    )!;
+    await act(async () => {
+      reopen.blur();
+      reopen.focus();
+    });
+    await vi.waitFor(() => {
+      expect(document.querySelector<HTMLElement>('.document-outline-popover')?.dataset.state).toBe(
+        'open',
+      );
+    });
+    await act(async () => {
+      reopen.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }),
+      );
+    });
+    const focusedHeading = document.activeElement as HTMLElement;
+    expect(document.querySelector('.document-outline-popover')?.contains(focusedHeading)).toBe(
+      true,
+    );
+
+    // 1st Escape from the focused portaled heading closes the outline preview first, keeping Find and the sheet open.
+    await act(async () => {
+      focusedHeading.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(document.querySelector<HTMLElement>('.document-outline-popover')?.dataset.state).toBe(
+      'closed',
+    );
+    expect(document.activeElement).toBe(reopen);
+    expect(container.querySelector('.document-pane .chat-find')).not.toBeNull();
+    expect(container.querySelector<HTMLElement>('.app')?.dataset.sheet).toBe('workspace');
+
+    // 2nd Escape from the reopen button inside `.document-pane` closes workspace Find, keeping the sheet open.
+    await act(async () => {
+      reopen.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(container.querySelector('.document-pane .chat-find')).toBeNull();
+    expect(container.querySelector<HTMLElement>('.app')?.dataset.sheet).toBe('workspace');
+
+    // 3rd Escape closes the containing workspace sheet.
+    await act(async () => {
+      reopen.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      );
+    });
+    expect(container.querySelector<HTMLElement>('.app')?.dataset.sheet).toBeUndefined();
   });
 
   it('executes the real page_preview.rs isolated-world find script with highlights, wrap-around, details reveal, regex handoff, style exclusion, and isTrusted gating', async () => {

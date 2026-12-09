@@ -2,13 +2,33 @@ import { createContext, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { workflow } from './api';
 import { report } from './report';
 
+/**
+ * A thread's PRs as River Pilot knows them (`PrContext` in `crates/core/src/pr_report.rs`):
+ * `known` only from an answer that is complete (merged and closed PRs included) and comes from
+ * the host that owns the thread. Anything else (a replica, an open-only list, an answer pending
+ * or failed) is unknown, and against it a bare `#N` links nowhere rather than to the workspace.
+ */
+export type PrContext = { known: true; prs: readonly string[] } | { known: false };
+
+export const UNKNOWN_PRS: PrContext = { known: false };
+
+/** `prs`, a complete answer from the thread's owner. */
+export function knownPrs(prs: readonly string[]): PrContext {
+  return { known: true, prs };
+}
+
 /** What GitHub references in a thread's text resolve against (`src/prLinks.ts`). */
 export interface ReferenceRepositories {
   /** The thread's workspace repository. */
   repoUrl?: string;
   /** Other GitHub repositories the thread works with, for `name #N` references. */
   repositories?: readonly string[];
-  /** Repositories GitHub lists for the owners of the others, for `name #N` with no known one. */
+  /** The thread's PRs, for the repository a bare `#N` means; absent means unknown. */
+  prs?: PrContext;
+  /**
+   * Repositories GitHub lists for the owners of the others, for `name #N` with no known one;
+   * undefined until read, when any word before a number may be a repository's name.
+   */
   listed?: readonly string[];
 }
 
@@ -71,6 +91,8 @@ function subscribe(notify: () => void) {
  * Undefined until every owner's list has arrived: with one missing, a name another owner may
  * also use would look unique. Also undefined when the daemon cannot list repositories.
  */
+const UNREAD = '\n';
+
 export function useListedRepositories(
   known: readonly (string | undefined)[],
   enabled: boolean,
@@ -90,15 +112,16 @@ export function useListedRepositories(
   useEffect(() => {
     if (owners) owners.split(' ').forEach(read);
   }, [owners]);
-  // A string snapshot keeps the list stable until a read changes it, so the transcript does not rerender.
+  // A string snapshot keeps the list stable until a read changes it, so the transcript does not
+  // rerender; `UNREAD` stands for a list not read yet, apart from one read and found empty.
   const key = useSyncExternalStore(
     subscribe,
     () => {
-      if (!owners) return '';
+      if (!owners) return UNREAD;
       const lists = owners.split(' ').map((owner) => entries.get(owner)?.urls);
-      return lists.every((urls) => urls) ? lists.flat().join(' ') : '';
+      return lists.every((urls) => urls) ? lists.flat().join(' ') : UNREAD;
     },
-    () => '',
+    () => UNREAD,
   );
-  return useMemo(() => (key ? key.split(' ') : undefined), [key]);
+  return useMemo(() => (key === UNREAD ? undefined : key ? key.split(' ') : []), [key]);
 }

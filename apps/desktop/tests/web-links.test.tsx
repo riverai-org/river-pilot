@@ -176,6 +176,7 @@ function host(config: Config) {
         'attach_sync_progress',
         'attach_resumed',
         'attach_badge',
+        'set_tray_state',
         'tail_from',
         'set_menu_keys',
         'set_thread_menu',

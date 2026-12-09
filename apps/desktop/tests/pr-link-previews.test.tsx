@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { ChatMarkdown, DaemonCapabilities } from '../src/hooks';
+import { knownPrs } from '../src/githubRepositories';
 import { Markdown } from '../src/Markdown';
 import {
   PR_PREVIEW_REFRESH_MS,
@@ -74,7 +75,7 @@ const reads = () =>
 /** Renders `text` as an agent reply, in the chat unless `chat` is false, for a daemon that
  * lists `capabilities`. */
 async function render(text: string, chat = true, capabilities = ['pr_preview']) {
-  const markdown = <Markdown text={text} repoUrl={repoUrl} />;
+  const markdown = <Markdown text={text} repoUrl={repoUrl} prs={knownPrs([])} listed={[]} />;
   await act(async () =>
     root.render(
       <DaemonCapabilities value={capabilities}>
@@ -187,7 +188,7 @@ it('shows the title, status, merge details and branches while the link is hovere
   expect(shown.hasAttribute('data-open')).toBe(true);
   expect(link('#111').getAttribute('aria-describedby')).toBe(shown.id);
   expect(shown.querySelector('strong')?.textContent).toBe('Retry policy 111');
-  expect(shown.textContent).toContain('acme/app #111');
+  expect(shown.textContent).toContain('acme/app#111');
   expect(shown.textContent).toContain('Open · Checks pending');
   expect(shown.textContent).toContain('1 pending · review required');
   expect(shown.textContent).toContain('eli/retry → main');
@@ -377,6 +378,26 @@ it('opens the PR on click and leaves PR links outside the chat or on an older da
   expect(reads()).toEqual([]);
 });
 
+it('names the repository after a link whose text does not, without adding it to the text', async () => {
+  answer((url) => record(Number(url.split('/').pop())));
+  const repository = (text: string) =>
+    link(text).querySelector<HTMLElement>('.pr-reference-repo')?.dataset.repository;
+  await render('Opened #145.');
+  expect(repository('#145')).toBe('app');
+  expect(link('#145').getAttribute('aria-label')).toBe('#145 (acme/app#145)');
+  // The style sheet draws the name: the link's text, and so a copied selection, is unchanged.
+  expect(link('#145').textContent).toBe('#145');
+  await render(
+    '[hardware#12](https://github.com/acme/hardware/pull/12) and [#13](https://github.com/acme/hardware/pull/13).',
+  );
+  expect(repository('#13')).toBe('hardware');
+  // A text that names the repository needs no more; one that only contains its letters does.
+  expect(repository('hardware#12')).toBeUndefined();
+  expect(link('hardware#12').getAttribute('aria-label')).toBeNull();
+  await render('[apply #146](https://github.com/acme/app/pull/146)');
+  expect(repository('apply #146')).toBe('app');
+});
+
 it('mounts the PR preview card inside an open modal dialog so its actions stay interactive', async () => {
   vi.mocked(invoke).mockResolvedValue({ pr: record(144) });
   await act(async () =>
@@ -384,7 +405,7 @@ it('mounts the PR preview card inside an open modal dialog so its actions stay i
       <DaemonCapabilities value={['pr_preview']}>
         <ChatMarkdown value>
           <dialog open>
-            <Markdown text="See #144" repoUrl={repoUrl} />
+            <Markdown text="See #144" repoUrl={repoUrl} prs={knownPrs([])} listed={[]} />
           </dialog>
         </ChatMarkdown>
       </DaemonCapabilities>,

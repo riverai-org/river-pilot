@@ -110,6 +110,7 @@ async function start(threads: Thread[], host = '') {
         'attach_sync_progress',
         'attach_resumed',
         'attach_badge',
+        'set_tray_state',
         'tail_from',
       ].includes(command)
     )

@@ -66,5 +66,7 @@ cp "$icon_build/Sortie.icns" Sortie.icns
 `Pilot.icon/Assets/Mark.svg` for the Windows and Linux (`StatusNotifierItem`)
 tray icon (`src/tray.rs`), which renders it as white with a subtle dark
 hairline outline on a transparent background so it stays legible on dark,
-light, translucent, accent-colored, and high-contrast taskbars and panels.
-macOS has no tray icon.
+light, translucent, accent-colored, and high-contrast taskbars and panels. When
+Needs-you items or unread threads are waiting, `src/tray.rs` composites an
+amber (`#eeb02e`) or blue (`#3b82f6`) notification dot with a dark contrast
+ring in the top-right corner of the outlined mark. macOS has no tray icon.

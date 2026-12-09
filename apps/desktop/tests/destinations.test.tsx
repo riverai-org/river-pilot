@@ -114,8 +114,12 @@ const needs = [
   need('red', 'pr_failed'),
 ];
 
-async function start(needsHuman: NeedsHuman[]) {
-  const threads = [thread('home'), thread('other')];
+async function start(
+  needsHuman: NeedsHuman[],
+  options?: { threads?: Thread[]; closable?: string[] },
+) {
+  const threads = options?.threads ?? [thread('home'), thread('other')];
+  const closable = options?.closable ?? [];
   // The host never answers an action: nothing here waits on one.
   vi.mocked(appAction).mockImplementation(() => new Promise(() => {}));
   native.invoke.mockImplementation(async (command, args) => {
@@ -130,7 +134,7 @@ async function start(needsHuman: NeedsHuman[]) {
         })),
         through: 1,
       };
-    if (command === 'views') return { outstandingRequests: [], closable: [] };
+    if (command === 'views') return { outstandingRequests: [], closable };
     if (command === 'snapshot')
       return {
         warps: [],
@@ -150,6 +154,7 @@ async function start(needsHuman: NeedsHuman[]) {
         'attach_sync_progress',
         'attach_resumed',
         'attach_badge',
+        'set_tray_state',
         'tail_from',
         'set_menu_keys',
       ].includes(command)
@@ -279,7 +284,9 @@ it('opens Import sessions from the File menu', async () => {
   );
   await start([]);
   expect(container.querySelector('.import-dialog')).toBeNull();
-  await act(async () => native.listeners.get('river-pilot-file-action')!({ payload: 'import-sessions' }));
+  await act(async () =>
+    native.listeners.get('river-pilot-file-action')!({ payload: 'import-sessions' }),
+  );
   expect(container.querySelector('.import-dialog')).not.toBeNull();
 });
 
@@ -337,6 +344,46 @@ it('opens History from the menu bar, where All Work opened the work log', async 
   await start([]);
   await act(async () => native.listeners.get('river-pilot-all-work')!({ payload: null }));
   expect(page()).toBe('history');
+});
+
+it('pushes system tray state and opens threads selected from the tray menu', async () => {
+  const trayState = () =>
+    (
+      native.invoke.mock.calls.filter(([command]) => command === 'set_tray_state').at(-1)?.[1] as
+        { state: { badge: string; needsCount: number; recent: { id: string }[] } } | undefined
+    )?.state;
+  const blank: Thread = {
+    ...thread('blank'),
+    title: 'New thread',
+    untitled: true,
+    lastUsedAt: '2026-12-09T15:00:00Z',
+  };
+  await start(needs, {
+    threads: [
+      { ...thread('home'), lastUsedAt: '2026-12-09T12:00:00Z' },
+      { ...thread('other'), lastUsedAt: '2026-12-09T13:00:00Z' },
+      blank,
+    ],
+    closable: ['blank'],
+  });
+  await vi.waitFor(() => {
+    expect(trayState()?.badge).toBe('needs_you');
+    expect(trayState()?.recent.map((t) => t.id)).toEqual(['other', 'home']);
+  });
+  expect(trayState()?.needsCount).toBe(4);
+
+  await open('prs');
+  expect(page()).toBe('prs');
+  await act(async () =>
+    native.listeners.get('river-pilot-tray-open')!({
+      payload: { threadId: 'other' },
+    }),
+  );
+  await vi.waitFor(() => expect(location().thread).toBe('other'));
+  expect(page()).toBeUndefined();
+
+  await act(async () => native.listeners.get('river-pilot-needs-human')!({ payload: [] }));
+  await vi.waitFor(() => expect(trayState()?.badge).toBe('none'));
 });
 
 it('goes back and forward through destinations like any other place', () => {

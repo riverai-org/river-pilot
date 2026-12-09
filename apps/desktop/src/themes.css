@@ -302,6 +302,7 @@
     .instant-tooltip,
     .link-hover-bar,
     .link-missing-popover,
+    .document-outline-popover,
     .toast
   ) {
   border-color: color-mix(in srgb, var(--text) 14%, transparent);

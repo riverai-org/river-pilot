@@ -2,6 +2,9 @@ import { lazy, type ReactNode, Suspense, useState } from 'react';
 import { useWearsSortie } from './sortie/worn';
 import { storedPreference } from './storedPreference';
 
+/** Stroke-based pushpin path in a 24×24 box, shared between the status dock and outline pin. */
+export const PIN_STROKE_PATH = 'M8 3h8M10 3v6.5L6.5 13v2h11v-2L14 9.5V3M12 15v6';
+
 /** Sortie's speaker, which only a window wearing Sortie loads. */
 const SoundToggle = lazy(() => import('./sortie/SoundToggle'));
 
@@ -46,10 +49,7 @@ export function StatusDock({ children }: { children: ReactNode }) {
         }}
       >
         <svg viewBox="0 0 24 24" aria-hidden="true">
-          <path
-            d="M8 3h8M10 3v6.5L6.5 13v2h11v-2L14 9.5V3M12 15v6"
-            transform={pinned ? undefined : 'rotate(45 12 12)'}
-          />
+          <path d={PIN_STROKE_PATH} transform={pinned ? undefined : 'rotate(45 12 12)'} />
         </svg>
       </button>
     </div>

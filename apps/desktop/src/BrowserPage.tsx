@@ -49,9 +49,9 @@ export function address(typed: string): string {
  */
 const DIALOGS =
   'dialog[open], [aria-modal="true"], [role="dialog"], .modal-backdrop, .app[data-sheet="threads"]';
-/** A menu covers only where it is, and so do link/PR popovers and one-time hints whose buttons must be reached. */
+/** A menu covers only where it is, and so do link/PR/outline popovers and one-time hints whose buttons must be reached. */
 const MENUS =
-  '[role="menu"], .context-menu, .chief-hint, .link-hover-bar, .link-missing-popover, .pr-preview';
+  '[role="menu"], .context-menu, .chief-hint, .link-hover-bar, .link-missing-popover, .pr-preview, .document-outline-popover[data-state="open"]';
 
 /**
  * Whether something of the window's lies over `box`. A web page is a native view above the

@@ -29,10 +29,14 @@ import type { PullRequest } from './types';
 /**
  * A link to a pull request. A dot after its text shows the PR's status in the colors of the
  * sidebar's PR icon, and hovering or focusing it shows the PR's title, status and branches.
+ * Where its text does not name the PR's repository, the repository's name follows it, so a link
+ * to another repository than the reader expects shows at a glance. That name is drawn by the
+ * style sheet (`data-repository`), so it never joins the message's text when selected or copied.
  */
 export function PrLink({
   url,
   href,
+  text,
   threadId,
   open,
   children,
@@ -40,10 +44,18 @@ export function PrLink({
   /** The PR's canonical URL. */
   url: string;
   href: string;
+  /** The link's text as shown. */
+  text: string;
   threadId?: string;
   open(href: string, options?: { externalBrowser?: boolean }): void;
   children?: ReactNode;
 }) {
+  const [, owner, repository, , number] = new URL(url).pathname.split('/');
+  // The repository's name as a whole word of the text, as in `repo#N` or `owner/repo #N`.
+  const unnamed = !new RegExp(
+    `(?<![\\p{L}\\p{N}_-])${repository.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_-])`,
+    'iu',
+  ).test(text);
   const anchor = useRef<HTMLAnchorElement>(null);
   const id = useId();
   const preview = usePrPreview(url);
@@ -116,6 +128,7 @@ export function PrLink({
         draggable={false}
         className="pr-reference"
         aria-describedby={shown ? id : undefined}
+        aria-label={unnamed ? `${text} (${owner}/${repository}#${number})` : undefined}
         onMouseEnter={enter}
         onMouseLeave={leave}
         onFocus={() => {
@@ -148,6 +161,9 @@ export function PrLink({
         }}
       >
         {children}
+        {unnamed && (
+          <span className="pr-reference-repo" data-repository={repository} aria-hidden="true" />
+        )}
         <span
           className={`pr-reference-dot ${status?.tone ?? 'unknown'}${status?.stale ? ' stale' : ''}`}
           aria-hidden="true"
@@ -253,7 +269,7 @@ function PrPreviewCard({
     >
       <div className="pr-preview-header">
         <div className="pr-preview-label">
-          {owner}/{repo} #{number}
+          {owner}/{repo}#{number}
         </div>
         <span className="pr-preview-actions">
           <button

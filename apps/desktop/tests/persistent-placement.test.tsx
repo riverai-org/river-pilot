@@ -153,6 +153,7 @@ async function start(selected: Thread) {
         'attach_sync_progress',
         'attach_resumed',
         'attach_badge',
+        'set_tray_state',
         'attach_host',
         'tail_from',
         'set_thread_menu',

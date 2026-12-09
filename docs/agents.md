@@ -365,6 +365,32 @@ too, it says the PR may or may not be queued, to check it first. A PR closed
 or removed from the queue by the time `merge_pr` reads it again is an error,
 not `queued`.
 
+A peer event that names PRs carries River Pilot's status block for up to five
+of them, read from GitHub (`core/src/pr_report.rs`). Each line names the PR as
+`owner/repo#N`. The references resolve as links do in the sender's chat
+([Using River Pilot](using-river-pilot.md#message-formatting)). A URL and
+`owner/repo#N` name their repository. `name#N` names the one repository of that
+name that the sender knows (its workspace's, those of its PRs, one the message
+names) or that GitHub lists for their owners. Before it reports, River Pilot
+reads an owner's list it holds no fresh copy of, for at most two seconds; an
+owner whose read failed or did not finish waits five minutes before the next.
+Until a list is read, a word before a number may be a repository's name, so
+`PR #N` gets no line either.
+A bare `#N` names the sender's own PR with that number, including one a delegated
+child attached, which its top-level ancestor holds, whatever the child's parent
+is now. With none, it names the workspace's PR, unless the message names another
+repository. A thread another host runs has its PRs there, so its bare numbers
+get no line. The ordinary `details` reply carries a thread's PRs for its chat
+(`referencePrs`): every PR it attached, or `null` when this daemon answers from
+its replica of another host's thread. Only prose counts,
+read with a CommonMark parser as the chat's Markdown reads it: references and
+names in code (fenced, indented, or inline, in any quotation or list item),
+HTML, math, images, a link's words, or a link's target off GitHub are read as
+neither, nor is an escaped `\#N`. A heading names repositories but holds no
+reference. A
+reference that does not resolve to exactly one repository gets no line, rather
+than another repository's status.
+
 Every reader in the daemon shares one poll per PR (`core/src/pr_poller.rs`):
 `watch_pr`, `pr_status`, `pr_check_log`, `merge_pr`, `attach_pr`, the **PRs**
 tab refresh, chat PR link previews, and peer-event PR status lines subscribe

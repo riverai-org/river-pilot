@@ -229,6 +229,7 @@ async function mountApp(
         'attach_sync_progress',
         'attach_resumed',
         'attach_badge',
+        'set_tray_state',
         'tail_from',
         'set_thread_menu',
         'set_menu_keys',

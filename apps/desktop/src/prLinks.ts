@@ -1,5 +1,6 @@
 import type { Link, Root, RootContent, Text } from 'mdast';
 import type { Plugin } from 'unified';
+import type { PrContext } from './githubRepositories';
 
 interface Repository {
   url: string;
@@ -12,13 +13,19 @@ interface Repository {
 /**
  * Links GitHub references in reply prose. `owner/repo#N` links to that repository, and
  * `name #N` to the one known repository called `name`: the workspace's, a repository in
- * `repositories`, or one the message links to or names as `owner/repo`. A bare `#N` links to the workspace repository
- * only when its paragraph names no other repository, because then the number could belong to
- * either; an unlinked number is better than a link to the wrong pull request.
+ * `repositories`, or one the message links to or names as `owner/repo`. A `name#N` whose name
+ * resolves to no single repository stays plain. A bare `#N` links to the thread's own PR with
+ * that number (`prs`) when one repository has one, and stays plain when several do, or while the
+ * thread's PRs are not known (`PrContext`); with none,
+ * it links to the workspace repository only when the message names no other repository,
+ * because then the number could belong to either. No repository is guessed: an unlinked number
+ * is better than a link to the wrong pull request.
  *
  * `listed` holds the repositories GitHub lists for the owners of the known ones. Many of their
  * names are common words, so a listed repository is only a target of `name #N` when no known
- * repository has that name, and only such a reference makes a paragraph's bare numbers ambiguous.
+ * repository has that name, and only such a reference makes a message's bare numbers ambiguous.
+ * Until it is read (`undefined`), any word before a number may be a repository's name, so such a
+ * number stays plain.
  *
  * A word of 7 to 40 lower-case hex digits with both a digit and a letter, in prose or alone in
  * inline code, links to that commit of the workspace repository, and `owner/repo@sha` to that
@@ -28,12 +35,29 @@ interface Repository {
  * the message names or `repositories` holds, asked in turn when the workspace has no such commit.
  */
 export const remarkPrLinks: Plugin<
-  [{ repoUrl?: string; repositories?: readonly string[]; listed?: readonly string[] }],
+  [
+    {
+      repoUrl?: string;
+      repositories?: readonly string[];
+      prs?: PrContext;
+      listed?: readonly string[];
+    },
+  ],
   Root
-> = ({ repoUrl, repositories = [], listed = [] }) => {
+> = ({ repoUrl, repositories = [], prs, listed }) => {
   const workspace = githubRepository(repoUrl);
+  // The repositories of the thread's PRs with each number.
+  const prsByNumber = new Map<string, Repository[]>();
+  for (const url of prs?.known ? prs.prs : []) {
+    const match = pullRequest.exec(url);
+    const found = match && repository(match[1], match[2]);
+    if (!found) continue;
+    const owners = prsByNumber.get(match[3]) ?? [];
+    if (!owners.some((other) => other.path === found.path)) owners.push(found);
+    prsByNumber.set(match[3], owners);
+  }
   const listedByName = new Map<string, Repository[]>();
-  for (const found of listed.map(githubRepository)) {
+  for (const found of (listed ?? []).map(githubRepository)) {
     if (!found) continue;
     const named = listedByName.get(found.name) ?? [];
     if (!named.some((other) => other.path === found.path)) named.push(found);
@@ -42,12 +66,15 @@ export const remarkPrLinks: Plugin<
   return (tree, file) => {
     if (!workspace) return;
     const source = String(file);
+    // Repositories are named in prose only: code and a link's text name none (`proseOf`).
+    const prose = proseOf(tree);
     const known = new Map<string, Repository[]>();
     for (const found of [
       workspace,
       ...repositories.map(githubRepository),
-      ...[...source.matchAll(githubUrls)].map((match) => githubRepository(match[0])),
-      ...[...source.matchAll(references)].map(
+      ...[...prsByNumber.values()].flat(),
+      ...[...prose.matchAll(githubUrls)].map((match) => githubRepository(match[0])),
+      ...[...prose.matchAll(references)].map(
         ([, ownerName, repoName]) => ownerName && repository(ownerName, repoName),
       ),
     ]) {
@@ -61,7 +88,7 @@ export const remarkPrLinks: Plugin<
     const named = new Map<string, Set<string>>();
     for (const found of [
       ...[...known.values()].flat(),
-      ...[...source.matchAll(qualified)].map(([, ownerName, repoName]) =>
+      ...[...prose.matchAll(qualified)].map(([, ownerName, repoName]) =>
         repository(ownerName, repoName),
       ),
     ]) {
@@ -77,10 +104,16 @@ export const remarkPrLinks: Plugin<
       known,
       named,
       listed: listedByName,
+      listing: !!listed,
+      prsKnown: prs?.known === true,
+      prs: prsByNumber,
       ambiguous: false,
       fallbacks: '',
       uuidPrefixes,
     };
+    // A repository named anywhere in the message, not only beside a number, may be the one a
+    // bare number means.
+    context.ambiguous = namesOtherRepository(prose, context);
     // A SHA the workspace lacks may be a commit of a repository the message names, then of one
     // the thread works with; never of every repository its owner has.
     const fallbacks = new Map<string, Repository>();
@@ -95,6 +128,7 @@ export const remarkPrLinks: Plugin<
         repository(ownerName, repoName),
       ),
       ...repositories.map(githubRepository),
+      ...[...prsByNumber.values()].flat(),
     ]) {
       if (found && found.path !== workspace.path && !fallbacks.has(found.path))
         fallbacks.set(found.path, found);
@@ -103,29 +137,55 @@ export const remarkPrLinks: Plugin<
       .slice(0, COMMIT_FALLBACKS)
       .map(githubPath)
       .join(' ');
-    function walk(node: Root | RootContent, ambiguous: boolean) {
+    function walk(node: Root | RootContent) {
       if (
         !('children' in node) ||
         ['link', 'linkReference', 'image', 'imageReference', 'heading'].includes(node.type)
       )
         return;
-      if (node.type === 'root' || node.type === 'paragraph' || node.type === 'tableCell')
-        ambiguous = namesOtherRepository(raw(node, source) ?? source, context);
       node.children = node.children.flatMap((child) => {
-        if (child.type === 'text') return links(child, { ...context, ambiguous });
+        if (child.type === 'text') return links(child, context);
         if (
           child.type === 'inlineCode' &&
           isCommitSha(child.value) &&
           !context.uuidPrefixes.has(child.value)
         )
           return [commitLink(context.workspace, child.value, [child], context.fallbacks)];
-        walk(child, ambiguous);
+        walk(child);
         return [child];
       }) as typeof node.children;
     }
-    walk(tree, false);
+    walk(tree);
   };
 };
+
+/**
+ * The message's prose, as the text a reader sees outside code and links' text, with the GitHub
+ * targets of its links and definitions: where it names repositories. A path in code, such as
+ * `src/main.rs`, or a link's words are not a repository it names.
+ */
+function proseOf(tree: Root): string {
+  const parts: string[] = [];
+  const visit = (node: Root | RootContent) => {
+    if (node.type === 'text') parts.push(node.value);
+    if (node.type === 'link' || node.type === 'definition') {
+      if (githubRepositoryOf(node.url)) parts.push(node.url);
+      return;
+    }
+    if (
+      ['code', 'inlineCode', 'html', 'image', 'imageReference', 'linkReference'].includes(node.type)
+    )
+      return;
+    if ('children' in node) node.children.forEach(visit);
+  };
+  visit(tree);
+  return parts.join('\n');
+}
+
+/** Whether `url` is on github.com, under an owner and a repository. */
+function githubRepositoryOf(url: string) {
+  return new RegExp(`^https://github\\.com/${owner}/${proseRepo}`, 'i').test(url);
+}
 
 interface Context {
   source: string;
@@ -135,7 +195,13 @@ interface Context {
   named: Map<string, Set<string>>;
   /** Repositories GitHub lists for the known owners, by lower-case name. */
   listed: Map<string, Repository[]>;
-  /** The enclosing paragraph names a repository other than the workspace's. */
+  /** GitHub's list has been read: until then any word before a number may name a repository. */
+  listing: boolean;
+  /** The thread's PRs are known: until then a bare number may be any of them, and stays plain. */
+  prsKnown: boolean;
+  /** The repositories of the thread's PRs, by PR number. */
+  prs: Map<string, Repository[]>;
+  /** The message names a repository other than the workspace's. */
   ambiguous: boolean;
   /** The repositories, as space-separated `owner/repo`, to ask for a SHA the workspace lacks. */
   fallbacks: string;
@@ -151,6 +217,7 @@ const repo = '[a-z\\d._-]+';
 // In prose a trailing period ends the sentence, as in GFM autolinks; elsewhere it is part of the name.
 const proseRepo = '[a-z\\d._-]*[a-z\\d_-]';
 const githubUrls = new RegExp(`https://github\\.com/${owner}/${proseRepo}`, 'gi');
+const pullRequest = new RegExp(`^https://github\\.com/(${owner})/(${repo})/pull/([1-9]\\d*)$`, 'i');
 const qualified = new RegExp(
   `(?<![\\p{L}\\p{N}_/.-])(${owner})/(${proseRepo})(?![\\p{L}\\p{N}_/])`,
   'giu',
@@ -246,6 +313,16 @@ function namesOtherRepository(text: string, context: Context): boolean {
   return false;
 }
 
+/**
+ * The repository a bare `#N` names: the thread's PR with that number when one repository has
+ * one, none when several do; otherwise the workspace's, unless the message names another.
+ */
+function bareTarget(number: string, context: Context): Repository | undefined {
+  const owners = context.prs.get(number);
+  if (owners) return owners.length === 1 ? owners[0] : undefined;
+  return context.ambiguous || !context.prsKnown ? undefined : context.workspace;
+}
+
 /** The listed repositories `name #N` could mean; none when a known repository has the name. */
 function listedTargets(repoName: string, { named, listed }: Context) {
   const name = repoName.toLowerCase();
@@ -285,11 +362,13 @@ function links(node: Text, context: Context): RootContent[] {
     if (!ownerName && repoName) {
       target = shortNameTarget(repoName, context);
       const named = context.named.has(repoName.toLowerCase());
-      // A repository name that is not a unique target leaves its number unlinked.
-      if (!target && (named || listedTargets(repoName, context) || !space)) continue;
+      // A repository name that is not a unique target leaves its number unlinked, as does any
+      // word before it until GitHub's list shows the word is no repository's name.
+      if (!target && (named || listedTargets(repoName, context) || !space || !context.listing))
+        continue;
       if (!target) start = hash;
     }
-    if (!target && !ownerName && !context.ambiguous) target = context.workspace;
+    if (!target && !ownerName) target = bareTarget(number, context);
     if (!target) continue;
     found.push({
       start,

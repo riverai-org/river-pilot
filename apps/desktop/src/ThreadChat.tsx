@@ -24,7 +24,14 @@ import {
   ToolFiles,
   useDelayedFlag,
 } from './hooks';
-import { ThreadRepositories, useListedRepositories } from './githubRepositories';
+import {
+  ThreadRepositories,
+  UNKNOWN_PRS,
+  knownPrs,
+  useListedRepositories,
+  type ReferenceRepositories,
+} from './githubRepositories';
+import { attachedPrs } from './threadReferences';
 import { ThreadReference } from './ThreadReference';
 import { RunningWork } from './RunningWork';
 import { ThreadStarters } from './ThreadStarters';
@@ -501,13 +508,18 @@ export function ThreadChat({
   const silentMs = useOwnerSilence(ownerLink);
   const stats = useOwnerStats(thread.id, details?.stats, ownerOffline);
   const read = new Set(stats?.skillsRead ?? []);
-  // A string key keeps the list stable across detail refreshes, so the transcript does not rerender.
+  // A string key keeps the lists stable across detail refreshes, so the transcript does not rerender.
+  const prKey = attachedPrs(details);
+  const prs = useMemo(
+    () => (prKey === undefined ? UNKNOWN_PRS : knownPrs(prKey ? prKey.split(' ') : [])),
+    [prKey],
+  );
   const repositoryKey = useMemo(
     () =>
-      [...new Set(details?.prs.map((pr) => pr.url.replace(/\/pull\/\d+.*$/, '')) ?? [])]
-        .sort()
-        .join(' '),
-    [details?.prs],
+      [...new Set(prs.known ? prs.prs.map((url) => url.replace(/\/pull\/\d+.*$/, '')) : [])].join(
+        ' ',
+      ),
+    [prs],
   );
   const repositories = useMemo(
     () => (repositoryKey ? repositoryKey.split(' ') : undefined),
@@ -520,8 +532,8 @@ export function ThreadChat({
     listRepositories,
   );
   const references = useMemo(
-    () => ({ repoUrl, repositories, listed: listedRepositories }),
-    [repoUrl, repositories, listedRepositories],
+    () => ({ repoUrl, repositories, prs, listed: listedRepositories }),
+    [repoUrl, repositories, prs, listedRepositories],
   );
   const model = thread.model || config.defaultModel;
   // Asked of the host that runs the thread: a linked host's providers are
@@ -2782,7 +2794,7 @@ function CollapsedEntry({
 }: {
   entry: Item | PeerRow;
   cwd: string;
-  references: { repoUrl?: string; repositories?: readonly string[]; listed?: readonly string[] };
+  references: ReferenceRepositories;
   liveTasks?: string;
   openDocument(document: string): void;
   fail: ThreadProps['fail'];
@@ -2880,7 +2892,7 @@ const CollapsedUpdates = memo(
   }: {
     span: CollapsedSpan;
     cwd: string;
-    references: { repoUrl?: string; repositories?: readonly string[]; listed?: readonly string[] };
+    references: ReferenceRepositories;
     liveTasks?: string;
     openDocument(document: string): void;
     fail: ThreadProps['fail'];

@@ -23,6 +23,7 @@ export const config = {
         './tests/plan-delegation.e2e.mjs',
         './tests/plan-review-list.e2e.mjs',
         './tests/document-column.e2e.mjs',
+        './tests/document-outline-hover.e2e.mjs',
         './tests/parent-review.e2e.mjs',
         './tests/retry.e2e.mjs',
         './tests/reply-attention.e2e.mjs',

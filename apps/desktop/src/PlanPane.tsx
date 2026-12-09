@@ -752,6 +752,7 @@ function PlanSession({
           <div
             className="document-body plan-preview"
             ref={preview}
+            tabIndex={0}
             onCopy={copyRichSelection}
             onScroll={(event) =>
               localStorage.setItem(`${storageKey}-scroll`, String(event.currentTarget.scrollTop))

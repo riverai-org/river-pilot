@@ -201,6 +201,7 @@ function respond(command: string, args: Record<string, unknown> = {}): unknown {
     case 'attach_resumed':
     case 'attach_sync_progress':
     case 'attach_badge':
+    case 'set_tray_state':
     case 'set_menu_keys':
     case 'set_thread_menu':
       return null;

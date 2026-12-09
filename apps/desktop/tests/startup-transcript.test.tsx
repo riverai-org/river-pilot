@@ -191,6 +191,7 @@ function startup(providerReady = false) {
     if (command === 'attach_sync_progress' || command === 'attach_badge') return Promise.resolve();
     if (command === 'set_menu_keys') return Promise.resolve();
     if (command === 'set_thread_menu') return Promise.resolve();
+    if (command === 'set_tray_state') return Promise.resolve();
     if (command === 'page_preview_delete_thread') return Promise.resolve();
     // The app keeps no off of usage analytics that waits for its daemon.
     if (command === 'usage_state')

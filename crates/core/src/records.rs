@@ -404,6 +404,9 @@ impl Store {
             "workspaces":rows(&self.conn,"SELECT body FROM workspaces WHERE thread_id=?1 ORDER BY id DESC LIMIT 5",[id])?,
             "milestones":rows(&self.conn,"SELECT body FROM milestones WHERE thread_id=?1 AND (NOT ?3 OR rowid IN (SELECT rowid FROM milestones WHERE thread_id=?1 ORDER BY rowid DESC LIMIT 20) OR id=?2) ORDER BY rowid DESC",params![id, milestone, newest])?,
             "prs":prs,
+            // What its chat resolves references against (`PrContext`): every
+            // PR it attached, `via` its ancestor too, or `null` from a replica.
+            "referencePrs":self.pr_context(id)?.to_json(),
             "journal":rows(&self.conn,"SELECT json_object('id',id,'at',at,'kind',kind,'text',text,'data',json(data)) FROM journal WHERE thread_id=?1 AND kind='commit' ORDER BY id DESC LIMIT 20",[id])?,
             "stats":self.stats(id)?,
         }))

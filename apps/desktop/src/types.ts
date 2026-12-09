@@ -663,6 +663,11 @@ export interface ThreadDetails {
   delegatedPlans?: Artifact[];
   milestones: Milestone[];
   prs: PullRequest[];
+  /**
+   * Every PR it attached, those its top-level ancestor holds (`via`) included, as URLs; `null`
+   * from this daemon's replica of another host's thread, absent from a host from before them.
+   */
+  referencePrs?: string[] | null;
   journal: { id: number; at: string; kind: string; text: string; data: Record<string, unknown> }[];
   stats: ThreadStats;
   /** Read from this daemon's replica while the owning host is unreachable; `stats` are not the thread's. */

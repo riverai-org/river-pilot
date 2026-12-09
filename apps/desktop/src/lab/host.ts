@@ -31,6 +31,7 @@ const accepted = new Set([
   'set_frame_keys_ready',
   'set_menu_keys',
   'set_thread_menu',
+  'set_tray_state',
   'set_window_corner_radius',
   'tail_from',
   'unwatch_document',

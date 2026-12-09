@@ -194,6 +194,7 @@ function respond(command: string, args: Record<string, unknown> = {}): unknown {
     case 'attach_resumed':
     case 'attach_sync_progress':
     case 'attach_badge':
+    case 'set_tray_state':
     case 'set_menu_keys':
     case 'set_thread_menu':
     case 'page_preview_delete_thread':
@@ -310,6 +311,7 @@ function askedAbout(id: string): string[] {
   const local = new Set([
     'compose_save_draft',
     'set_thread_menu',
+    'set_tray_state',
     'set_menu_keys',
     'page_preview_delete_thread',
   ]);

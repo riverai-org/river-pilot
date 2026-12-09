@@ -21,6 +21,11 @@ interface HostAsk {
 }
 
 const linkedIndexes = new Map<string, PrIndex>();
+/**
+ * The linked hosts whose held index has every PR, merged and closed included: one asked while a
+ * view lists closed PRs. One asked for its open PRs only holds a part.
+ */
+const completeIndexes = new Set<string>();
 /** Views that list closed PRs; while none does, a host is asked for its open ones only. */
 let closedFollowers = 0;
 const asks = new Map<string, HostAsk>();
@@ -44,6 +49,15 @@ function merged(own: PrIndex): PrIndex {
   return { prs: [...prs.values()], threads: [...threads.values()] };
 }
 
+/**
+ * The linked hosts whose every PR the shown index holds. A host not among them has not answered,
+ * or has sent its open PRs only, so its threads' PRs are unknown, not none.
+ */
+export function completeHosts(): string[] {
+  const links = linkedIds();
+  return [...completeIndexes].filter((id) => links.has(id) && linkedIndexes.has(id));
+}
+
 /** Asks `id` for its index; one request per host at a time, shared by every view. */
 function askHost(id: string, name: string, force = false) {
   const ask = asks.get(id) ?? { asked: 0, inflight: false, again: false, forced: false };
@@ -65,11 +79,14 @@ function askHost(id: string, name: string, force = false) {
   ask.timer = undefined;
   ask.inflight = true;
   ask.asked = Date.now();
-  workflow<PrIndex>('', 'pr_index', { host: id, ...(closedFollowers ? {} : { openOnly: true }) })
+  const complete = closedFollowers > 0;
+  workflow<PrIndex>('', 'pr_index', { host: id, ...(complete ? {} : { openOnly: true }) })
     .then(
       (index) => {
         if (!linkedIds().has(id)) return;
         linkedIndexes.set(id, index);
+        if (complete) completeIndexes.add(id);
+        else completeIndexes.delete(id);
         republish();
       },
       (error: unknown) =>
@@ -98,6 +115,7 @@ function forgetRemovedHosts() {
     if (links.has(id)) continue;
     clearTimeout(asks.get(id)?.timer);
     asks.delete(id);
+    completeIndexes.delete(id);
     removed = linkedIndexes.delete(id) || removed;
   }
   if (removed) republish();
