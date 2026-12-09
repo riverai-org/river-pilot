@@ -23,6 +23,7 @@ else:
 
 SCRIPTS = Path(__file__).resolve().parent
 BUILD_ID = "260929-aaaaaaaa"
+BUILD_TIMESTAMP = 1790677800
 VERSION = f"0.0.0+{BUILD_ID}"
 BUNDLE_VERSION = "2026.9.29"
 TAG = f"river-pilot/{BUILD_ID}"
@@ -181,6 +182,7 @@ class DistributionTests(unittest.TestCase):
             "version": VERSION,
             "bundle_version": BUNDLE_VERSION,
             "commit_sha": SHA,
+            "build_timestamp": BUILD_TIMESTAMP,
         }
         (self.script_root / "scripts" / "build-metadata.py").write_text(
             "import argparse, json\n"
@@ -217,6 +219,7 @@ class DistributionTests(unittest.TestCase):
             "RIVER_PILOT_CHANNEL": "release",
             "RIVER_PILOT_VERSION": VERSION,
             "RIVER_PILOT_BUILD_ID": BUILD_ID,
+            "RIVER_PILOT_BUILD_TIMESTAMP": str(BUILD_TIMESTAMP),
             "RIVER_PILOT_BUNDLE_VERSION": BUNDLE_VERSION,
             "RIVER_PILOT_COMMIT_SHA": SHA,
             "GH_TOKEN": "fixture",
@@ -241,7 +244,7 @@ class DistributionTests(unittest.TestCase):
     def save(self, state):
         self.state_path.write_text(json.dumps(state))
 
-    def write_plist(self, build_id, version=None, app=None):
+    def write_plist(self, build_id, version=None, app=None, build_timestamp=BUILD_TIMESTAMP):
         target = app or self.built
         (target / "Contents" / "Info.plist").write_bytes(
             plistlib.dumps(
@@ -249,6 +252,7 @@ class DistributionTests(unittest.TestCase):
                     "CFBundleShortVersionString": "0.0.0",
                     "CFBundleVersion": BUNDLE_VERSION,
                     "RiverPilotBuildID": build_id,
+                    "RiverPilotBuildTimestamp": str(build_timestamp),
                     "RiverPilotVersion": version or f"0.0.0+{build_id}",
                     "CFBundleIdentifier": "ai.river.pilot",
                 }
@@ -285,16 +289,23 @@ class DistributionTests(unittest.TestCase):
         )
         return (self.root / f"asset-{asset['id']}").read_bytes()
 
-    def seed_channel(self, build_id="260928-cccccccc", tag="river-pilot/latest", seed_target=False):
+    def seed_channel(
+        self,
+        build_id="260928-cccccccc",
+        tag="river-pilot/latest",
+        seed_target=False,
+        build_timestamp=None,
+    ):
         state = self.state()
+        body = {
+            "build_id": build_id,
+            "manifest_url": f"https://api.github.com/repos/{REPO}/releases/assets/999",
+        }
+        if build_timestamp is not None:
+            body["build_timestamp"] = build_timestamp
         state["releases"][tag] = {
             "id": len(state["releases"]) + 99,
-            "body": json.dumps(
-                {
-                    "build_id": build_id,
-                    "manifest_url": f"https://api.github.com/repos/{REPO}/releases/assets/999",
-                }
-            ),
+            "body": json.dumps(body),
             "draft": False,
             "assets": [],
         }
@@ -1019,6 +1030,37 @@ class DistributionTests(unittest.TestCase):
         self.publish_main(expected=1, FAIL_COMPARE="1")
         assert self.state()["releases"] == previous
 
+    def test_non_monotonic_descendant_and_skewed_rollback_are_refused(self):
+        # Forward promotion on main with build_timestamp <= published_ts is refused.
+        self.seed_channel(
+            build_id="260929-cccccccc",
+            tag="river-pilot/main",
+            build_timestamp=BUILD_TIMESTAMP + 60,
+        )
+        previous = self.state()["releases"]
+        res = self.publish_main(
+            expected=1, MOCK_COMPARISONS=json.dumps({"c" * 40: "ahead"})
+        )
+        assert "not strictly monotonic" in res.stderr, res.stderr
+        assert self.state()["releases"] == previous
+
+        # Manual release rollback whose ancestor timestamp >= published_ts is refused.
+        self.save({"calls": [], "releases": {}, "next_asset": 0})
+        self.seed_channel(
+            build_id="260929-cccccccc",
+            tag="river-pilot/latest",
+            seed_target=True,
+            build_timestamp=BUILD_TIMESTAMP - 60,
+        )
+        previous = self.state()["releases"]
+        res = self.run_script(
+            "scripts/release.sh",
+            expected=1,
+            MOCK_COMPARISONS=json.dumps({"c" * 40: "behind"}),
+        )
+        assert "ancestor build_timestamp must precede" in res.stderr, res.stderr
+        assert self.state()["releases"] == previous
+
     def test_main_invalid_published_identity_fails_without_writes(self):
         self.seed_channel(tag="river-pilot/main")
         original = self.state()
@@ -1315,6 +1357,7 @@ class DistributionTests(unittest.TestCase):
         assert ran.returncode == 0, ran.stdout + ran.stderr
         plist = plistlib.loads((out_dir / "River Pilot.app" / "Contents" / "Info.plist").read_bytes())
         assert plist["RiverPilotBuildID"] == BUILD_ID
+        assert plist["RiverPilotBuildTimestamp"] == str(BUILD_TIMESTAMP)
         assert plist["RiverPilotVersion"] == VERSION
         assert plist["RiverPilotCapabilities"] == [
             "bg_verify_sweep",
@@ -1380,11 +1423,13 @@ class DistributionTests(unittest.TestCase):
     ):
         self.run_script("scripts/release.sh")
         descriptor = json.loads(self.state()["releases"]["river-pilot/latest"]["body"])
-        assert set(descriptor) == {"build_id", "manifest_url", "mirrored"}
+        assert set(descriptor) == {"build_id", "build_timestamp", "manifest_url", "mirrored"}
         assert descriptor["build_id"] == BUILD_ID
+        assert descriptor["build_timestamp"] == BUILD_TIMESTAMP
         assert descriptor["mirrored"] is True
         manifest = json.loads(self.asset_bytes("latest.json"))
         assert manifest["build_id"] == BUILD_ID
+        assert manifest["build_timestamp"] == BUILD_TIMESTAMP
         assert manifest["version"] == VERSION
         assert self.state()["releases"][TAG]["target_commitish"] == SHA
 
@@ -1701,6 +1746,7 @@ class DistributionTests(unittest.TestCase):
                     info = json.load(archive.extractfile("River Pilot/bundle.json"))
                     carried = archive.extractfile("River Pilot/THIRD-PARTY-NOTICES.txt").read()
                 assert info["RiverPilotBuildID"] == BUILD_ID
+                assert info["RiverPilotBuildTimestamp"] == str(BUILD_TIMESTAMP)
                 assert info["RiverPilotVersion"] == version
                 assert info["RiverPilotCapabilities"] == [
                     "bg_verify_sweep",

@@ -13,7 +13,7 @@
 # a Linux host proves the window loads first when it can run the binary.
 set -euo pipefail
 
-daemons='' icon=''
+daemons='' icon='' build_timestamp="${RIVER_PILOT_BUILD_TIMESTAMP:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --river-pilot) river_pilot=$2 ;;
@@ -23,6 +23,7 @@ while [ $# -gt 0 ]; do
     --out) out=$2 ;;
     --daemons) daemons=$2 ;;
     --icon) icon=$2 ;;
+    --build-timestamp) build_timestamp=$2 ;;
     *) echo "linux-bundle.sh: unknown argument $1" >&2; exit 64 ;;
   esac
   shift 2
@@ -53,8 +54,13 @@ if [ -n "$daemons" ]; then
     install -m 0755 "$daemons/$platform/river-pilot-daemon" "$bundle/daemon/$platform/river-pilot-daemon"
   done
 fi
-jq -n --arg id "$build_id" --arg version "$version" \
-  '{CFBundleIdentifier: "ai.river.pilot", RiverPilotBuildID: $id, RiverPilotVersion: $version, RiverPilotCapabilities: ["bg_verify_sweep", "migration_recovery", "river_pilot_events"]}' > "$bundle/bundle.json"
+if [ -n "$build_timestamp" ]; then
+  case "$build_timestamp" in
+    0*|*[!0-9]*) echo "linux-bundle.sh: invalid build timestamp $build_timestamp" >&2; exit 1 ;;
+  esac
+fi
+jq -n --arg id "$build_id" --arg version "$version" --arg ts "$build_timestamp" \
+  '{CFBundleIdentifier: "ai.river.pilot", RiverPilotBuildID: $id, RiverPilotVersion: $version, RiverPilotCapabilities: ["bg_verify_sweep", "migration_recovery", "river_pilot_events"]} + (if $ts != "" then {RiverPilotBuildTimestamp: $ts} else {} end)' > "$bundle/bundle.json"
 if [ "$(uname -s)" = Linux ] && file -b "$bundle/river-pilot" | grep -q "$(uname -m | sed 's/_/-/')"; then
   "$bundle/river-pilot" --river-pilot-launch-check
 fi

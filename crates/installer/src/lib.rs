@@ -33,7 +33,9 @@ mod stale;
 mod state;
 mod systemd;
 
-pub use bundle::{build as bundle_build, bundle_of, info_string};
+pub use bundle::{
+    build as bundle_build, build_timestamp as bundle_build_timestamp, bundle_of, info_string,
+};
 pub use cli::{main, main_with};
 pub use decide::{Decision, Facts, decide};
 pub use flavor::{DaemonMirror, InstallerFlavor, MirrorRelease, RemoteDaemonFallback};

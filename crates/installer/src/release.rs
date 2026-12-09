@@ -95,6 +95,9 @@ impl std::error::Error for AccessError {}
 #[derive(Debug)]
 pub struct Pointer {
     pub build: BuildId,
+    /// Optional monotonic UTC Unix epoch build timestamp (seconds), absent on
+    /// pointer releases published before this field was added.
+    pub build_timestamp: Option<u64>,
     /// Validated GitHub REST API asset path (`repos/{repo}/releases/assets/{id}`)
     /// or validated direct public download URL
     /// (`https://github.com/{repo}/releases/download/{tag}/{file}`).
@@ -104,6 +107,7 @@ pub struct Pointer {
 #[derive(Debug)]
 pub struct Manifest {
     pub build: Build,
+    pub build_timestamp: Option<u64>,
     pub notes: Option<String>,
     /// Optional direct public download URL tried first (zero GitHub API calls).
     direct_archive: Option<String>,
@@ -254,6 +258,8 @@ fn pointer_for_tag_with(transport: &Transport, repo: &str, tag: &str) -> Result<
     struct Body {
         build_id: String,
         manifest_url: String,
+        #[serde(default)]
+        build_timestamp: Option<u64>,
     }
     validate_tag(tag)?;
 
@@ -269,6 +275,7 @@ fn pointer_for_tag_with(transport: &Transport, repo: &str, tag: &str) -> Result<
     };
     Ok(Pointer {
         build: BuildId::parse(&body.build_id)?,
+        build_timestamp: body.build_timestamp.filter(|&ts| ts > 0),
         manifest,
     })
 }
@@ -369,6 +376,8 @@ fn parse_manifest(
     struct Body {
         version: String,
         build_id: String,
+        #[serde(default)]
+        build_timestamp: Option<u64>,
         notes: Option<String>,
         platforms: BTreeMap<String, Archive>,
     }
@@ -389,6 +398,15 @@ fn parse_manifest(
         channel.name(),
         build.channel.name()
     );
+    let manifest_timestamp = body.build_timestamp.filter(|&ts| ts > 0);
+    if let (Some(pointer_ts), Some(manifest_ts)) = (pointer.build_timestamp, manifest_timestamp) {
+        ensure!(
+            pointer_ts == manifest_ts,
+            "The {} channel pointer for {} records build_timestamp {pointer_ts} but its manifest records {manifest_ts}",
+            channel.name(),
+            pointer.build
+        );
+    }
     let archive = body.platforms.get(platform).with_context(|| {
         format!(
             "The River Pilot {} manifest has no {platform} build; it publishes {:?}",
@@ -407,6 +425,7 @@ fn parse_manifest(
     }
     Ok(Manifest {
         build,
+        build_timestamp: manifest_timestamp.or(pointer.build_timestamp),
         notes: body.notes,
         direct_archive,
         archive: api_archive,
@@ -646,6 +665,17 @@ fn compare_commits_with(
             .context("Parsing GitHub's commit comparison status")
             .map(|s| s.trim().to_owned()),
         HttpOutcome::Status {
+            status: 404,
+            detail: http_detail,
+            ..
+        } if is_no_common_ancestor(&http_detail) => {
+            debug!(
+                api_path,
+                "GitHub compare API reported no common ancestor; treating builds as diverged"
+            );
+            Ok("diverged".to_owned())
+        }
+        HttpOutcome::Status {
             status,
             rate_limited,
             detail: http_detail,
@@ -663,6 +693,13 @@ fn compare_commits_with(
                 ) {
                     Ok(bytes) => {
                         return Ok(String::from_utf8_lossy(&bytes).trim().to_owned());
+                    }
+                    Err(GhFallbackError::NoCommonAncestor) => {
+                        debug!(
+                            api_path,
+                            "gh compare fallback reported no common ancestor; treating builds as diverged"
+                        );
+                        return Ok("diverged".to_owned());
                     }
                     Err(GhFallbackError::NotSignedIn) => {}
                     Err(GhFallbackError::RateLimited) => {
@@ -898,7 +935,7 @@ fn fetch_api_json_with(
                     transport.max_metadata_bytes,
                 ) {
                     Ok(bytes) => return Ok(bytes),
-                    Err(GhFallbackError::NotSignedIn) => {}
+                    Err(GhFallbackError::NotSignedIn | GhFallbackError::NoCommonAncestor) => {}
                     Err(GhFallbackError::RateLimited) => {
                         return Err(anyhow::Error::new(AccessError::RateLimited));
                     }
@@ -1080,7 +1117,7 @@ fn download_asset_core(
                 };
                 match gh_outcome {
                     Ok(bytes) => return Ok(bytes),
-                    Err(GhFallbackError::NotSignedIn) => {}
+                    Err(GhFallbackError::NotSignedIn | GhFallbackError::NoCommonAncestor) => {}
                     Err(GhFallbackError::RateLimited) => {
                         return Err(anyhow::Error::new(AccessError::RateLimited));
                     }
@@ -1136,13 +1173,18 @@ fn fetch_api_with_token_retry(
     let unauth = run_http_download(
         transport, api_url, accept, None, timeout, max_bytes, mode, progress,
     )?;
-    let needs_auth = matches!(
-        unauth,
+    let needs_auth = match &unauth {
+        HttpOutcome::Status {
+            status: 404,
+            detail,
+            ..
+        } if is_no_common_ancestor(detail) => false,
         HttpOutcome::Status {
             status: 401 | 403 | 404 | 429,
             ..
-        }
-    );
+        } => true,
+        _ => false,
+    };
     if !needs_auth {
         return Ok(unauth);
     }
@@ -1648,8 +1690,13 @@ fn http_status_error(
     }
 }
 
+fn is_no_common_ancestor(detail: &str) -> bool {
+    detail.to_ascii_lowercase().contains("no common ancestor")
+}
+
 enum GhFallbackError {
     NotSignedIn,
+    NoCommonAncestor,
     RateLimited,
     Other(String),
 }
@@ -1709,6 +1756,9 @@ fn classify_gh_failure(code: Option<i32>, stderr: &[u8]) -> GhFallbackError {
     let lower = text.to_ascii_lowercase();
     if lower.contains("rate limit") || lower.contains("http 429") {
         return GhFallbackError::RateLimited;
+    }
+    if is_no_common_ancestor(&lower) {
+        return GhFallbackError::NoCommonAncestor;
     }
     // Auth/access refusals from `gh` (signed out, revoked token, or a personal
     // account without private-repo access) fall through to the structured
@@ -2022,6 +2072,7 @@ mod tests {
     fn pointer(id: &str) -> Pointer {
         Pointer {
             build: BuildId::parse(id).unwrap(),
+            build_timestamp: None,
             manifest: "repos/riverai-org/river-pilot/releases/assets/1".to_owned(),
         }
     }
@@ -2998,6 +3049,260 @@ mod tests {
                 "repos/riverai-org/river-pilot/releases/assets/11"
             );
         }
+    }
+
+    #[test]
+    fn pointer_and_manifest_parse_optional_build_timestamp_and_reject_mismatches() {
+        let github = MockServer::start(|_, _| MockReply::status(404, "unused"));
+        let api = MockServer::start(|path, _| {
+            match path {
+            "/repos/riverai-org/river-pilot/releases/tags/river-pilot/latest" => MockReply::ok(
+                serde_json::json!({
+                    "body": r#"{"build_id":"261002-bbbbbbbb","build_timestamp":1790980000,"manifest_url":"https://api.github.com/repos/riverai-org/river-pilot/releases/assets/1","mirrored":true}"#
+                })
+                .to_string(),
+            ),
+            "/repos/riverai-org/river-pilot/releases/tags/river-pilot/main" => MockReply::ok(
+                serde_json::json!({
+                    "body": r#"{"build_id":"261002-bbbbbbbb","manifest_url":"https://api.github.com/repos/riverai-org/river-pilot/releases/assets/2"}"#
+                })
+                .to_string(),
+            ),
+            _ => MockReply::status(404, "not found"),
+        }
+        });
+
+        let transport = test_transport(&github, &api, None, None);
+        let ptr_with_ts =
+            pointer_for_tag_with(&transport, REPOSITORY, "river-pilot/latest").unwrap();
+        assert_eq!(ptr_with_ts.build_timestamp, Some(1_790_980_000));
+
+        // Legacy pointer without build_timestamp still parses cleanly.
+        let ptr_legacy = pointer_for_tag_with(&transport, REPOSITORY, "river-pilot/main").unwrap();
+        assert_eq!(ptr_legacy.build_timestamp, None);
+
+        // Matching manifest timestamp succeeds.
+        let manifest_with_ts = MANIFEST.replace(
+            r#""build_id": "261002-bbbbbbbb","#,
+            r#""build_id": "261002-bbbbbbbb", "build_timestamp": 1790980000,"#,
+        );
+        let parsed = parse_manifest(
+            manifest_with_ts.as_bytes(),
+            &ptr_with_ts,
+            Channel::Release,
+            "linux-x86_64",
+        )
+        .unwrap();
+        assert_eq!(parsed.build_timestamp, Some(1_790_980_000));
+
+        // Legacy manifest without build_timestamp inherits pointer timestamp cleanly.
+        let parsed_legacy_manifest = parse_manifest(
+            MANIFEST.as_bytes(),
+            &ptr_with_ts,
+            Channel::Release,
+            "linux-x86_64",
+        )
+        .unwrap();
+        assert_eq!(parsed_legacy_manifest.build_timestamp, Some(1_790_980_000));
+
+        // Conflicting pointer vs manifest build_timestamp is rejected.
+        let mismatched = MANIFEST.replace(
+            r#""build_id": "261002-bbbbbbbb","#,
+            r#""build_id": "261002-bbbbbbbb", "build_timestamp": 1790999999,"#,
+        );
+        let err = parse_manifest(
+            mismatched.as_bytes(),
+            &ptr_with_ts,
+            Channel::Release,
+            "linux-x86_64",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("build_timestamp"), "{err}");
+    }
+
+    #[test]
+    fn compare_commits_treats_http_404_no_common_ancestor_as_diverged() {
+        let github = MockServer::start(|_, _| MockReply::status(404, "unused"));
+        let api = MockServer::start(|path, auth| {
+            let base = path.split('?').next().unwrap_or(path);
+            match base {
+                // Public repo squash: 404 "No common ancestor" without auth.
+                "/repos/riverai-org/river-pilot/compare/138e26ef...2a6597da" => MockReply::status(
+                    404,
+                    r#"{"message":"No common ancestor between 138e26ef and 2a6597da.","status":"404"}"#,
+                ),
+                // Private repo squash: 404 "Not Found" without auth, 404 "No common ancestor" with auth.
+                "/repos/riverai-org/river-pilot/compare/11111111...22222222" => {
+                    if auth == Some("Bearer ghp_private") {
+                        MockReply::status(
+                            404,
+                            r#"{"message":"No common ancestor between 11111111 and 22222222."}"#,
+                        )
+                    } else {
+                        MockReply::status(404, r#"{"message":"Not Found"}"#)
+                    }
+                }
+                // Unauthorized private repo: plain 404 "Not Found" must stay an AccessError.
+                _ => MockReply::status(404, r#"{"message":"Not Found"}"#),
+            }
+        });
+
+        let transport = test_transport(&github, &api, Some("ghp_private"), None);
+        assert_eq!(
+            compare_commits_with(&transport, REPOSITORY, "138e26ef", "2a6597da").unwrap(),
+            "diverged"
+        );
+        // Should NOT waste a token retry when unauthenticated already got "No common ancestor".
+        assert_eq!(api.calls().len(), 1);
+        assert_eq!(api.calls()[0].1, None);
+
+        // Private repo retries with token and maps authenticated 404 "No common ancestor" to "diverged".
+        assert_eq!(
+            compare_commits_with(&transport, REPOSITORY, "11111111", "22222222").unwrap(),
+            "diverged"
+        );
+        assert_eq!(api.calls().len(), 3);
+
+        // Plain 404 "Not Found" must NEVER be mistaken for "diverged".
+        let err = compare_commits_with(&transport, REPOSITORY, "aaaaaaaa", "bbbbbbbb").unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<AccessError>(),
+            Some(AccessError::UnauthorizedOrNotFound { status: 404, .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compare_commits_gh_fallback_treats_no_common_ancestor_as_diverged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_gh = dir.path().join("gh");
+        fs_err::write(
+            &fake_gh,
+            "#!/bin/sh\nprintf 'gh: No common ancestor between 138e26ef and 2a6597da. (HTTP 404)\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs_err::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let github = MockServer::start(|_, _| MockReply::status(404, "private"));
+        let api = MockServer::start(|_, _| MockReply::status(404, r#"{"message":"Not Found"}"#));
+        let transport = test_transport(&github, &api, None, Some(fake_gh));
+        assert_eq!(
+            compare_commits_with(&transport, REPOSITORY, "138e26ef", "2a6597da").unwrap(),
+            "diverged"
+        );
+    }
+
+    #[test]
+    fn full_public_update_check_with_timestamps_makes_zero_compare_api_calls() {
+        let github = MockServer::start(|path, _| match path {
+            "/riverai-org/river-pilot/releases/download/river-pilot/261208-2a6597da/latest.json" => {
+                MockReply::ok(
+                    r#"{
+                        "version": "0.0.0+261208-2a6597da",
+                        "build_id": "261208-2a6597da",
+                        "build_timestamp": 1796740000,
+                        "platforms": {
+                            "linux-x86_64": {
+                                "url": "https://api.github.com/repos/riverai-org/river-pilot/releases/assets/99",
+                                "signature": "sig"
+                            }
+                        }
+                    }"#,
+                )
+            }
+            _ => MockReply::status(404, "not found"),
+        });
+        let api = MockServer::start(|path, _| {
+            match path {
+            "/repos/riverai-org/river-pilot/releases/tags/river-pilot/latest" => MockReply::ok(
+                serde_json::json!({
+                    "body": r#"{"build_id":"261208-2a6597da","build_timestamp":1796740000,"manifest_url":"https://api.github.com/repos/riverai-org/river-pilot/releases/assets/1"}"#
+                })
+                .to_string(),
+            ),
+            other if other.contains("/compare/") => {
+                panic!("/compare API must not be called when ordering by timestamp or date: {other}")
+            }
+            other => panic!("unexpected API call: {other}"),
+        }
+        });
+
+        let transport = test_transport(&github, &api, None, None);
+        let ptr = pointer_for_tag_with(&transport, REPOSITORY, "river-pilot/latest").unwrap();
+
+        // Both cross-day legacy install and same-day timestamped install order with 0 /compare calls.
+        let legacy = BuildId::parse("261204-138e26ef").unwrap();
+        let same_day = BuildId::parse("261208-11111111").unwrap();
+        assert_eq!(
+            crate::order::order(
+                crate::order::BuildRef::new(&legacy, None),
+                crate::order::BuildRef::new(&ptr.build, ptr.build_timestamp),
+                |base, head| compare_commits_with(&transport, REPOSITORY, base, head),
+            )
+            .unwrap(),
+            crate::order::Order::Newer
+        );
+        assert_eq!(
+            crate::order::order(
+                crate::order::BuildRef::new(&same_day, Some(1_796_730_000)),
+                crate::order::BuildRef::new(&ptr.build, ptr.build_timestamp),
+                |base, head| compare_commits_with(&transport, REPOSITORY, base, head),
+            )
+            .unwrap(),
+            crate::order::Order::Newer
+        );
+        assert_eq!(
+            api.calls().len(),
+            1,
+            "only the pointer tag read hit api.github.com; zero /compare calls"
+        );
+    }
+
+    #[test]
+    fn legacy_pointer_and_manifest_readers_ignore_new_build_timestamp_field() {
+        // Exact pre-change pointer and manifest schemas (without build_timestamp)
+        // must deserialize the new JSON payloads cleanly so older installed
+        // clients never break when timestamped releases ship.
+        #[derive(Deserialize)]
+        struct LegacyPointerBody {
+            build_id: String,
+            manifest_url: String,
+        }
+        #[derive(Deserialize)]
+        struct LegacyManifestArchive {
+            url: String,
+            signature: String,
+        }
+        #[derive(Deserialize)]
+        struct LegacyManifestBody {
+            version: String,
+            build_id: String,
+            notes: Option<String>,
+            platforms: BTreeMap<String, LegacyManifestArchive>,
+        }
+
+        let new_pointer_json = r#"{"build_id":"261208-2a6597da","build_timestamp":1796740000,"manifest_url":"https://api.github.com/repos/riverai-org/river-pilot/releases/assets/1","mirrored":true}"#;
+        let ptr: LegacyPointerBody = serde_json::from_str(new_pointer_json).unwrap();
+        assert_eq!(ptr.build_id, "261208-2a6597da");
+        assert!(ptr.manifest_url.ends_with("/releases/assets/1"));
+
+        let new_manifest_json = MANIFEST.replace(
+            r#""build_id": "261002-bbbbbbbb","#,
+            r#""build_id": "261002-bbbbbbbb", "build_timestamp": 1790980000,"#,
+        );
+        let manifest: LegacyManifestBody = serde_json::from_str(&new_manifest_json).unwrap();
+        assert_eq!(manifest.build_id, "261002-bbbbbbbb");
+        assert_eq!(manifest.version, "0.0.0+261002-bbbbbbbb");
+        assert!(manifest.notes.is_some());
+        assert_eq!(manifest.platforms["linux-x86_64"].signature, "linux-x86_64");
+        assert!(
+            manifest.platforms["linux-x86_64"]
+                .url
+                .ends_with("/releases/assets/23")
+        );
     }
 
     #[test]

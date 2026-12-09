@@ -25,10 +25,18 @@ cd "$(dirname "$0")/.."
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 
-if [ -z "${RIVER_PILOT_BUILD_ID:-}" ]; then
-  RIVER_PILOT_BUILD_ID=$(python3 scripts/build-metadata.py --channel "${RIVER_PILOT_CHANNEL:-release}" \
-    | python3 -c 'import json, sys; print(json.load(sys.stdin)["build_id"])')
+if [ -z "${RIVER_PILOT_BUILD_ID:-}" ] || [ -z "${RIVER_PILOT_BUILD_TIMESTAMP:-}" ]; then
+  metadata=$(python3 scripts/build-metadata.py --channel "${RIVER_PILOT_CHANNEL:-release}")
+  if [ -z "${RIVER_PILOT_BUILD_ID:-}" ]; then
+    RIVER_PILOT_BUILD_ID=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["build_id"])' "$metadata")
+  fi
+  if [ -z "${RIVER_PILOT_BUILD_TIMESTAMP:-}" ]; then
+    RIVER_PILOT_BUILD_TIMESTAMP=$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["build_timestamp"])' "$metadata")
+  fi
 fi
+case "$RIVER_PILOT_BUILD_TIMESTAMP" in
+  ''|0*|*[!0-9]*) echo "Invalid RIVER_PILOT_BUILD_TIMESTAMP: $RIVER_PILOT_BUILD_TIMESTAMP" >&2; exit 1 ;;
+esac
 # cargo-zigbuild with Zig on PATH, or both through uv (docs/building.md).
 zigbuild() {
   if command -v cargo-zigbuild > /dev/null && command -v zig > /dev/null; then
@@ -69,9 +77,10 @@ for spec in aarch64:aarch64-unknown-linux-gnu x86_64:x86_64-unknown-linux-gnu; d
   mkdir -p "$pkg"
   install -m 0755 "$target/$triple/release/river-pilot-daemon" "$pkg/river-pilot-daemon"
   printf '%s\n' "$RIVER_PILOT_BUILD_ID" > "$pkg/build-id"
+  printf '%s\n' "$RIVER_PILOT_BUILD_TIMESTAMP" > "$pkg/build-timestamp"
   install -m 0644 "$out/THIRD-PARTY-NOTICES.txt" "$pkg/THIRD-PARTY-NOTICES.txt"
-  tar -czf "$out/river-pilot-daemon-linux-$arch.tar.gz" -C "$pkg" river-pilot-daemon build-id THIRD-PARTY-NOTICES.txt
-  [ "$(tar -tzf "$out/river-pilot-daemon-linux-$arch.tar.gz" | LC_ALL=C sort | paste -sd ' ' -)" = "THIRD-PARTY-NOTICES.txt build-id river-pilot-daemon" ]
+  tar -czf "$out/river-pilot-daemon-linux-$arch.tar.gz" -C "$pkg" river-pilot-daemon build-id build-timestamp THIRD-PARTY-NOTICES.txt
+  [ "$(tar -tzf "$out/river-pilot-daemon-linux-$arch.tar.gz" | LC_ALL=C sort | paste -sd ' ' -)" = "THIRD-PARTY-NOTICES.txt build-id build-timestamp river-pilot-daemon" ]
 done
 
 for file in "$out/daemon/linux-aarch64/river-pilot-daemon" "$out/river-pilot-installer-linux-aarch64"; do

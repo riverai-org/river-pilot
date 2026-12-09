@@ -58,6 +58,7 @@ try {
     if ($null -eq $python) { throw "python is required for Windows release builds (build metadata and third-party notices)" }
 
     # Resolve build metadata from env or scripts/build-metadata.py.
+    $buildTimestamp = $env:RIVER_PILOT_BUILD_TIMESTAMP
     if ([string]::IsNullOrWhiteSpace($env:RIVER_PILOT_BUILD_ID) -or
         [string]::IsNullOrWhiteSpace($env:RIVER_PILOT_VERSION) -or
         [string]::IsNullOrWhiteSpace($env:RIVER_PILOT_BUNDLE_VERSION) -or
@@ -69,6 +70,9 @@ try {
         $version = $meta.version
         $bundleVersion = $meta.bundle_version
         $commitSha = $meta.commit_sha
+        if ([string]::IsNullOrWhiteSpace($buildTimestamp) -and $null -ne $meta.PSObject.Properties["build_timestamp"]) {
+            $buildTimestamp = [string]$meta.build_timestamp
+        }
     }
     else {
         $buildId = $env:RIVER_PILOT_BUILD_ID
@@ -93,6 +97,12 @@ try {
     }
     finally {
         $ErrorActionPreference = $prevEap
+    }
+    if ([string]::IsNullOrWhiteSpace($buildTimestamp) -and $gitExit -eq 0 -and $commitUnix -match '^[1-9]\d*$') {
+        $buildTimestamp = $commitUnix
+    }
+    if (-not [string]::IsNullOrWhiteSpace($buildTimestamp) -and $buildTimestamp -notmatch '^[1-9]\d*$') {
+        throw "Invalid RIVER_PILOT_BUILD_TIMESTAMP: $buildTimestamp"
     }
     if ($gitExit -eq 0 -and $commitUnix -match '^\d+$') {
         $dt = [DateTimeOffset]::FromUnixTimeSeconds([int64]$commitUnix).UtcDateTime
@@ -293,7 +303,7 @@ try {
 
         # Write BOM-less bundle.json with the exact keys `crates/installer/src/bundle.rs` reads.
         $bundleJsonPath = Join-Path $resourcesDir "bundle.json"
-        $bundleJsonText = [ordered]@{
+        $bundleJsonObj = [ordered]@{
             CFBundleIdentifier         = $BundleId
             CFBundleName               = $ProductName
             CFBundleShortVersionString = "0.0.0"
@@ -303,7 +313,11 @@ try {
             RiverPilotCapabilities     = @("bg_verify_sweep", "migration_recovery", "river_pilot_events")
             channel                    = $Channel
             commit_sha                 = $commitSha
-        } | ConvertTo-Json -Depth 4
+        }
+        if (-not [string]::IsNullOrWhiteSpace($buildTimestamp)) {
+            $bundleJsonObj["RiverPilotBuildTimestamp"] = "$buildTimestamp"
+        }
+        $bundleJsonText = $bundleJsonObj | ConvertTo-Json -Depth 4
         Write-Utf8NoBom -Path $bundleJsonPath -Content $bundleJsonText
 
         # Optional Authenticode signing of companion binaries before packaging.

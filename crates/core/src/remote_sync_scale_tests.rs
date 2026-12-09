@@ -6363,13 +6363,14 @@ async fn peer_tail_selection_confirmation_closes_focus_rtt_gap() -> Result<()> {
     *session.items_gate.lock() = Some(gate_rx);
     hub.state.store.lock().replica_clear_complete(&id)?;
 
+    let calls_before = session.items_since_calls.load(Ordering::Relaxed);
     let pre_focus_read = {
         let hub = hub.clone();
         let id = id.clone();
         tokio::spawn(async move { crate::session::transcript_page(&hub, id, None).await })
     };
     until("pre-Focus ItemsSince reached remote", || {
-        Ok(session.items_since_calls.load(Ordering::Relaxed) >= 2)
+        Ok(session.items_since_calls.load(Ordering::Relaxed) > calls_before)
     })
     .await?;
 

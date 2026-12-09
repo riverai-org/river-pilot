@@ -338,13 +338,20 @@ async fn a_published_install_names_its_build_beside_the_daemon() -> Result<()> {
         &quiet(),
         &Default::default(),
         Some(&build),
+        Some(1_795_780_000),
     )
     .await?;
-    let named = home
+    let build_dir = home
         .join(".local/share/river-pilot/daemon")
-        .join(&installed.hash)
-        .join("build-id");
-    assert_eq!(fs_err::read_to_string(&named)?, "261127-8d8b83e8\n");
+        .join(&installed.hash);
+    assert_eq!(
+        fs_err::read_to_string(build_dir.join("build-id"))?,
+        "261127-8d8b83e8\n"
+    );
+    assert_eq!(
+        fs_err::read_to_string(build_dir.join("build-timestamp"))?,
+        "1795780000\n"
+    );
     let status = command(&target, "status", &|_| {}).await?;
     assert_eq!(status["build"], "daemon 261127-8d8b83e8", "{status}");
     command(&target, "stop", &|_| {}).await?;
@@ -355,11 +362,17 @@ async fn a_published_install_names_its_build_beside_the_daemon() -> Result<()> {
     let target = crate::target(fake_ssh(root.path(), "other-ssh", None)?, &other);
     let _cleanup = Cleanup(target.clone());
     let installed = install(&target, &binaries, &test_config(), FORCED, &quiet()).await?;
-    let unnamed = other
+    let unnamed_dir = other
         .join(".local/share/river-pilot/daemon")
-        .join(&installed.hash)
-        .join("build-id");
-    assert!(!unnamed.exists(), "a build that names none writes none");
+        .join(&installed.hash);
+    assert!(
+        !unnamed_dir.join("build-id").exists(),
+        "a build that names none writes none"
+    );
+    assert!(
+        !unnamed_dir.join("build-timestamp").exists(),
+        "a build that names none writes no timestamp"
+    );
     let status = command(&target, "status", &|_| {}).await?;
     assert_eq!(status["build"], status["version"], "{status}");
     Ok(())

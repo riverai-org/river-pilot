@@ -887,6 +887,9 @@ jobs:
           $env:RIVER_PILOT_VERSION = $meta.version
           $env:RIVER_PILOT_BUNDLE_VERSION = $meta.bundle_version
           $env:RIVER_PILOT_COMMIT_SHA = $meta.commit_sha
+          if ($null -ne $meta.PSObject.Properties["build_timestamp"]) {
+            $env:RIVER_PILOT_BUILD_TIMESTAMP = [string]$meta.build_timestamp
+          }
 
           pwsh -NoProfile -File scripts/build-windows-app.ps1 -Channel $env:RIVER_PILOT_CHANNEL -OutDir $primary -SkipFrontendBuild
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -907,6 +910,9 @@ jobs:
             $env:RIVER_PILOT_VERSION = $relMeta.version
             $env:RIVER_PILOT_BUNDLE_VERSION = $relMeta.bundle_version
             $env:RIVER_PILOT_COMMIT_SHA = $relMeta.commit_sha
+            if ($null -ne $relMeta.PSObject.Properties["build_timestamp"]) {
+              $env:RIVER_PILOT_BUILD_TIMESTAMP = [string]$relMeta.build_timestamp
+            }
             pwsh -NoProfile -File scripts/build-windows-app.ps1 -Channel release -OutDir $rel -SkipFrontendBuild
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             pwsh -NoProfile -File scripts/windows-smoke-test.ps1 -ArtifactsDir $rel
@@ -958,7 +964,8 @@ jobs:
       - name: Resolve build identity
         run: |
           python3 scripts/build-metadata.py --channel "$RIVER_PILOT_CHANNEL" > "$RUNNER_TEMP/river-pilot-build.json"
-          jq -er '"RIVER_PILOT_BUILD_ID=" + .build_id, "RIVER_PILOT_VERSION=" + .version, "RIVER_PILOT_BUNDLE_VERSION=" + .bundle_version, "RIVER_PILOT_COMMIT_SHA=" + .commit_sha' "$RUNNER_TEMP/river-pilot-build.json" >> "$GITHUB_ENV"
+          # Export build_timestamp when present so builds embed monotonic UTC epoch seconds while older rollback revisions still pass.
+          jq -er '"RIVER_PILOT_BUILD_ID=" + .build_id, "RIVER_PILOT_VERSION=" + .version, "RIVER_PILOT_BUNDLE_VERSION=" + .bundle_version, "RIVER_PILOT_COMMIT_SHA=" + .commit_sha, (if .build_timestamp != null then "RIVER_PILOT_BUILD_TIMESTAMP=" + (.build_timestamp | tostring) else empty end)' "$RUNNER_TEMP/river-pilot-build.json" >> "$GITHUB_ENV"
 
       - name: Install build tools
         run: |
@@ -1111,7 +1118,8 @@ jobs:
       - name: Resolve build identity
         run: |
           python3 scripts/build-metadata.py --channel "$RIVER_PILOT_CHANNEL" > "$RUNNER_TEMP/river-pilot-build.json"
-          jq -er '"RIVER_PILOT_BUILD_ID=" + .build_id, "RIVER_PILOT_VERSION=" + .version, "RIVER_PILOT_BUNDLE_VERSION=" + .bundle_version, "RIVER_PILOT_COMMIT_SHA=" + .commit_sha' "$RUNNER_TEMP/river-pilot-build.json" >> "$GITHUB_ENV"
+          # Export build_timestamp when present so builds embed monotonic UTC epoch seconds while older rollback revisions still pass.
+          jq -er '"RIVER_PILOT_BUILD_ID=" + .build_id, "RIVER_PILOT_VERSION=" + .version, "RIVER_PILOT_BUNDLE_VERSION=" + .bundle_version, "RIVER_PILOT_COMMIT_SHA=" + .commit_sha, (if .build_timestamp != null then "RIVER_PILOT_BUILD_TIMESTAMP=" + (.build_timestamp | tostring) else empty end)' "$RUNNER_TEMP/river-pilot-build.json" >> "$GITHUB_ENV"
           if [ "$AUTO_RELEASE" = true ]; then
             python3 scripts/build-metadata.py --channel release > "$RUNNER_TEMP/river-pilot-build-release.json"
             jq -er '"AUTO_RELEASE_VERSION=" + .version' "$RUNNER_TEMP/river-pilot-build-release.json" >> "$GITHUB_ENV"

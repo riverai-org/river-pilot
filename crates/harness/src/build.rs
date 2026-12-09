@@ -11,6 +11,11 @@ use std::sync::OnceLock;
 /// (`river_pilot_installer::BuildId`); a development build has none.
 pub static BUILD: OnceLock<String> = OnceLock::new();
 
+/// This process's published build's monotonic UTC Unix epoch timestamp
+/// (seconds), set alongside [`BUILD`] from the app bundle's
+/// `RiverPilotBuildTimestamp` or the `build-timestamp` file beside the daemon.
+pub static BUILD_TIMESTAMP: OnceLock<u64> = OnceLock::new();
+
 /// What a build without an id sends in place of one: never an id it is not.
 pub const DEVELOPMENT: &str = "dev";
 

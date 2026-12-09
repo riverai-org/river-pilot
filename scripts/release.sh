@@ -45,6 +45,18 @@ jq -e --arg build_id "$RIVER_PILOT_BUILD_ID" --arg version "$RIVER_PILOT_VERSION
   echo "Build metadata does not match the selected commit" >&2
   exit 1
 }
+build_timestamp=$(jq -er '.build_timestamp | select(type == "number" and . > 0 and (. == floor))' <<< "$metadata") || {
+  echo "Build metadata has an invalid build_timestamp" >&2
+  exit 1
+}
+if [ -n "${RIVER_PILOT_BUILD_TIMESTAMP:-}" ]; then
+  [ "$RIVER_PILOT_BUILD_TIMESTAMP" = "$build_timestamp" ] || {
+    echo "RIVER_PILOT_BUILD_TIMESTAMP ($RIVER_PILOT_BUILD_TIMESTAMP) does not match the selected commit ($build_timestamp)" >&2
+    exit 1
+  }
+else
+  RIVER_PILOT_BUILD_TIMESTAMP="$build_timestamp"
+fi
 if [ "$mode" = publish ]; then
   : "${GH_TOKEN:?Missing GH_TOKEN}"
   case "${GITHUB_REF:-}" in
@@ -120,8 +132,43 @@ fetch_release() {
     > "$destination"
 }
 
+verify_monotonic_order() {
+  local comparison=$1 published_build=$2 published_ts=$3
+  local new_date=${RIVER_PILOT_BUILD_ID%%-*}
+  local published_date=${published_build%%-*}
+  case "$comparison" in
+    ahead)
+      if [[ "$new_date" < "$published_date" ]]; then
+        echo "Cannot promote $RIVER_PILOT_BUILD_ID over $channel_label build $published_build: build date $new_date precedes $published_date" >&2
+        exit 1
+      fi
+      if [ -n "$published_ts" ] && [ "$RIVER_PILOT_BUILD_TIMESTAMP" -le "$published_ts" ]; then
+        echo "Cannot promote $RIVER_PILOT_BUILD_ID (timestamp $RIVER_PILOT_BUILD_TIMESTAMP) over $channel_label build $published_build (timestamp $published_ts): build_timestamp is not strictly monotonic" >&2
+        exit 1
+      fi
+      ;;
+    behind)
+      if [[ "$new_date" > "$published_date" ]]; then
+        echo "Cannot roll back $channel_label from $published_build to $RIVER_PILOT_BUILD_ID: ancestor build date $new_date is newer than $published_date" >&2
+        exit 1
+      fi
+      if [ -n "$published_ts" ] && [ "$RIVER_PILOT_BUILD_TIMESTAMP" -ge "$published_ts" ]; then
+        echo "Cannot roll back $channel_label from $published_build (timestamp $published_ts) to ancestor $RIVER_PILOT_BUILD_ID (timestamp $RIVER_PILOT_BUILD_TIMESTAMP): ancestor build_timestamp must precede published build_timestamp" >&2
+        exit 1
+      fi
+      ;;
+    identical)
+      if [ "$RIVER_PILOT_BUILD_ID" != "$published_build" ] \
+        || { [ -n "$published_ts" ] && [ "$RIVER_PILOT_BUILD_TIMESTAMP" -ne "$published_ts" ]; }; then
+        echo "Cannot re-promote identical commit $RIVER_PILOT_BUILD_ID (timestamp $RIVER_PILOT_BUILD_TIMESTAMP) over mismatched $channel_label metadata $published_build (timestamp ${published_ts:-none})" >&2
+        exit 1
+      fi
+      ;;
+  esac
+}
+
 require_forward_promotion() {
-  local published_build published_sha comparison
+  local published_build published_ts published_sha comparison
   fetch_release "$channel_tag" "$out/channel-release.json"
   if ! jq -e '. != null' "$out/channel-release.json" > /dev/null; then
     return
@@ -130,6 +177,7 @@ require_forward_promotion() {
     echo "$channel_tag has an invalid build ID; refusing promotion" >&2
     exit 1
   }
+  published_ts=$(jq -r '(.body | fromjson | .build_timestamp | select(type == "number" and . > 0 and (. == floor)) | tostring) // ""' "$out/channel-release.json")
   fetch_release "${tag_prefix}${published_build}" "$out/published-release.json"
   published_sha=$(jq -er 'select(.draft == false) | .target_commitish | select(type == "string") | select(test("^[0-9a-f]{40}$"))' "$out/published-release.json") || {
     echo "Cannot resolve published $channel_label build $published_build to an immutable release commit; refusing promotion" >&2
@@ -137,7 +185,9 @@ require_forward_promotion() {
   }
   comparison=$(gh api "repos/$GITHUB_REPOSITORY/compare/$published_sha...$RIVER_PILOT_COMMIT_SHA" --jq '.status')
   case "$comparison" in
-    ahead|identical) ;;
+    ahead|identical)
+      verify_monotonic_order "$comparison" "$published_build" "$published_ts"
+      ;;
     behind)
       echo "Skipping $RIVER_PILOT_BUILD_ID: $channel_label already publishes newer build $published_build"
       echo "RELEASE_SKIPPED=true" >> "${GITHUB_ENV:-/dev/null}"
@@ -146,6 +196,34 @@ require_forward_promotion() {
     *)
       echo "Cannot promote $RIVER_PILOT_COMMIT_SHA over published $channel_label commit $published_sha: comparison is $comparison" >&2
       exit 1
+      ;;
+  esac
+}
+
+require_release_monotonic_order() {
+  local published_build published_ts published_sha comparison
+  fetch_release "$channel_tag" "$out/channel-release.json"
+  if ! jq -e '. != null' "$out/channel-release.json" > /dev/null; then
+    return 0
+  fi
+  published_build=$(jq -r '(.body // "") | try fromjson | .build_id // empty' "$out/channel-release.json")
+  [[ "$published_build" =~ ^[0-9]{6}-[0-9a-f]{8}$ ]] || return 0
+  published_ts=$(jq -r '(.body // "") | try fromjson | (.build_timestamp | select(type == "number" and . > 0 and (. == floor)) | tostring) // empty' "$out/channel-release.json")
+  [ -n "$published_ts" ] || return 0
+  fetch_release "${tag_prefix}${published_build}" "$out/published-release.json"
+  published_sha=$(jq -r 'select(. != null and .draft == false) | .target_commitish // empty' "$out/published-release.json")
+  [[ "$published_sha" =~ ^[0-9a-f]{40}$ ]] || return 0
+  if ! comparison=$(gh api "repos/$GITHUB_REPOSITORY/compare/$published_sha...$RIVER_PILOT_COMMIT_SHA" --jq '.status' 2> "$out/compare.err"); then
+    if grep -qi "no common ancestor" "$out/compare.err"; then
+      comparison=diverged
+    else
+      cat "$out/compare.err" >&2
+      exit 1
+    fi
+  fi
+  case "$comparison" in
+    ahead|behind|identical)
+      verify_monotonic_order "$comparison" "$published_build" "$published_ts"
       ;;
   esac
 }
@@ -281,6 +359,7 @@ sign_archive() {
   ditto "$APP" "$app"
   chmod -R u+w "$app"
   [ "$(plutil -extract RiverPilotBuildID raw -o - "$app/Contents/Info.plist")" = "$RIVER_PILOT_BUILD_ID" ]
+  [ "$(plutil -extract RiverPilotBuildTimestamp raw -o - "$app/Contents/Info.plist")" = "$RIVER_PILOT_BUILD_TIMESTAMP" ]
   [ "$(plutil -extract RiverPilotVersion raw -o - "$app/Contents/Info.plist")" = "$RIVER_PILOT_VERSION" ]
   [ "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" = 0.0.0 ]
   [ "$(plutil -extract CFBundleVersion raw -o - "$app/Contents/Info.plist")" = "$RIVER_PILOT_BUNDLE_VERSION" ]
@@ -421,13 +500,14 @@ desktop_platforms() {
 
 write_manifest() {
   jq -n --arg version "$RIVER_PILOT_VERSION" --arg build_id "$RIVER_PILOT_BUILD_ID" \
+    --argjson build_timestamp "$RIVER_PILOT_BUILD_TIMESTAMP" \
     --arg app_url "$1" --arg daemon_aarch64_url "$2" --arg daemon_x86_64_url "$3" \
     --argjson link_level "$link_level" --argjson desktops "$4" \
     --rawfile app_signature "$archive.sig" \
     --rawfile daemon_aarch64_signature "$daemon_archive_aarch64.sig" \
     --rawfile daemon_x86_64_signature "$daemon_archive_x86_64.sig" \
     --rawfile notes "$out/notes.md" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    '{version: $version, build_id: $build_id, link_level: $link_level, notes: ($notes | rtrimstr("\n")), pub_date: $date,
+    '{version: $version, build_id: $build_id, build_timestamp: $build_timestamp, link_level: $link_level, notes: ($notes | rtrimstr("\n")), pub_date: $date,
       platforms: ({
         "darwin-aarch64": {signature: ($app_signature | rtrimstr("\n")), url: $app_url},
         "linux-aarch64": {signature: ($daemon_aarch64_signature | rtrimstr("\n")), url: $daemon_aarch64_url},
@@ -436,11 +516,12 @@ write_manifest() {
 
 verify_manifest() {
   jq -e --arg version "$RIVER_PILOT_VERSION" --arg build_id "$RIVER_PILOT_BUILD_ID" \
+    --argjson build_timestamp "$RIVER_PILOT_BUILD_TIMESTAMP" \
     --arg app_url "$1" --rawfile app_signature "$archive.sig" \
     --arg daemon_aarch64_url "$2" --rawfile daemon_aarch64_signature "$daemon_archive_aarch64.sig" \
     --arg daemon_x86_64_url "$3" --rawfile daemon_x86_64_signature "$daemon_archive_x86_64.sig" \
     --argjson link_level "$link_level" --argjson desktops "$4" \
-    '.version == $version and .build_id == $build_id and .link_level == $link_level
+    '.version == $version and .build_id == $build_id and .build_timestamp == $build_timestamp and .link_level == $link_level
       and (.platforms | with_entries(select(.key | (startswith("linux-desktop-") or startswith("windows-"))))) == $desktops
       and .platforms["darwin-aarch64"].url == $app_url
       and .platforms["darwin-aarch64"].signature == ($app_signature | rtrimstr("\n"))
@@ -542,6 +623,8 @@ fi
 
 if [ "$channel" = main ] || [ "$auto_release" = true ]; then
   require_forward_promotion
+else
+  require_release_monotonic_order
 fi
 fetch_release "$tag" "$out/release.json"
 if jq -e '. != null' "$out/release.json" > /dev/null; then
@@ -718,14 +801,15 @@ if [ -f "$checksums" ]; then
 fi
 manifest_url=$(jq -er '.assets[] | select(.name == "latest.json" and .state == "uploaded") | .url' "$out/release.json")
 channel_body() {
-  jq -n --arg build_id "$RIVER_PILOT_BUILD_ID" --arg url "$manifest_url" --argjson mirrored "$1" \
-    '{build_id: $build_id, manifest_url: $url, mirrored: $mirrored}' > "$out/channel.json"
+  jq -n --arg build_id "$RIVER_PILOT_BUILD_ID" --arg url "$manifest_url" \
+    --argjson build_timestamp "$RIVER_PILOT_BUILD_TIMESTAMP" --argjson mirrored "$1" \
+    '{build_id: $build_id, build_timestamp: $build_timestamp, manifest_url: $url, mirrored: $mirrored}' > "$out/channel.json"
 }
 
 if [ "$channel" = main ] || [ "$auto_release" = true ]; then
   require_forward_promotion
 else
-  fetch_release "$channel_tag" "$out/channel-release.json"
+  require_release_monotonic_order
 fi
 # Desktops and Linux daemons both follow the channel's pointer release, so
 # one promotion moves both. `mirrored` stays true for builds that still read

@@ -68,7 +68,82 @@ class BuildMetadataTests(unittest.TestCase):
             "channel": "release",
             "bundle_version": "2026.9.28",
             "commit_sha": sha,
+            "build_timestamp": 1790591400,
         }
+
+    def test_same_day_commits_carry_strictly_increasing_build_timestamps(self):
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-08T10:00:00+00:00"
+        self.commit("morning")
+        morning = self.metadata()
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-08T15:30:00+00:00"
+        self.commit("afternoon")
+        afternoon = self.metadata()
+        assert morning["build_id"][:6] == afternoon["build_id"][:6] == "261208"
+        assert afternoon["build_timestamp"] > morning["build_timestamp"]
+        assert afternoon["build_timestamp"] - morning["build_timestamp"] == 5 * 3600 + 1800
+
+    def test_descendant_whose_timestamp_precedes_its_parent_is_rejected(self):
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-08T15:30:00+00:00"
+        self.commit("parent")
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-08T10:00:00+00:00"
+        self.commit("skewed-child")
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--repo", str(self.repo)],
+            env=self.env,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode != 0
+        assert result.stdout == ""
+        assert "precedes an ancestor" in result.stderr
+
+    def test_descendant_preceding_skipped_ancestor_timestamp_is_rejected(self):
+        # A(12:00) -> B(10:00) -> C(11:00) -> D(13:00): C precedes grandparent A
+        # even though C > immediate parent B, so C must be rejected while D succeeds.
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-08T12:00:00+00:00"
+        self.commit("commit-a")
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-08T10:00:00+00:00"
+        self.commit("commit-b")
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-08T11:00:00+00:00"
+        self.commit("commit-c")
+        res_c = subprocess.run(
+            [sys.executable, str(SCRIPT), "--repo", str(self.repo)],
+            env=self.env,
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=10,
+        )
+        assert res_c.returncode != 0
+        assert res_c.stdout == ""
+        assert "precedes an ancestor" in res_c.stderr
+
+        self.env["GIT_COMMITTER_DATE"] = "2026-12-08T13:00:00+00:00"
+        self.commit("commit-d")
+        meta_d = self.metadata()
+        assert meta_d["build_timestamp"] > 0
+
+        # Shallow depth=1 clone still succeeds without full history.
+        shallow_dir = tempfile.TemporaryDirectory(prefix="river-pilot shallow-")
+        self.addCleanup(shallow_dir.cleanup)
+        shallow = Path(shallow_dir.name) / "shallow"
+        subprocess.run(
+            ["git", "clone", "--depth", "1", f"file://{self.repo}", str(shallow)],
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        meta_shallow = json.loads(
+            subprocess.check_output(
+                [sys.executable, str(SCRIPT), "--repo", str(shallow)],
+                env=self.env,
+                text=True,
+            )
+        )
+        assert meta_shallow == meta_d
 
     def test_main_channel_changes_version_without_changing_build_identity(self):
         self.commit("first")

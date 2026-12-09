@@ -250,6 +250,7 @@ pub async fn install_stoppable(
     stoppable: &Stoppable,
 ) -> Result<Installed> {
     let named = published_build(guard);
+    let named_timestamp = published_build_timestamp(guard);
     install_named(
         target,
         binaries,
@@ -258,6 +259,7 @@ pub async fn install_stoppable(
         steps,
         stoppable,
         named.as_ref(),
+        named_timestamp,
     )
     .await
 }
@@ -277,11 +279,27 @@ pub fn published_build(guard: Guard) -> Option<river_pilot_installer::BuildId> {
         .and_then(|build| river_pilot_installer::BuildId::parse(build).ok())
 }
 
-/// `install_stoppable`, naming the build installed `named` on the host: its
-/// id goes in a `build-id` file beside the daemon (`run::installed_build`),
-/// so the daemon names its build as the desktop that installed it does, in
-/// its label and in its requests' `User-Agent`. `None` writes none, and
-/// leaves one a published install wrote for the same binary.
+/// The monotonic UTC Unix epoch build timestamp of [`published_build`], when
+/// this process runs a published build that carries one. Always `None` when
+/// [`published_build`] is `None`.
+pub fn published_build_timestamp(guard: Guard) -> Option<u64> {
+    published_build(guard)?;
+    river_pilot_core::app::BUILD_TIMESTAMP
+        .get()
+        .copied()
+        .filter(|&ts| ts > 0)
+}
+
+/// `install_stoppable`, naming the build installed `named` (and optional
+/// monotonic `named_timestamp`) on the host: its id goes in a `build-id` file
+/// beside the daemon (`run::installed_build`), and when present its timestamp
+/// goes in `build-timestamp` so same-day downgrade protection applies to
+/// desktop-uploaded daemons too. `None` writes none, and leaves files a
+/// published install wrote for the same binary.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "install_named carries SSH target, binaries, config, guard, UI hooks, and optional published build identity + timestamp"
+)]
 pub async fn install_named(
     target: &Target,
     binaries: &Path,
@@ -290,6 +308,7 @@ pub async fn install_named(
     steps: &Steps,
     stoppable: &Stoppable,
     named: Option<&river_pilot_installer::BuildId>,
+    named_timestamp: Option<u64>,
 ) -> Result<Installed> {
     let host = target.name.as_str();
     let [_, uploading, starting] = install_labels(host);
@@ -349,6 +368,7 @@ pub async fn install_named(
                     target,
                     build,
                     named,
+                    named_timestamp,
                     &probe,
                     uploaded,
                     config,
@@ -498,10 +518,15 @@ fn validate_snapshot_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "remote start carries target, build, optional build id + timestamp, probe, upload size, config, and progress reporter"
+)]
 async fn start(
     target: &Target,
     build: &Build,
     named: Option<&river_pilot_installer::BuildId>,
+    named_timestamp: Option<u64>,
     probe: &Probe,
     uploaded: u64,
     config: &Config,
@@ -514,12 +539,20 @@ async fn start(
     validate_host_id(&host_id)?;
     let config = seed(config)?;
     let config_written = !probe.config_present;
+    let named_timestamp_str = named
+        .and(named_timestamp.filter(|&ts| ts > 0))
+        .map(|ts| ts.to_string())
+        .unwrap_or_default();
     let prep = format!(
         r#"[ -s "$d/remote-control-host-id" ] || printf '%s' {host_id_quoted} > "$d/remote-control-host-id"
 if [ '{write}' = 1 ]; then (umask 077; rm -f "$c.tmp" && cat > "$c.tmp"); mv -f "$c.tmp" "$c"; fi
 if [ -n '{named}' ]; then
   printf '%s\n' '{named}' > "$d/daemon/{hash}/build-id.tmp"
   mv -f "$d/daemon/{hash}/build-id.tmp" "$d/daemon/{hash}/build-id"
+fi
+if [ -n '{named_timestamp}' ]; then
+  printf '%s\n' '{named_timestamp}' > "$d/daemon/{hash}/build-timestamp.tmp"
+  mv -f "$d/daemon/{hash}/build-timestamp.tmp" "$d/daemon/{hash}/build-timestamp"
 fi"#,
         host_id_quoted = crate::ssh::quote(&host_id),
         hash = build.hash,
@@ -527,6 +560,8 @@ fi"#,
         // An id the installer parsed: digits, letters and a dash, nothing
         // the shell reads apart.
         named = named.map_or("", river_pilot_installer::BuildId::as_str),
+        // Pure decimal u64 digits (or empty); safe to interpolate inside single quotes.
+        named_timestamp = named_timestamp_str,
     );
     let activate = format!(
         r#"prev=$(readlink "$d/daemon/current" 2>/dev/null || true)
@@ -3075,6 +3110,7 @@ exec sh -c "$last"
             &pure_iroh,
             &build,
             None,
+            None,
             &probe,
             0,
             &Config::default(),
@@ -3242,6 +3278,7 @@ exec sh -c "$last"
         let err = start(
             &pure_iroh,
             &build,
+            None,
             None,
             &probe,
             0,
@@ -4129,6 +4166,7 @@ esac
         let installed = start(
             &target,
             &build,
+            None,
             None,
             &probe,
             0,

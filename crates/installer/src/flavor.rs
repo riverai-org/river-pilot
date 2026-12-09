@@ -37,6 +37,7 @@ pub struct RemoteDaemonFallback {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MirrorRelease {
     pub build: Build,
+    pub build_timestamp: Option<u64>,
     pub link_level: Option<u32>,
     pub signature: String,
 }

@@ -2,16 +2,16 @@ use anyhow::{Context, Result, bail};
 use river_pilot_core::config;
 use river_pilot_daemon::{install, ssh::Target, steps::Steps};
 
-/// The signed build of the app bundle this binary runs from, which carries
-/// no `build-id` file beside it.
-fn bundle_build() -> Option<String> {
+/// The signed build and optional monotonic build timestamp of the app bundle
+/// this binary runs from, which carries no `build-id` file beside it.
+fn bundle_build() -> Option<(String, Option<u64>)> {
     let executable = std::env::current_exe().ok()?;
     let bundle = river_pilot_installer::bundle_of(&executable).ok()?;
-    Some(
-        river_pilot_installer::bundle_build(&bundle)
-            .ok()?
-            .to_string(),
-    )
+    let id = river_pilot_installer::bundle_build(&bundle)
+        .ok()?
+        .to_string();
+    let timestamp = river_pilot_installer::bundle_build_timestamp(&bundle);
+    Some((id, timestamp))
 }
 
 /// How `river-pilot daemon run` stopped, for the status the process exits with
@@ -38,8 +38,11 @@ pub fn main(args: &[String]) -> Result<()> {
     // The build this app is, named before any command runs: every request
     // one sends names it (`river_pilot_harness::build`), and `install` names it
     // on the host (`install::published_build`).
-    if let Some(build) = bundle_build() {
+    if let Some((build, timestamp)) = bundle_build() {
         let _ = river_pilot_core::app::BUILD.set(build);
+        if let Some(timestamp) = timestamp {
+            let _ = river_pilot_core::app::BUILD_TIMESTAMP.set(timestamp);
+        }
     }
     if let [command, rest @ ..] = args
         && command == "iroh-proxy"

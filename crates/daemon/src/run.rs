@@ -863,15 +863,19 @@ fn describe_peer(pid: Option<i32>) -> String {
     format!("pid={pid} exe={exe} cmdline={cmdline:?}")
 }
 
-/// Names this process's build (`app::BUILD`) from the `build-id` file
-/// beside its executable, when there is one: the installer's, or a
-/// published desktop's install on a host (`install::published_build`).
+/// Names this process's build (`app::BUILD` and `app::BUILD_TIMESTAMP`) from
+/// the `build-id` and optional `build-timestamp` files beside its executable,
+/// when present: the installer's, or a published desktop's install on a host
+/// (`install::published_build`).
 pub fn name_this_build() {
     let dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
     if let Some(build) = dir.as_deref().and_then(installed_build) {
         let _ = river_pilot_core::app::BUILD.set(build);
+        if let Some(timestamp) = dir.as_deref().and_then(installed_build_timestamp) {
+            let _ = river_pilot_core::app::BUILD_TIMESTAMP.set(timestamp);
+        }
     }
 }
 
@@ -882,6 +886,13 @@ pub fn installed_build(dir: &Path) -> Option<String> {
     // as a development build names none.
     let build = river_pilot_installer::BuildId::parse(build.trim()).ok()?;
     Some(build.as_str().to_owned())
+}
+
+/// The monotonic UTC Unix epoch build timestamp recorded in `dir`'s
+/// `build-timestamp` file, if present and positive.
+pub fn installed_build_timestamp(dir: &Path) -> Option<u64> {
+    let raw = fs_err::read_to_string(dir.join("build-timestamp")).ok()?;
+    raw.trim().parse::<u64>().ok().filter(|&ts| ts > 0)
 }
 
 /// The executable of the daemon from another app that answers on this

@@ -46,18 +46,31 @@ It ships in every bundle at `Contents/MacOS/river-pilot-installer`. Two copies r
   replaces it only after that copy completes a channel check.
 
 A check stages the channel's build only when it is newer than the installed
-one, by the history of the commits they were built from, not by build ID:
-`https://api.github.com/repos/riverai-org/river-pilot/compare/<installed>...<channel>`, with the
-eight hex digits after the dash in each build ID. `ahead` stages the build;
-`behind` keeps the installed one; `identical`, the same commit published
-again or on the other channel, installs nothing again. Two builds that
-diverged, which every build coming from main rules out, are ordered by
-build date, as the Linux daemon's installer orders them. A comparison that
-fails fails the check, which the status bar's update control shows, and stages nothing. So
-someone on the release channel who installs a newer main build from a DMG
+one, without hitting GitHub's `/compare` API on routine updates:
+
+1. Identical `BuildId` or commit prefix: `Same` (nothing to install; 0 API calls).
+2. Different `YYMMDD` build dates (derived from UTC commit time and verified
+   inside every signed bundle): ordered directly by date (0 API calls).
+3. Same `YYMMDD` build date when both builds carry a monotonic UTC Unix epoch
+   `RiverPilotBuildTimestamp` / `build_timestamp` (enforced monotonic by
+   `scripts/build-metadata.py` and the publication gates, and cross-checked
+   against the minisign-verified archive before staging so unsigned release
+   metadata cannot forge a downgrade): ordered by timestamp (0 API calls).
+4. Same `YYMMDD` build date with missing or tied timestamps (legacy builds from
+   before `RiverPilotBuildTimestamp`): falls back to
+   `https://api.github.com/repos/riverai-org/river-pilot/compare/<installed>...<channel>`,
+   with the eight hex digits after the dash in each build ID. `ahead` stages
+   the build; `behind` keeps the installed one; `identical` installs nothing
+   again; `diverged` (including HTTP 404 "No common ancestor" across squashed
+   histories) upgrades only when moving from an untimestamped legacy build to a
+   timestamped build, and otherwise treats ambiguous same-day divergence as
+   `Older` (requiring explicit "Go back" confirmation). A comparison that fails
+   fails the check, which the status bar's update control shows, and stages
+   nothing.
+
+So someone on the release channel who installs a newer main build from a DMG
 stays on it: heal and the window's checks record the channel's build as
-`behind` in the state, ask GitHub again only when the channel or the
-installed build changes, and move once the channel has a newer build.
+`behind` in the state, and move once the channel has a newer build.
 Going back is the user's own choice. After a check finds the channel's
 build older, **Check for updates** says so and offers **Go back to
 <build>…**. Only its confirmation, "This goes back to <build>…", records

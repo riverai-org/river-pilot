@@ -36,37 +36,43 @@ fn build(id: &str, channel: Channel) -> Build {
 /// An app bundle of `id` on `channel`, laid out for macOS and Linux both.
 /// It carries no installer, so activating it needs no launch check.
 fn write_bundle(path: &Path, id: &str, channel: Channel) {
+    write_bundle_with_timestamp(path, id, channel, None);
+}
+
+fn write_bundle_with_timestamp(path: &Path, id: &str, channel: Channel, timestamp: Option<u64>) {
     let version = build(id, channel).version();
     fs_err::create_dir_all(path.join("Contents/MacOS")).unwrap();
     fs_err::write(path.join("Contents/MacOS/river-pilot"), id).unwrap();
     fs_err::write(path.join("river-pilot"), id).unwrap();
     fs_err::write(path.join("river-pilot.exe"), id).unwrap();
+    let ts_plist = timestamp
+        .map(|ts| format!("<key>RiverPilotBuildTimestamp</key><string>{ts}</string>"))
+        .unwrap_or_default();
     fs_err::write(
         path.join("Contents/Info.plist"),
         format!(
             "<dict><key>CFBundleIdentifier</key><string>{}</string>\
              <key>RiverPilotBuildID</key><string>{id}</string>\
-             <key>RiverPilotVersion</key><string>{version}</string></dict>",
+             <key>RiverPilotVersion</key><string>{version}</string>{ts_plist}</dict>",
             bundle::BUNDLE_ID
         ),
     )
     .unwrap();
-    fs_err::write(
-        path.join(bundle::LINUX_INFO),
-        serde_json::json!({
-            "CFBundleIdentifier": bundle::BUNDLE_ID,
-            "RiverPilotBuildID": id,
-            "RiverPilotVersion": version,
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let mut info = serde_json::json!({
+        "CFBundleIdentifier": bundle::BUNDLE_ID,
+        "RiverPilotBuildID": id,
+        "RiverPilotVersion": version,
+    });
+    if let Some(ts) = timestamp {
+        info["RiverPilotBuildTimestamp"] = serde_json::Value::String(ts.to_string());
+    }
+    fs_err::write(path.join(bundle::LINUX_INFO), info.to_string()).unwrap();
 }
 
 /// The release channels, as GitHub would answer for them.
 struct Channels {
     root: PathBuf,
-    published: RefCell<HashMap<Channel, &'static str>>,
+    published: RefCell<HashMap<Channel, (&'static str, Option<u64>)>>,
     /// GitHub's comparison status of each channel commit to the installed
     /// one's, or the error asking fails with.
     statuses: RefCell<HashMap<&'static str, Result<&'static str, &'static str>>>,
@@ -74,6 +80,9 @@ struct Channels {
     pairs: RefCell<HashMap<(&'static str, &'static str), &'static str>>,
     compared: RefCell<Vec<(String, String)>>,
     fetched: RefCell<Vec<String>>,
+    /// Optional override for the timestamp embedded inside the fetched archive
+    /// (defaults to `pointer.build_timestamp`), to test forged-pointer detection.
+    archive_timestamp_override: Cell<Option<Option<u64>>>,
     /// Runs once while the next pointer request is under way.
     on_pointer: RefCell<Option<Box<dyn FnOnce()>>>,
     /// Runs once while the next download is under way.
@@ -89,6 +98,7 @@ impl Channels {
             pairs: RefCell::default(),
             compared: RefCell::default(),
             fetched: RefCell::default(),
+            archive_timestamp_override: Cell::new(None),
             on_pointer: RefCell::default(),
             on_fetch: RefCell::default(),
         }
@@ -102,7 +112,17 @@ impl Channels {
         id: &'static str,
         status: Result<&'static str, &'static str>,
     ) {
-        self.published.borrow_mut().insert(channel, id);
+        self.publish_with_timestamp(channel, id, None, status);
+    }
+
+    fn publish_with_timestamp(
+        &self,
+        channel: Channel,
+        id: &'static str,
+        timestamp: Option<u64>,
+        status: Result<&'static str, &'static str>,
+    ) {
+        self.published.borrow_mut().insert(channel, (id, timestamp));
         self.statuses.borrow_mut().insert(&id[7..], status);
     }
 }
@@ -112,13 +132,14 @@ impl Source for Channels {
         if let Some(meanwhile) = self.on_pointer.borrow_mut().take() {
             meanwhile();
         }
-        let id = *self
+        let (id, build_timestamp) = *self
             .published
             .borrow()
             .get(&channel)
             .ok_or_else(|| anyhow!("no {} build", channel.name()))?;
         Ok(Pointer {
             build: BuildId::parse(id)?,
+            build_timestamp,
             manifest: String::new(),
         })
     }
@@ -155,7 +176,11 @@ impl Source for Channels {
         });
         let name = std::ffi::OsString::from(crate::state::staging_bundle_name());
         let source = self.root.join(id).join(&name);
-        write_bundle(&source, id, channel);
+        let embedded_ts = self
+            .archive_timestamp_override
+            .get()
+            .unwrap_or(pointer.build_timestamp);
+        write_bundle_with_timestamp(&source, id, channel, embedded_ts);
         let mut archive = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
             flate2::Compression::fast(),
@@ -163,6 +188,7 @@ impl Source for Channels {
         archive.append_dir_all(&name, &source)?;
         Ok(Fetched {
             build: build(id, channel),
+            build_timestamp: pointer.build_timestamp,
             notes: None,
             archive: archive.into_inner()?.finish()?,
         })
@@ -404,16 +430,16 @@ fn release_staff_on_a_main_build_stay_on_it() {
     let state = setup.state();
     assert_eq!(recorded(&state), Some(behind(OLDER)));
     assert_eq!(state.staged, None, "the older staged build is forgotten");
-    assert_eq!(
-        setup.channels.compared.borrow().as_slice(),
-        [("eb355e68".to_owned(), "5afec96b".to_owned())]
+    assert!(
+        setup.channels.compared.borrow().is_empty(),
+        "cross-day ordering requires zero GitHub /compare calls"
     );
     assert!(
         setup.channels.fetched.borrow().is_empty(),
         "nothing downloaded"
     );
 
-    // Every later check keeps it, without asking GitHub again.
+    // Every later check keeps it, without asking GitHub either.
     setup.heal().unwrap();
     let (outcome, events) = setup.stage(None, Mode::Update);
     assert!(matches!(outcome.unwrap(), Outcome::Current));
@@ -425,7 +451,7 @@ fn release_staff_on_a_main_build_stay_on_it() {
         })
     );
     assert_eq!(setup.app_build(), INSTALLED);
-    assert_eq!(setup.channels.compared.borrow().len(), 1);
+    assert!(setup.channels.compared.borrow().is_empty());
     assert!(setup.channels.fetched.borrow().is_empty());
 }
 
@@ -623,8 +649,8 @@ fn a_go_back_is_revoked_once_the_channel_moves_even_if_the_check_then_fails() {
         .channels
         .publish(Channel::Release, OLDER, Ok("behind"));
     setup.go_back(OLDER).unwrap();
-    // Same-day build with a different commit: a failed comparison cannot fall
-    // back to build date, so the check still fails after revoking the go-back.
+    // Same-day untimestamped build triggers the /compare fallback so a
+    // comparison error exercises revocation before ordering completes.
     setup.channels.publish(
         Channel::Release,
         "261125-963df909",
@@ -706,8 +732,8 @@ fn a_revert_never_vouches_for_a_build_nothing_judged_against_it() {
 /// newer than the one the update replaced too.
 #[test]
 fn an_update_in_flight_gives_way_only_to_a_build_newer_than_what_it_replaced() {
-    const N1: &str = "261126-11111111";
-    const N2: &str = "261127-22222222";
+    const N1: &str = "261125-11111111";
+    const N2: &str = "261125-22222222";
     let in_flight = |pairs: &[(&'static str, &'static str, &'static str)]| {
         let setup = Setup::new();
         fs_err::remove_dir_all(&setup.app).unwrap();
@@ -778,9 +804,9 @@ fn an_app_whose_build_cannot_be_read_is_judged_by_its_record() {
     setup.heal().unwrap();
     assert_eq!(setup.staging_build(), None, "nothing older is staged");
     assert_eq!(recorded(&setup.state()), Some(behind(OLDER)));
-    assert_eq!(
-        setup.channels.compared.borrow().as_slice(),
-        [("eb355e68".to_owned(), "5afec96b".to_owned())]
+    assert!(
+        setup.channels.compared.borrow().is_empty(),
+        "cross-day ordering from state.installed requires zero /compare calls"
     );
     // Not even the record: nothing is judged, so nothing is staged.
     setup.edit(|state| {
@@ -880,11 +906,11 @@ fn install_by_hand_never_goes_back() {
 
 #[test]
 fn a_failed_comparison_stages_nothing_and_the_window_hears_of_it() {
-    const SAME_DAY_OTHER: &str = "261125-5afec96b";
+    const SAME_DAY_OLDER: &str = "261125-5afec96b";
     let setup = Setup::new();
     setup.channels.publish(
         Channel::Release,
-        SAME_DAY_OTHER,
+        SAME_DAY_OLDER,
         Err("HTTP 502: Bad Gateway"),
     );
     let (outcome, events) = setup.stage(None, Mode::Update);
@@ -908,16 +934,16 @@ fn a_failed_comparison_stages_nothing_and_the_window_hears_of_it() {
     // The next check that succeeds ends it.
     setup
         .channels
-        .publish(Channel::Release, SAME_DAY_OTHER, Ok("behind"));
+        .publish(Channel::Release, SAME_DAY_OLDER, Ok("behind"));
     setup.heal().unwrap();
     assert_eq!(setup.state().failed_check, None);
 }
 
 #[test]
-fn a_failed_comparison_with_different_build_dates_falls_back_to_build_date() {
+fn different_build_dates_order_locally_even_when_compare_would_fail() {
     let setup = Setup::new();
-    // An older build date with an unavailable comparison is treated as older
-    // and never auto-downgraded.
+    // An older build date is treated as older without calling /compare and
+    // never auto-downgraded.
     setup.channels.publish(
         Channel::Release,
         OLDER,
@@ -930,9 +956,9 @@ fn a_failed_comparison_with_different_build_dates_falls_back_to_build_date() {
     assert_eq!(setup.app_build(), INSTALLED);
     assert_eq!(recorded(&setup.state()), Some(behind(OLDER)));
     assert!(setup.channels.fetched.borrow().is_empty());
+    assert!(setup.channels.compared.borrow().is_empty());
 
-    // A newer build date with a rate-limited or 5xx comparison is staged and
-    // installed without failing the update.
+    // A newer build date stages and installs without calling /compare.
     setup.channels.publish(
         Channel::Release,
         NEWER,
@@ -946,6 +972,7 @@ fn a_failed_comparison_with_different_build_dates_falls_back_to_build_date() {
     setup.heal().unwrap();
     assert_eq!(setup.app_build(), NEWER);
     assert_eq!(setup.state().behind, None);
+    assert!(setup.channels.compared.borrow().is_empty());
 
     const EVEN_NEWER: &str = "261127-abcdef12";
     setup
@@ -953,9 +980,10 @@ fn a_failed_comparison_with_different_build_dates_falls_back_to_build_date() {
         .publish(Channel::Release, EVEN_NEWER, Err("HTTP 502: Bad Gateway"));
     let (outcome, _) = setup.stage(None, Mode::Update);
     let Outcome::Ready(staged) = outcome.unwrap() else {
-        panic!("expected 5xx comparison fallback to stage newer date");
+        panic!("expected newer build date to stage without calling /compare");
     };
     assert_eq!(staged.build, build(EVEN_NEWER, Channel::Release));
+    assert!(setup.channels.compared.borrow().is_empty());
 }
 
 #[test]
@@ -1921,4 +1949,432 @@ fn rollback_persists_failed_build_rejection_even_when_swap_fails() {
     assert!(matches!(decision, Some(crate::Decision::Rollback(_))));
     assert_eq!(bundle::installed(&setup.app), Some(installed_id));
     assert!(locked.load().unwrap().rejected.contains(&newer_id));
+}
+
+#[test]
+fn same_day_monotonic_timestamps_upgrade_and_block_downgrades_with_zero_compare_calls() {
+    const MAIN_MID: &str = "261208-bbbbbbbb";
+    const RELEASE_EARLIER: &str = "261208-aaaaaaaa";
+    const MAIN_LATER: &str = "261208-cccccccc";
+
+    let setup = Setup::new();
+    fs_err::remove_dir_all(&setup.app).unwrap();
+    write_bundle_with_timestamp(&setup.app, MAIN_MID, Channel::Main, Some(1_796_740_000));
+    setup.edit(|state| {
+        state.channel = Some(Channel::Main);
+        state.installed = Some(build(MAIN_MID, Channel::Main));
+    });
+
+    // Switching main -> release on the same day detects Older with 0 /compare calls.
+    setup.channels.publish_with_timestamp(
+        Channel::Release,
+        RELEASE_EARLIER,
+        Some(1_796_730_000),
+        Err("compare must not be called"),
+    );
+    let (outcome, events) = setup.stage(Some(Channel::Release), Mode::Update);
+    assert!(matches!(outcome.unwrap(), Outcome::Current));
+    assert_eq!(
+        events.last(),
+        Some(&Event::Behind {
+            build: build(RELEASE_EARLIER, Channel::Release),
+            installed: build(MAIN_MID, Channel::Main),
+        })
+    );
+    assert!(setup.channels.compared.borrow().is_empty());
+    assert!(setup.channels.fetched.borrow().is_empty());
+
+    // Explicit go-back still works with 0 /compare calls.
+    let Outcome::Ready(staged) = setup.go_back(RELEASE_EARLIER).unwrap() else {
+        panic!("confirmed go-back should stage");
+    };
+    assert_eq!(staged.build.id.as_str(), RELEASE_EARLIER);
+    assert!(setup.channels.compared.borrow().is_empty());
+    setup.apply(RELEASE_EARLIER).unwrap();
+    assert_eq!(setup.app_build(), RELEASE_EARLIER);
+    assert_eq!(bundle::build_timestamp(&setup.app), Some(1_796_730_000));
+
+    // Same-day forward upgrade also makes 0 /compare calls.
+    setup.channels.publish_with_timestamp(
+        Channel::Release,
+        MAIN_LATER,
+        Some(1_796_750_000),
+        Err("compare must not be called"),
+    );
+    setup.heal().unwrap();
+    assert_eq!(setup.app_build(), MAIN_LATER);
+    assert_eq!(bundle::build_timestamp(&setup.app), Some(1_796_750_000));
+    assert!(setup.channels.compared.borrow().is_empty());
+}
+
+#[test]
+fn cross_day_upgrade_from_legacy_untimestamped_build_makes_zero_compare_calls() {
+    const LEGACY_INSTALLED: &str = "261204-138e26ef";
+    const SQUASHED_CHANNEL: &str = "261208-2a6597da";
+
+    let setup = Setup::new();
+    fs_err::remove_dir_all(&setup.app).unwrap();
+    write_bundle(&setup.app, LEGACY_INSTALLED, Channel::Release);
+    setup.edit(|state| {
+        state.channel = Some(Channel::Release);
+        state.installed = Some(build(LEGACY_INSTALLED, Channel::Release));
+    });
+
+    setup.channels.publish_with_timestamp(
+        Channel::Release,
+        SQUASHED_CHANNEL,
+        Some(1_796_740_000),
+        Err("GitHub API rate limit exceeded"),
+    );
+    setup.heal().unwrap();
+    assert_eq!(setup.app_build(), SQUASHED_CHANNEL);
+    assert_eq!(bundle::build_timestamp(&setup.app), Some(1_796_740_000));
+    assert!(setup.channels.compared.borrow().is_empty());
+}
+
+#[test]
+fn same_day_supersede_and_local_bundle_install_use_timestamps_without_compare() {
+    const FROM: &str = "261208-11111111";
+    const TO: &str = "261208-22222222";
+    const NEXT: &str = "261208-33333333";
+    const OLDER_LOCAL: &str = "261208-00000000";
+
+    // In-flight supersede where NEXT > TO and NEXT > FROM on the same day.
+    let setup = Setup::new();
+    fs_err::remove_dir_all(&setup.app).unwrap();
+    write_bundle_with_timestamp(&setup.app, TO, Channel::Main, Some(1_796_740_000));
+    write_bundle_with_timestamp(
+        &setup.paths.staging(&setup.app),
+        FROM,
+        Channel::Main,
+        Some(1_796_730_000),
+    );
+    setup.edit(|state| {
+        state.channel = Some(Channel::Main);
+        state.transaction = Some(Transaction {
+            from: build(FROM, Channel::Main),
+            to: build(TO, Channel::Main),
+            supervised: false,
+            swapped_at: crate::state::now(),
+        });
+    });
+    setup.channels.publish_with_timestamp(
+        Channel::Main,
+        NEXT,
+        Some(1_796_750_000),
+        Err("compare must not be called"),
+    );
+    setup.heal().unwrap();
+    assert_eq!(setup.app_build(), NEXT);
+    assert!(setup.channels.compared.borrow().is_empty());
+
+    // In-flight supersede refuses when NEXT > TO but NEXT < FROM (rollback target).
+    let setup = Setup::new();
+    fs_err::remove_dir_all(&setup.app).unwrap();
+    write_bundle_with_timestamp(&setup.app, TO, Channel::Main, Some(1_796_730_000));
+    write_bundle_with_timestamp(
+        &setup.paths.staging(&setup.app),
+        FROM,
+        Channel::Main,
+        Some(1_796_750_000),
+    );
+    setup.edit(|state| {
+        state.channel = Some(Channel::Main);
+        state.transaction = Some(Transaction {
+            from: build(FROM, Channel::Main),
+            to: build(TO, Channel::Main),
+            supervised: false,
+            swapped_at: crate::state::now(),
+        });
+    });
+    setup.channels.publish_with_timestamp(
+        Channel::Main,
+        NEXT,
+        Some(1_796_740_000),
+        Err("compare must not be called"),
+    );
+    assert!(refused(setup.heal()).contains("finishing another update"));
+    assert_eq!(setup.app_build(), TO);
+    assert!(setup.channels.compared.borrow().is_empty());
+
+    // Local --bundle install blocks same-day downgrade and permits same-day upgrade with 0 /compare calls.
+    let setup = Setup::new();
+    fs_err::remove_dir_all(&setup.app).unwrap();
+    write_bundle_with_timestamp(&setup.app, TO, Channel::Release, Some(1_796_740_000));
+    let older_bundle = setup.root.path().join("older").join(app_name());
+    write_bundle_with_timestamp(
+        &older_bundle,
+        OLDER_LOCAL,
+        Channel::Release,
+        Some(1_796_730_000),
+    );
+    assert!(
+        refused(setup.install(Some(&older_bundle))).contains("to go back, use Check for updates")
+    );
+    assert_eq!(setup.app_build(), TO);
+    assert!(setup.channels.compared.borrow().is_empty());
+
+    let newer_bundle = setup.root.path().join("newer").join(app_name());
+    write_bundle_with_timestamp(&newer_bundle, NEXT, Channel::Release, Some(1_796_750_000));
+    assert_eq!(
+        setup.install(Some(&newer_bundle)).unwrap(),
+        build(NEXT, Channel::Release)
+    );
+    assert_eq!(setup.app_build(), NEXT);
+    assert!(setup.channels.compared.borrow().is_empty());
+}
+
+#[test]
+fn legacy_same_day_behind_caches_and_diverged_upgrades() {
+    const SAME_DAY_OLD: &str = "261125-5afec96b";
+    const SAME_DAY_SQUASH: &str = "261125-2a6597da";
+
+    let setup = Setup::new();
+    setup
+        .channels
+        .publish(Channel::Release, SAME_DAY_OLD, Ok("behind"));
+    setup.heal().unwrap();
+    assert_eq!(setup.app_build(), INSTALLED);
+    assert_eq!(setup.channels.compared.borrow().len(), 1);
+    // Second check uses cached State::behind without calling /compare again.
+    setup.heal().unwrap();
+    assert_eq!(setup.channels.compared.borrow().len(), 1);
+
+    // Diverged (e.g. HTTP 404 No common ancestor mapped to "diverged") on the
+    // same day upgrades when moving from an untimestamped legacy install to a
+    // timestamped build.
+    setup.channels.publish_with_timestamp(
+        Channel::Release,
+        SAME_DAY_SQUASH,
+        Some(1_795_600_000),
+        Ok("diverged"),
+    );
+    setup.heal().unwrap();
+    assert_eq!(setup.app_build(), SAME_DAY_SQUASH);
+}
+
+#[test]
+fn same_day_legacy_rollback_across_squash_requires_explicit_go_back() {
+    const INSTALLED_NEW: &str = "261208-bbbbbbbb";
+    const LEGACY_ROLLBACK: &str = "261208-aaaaaaaa";
+
+    let setup = Setup::new();
+    fs_err::remove_dir_all(&setup.app).unwrap();
+    write_bundle_with_timestamp(
+        &setup.app,
+        INSTALLED_NEW,
+        Channel::Main,
+        Some(1_796_740_000),
+    );
+    setup.edit(|state| {
+        state.channel = Some(Channel::Main);
+        state.installed = Some(build(INSTALLED_NEW, Channel::Main));
+    });
+
+    // Release points back to an untimestamped legacy build from earlier the
+    // same UTC day with no common ancestor ("diverged"). Automatic checks must
+    // classify it as Behind and refuse to stage without explicit Go back.
+    setup
+        .channels
+        .publish_with_timestamp(Channel::Release, LEGACY_ROLLBACK, None, Ok("diverged"));
+    let (outcome, events) = setup.stage(Some(Channel::Release), Mode::Update);
+    assert!(matches!(outcome.unwrap(), Outcome::Current));
+    assert_eq!(
+        events.last(),
+        Some(&Event::Behind {
+            build: build(LEGACY_ROLLBACK, Channel::Release),
+            installed: build(INSTALLED_NEW, Channel::Main),
+        })
+    );
+    assert!(setup.channels.fetched.borrow().is_empty());
+    assert_eq!(setup.app_build(), INSTALLED_NEW);
+    assert_eq!(setup.staging_build(), None);
+
+    // Background heal also keeps the newer build installed.
+    setup.heal().unwrap();
+    assert_eq!(setup.app_build(), INSTALLED_NEW);
+    assert!(setup.channels.fetched.borrow().is_empty());
+
+    // Explicit "Go back" confirmation still installs the legacy build.
+    let Outcome::Ready(staged) = setup.go_back(LEGACY_ROLLBACK).unwrap() else {
+        panic!("confirmed go-back should stage the legacy rollback build");
+    };
+    assert_eq!(staged.build.id.as_str(), LEGACY_ROLLBACK);
+    setup.apply(LEGACY_ROLLBACK).unwrap();
+    assert_eq!(setup.app_build(), LEGACY_ROLLBACK);
+}
+
+#[test]
+fn forged_or_stripped_pointer_timestamp_cannot_downgrade_signed_bundle() {
+    const INSTALLED_TODAY: &str = "261208-bbbbbbbb";
+    const OLDER_TODAY: &str = "261208-aaaaaaaa";
+
+    // Case 1: pointer lies with a newer timestamp for an older signed archive.
+    let setup = Setup::new();
+    fs_err::remove_dir_all(&setup.app).unwrap();
+    write_bundle_with_timestamp(
+        &setup.app,
+        INSTALLED_TODAY,
+        Channel::Main,
+        Some(1_796_740_000),
+    );
+    setup.channels.publish_with_timestamp(
+        Channel::Release,
+        OLDER_TODAY,
+        Some(1_796_799_999),
+        Err("compare must not be called"),
+    );
+    setup
+        .channels
+        .archive_timestamp_override
+        .set(Some(Some(1_796_730_000)));
+    let err = refused(setup.stage(Some(Channel::Release), Mode::Update).0);
+    assert!(err.contains("build timestamp"), "{err}");
+    assert_eq!(setup.app_build(), INSTALLED_TODAY);
+    assert_eq!(setup.staging_build(), None);
+
+    // Case 2: pointer strips timestamp and /compare answers ahead, but the
+    // signed archive's embedded timestamp is older than the installed bundle.
+    let setup = Setup::new();
+    fs_err::remove_dir_all(&setup.app).unwrap();
+    write_bundle_with_timestamp(
+        &setup.app,
+        INSTALLED_TODAY,
+        Channel::Main,
+        Some(1_796_740_000),
+    );
+    setup
+        .channels
+        .publish_with_timestamp(Channel::Release, OLDER_TODAY, None, Ok("ahead"));
+    setup
+        .channels
+        .archive_timestamp_override
+        .set(Some(Some(1_796_730_000)));
+    let err = refused(setup.stage(Some(Channel::Release), Mode::Update).0);
+    assert!(err.contains("older than the installed build"), "{err}");
+    assert_eq!(setup.app_build(), INSTALLED_TODAY);
+    assert_eq!(setup.staging_build(), None);
+
+    // Case 3: pointer advertises a forged newer timestamp for a legacy
+    // untimestamped signed archive (same day). Must fail closed without staging.
+    let setup = Setup::new();
+    fs_err::remove_dir_all(&setup.app).unwrap();
+    write_bundle_with_timestamp(
+        &setup.app,
+        INSTALLED_TODAY,
+        Channel::Main,
+        Some(1_796_740_000),
+    );
+    setup.channels.publish_with_timestamp(
+        Channel::Release,
+        OLDER_TODAY,
+        Some(1_796_799_999),
+        Err("compare must not be called"),
+    );
+    setup.channels.archive_timestamp_override.set(Some(None));
+    let err = refused(setup.stage(Some(Channel::Release), Mode::Update).0);
+    assert!(err.contains("carries no build timestamp"), "{err}");
+    assert_eq!(setup.app_build(), INSTALLED_TODAY);
+    assert_eq!(setup.staging_build(), None);
+
+    // Case 4: pointer advertises a forged future timestamp for an earlier-day
+    // legacy signed archive. Date ordering rejects it as Behind before download.
+    let setup = Setup::new();
+    fs_err::remove_dir_all(&setup.app).unwrap();
+    write_bundle_with_timestamp(
+        &setup.app,
+        INSTALLED_TODAY,
+        Channel::Main,
+        Some(1_796_740_000),
+    );
+    setup.channels.publish_with_timestamp(
+        Channel::Release,
+        OLDER,
+        Some(1_999_999_999),
+        Err("compare must not be called"),
+    );
+    let (outcome, events) = setup.stage(Some(Channel::Release), Mode::Update);
+    assert!(matches!(outcome.unwrap(), Outcome::Current));
+    assert!(matches!(events.last(), Some(Event::Behind { .. })));
+    assert!(setup.channels.fetched.borrow().is_empty());
+
+    // Case 5: after supersede reverts TO -> FROM, the post-extraction guard
+    // checks against FROM's timestamp (not TO's), rejecting TO < NEXT < FROM.
+    const FROM_NEWER: &str = "261208-cccccccc";
+    const TO_OLDER: &str = "261208-aaaaaaaa";
+    const NEXT_BETWEEN: &str = "261208-bbbbbbbb";
+    let setup = Setup::new();
+    fs_err::remove_dir_all(&setup.app).unwrap();
+    write_bundle_with_timestamp(&setup.app, TO_OLDER, Channel::Main, Some(1_796_730_000));
+    write_bundle_with_timestamp(
+        &setup.paths.staging(&setup.app),
+        FROM_NEWER,
+        Channel::Main,
+        Some(1_796_750_000),
+    );
+    setup.edit(|state| {
+        state.channel = Some(Channel::Main);
+        state.transaction = Some(Transaction {
+            from: build(FROM_NEWER, Channel::Main),
+            to: build(TO_OLDER, Channel::Main),
+            supervised: false,
+            swapped_at: crate::state::now(),
+        });
+    });
+    setup
+        .channels
+        .publish_with_timestamp(Channel::Main, NEXT_BETWEEN, None, Ok("ahead"));
+    setup
+        .channels
+        .archive_timestamp_override
+        .set(Some(Some(1_796_740_000)));
+    let err = refused(setup.stage(None, Mode::Update).0);
+    assert!(err.contains("older than the installed build"), "{err}");
+    assert_eq!(setup.app_build(), FROM_NEWER);
+    assert_eq!(setup.staging_build(), None);
+}
+
+#[test]
+fn corrected_pointer_timestamp_invalidates_cached_behind_verdict() {
+    const INSTALLED_TODAY: &str = "261208-aaaaaaaa";
+    const CANDIDATE_TODAY: &str = "261208-bbbbbbbb";
+
+    let setup = Setup::new();
+    fs_err::remove_dir_all(&setup.app).unwrap();
+    write_bundle_with_timestamp(
+        &setup.app,
+        INSTALLED_TODAY,
+        Channel::Release,
+        Some(1_796_740_000),
+    );
+    setup.edit(|state| {
+        state.channel = Some(Channel::Release);
+        state.installed = Some(build(INSTALLED_TODAY, Channel::Release));
+    });
+
+    // First check sees an erroneously earlier timestamp and persists State::behind.
+    setup.channels.publish_with_timestamp(
+        Channel::Release,
+        CANDIDATE_TODAY,
+        Some(1_796_730_000),
+        Err("compare must not be called"),
+    );
+    let (outcome, events) = setup.stage(None, Mode::Update);
+    assert!(matches!(outcome.unwrap(), Outcome::Current));
+    assert!(matches!(events.last(), Some(Event::Behind { .. })));
+    assert!(setup.state().behind.is_some());
+    assert!(setup.channels.compared.borrow().is_empty());
+
+    // Correcting the pointer's build_timestamp for the same BuildId invalidates
+    // the stale Behind verdict immediately with 0 /compare calls.
+    setup.channels.publish_with_timestamp(
+        Channel::Release,
+        CANDIDATE_TODAY,
+        Some(1_796_750_000),
+        Err("compare must not be called"),
+    );
+    setup.heal().unwrap();
+    assert_eq!(setup.app_build(), CANDIDATE_TODAY);
+    assert_eq!(setup.state().behind, None);
+    assert!(setup.channels.compared.borrow().is_empty());
 }

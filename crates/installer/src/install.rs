@@ -99,6 +99,7 @@ pub(crate) trait Source {
 /// A downloaded and verified build, as its manifest describes it.
 pub(crate) struct Fetched {
     pub build: Build,
+    pub build_timestamp: Option<u64>,
     pub notes: Option<String>,
     pub archive: Vec<u8>,
 }
@@ -132,6 +133,7 @@ impl Source for GitHub {
         })?;
         Ok(Fetched {
             build: manifest.build,
+            build_timestamp: manifest.build_timestamp,
             notes: manifest.notes,
             archive,
         })
@@ -543,6 +545,24 @@ pub(crate) fn stage_from(
     Ok(outcome)
 }
 
+fn installed_timestamp(app: &Path, expected: &BuildId) -> Option<u64> {
+    (bundle::installed(app).as_ref() == Some(expected))
+        .then(|| bundle::build_timestamp(app))
+        .flatten()
+}
+
+fn in_flight_ref(
+    paths: &Paths,
+    app: &Path,
+    transaction: Option<&Transaction>,
+) -> Option<(BuildId, Option<u64>)> {
+    let from = &transaction?.from.id;
+    let ts = paths
+        .find_staged(app, from)
+        .and_then(|staged| bundle::build_timestamp(&staged));
+    Some((from.clone(), ts))
+}
+
 fn check_and_stage(
     paths: &Paths,
     platform: &dyn Platform,
@@ -551,7 +571,7 @@ fn check_and_stage(
     mode: Mode,
     report: &mut dyn FnMut(Event),
 ) -> Result<Outcome> {
-    let (channel, app, staged, installed, behind, go_back, in_flight) = {
+    let (channel, app, staged, installed, installed_ts, behind, go_back, in_flight) = {
         let locked = Locked::require(paths, LOCK_WAIT)?;
         let mut state = locked.load()?;
         settle(&locked, &mut state, paths, platform)?;
@@ -563,17 +583,19 @@ fn check_and_stage(
         let app = state.app();
         ensure_ours(&app)?;
         let installed = judged_installed(&state, &app, channel)?;
+        let installed_ts = installed
+            .as_ref()
+            .and_then(|build| installed_timestamp(&app, &build.id));
+        let in_flight = in_flight_ref(paths, &app, state.transaction.as_ref());
         (
             channel,
             app,
             state.staged.clone(),
             installed,
+            installed_ts,
             state.behind.clone(),
             state.go_back.clone(),
-            state
-                .transaction
-                .as_ref()
-                .map(|transaction| transaction.from.id.clone()),
+            in_flight,
         )
     };
     let basis = installed.as_ref().map(|installed| installed.id.clone());
@@ -608,20 +630,26 @@ fn check_and_stage(
     let order = match &installed {
         None => Order::Newer,
         Some(installed) if installed == &published => Order::Same,
-        // Found older at an earlier check: GitHub is not asked again.
+        // Found older at an earlier check via /compare: GitHub is not asked again.
+        // Only consult the cached verdict when timestamps/dates would otherwise
+        // fall back to /compare; local ordering is free and immediately honors
+        // a corrected pointer timestamp.
         Some(installed)
             if behind.as_ref().is_some_and(|behind| {
                 behind.channel == published && &behind.installed == installed
-            }) =>
+            }) && !order::can_order_locally(
+                order::BuildRef::new(&installed.id, installed_ts),
+                order::BuildRef::new(&published.id, pointer.build_timestamp),
+            ) =>
         {
             Order::Older
         }
-        // Order by commit history when GitHub responds, falling back to build
-        // date when the dates differ; a failed comparison on same-day commits
-        // still fails the check so nothing is staged on a guess.
-        Some(installed) => order::order(&installed.id, &published.id, |base, head| {
-            source.compare(base, head)
-        })?,
+        // A failed comparison fails the check: nothing is staged on a guess.
+        Some(installed) => order::order(
+            order::BuildRef::new(&installed.id, installed_ts),
+            order::BuildRef::new(&published.id, pointer.build_timestamp),
+            |base, head| source.compare(base, head),
+        )?,
     };
     let confirmed = matches!(mode, Mode::Back(_)) || go_back.is_some();
     match order {
@@ -697,6 +725,9 @@ fn check_and_stage(
     };
     if let Some(staged) = staged.filter(|staged| staged.build == published && staged.over == over)
         && let Some(cached_staging) = paths.find_staged(&app, &published.id)
+        && pointer
+            .build_timestamp
+            .is_none_or(|ts| bundle::build_timestamp(&cached_staging) == Some(ts))
         && platform.verify_signature(&cached_staging).is_ok()
     {
         if let Err(error) = platform.verify_updater_transport(&cached_staging, &published.id) {
@@ -731,7 +762,13 @@ fn check_and_stage(
         });
         return Ok(Outcome::Ready(staged));
     }
-    let rollback = rollback_judged(source, in_flight, basis.as_ref(), &published.id, order)?;
+    let rollback = rollback_judged(
+        source,
+        in_flight,
+        basis.as_ref(),
+        order::BuildRef::new(&published.id, pointer.build_timestamp),
+        order,
+    )?;
     let fetched = source.fetch(&pointer, channel, &paths.downloads(), report)?;
     report(Event::Staging);
     let locked = Locked::require(paths, LOCK_WAIT)?;
@@ -777,6 +814,39 @@ fn check_and_stage(
         "The River Pilot {} archive contains another build",
         fetched.build.id
     );
+    let staged_ts = bundle::build_timestamp(&staging);
+    if let Some(expected_ts) = fetched.build_timestamp.or(pointer.build_timestamp) {
+        match staged_ts {
+            Some(bundle_ts) if bundle_ts == expected_ts => {}
+            Some(bundle_ts) => {
+                let _ = fs_err::remove_dir_all(&staging);
+                bail!(
+                    "The River Pilot {} archive carries build timestamp {bundle_ts}, not {expected_ts}",
+                    fetched.build.id
+                );
+            }
+            None => {
+                let _ = fs_err::remove_dir_all(&staging);
+                bail!(
+                    "The River Pilot {} archive carries no build timestamp, expected {expected_ts}",
+                    fetched.build.id
+                );
+            }
+        }
+    }
+    let now_installed_ts = now_installed
+        .as_ref()
+        .and_then(|id| installed_timestamp(&app, id));
+    if order != Order::Older
+        && let (Some(cur_ts), Some(bundle_ts)) = (now_installed_ts, staged_ts)
+        && bundle_ts < cur_ts
+    {
+        let _ = fs_err::remove_dir_all(&staging);
+        bail!(
+            "The River Pilot {} archive is older than the installed build ({bundle_ts} < {cur_ts})",
+            fetched.build.id
+        );
+    }
     ensure!(
         bundle::info_string(&staging, "CFBundleIdentifier")?.as_deref()
             == Some(bundle::bundle_id()),
@@ -939,19 +1009,22 @@ fn revoke(
 /// judged against that build, never assumed newer.
 fn rollback_judged(
     source: &dyn Source,
-    in_flight: Option<BuildId>,
+    in_flight: Option<(BuildId, Option<u64>)>,
     basis: Option<&BuildId>,
-    published: &BuildId,
+    published: order::BuildRef<'_>,
     order: Order,
 ) -> Result<Option<BuildId>> {
-    let Some(from) = in_flight else {
+    let Some((from, from_ts)) = in_flight else {
         return Ok(None);
     };
     if order == Order::Older || Some(&from) == basis {
         return Ok(None);
     }
-    let behind_it =
-        order::order(&from, published, |base, head| source.compare(base, head))? == Order::Older;
+    let behind_it = order::order(
+        order::BuildRef::new(&from, from_ts),
+        published,
+        |base, head| source.compare(base, head),
+    )? == Order::Older;
     Ok((!behind_it).then_some(from))
 }
 
@@ -2045,17 +2118,22 @@ pub(crate) fn install_from(
         );
         platform.verify_signature(bundle_path)?;
         let id = bundle::build(bundle_path)?;
-        let (basis, in_flight) = {
+        let bundle_ts = bundle::build_timestamp(bundle_path);
+        let (basis, basis_ts, in_flight) = {
             let state = crate::state::read(paths)?;
-            (
-                judged_installed(&state, &state.app(), channel)?.map(|installed| installed.id),
-                state.transaction.map(|transaction| transaction.from.id),
-            )
+            let app = state.app();
+            let basis = judged_installed(&state, &app, channel)?.map(|installed| installed.id);
+            let basis_ts = basis.as_ref().and_then(|id| installed_timestamp(&app, id));
+            let in_flight = in_flight_ref(paths, &app, state.transaction.as_ref());
+            (basis, basis_ts, in_flight)
         };
+        let candidate = order::BuildRef::new(&id, bundle_ts);
         let order = match &basis {
-            Some(installed) => {
-                order::order(installed, &id, |base, head| source.compare(base, head))?
-            }
+            Some(installed) => order::order(
+                order::BuildRef::new(installed, basis_ts),
+                candidate,
+                |base, head| source.compare(base, head),
+            )?,
             None => Order::Newer,
         };
         if let Some(installed) = &basis {
@@ -2064,7 +2142,7 @@ pub(crate) fn install_from(
                 "River Pilot {installed} is installed, newer than {id}; to go back, use Check for updates"
             );
         }
-        let rollback = rollback_judged(source, in_flight, basis.as_ref(), &id, order)?;
+        let rollback = rollback_judged(source, in_flight, basis.as_ref(), candidate, order)?;
         let locked = Locked::require(paths, LOCK_WAIT)?;
         let mut state = locked.load()?;
         let over = supersede_judged(
@@ -2097,6 +2175,10 @@ pub(crate) fn install_from(
             platform.verify_signature(&staging)?;
             ensure!(
                 bundle::build(&staging)? == id,
+                "The staged River Pilot update changed; check for updates again"
+            );
+            ensure!(
+                bundle::build_timestamp(&staging) == bundle_ts,
                 "The staged River Pilot update changed; check for updates again"
             );
             ensure!(
@@ -2714,6 +2796,7 @@ mod tests {
             fn pointer(&self, _channel: Channel) -> Result<release::Pointer> {
                 Ok(release::Pointer {
                     build: BuildId::parse("261001-aaaaaaaa").unwrap(),
+                    build_timestamp: None,
                     manifest: "repos/riverai-org/river-pilot/releases/assets/1".to_owned(),
                 })
             }
@@ -2732,6 +2815,7 @@ mod tests {
                         id: pointer.build.clone(),
                         channel,
                     },
+                    build_timestamp: pointer.build_timestamp,
                     notes: None,
                     archive: self.archive.clone(),
                 })

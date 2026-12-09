@@ -11,7 +11,7 @@ use flate2::read::GzDecoder;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    daemon_release, process, release,
+    daemon_release, order, process, release,
     state::{
         Activation, Build, BuildId, Channel, Locked, Paths, Previous, Staged, State, Target,
         Upgrade, Waiting,
@@ -133,6 +133,9 @@ fn executable() -> &'static str {
 }
 /// The file in a signed daemon archive that names the build it holds.
 pub const BUILD_ID: &str = "build-id";
+/// The optional file in a signed daemon archive carrying its monotonic UTC
+/// Unix epoch build timestamp (seconds).
+pub const BUILD_TIMESTAMP: &str = "build-timestamp";
 
 /// Effects outside the daemon directory: the channel's release and systemd.
 pub trait Host {
@@ -529,22 +532,41 @@ pub fn stage(
     }
     let state = &mut locked.load()?;
     let verify = || host.verify(archive, signature);
-    place(paths, host, &locked, state, build, archive, &verify)
+    place(paths, host, &locked, state, build, None, archive, &verify)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "daemon staging verifies build identity, optional build timestamp, and archive under the held lock"
+)]
 fn place(
     paths: &Paths,
     host: &dyn Host,
     locked: &Locked,
     state: &mut State,
     build: &Build,
+    release_timestamp: Option<u64>,
     archive: &[u8],
     verify: &dyn Fn() -> Result<()>,
 ) -> Result<Staged> {
     let root = paths.daemon_root();
+    let current = current_build(&root);
+    let current_ts = current_timestamp(&root);
     let present = |staged: &Staged| {
-        let directory = staged.directory.as_ref();
-        directory.is_some_and(|directory| root.join(directory).join(executable()).is_file())
+        let Some(directory) = staged.directory.as_deref() else {
+            return false;
+        };
+        if !root.join(directory).join(executable()).is_file() {
+            return false;
+        }
+        staged_matches_current_and_release(
+            &root,
+            directory,
+            &build.id,
+            release_timestamp,
+            current.as_ref(),
+            current_ts,
+        )
     };
     if let Some(staged) = state
         .staged
@@ -559,13 +581,15 @@ fn place(
     }
     let wanted = &build.id;
     let placed = (|| {
-        let current = current_directory(&root).and_then(|name| build_of(OsStr::new(&name)));
-        if let Some(current) = current {
+        if let Some(current) = &current {
             ensure!(
-                current != *wanted,
+                *current != *wanted,
                 "river-pilot-daemon {wanted} is already installed"
             );
-            let older = wanted.as_str()[..6] < current.as_str()[..6];
+            let older = order::is_daemon_older(
+                order::BuildRef::new(current, current_ts),
+                order::BuildRef::new(wanted, release_timestamp),
+            );
             ensure!(
                 !older,
                 "river-pilot-daemon {wanted} is older than the installed {current}"
@@ -577,6 +601,26 @@ fn place(
             carried == *wanted,
             "the archive holds river-pilot-daemon {carried}, not {wanted}"
         );
+        let archive_ts = archive_build_timestamp(archive);
+        if let Some(expected_ts) = release_timestamp {
+            match archive_ts {
+                Some(carried_ts) => ensure!(
+                    carried_ts == expected_ts,
+                    "the archive carries build timestamp {carried_ts}, not {expected_ts}"
+                ),
+                None => bail!("the archive carries no build timestamp, expected {expected_ts}"),
+            }
+        }
+        if let Some(current) = &current {
+            let older = order::is_daemon_older(
+                order::BuildRef::new(current, current_ts),
+                order::BuildRef::new(wanted, archive_ts),
+            );
+            ensure!(
+                !older,
+                "river-pilot-daemon {wanted} is older than the installed {current}"
+            );
+        }
         fs_err::create_dir_all(&root)?;
         if state.staged.take().is_some() {
             locked.save(state)?;
@@ -731,8 +775,14 @@ fn upgrade(
     };
     let id = release.build.id.clone();
     let now = crate::state::now();
-    let newer = current_build(&root)
-        .is_none_or(|current| current != id && id.as_str()[..6] >= current.as_str()[..6]);
+    let current = current_build(&root);
+    let current_ts = current_timestamp(&root);
+    let newer = current.as_ref().is_none_or(|current| {
+        order::is_daemon_newer(
+            order::BuildRef::new(current, current_ts),
+            order::BuildRef::new(&id, release.build_timestamp),
+        )
+    });
     let blocked = if !newer {
         Some(Waiting::Current)
     } else if state.rejected.contains(&id) {
@@ -752,8 +802,36 @@ fn upgrade(
             .filter(|staged| staged.build.id == id)?;
         let directory = staged.directory?;
         let present = root.join(&directory).join(executable()).is_file();
-        present.then_some((staged.build, directory))
+        if !present {
+            return None;
+        }
+        staged_matches_current_and_release(
+            &root,
+            &directory,
+            &id,
+            release.build_timestamp,
+            current.as_ref(),
+            current_ts,
+        )
+        .then_some((staged.build, directory))
     };
+    // If a previously staged copy of `id` on disk carries a stored timestamp
+    // strictly older than the currently running daemon (for example after an
+    // SSH upload installed a newer same-day build while the channel metadata
+    // omitted its timestamp), forget the stale stage and stay on current.
+    if let Some(cached) = state.staged.as_ref().filter(|staged| staged.build.id == id)
+        && let Some(directory) = cached.directory.as_deref()
+        && let Some(cur) = current.as_ref()
+    {
+        let stored_ts = staged_timestamp(&root, directory);
+        if order::is_daemon_older(
+            order::BuildRef::new(cur, current_ts),
+            order::BuildRef::new(&id, stored_ts),
+        ) {
+            state.staged = None;
+            return wait(locked, state, id, Waiting::Current, now, None);
+        }
+    }
     if staged(state).is_none() {
         let archive = match host.fetch(&release, &paths.downloads(), &mut |_| {}) {
             Ok(archive) => archive,
@@ -775,6 +853,7 @@ fn upgrade(
             locked,
             state,
             &release.build,
+            release.build_timestamp,
             &archive,
             &|| Ok(()),
         );
@@ -1056,6 +1135,53 @@ fn current_build(root: &Path) -> Option<BuildId> {
         let carried = fs_err::read_to_string(root.join(&name).join(BUILD_ID)).ok()?;
         BuildId::parse(carried.trim()).ok()
     })
+}
+
+/// The monotonic UTC Unix epoch build timestamp of `current`, read from its
+/// `build-timestamp` file; `None` for older installed daemons without one.
+fn current_timestamp(root: &Path) -> Option<u64> {
+    let name = current_directory(root)?;
+    staged_timestamp(root, &name)
+}
+
+fn staged_timestamp(root: &Path, directory: &str) -> Option<u64> {
+    let raw = fs_err::read_to_string(root.join(directory).join(BUILD_TIMESTAMP)).ok()?;
+    parse_positive_timestamp(&raw)
+}
+
+/// Whether a cached staged daemon directory is still eligible for reuse against
+/// the currently installed daemon and any release timestamp advertised by the
+/// channel.
+fn staged_matches_current_and_release(
+    root: &Path,
+    directory: &str,
+    wanted: &BuildId,
+    release_timestamp: Option<u64>,
+    current: Option<&BuildId>,
+    current_ts: Option<u64>,
+) -> bool {
+    let stored_ts = staged_timestamp(root, directory);
+    if let Some(expected_ts) = release_timestamp
+        && stored_ts != Some(expected_ts)
+    {
+        return false;
+    }
+    if let Some(current) = current {
+        if current == wanted {
+            return false;
+        }
+        if order::is_daemon_older(
+            order::BuildRef::new(current, current_ts),
+            order::BuildRef::new(wanted, stored_ts),
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_positive_timestamp(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|&ts| ts > 0)
 }
 
 /// Whether `current` runs a build that has not been rejected; a directory
@@ -1389,6 +1515,21 @@ pub fn archive_build_id(archive: &[u8]) -> Result<BuildId> {
     bail!("The river-pilot-daemon archive carries no {BUILD_ID} file")
 }
 
+/// The optional monotonic UTC Unix epoch build timestamp a signed daemon
+/// archive carries in its `build-timestamp` file (`None` for legacy archives).
+pub fn archive_build_timestamp(archive: &[u8]) -> Option<u64> {
+    let mut archive = tar::Archive::new(GzDecoder::new(Cursor::new(archive)));
+    for entry in archive.entries().ok()? {
+        let mut entry = entry.ok()?;
+        if entry.path().ok()?.as_os_str() == BUILD_TIMESTAMP {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text).ok()?;
+            return parse_positive_timestamp(&text);
+        }
+    }
+    None
+}
+
 /// Extracts a verified archive into `<root>/.<build>.tmp` and returns that
 /// directory; the archive must carry `river-pilot-daemon` at its root.
 fn unpack(bytes: &[u8], root: &Path, build: &BuildId) -> Result<PathBuf> {
@@ -1520,12 +1661,16 @@ mod tests {
     /// A legacy installer that reads state but does not support direct HTTPS.
     const LEGACY_CANDIDATE: &str = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'river-pilot-installer 0.1.0' && exit 0\n[ \"$1\" = supports ] && exit 1\ncat \"$HOME/.local/state/river-pilot/installer/state.json\"\n";
 
-    fn signed(script: &str, carried: &str) -> Vec<u8> {
+    fn signed_with_timestamp(script: &str, carried: &str, timestamp: Option<u64>) -> Vec<u8> {
         let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
-        for (name, body) in [
+        let mut entries = vec![
             (EXECUTABLE, script.to_owned()),
             (BUILD_ID, format!("{carried}\n")),
-        ] {
+        ];
+        if let Some(ts) = timestamp {
+            entries.push((BUILD_TIMESTAMP, format!("{ts}\n")));
+        }
+        for (name, body) in entries {
             let mut header = tar::Header::new_gnu();
             header.set_size(body.len() as u64);
             header.set_mode(0o755);
@@ -1535,6 +1680,10 @@ mod tests {
                 .unwrap();
         }
         builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn signed(script: &str, carried: &str) -> Vec<u8> {
+        signed_with_timestamp(script, carried, None)
     }
 
     fn id(text: &str) -> BuildId {
@@ -1577,6 +1726,8 @@ mod tests {
         elapsed: Cell<Duration>,
         elapsed_at_restarts: RefCell<Vec<Duration>>,
         published: RefCell<Build>,
+        published_timestamp: Cell<Option<u64>>,
+        archive_timestamp_override: Cell<Option<Option<u64>>>,
         script: RefCell<&'static str>,
         crashing: RefCell<Vec<BuildId>>,
         fetches: Cell<u32>,
@@ -1622,6 +1773,8 @@ mod tests {
                 elapsed: Cell::new(Duration::ZERO),
                 elapsed_at_restarts: RefCell::default(),
                 published: RefCell::new(build(published)),
+                published_timestamp: Cell::new(None),
+                archive_timestamp_override: Cell::new(None),
                 script: RefCell::new(script),
                 crashing: RefCell::new(Vec::new()),
                 fetches: Cell::new(0),
@@ -1664,7 +1817,10 @@ mod tests {
             }
             let build = self.published.borrow().clone();
             assert_eq!(build.channel, channel);
-            Ok(daemon_release::Release::unsigned(build))
+            Ok(daemon_release::Release::unsigned_with_timestamp(
+                build,
+                self.published_timestamp.get(),
+            ))
         }
 
         fn fetch(
@@ -1674,7 +1830,12 @@ mod tests {
             progress: &mut dyn FnMut(u64),
         ) -> Result<Vec<u8>> {
             self.fetches.set(self.fetches.get() + 1);
-            let bytes = signed(&self.script.borrow(), release.build.id.as_str());
+            let archive_ts = self
+                .archive_timestamp_override
+                .get()
+                .unwrap_or(release.build_timestamp);
+            let bytes =
+                signed_with_timestamp(&self.script.borrow(), release.build.id.as_str(), archive_ts);
             progress(bytes.len() as u64);
             Ok(bytes)
         }
@@ -3118,13 +3279,145 @@ mod tests {
         hand_named(&root, "00c149c2574e3cc2");
         let client = root.join("00c149c2574e3cc2");
         fs_err::write(client.join(BUILD_ID), format!("{NEXT}\n")).unwrap();
+        fs_err::write(client.join(BUILD_TIMESTAMP), "1791060000\n").unwrap();
         *fake.published.borrow_mut() = build(NEXT);
+        fake.published_timestamp.set(Some(1_791_060_000));
         heal(&fake.paths, &fake).unwrap();
         assert_eq!(waiting(&fake), Waiting::Current);
         assert_eq!(
             current_directory(&root).as_deref(),
             Some("00c149c2574e3cc2")
         );
+
+        // An earlier same-day channel build must NOT replace a newer
+        // client-installed daemon whose SSH install wrote build-timestamp,
+        // even when unsigned release metadata omits build_timestamp (archive
+        // timestamp check in place() still sees current via current_build()).
+        const SAME_DAY_EARLIER: &str = "261003-aaaaaaaa";
+        *fake.published.borrow_mut() = build(SAME_DAY_EARLIER);
+        fake.published_timestamp.set(Some(1_791_050_000));
+        let fetches_before = fake.fetches.get();
+        heal(&fake.paths, &fake).unwrap();
+        assert_eq!(waiting(&fake), Waiting::Current);
+        assert_eq!(
+            current_directory(&root).as_deref(),
+            Some("00c149c2574e3cc2")
+        );
+        assert_eq!(fake.fetches.get(), fetches_before);
+
+        // Even when unsigned mirror/release metadata omits build_timestamp,
+        // heal() fetches the signed archive and place() resolves the hash-named
+        // SSH-installed daemon via current_build(), refusing the same-day downgrade.
+        fake.published_timestamp.set(None);
+        fake.archive_timestamp_override
+            .set(Some(Some(1_791_050_000)));
+        heal(&fake.paths, &fake).unwrap();
+        assert_eq!(
+            current_directory(&root).as_deref(),
+            Some("00c149c2574e3cc2")
+        );
+        assert!(
+            state(&fake.paths)
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("older than the installed")),
+            "{:?}",
+            state(&fake.paths).error
+        );
+        assert_eq!(state(&fake.paths).staged, None);
+        fake.archive_timestamp_override.set(None);
+
+        // Even when stage() is called directly with an earlier same-day signed
+        // archive (no release_timestamp), place() resolves the hash-named
+        // SSH-installed daemon via current_build() and refuses the downgrade.
+        let earlier_archive = signed_with_timestamp(RUNS, SAME_DAY_EARLIER, Some(1_791_050_000));
+        let err = stage(
+            &fake.paths,
+            &fake,
+            &build(SAME_DAY_EARLIER),
+            &earlier_archive,
+            SIGNED,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("older than the installed"), "{err}");
+        assert_eq!(
+            current_directory(&root).as_deref(),
+            Some("00c149c2574e3cc2")
+        );
+
+        // Cached staged build B from before an SSH upload of newer same-day
+        // build C must NOT be reused by heal() or place() even if unsigned
+        // channel metadata omits or inflates B's timestamp.
+        let stale_dir = root.join(SAME_DAY_EARLIER);
+        fs_err::create_dir_all(&stale_dir).unwrap();
+        fs_err::write(stale_dir.join(EXECUTABLE), RUNS).unwrap();
+        fs_err::write(stale_dir.join(BUILD_ID), format!("{SAME_DAY_EARLIER}\n")).unwrap();
+        fs_err::write(stale_dir.join(BUILD_TIMESTAMP), "1791050000\n").unwrap();
+        edit(&fake.paths, |saved| {
+            saved.staged = Some(Staged {
+                build: build(SAME_DAY_EARLIER),
+                notes: None,
+                over: None,
+                directory: Some(SAME_DAY_EARLIER.to_owned()),
+            });
+        });
+        // Case A: channel metadata omits build_timestamp.
+        *fake.published.borrow_mut() = build(SAME_DAY_EARLIER);
+        fake.published_timestamp.set(None);
+        heal(&fake.paths, &fake).unwrap();
+        assert_eq!(waiting(&fake), Waiting::Current);
+        assert_eq!(
+            current_directory(&root).as_deref(),
+            Some("00c149c2574e3cc2")
+        );
+        assert_eq!(state(&fake.paths).staged, None);
+
+        // Case B: cached stage present while channel advertises a forged newer
+        // timestamp for B — reuse gate rejects the cached stage, and place()
+        // refuses the mismatched/older archive.
+        edit(&fake.paths, |saved| {
+            saved.staged = Some(Staged {
+                build: build(SAME_DAY_EARLIER),
+                notes: None,
+                over: None,
+                directory: Some(SAME_DAY_EARLIER.to_owned()),
+            });
+        });
+        fake.published_timestamp.set(Some(1_791_099_999));
+        heal(&fake.paths, &fake).unwrap();
+        assert_eq!(waiting(&fake), Waiting::Current);
+        assert_eq!(
+            current_directory(&root).as_deref(),
+            Some("00c149c2574e3cc2")
+        );
+        assert_eq!(state(&fake.paths).staged, None);
+
+        // Case C: place() early cached return also refuses to reuse stale stage.
+        edit(&fake.paths, |saved| {
+            saved.staged = Some(Staged {
+                build: build(SAME_DAY_EARLIER),
+                notes: None,
+                over: None,
+                directory: Some(SAME_DAY_EARLIER.to_owned()),
+            });
+        });
+        let err = stage(
+            &fake.paths,
+            &fake,
+            &build(SAME_DAY_EARLIER),
+            &earlier_archive,
+            SIGNED,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("older than the installed"), "{err}");
+        let _ = fs_err::remove_dir_all(&stale_dir);
+        edit(&fake.paths, |saved| saved.staged = None);
+
+        // Restore NEXT before verifying that removing build-id lets heal replace it.
+        *fake.published.borrow_mut() = build(NEXT);
+        fake.published_timestamp.set(Some(1_791_060_000));
 
         fs_err::remove_file(client.join(BUILD_ID)).unwrap();
         heal(&fake.paths, &fake).unwrap();
@@ -3472,5 +3765,125 @@ mod tests {
         let older = status(serde_json::json!({"running": 3}));
         assert_eq!(running_turns(&older), 3);
         assert_eq!(running_turns(&serde_json::json!({})), 0);
+    }
+
+    #[test]
+    fn daemon_heal_and_stage_block_same_day_downgrade_and_allow_same_day_upgrade_by_timestamp() {
+        let (_root, fake) = running();
+        let root = fake.paths.daemon_root();
+        // Stamp the running 261002-bbbbbbbb build with a build-timestamp.
+        fs_err::write(
+            root.join("261002-bbbbbbbb").join(BUILD_TIMESTAMP),
+            "1790980000\n",
+        )
+        .unwrap();
+
+        // An earlier same-day build must NOT replace it during heal or stage.
+        const SAME_DAY_OLDER: &str = "261002-aaaaaaaa";
+        *fake.published.borrow_mut() = build(SAME_DAY_OLDER);
+        fake.published_timestamp.set(Some(1_790_970_000));
+        let fetches_before = fake.fetches.get();
+        heal(&fake.paths, &fake).unwrap();
+        assert_eq!(current(&root), Some(id("261002-bbbbbbbb")));
+        assert_eq!(waiting(&fake), Waiting::Current);
+        assert_eq!(fake.fetches.get(), fetches_before);
+
+        let older_archive = signed_with_timestamp(RUNS, SAME_DAY_OLDER, Some(1_790_970_000));
+        let err = stage(
+            &fake.paths,
+            &fake,
+            &build(SAME_DAY_OLDER),
+            &older_archive,
+            SIGNED,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("older than the installed"), "{err}");
+
+        // A later same-day build upgrades cleanly and persists build-timestamp on disk.
+        const SAME_DAY_NEWER: &str = "261002-cccccccc";
+        *fake.published.borrow_mut() = build(SAME_DAY_NEWER);
+        fake.published_timestamp.set(Some(1_790_990_000));
+        heal(&fake.paths, &fake).unwrap();
+        assert_eq!(current(&root), Some(id(SAME_DAY_NEWER)));
+        assert_eq!(current_timestamp(&root), Some(1_790_990_000));
+    }
+
+    #[test]
+    fn forged_release_timestamp_targeting_legacy_or_mismatched_daemon_archive_is_rejected() {
+        let (_root, fake) = running();
+        let root = fake.paths.daemon_root();
+        fs_err::write(
+            root.join("261002-bbbbbbbb").join(BUILD_TIMESTAMP),
+            "1790980000\n",
+        )
+        .unwrap();
+
+        // Untimestamped legacy signed archive paired with a forged newer release_timestamp.
+        const LEGACY_SAME_DAY: &str = "261002-aaaaaaaa";
+        let legacy_archive = signed_with_timestamp(RUNS, LEGACY_SAME_DAY, None);
+        let locked = Locked::require(&fake.paths, Duration::ZERO).unwrap();
+        let mut st = locked.load().unwrap();
+        let err = place(
+            &fake.paths,
+            &fake,
+            &locked,
+            &mut st,
+            &build(LEGACY_SAME_DAY),
+            Some(1_790_999_999),
+            &legacy_archive,
+            &|| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("carries no build timestamp"), "{err}");
+        assert_eq!(current(&root), Some(id("261002-bbbbbbbb")));
+
+        // Signed archive whose embedded timestamp disagrees with release_timestamp.
+        let mismatched_archive = signed_with_timestamp(RUNS, LEGACY_SAME_DAY, Some(1_790_970_000));
+        let err = place(
+            &fake.paths,
+            &fake,
+            &locked,
+            &mut st,
+            &build(LEGACY_SAME_DAY),
+            Some(1_790_999_999),
+            &mismatched_archive,
+            &|| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("carries build timestamp"), "{err}");
+        assert_eq!(current(&root), Some(id("261002-bbbbbbbb")));
+    }
+
+    #[test]
+    fn legacy_daemon_archive_reader_accepts_new_archive_with_build_timestamp_entry() {
+        let new_archive = signed_with_timestamp(RUNS, "261208-2a6597da", Some(1_796_740_000));
+        // Simulates a pre-change installer: reads only build-id and unpacks the
+        // tarball without knowing about build-timestamp.
+        assert_eq!(
+            archive_build_id(&new_archive).unwrap(),
+            id("261208-2a6597da")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let unpacked = dir.path().join("unpacked");
+        fs_err::create_dir_all(&unpacked).unwrap();
+        tar::Archive::new(GzDecoder::new(Cursor::new(&new_archive)))
+            .unpack(&unpacked)
+            .unwrap();
+        assert!(unpacked.join(EXECUTABLE).is_file());
+        assert_eq!(
+            fs_err::read_to_string(unpacked.join(BUILD_ID))
+                .unwrap()
+                .trim(),
+            "261208-2a6597da"
+        );
+        assert_eq!(
+            fs_err::read_to_string(unpacked.join(BUILD_TIMESTAMP))
+                .unwrap()
+                .trim(),
+            "1796740000"
+        );
     }
 }

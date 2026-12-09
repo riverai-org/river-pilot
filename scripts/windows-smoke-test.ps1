@@ -145,8 +145,9 @@ try {
     }
     $bundleMeta = ([System.Text.Encoding]::UTF8.GetString($bundleBytes)) | ConvertFrom-Json
     if ([string]::IsNullOrWhiteSpace((Get-JsonProp $bundleMeta "RiverPilotBuildID")) -or
-        [string]::IsNullOrWhiteSpace((Get-JsonProp $bundleMeta "RiverPilotVersion"))) {
-        throw "bundle.json missing RiverPilotBuildID or RiverPilotVersion: $([System.Text.Encoding]::UTF8.GetString($bundleBytes))"
+        [string]::IsNullOrWhiteSpace((Get-JsonProp $bundleMeta "RiverPilotVersion")) -or
+        ([string](Get-JsonProp $bundleMeta "RiverPilotBuildTimestamp") -notmatch '^[1-9]\d*$')) {
+        throw "bundle.json missing RiverPilotBuildID, RiverPilotVersion, or valid RiverPilotBuildTimestamp: $([System.Text.Encoding]::UTF8.GetString($bundleBytes))"
     }
 
     Write-Host "1b. Verifying updater archive $tarGz matches installer bundle layout contract..."
@@ -174,7 +175,8 @@ try {
     }
     $tarBundleMeta = ([System.Text.Encoding]::UTF8.GetString([System.IO.File]::ReadAllBytes((Join-Path $tarBundleDir "bundle.json")))) | ConvertFrom-Json
     if ((Get-JsonProp $tarBundleMeta "CFBundleName") -ne $ProductName -or
-        (Get-JsonProp $tarBundleMeta "RiverPilotBuildID") -ne (Get-JsonProp $bundleMeta "RiverPilotBuildID")) {
+        (Get-JsonProp $tarBundleMeta "RiverPilotBuildID") -ne (Get-JsonProp $bundleMeta "RiverPilotBuildID") -or
+        (Get-JsonProp $tarBundleMeta "RiverPilotBuildTimestamp") -ne (Get-JsonProp $bundleMeta "RiverPilotBuildTimestamp")) {
         throw "Updater archive bundle.json metadata mismatch"
     }
 

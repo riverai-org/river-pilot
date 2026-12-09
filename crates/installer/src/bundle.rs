@@ -444,6 +444,43 @@ pub fn build(bundle: &Path) -> Result<BuildId> {
     BuildId::parse(&id)
 }
 
+/// The monotonic UTC Unix epoch build timestamp (seconds) recorded in a
+/// bundle's `Info.plist` or `bundle.json` under `RiverPilotBuildTimestamp`,
+/// or `None` for older builds that predate the field.
+pub fn build_timestamp(bundle: &Path) -> Option<u64> {
+    if !cfg!(target_os = "macos") {
+        let path = bundle.join(LINUX_INFO);
+        let bytes = fs_err::read(&path).ok()?;
+        let info: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&bytes).ok()?;
+        return match info.get("RiverPilotBuildTimestamp") {
+            Some(serde_json::Value::Number(n)) => n.as_u64().filter(|&ts| ts > 0),
+            Some(serde_json::Value::String(s)) => parse_positive_timestamp(s),
+            _ => None,
+        };
+    }
+    plist_timestamp(bundle, "RiverPilotBuildTimestamp")
+}
+
+fn parse_positive_timestamp(raw: &str) -> Option<u64> {
+    raw.trim().parse::<u64>().ok().filter(|&ts| ts > 0)
+}
+
+fn plist_timestamp(bundle: &Path, key: &str) -> Option<u64> {
+    if let Ok(Some(value)) = plist_string(bundle, key) {
+        return parse_positive_timestamp(&value);
+    }
+    let path = bundle.join("Contents/Info.plist");
+    let text = fs_err::read_to_string(&path).ok()?;
+    let (_, rest) = text.split_once(&format!("<key>{key}</key>"))?;
+    let value = rest
+        .trim_start()
+        .strip_prefix("<integer>")
+        .and_then(|rest| rest.split_once("</integer>"))
+        .map(|(value, _)| value)?;
+    parse_positive_timestamp(value)
+}
+
 /// Where a bundle records what it is: `Contents/Info.plist` in a macOS
 /// one, `bundle.json` in a Linux one.
 fn record(bundle: &Path) -> PathBuf {
@@ -1183,6 +1220,88 @@ mod tests {
             Some("a & b")
         );
         assert_eq!(plist_string(&bundle, "Missing").unwrap(), None);
+        assert_eq!(plist_timestamp(&bundle, "RiverPilotBuildTimestamp"), None);
+
+        fs_err::write(
+            bundle.join("Contents/Info.plist"),
+            "<dict>\n\t<key>RiverPilotBuildTimestamp</key>\n\t<string>1796740000</string>\n</dict>",
+        )
+        .unwrap();
+        assert_eq!(
+            plist_timestamp(&bundle, "RiverPilotBuildTimestamp"),
+            Some(1_796_740_000)
+        );
+
+        fs_err::write(
+            bundle.join("Contents/Info.plist"),
+            "<dict>\n\t<key>RiverPilotBuildTimestamp</key>\n\t<integer>1796740123</integer>\n</dict>",
+        )
+        .unwrap();
+        assert_eq!(
+            plist_timestamp(&bundle, "RiverPilotBuildTimestamp"),
+            Some(1_796_740_123)
+        );
+
+        fs_err::write(
+            bundle.join("Contents/Info.plist"),
+            "<dict>\n\t<key>RiverPilotBuildTimestamp</key>\n\t<string>0</string>\n</dict>",
+        )
+        .unwrap();
+        assert_eq!(plist_timestamp(&bundle, "RiverPilotBuildTimestamp"), None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn bundle_timestamp_reads_string_or_integer_and_handles_legacy_bundles() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("River Pilot");
+        fs_err::create_dir_all(&bundle).unwrap();
+        fs_err::write(
+            bundle.join(LINUX_INFO),
+            serde_json::json!({
+                "CFBundleIdentifier": BUNDLE_ID,
+                "RiverPilotBuildID": "261204-138e26ef",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(build_timestamp(&bundle), None);
+
+        fs_err::write(
+            bundle.join(LINUX_INFO),
+            serde_json::json!({
+                "CFBundleIdentifier": BUNDLE_ID,
+                "RiverPilotBuildID": "261208-2a6597da",
+                "RiverPilotBuildTimestamp": "1796740000",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(build_timestamp(&bundle), Some(1_796_740_000));
+
+        fs_err::write(
+            bundle.join(LINUX_INFO),
+            serde_json::json!({
+                "CFBundleIdentifier": BUNDLE_ID,
+                "RiverPilotBuildID": "261208-2a6597da",
+                "RiverPilotBuildTimestamp": 1_796_740_999u64,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(build_timestamp(&bundle), Some(1_796_740_999));
+
+        fs_err::write(
+            bundle.join(LINUX_INFO),
+            serde_json::json!({
+                "CFBundleIdentifier": BUNDLE_ID,
+                "RiverPilotBuildID": "261208-2a6597da",
+                "RiverPilotBuildTimestamp": 0,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(build_timestamp(&bundle), None);
     }
 
     #[test]

@@ -22,6 +22,8 @@
 	<string>@RIVER_PILOT_BUNDLE_VERSION@</string>
 	<key>RiverPilotBuildID</key>
 	<string>@RIVER_PILOT_BUILD_ID@</string>
+	<key>RiverPilotBuildTimestamp</key>
+	<string>@RIVER_PILOT_BUILD_TIMESTAMP@</string>
 	<key>RiverPilotVersion</key>
 	<string>@RIVER_PILOT_VERSION@</string>
 	<key>RiverPilotCapabilities</key>

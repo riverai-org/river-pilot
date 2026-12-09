@@ -15,7 +15,7 @@ import { onDisplay, onOtherPane, onWatch, setWatch, sortieWatching, toggleWatch 
  * agents, each a cell on the floor in the colour of its state. The figure
  * turns in steps, a mark climbs an agent's line each time it reports, and a
  * launch spreads over the cells round it. Beside the text are its readouts:
- * counts, and a bar for each warp's load.
+ * a bar for each warp's load, and counts of what waits on the user or failed.
  *
  * It is drawn as such a display looks when filmed: everything bright bleeds
  * light into the dark round it.
@@ -1668,7 +1668,8 @@ export function startConsole() {
       const latest = turn.trail[turn.trail.length - 1];
       /** The tool the turn is waiting on, if it is: the last one called that has not answered. */
       const waiting = [...turn.trail].reverse().find((one) => one.busy);
-      if (watching)
+      // The Chief's own turn is in its conversation and its figure's standing, so it takes no box.
+      if (watching && !chiefOpen)
         y +=
           8 +
           box(
@@ -1848,19 +1849,8 @@ export function startConsole() {
         // The load keeps clear of the message box as the figure does.
         if (stackFoot - y >= 98 + 8) load();
 
+        // Across from them, only what asks for the user: the fleet in flight is the figure's first arm.
         let ry = under + 14 + (peeking ? peekTall + 8 : 0);
-        ry +=
-          8 +
-          box(
-            width - 14,
-            ry,
-            [
-              ['IN FLIGHT', 9],
-              [pad3(inFlight), 26],
-            ],
-            ink.warn,
-            { right: true },
-          );
         if (count.hold > 0) {
           const hold: [string, number][] = [
             ['AWAITING YOUR ORDER', 9],

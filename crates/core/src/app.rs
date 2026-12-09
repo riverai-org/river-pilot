@@ -123,7 +123,7 @@ pub struct State {
 /// The release build in the installer's `build-id` file beside this daemon,
 /// or its app bundle's: the harness's, which every request's `User-Agent`
 /// names (`river_pilot_harness::build`).
-pub use river_pilot_harness::build::BUILD;
+pub use river_pilot_harness::build::{BUILD, BUILD_TIMESTAMP};
 
 /// This daemon's name for people; `version` stays the hash installs check.
 pub fn label(version: &str) -> String {

@@ -1,6 +1,6 @@
 use std::os::unix::fs::PermissionsExt;
 
-use crate::run::{bind, installed_build, same_account, tool_slice_key};
+use crate::run::{bind, installed_build, installed_build_timestamp, same_account, tool_slice_key};
 
 /// A test's daemon (`run_daemon`), its tool commands in this process's own
 /// cgroup, until it stops.
@@ -121,6 +121,13 @@ fn a_released_daemon_names_its_build_and_a_dev_daemon_its_hash() -> anyhow::Resu
     for bad in ["", "dev\n", "261107-955E3E6D\n", "261107-955e3e6d\r\nx: y"] {
         fs_err::write(dir.path().join("build-id"), bad)?;
         assert_eq!(label(dir.path()), hash, "{bad:?}");
+    }
+    assert_eq!(installed_build_timestamp(dir.path()), None);
+    fs_err::write(dir.path().join("build-timestamp"), "1795780000\n")?;
+    assert_eq!(installed_build_timestamp(dir.path()), Some(1_795_780_000));
+    for bad in ["", "0\n", "not-a-number\n", "-1\n"] {
+        fs_err::write(dir.path().join("build-timestamp"), bad)?;
+        assert_eq!(installed_build_timestamp(dir.path()), None, "{bad:?}");
     }
     Ok(())
 }

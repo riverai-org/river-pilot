@@ -28,6 +28,9 @@ pub const INSTALLER: &str = if cfg!(target_os = "windows") {
 #[derive(Debug)]
 pub struct Release {
     pub build: Build,
+    /// Optional monotonic UTC Unix epoch build timestamp (seconds), absent on
+    /// legacy releases published before this field was added.
+    pub build_timestamp: Option<u64>,
     /// The link level of the desktop published with this build.
     pub link_level: Option<u32>,
     /// Optional direct public download URL tried first (zero GitHub API calls).
@@ -44,11 +47,19 @@ impl Release {
     pub fn unsigned(build: Build) -> Self {
         Self {
             build,
+            build_timestamp: None,
             link_level: Some(2),
             direct_archive: None,
             archive: String::new(),
             signature: String::new(),
             from_mirror: false,
+        }
+    }
+
+    pub fn unsigned_with_timestamp(build: Build, build_timestamp: Option<u64>) -> Self {
+        Self {
+            build_timestamp: build_timestamp.filter(|&ts| ts > 0),
+            ..Self::unsigned(build)
         }
     }
 }
@@ -59,6 +70,7 @@ pub fn published(channel: Channel) -> Result<Release> {
             Ok(found) => {
                 return Ok(Release {
                     build: found.build,
+                    build_timestamp: found.build_timestamp.filter(|&ts| ts > 0),
                     link_level: found.link_level,
                     direct_archive: None,
                     archive: String::new(),
@@ -82,7 +94,7 @@ pub fn published(channel: Channel) -> Result<Release> {
             pointer.build
         )
     })?;
-    let release = parse_manifest(&bytes, channel)
+    let mut release = parse_manifest(&bytes, channel)
         .with_context(|| format!("Parsing the River Pilot {} manifest", pointer.build))?;
     ensure!(
         release.build.id == pointer.build,
@@ -91,6 +103,17 @@ pub fn published(channel: Channel) -> Result<Release> {
         pointer.build,
         release.build.id
     );
+    if let (Some(pointer_ts), Some(manifest_ts)) =
+        (pointer.build_timestamp, release.build_timestamp)
+    {
+        ensure!(
+            pointer_ts == manifest_ts,
+            "The {} channel pointer for {} records build_timestamp {pointer_ts} but its manifest records {manifest_ts}",
+            channel.name(),
+            pointer.build
+        );
+    }
+    release.build_timestamp = release.build_timestamp.or(pointer.build_timestamp);
     Ok(release)
 }
 
@@ -105,6 +128,7 @@ pub fn download(
     {
         let mirror_release = crate::flavor::MirrorRelease {
             build: release.build.clone(),
+            build_timestamp: release.build_timestamp,
             link_level: release.link_level,
             signature: release.signature.clone(),
         };
@@ -237,6 +261,8 @@ fn parse_manifest(bytes: &[u8], channel: Channel) -> Result<Release> {
         version: String,
         build_id: String,
         #[serde(default)]
+        build_timestamp: Option<u64>,
+        #[serde(default)]
         link_level: Option<u32>,
         platforms: BTreeMap<String, Archive>,
     }
@@ -275,6 +301,7 @@ fn parse_manifest(bytes: &[u8], channel: Channel) -> Result<Release> {
     }
     Ok(Release {
         build,
+        build_timestamp: body.build_timestamp.filter(|&ts| ts > 0),
         link_level: body.link_level,
         direct_archive,
         archive: api_archive,
@@ -386,5 +413,18 @@ mod tests {
             "https://example.com/assets/",
         );
         assert!(parse_manifest(elsewhere.as_bytes(), Channel::Main).is_err());
+    }
+
+    #[test]
+    fn manifest_parses_optional_build_timestamp() {
+        let legacy = parse_manifest(MANIFEST.as_bytes(), Channel::Main).unwrap();
+        assert_eq!(legacy.build_timestamp, None);
+
+        let with_ts = MANIFEST.replace(
+            r#""build_id": "261002-bbbbbbbb","#,
+            r#""build_id": "261002-bbbbbbbb", "build_timestamp": 1790980000,"#,
+        );
+        let parsed = parse_manifest(with_ts.as_bytes(), Channel::Main).unwrap();
+        assert_eq!(parsed.build_timestamp, Some(1_790_980_000));
     }
 }

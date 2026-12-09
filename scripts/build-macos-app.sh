@@ -49,9 +49,18 @@ if [ -z "${RIVER_PILOT_BUILD_ID:-}" ]; then
   RIVER_PILOT_BUILD_ID=$(read_field build_id)
   RIVER_PILOT_VERSION=$(read_field version)
   RIVER_PILOT_BUNDLE_VERSION=$(read_field bundle_version)
+  RIVER_PILOT_BUILD_TIMESTAMP=$(read_field build_timestamp)
+fi
+if [ -z "${RIVER_PILOT_BUILD_TIMESTAMP:-}" ]; then
+  RIVER_PILOT_BUILD_TIMESTAMP=$(python3 scripts/build-metadata.py --channel "$channel" \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["build_timestamp"])')
 fi
 : "${RIVER_PILOT_VERSION:?Missing RIVER_PILOT_VERSION}"
 : "${RIVER_PILOT_BUNDLE_VERSION:?Missing RIVER_PILOT_BUNDLE_VERSION}"
+: "${RIVER_PILOT_BUILD_TIMESTAMP:?Missing RIVER_PILOT_BUILD_TIMESTAMP}"
+case "$RIVER_PILOT_BUILD_TIMESTAMP" in
+  ''|0*|*[!0-9]*) echo "Invalid RIVER_PILOT_BUILD_TIMESTAMP: $RIVER_PILOT_BUILD_TIMESTAMP" >&2; exit 1 ;;
+esac
 expected_version="0.0.0+$RIVER_PILOT_BUILD_ID"
 if [ "$channel" = main ]; then
   expected_version="$expected_version.main"
@@ -60,7 +69,7 @@ fi
   echo "RIVER_PILOT_VERSION ($RIVER_PILOT_VERSION) does not match RIVER_PILOT_CHANNEL ($channel) and RIVER_PILOT_BUILD_ID ($RIVER_PILOT_BUILD_ID)" >&2
   exit 1
 }
-export RIVER_PILOT_BUILD_ID RIVER_PILOT_VERSION RIVER_PILOT_BUNDLE_VERSION
+export RIVER_PILOT_BUILD_ID RIVER_PILOT_VERSION RIVER_PILOT_BUNDLE_VERSION RIVER_PILOT_BUILD_TIMESTAMP
 
 if [ -n "$linux_assets" ]; then
   linux_assets=$(cd "$linux_assets" && pwd)
@@ -102,6 +111,7 @@ PY
 app="$target/release/bundle/macos/River Pilot.app"
 [ -d "$app" ] || { echo "tauri build produced no $app" >&2; exit 1; }
 sed -e "s/@RIVER_PILOT_BUILD_ID@/$RIVER_PILOT_BUILD_ID/" \
+  -e "s/@RIVER_PILOT_BUILD_TIMESTAMP@/$RIVER_PILOT_BUILD_TIMESTAMP/" \
   -e "s/@RIVER_PILOT_BUNDLE_VERSION@/$RIVER_PILOT_BUNDLE_VERSION/" \
   -e "s/@RIVER_PILOT_VERSION@/$RIVER_PILOT_VERSION/" \
   apps/desktop/src-tauri/Info.plist.tpl > "$app/Contents/Info.plist"
@@ -122,6 +132,7 @@ for file in "$app/Contents/MacOS/river-pilot" "$app/Contents/MacOS/river-pilot-i
   grep -aqF 'THIRD-PARTY SOFTWARE IN THIS BUILD' "$file" || { echo "$file embeds no third-party notices" >&2; exit 1; }
 done
 [ "$(plutil -extract RiverPilotBuildID raw -o - "$app/Contents/Info.plist")" = "$RIVER_PILOT_BUILD_ID" ]
+[ "$(plutil -extract RiverPilotBuildTimestamp raw -o - "$app/Contents/Info.plist")" = "$RIVER_PILOT_BUILD_TIMESTAMP" ]
 [ "$(plutil -extract RiverPilotVersion raw -o - "$app/Contents/Info.plist")" = "$RIVER_PILOT_VERSION" ]
 grep -aqF "$RIVER_PILOT_VERSION" "$app/Contents/MacOS/river-pilot" || { echo "$app/Contents/MacOS/river-pilot does not embed $RIVER_PILOT_VERSION" >&2; exit 1; }
 if [ "$channel" = release ] && grep -aqF "${RIVER_PILOT_VERSION}.main" "$app/Contents/MacOS/river-pilot"; then
