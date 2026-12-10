@@ -1,0 +1,119 @@
+package ai.river.pilot
+
+import ai.river.pilot.kit.Lookup
+import ai.river.pilot.kit.PairingLink
+import ai.river.pilot.kit.RiverPilotAddress
+import ai.river.pilot.kit.ThreadKey
+import ai.river.pilot.kit.base64Url
+import ai.river.pilot.ui.fastRelayTiming
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = RiverPilotApplication::class, qualifiers = "w411dp-h891dp")
+class MainActivityTest {
+    private val app
+        get() = RuntimeEnvironment.getApplication() as RiverPilotApplication
+
+    private lateinit var model: AppModel
+    private val parsedLinks = mutableListOf<String>()
+
+    private fun fakeLink(host: String, name: String) =
+        PairingLink(
+            RiverPilotAddress.Iroh(
+                "a".repeat(64),
+                listOf("https://relay.example/"),
+                Lookup.Public,
+                listOf("192.0.2.1:7842"),
+            ),
+            ByteArray(32) { 1 }.base64Url(),
+            host,
+            name,
+        )
+
+    @Before
+    fun setUp() {
+        parsedLinks.clear()
+        model =
+            AppModel(
+                app,
+                network = {},
+                parseLink = { raw ->
+                    parsedLinks.add(raw)
+                    fakeLink("host-1", "Ada's Mac")
+                },
+                timing = fastRelayTiming,
+            )
+        app.modelOverride = model
+    }
+
+    @After
+    fun tearDown() {
+        app.modelOverride = null
+        runBlocking { model.close() }
+    }
+
+    @Test
+    fun freshPairIntentOffersLinkWhileNonMatchingIntentIsIgnored() {
+        val ignoredIntent =
+            Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com/pair?code=123"))
+        val ignoredController = Robolectric.buildActivity(MainActivity::class.java, ignoredIntent)
+        ignoredController.create().destroy()
+        assertNull(model.offeredLink)
+        assertEquals(emptyList<String>(), parsedLinks)
+
+        val pairUri = "river-pilot://pair?v=2&code=abc"
+        val pairIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri))
+        val pairController = Robolectric.buildActivity(MainActivity::class.java, pairIntent)
+        pairController.create().destroy()
+        assertEquals(listOf(pairUri), parsedLinks)
+        assertEquals("Ada's Mac", model.offeredLink?.name)
+    }
+
+    @Test
+    fun onNewIntentOffersPairLinkAndRecreationRestoresNavigationWithoutReofferingLaunchIntent() {
+        val launchUri = "river-pilot://pair?v=2&code=first"
+        val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(launchUri))
+        val controller = Robolectric.buildActivity(MainActivity::class.java, launchIntent)
+        controller.create()
+        assertEquals(listOf(launchUri), parsedLinks)
+        model.offeredLink = null
+
+        val key = ThreadKey("host-1", "thread-42")
+        model.select(AppTab.Search)
+        model.open(key)
+        val saved = Bundle()
+        controller.saveInstanceState(saved).destroy()
+        model.restoreNavigation(Bundle())
+        assertEquals(AppTab.Threads, model.selectedTab)
+        assertNull(model.route)
+
+        // Recreate with savedInstanceState: navigation restores, and the launch intent is NOT
+        // offered again.
+        val recreated = Robolectric.buildActivity(MainActivity::class.java, launchIntent)
+        recreated.create(saved)
+        assertEquals(listOf(launchUri), parsedLinks)
+        assertNull(model.offeredLink)
+        assertEquals(AppTab.Search, model.selectedTab)
+        assertEquals(key, model.route)
+
+        // Delivering a new pairing intent to the live activity offers the new link.
+        val secondUri = "river-pilot://pair?v=2&code=second"
+        recreated.newIntent(Intent(Intent.ACTION_VIEW, Uri.parse(secondUri)))
+        assertEquals(listOf(launchUri, secondUri), parsedLinks)
+        assertEquals("Ada's Mac", model.offeredLink?.name)
+        recreated.destroy()
+    }
+}

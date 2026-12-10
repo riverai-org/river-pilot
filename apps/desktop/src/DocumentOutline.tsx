@@ -15,6 +15,7 @@ import { createPortal } from 'react-dom';
 import { useEscapePreview } from './hooks';
 import { WORKSPACE_FRAME_INTERACT } from './pagePreview';
 import { PIN_STROKE_PATH } from './StatusDock';
+import { storedPreference } from './storedPreference';
 
 export interface OutlineHeading {
   id: string;
@@ -197,26 +198,29 @@ function sameHeadings(a: readonly OutlineHeading[], b: readonly OutlineHeading[]
 }
 
 /**
+ * Whether the outline rail shows, for every document on this device: hiding it
+ * in one document hides it in all of them, across thread switches and restarts.
+ */
+export const outlineShown = storedPreference('river-pilot-document-outline', (saved) =>
+  saved === 'hidden' ? 'hidden' : 'shown',
+);
+
+/**
  * Wraps any rendered Markdown preview (Brief, Plan, Markdown file, or opened Reply) with a
  * responsive auto-generated Outline rail on wide viewports when the document has ≥3 headings.
  */
 export const DocumentReaderLayout = memo(function DocumentReaderLayout({
   scroller,
   contentKey,
-  outlineOpen = true,
-  onToggleOutline,
   children,
 }: {
   scroller: RefObject<HTMLElement | null>;
   /** Changes when the document source updates, prompting a fresh heading scan. */
   contentKey?: string | number;
-  outlineOpen?: boolean;
-  onToggleOutline?: (open: boolean) => void;
   children: ReactNode;
 }) {
   const [headings, setHeadings] = useState<OutlineHeading[]>([]);
   const [activeId, setActiveId] = useState<string>('');
-  const [collapsed, setCollapsed] = useState(false);
   const [wide, setWide] = useState(false);
   const [previewPhase, setPreviewPhase] = useState<PreviewPhase>('closed');
   const [popoverLayout, setPopoverLayout] = useState<PopoverLayout | null>(null);
@@ -236,7 +240,7 @@ export const DocumentReaderLayout = memo(function DocumentReaderLayout({
   const pendingFocusRef = useRef(false);
   const raf = useRef<number>(0);
 
-  const isOpen = onToggleOutline ? outlineOpen : !collapsed;
+  const isOpen = outlineShown.use() === 'shown';
   const hasOutline = headings.length >= MIN_OUTLINE_HEADINGS;
   const canPreview = hasOutline && wide && !isOpen;
 
@@ -333,8 +337,7 @@ export const DocumentReaderLayout = memo(function DocumentReaderLayout({
 
   const setOpen = (next: boolean) => {
     pendingFocusRef.current = true;
-    if (onToggleOutline) onToggleOutline(next);
-    else setCollapsed(!next);
+    outlineShown.set(next ? 'shown' : 'hidden');
   };
 
   const pinOutline = () => {

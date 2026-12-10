@@ -66,10 +66,13 @@ jobs:
 
       - name: Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
         with:
           prefix-key: river-pilot-android-native
           key: ${{ matrix.abi }}
           workspaces: . -> target
+          env-vars: RUST_CACHE_ROOT_MANIFESTS
           save-if: ${{ env.CACHE_SAVE == 'true' }}
 
       - name: Build the native library
@@ -90,7 +93,7 @@ jobs:
     runs-on: ubuntu-latest
     # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
     # ends instead of holding a runner for hours.
-    timeout-minutes: 30
+    timeout-minutes: 90
     outputs:
       release: ${{ steps.release.outputs.release }}
     concurrency:
@@ -130,14 +133,27 @@ jobs:
       # other Cargo caches are.
       - name: Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
         with:
           prefix-key: river-pilot-android
           workspaces: |
             . -> target
             . -> apps/android/kit/build/rust-host
+          env-vars: RUST_CACHE_ROOT_MANIFESTS
           save-if: ${{ env.CACHE_SAVE == 'true' }}
 
+      - name: Build Rust host library and bindings
+        # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung
+        # step ends instead of holding a runner for hours.
+        timeout-minutes: 60
+        working-directory: apps/android
+        run: ./gradlew --console=plain :kit:kotlinBinding
+
       - name: Test and lint
+        # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung
+        # step ends instead of holding a runner for hours.
+        timeout-minutes: 30
         run: apps/android/scripts/android-test.sh checks
 
       # The binding generated from the native library built for this computer, which the apk job

@@ -60,6 +60,9 @@
     <string name="conversation_pr_number">#%1$d</string>
     <string name="conversation_detail_separator">" · "</string>
     <string name="conversation_model">Model…</string>
+    <string name="conversation_model_default">Model</string>
+    <string name="conversation_choose_model">Choose model</string>
+    <string name="conversation_attach_files">Attach files</string>
     <string name="conversation_can_resume">Resume picks up from the saved conversation. A message does too.</string>
     <string name="conversation_resume">Resume</string>
     <string name="conversation_resuming">Resuming…</string>

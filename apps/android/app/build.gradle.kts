@@ -6,9 +6,13 @@ import org.gradle.api.artifacts.result.ResolvedArtifactResult
 import org.gradle.maven.MavenModule
 import org.gradle.maven.MavenPomArtifact
 import org.gradle.process.ExecOperations
+import org.gradle.testing.jacoco.plugins.JacocoTaskExtension
+import org.gradle.testing.jacoco.tasks.JacocoReport
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
 
 plugins {
+    jacoco
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
 }
@@ -126,13 +130,45 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 }
 
+val coverageEnabled = providers.gradleProperty("coverage").isPresent
+
 tasks.withType<Test>().configureEach {
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
+    extensions.configure<JacocoTaskExtension> {
+        isEnabled = coverageEnabled
+        isIncludeNoLocationClasses = true
+        excludes = listOf("jdk.internal.*")
+    }
     val fixtures = rootProject.file("../ios/Fixtures")
     inputs.files(fixtures.resolve("relay_hosts.json"), fixtures.resolve("result_snapshot.json"))
         .withPathSensitivity(PathSensitivity.RELATIVE)
     // Relative to the test JVM's working directory, the module's folder: a test task that sets
     // another `workingDir` must pass an absolute path instead.
     systemProperty("riverPilot.fixtures", fixtures.relativeTo(projectDir).path)
+}
+
+tasks.register<JacocoReport>("jacocoDebugUnitTestReport") {
+    group = "verification"
+    description = "Generates JaCoCo XML and HTML coverage reports for debug unit tests (run with -Pcoverage)."
+    dependsOn("testDebugUnitTest")
+    executionData.setFrom(
+        tasks.named<Test>("testDebugUnitTest").map { task ->
+            task.extensions.getByType<JacocoTaskExtension>().destinationFile
+        }
+    )
+    sourceDirectories.setFrom(files("src/main/kotlin"))
+    val kotlinClasses = tasks.named<KotlinJvmCompile>("compileDebugKotlin").flatMap { it.destinationDirectory }
+    classDirectories.setFrom(
+        kotlinClasses.map { dir ->
+            dir.asFileTree.matching {
+                exclude("**/BuildConfig.*", "**/R.class", "**/R$*.class")
+            }
+        }
+    )
+    reports {
+        xml.required.set(true)
+        html.required.set(true)
+    }
 }
 
 /**
@@ -355,6 +391,8 @@ val prebuiltRustLibraries: String? = providers.gradleProperty("riverPilot.rustLi
  * (fat LTO, one codegen unit: the smallest library, and the slowest to build); debug builds take
  * `release`, which builds faster.
  */
+val mobileFfiCrates = listOf("mobile-ffi", "net", "phone-client", "relay-protocol", "sync")
+
 fun rustLibrariesFor(
     name: String,
     cargoProfile: String,
@@ -366,7 +404,20 @@ fun rustLibrariesFor(
         profile.set(cargoProfile)
         sources.from(
             rustWorkspace.files("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"),
-            rustWorkspace.dir("crates").asFileTree.matching { include("**/*.rs", "**/Cargo.toml", "**/uniffi.toml") },
+            if (rustCrate == "river-pilot-mobile-ffi") {
+                mobileFfiCrates.map { dep ->
+                    rustWorkspace.dir("crates/$dep").asFileTree.matching {
+                        include("**/*.rs", "**/Cargo.toml", "**/uniffi.toml")
+                        exclude("**/tests/**")
+                    }
+                }
+            } else {
+                listOf(
+                    rustWorkspace.dir("crates").asFileTree.matching {
+                        include("**/*.rs", "**/Cargo.toml", "**/uniffi.toml")
+                    }
+                )
+            },
         )
         workspace.set(rustWorkspace)
         output.set(layout.buildDirectory.dir("generated/rust-libraries/$cargoProfile"))

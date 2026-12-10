@@ -3,6 +3,7 @@ package ai.river.pilot
 import ai.river.pilot.kit.ThreadKey
 import android.app.Application
 import android.os.Parcel
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -22,35 +23,43 @@ class NavigationRestoreTest {
         val second = ThreadKey("mac", "second")
         val search = ThreadKey("other", "from-search")
         val original = AppModel(application)
-        original.open(first)
-        original.open(second)
-        original.select(AppTab.Search)
-        original.open(search)
-        original.showSettings = true
-        val parcel = Parcel.obtain()
         val saved =
             try {
-                parcel.writeBundle(original.saveNavigation())
-                assertTrue(
-                    "Only identifiers belong in the activity state",
-                    parcel.dataSize() < 2048,
-                )
-                parcel.setDataPosition(0)
-                checkNotNull(parcel.readBundle(javaClass.classLoader))
+                original.open(first)
+                original.open(second)
+                original.select(AppTab.Search)
+                original.open(search)
+                original.showSettings = true
+                val parcel = Parcel.obtain()
+                try {
+                    parcel.writeBundle(original.saveNavigation())
+                    assertTrue(
+                        "Only identifiers belong in the activity state",
+                        parcel.dataSize() < 2048,
+                    )
+                    parcel.setDataPosition(0)
+                    checkNotNull(parcel.readBundle(javaClass.classLoader))
+                } finally {
+                    parcel.recycle()
+                }
             } finally {
-                parcel.recycle()
+                runBlocking { original.close() }
             }
         val restored = AppModel(application)
-        restored.restoreNavigation(saved)
-        assertEquals(AppTab.Search, restored.selectedTab)
-        assertTrue(restored.showSettings)
-        assertEquals(search, restored.route)
-        restored.showSettings = false
-        restored.back()
-        assertFalse(restored.retains(search))
-        restored.select(AppTab.Threads)
-        assertEquals(second, restored.route)
-        restored.back()
-        assertEquals(first, restored.route)
+        try {
+            restored.restoreNavigation(saved)
+            assertEquals(AppTab.Search, restored.selectedTab)
+            assertTrue(restored.showSettings)
+            assertEquals(search, restored.route)
+            restored.showSettings = false
+            restored.back()
+            assertFalse(restored.retains(search))
+            restored.select(AppTab.Threads)
+            assertEquals(second, restored.route)
+            restored.back()
+            assertEquals(first, restored.route)
+        } finally {
+            runBlocking { restored.close() }
+        }
     }
 }

@@ -826,6 +826,7 @@ async fn rsync_refuses_a_remote_path_the_shell_would_reinterpret() {
 
 #[test]
 fn rsync_progress_lines_parse_from_rsync_3_and_openrsync() {
+    // rsync 3.0-3.4
     assert_eq!(
         parse_progress("    425,984,000  31%  101.53MB/s    0:00:09  "),
         Some(425_984_000)
@@ -834,13 +835,69 @@ fn rsync_progress_lines_parse_from_rsync_3_and_openrsync() {
         parse_progress("1,360,000,000 100%   79.09MB/s    0:00:17 (xfr#1, to-chk=0/1)"),
         Some(1_360_000_000)
     );
+    // openrsync (no commas)
     assert_eq!(
         parse_progress("       10289152  21%    4.88MB/s   00:00:07"),
         Some(10_289_152)
     );
+    // rsync 3.5+ (upstream #459 adds a trailing `B` unit suffix)
+    assert_eq!(
+        parse_progress("         32,768B   1%       0B/s    0:00:00  "),
+        Some(32_768)
+    );
+    assert_eq!(
+        parse_progress("      3,000,000B 100%    495MB/s    0:00:00 (xfr#1, to-chk=0/1)"),
+        Some(3_000_000)
+    );
+    assert_eq!(
+        parse_progress("              0B   0%       0B/s    0:00:00  "),
+        Some(0)
+    );
+    assert_eq!(
+        parse_progress("       10289152B  21%   4.88MB/s   00:00:07"),
+        Some(10_289_152)
+    );
+    // Non-progress and malformed lines must stay None
     assert_eq!(parse_progress("river-pilot-20261031T000000Z.tar.zst"), None);
     assert_eq!(parse_progress("sent 1,024 bytes  received 35 bytes"), None);
     assert_eq!(parse_progress(""), None);
+    assert_eq!(
+        parse_progress("      3,000,000BB 100%   495MB/s   0:00:00"),
+        None
+    );
+    assert_eq!(
+        parse_progress("      3,000,000b 100%    495MB/s   0:00:00"),
+        None
+    );
+    assert_eq!(
+        parse_progress("      3,000,000KB 100%   495MB/s   0:00:00"),
+        None
+    );
+    assert_eq!(
+        parse_progress("         3.00MB 100%     495MB/s   0:00:00"),
+        None
+    );
+    assert_eq!(
+        parse_progress("              B 100%     495MB/s   0:00:00"),
+        None
+    );
+    assert_eq!(
+        parse_progress("             ,B 100%     495MB/s   0:00:00"),
+        None
+    );
+    assert_eq!(
+        parse_progress("        ,3,000B 100%     495MB/s   0:00:00"),
+        None
+    );
+    assert_eq!(
+        parse_progress("         3,000,B 100%    495MB/s   0:00:00"),
+        None
+    );
+    assert_eq!(
+        parse_progress("     +3,000,000B 100%    495MB/s   0:00:00"),
+        None
+    );
+    assert_eq!(parse_progress("      3,000,000B"), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

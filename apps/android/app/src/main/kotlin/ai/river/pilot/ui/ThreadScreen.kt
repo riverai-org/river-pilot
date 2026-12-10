@@ -265,7 +265,7 @@ fun ThreadScreen(
         Column(Modifier.padding(padding).fillMaxSize()) {
             if (host?.snapshot != null && thread != null) {
                 ThreadLinks(model, key) {
-                    Conversation(model, key, host, thread, list, draft, scroll, stop.feedback, changingReadState, showTimes, readingWork = work != null, onWork = { work = it }, onStop = stopTurn@{
+                    Conversation(model, key, host, thread, list, draft, scroll, stop.feedback, changingReadState, showTimes, readingWork = work != null, choosingModel = choosingModel, onWork = { work = it }, onChooseModel = { choosingModel = true }, onStop = stopTurn@{
                         val begun = stop.begin() ?: return@stopTurn
                         val request = begun.request ?: return@stopTurn
                         stop = begun
@@ -404,7 +404,9 @@ private fun ColumnScope.Conversation(
     changingReadState: Boolean,
     showTimes: Boolean,
     readingWork: Boolean,
+    choosingModel: Boolean,
     onWork: (TranscriptEntry.Work) -> Unit,
+    onChooseModel: () -> Unit,
     onStop: () -> Unit,
 ) {
     val store = model.store
@@ -831,6 +833,11 @@ private fun ColumnScope.Conversation(
         }
     }
     val canSteerRunning = single == null && thread.isRunning && sendable && online && snapshot.capabilities?.steers == true && pending.none { it.commandId != null }
+    val canShowModel = single == null && snapshot.capabilities?.modelSettings == true && host.hasRow(key.thread)
+    val defaultModelLabel = stringResource(R.string.conversation_model_default)
+    val modelLabel = remember(thread.model, thread.effort, thread.chosenWindow, defaultModelLabel) {
+        composerModelLabel(thread.model, thread.effort, thread.chosenWindow, defaultModelLabel)
+    }
     ConversationComposer(
         text = composing, writtenAnswer = single != null, editable = if (single == null) draftState.ready else questionDraft?.sending != true,
         onChange = {
@@ -854,6 +861,13 @@ private fun ColumnScope.Conversation(
         // The file goes to the computer when it is picked, so there must be one to take it.
         onAttach = attacher.attach.takeIf { canAttach }, canAttach = draftState.ready && online && !attacher.busy,
         onSendAfterTurn = { sendMessage(Delivery.Queue) }.takeIf { canSteerRunning },
+        modelLabel = modelLabel.takeIf { canShowModel },
+        canChooseModel = online,
+        onChooseModel = {
+            keyboard?.hide()
+            onChooseModel()
+        }.takeIf { canShowModel },
+        keepExpanded = choosingModel,
     )
     // Send joins a running turn, as Enter does on the desktop. The other choice is offered while it
     // applies: a message for a computer out of reach or one that takes no steer from a phone, or behind

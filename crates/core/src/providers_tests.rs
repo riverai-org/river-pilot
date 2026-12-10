@@ -4548,10 +4548,123 @@ async fn routed_client_rebuilds_cached_client_when_session_account_registers() {
 
 /// A fresh model listing deduplicates recovery per unique account and bounds it
 /// to the listing budget, so a stalled token endpoint never delays or drops
-/// healthy providers' models.
+/// healthy providers' models. Driven with an explicit `Deadline::Signal` so
+/// real loopback HTTP I/O never races a fixed wall-clock timer under load.
 #[tokio::test]
 async fn fresh_model_listing_keeps_healthy_providers_when_recovery_stalls_and_deduplicates_per_account()
  {
+    use futures_util::FutureExt;
+
+    struct StalledReauthAccount {
+        calls: std::sync::atomic::AtomicUsize,
+        started: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+    impl SessionAuth for StalledReauthAccount {
+        fn credentials<'a>(
+            &'a self,
+            _rejected: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<dyn Future<Output = Result<river_pilot_harness::SessionCredentials>> + Send + 'a>,
+        > {
+            Box::pin(async { anyhow::bail!("expired") })
+        }
+    }
+    impl Account for StalledReauthAccount {
+        fn ready(&self) -> bool {
+            false
+        }
+        fn signed_in(&self) -> bool {
+            true
+        }
+        fn readiness(&self) -> Readiness {
+            Readiness::RequiresReauth
+        }
+        fn try_recover(&self, _explicit: bool) -> BoxFuture<'_, Result<bool>> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(tx) = self.started.lock().take() {
+                let _ = tx.send(());
+            }
+            Box::pin(async {
+                futures_util::future::pending::<()>().await;
+                Ok(false)
+            })
+        }
+        fn label(&self) -> String {
+            "Stalled".into()
+        }
+    }
+
+    let healthy = ModelServer::serving(&[("fast-1", "vendor")]).await;
+    let healthy_provider = healthy.provider("healthy", Api::Responses);
+    let mut p1 = Provider::new(
+        "stalled-responses",
+        Api::Responses,
+        "http://127.0.0.1:9/v1",
+        Credential::Session("stalled".into()),
+    );
+    p1.name = "Stalled".into();
+    let mut p2 = p1.clone();
+    p2.id = "stalled-messages".into();
+    p2.api = Api::Messages;
+
+    let config = config_with(vec![p1, p2, healthy_provider.clone()]);
+    let catalog = Catalog::default();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let stalled = Arc::new(StalledReauthAccount {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        started: Mutex::new(Some(started_tx)),
+    });
+    catalog.accounts.register("stalled", stalled.clone());
+
+    let (expire_tx, expire_rx) = tokio::sync::oneshot::channel::<()>();
+    let deadline = crate::providers::Deadline::Signal(
+        async move {
+            let _ = expire_rx.await;
+        }
+        .boxed()
+        .shared(),
+    );
+
+    let listing = crate::app::list_models_until(&config, &catalog, true, deadline);
+    let coordinate = async {
+        // Wait until the stalled recovery has started AND the healthy provider
+        // has finished its real HTTP fetch and populated the catalog while
+        // recovery is still blocked, then expire the listing budget.
+        started_rx
+            .await
+            .expect("stalled recovery must start concurrently");
+        while catalog.known_models(&healthy_provider).is_none() {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let _ = expire_tx.send(());
+    };
+
+    let (listed, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(listing, coordinate)
+    })
+    .await
+    .expect("healthy listing must complete concurrently and budget expiration must end stalled recovery");
+    let listed = listed.unwrap();
+
+    // Only one recovery attempt was started despite two providers sharing the account.
+    assert_eq!(stalled.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Healthy provider's models are still returned intact, with zero listing errors.
+    assert_eq!(ids(&listed), vec!["healthy/fast-1"], "{listed}");
+    assert!(
+        listed["errors"].as_array().unwrap().is_empty(),
+        "healthy provider must not fail: {listed}"
+    );
+    // Both providers on the stalled account remain reported as unavailable.
+    let unavailable = listed["unavailable"].as_array().unwrap();
+    assert_eq!(unavailable.len(), 2, "{listed}");
+}
+
+/// Verifies the real `Deadline::At` timer path in `list_models_within` bounds a
+/// stalled recovery to the configured budget without racing real I/O (uses a
+/// fixed-models healthy provider under Tokio's paused virtual clock).
+#[tokio::test(start_paused = true)]
+async fn fresh_model_listing_within_real_budget_bounds_stalled_recovery() {
     struct StalledReauthAccount {
         calls: std::sync::atomic::AtomicUsize,
     }
@@ -4587,7 +4700,6 @@ async fn fresh_model_listing_keeps_healthy_providers_when_recovery_stalls_and_de
         }
     }
 
-    let healthy = ModelServer::serving(&[("fast-1", "vendor")]).await;
     let mut p1 = Provider::new(
         "stalled-responses",
         Api::Responses,
@@ -4599,28 +4711,316 @@ async fn fresh_model_listing_keeps_healthy_providers_when_recovery_stalls_and_de
     p2.id = "stalled-messages".into();
     p2.api = Api::Messages;
 
-    let config = config_with(vec![p1, p2, healthy.provider("healthy", Api::Responses)]);
+    let mut healthy = Provider::new(
+        "healthy",
+        Api::Responses,
+        "http://127.0.0.1:9/v1",
+        Credential::None,
+    );
+    healthy.models.fixed = vec!["fast-1".into()];
+
+    let config = config_with(vec![p1, p2, healthy]);
     let catalog = Catalog::default();
     let stalled = Arc::new(StalledReauthAccount {
         calls: std::sync::atomic::AtomicUsize::new(0),
     });
     catalog.accounts.register("stalled", stalled.clone());
 
+    let started = tokio::time::Instant::now();
     let listed = timeout(
-        Duration::from_secs(2),
-        crate::app::list_models_within(&config, &catalog, true, Duration::from_millis(80)),
+        Duration::from_secs(60),
+        crate::app::list_models_within(&config, &catalog, true, Duration::from_secs(30)),
     )
     .await
-    .expect("fresh listing must finish within the listing budget")
+    .expect("real budget deadline must bound stalled recovery instead of hanging")
     .unwrap();
 
-    // Only one recovery attempt was started despite two providers sharing the account.
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(30) && elapsed < Duration::from_secs(31),
+        "real budget deadline must expire at the 30s budget, elapsed: {elapsed:?}"
+    );
     assert_eq!(stalled.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    // Healthy provider's models are still returned intact.
-    assert_eq!(ids(&listed), vec!["healthy/fast-1"]);
-    // Both providers on the stalled account remain reported as unavailable.
-    let unavailable = listed["unavailable"].as_array().unwrap();
-    assert_eq!(unavailable.len(), 2, "{listed}");
+    assert_eq!(ids(&listed), vec!["healthy/fast-1"], "{listed}");
+    assert_eq!(listed["unavailable"].as_array().unwrap().len(), 2);
+}
+
+#[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn rustls_provider_http_client_honors_ssl_cert_file_ssl_cert_dir_and_proxy_and_rejects_untrusted()
+ {
+    use tokio_rustls::{TlsAcceptor, rustls};
+
+    fn make_ca_and_server(
+        cn: &str,
+    ) -> (
+        String,
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            ca_cert.der().as_ref(),
+        );
+        let ca_pem = format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n");
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+
+        let srv_params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).unwrap();
+        let srv_key = rcgen::KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
+        let key_der = rustls::pki_types::PrivateKeyDer::try_from(srv_key.serialize_der()).unwrap();
+        (ca_pem, vec![srv_cert.der().clone()], key_der)
+    }
+
+    async fn spawn_https_server(
+        chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+        key: rustls::pki_types::PrivateKeyDer<'static>,
+        body: &'static str,
+    ) -> (String, JoinHandle<()>) {
+        rustls_provider::install_default();
+        let cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/ok", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 1024];
+                    let _ = tls.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        (url, task)
+    }
+
+    async fn spawn_http_proxy() -> (String, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                seen_clone.lock().push(req);
+                let body = "via-proxy";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (url, seen, task)
+    }
+
+    let (trusted_pem, trusted_chain, trusted_key) = make_ca_and_server("Trusted Test CA");
+    let (_untrusted_pem, untrusted_chain, untrusted_key) = make_ca_and_server("Untrusted Test CA");
+
+    let (trusted_url, trusted_task) =
+        spawn_https_server(trusted_chain, trusted_key, "trusted-ok").await;
+    let (untrusted_url, untrusted_task) =
+        spawn_https_server(untrusted_chain, untrusted_key, "untrusted").await;
+    let (proxy_url, proxy_seen, proxy_task) = spawn_http_proxy().await;
+
+    let temp = tempfile::tempdir().unwrap();
+    // Include system CAs (if present) plus the extra CA duplicated twice to
+    // verify exact-DER dedup + extra CA verification in a real cold process.
+    let system_bundle =
+        std::fs::read_to_string("/etc/ssl/certs/ca-certificates.crt").unwrap_or_default();
+    let ca_file = temp.path().join("extra-ca.pem");
+    std::fs::write(
+        &ca_file,
+        format!("{system_bundle}\n{trusted_pem}\n{trusted_pem}\n"),
+    )
+    .unwrap();
+    let ca_dir = temp.path().join("certs");
+    std::fs::create_dir_all(&ca_dir).unwrap();
+    std::fs::write(ca_dir.join("extra-ca.pem"), &trusted_pem).unwrap();
+
+    // Case 1: SSL_CERT_FILE + HTTP_PROXY in a cold child process.
+    let mut cmd_file = std::process::Command::new(std::env::current_exe().unwrap());
+    river_pilot_harness::fixture::without_profile(&mut cmd_file);
+    cmd_file
+        .args([
+            "providers::tests::rustls_provider_http_client_child_probe",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env_remove("SSL_CERT_DIR")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env("SSL_CERT_FILE", &ca_file)
+        .env("HTTP_PROXY", &proxy_url)
+        .env("RP_TEST_TRUSTED_URL", &trusted_url)
+        .env("RP_TEST_UNTRUSTED_URL", &untrusted_url)
+        .env("RP_TEST_CHECK_PROXY", "1");
+    let out_file = tokio::task::spawn_blocking(move || cmd_file.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        out_file.status.success(),
+        "SSL_CERT_FILE + HTTP_PROXY child failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_file.stdout),
+        String::from_utf8_lossy(&out_file.stderr),
+    );
+    assert!(
+        proxy_seen
+            .lock()
+            .iter()
+            .any(|req| req.contains("proxy-target.example/probe")),
+        "expected HTTP_PROXY to receive proxied request: {:?}",
+        *proxy_seen.lock()
+    );
+
+    // Case 2: SSL_CERT_DIR in a cold child process.
+    let mut cmd_dir = std::process::Command::new(std::env::current_exe().unwrap());
+    river_pilot_harness::fixture::without_profile(&mut cmd_dir);
+    cmd_dir
+        .args([
+            "providers::tests::rustls_provider_http_client_child_probe",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env("SSL_CERT_DIR", &ca_dir)
+        .env("RP_TEST_TRUSTED_URL", &trusted_url)
+        .env("RP_TEST_UNTRUSTED_URL", &untrusted_url);
+    let out_dir = tokio::task::spawn_blocking(move || cmd_dir.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        out_dir.status.success(),
+        "SSL_CERT_DIR child failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_dir.stdout),
+        String::from_utf8_lossy(&out_dir.stderr),
+    );
+
+    // Case 3: Per-client TLS options built with `system_roots()` + extra root
+    // keep working alongside the shared preconfigured `http_client()`.
+    let mut custom_roots = rustls_provider::system_roots().unwrap_or_default();
+    custom_roots.push(reqwest::Certificate::from_pem(trusted_pem.as_bytes()).unwrap());
+    let custom_client = reqwest::Client::builder()
+        .tls_certs_only(custom_roots)
+        .build()
+        .unwrap();
+    let custom_body = custom_client
+        .get(&trusted_url)
+        .send()
+        .await
+        .expect("custom per-client TLS roots must trust extra CA")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(custom_body, "trusted-ok");
+    assert!(
+        custom_client.get(&untrusted_url).send().await.is_err(),
+        "custom per-client TLS roots must still reject untrusted CA"
+    );
+
+    trusted_task.abort();
+    untrusted_task.abort();
+    proxy_task.abort();
+}
+
+#[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
+#[tokio::test]
+#[ignore = "invoked by rustls_provider_http_client_honors_ssl_cert_file_ssl_cert_dir_and_proxy_and_rejects_untrusted"]
+async fn rustls_provider_http_client_child_probe() {
+    let Ok(trusted_url) = std::env::var("RP_TEST_TRUSTED_URL") else {
+        return;
+    };
+    rustls_provider::install_default();
+    let untrusted_url = std::env::var("RP_TEST_UNTRUSTED_URL").unwrap();
+
+    // Cold build + warm second build must both verify the extra CA and reject
+    // an untrusted CA.
+    for _ in 0..2 {
+        let client = rustls_provider::http_client()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let body = client
+            .get(&trusted_url)
+            .send()
+            .await
+            .expect("http_client() must trust extra CA from SSL_CERT_FILE / SSL_CERT_DIR")
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "trusted-ok");
+
+        let err = client
+            .get(&untrusted_url)
+            .send()
+            .await
+            .expect_err("http_client() must reject untrusted CA");
+        assert!(
+            err.is_connect() || err.is_request(),
+            "expected TLS connect/request error, got: {err:?}"
+        );
+    }
+
+    if std::env::var("RP_TEST_CHECK_PROXY").as_deref() == Ok("1") {
+        let client = rustls_provider::http_client()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let body = client
+            .get("http://proxy-target.example/probe")
+            .send()
+            .await
+            .expect("http_client() must honor HTTP_PROXY")
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "via-proxy");
+    }
 }
 
 /// Ordinary desktop model availability (`availability()`) and non-fresh model

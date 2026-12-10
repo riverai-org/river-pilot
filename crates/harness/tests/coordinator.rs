@@ -2416,14 +2416,24 @@ fn thinking(text: &str) -> Item {
     .unwrap()
 }
 
-async fn release_after_requests(client: &Scripted, host: &GatedHost, count: usize) {
+async fn wait_for_requests(client: &Scripted, count: usize) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while client.requests.lock().len() < count {
-            client.request_started.notified().await;
+        loop {
+            let notified = client.request_started.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if client.requests.lock().len() >= count {
+                break;
+            }
+            notified.await;
         }
     })
     .await
     .expect("the model call made while the gated call runs");
+}
+
+async fn release_after_requests(client: &Scripted, host: &GatedHost, count: usize) {
+    wait_for_requests(client, count).await;
     host.release.add_permits(1);
 }
 
@@ -3551,7 +3561,7 @@ impl Host for GatedHost {
     fn call<'a>(
         &'a self,
         name: &'a str,
-        _: Value,
+        arguments: Value,
         _: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Value>> {
         Box::pin(async move {
@@ -3566,7 +3576,13 @@ impl Host for GatedHost {
             if self.fail {
                 anyhow::bail!("validation failed");
             }
-            Ok(json!({"validation":"passed"}))
+            let payload = if let Some(repeat) = arguments["repeat"].as_u64() {
+                let ch = arguments["letter"].as_str().unwrap_or("x");
+                ch.repeat(repeat as usize)
+            } else {
+                arguments["payload"].as_str().unwrap_or("passed").to_owned()
+            };
+            Ok(json!({"validation": payload}))
         })
     }
 
@@ -6828,11 +6844,11 @@ async fn compaction_snapshots_never_carry_a_durable_copy_even_from_the_kept_tail
 #[tokio::test]
 async fn compaction_falls_back_to_local_trimming_when_the_model_call_fails() {
     let dir = tempfile::tempdir().unwrap();
+    // Use an in-memory host tool rather than spawning `bash`/`pwsh`, so loaded
+    // Windows CI runners never stall past `drain_until`'s timeout on shell startup.
+    let test_host = host();
     let client = Scripted::new(vec![
-        vec![
-            call("c1", "bash", json!({"command": "ls"})),
-            assistant("one"),
-        ],
+        vec![call("c1", "update_record", json!({})), assistant("one")],
         vec![assistant("two")],
         vec![assistant("three")],
     ]);
@@ -6845,9 +6861,20 @@ async fn compaction_falls_back_to_local_trimming_when_the_model_call_fails() {
     let mut cfg = settings(dir.path());
     cfg.window = 20_000;
     cfg.compaction_threshold = 0.8;
-    let handle = spawn(cfg, History::default(), client.clone(), host(), tx);
+    let handle = spawn(
+        cfg,
+        History::default(),
+        client.clone(),
+        test_host.clone(),
+        tx,
+    );
     say(&handle, &format!("first {}", "x".repeat(40_000))).await;
     drain_until(&mut events, idle).await;
+    assert_eq!(
+        test_host.calls.lock().len(),
+        1,
+        "turn 1 tool ran before compaction"
+    );
     say(&handle, "second").await;
     let second = drain_until(&mut events, idle).await;
     assert!(
@@ -7138,12 +7165,16 @@ fn calls_are_paired(items: &[Item]) -> bool {
 #[tokio::test]
 async fn compaction_while_a_tool_runs_keeps_calls_paired_and_lands_the_late_result() {
     let dir = tempfile::tempdir().unwrap();
+    // Gate the slow tool in memory with a semaphore rather than spawning a
+    // shell `sleep 1`: eliminates both Windows `pwsh` startup stalls and the
+    // race where the tool finishes before compaction starts.
+    let gated = Arc::new(GatedHost {
+        release: Semaphore::new(0),
+        fail: false,
+        own_timeout: None,
+    });
     let client = Scripted::new(vec![
-        vec![call(
-            "slow",
-            "bash",
-            json!({"command": "sleep 1; echo late"}),
-        )],
+        vec![call("slow", "validate", json!({"payload": "late"}))],
         vec![assistant("waiting")],
         vec![assistant("got it")],
     ]);
@@ -7157,9 +7188,20 @@ async fn compaction_while_a_tool_runs_keeps_calls_paired_and_lands_the_late_resu
     cfg.compaction_threshold = 0.8;
     cfg.compaction_keep_tokens = 0;
     cfg.compaction_keep_messages = 0;
-    let handle = spawn(cfg, History::default(), client.clone(), host(), tx);
+    cfg.grace = Duration::ZERO;
+    let handle = spawn(cfg, History::default(), client.clone(), gated.clone(), tx);
     say(&handle, &format!("first {}", "x".repeat(40_000))).await;
-    let mut second = drain_until(&mut events, idle).await;
+    let mut second = drain_until(&mut events, |e| assistant_said(e, "waiting")).await;
+    assert!(
+        second.iter().any(|e| matches!(e, Event::Compacted(_))),
+        "compaction must run while the gated tool is still in flight"
+    );
+    assert!(
+        outputs(&second).is_empty(),
+        "slow tool must still be running when compaction and placeholder turn complete"
+    );
+    gated.release.add_permits(1);
+    second.extend(drain_until(&mut events, idle).await);
     say(&handle, "second: run it").await;
     second.extend(drain_until(&mut events, idle).await);
     let requests = client.requests.lock();
@@ -7201,10 +7243,22 @@ async fn compaction_while_a_tool_runs_keeps_calls_paired_and_lands_the_late_resu
         "placeholder turn and wake turn happened"
     );
     assert!(
-        requests
-            .iter()
-            .map(|request| serde_json::to_string(&request.input).unwrap())
-            .any(|input| input.contains("late")),
+        requests.iter().any(|request| {
+            request.input.iter().any(|item| match item {
+                Item::FunctionCallOutput(output) => {
+                    output.call_id == "slow" && output.output.contains("late")
+                }
+                Item::Message(message) if message.role == Role::Developer => {
+                    message.content.iter().any(|part| match part {
+                        Content::InputText { text, .. } => {
+                            text.contains("Result of tool call slow") && text.contains("late")
+                        }
+                        _ => false,
+                    })
+                }
+                _ => false,
+            })
+        }),
         "the late result reached the model in some request"
     );
     assert!(
@@ -8156,15 +8210,23 @@ async fn streamed_context_limit_on_a_tool_wake_compacts_and_retries_only_once() 
 #[tokio::test]
 async fn results_that_arrive_during_a_request_survive_the_next_compaction() {
     let dir = tempfile::tempdir().unwrap();
-    let shell = |id: &str, letter: char| {
+    // Gate all three tools in memory and release them only after request #2 is
+    // in flight: eliminates Windows `pwsh` + MSYS2 `head|tr` startup stalls and
+    // removes the `grace` timing race where tools could finish before request #2.
+    let gated = Arc::new(GatedHost {
+        release: Semaphore::new(0),
+        fail: false,
+        own_timeout: None,
+    });
+    let check = |id: &str, letter: char| {
         call(
             id,
-            "bash",
-            json!({"command": format!("head -c 600 /dev/zero | tr '\\0' {letter}")}),
+            "validate",
+            json!({"letter": letter.to_string(), "repeat": 600}),
         )
     };
     let client = Scripted::new(vec![
-        vec![shell("a", 'a'), shell("b", 'b'), shell("c", 'c')],
+        vec![check("a", 'a'), check("b", 'b'), check("c", 'c')],
         vec![phased_assistant("still checking", Some("commentary"))],
         vec![assistant("all three read")],
     ]);
@@ -8177,10 +8239,12 @@ async fn results_that_arrive_during_a_request_survive_the_next_compaction() {
     let mut cfg = settings(dir.path());
     cfg.window = 8000;
     cfg.compaction_threshold = 0.8;
-    cfg.grace = Duration::from_millis(1);
+    cfg.grace = Duration::ZERO;
     let (tx, mut events) = mpsc::channel(256);
-    let handle = spawn(cfg, History::default(), client.clone(), host(), tx);
+    let handle = spawn(cfg, History::default(), client.clone(), gated.clone(), tx);
     say(&handle, "run the three checks").await;
+    wait_for_requests(&client, 2).await;
+    gated.release.add_permits(3);
     let finished = std::cell::Cell::new(0);
     drain_until(&mut events, |event| {
         finished.set(finished.get() + usize::from(matches!(event, Event::ToolResult { .. })));
@@ -8198,11 +8262,21 @@ async fn results_that_arrive_during_a_request_survive_the_next_compaction() {
             .any(|event| matches!(event, Event::Compacted(_)))
     );
     let requests = client.requests.lock();
-    let sent = serde_json::to_string(&requests[2].input).unwrap();
-    for letter in ['a', 'b', 'c'] {
+    let placeholder_req = serde_json::to_string(&requests[1].input).unwrap();
+    assert!(
+        placeholder_req.contains(river_pilot_harness::context::RUNNING_PLACEHOLDER),
+        "request #2 must start while all three tools are still running: {placeholder_req}"
+    );
+    for (id, letter) in [("a", 'a'), ("b", 'b'), ("c", 'c')] {
+        let expected = letter.to_string().repeat(600);
         assert!(
-            sent.contains(&letter.to_string().repeat(600)),
-            "output {letter} reached the model intact"
+            requests[2].input.iter().any(|item| matches!(
+                item,
+                Item::FunctionCallOutput(output)
+                    if output.call_id == id && output.output.contains(&expected)
+            )),
+            "output {letter} reached the model intact: {}",
+            serde_json::to_string(&requests[2].input).unwrap()
         );
     }
     assert!(

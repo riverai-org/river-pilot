@@ -64,6 +64,10 @@ object ThirdPartyNotices {
             loaded ?: withContext(Dispatchers.IO) { read(assets) }.also { loaded = it }
         }
 
+    internal fun reset() {
+        loaded = null
+    }
+
     private fun read(assets: AssetManager): State =
         try {
             State.Text(Notices.blocks(assets.open(ASSET).bufferedReader().use { it.readText() }))

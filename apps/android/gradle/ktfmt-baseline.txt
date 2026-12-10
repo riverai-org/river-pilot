@@ -18,7 +18,6 @@ app/src/main/kotlin/ai/river/pilot/ui/SettingsForm.kt
 app/src/main/kotlin/ai/river/pilot/ui/ThreadActions.kt
 app/src/main/kotlin/ai/river/pilot/ui/ThreadListScreen.kt
 app/src/main/kotlin/ai/river/pilot/ui/ThreadScreen.kt
-app/src/test/kotlin/ai/river/pilot/ui/RiverPilotJourneyTest.kt
 app/src/test/kotlin/ai/river/pilot/ui/RecordedReplyViewTest.kt
 app/src/test/kotlin/ai/river/pilot/ui/ThreadRowActionTest.kt
 kit/src/main/kotlin/ai/river/pilot/kit/DashboardPresentation.kt

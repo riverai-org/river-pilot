@@ -1,8 +1,11 @@
 import javax.inject.Inject
 import org.gradle.process.ExecOperations
+import org.gradle.testing.jacoco.plugins.JacocoTaskExtension
+import org.gradle.testing.jacoco.tasks.JacocoReport
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
+    jacoco
     alias(libs.plugins.kotlin.jvm)
     alias(libs.plugins.kotlin.serialization)
 }
@@ -87,6 +90,11 @@ abstract class KotlinBinding : DefaultTask() {
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val library: DirectoryProperty
 
+    /** The bindgen crate's sources and workspace manifests. */
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val sources: ConfigurableFileCollection
+
     @get:Internal
     abstract val workspace: DirectoryProperty
 
@@ -120,11 +128,17 @@ abstract class KotlinBinding : DefaultTask() {
 
 val rustWorkspace = rootProject.layout.projectDirectory.dir("../..")
 val rustTarget = layout.buildDirectory.dir("rust-host")
+val mobileFfiCrates = listOf("mobile-ffi", "net", "phone-client", "relay-protocol", "sync")
 
 val hostLibrary = tasks.register<HostLibrary>("hostLibrary") {
     sources.from(
         rustWorkspace.files("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"),
-        rustWorkspace.dir("crates").asFileTree.matching { include("**/*.rs", "**/Cargo.toml", "**/uniffi.toml") },
+        mobileFfiCrates.map { crate ->
+            rustWorkspace.dir("crates/$crate").asFileTree.matching {
+                include("**/*.rs", "**/Cargo.toml", "**/uniffi.toml")
+                exclude("**/tests/**")
+            }
+        },
     )
     workspace.set(rustWorkspace)
     cargoTarget.set(rustTarget)
@@ -133,6 +147,13 @@ val hostLibrary = tasks.register<HostLibrary>("hostLibrary") {
 
 val kotlinBinding = tasks.register<KotlinBinding>("kotlinBinding") {
     library.set(hostLibrary.flatMap { it.output })
+    sources.from(
+        rustWorkspace.files("Cargo.toml", "Cargo.lock", "rust-toolchain.toml"),
+        rustWorkspace.dir("crates/sync-bindgen").asFileTree.matching {
+            include("**/*.rs", "**/Cargo.toml")
+            exclude("**/tests/**")
+        },
+    )
     workspace.set(rustWorkspace)
     cargoTarget.set(rustTarget)
     output.set(layout.buildDirectory.dir("generated/uniffi"))
@@ -166,7 +187,13 @@ dependencies {
     testImplementation(libs.okhttp.tls)
 }
 
+val coverageEnabled = providers.gradleProperty("coverage").isPresent
+
 tasks.test {
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
+    extensions.configure<JacocoTaskExtension> {
+        isEnabled = coverageEnabled
+    }
     testLogging {
         events("failed")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
@@ -203,6 +230,21 @@ tasks.test {
             listOf("-DriverPilot.hostLibraryDir=$dir", "-Djna.library.path=$dir", "-Djava.library.path=$dir")
         }
     )
+}
+
+tasks.named<JacocoReport>("jacocoTestReport") {
+    dependsOn(tasks.test)
+    classDirectories.setFrom(
+        files(
+            classDirectories.files.map { dir ->
+                fileTree(dir) { exclude("uniffi/**") }
+            }
+        )
+    )
+    reports {
+        xml.required.set(true)
+        html.required.set(true)
+    }
 }
 
 tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileTestKotlin") {

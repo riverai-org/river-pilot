@@ -1072,9 +1072,23 @@ pub(crate) async fn list_models_within(
     fresh: bool,
     budget: std::time::Duration,
 ) -> Result<Value> {
+    list_models_until(
+        config,
+        catalog,
+        fresh,
+        crate::providers::Deadline::At(tokio::time::Instant::now() + budget),
+    )
+    .await
+}
+
+pub(crate) async fn list_models_until(
+    config: &Config,
+    catalog: &crate::providers::Catalog,
+    fresh: bool,
+    deadline: crate::providers::Deadline,
+) -> Result<Value> {
     use futures_util::FutureExt;
 
-    let deadline = tokio::time::Instant::now() + budget;
     let recoveries: std::collections::HashMap<
         String,
         futures_util::future::Shared<futures_util::future::BoxFuture<'_, ()>>,
@@ -1089,8 +1103,9 @@ pub(crate) async fn list_models_within(
             .filter_map(|name| {
                 let account = catalog.accounts.get(name)?;
                 (account.readiness() == crate::providers::Readiness::RequiresReauth).then(|| {
+                    let recovery_deadline = deadline.clone();
                     let fut = async move {
-                        let _ = tokio::time::timeout_at(deadline, account.try_recover(fresh)).await;
+                        let _ = recovery_deadline.run(account.try_recover(fresh)).await;
                     }
                     .boxed()
                     .shared();
@@ -1120,6 +1135,7 @@ pub(crate) async fn list_models_within(
             .account()
             .and_then(|name| recoveries.get(name))
             .cloned();
+        let listing_deadline = deadline.clone();
         async move {
             if let Some(recovery) = recovery {
                 recovery.await;
@@ -1132,7 +1148,9 @@ pub(crate) async fn list_models_within(
                     .map(|error| format!("{error:#}"));
                 return (provider, reason.map(Outcome::Unavailable));
             }
-            let listing = catalog.models_before(provider, fresh, deadline).await;
+            let listing = catalog
+                .models_until(provider, fresh, &listing_deadline)
+                .await;
             (provider, Some(Outcome::Listed(listing)))
         }
     }))

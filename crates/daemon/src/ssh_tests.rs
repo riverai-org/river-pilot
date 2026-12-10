@@ -1579,6 +1579,51 @@ async fn rsync_streams_drain_buffered_progress_when_wait_wins_select() -> Result
         "concurrent drain must flush unterminated final progress even when stderr stays open"
     );
 
+    // 4. rsync 3.5+ format (`B` suffix on byte counts, upstream #459): both
+    //    `exit 0` (`3,000,000B 100%`) and retryable `exit 12` (`1,500,000B 50%`)
+    //    must parse identically to rsync <= 3.4.
+    let reached = std::sync::atomic::AtomicU64::new(0);
+    let result = read_rsync_streams(
+        "box",
+        PendingOnceReader::new(
+            b"payload.bin\n\r         32,768B   1%       0B/s    0:00:00  \r      3,000,000B 100%    495MB/s    0:00:00 (xfr#1, to-chk=0/1)\n",
+        ),
+        PendingOnceReader::new(b""),
+        std::future::ready(Ok(exit_status(0))),
+        Duration::from_secs(5),
+        &|sent| {
+            reached.fetch_max(sent, std::sync::atomic::Ordering::SeqCst);
+        },
+        &|_| {},
+    )
+    .await?;
+    assert!(result.status.is_some_and(|s| s.success()));
+    assert_eq!(
+        reached.load(std::sync::atomic::Ordering::SeqCst),
+        3_000_000,
+        "rsync 3.5+ exit 0 progress line must reach 3,000,000"
+    );
+
+    let reached = std::sync::atomic::AtomicU64::new(0);
+    let result = read_rsync_streams(
+        "box",
+        PendingOnceReader::new(b"      1,500,000B  50%    495MB/s    0:00:00\n"),
+        PendingOnceReader::new(b"rsync error: error in rsync protocol data stream (code 12)\n"),
+        std::future::ready(Ok(exit_status(12))),
+        Duration::from_secs(5),
+        &|sent| {
+            reached.fetch_max(sent, std::sync::atomic::Ordering::SeqCst);
+        },
+        &|_| {},
+    )
+    .await?;
+    assert_eq!(result.status.and_then(|s| s.code()), Some(12));
+    assert_eq!(
+        reached.load(std::sync::atomic::Ordering::SeqCst),
+        1_500_000,
+        "rsync 3.5+ exit 12 progress line must preserve bytes moved before drop"
+    );
+
     Ok(())
 }
 
@@ -1610,6 +1655,15 @@ async fn rsync_once_drains_buffered_progress_after_fast_exit() -> Result<()> {
 # holds the unread progress line and the child has already exited.
 printf 'gate\n' >&2
 exec 9>'{root}/alive.fifo'
+if [ -f '{root}/v35_fail' ]; then
+  printf '      1,500,000B  50%%    495MB/s    0:00:00\n'
+  printf 'rsync error: error in rsync protocol data stream (code 12)\n' >&2
+  exit 12
+fi
+if [ -f '{root}/v35' ]; then
+  printf 'payload.bin\n\r         32,768B   1%%       0B/s    0:00:00  \r      3,000,000B 100%%    495MB/s    0:00:00 (xfr#1, to-chk=0/1)\n'
+  exit 0
+fi
 if [ -f '{root}/fail' ]; then
   printf '      1,500,000  50%%    2.79GB/s    0:00:00\n'
   printf 'rsync error: error in rsync protocol data stream (code 12)\n' >&2
@@ -1723,6 +1777,62 @@ exit 0
             reached.load(std::sync::atomic::Ordering::SeqCst),
             1_500_000,
             "exit 12 iter {iter} dropped buffered progress before drop"
+        );
+    }
+    fs_err::remove_file(root.join("fail"))?;
+
+    // rsync 3.5+ format (`B` suffix on byte counts): exit 0 and retryable exit 12.
+    fs_err::write(root.join("v35"), b"1")?;
+    for iter in 0..10 {
+        let reached = std::sync::atomic::AtomicU64::new(0);
+        let failure = rsync_once(
+            &target,
+            src,
+            dst,
+            Duration::from_secs(5),
+            &|sent| {
+                reached.fetch_max(sent, std::sync::atomic::Ordering::SeqCst);
+            },
+            &wait_for_exit,
+        )
+        .await?;
+        assert!(
+            failure.is_none(),
+            "v35 exit 0 iter {iter} unexpectedly failed"
+        );
+        assert_eq!(
+            reached.load(std::sync::atomic::Ordering::SeqCst),
+            3_000_000,
+            "v35 exit 0 iter {iter} dropped rsync 3.5+ progress"
+        );
+    }
+    fs_err::remove_file(root.join("v35"))?;
+
+    fs_err::write(root.join("v35_fail"), b"1")?;
+    for iter in 0..10 {
+        let reached = std::sync::atomic::AtomicU64::new(0);
+        let failure = rsync_once(
+            &target,
+            src,
+            dst,
+            Duration::from_secs(5),
+            &|sent| {
+                reached.fetch_max(sent, std::sync::atomic::Ordering::SeqCst);
+            },
+            &wait_for_exit,
+        )
+        .await?;
+        let failure = failure.expect("v35 exit 12 must return retryable RsyncFailure");
+        assert!(
+            failure.reason.contains("the connection broke")
+                && failure.reason.contains("protocol data stream"),
+            "v35 exit 12 iter {iter} lost stderr diagnostic: {}",
+            failure.reason
+        );
+        assert_eq!(
+            reached.load(std::sync::atomic::Ordering::SeqCst),
+            1_500_000,
+            "v35 exit 12 iter {iter} dropped rsync 3.5+ progress before drop"
         );
     }
     Ok(())

@@ -8437,33 +8437,164 @@ fn private_file_write_persists_and_replaces_boot_state_cleanly() -> Result<()> {
     Ok(())
 }
 
+/// Seeds `count` dense retired threads with the same `threads`, `workspaces`,
+/// `journal`, `log`, `items`, and `maintenance` rows that `count` sequential
+/// `store.create()` calls plus the dense-retired batch produce, committed in a
+/// single write transaction instead of `count` separate WAL commits.
+fn seed_dense_retired_threads(store: &mut Store, count: usize) -> Result<()> {
+    let mut workspace = Workspace {
+        cwd: "/tmp".into(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    };
+    workspace.observed_at = store.now()?;
+    let workspace_json = serde_json::to_string(&workspace)?;
+    let start_pos = store.next_position()?;
+    let now = store.now()?;
+    let mut template = store.new_thread(&Uuid::new_v4().to_string(), "Retired 0", &workspace)?;
+    template.last_used_at = now;
+    {
+        let tx = store.conn.write_transaction()?;
+        let mut ins_thread = tx.prepare_cached("INSERT INTO threads VALUES(?1,?2)")?;
+        let mut ins_workspace =
+            tx.prepare_cached("INSERT INTO workspaces(thread_id,body) VALUES(?1,?2)")?;
+        let mut ins_journal = tx.prepare_cached(
+            "INSERT INTO journal(thread_id,kind,text,data) VALUES(?1,'created',?2,?3)",
+        )?;
+        for i in 0..count {
+            let id = Uuid::new_v4().to_string();
+            let title = format!("Retired {i}");
+            template.id.clone_from(&id);
+            template.title.clone_from(&title);
+            template.position = start_pos + i as i64;
+            let body = serde_json::to_string(&template)?;
+            ins_thread.execute(params![&id, &body])?;
+            ins_workspace.execute(params![&id, &workspace_json])?;
+            ins_journal.execute(params![&id, &title, &workspace_json])?;
+        }
+        drop((ins_thread, ins_workspace, ins_journal));
+        tx.commit()?;
+    }
+    store.conn.execute_batch(
+        "UPDATE threads SET body=json_set(body,'$.placement','retired','$.position',rowid-1);
+         INSERT INTO items SELECT id,'item-'||id,json_object('id','item-'||id,'threadId',id,'kind','assistant','state','complete','text','x'),1 FROM threads;
+         DELETE FROM maintenance WHERE task='retired_spacing';",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn seed_dense_retired_threads_matches_create_loop() -> Result<()> {
+    let count = 8_usize;
+    let dir_loop = tempfile::tempdir()?;
+    let dir_batch = tempfile::tempdir()?;
+
+    let mut store_loop = Store::open(dir_loop.path())?;
+    for i in 0..count {
+        let id = Uuid::new_v4().to_string();
+        store_loop.create(
+            &id,
+            &format!("Retired {i}"),
+            Workspace {
+                cwd: "/tmp".into(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+    }
+    store_loop.conn.execute_batch(
+        "UPDATE threads SET body=json_set(body,'$.placement','retired','$.position',rowid-1);
+         INSERT INTO items SELECT id,'item-'||id,json_object('id','item-'||id,'threadId',id,'kind','assistant','state','complete','text','x'),1 FROM threads;
+         DELETE FROM maintenance WHERE task='retired_spacing';",
+    )?;
+
+    let mut store_batch = Store::open(dir_batch.path())?;
+    seed_dense_retired_threads(&mut store_batch, count)?;
+
+    #[derive(Debug, PartialEq)]
+    struct SeedSnapshot {
+        threads: Vec<(String, i64, String, i64)>,
+        workspaces: i64,
+        journal: Vec<(String, String)>,
+        items: i64,
+        log_shape: Vec<(String, i64, i64)>,
+        log_threads_latest: i64,
+        log_items_latest: i64,
+        maintenance: Vec<(String, i64)>,
+    }
+
+    let snapshot = |store: &Store| -> Result<SeedSnapshot> {
+        let threads: Vec<_> = store
+            .conn
+            .prepare(
+                "SELECT json_extract(body,'$.title'), json_extract(body,'$.position'), \
+                 json_extract(body,'$.placement'), json_extract(body,'$.rev') \
+                 FROM threads ORDER BY rowid",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let workspaces: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM workspaces", [], |r| r.get(0))?;
+        let journal: Vec<_> = store
+            .conn
+            .prepare("SELECT kind, text FROM journal ORDER BY rowid")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let items: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM items", [], |r| r.get(0))?;
+        let log_shape: Vec<_> = store
+            .conn
+            .prepare(
+                "SELECT tbl, owned, count(*) FROM log GROUP BY tbl, owned ORDER BY tbl, owned",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let log_threads_latest: i64 =
+            store
+                .conn
+                .query_row("SELECT count(*) FROM log_threads_latest", [], |r| r.get(0))?;
+        let log_items_latest: i64 =
+            store
+                .conn
+                .query_row("SELECT count(*) FROM log_items_latest", [], |r| r.get(0))?;
+        let maintenance: Vec<_> = store
+            .conn
+            .prepare("SELECT task, done FROM maintenance ORDER BY task")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(SeedSnapshot {
+            threads,
+            workspaces,
+            journal,
+            items,
+            log_shape,
+            log_threads_latest,
+            log_items_latest,
+            maintenance,
+        })
+    };
+
+    assert_eq!(snapshot(&store_loop)?, snapshot(&store_batch)?);
+    Ok(())
+}
+
 #[test]
 fn retired_spacing_pass_spaces_dense_positions_and_rereopening_writes_zero() -> Result<()> {
     let root = tempfile::tempdir()?;
     let count = 2850;
     let order_before: Vec<String> = {
         let mut store = Store::open(root.path())?;
-        for i in 0..count {
-            let id = Uuid::new_v4().to_string();
-            store.create(
-                &id,
-                &format!("Retired {i}"),
-                Workspace {
-                    cwd: "/tmp".into(),
-                    repository: None,
-                    branch: None,
-                    head: None,
-                    dirty: false,
-                    observed_at: String::new(),
-                    remote: None,
-                },
-            )?;
-        }
-        store.conn.execute_batch(
-            "UPDATE threads SET body=json_set(body,'$.placement','retired','$.position',rowid-1);
-             INSERT INTO items SELECT id,'item-'||id,json_object('id','item-'||id,'threadId',id,'kind','assistant','state','complete','text','x'),1 FROM threads;
-             DELETE FROM maintenance WHERE task='retired_spacing';",
-        )?;
+        seed_dense_retired_threads(&mut store, count)?;
         let dense: bool = store.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM threads t1 JOIN threads t2 ON \
              json_extract(t2.body,'$.position') = json_extract(t1.body,'$.position') + 1 \
@@ -8713,27 +8844,7 @@ fn retired_spacing_then_move_rewrites_one_row() -> Result<()> {
     let count = 2850_usize;
     {
         let mut store = Store::open(root.path())?;
-        for i in 0..count {
-            let id = Uuid::new_v4().to_string();
-            store.create(
-                &id,
-                &format!("Retired {i}"),
-                Workspace {
-                    cwd: "/tmp".into(),
-                    repository: None,
-                    branch: None,
-                    head: None,
-                    dirty: false,
-                    observed_at: String::new(),
-                    remote: None,
-                },
-            )?;
-        }
-        store.conn.execute_batch(
-            "UPDATE threads SET body=json_set(body,'$.placement','retired','$.position',rowid-1);
-             INSERT INTO items SELECT id,'item-'||id,json_object('id','item-'||id,'threadId',id,'kind','assistant','state','complete','text','x'),1 FROM threads;
-             DELETE FROM maintenance WHERE task='retired_spacing';",
-        )?;
+        seed_dense_retired_threads(&mut store, count)?;
     }
     let mut store = Store::open(root.path())?;
     let retired: Vec<_> = store

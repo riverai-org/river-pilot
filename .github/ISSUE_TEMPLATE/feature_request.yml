@@ -2,10 +2,6 @@ name: Feature request
 description: Suggest an improvement or new capability for River Pilot.
 labels: ["enhancement"]
 body:
-  - type: markdown
-    attributes:
-      value: |
-        For open-ended ideas or questions, feel free to start in [GitHub Discussions](https://github.com/riverai-org/river-pilot/discussions).
   - type: textarea
     id: problem
     attributes:

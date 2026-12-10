@@ -6,6 +6,7 @@ import {
   DocumentReaderLayout,
   OUTLINE_PREVIEW_EXIT_MS,
   OUTLINE_PREVIEW_HIDE_DELAY_MS,
+  outlineShown,
 } from '../src/DocumentOutline';
 import { useEscape, useEscapeBeneath } from '../src/hooks';
 import { WORKSPACE_FRAME_INTERACT } from '../src/pagePreview';
@@ -27,14 +28,10 @@ let roots: { root: Root; container: HTMLElement }[] = [];
 
 function Harness({
   markdownHtml = SAMPLE_HTML,
-  outlineOpen,
-  onToggleOutline,
   scrollerTabIndex = 0,
   trailingButton = false,
 }: {
   markdownHtml?: string;
-  outlineOpen?: boolean;
-  onToggleOutline?: (open: boolean) => void;
   scrollerTabIndex?: number;
   trailingButton?: boolean;
 }) {
@@ -43,12 +40,7 @@ function Harness({
     <div className="app" data-mirror="false">
       <div className="transcript-scroll" />
       <div className="clipped-pane" style={{ overflow: 'hidden' }}>
-        <DocumentReaderLayout
-          scroller={scroller}
-          contentKey={markdownHtml}
-          outlineOpen={outlineOpen}
-          onToggleOutline={onToggleOutline}
-        >
+        <DocumentReaderLayout scroller={scroller} contentKey={markdownHtml}>
           <div
             className="document-body"
             ref={scroller}
@@ -69,19 +61,21 @@ function Harness({
 function mountWide(
   props: {
     markdownHtml?: string;
-    outlineOpen?: boolean;
-    onToggleOutline?: (open: boolean) => void;
+    /** The outline preference the document opens with. */
+    outline?: 'shown' | 'hidden';
     scrollerTabIndex?: number;
     trailingButton?: boolean;
   } = {},
 ) {
+  const { outline, ...harness } = props;
+  if (outline) outlineShown.set(outline);
   const container = document.createElement('div');
   document.body.append(container);
   const root = createRoot(container);
   roots.push({ root, container });
 
   act(() => {
-    root.render(<Harness {...props} />);
+    root.render(<Harness {...harness} />);
   });
 
   const shell = container.querySelector<HTMLDivElement>('.document-reader-shell')!;
@@ -154,6 +148,7 @@ function mouseLeave(el: Element, relatedTarget: EventTarget | null = document.bo
 }
 
 beforeEach(() => {
+  localStorage.clear();
   vi.useFakeTimers();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   reducedMotion = false;
@@ -636,9 +631,38 @@ describe('DocumentReaderLayout collapsed outline hover preview', () => {
     expect(rectSpy).not.toHaveBeenCalled();
   });
 
-  it('closes immediately on controlled outlineOpen changes, window blur, and unmounts cleanly with pending timers', () => {
-    const onToggle = vi.fn();
-    const { container, root } = mountWide({ outlineOpen: false, onToggleOutline: onToggle });
+  it('keeps the outline hidden or shown across a remount, as switching threads does, and on reload', () => {
+    const first = mountWide();
+    expect(first.container.querySelector('.document-outline')).not.toBeNull();
+    collapseOutline(first.container);
+    expect(first.container.querySelector('.document-outline')).toBeNull();
+    expect(localStorage.getItem('river-pilot-document-outline')).toBe('hidden');
+    act(() => first.root.unmount());
+
+    const second = mountWide();
+    expect(second.container.querySelector('.document-outline')).toBeNull();
+    expect(second.container.querySelector('.document-outline-reopen')).not.toBeNull();
+    act(() => {
+      second.container.querySelector<HTMLButtonElement>('.document-outline-reopen')!.click();
+    });
+    expect(second.container.querySelector('.document-outline')).not.toBeNull();
+    expect(localStorage.getItem('river-pilot-document-outline')).toBe('shown');
+    act(() => second.root.unmount());
+
+    const third = mountWide();
+    expect(third.container.querySelector('.document-outline')).not.toBeNull();
+  });
+
+  it('hides the outline in every open document at once', () => {
+    const a = mountWide();
+    const b = mountWide();
+    collapseOutline(a.container);
+    expect(b.container.querySelector('.document-outline')).toBeNull();
+    expect(b.container.querySelector('.document-outline-reopen')).not.toBeNull();
+  });
+
+  it('closes immediately when the outline preference changes, on window blur, and unmounts cleanly with pending timers', () => {
+    const { container, root } = mountWide({ outline: 'hidden' });
     const reopen = container.querySelector<HTMLButtonElement>('.document-outline-reopen')!;
 
     // Window blur dismisses an open preview immediately.
@@ -649,18 +673,18 @@ describe('DocumentReaderLayout collapsed outline hover preview', () => {
     });
     expect(document.querySelector('.document-outline-popover')).toBeNull();
 
-    // Controlled `outlineOpen` flipping from false -> true immediately closes any active preview.
+    // The preference turning to shown, from another document, closes any active preview.
     mouseEnter(reopen);
     expect(document.querySelector('.document-outline-popover')).not.toBeNull();
     act(() => {
-      root.render(<Harness outlineOpen={true} onToggleOutline={onToggle} />);
+      outlineShown.set('shown');
     });
     expect(document.querySelector('.document-outline-popover')).toBeNull();
     expect(container.querySelector('.document-outline')).not.toBeNull();
 
     // Unmounting with pending hide/exit timers does not throw when timers fire later.
     act(() => {
-      root.render(<Harness outlineOpen={false} onToggleOutline={onToggle} />);
+      outlineShown.set('hidden');
     });
     const reopenAgain = container.querySelector<HTMLButtonElement>('.document-outline-reopen')!;
     mouseEnter(reopenAgain);

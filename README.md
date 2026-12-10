@@ -21,8 +21,7 @@
 <p align="center">
   <a href="docs/install.md">Install</a> ·
   <a href="docs/use-river-pilot-from-your-phone.md">Phones</a> ·
-  <a href="docs/README.md">Docs</a> ·
-  <a href="https://github.com/riverai-org/river-pilot/discussions">Discussions</a>
+  <a href="docs/README.md">Docs</a>
 </p>
 
 <p align="center">
@@ -195,9 +194,8 @@ machine.
 River Pilot is open source under Apache-2.0 — read it, build it
 ([Building River Pilot](docs/building.md)), and fork it freely. Report bugs and
 feature requests in
-[GitHub Issues](https://github.com/riverai-org/river-pilot/issues), ask questions in
-[GitHub Discussions](https://github.com/riverai-org/river-pilot/discussions), and
-report security issues privately as [SECURITY.md](SECURITY.md) describes.
+[GitHub Issues](https://github.com/riverai-org/river-pilot/issues) and report
+security issues privately as [SECURITY.md](SECURITY.md) describes.
 Because the codebase moves fast, we do not accept unsolicited pull requests;
 see [CONTRIBUTING.md](CONTRIBUTING.md) for our pull-request policy.
 

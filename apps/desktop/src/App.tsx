@@ -6246,6 +6246,44 @@ function WarpCounts({ waiting, working }: { waiting: number; working: number }) 
   );
 }
 
+/**
+ * The right of a warp's header: a collapsed warp's Needs you badge, then its
+ * counts, so the working count stays at the same place in every header.
+ */
+export function WarpSummary({
+  name,
+  activity,
+  needs,
+  expand,
+}: {
+  name: string;
+  activity?: { running: number; waiting: number };
+  /** Needs you in the warp's hidden rows; 0 shows no badge. */
+  needs: number;
+  expand(): void;
+}) {
+  const label = `${needs} ${needs === 1 ? 'needs' : 'need'} you in ${name} · Expand`;
+  return (
+    <span className="warp-summary">
+      {needs > 0 && (
+        <button
+          type="button"
+          className="thread-needs-human"
+          title={label}
+          aria-label={label}
+          onDoubleClick={(event) => event.stopPropagation()}
+          onClick={expand}
+        >
+          {needs}
+        </button>
+      )}
+      {activity && (activity.running > 0 || activity.waiting > 0) && (
+        <WarpCounts waiting={activity.waiting} working={activity.running} />
+      )}
+    </span>
+  );
+}
+
 function branchNeeds(
   branches: readonly ThreadBranch[],
   counts: ReadonlyMap<string, number>,
@@ -6359,25 +6397,12 @@ function WarpHeader({
           }}
         />
       )}
-      <span className="warp-summary">
-        {activity && (activity.running > 0 || activity.waiting > 0) && (
-          <WarpCounts waiting={activity.waiting} working={activity.running} />
-        )}
-        {!expanded && needs > 0 && (
-          <button
-            type="button"
-            className="thread-needs-human"
-            title={`${needs} ${needs === 1 ? 'needs' : 'need'} you in ${warp.name} · Expand`}
-            aria-label={`${needs} ${needs === 1 ? 'needs' : 'need'} you in ${warp.name} · Expand`}
-            onDoubleClick={(event) => event.stopPropagation()}
-            onClick={() => {
-              toggle?.();
-            }}
-          >
-            {needs}
-          </button>
-        )}
-      </span>
+      <WarpSummary
+        name={warp.name}
+        activity={activity}
+        needs={expanded ? 0 : needs}
+        expand={() => toggle?.()}
+      />
       <button
         className="warp-add"
         aria-label={`New thread in ${warp.name}`}

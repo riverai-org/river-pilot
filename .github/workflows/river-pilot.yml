@@ -157,9 +157,12 @@ jobs:
       - name: Restore the Cargo cache, saved on main
         if: (matrix.part == 'rust' || matrix.part == 'clippy' || matrix.part == 'no-signin')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
         with:
           prefix-key: river-pilot-linux
           shared-key: linux
+          env-vars: RUST_CACHE_ROOT_MANIFESTS
           save-if: false
 
       - name: Rust formatting and manifests
@@ -381,10 +384,12 @@ jobs:
       # under the same key (shared-key).
       - name: Restore the Cargo cache, saved on main
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
         with:
           prefix-key: river-pilot-macos-check
           shared-key: macos-check
-          env-vars: ZIG
+          env-vars: ZIG RUST_CACHE_ROOT_MANIFESTS
           save-if: false
 
       - uses: ./.github/actions/zig-tools
@@ -421,9 +426,12 @@ jobs:
       - name: Look up the Cargo cache
         id: lookup
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
         with:
           prefix-key: river-pilot-linux
           shared-key: linux
+          env-vars: RUST_CACHE_ROOT_MANIFESTS
           lookup-only: true
           save-if: false
 
@@ -449,9 +457,12 @@ jobs:
       - name: Restore the Cargo cache, and save it
         if: steps.lookup.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
         with:
           prefix-key: river-pilot-linux
           shared-key: linux
+          env-vars: RUST_CACHE_ROOT_MANIFESTS
           save-if: ${{ env.CACHE_SAVE == 'true' }}
 
       # What the Rust tests part builds: cargo-sort, the workspace's tests,
@@ -495,20 +506,24 @@ jobs:
       - name: Look up the Cargo cache
         id: lookup
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
         with:
           prefix-key: river-pilot-macos-check
           shared-key: macos-check
-          env-vars: ZIG
+          env-vars: ZIG RUST_CACHE_ROOT_MANIFESTS
           lookup-only: true
           save-if: false
 
       - name: Restore the Cargo cache, and save it
         if: steps.lookup.outputs.cache-hit != 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
         with:
           prefix-key: river-pilot-macos-check
           shared-key: macos-check
-          env-vars: ZIG
+          env-vars: ZIG RUST_CACHE_ROOT_MANIFESTS
           save-if: ${{ env.CACHE_SAVE == 'true' }}
 
       - uses: ./.github/actions/zig-tools
@@ -630,8 +645,11 @@ jobs:
 
       - name: Restore the Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
         with:
           prefix-key: river-pilot-desktop-linux-release-${{ matrix.arch }}
+          env-vars: RUST_CACHE_ROOT_MANIFESTS
           save-if: ${{ env.CACHE_SAVE == 'true' }}
 
       - uses: ./.github/actions/cargo-about
@@ -727,9 +745,12 @@ jobs:
 
       - name: Restore the Cargo cache, saved on main
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
         with:
           prefix-key: river-pilot-windows-x86_64
           shared-key: windows-x86_64
+          env-vars: RUST_CACHE_ROOT_MANIFESTS
           save-if: false
 
       - name: Install desktop frontend dependencies and build
@@ -851,9 +872,12 @@ jobs:
 
       - name: Restore the Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
         with:
           prefix-key: river-pilot-windows-x86_64
           shared-key: windows-x86_64
+          env-vars: RUST_CACHE_ROOT_MANIFESTS
           save-if: ${{ env.CACHE_SAVE == 'true' }}
 
       - name: Build desktop frontend
@@ -951,7 +975,7 @@ jobs:
     runs-on: macos-26
     # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung job
     # ends instead of holding a runner for hours.
-    timeout-minutes: 120
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
@@ -996,9 +1020,24 @@ jobs:
       # (CACHE_SAVE).
       - name: Restore the Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUST_CACHE_ROOT_MANIFESTS: ${{ hashFiles('Cargo.toml') }}
         with:
           prefix-key: river-pilot-macos-release
+          env-vars: RUST_CACHE_ROOT_MANIFESTS
           save-if: ${{ env.CACHE_SAVE == 'true' }}
+
+      - name: Build Rust tests
+        # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung
+        # step ends instead of holding a runner for hours.
+        timeout-minutes: 90
+        env:
+          RIVER_PILOT_PROVIDER_SIGNIN: openai
+          RIVER_PILOT_HOME: ${{ runner.temp }}/inherited-profile
+          # fish from Homebrew, the rest macOS's own: a test fails rather
+          # than skip them.
+          RIVER_PILOT_TEST_LOGIN_SHELLS: fish,tcsh,csh,zsh,ksh
+        run: cargo test --locked --workspace --all-features --no-run
 
       - name: Rust tests
         # Kept under the no-artificial-limits rule (confirmed by the maintainer, 2026-11-24): a hung

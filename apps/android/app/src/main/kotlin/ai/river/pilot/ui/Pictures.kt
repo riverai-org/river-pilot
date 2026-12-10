@@ -85,6 +85,10 @@ internal fun trimPictureCache(level: Int) {
     }
 }
 
+internal fun clearPictureCache() {
+    pictures.evictAll()
+}
+
 private fun decode(bytes: ByteArray): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)

@@ -51,6 +51,26 @@ opt-level = 3
 [profile.dev.package.image]
 opt-level = 3
 
+# Every fresh Linux test process loads the system CA store via
+# `rustls-native-certs` (~338 PEM certificates across `/etc/ssl/certs`).
+# Unoptimized PEM base64 decoding in `rustls-pki-types` takes ~21 ms unloaded
+# (and ~75–380 ms under CI CPU load); optimized takes ~2.5 ms. Release builds
+# are optimized anyway.
+[profile.dev.package.rustls-pki-types]
+opt-level = 3
+
+# Dev/test builds only (release builds are already optimized): `libsqlite3-sys`
+# compiles bundled `sqlite3.c` via `cc::Build` using Cargo's `OPT_LEVEL`, and
+# `river-pilot-core`'s SQLite/JSON-heavy test suite parses and writes tens of
+# thousands of JSON rows across 2,200+ tests. Optimizing `libsqlite3-sys` and
+# `serde_json` cuts test execution time without changing any app persistence or
+# release codegen.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.serde_json]
+opt-level = 3
+
 # Release builds of the phones' library (iOS and Android) only: whole-program
 # LTO and one codegen unit make it about 29% smaller (17.55 to 12.47 MB on
 # arm64), at about two and a half minutes of linking per target. The daemon's

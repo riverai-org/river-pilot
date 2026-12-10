@@ -1256,10 +1256,19 @@ pub fn is_rsync_error(line: &str) -> bool {
 }
 
 /// The bytes done in an rsync `--progress` line: `1,234,567  45% 1.2MB/s
-/// 0:00:12` from rsync 3, the same without commas from openrsync.
+/// 0:00:12` from rsync 3.0–3.4, `1,234,567B  45% 1.2MB/s 0:00:12` from
+/// rsync 3.5+ (upstream #459), and the same without commas from openrsync.
 pub fn parse_progress(line: &str) -> Option<u64> {
     let mut fields = line.split_whitespace();
-    let bytes = fields.next()?.replace(',', "").parse().ok()?;
+    let raw = fields.next()?;
+    let digits = raw.strip_suffix('B').unwrap_or(raw);
+    if !digits.bytes().all(|b| b.is_ascii_digit() || b == b',')
+        || !digits.starts_with(|c: char| c.is_ascii_digit())
+        || !digits.ends_with(|c: char| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let bytes = digits.replace(',', "").parse().ok()?;
     fields.next()?.strip_suffix('%')?.parse::<u32>().ok()?;
     Some(bytes)
 }

@@ -24,6 +24,7 @@ import ai.river.pilot.kit.PendingRemovals
 import ai.river.pilot.kit.PinnedRoute
 import ai.river.pilot.kit.QuestionDrafts
 import ai.river.pilot.kit.RelayRequest
+import ai.river.pilot.kit.RelayTiming
 import ai.river.pilot.kit.RelayTransport
 import ai.river.pilot.kit.RiverPilotAddress
 import ai.river.pilot.kit.SocketCheck
@@ -95,6 +96,8 @@ class AppModel(
     private val parseLink: (String) -> PairingLink = PairingLink::parse,
     /** How long after backgrounding before idle connections and Iroh endpoints pause. */
     private val backgroundPauseDelayMillis: Long = BACKGROUND_PAUSE_MILLIS,
+    /** Reconnect and keepalive timing for direct relay connections; tests pass fast values. */
+    private val timing: RelayTiming = RelayTiming(),
     /** Test hook invoked whenever an endpoint's transport key is scheduled for deletion. */
     private val onForgetTransportKey: ((String) -> Unit)? = null,
 ) {
@@ -186,7 +189,12 @@ class AppModel(
             scope,
             unpair = { removing ->
                 try {
-                    unpairOnce(removing, { address -> route(address, quiet = true) }, Dispatchers.Default.limitedParallelism(1))
+                    unpairOnce(
+                        removing,
+                        routes ?: { address -> route(address, quiet = true) },
+                        Dispatchers.Default.limitedParallelism(1),
+                        timing,
+                    )
                 } finally {
                     // Between tries its endpoint stops; its transport key stays.
                     removing.iroh?.let { address ->
@@ -214,6 +222,7 @@ class AppModel(
                 irohIdle = { endpoint ->
                     if (!endpointInUseByPairing(endpoint)) iroh.release(endpoint)
                 },
+                timing = timing,
                 onSlotEvent = { slotToken, hostId, event, _, snapshot ->
                     scope.launch { handleSlotEvent(slotToken, hostId, event, snapshot) }
                 },
@@ -747,19 +756,22 @@ class AppModel(
         Settings.Global.getString(application.contentResolver, Settings.Global.DEVICE_NAME)?.takeIf { it.isNotBlank() }
             ?: listOf(Build.MANUFACTURER.replaceFirstChar { it.uppercase() }, Build.MODEL).joinToString(" ")
 
+    private var lifecycleObserver: DefaultLifecycleObserver? = null
+
     fun start() {
         if (started) return
         started = true
         store.start()
         // The app's launch: one try at each River Pilot still being told it was forgotten.
         removals.attempt()
-        ProcessLifecycleOwner.get().lifecycle.addObserver(
+        val observer =
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) = foregrounded()
 
                 override fun onStop(owner: LifecycleOwner) = backgrounded()
-            },
-        )
+            }
+        lifecycleObserver = observer
+        ProcessLifecycleOwner.get().lifecycle.addObserver(observer)
         network.start { change ->
             scope.launch {
                 val allSuspended =
@@ -887,6 +899,11 @@ class AppModel(
     internal suspend fun close() {
         pauseJob?.cancel()
         pauseJob = null
+        lifecycleObserver?.let {
+            ProcessLifecycleOwner.get().lifecycle.removeObserver(it)
+            lifecycleObserver = null
+        }
+        network.stop()
         multiRelay?.close()
         scope.cancel()
     }
@@ -908,7 +925,8 @@ class AppModel(
 
 class RiverPilotApplication : Application() {
     private val lazyModel = lazy { AppModel(this).also { it.start() } }
-    val model: AppModel get() = lazyModel.value
+    internal var modelOverride: AppModel? = null
+    val model: AppModel get() = modelOverride ?: lazyModel.value
 
     /** Why the native library did not load at start, if it did not: Iroh is then unavailable. */
     var nativeProblem: String? = null

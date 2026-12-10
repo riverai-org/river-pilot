@@ -5479,6 +5479,11 @@ body.sorting .warp-header {
 .warp-activity {
   white-space: nowrap;
 }
+/* The working count stays rightmost: a collapsed warp's Needs you badge goes before it. */
+.warp-summary .thread-needs-human {
+  order: 0;
+  margin-right: 0;
+}
 .warp-add {
   display: grid;
   place-items: center;

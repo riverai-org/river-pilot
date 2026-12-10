@@ -671,6 +671,36 @@ const LISTING_TTL: Duration = Duration::from_secs(900);
 /// (`session::Request::peer_timeout`).
 pub(crate) const LISTING_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Budget bound for model recovery and listing. In production this is a
+/// monotonic deadline (`At`); tests may also drive expiration explicitly
+/// (`Signal`) so concurrent listing tests never race real I/O against a short
+/// wall-clock timer.
+#[derive(Clone)]
+pub(crate) enum Deadline {
+    At(tokio::time::Instant),
+    #[cfg(test)]
+    Signal(futures_util::future::Shared<futures_util::future::BoxFuture<'static, ()>>),
+}
+
+impl Deadline {
+    pub(crate) async fn run<F: std::future::Future>(
+        &self,
+        fut: F,
+    ) -> std::result::Result<F::Output, ()> {
+        match self {
+            Self::At(at) => tokio::time::timeout_at(*at, fut).await.map_err(|_| ()),
+            #[cfg(test)]
+            Self::Signal(sig) => {
+                tokio::select! {
+                    biased;
+                    out = fut => Ok(out),
+                    () = sig.clone() => Err(()),
+                }
+            }
+        }
+    }
+}
+
 impl Catalog {
     pub fn new(accounts: Accounts) -> Self {
         Self {
@@ -795,9 +825,19 @@ impl Catalog {
         fresh: bool,
         deadline: tokio::time::Instant,
     ) -> Result<Vec<ModelEntry>> {
+        self.models_until(provider, fresh, &Deadline::At(deadline))
+            .await
+    }
+
+    pub(crate) async fn models_until(
+        &self,
+        provider: &Provider,
+        fresh: bool,
+        deadline: &Deadline,
+    ) -> Result<Vec<ModelEntry>> {
         self.accounts.require_ready(provider)?;
         let listing = if provider.models.listed() {
-            self.listing_before(provider, fresh, deadline).await?
+            self.listing_until(provider, fresh, deadline).await?
         } else {
             Vec::new()
         };
@@ -817,11 +857,11 @@ impl Catalog {
         Some(offered(provider, slot.cached.as_ref()?.models.clone()))
     }
 
-    async fn listing_before(
+    async fn listing_until(
         &self,
         provider: &Provider,
         fresh: bool,
-        deadline: tokio::time::Instant,
+        deadline: &Deadline,
     ) -> Result<Vec<ModelEntry>> {
         let key = listing_key(provider);
         let slot = self.listings.lock().entry(key).or_default().clone();
@@ -833,9 +873,7 @@ impl Catalog {
         // budget, so a call ends within it however long it waited.
         let timed_out =
             || anyhow::anyhow!("Timed out listing {}'s models", provider.display_name());
-        let mut slot = tokio::time::timeout_at(deadline, slot.lock())
-            .await
-            .map_err(|_| timed_out())?;
+        let mut slot = deadline.run(slot.lock()).await.map_err(|()| timed_out())?;
         // A listing made since this call asked serves it, fresh or not:
         // providers sharing a listing share one refresh.
         if let Some(entry) = slot.cached.as_ref()
@@ -851,19 +889,18 @@ impl Catalog {
                 (anyhow::anyhow!("{}", failed.error), failed.timed_out)
             }
             _ => {
-                let (error, timed_out) =
-                    match tokio::time::timeout_at(deadline, self.fetch(provider)).await {
-                        Ok(Ok(models)) => {
-                            slot.cached = Some(CachedModels {
-                                loaded: Instant::now(),
-                                models: models.clone(),
-                            });
-                            slot.failed = None;
-                            return Ok(models);
-                        }
-                        Ok(Err(error)) => (error, false),
-                        Err(_) => (timed_out(), true),
-                    };
+                let (error, timed_out) = match deadline.run(self.fetch(provider)).await {
+                    Ok(Ok(models)) => {
+                        slot.cached = Some(CachedModels {
+                            loaded: Instant::now(),
+                            models: models.clone(),
+                        });
+                        slot.failed = None;
+                        return Ok(models);
+                    }
+                    Ok(Err(error)) => (error, false),
+                    Err(()) => (timed_out(), true),
+                };
                 slot.failed = Some(Failed {
                     at: Instant::now(),
                     error: format!("{error:#}"),

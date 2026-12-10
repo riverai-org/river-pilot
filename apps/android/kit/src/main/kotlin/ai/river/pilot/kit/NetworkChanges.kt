@@ -24,6 +24,9 @@ sealed interface NetworkChange {
 fun interface NetworkMonitor {
     /** Reports each change of the default network to `changed`, on any thread, from now on. */
     fun start(changed: (NetworkChange) -> Unit)
+
+    /** Stops reporting changes and releases any platform registration. */
+    fun stop() {}
 }
 
 /**

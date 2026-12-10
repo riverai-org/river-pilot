@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug! For usage questions, please use [GitHub Discussions](https://github.com/riverai-org/river-pilot/discussions). For security vulnerabilities, please follow [SECURITY.md](https://github.com/riverai-org/river-pilot/blob/main/SECURITY.md).
+        Thanks for reporting a bug! For security vulnerabilities, please follow [SECURITY.md](https://github.com/riverai-org/river-pilot/blob/main/SECURITY.md).
   - type: dropdown
     id: component
     attributes:

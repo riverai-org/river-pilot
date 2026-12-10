@@ -12,12 +12,10 @@ If you want to propose a change or offer a small, targeted fix, open a
 [GitHub Issue](https://github.com/riverai-org/river-pilot/issues) first to discuss it.
 Once we agree on the approach, we may invite a scoped pull request.
 
-## Bugs, ideas, and questions
+## Reporting issues
 
 - **Bugs and feature requests:** open an issue in
   [GitHub Issues](https://github.com/riverai-org/river-pilot/issues).
-- **Usage questions and ideas:** start a thread in
-  [GitHub Discussions](https://github.com/riverai-org/river-pilot/discussions).
 - **Security vulnerabilities:** report them privately as described in
   [SECURITY.md](SECURITY.md). Do not open a public issue.
 
