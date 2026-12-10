@@ -179,6 +179,7 @@ fn history_entry(name: &str) -> bool {
         file.rsplit_once('.').map_or(file, |(stem, _)| stem)
     }
     DATABASE.contains(&name)
+        || name == crate::store::BOOT_STATE_FILE
         || TREES.contains(&name)
         || FILES.contains(&name)
         || (name.starts_with("worktree-") && name.ends_with(".json"))
@@ -187,7 +188,9 @@ fn history_entry(name: &str) -> bool {
         || name.starts_with("restoring-")
         || name == ".mac-copy"
         || temporary_stem(name).is_some_and(|written| {
-            written.starts_with("worktree-") || FILES.iter().any(|file| stem(file) == written)
+            written.starts_with("worktree-")
+                || written == crate::store::BOOT_STATE_FILE
+                || FILES.iter().any(|file| stem(file) == written)
         })
 }
 
@@ -204,6 +207,7 @@ fn temporary_stem(name: &str) -> Option<&str> {
 /// and the window's own files, stay.
 fn legacy_history_entry(name: &str) -> bool {
     DATABASE.contains(&name)
+        || name == crate::store::BOOT_STATE_FILE
         || matches!(
             name,
             "archive" | "attachments" | "captures" | "daily" | "exports"

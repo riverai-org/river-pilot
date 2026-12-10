@@ -72,16 +72,21 @@ objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSEvent",
+    "NSResponder",
+    "NSView",
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
+    "NSAttributedString",
     "NSBundle",
     "NSDictionary",
+    "NSGeometry",
     "NSNotification",
     "NSObject",
     "NSString",
     "NSURL",
     "NSUUID",
+    "NSUserDefaults",
     "NSUserNotification",
 ] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [

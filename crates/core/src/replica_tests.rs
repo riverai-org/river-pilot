@@ -1352,3 +1352,91 @@ fn snapshot_with_flags_overwrites_stale_digest() -> Result<()> {
     );
     Ok(())
 }
+
+/// A fetch that begins while another ends its swap keeps its staging: the
+/// ending swap fails instead of reporting it ended, so its caller does not
+/// mark the replica complete and wipe the newer fetch's pages.
+#[test]
+fn a_swap_ending_under_a_newer_fetch_fails_and_leaves_its_staging() -> Result<()> {
+    let (_root, mut store) = store()?;
+    store.replica_put_thread(&peer_thread(&store, T1))?;
+    let cursor = ("gen".to_owned(), 0);
+    let staged: Vec<Value> = (1..=3)
+        .map(|n| item(&format!("i{n}"), n, "complete"))
+        .collect();
+    store.replica_stage((T1, "old"), &staged, Some(&cursor), (3, true))?;
+    let answer = json!({
+        "threadId": T1, "items": [], "gone": [], "changeGeneration": "gen", "goneThrough": 0, "upTo": 3,
+    });
+    let mut swap = store
+        .replica_swap_begin((T1, "old"), &answer)?
+        .expect("the thread is held");
+    let past = std::time::Instant::now();
+    while fetches(&store)? > 0 {
+        assert!(!store.replica_swap_chunk(&mut swap, past)?);
+    }
+    store.replica_stage((T1, "new"), &staged[..1], Some(&cursor), (1, false))?;
+
+    assert!(store.replica_swap_chunk(&mut swap, past).is_err());
+    assert!(store.replica_fetch(T1)?.is_some(), "the newer fetch stays");
+    assert_eq!(
+        rows(
+            &store.conn,
+            "SELECT json_quote(id) FROM replica_pages WHERE thread_id=?1",
+            [T1]
+        )?,
+        [json!("i1")]
+    );
+    Ok(())
+}
+
+fn fetches(store: &Store) -> Result<i64> {
+    Ok(store.conn.query_row(
+        "SELECT count(*) FROM replica_fetch WHERE thread_id=?1",
+        [T1],
+        |row| row.get(0),
+    )?)
+}
+
+/// A swap claims its fetch's staging: a fetch of the same thread that
+/// resumes meanwhile finds none to continue and cannot stage into it, and
+/// one that begins anew replaces it, so the swap stops. The replica is not
+/// complete from the swap's first chunk on, even when it was before.
+#[test]
+fn a_swap_under_way_owns_its_staging_and_leaves_the_replica_incomplete() -> Result<()> {
+    let (_root, mut store) = store()?;
+    store.replica_put_thread(&peer_thread(&store, T1))?;
+    store.replica_mark_complete(T1)?;
+    let cursor = ("gen".to_owned(), 0);
+    let staged: Vec<Value> = (1..=600)
+        .map(|n| item(&format!("i{n:04}"), n, "complete"))
+        .collect();
+    store.replica_stage((T1, "old"), &staged, Some(&cursor), (600, true))?;
+    let answer = json!({
+        "threadId": T1, "items": [], "gone": [], "changeGeneration": "gen", "goneThrough": 0, "upTo": 600,
+    });
+    let mut swap = store
+        .replica_swap_begin((T1, "old"), &answer)?
+        .expect("the thread is held");
+    assert!(!store.replica_complete(T1)?);
+    assert!(!store.replica_swap_chunk(&mut swap, std::time::Instant::now())?);
+
+    assert!(store.replica_fetch(T1)?.is_none(), "nothing to resume");
+    assert!(
+        store
+            .replica_stage((T1, "old"), &staged[..1], None, (600, true))
+            .is_err()
+    );
+    store.replica_stage((T1, "new"), &staged[..1], Some(&cursor), (1, false))?;
+    assert!(
+        store
+            .replica_swap_chunk(&mut swap, std::time::Instant::now())
+            .is_err()
+    );
+    assert!(!store.replica_complete(T1)?);
+    assert_eq!(
+        store.replica_fetch(T1)?.map(|(token, ..)| token),
+        Some("new".to_owned())
+    );
+    Ok(())
+}

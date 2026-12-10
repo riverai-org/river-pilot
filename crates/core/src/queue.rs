@@ -1116,6 +1116,11 @@ impl Store {
     pub fn resume_blocked(&self, thread: &crate::model::Thread) -> Result<()> {
         let id = &thread.id;
         let gateway = thread.status == Status::Failed && thread.failed_on.is_some();
+        let quota = thread.status == Status::Failed
+            && thread
+                .persistent
+                .as_ref()
+                .is_some_and(|persistent| persistent.retry_after.is_some());
         let armed_tick = thread.sleep.as_ref().is_some_and(|sleep| sleep.tick);
         if thread.placement == Placement::Retired {
             bail!("Thread {id} is retired; restore it (set_placement active) before resuming it");
@@ -1129,7 +1134,7 @@ impl Store {
         if thread.delegation == Some(crate::model::Delegation::Finished) {
             bail!("Thread {id} finished its delegation; there is no interrupted work to resume");
         }
-        if thread.sleep.is_some() && !(gateway && armed_tick) {
+        if thread.sleep.is_some() && !((gateway || quota) && armed_tick) {
             bail!("Thread {id} is sleeping until its reminder; wake it instead of resuming it");
         }
         Ok(())
@@ -1252,43 +1257,70 @@ impl Store {
         }) {
             return Ok((existing, Vec::new()));
         }
+        let thread = self.thread(id)?;
+        let gateway = thread.status == Status::Failed && thread.failed_on.is_some();
+        let quota = thread.status == Status::Failed
+            && thread
+                .persistent
+                .as_ref()
+                .is_some_and(|persistent| persistent.retry_after.is_some());
+        let known_interrupted_at = if thread.status == Status::Failed && thread.failed_on.is_none()
+        {
+            thread
+                .persistent
+                .as_ref()
+                .and_then(|p| p.last_failure.as_ref())
+                .map(|failure| failure.at.clone())
+                .or_else(|| self.interrupted_at(id).ok())
+        } else {
+            self.interrupted_at(id).ok()
+        };
         // ... under another id too: a resume for this interruption that is
         // already being sent is acknowledged, whatever the caller's id.
-        if let Ok(interrupted_at) = self.interrupted_at(id)
+        if let Some(interrupted_at) = known_interrupted_at.as_deref()
             && let Some(sending) = self.queued(Some(id))?.into_iter().find(|queued| {
                 queued.state == QueueState::Sending
-                    && queued.interrupted_at.as_deref() == Some(interrupted_at.as_str())
+                    && queued.interrupted_at.as_deref() == Some(interrupted_at)
             })
         {
             return Ok((sending, Vec::new()));
         }
-        let thread = self.thread(id)?;
-        let gateway = thread.status == Status::Failed && thread.failed_on.is_some();
         self.resume_blocked(&thread)?;
-        if !(thread.status == Status::Disconnected || gateway) {
+        // Eligible: a resume already waiting for this interruption (including a
+        // deferred quota resume queued during a drain whose `retry_after` was
+        // cleared on the first press), under this id or another's, is that
+        // resume.
+        if let Some(existing) = self.queued_or_delivered(id, &request)? {
+            return Ok((existing, Vec::new()));
+        }
+        if let Some(interrupted_at) = known_interrupted_at.as_deref()
+            && let Some(pending) = self
+                .queued(Some(id))?
+                .into_iter()
+                .find(|queued| queued.interrupted_at.as_deref() == Some(interrupted_at))
+        {
+            return Ok((pending, Vec::new()));
+        }
+        if !(thread.status == Status::Disconnected || gateway || quota) {
             bail!(
                 "Thread {id} was not interrupted (it is {:?}); there is nothing to resume",
                 thread.status
             );
-        }
-        // Eligible: a resume already waiting for this interruption, under
-        // this id or another's, is that resume.
-        if let Some(existing) = self.queued_or_delivered(id, &request)? {
-            return Ok((existing, Vec::new()));
-        }
-        if let Ok(interrupted_at) = self.interrupted_at(id)
-            && let Some(pending) = self
-                .queued(Some(id))?
-                .into_iter()
-                .find(|queued| queued.interrupted_at.as_deref() == Some(interrupted_at.as_str()))
-        {
-            return Ok((pending, Vec::new()));
         }
         let caller = self.resume_caller(&thread)?;
         let now = self.now()?;
         let (interrupted_at, prompt) = match &thread.failed_on {
             Some(crate::model::FailedOn::Gateway { since, .. }) => {
                 (since.clone(), crate::gateway::resume_prompt(since, &now)?)
+            }
+            None if quota => {
+                let since = thread
+                    .persistent
+                    .as_ref()
+                    .and_then(|p| p.last_failure.as_ref())
+                    .map_or_else(|| now.clone(), |failure| failure.at.clone());
+                let prompt = resume_prompt(&since, &now)?;
+                (since, prompt)
             }
             None => {
                 let interrupted_at = self.interrupted_at(id)?;
@@ -1301,6 +1333,15 @@ impl Store {
             .is_empty();
         let (mut message, alerts) =
             self.enqueue_request(id, prompt, Vec::new(), Vec::new(), caller, Some(request))?;
+        if quota {
+            let mut updated = self.thread(id)?;
+            if let Some(persistent) = &mut updated.persistent {
+                persistent.retry_after = None;
+                persistent.failures = 0;
+                persistent.quiet_ticks = 0;
+            }
+            self.save_thread(&updated)?;
+        }
         message.message = Some(crate::message::Message::Notice {
             notice: crate::message::Notice::Interrupted {
                 since: interrupted_at.clone(),

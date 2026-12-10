@@ -172,15 +172,6 @@ impl Store {
         .into_iter()
         .collect();
 
-        let resolved_needs: Vec<_> = self
-            .listed_resolutions(None)?
-            .into_iter()
-            .filter(|need| {
-                need["threadId"]
-                    .as_str()
-                    .is_some_and(|tid| scoped_ids.contains(tid))
-            })
-            .collect();
         let needs_human: Vec<_> = self
             .listed_needs(None)?
             .into_iter()
@@ -254,6 +245,8 @@ impl Store {
                     "reminder": sleep.reminder,
                     "resumes": thread.persistent.is_some() || self.sleep_resumes(&thread.id)?,
                 });
+            } else if let Some(sleep) = thread.sleep.as_ref().filter(|_| thread.armed_tick()) {
+                entry["nextTickAt"] = json!(sleep.until);
             }
             if let Some(reminder) = &thread.reminder {
                 entry["reminder"] = json!({"until": reminder.until, "text": reminder.text});
@@ -295,6 +288,14 @@ impl Store {
             }
             listed.push(entry);
         }
+        // Scope `resolvedNeeds` to the active threads that survived every filter
+        // (excluding retired threads and applying `filter.needs_human`), bounded
+        // to the newest `RESOLVED_NEEDS_LIMIT` (50) in lean shape.
+        let listed_ids: HashSet<&str> = listed
+            .iter()
+            .filter_map(|thread| thread["id"].as_str())
+            .collect();
+        let resolved_needs = self.listed_resolutions_for_threads(&listed_ids)?;
 
         let mut warp_counts: HashMap<&str, [u64; 4]> = HashMap::new();
         let mut live_ids: HashSet<&str> = HashSet::with_capacity(threads.len());
@@ -327,7 +328,7 @@ impl Store {
         let unwarped: Vec<Value> = listed
             .iter()
             .filter(|thread| thread["warp"].is_null() && thread["parent"].is_null())
-            .cloned()
+            .map(unwarped_pointer)
             .collect();
         let alerts: HashMap<String, i64> = self
             .alert_counts()?
@@ -547,17 +548,20 @@ pub(crate) fn merge_remote_state(
         });
     }
 
+    let final_thread_ids: HashSet<&str> = threads.iter().filter_map(|t| t["id"].as_str()).collect();
     let mut resolved_needs: Vec<Value> = local["resolvedNeeds"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|need| {
             let tid = need["threadId"].as_str().unwrap_or_default();
-            all_thread_hosts
-                .get(tid)
-                .is_none_or(|h| !answered.contains(h))
+            final_thread_ids.contains(tid)
+                && all_thread_hosts
+                    .get(tid)
+                    .is_none_or(|h| !answered.contains(h))
         })
         .cloned()
+        .map(crate::needs_human::lean_resolved_need)
         .collect();
     let mut alerts = local["alerts"].as_object().cloned().unwrap_or_default();
     alerts.retain(|tid, _| {
@@ -572,10 +576,11 @@ pub(crate) fn merge_remote_state(
                 let tid = need["threadId"].as_str().unwrap_or_default();
                 let foreign = all_thread_hosts.get(tid).is_some_and(|known| known != host);
                 if !foreign
+                    && final_thread_ids.contains(tid)
                     && (valid_ids.is_some_and(|ids| ids.contains(tid))
                         || all_thread_hosts.get(tid).map(String::as_str) == Some(host.as_str()))
                 {
-                    resolved_needs.push(need.clone());
+                    resolved_needs.push(crate::needs_human::lean_resolved_need(need.clone()));
                 }
             }
         }
@@ -587,6 +592,7 @@ pub(crate) fn merge_remote_state(
             }
         }
     }
+    let resolved_needs = finalize_resolved_needs(resolved_needs);
 
     // Merge remote-only warps (not yet replicated locally), then recompute
     // counts across all merged threads.
@@ -639,7 +645,7 @@ pub(crate) fn merge_remote_state(
     let unwarped: Vec<Value> = threads
         .iter()
         .filter(|t| t["warp"].is_null() && t["parent"].is_null())
-        .cloned()
+        .map(unwarped_pointer)
         .collect();
 
     if !answers.is_empty() {
@@ -710,6 +716,46 @@ fn counts(store: &Store, sql: &str) -> Result<HashMap<String, i64>> {
     Ok(query
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Normalize, deduplicate, sort newest-first, and bound `resolvedNeeds` to
+/// `RESOLVED_NEEDS_LIMIT`.
+pub(crate) fn finalize_resolved_needs(entries: Vec<Value>) -> Vec<Value> {
+    let mut resolved: Vec<Value> = entries
+        .into_iter()
+        .map(crate::needs_human::lean_resolved_need)
+        .collect();
+    let mut seen = HashSet::new();
+    resolved.retain(|entry| {
+        seen.insert((
+            entry["id"].as_str().unwrap_or_default().to_owned(),
+            entry["resolvedAt"].as_str().unwrap_or_default().to_owned(),
+        ))
+    });
+    resolved.sort_by(|a, b| {
+        b["resolvedAt"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(a["resolvedAt"].as_str().unwrap_or_default())
+            .then_with(|| {
+                b["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .cmp(a["id"].as_str().unwrap_or_default())
+            })
+    });
+    resolved.truncate(crate::needs_human::RESOLVED_NEEDS_LIMIT);
+    resolved
+}
+
+/// Compact pointer for `state.unwarped`: the full thread object already lives
+/// in `state.threads`.
+fn unwarped_pointer(thread: &Value) -> Value {
+    json!({
+        "id": thread["id"],
+        "title": thread["title"],
+        "status": thread["status"],
+    })
 }
 
 fn excerpt(text: &str) -> String {

@@ -208,6 +208,7 @@ export function CopyValue({
   return (
     <span className="copy-value" ref={anchor}>
       <button
+        type="button"
         className="property"
         title={`Copy ${label}: ${value}`}
         aria-label={`Copy ${label}`}
@@ -220,7 +221,7 @@ export function CopyValue({
         {children ?? value}
       </button>
       {menu && (
-        <button className="copy-menu" role="menuitem" onClick={copy}>
+        <button type="button" className="copy-menu" role="menuitem" onClick={copy}>
           Copy {label}
         </button>
       )}

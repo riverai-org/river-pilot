@@ -7,7 +7,7 @@ import {
   isRedundantWebDestination,
 } from '../src/linkClassifier';
 import { markdownUrl, parseMarkdownTree } from '../src/markdownTree';
-import { openLink } from '../src/openLink';
+import { openLink, openWebUrl, safeWebUrl } from '../src/openLink';
 import {
   bareFileCandidate,
   inlineFileReference,
@@ -493,5 +493,54 @@ describe('rankHostsForPath (bidirectional VM ↔ Mac)', () => {
       fallbacks: ['vm-alpha', null],
       parallel: false,
     });
+  });
+});
+
+describe('safeWebUrl and openWebUrl', () => {
+  beforeEach(() => {
+    vi.mocked(openUrl).mockClear();
+  });
+
+  it('allows http and https URLs with a host and rejects unsafe schemes, credentials, and control chars', async () => {
+    expect(safeWebUrl('https://github.com/acme/project/pull/42')).toBe(
+      'https://github.com/acme/project/pull/42',
+    );
+    expect(safeWebUrl('http://localhost:8080/status')).toBe('http://localhost:8080/status');
+    expect(safeWebUrl('http://localhost:8080/status', { httpsOnly: true })).toBeUndefined();
+    expect(safeWebUrl('https://github.com/acme/project/pull/42', { httpsOnly: true })).toBe(
+      'https://github.com/acme/project/pull/42',
+    );
+    for (const bad of [
+      '',
+      undefined,
+      null,
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'data:text/html,<script>alert(1)</script>',
+      'mailto:ada@example.com',
+      'https://user:secretpass@github.com/org/repo/pull/1',
+      'https://github.com/org/repo\n',
+      'https://github.com/org/repo pull/1',
+      'https://github.com/org/\u0000repo',
+      'https://',
+    ]) {
+      expect(safeWebUrl(bad)).toBeUndefined();
+      if (typeof bad === 'string') {
+        await expect(openWebUrl(bad)).rejects.toThrow('Unsupported external URL');
+      }
+    }
+    await expect(
+      openWebUrl('https://user:secretpass@github.com/org/repo/pull/1'),
+    ).rejects.not.toThrow('secretpass');
+    await expect(
+      openLink('https://user:secretpass@github.com/org/repo/pull/1', {}),
+    ).rejects.toThrow('Unsupported or malformed link (credentials are not allowed)');
+    await expect(
+      openLink('https://user:secretpass@github.com/org/repo/pull/1', {}),
+    ).rejects.not.toThrow('secretpass');
+    expect(openUrl).not.toHaveBeenCalled();
+
+    await openWebUrl('https://github.com/acme/project/pull/42');
+    expect(openUrl).toHaveBeenCalledExactlyOnceWith('https://github.com/acme/project/pull/42');
   });
 });

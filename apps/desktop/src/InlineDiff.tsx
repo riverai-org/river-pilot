@@ -1,4 +1,5 @@
-import { type ReactNode, useMemo, useState } from 'react';
+import { type ReactNode, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { registerDiffCopy } from './ContentContextMenu';
 
 export interface DiffLine {
   kind: 'same' | 'add' | 'del' | 'gap';
@@ -89,6 +90,20 @@ function align(a: string[], b: string[]): DiffLine[] {
 
 const SIGN = { add: '+', del: '−', same: '', gap: '⋯' };
 
+function formatInlineDiff(diff: readonly DiffLine[]): string {
+  return diff
+    .map((line) =>
+      line.kind === 'add'
+        ? `+${line.text}`
+        : line.kind === 'del'
+          ? `-${line.text}`
+          : line.kind === 'gap'
+            ? '...'
+            : ` ${line.text}`,
+    )
+    .join('\n');
+}
+
 /**
  * The change from `before` to `after` as a unified diff. A diff longer than
  * `limit` lines shows its first `limit` and a button for the rest.
@@ -106,13 +121,18 @@ export function InlineDiff({
   limit?: number;
 }) {
   const [all, setAll] = useState(false);
+  const diffRef = useRef<HTMLDivElement>(null);
   const diff = useMemo(() => diffLines(before, after), [before, after]);
+  useLayoutEffect(() => {
+    if (!diffRef.current || diff.length === 0) return;
+    return registerDiffCopy(diffRef.current, () => formatInlineDiff(diff));
+  }, [diff]);
   const added = diff.filter((line) => line.kind === 'add').length;
   const removed = diff.filter((line) => line.kind === 'del').length;
   const hidden = diff.length - limit;
   const shown = all || hidden <= 0 ? diff : diff.slice(0, limit);
   return (
-    <div className="inline-diff">
+    <div className="inline-diff" ref={diffRef}>
       <div className="diff-header">
         {label}
         {added > 0 && <span className="diff-added">+{added}</span>}

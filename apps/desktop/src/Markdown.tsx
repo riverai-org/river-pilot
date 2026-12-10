@@ -19,6 +19,12 @@ import { errorText, report } from './report';
 import type { Thread } from './types';
 import { copyText } from './clipboard';
 import { ActionMenu, below, type MenuPlace } from './ActionMenu';
+import {
+  ContentContextMenu,
+  copyCodeClicked,
+  registerCodeBlockCopy,
+  type ContentContextMenuHandle,
+} from './ContentContextMenu';
 import { isContextMenuOnSpanningLinkSelection } from './contextMenuGuard';
 import { copyShownText, CopyIcon, saveShown } from './contentActions';
 import { csvTable, markdownTable, tableCells, tsvTable } from './tableExport';
@@ -1217,6 +1223,8 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
   const [expanded, setExpanded] = useState(false);
   const [menu, setMenu] = useState<MenuPlace>();
   const copyButton = useRef<HTMLButtonElement>(null);
+  const lightboxContent = useRef<HTMLDivElement>(null);
+  const lightboxMenu = useRef<ContentContextMenuHandle>(null);
   const cut = useContext(CutText);
   const cells = () => tableCells(region.current!.querySelector('table')!);
   useEffect(() => {
@@ -1333,9 +1341,29 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
           anchor={region}
           close={() => setExpanded(false)}
         >
-          <div className="table-lightbox-content markdown" onCopy={copyRichSelection}>
+          <div
+            className="table-lightbox-content markdown"
+            ref={lightboxContent}
+            onCopy={copyRichSelection}
+            onContextMenu={(event) => lightboxMenu.current?.handleContextMenu(event)}
+          >
             <table style={{ fontSize: (12 * fontSize) / 14 }}>{children}</table>
           </div>
+          <ContentContextMenu
+            ref={lightboxMenu}
+            scroller={lightboxContent}
+            extraActions={() => [
+              {
+                label: 'Copy as Markdown',
+                run: () => copyShownText(markdownTable(cells()), lightboxContent.current),
+              },
+              {
+                label: 'Copy for spreadsheet (TSV)',
+                run: () => copyShownText(tsvTable(cells()), lightboxContent.current),
+              },
+            ]}
+            label="Table text actions"
+          />
         </Lightbox>
       )}
     </div>
@@ -1345,12 +1373,20 @@ function MarkdownTable({ children }: { children?: ReactNode }) {
 function CodeBlock({ children, node }: ComponentProps<'pre'> & ExtraProps) {
   const diagram = fencedSource(node, 'mermaid');
   const math = fencedSource(node, 'math');
+  const block = useRef<HTMLDivElement>(null);
   const content = useRef<HTMLPreElement>(null);
   const reset = useRef<ReturnType<typeof setTimeout>>(undefined);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
   const cut = useContext(CutText);
   useEffect(() => () => clearTimeout(reset.current), []);
+  useLayoutEffect(() => {
+    if (cut || !block.current) return;
+    return registerCodeBlockCopy(
+      block.current,
+      () => diagram ?? math ?? content.current?.querySelector('code')?.textContent ?? '',
+    );
+  }, [cut, diagram, math]);
 
   async function copy() {
     try {
@@ -1366,7 +1402,7 @@ function CodeBlock({ children, node }: ComponentProps<'pre'> & ExtraProps) {
   }
 
   return (
-    <div className="markdown-code-block">
+    <div className="markdown-code-block" ref={block}>
       {diagram !== undefined ? (
         <MermaidDiagram text={diagram} />
       ) : math !== undefined ? (
@@ -1381,7 +1417,7 @@ function CodeBlock({ children, node }: ComponentProps<'pre'> & ExtraProps) {
           aria-label={copied ? 'Code copied' : 'Copy code'}
           title={copied ? 'Copied' : 'Copy code'}
           onClick={() => {
-            void copy();
+            copyCodeClicked(() => void copy());
           }}
         >
           <svg

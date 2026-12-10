@@ -1991,3 +1991,50 @@ it('decides a proposed memory on its card: its words from the store, Confirm and
   action.mockReset();
   action.mockResolvedValue({});
 });
+
+it('keeps action cards without URLs keyboard-focusable and opens their declaring thread', async () => {
+  await render([
+    {
+      ...need('decision'),
+      id: 'action-no-url',
+      declaredKind: 'action',
+      title: 'Rotate token locally',
+      url: '',
+      body: undefined,
+    },
+  ]);
+  const header = container.querySelector<HTMLAnchorElement>('a.need-header')!;
+  expect(header.getAttribute('href')).toBe('thread:owner');
+  expect(header.getAttribute('rel')).toBeNull();
+  expect(header.tabIndex).toBe(0);
+  header.focus();
+  expect(document.activeElement).toBe(header);
+  await act(async () => header.click());
+  expect(openThread).toHaveBeenCalledExactlyOnceWith('owner', 'decision-item');
+  expect(openUrl).not.toHaveBeenCalled();
+});
+
+it('redacts embedded credentials in needTarget errors and tooltips', async () => {
+  await render([
+    {
+      ...need('decision'),
+      id: 'cred-need',
+      declaredKind: 'action',
+      title: 'Suspicious link',
+      url: 'https://user:secretpass@example.com/path',
+      body: 'Details',
+    },
+  ]);
+  const openAnchor = container.querySelector<HTMLAnchorElement>('a.need-open')!;
+  expect(openAnchor.getAttribute('href')).toBe('#');
+  expect(openAnchor.getAttribute('title')).toBeNull();
+  await act(async () => openAnchor.click());
+  expect(openUrl).not.toHaveBeenCalled();
+  expect(fail).toHaveBeenCalledWith(
+    expect.objectContaining({
+      message: expect.stringContaining('Unsupported pull request link'),
+    }),
+  );
+  const error = fail.mock.calls.at(-1)?.[0] as Error;
+  expect(error.message).not.toContain('secretpass');
+});

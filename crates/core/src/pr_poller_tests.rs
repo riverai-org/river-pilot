@@ -310,6 +310,20 @@ fn a_low_quota_waits_for_the_reset_and_a_reset_resumes() {
     let plenty = quota(4000, Duration::from_secs(1800));
     assert_eq!(next_delay(base, Some(plenty), now), base);
 
+    let under_half = quota(2000, Duration::from_secs(1800));
+    assert_eq!(
+        next_delay(base, Some(under_half), now),
+        base * 2,
+        "under half the hourly quota doubles the poll interval"
+    );
+
+    let under_third = quota(1200, Duration::from_secs(1800));
+    assert_eq!(
+        next_delay(base, Some(under_third), now),
+        base * 4,
+        "under a third of the hourly quota quadruples the poll interval"
+    );
+
     let low = quota(600, Duration::from_secs(1800));
     let delay = next_delay(base, Some(low), now);
     assert!(
@@ -683,7 +697,7 @@ async fn a_watch_whose_first_refresh_times_out_reports_stale_state_and_no_events
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reader_after_the_last_one_leaves_reads_again() {
+async fn a_reader_after_the_last_one_leaves_reuses_a_fresh_cache_and_zero_staleness_reads_again() {
     let fake = Fake::new(
         vec![open(None), merged()],
         quota(5000, Duration::from_secs(3600)),
@@ -694,14 +708,215 @@ async fn a_reader_after_the_last_one_leaves_reads_again() {
         .await
         .unwrap();
     assert_eq!(first.snapshot.state, "OPEN");
-    let second = pollers
+    assert_eq!(fake.reads(), 1);
+    stopped(&pollers).await;
+
+    let cached = pollers
+        .current("/tmp", URL, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(cached.snapshot.state, "OPEN");
+    assert_eq!(
+        fake.reads(),
+        1,
+        "a repeat one-shot reader within max_age reuses the cached snapshot without polling"
+    );
+
+    let second = pollers.current("/tmp", URL, Duration::ZERO).await.unwrap();
+    assert_eq!(
+        second.snapshot.state, "MERGED",
+        "asking for zero staleness still forces a fresh poll"
+    );
+    assert_eq!(fake.reads(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_poll_failure_invalidates_the_retained_cache_for_nonzero_max_age() {
+    let fake = Fake::new(
+        vec![open(None), rate_limited(), merged()],
+        quota(5000, Duration::from_secs(3600)),
+    );
+    let pollers = fake.pollers();
+    let watch = pollers.subscribe("/tmp", URL);
+    pollers
+        .current("/tmp", URL, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(fake.reads(), 1);
+
+    // Force a failing poll while subscribed.
+    assert!(pollers.current("/tmp", URL, Duration::ZERO).await.is_err());
+    assert_eq!(fake.reads(), 2);
+
+    // While still subscribed, a read with nonzero max_age must not return the
+    // pre-failure cached success as fresh.
+    assert!(
+        pollers
+            .current("/tmp", URL, Duration::from_secs(5))
+            .await
+            .is_err(),
+        "a newer failure must not be hidden by the retained success cache while subscribed"
+    );
+
+    // After the subscription drops, a read with nonzero max_age still must not
+    // serve the pre-failure cached success; it polls GitHub for fresh state.
+    drop(watch);
+    stopped(&pollers).await;
+    let recovered = pollers
         .current("/tmp", URL, Duration::from_secs(5))
         .await
         .unwrap();
     assert_eq!(
-        second.snapshot.state, "MERGED",
-        "with no subscriber left, the next reader polls rather than reusing the old state"
+        recovered.snapshot.state, "MERGED",
+        "after a failure and subscription drop, nonzero max_age must re-poll instead of serving pre-failure cache"
     );
+    assert_eq!(fake.reads(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retained_cache_and_failure_invalidation_are_shared_across_equivalent_pr_urls() {
+    let mixed = "https://github.com/Acme/Repo/pull/7";
+    let lower = "https://github.com/acme/repo/pull/7";
+    let fake = Fake::new(
+        vec![open(None), rate_limited(), merged()],
+        quota(5000, Duration::from_secs(3600)),
+    );
+    let pollers = fake.pollers();
+
+    // Cache hit across differently cased URLs preserves the caller's URL spelling.
+    let first = pollers
+        .current("/tmp", mixed, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(first.snapshot.url, mixed);
+    stopped(&pollers).await;
+
+    let cached_lower = pollers
+        .current("/tmp", lower, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(cached_lower.snapshot.url, lower);
+    assert_eq!(fake.reads(), 1, "equivalent PR URL shares the fresh cache");
+
+    // A later failure under the lowercased URL invalidates the cached success
+    // for the mixed-case attachment URL as well, even after subscription drop.
+    assert!(
+        pollers
+            .current("/tmp", lower, Duration::ZERO)
+            .await
+            .is_err()
+    );
+    stopped(&pollers).await;
+    assert_eq!(fake.reads(), 2);
+
+    let after = pollers
+        .current("/tmp", mixed, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(after.snapshot.url, mixed);
+    assert_eq!(
+        after.snapshot.state, "MERGED",
+        "failure on lowercased URL must invalidate the mixed-case cache entry"
+    );
+    assert_eq!(fake.reads(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_success_finishing_after_a_newer_equivalent_url_failure_does_not_clear_the_failure()
+ {
+    let mixed = "https://github.com/Acme/Repo/pull/7";
+    let lower = "https://github.com/acme/repo/pull/7";
+    let fake = Fake::new(
+        vec![open(None), rate_limited(), merged()],
+        quota(5000, Duration::from_secs(3600)),
+    );
+    // Delay the first (older) read so the second (newer) failing read settles
+    // first, then let the older success complete.
+    fake.finish_delays
+        .lock()
+        .extend([Duration::from_millis(300), Duration::ZERO, Duration::ZERO]);
+    let pollers = Arc::new(fake.pollers());
+
+    let older = {
+        let pollers = pollers.clone();
+        tokio::spawn(async move { pollers.current("/tmp", mixed, Duration::from_secs(5)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        pollers
+            .current("/tmp", lower, Duration::from_secs(5))
+            .await
+            .is_err(),
+        "the newer poll on the lowercased URL fails while the older mixed-case read is in flight"
+    );
+    assert_eq!(older.await.unwrap().unwrap().snapshot.state, "OPEN");
+    stopped(&pollers).await;
+    assert_eq!(fake.reads(), 2);
+
+    let after = pollers
+        .current("/tmp", mixed, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(
+        after.snapshot.state, "MERGED",
+        "the older success must not overwrite the newer failure in the retained cache"
+    );
+    assert_eq!(fake.reads(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publish_populates_the_cache_without_an_active_subscriber() {
+    let fake = Fake::new(vec![open(None)], quota(5000, Duration::from_secs(3600)));
+    let pollers = fake.pollers();
+    let mut merged_pr = crate::pr_tests::snapshot();
+    merged_pr.url = URL.to_owned();
+    merged_pr.state = "MERGED".into();
+    pollers.publish(URL, merged_pr, Instant::now());
+    let current = pollers
+        .current("/tmp", URL, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(current.snapshot.state, "MERGED");
+    assert_eq!(fake.reads(), 0, "published state answers from cache");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_batch_reads_the_quota_once() {
+    let quota_calls = Arc::new(AtomicUsize::new(0));
+    let counted = quota_calls.clone();
+    let low = quota(0, Duration::from_secs(3600));
+    let source = Source {
+        fetch: Box::new(|_, urls| {
+            Box::pin(async move {
+                urls.into_iter()
+                    .map(|_| Read::Refused("GraphQL: API rate limit exceeded".into()))
+                    .collect()
+            })
+        }),
+        finish: Box::new(|_, _, _| {
+            Box::pin(async { unreachable!("refused batch never finishes") })
+        }),
+        quota: Box::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(low) })
+        }),
+    };
+    let pollers = Pollers::new(source, timing());
+    let urls: Vec<String> = (1..=6)
+        .map(|n| format!("https://github.com/river-pilot/repo/pull/{n}"))
+        .collect();
+    let reads = urls
+        .iter()
+        .map(|url| pollers.current("/tmp", url, Duration::from_secs(5)));
+    for result in futures_util::future::join_all(reads).await {
+        assert!(result.is_err());
+    }
+    assert_eq!(
+        quota_calls.load(Ordering::SeqCst),
+        1,
+        "a refused batch of 6 PRs queries the GraphQL quota once, not once per PR"
+    );
+    assert!(pollers.quota_paused());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -893,9 +1108,18 @@ async fn no_poll_starts_during_a_low_quota_pause_even_for_a_new_subscription() {
     );
     assert!(format!("{error:#}").contains("paused"), "{error:#}");
     drop(a);
+    let cached = pollers.current("/tmp", URL, Duration::ZERO).await.unwrap();
     assert!(
-        pollers.current("/tmp", URL, Duration::ZERO).await.is_err(),
-        "a one-shot read with no retained subscription gets the pause error"
+        cached
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("paused")),
+        "a cached PR still answers with a pause note after its subscription drops: {:?}",
+        cached.note
+    );
+    assert!(
+        cached.fresh().is_err(),
+        "a paused cached snapshot is not fresh"
     );
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(fake.reads(), 1, "no poll starts before the reset");

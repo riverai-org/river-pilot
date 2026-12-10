@@ -6,7 +6,10 @@ import type { Status } from '../src/types';
 // A sleeping row's label formats its wake time with a new Intl.DateTimeFormat,
 // tens of microseconds each, which the walks below over every state would pay
 // a hundred thousand times. No shape reads the label.
-vi.mock('../src/threadSleep', () => ({ sleepLabel: () => 'Sleeping' }));
+vi.mock('../src/threadSleep', () => ({
+  sleepLabel: () => 'Sleeping',
+  formatWakeTime: () => 'Jan 1, 12:00 AM',
+}));
 
 type Props = Parameters<typeof threadIndicatorState>[0];
 

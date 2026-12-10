@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import type { PrContext } from './githubRepositories';
 
 export const OPEN_READER_DOCUMENT = 'river-pilot-open-reader-document';
 
@@ -16,6 +17,7 @@ export interface ReaderDocument {
   host: string | null;
   repoUrl?: string;
   repositories?: readonly string[];
+  prs?: PrContext;
   listed?: readonly string[];
 }
 

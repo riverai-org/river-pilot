@@ -966,6 +966,159 @@ struct RsyncFailure {
     auth_or_host_key: bool,
 }
 
+struct RsyncStreamResult {
+    status: Option<std::process::ExitStatus>,
+    tail: Vec<String>,
+    saw_auth_or_host_key: bool,
+}
+
+fn consume_rsync_progress(
+    chunk: &[u8],
+    line: &mut Vec<u8>,
+    last: &mut Option<u64>,
+    progress: &(dyn Fn(u64) + Send + Sync),
+) -> bool {
+    let mut advanced = false;
+    for &byte in chunk {
+        if byte != b'\r' && byte != b'\n' {
+            line.push(byte);
+            continue;
+        }
+        if let Some(sent) = parse_progress(&String::from_utf8_lossy(line))
+            && *last != Some(sent)
+        {
+            *last = Some(sent);
+            progress(sent);
+            advanced = true;
+        }
+        line.clear();
+    }
+    advanced
+}
+
+fn flush_rsync_progress(
+    line: &mut Vec<u8>,
+    last: &mut Option<u64>,
+    progress: &(dyn Fn(u64) + Send + Sync),
+) {
+    if !line.is_empty()
+        && let Some(sent) = parse_progress(&String::from_utf8_lossy(line))
+        && *last != Some(sent)
+    {
+        *last = Some(sent);
+        progress(sent);
+    }
+    line.clear();
+}
+
+/// Reads rsync's `stdout` progress and `stderr` diagnostics alongside `wait`
+/// until either `wait` resolves or rsync stays silent for `hang` after an
+/// rsync error diagnostic. Once `wait` resolves, drains any remaining buffered
+/// `stdout` and `stderr` concurrently up to `STDERR_DRAIN` so progress lines
+/// written right before exit are never dropped when `wait` wins `select!`.
+async fn read_rsync_streams<O, E, W>(
+    target_name: &str,
+    mut stdout: O,
+    stderr: E,
+    wait: W,
+    hang: Duration,
+    progress: &(dyn Fn(u64) + Send + Sync),
+    messages: &(dyn Fn(String) + Send + Sync),
+) -> Result<RsyncStreamResult>
+where
+    O: tokio::io::AsyncRead + Unpin,
+    E: tokio::io::AsyncRead + Unpin,
+    W: std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
+{
+    let mut errors = BufReader::new(stderr).lines();
+    let mut tail = Vec::new();
+    let mut saw_auth_or_host_key = false;
+    let mut buffer = [0u8; 4096];
+    let mut line = Vec::new();
+    let mut last = None;
+    let mut errored_at = None;
+    let mut eof = false;
+    let mut errors_eof = false;
+    let mut wait = std::pin::pin!(wait);
+    let status = loop {
+        tokio::select! {
+            error = errors.next_line(), if !errors_eof => {
+                match error.context("reading rsync's errors")? {
+                    Some(error) => {
+                        debug!(remote = %target_name, "rsync: {error}");
+                        messages(error.clone());
+                        if river_pilot_core::ssh::is_ssh_auth_or_host_key_error(&error) {
+                            saw_auth_or_host_key = true;
+                        }
+                        if is_rsync_error(&error) {
+                            errored_at = Some(tokio::time::Instant::now());
+                        }
+                        tail.push(error);
+                        if tail.len() > 10 {
+                            tail.remove(0);
+                        }
+                    }
+                    None => errors_eof = true,
+                }
+            }
+            read = stdout.read(&mut buffer), if !eof => {
+                let read = read.context("reading rsync's progress")?;
+                if read == 0 {
+                    flush_rsync_progress(&mut line, &mut last, progress);
+                    eof = true;
+                } else if consume_rsync_progress(&buffer[..read], &mut line, &mut last, progress) {
+                    errored_at = None;
+                }
+            }
+            status = &mut wait => {
+                break Some(status.context("waiting for rsync")?);
+            }
+            () = tokio::time::sleep_until(errored_at.unwrap_or_else(tokio::time::Instant::now) + hang), if errored_at.is_some() => {
+                break None;
+            }
+        }
+    };
+    if status.is_some() && (!eof || !errors_eof) {
+        let drain_stdout = async {
+            if eof {
+                return;
+            }
+            while let Ok(read) = stdout.read(&mut buffer).await {
+                if read == 0 {
+                    flush_rsync_progress(&mut line, &mut last, progress);
+                    break;
+                }
+                consume_rsync_progress(&buffer[..read], &mut line, &mut last, progress);
+            }
+        };
+        let drain_stderr = async {
+            if errors_eof {
+                return;
+            }
+            while let Ok(Some(error)) = errors.next_line().await {
+                debug!(remote = %target_name, "rsync: {error}");
+                messages(error.clone());
+                if river_pilot_core::ssh::is_ssh_auth_or_host_key_error(&error) {
+                    saw_auth_or_host_key = true;
+                }
+                tail.push(error);
+                if tail.len() > 10 {
+                    tail.remove(0);
+                }
+            }
+        };
+        let _ = timeout(STDERR_DRAIN, async {
+            tokio::join!(drain_stdout, drain_stderr);
+        })
+        .await;
+    }
+    Ok(RsyncStreamResult {
+        status,
+        tail,
+        saw_auth_or_host_key,
+    })
+}
+
 /// One rsync run. Returns `None` when it finished, the failure details when it
 /// was cut in a way a retry can resume (or with `auth_or_host_key = true` when
 /// SSH rejected the host key or credentials), and an error otherwise.
@@ -1026,94 +1179,40 @@ async fn rsync_once(
     // until it is empty, then rsync reaped.
     let mut child = GroupChild::adopt(command.into_std(), Leftovers::Kill)
         .context("starting rsync; it ships with macOS, or install it with `brew install rsync`")?;
-    let mut stdout = child.take_stdout().context("rsync stdout is not piped")?;
-    let mut errors =
-        BufReader::new(child.take_stderr().context("rsync stderr is not piped")?).lines();
-    let mut tail = Vec::new();
-    let mut saw_auth_or_host_key = false;
+    let stdout = child.take_stdout().context("rsync stdout is not piped")?;
+    let stderr = child.take_stderr().context("rsync stderr is not piped")?;
     let hang = io_timeout / 2;
-    let mut buffer = [0u8; 4096];
-    let mut line = Vec::new();
-    let mut last = None;
-    let mut errored_at = None;
-    let mut eof = false;
-    let mut errors_eof = false;
-    let status = loop {
-        tokio::select! {
-            error = errors.next_line(), if !errors_eof => {
-                match error.context("reading rsync's errors")? {
-                    Some(error) => {
-                        debug!(remote = %target.name, "rsync: {error}");
-                        messages(error.clone());
-                        if river_pilot_core::ssh::is_ssh_auth_or_host_key_error(&error) {
-                            saw_auth_or_host_key = true;
-                        }
-                        if is_rsync_error(&error) {
-                            errored_at = Some(tokio::time::Instant::now());
-                        }
-                        tail.push(error);
-                        if tail.len() > 10 {
-                            tail.remove(0);
-                        }
-                    }
-                    None => errors_eof = true,
-                }
-            }
-            read = stdout.read(&mut buffer), if !eof => {
-                let read = read.context("reading rsync's progress")?;
-                eof = read == 0;
-                for &byte in &buffer[..read] {
-                    if byte != b'\r' && byte != b'\n' {
-                        line.push(byte);
-                        continue;
-                    }
-                    if let Some(sent) = parse_progress(&String::from_utf8_lossy(&line))
-                        && last != Some(sent)
-                    {
-                        last = Some(sent);
-                        errored_at = None;
-                        progress(sent);
-                    }
-                    line.clear();
-                }
-            }
-            status = child.wait() => {
-                break status.context("waiting for rsync")?;
-            }
-            () = tokio::time::sleep_until(errored_at.unwrap_or_else(tokio::time::Instant::now) + hang), if errored_at.is_some() => {
-                // SIGTERM first, and a moment for rsync to leave by itself,
-                // then the group ended, rsync and its ssh killed until none
-                // is left, and rsync reaped (`GroupChild::end`).
-                child.signaller().send(river_pilot_harness::environment::SIGTERM);
-                let _ = timeout(Duration::from_secs(10), child.wait()).await;
-                let _ = child.end().await;
-                return Ok(Some(RsyncFailure {
-                    reason: format!(
-                        "rsync reported an error and then hung for {}s: {}",
-                        hang.as_secs(),
-                        tail.last().map_or("", String::as_str)
-                    ),
-                    auth_or_host_key: saw_auth_or_host_key,
-                }));
-            }
-        }
+    let signaller = child.signaller();
+    let RsyncStreamResult {
+        status,
+        tail,
+        saw_auth_or_host_key,
+    } = read_rsync_streams(
+        &target.name,
+        stdout,
+        stderr,
+        child.wait(),
+        hang,
+        progress,
+        messages,
+    )
+    .await?;
+    let Some(status) = status else {
+        // SIGTERM first, and a moment for rsync to leave by itself, then the
+        // group ended, rsync and its ssh killed until none is left, and rsync
+        // reaped (`GroupChild::end`).
+        signaller.send(river_pilot_harness::environment::SIGTERM);
+        let _ = timeout(Duration::from_secs(10), child.wait()).await;
+        let _ = child.end().await;
+        return Ok(Some(RsyncFailure {
+            reason: format!(
+                "rsync reported an error and then hung for {}s: {}",
+                hang.as_secs(),
+                tail.last().map_or("", String::as_str)
+            ),
+            auth_or_host_key: saw_auth_or_host_key,
+        }));
     };
-    if !errors_eof {
-        let drain = async {
-            while let Ok(Some(error)) = errors.next_line().await {
-                debug!(remote = %target.name, "rsync: {error}");
-                messages(error.clone());
-                if river_pilot_core::ssh::is_ssh_auth_or_host_key_error(&error) {
-                    saw_auth_or_host_key = true;
-                }
-                tail.push(error);
-                if tail.len() > 10 {
-                    tail.remove(0);
-                }
-            }
-        };
-        let _ = timeout(STDERR_DRAIN, drain).await;
-    }
     if status.success() {
         return Ok(None);
     }

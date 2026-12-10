@@ -18,14 +18,60 @@ export interface LinkOpeners {
   externalBrowser?: boolean;
 }
 
+function hasControlOrWhitespace(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) return true;
+  }
+  return /\s/.test(value);
+}
+
+function describeRejectedUrl(href: string): string {
+  if (!URL.canParse(href)) return 'invalid URL';
+  const parsed = new URL(href);
+  if (parsed.username || parsed.password) return 'credentials are not allowed';
+  return parsed.protocol;
+}
+
+/**
+ * Returns a validated `http:` or `https:` URL with a non-empty host, no embedded
+ * credentials, and no whitespace or control characters, or `undefined` otherwise.
+ */
+export function safeWebUrl(
+  raw: string | null | undefined,
+  options?: { httpsOnly?: boolean },
+): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const schemeRe = options?.httpsOnly ? /^https:\/\//i : /^https?:\/\//i;
+  if (!schemeRe.test(raw) || hasControlOrWhitespace(raw)) return undefined;
+  if (!URL.canParse(raw)) return undefined;
+  const parsed = new URL(raw);
+  const allowedProtocol = options?.httpsOnly
+    ? parsed.protocol === 'https:'
+    : parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  if (!allowedProtocol || !parsed.hostname || parsed.username || parsed.password) return undefined;
+  return parsed.href;
+}
+
+/** Opens a validated `http:` or `https:` URL in the OS default browser. */
+export async function openWebUrl(href: string): Promise<void> {
+  const safe = safeWebUrl(href);
+  if (!safe) throw new Error(`Unsupported external URL (${describeRejectedUrl(href)})`);
+  await openUrl(safe);
+}
+
 /** Opens an `http(s)://`, `mailto:`, or `tel:` link directly in the OS default browser/handler. */
 export async function openExternalUrl(href: string): Promise<void> {
   const classified = classifyLink(href);
-  if (classified.kind === 'web' || classified.kind === 'contact') {
+  if (classified.kind === 'web') {
+    await openWebUrl(href);
+    return;
+  }
+  if (classified.kind === 'contact') {
     await openUrl(classified.url);
     return;
   }
-  throw new Error(`Unsupported external URL: ${href}`);
+  throw new Error(`Unsupported external URL (${describeRejectedUrl(href)})`);
 }
 
 /** What opening `href` with `openers` does, or `undefined` when they cannot open it. */
@@ -51,11 +97,14 @@ function opener(
       return openRiverPilotLink && (() => openRiverPilotLink(classified.url));
     case 'warp':
       return openWarp && (() => openWarp(classified.id));
-    case 'web':
+    case 'web': {
+      const safe = safeWebUrl(href);
+      if (!safe) return undefined;
       if (!externalBrowser && openBrowserTab && supportsInternalBrowser()) {
-        return () => openBrowserTab(classified.url);
+        return () => openBrowserTab(safe);
       }
-      return () => openUrl(classified.url);
+      return () => openUrl(safe);
+    }
     case 'contact':
       return () => openUrl(classified.url);
     case 'file':
@@ -83,5 +132,6 @@ export function opensLink(href: string, openers: LinkOpeners): boolean {
 export async function openLink(href: string, openers: LinkOpeners) {
   const open = opener(href, openers);
   if (open) await open();
-  else if (!href.startsWith('#')) throw new Error(`Unsupported or malformed link: ${href}`);
+  else if (!href.startsWith('#'))
+    throw new Error(`Unsupported or malformed link (${describeRejectedUrl(href)})`);
 }

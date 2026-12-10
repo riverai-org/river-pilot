@@ -145,6 +145,7 @@ export function tabMachine(tab: { host: string | null }): Pick<Thread, 'host'> {
 export const WORKSPACE_TAB_KINDS = [
   'work',
   'changes',
+  'thread-prs',
   'plans',
   'briefs',
   'instructions',
@@ -169,6 +170,7 @@ type WorkspaceTabBody =
       kind:
         | 'work'
         | 'changes'
+        | 'thread-prs'
         | 'plans'
         | 'instructions'
         | 'scratchpad'

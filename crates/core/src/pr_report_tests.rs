@@ -629,14 +629,19 @@ fn another_hosts_thread_names_no_pr_of_the_workspace_by_a_bare_number() -> Resul
     // This host holds the thread's PRs: #12 is the workspace's.
     assert!(store.pr_report(&sender, "#12 merged.").is_some());
     // A thread another host owns has its PRs there, which this host does not
-    // know: #12 may be any of them.
+    // know: #12 and a short name may refer to another owner's repository.
     store.conn.execute(
         "UPDATE threads SET body=json_set(body,'$.host','another-host') WHERE id=?1",
         [&sender],
     )?;
     assert_eq!(store.pr_report(&sender, "#12 merged."), None);
-    // A qualified reference still names its repository.
     let path = workspace.trim_start_matches("https://github.com/");
+    let short_name = path.split('/').nth(1).unwrap();
+    assert_eq!(
+        store.pr_report(&sender, &format!("{short_name}#12 merged.")),
+        None
+    );
+    // A qualified reference still names its repository.
     assert!(
         store
             .pr_report(&sender, &format!("{path}#12 merged."))

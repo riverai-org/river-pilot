@@ -34,6 +34,7 @@ import { Activity } from './Activity';
 import { DocumentReader } from './DocumentReader';
 import { PlanPane } from './PlanPane';
 import { ThreadChanges } from './ThreadChanges';
+import { ThreadPrsPane } from './ThreadPrsPane';
 import { Scratchpad, ThreadInstructions } from './ThreadInstructions';
 import { supportsRichHtmlPreview } from './briefHtml';
 import { BriefBar, findWarpCaptain, type BriefBarDocument } from './BriefBar';
@@ -173,6 +174,13 @@ const allViews = [
     action: null,
     label: 'Changes',
     path: 'M5 3h7l3 3v11H5z M8 9h4 M10 7v4 M8 14h4',
+  },
+  {
+    kind: 'thread-prs',
+    // No key opens it yet.
+    action: null,
+    label: 'PRs',
+    path: 'M6 4a1.8 1.8 0 1 0 0 3.6a1.8 1.8 0 1 0 0-3.6 M6 12.4a1.8 1.8 0 1 0 0 3.6a1.8 1.8 0 1 0 0-3.6 M6 7.6v4.8 M14 12.4a1.8 1.8 0 1 0 0 3.6a1.8 1.8 0 1 0 0-3.6 M14 12.4V8a2 2 0 0 0-2-2h-1.8 M12 4.2 10.2 6l1.8 1.8',
   },
   {
     kind: 'plans',
@@ -535,6 +543,8 @@ export function RecordPane({
           (view.kind !== 'memory' || !!config.memory?.enabled) &&
           // A daemon from before `thread_diff` cannot read a diff, so it offers no Changes.
           (view.kind !== 'changes' || capabilities.includes('thread_diff')) &&
+          // A daemon from before `thread_prs` cannot list thread PRs, so it offers no PRs view.
+          (view.kind !== 'thread-prs' || capabilities.includes('thread_prs')) &&
           // Simulators run where Xcode (macOS) or the Android SDK (macOS/Linux) is installed.
           (view.kind !== 'simulator' || simulators),
       ),
@@ -3282,14 +3292,32 @@ export function RecordPane({
                     />
                   </div>
                 )}
-                {!thread && ['plans', 'briefs', 'changes'].includes(tab.kind) && (
-                  <p className="document-body muted">Select a thread to view its {tab.kind}.</p>
+                {!thread && ['plans', 'briefs', 'changes', 'thread-prs'].includes(tab.kind) && (
+                  <p className="document-body muted">
+                    Select a thread to view its{' '}
+                    {tab.kind === 'thread-prs' ? 'pull requests' : tab.kind}.
+                  </p>
                 )}
                 {tab.kind === 'changes' && thread && (
                   <ThreadChanges
                     key={thread.id}
                     thread={thread}
                     active={visible && workspace.active === tab.id}
+                    quoteTarget={quoteTarget}
+                  />
+                )}
+                {tab.kind === 'thread-prs' && thread && (
+                  <ThreadPrsPane
+                    key={thread.id}
+                    thread={thread}
+                    details={details}
+                    active={visible && workspace.active === tab.id}
+                    onJumpToMention={(targetThreadId, itemId) => {
+                      openNeed(targetThreadId, itemId);
+                      if (takeover) showChat?.();
+                      else if (inSheet) revealChat?.();
+                    }}
+                    fail={fail}
                   />
                 )}
                 {tab.kind === 'briefs' && thread && (

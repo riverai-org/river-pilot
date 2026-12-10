@@ -1,3 +1,4 @@
+import { gatingChecks } from './prMergeTokens';
 import type { PullRequest } from './types';
 
 /**
@@ -23,8 +24,9 @@ export const PR_GROUPS: { id: PrGroup; name: string }[] = [
 export function prGroup(pr: PullRequest): PrGroup {
   if (pr.mergeQueue?.state === 'queued') return 'flight';
   if (pr.readyToMerge) return 'ready';
+  const gating = gatingChecks(pr);
   const checks = (state: 'failed' | 'pending') =>
-    pr.checks === state || !!pr.checkDetails?.some((check) => check.state === state);
+    pr.checks === state || gating.some((check) => check.state === state);
   if (
     checks('failed') ||
     (pr.unresolvedReviews ?? 0) > 0 ||

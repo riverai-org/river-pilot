@@ -13,6 +13,7 @@ import { imageFile } from '../src/imageExport';
 import { guardFileDrops } from '../src/dropGuard';
 import { useFileDropZone, type FileDropTarget } from '../src/fileDrop';
 import { createTranscriptCache, type TranscriptCache } from '../src/transcripts';
+import { clearWorkspaceFilesCache } from '../src/workspaceFiles';
 import { defaultConfig, type Attachment, type Thread } from '../src/types';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => true) }));
@@ -23,7 +24,8 @@ vi.mock('../src/compose', () => ({
 
 vi.mock('../src/ThreadHeader', () => ({ ThreadHeader: () => null }));
 vi.mock('../src/SessionRestore', () => ({ ResumeThread: () => null }));
-vi.mock('../src/api', () => ({
+vi.mock('../src/api', async () => ({
+  isLinkError: (await import('../src/linkError')).isLinkError,
   act: vi.fn(async () => ({})),
   backend: vi.fn(async () => ({ docs: [], skills: [], invalidSkills: [] })),
 }));
@@ -111,7 +113,7 @@ beforeEach(async () => {
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
-  const transcripts = createTranscriptCache(async () => ({
+  transcripts = createTranscriptCache(async () => ({
     threadId: thread.id,
     items: [],
     before: null,
@@ -128,7 +130,10 @@ afterEach(async () => {
   vi.mocked(invoke).mockReset();
   vi.clearAllMocks();
   vi.unstubAllGlobals();
+  clearWorkspaceFilesCache();
 });
+
+let transcripts: TranscriptCache;
 
 /** The conversation pane as App renders it: a drop zone around the thread. */
 function Conversation({ transcripts }: { transcripts: TranscriptCache }) {
@@ -193,15 +198,18 @@ it('accepts files dropped anywhere in the thread and highlights the composer mea
     'notes.txt',
   ]);
   await until(() => !composer.querySelector('.tray li[aria-busy]'));
-  expect(composer.querySelector('img[alt="screen.png"]')?.getAttribute('src')).toBe(
+  // A picture is named for the message to mention, and writes nothing into the text.
+  expect(composer.querySelector('img[alt="Image 1"]')?.getAttribute('src')).toBe(
     `data:image/png;base64,${btoa('image')}`,
   );
+  expect(composer.querySelector('.attachment-label')?.textContent).toBe('Image 1');
   expect(composer.querySelector('.attachment-file')?.textContent).toContain('notes.txt');
+  expect(message().value).not.toContain('screen.png');
   await act(async () => flushDrafts(thread.id));
   expect(invoke).toHaveBeenCalledWith('compose_save_draft', {
     draft: expect.objectContaining({
       attachments: [
-        expect.objectContaining({ name: 'screen.png' }),
+        expect.objectContaining({ name: 'Image 1' }),
         expect.objectContaining({ name: 'notes.txt' }),
       ],
     }),
@@ -238,9 +246,9 @@ it('shows a dropped picture from the file in hand, before and after the host has
   expect([file.type, new TextDecoder().decode(file.bytes)]).toEqual(['image/png', 'image']);
 
   await act(async () =>
-    composer.querySelector<HTMLElement>('[aria-label="Remove attachment shot.png"]')!.click(),
+    composer.querySelector<HTMLElement>('[aria-label="Remove attachment Image 1"]')!.click(),
   );
-  expect(composer.querySelector('img[alt="shot.png"]')).toBeNull();
+  expect(composer.querySelector('img[alt="Image 1"]')).toBeNull();
   expect(localPreview('/attachments/shot.png')).toBeUndefined();
   expect(fail).not.toHaveBeenCalled();
 });
@@ -269,7 +277,7 @@ it('lands files in the order they were given, however their uploads finish or fa
     landFirst({ path: '/attachments/first.png', name: 'first.png', mediaType: 'image/png' }),
   );
   await until(() => !composer.querySelector('.tray li[aria-busy]'));
-  expect(shown().slice(-2)).toEqual(['first.png', 'third.txt']);
+  expect(shown().slice(-2)).toEqual(['Image 1', 'third.txt']);
   expect(shown()).not.toContain('second.bin');
   expect(fail).toHaveBeenCalledOnce();
 });
@@ -286,7 +294,7 @@ it('lands a picture it could not read here, reporting the read, for the host to 
       new File(['image'], 'unread.png', { type: 'image/png' }),
     ]);
   });
-  await until(() => !!composer.querySelector('[aria-label="Remove attachment unread.png"]'));
+  await until(() => !!composer.querySelector('[aria-label="Remove attachment Image 1"]'));
   expect(localPreview('/attachments/unread.png')).toBeUndefined();
   expect(fail).toHaveBeenCalledOnce();
   expect(String(fail.mock.calls[0][0])).toMatch(/Reading the picture failed/);
@@ -409,64 +417,64 @@ it('links a pasted file at the caret, then to the copy the host saved', async ()
   input.setSelectionRange('Why is'.length, 'Why is'.length);
   let pasted!: Event;
   await act(async () => {
-    pasted = paste(input, [new File(['one'], 'image.png', { type: 'image/png' })]);
+    pasted = paste(input, [new File(['one'], 'image.pdf', { type: 'application/pdf' })]);
   });
   expect(pasted.defaultPrevented).toBe(true);
   // The chip is there before the host has the file, with the caret after it.
-  expect(input.value).toBe('Why is image.png cut off?');
-  expect(input.selectionStart).toBe('Why is image.png'.length);
-  expect(chips()).toEqual(['image.png']);
-  expect(written()).toMatch(/^Why is \[image\.png\]\(<upload:[\w-]+>\) cut off\?$/);
+  expect(input.value).toBe('Why is image.pdf cut off?');
+  expect(input.selectionStart).toBe('Why is image.pdf'.length);
+  expect(chips()).toEqual(['image.pdf']);
+  expect(written()).toMatch(/^Why is \[image\.pdf\]\(<upload:[\w-]+>\) cut off\?$/);
 
   // A second picture with the same name gets a number.
   input.setSelectionRange(input.value.length, input.value.length);
   await act(async () => {
-    paste(input, [new File(['two'], 'image.png', { type: 'image/png' })]);
+    paste(input, [new File(['two'], 'image.pdf', { type: 'application/pdf' })]);
   });
-  expect(input.value).toBe('Why is image.png cut off? image 2.png ');
+  expect(input.value).toBe('Why is image.pdf cut off? image 2.pdf ');
   await until(() => lands.length === 2);
 
   await act(async () =>
-    lands[0]({ path: savedPath('1'), name: 'image.png', mediaType: 'image/png' }),
+    lands[0]({ path: savedPath('1'), name: 'image.pdf', mediaType: 'application/pdf' }),
   );
   await act(async () =>
-    lands[1]({ path: savedPath('2'), name: 'image.png', mediaType: 'image/png' }),
+    lands[1]({ path: savedPath('2'), name: 'image.pdf', mediaType: 'application/pdf' }),
   );
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   expect(written()).toBe(
-    `Why is [image.png](<${savedPath('1')}>) cut off? [image 2.png](<${savedPath('2')}>) `,
+    `Why is [image.pdf](<${savedPath('1')}>) cut off? [image 2.pdf](<${savedPath('2')}>) `,
   );
-  expect(input.value).toBe('Why is image.png cut off? image 2.png ');
-  expect(chips()).toEqual(['image.png', 'image 2.png']);
+  expect(input.value).toBe('Why is image.pdf cut off? image 2.pdf ');
+  expect(chips()).toEqual(['image.pdf', 'image 2.pdf']);
 
   // Undo still steps back through the text from before the uploads landed.
   await act(async () => press(input, 'z', { metaKey: true }));
-  expect(written()).toBe(`Why is [image.png](<${savedPath('1')}>) cut off?`);
+  expect(written()).toBe(`Why is [image.pdf](<${savedPath('1')}>) cut off?`);
   await act(async () => press(input, 'z', { metaKey: true }));
   expect(written()).toBe('Why is cut off?');
   await act(async () => press(input, 'z', { metaKey: true, shiftKey: true }));
-  expect(written()).toBe(`Why is [image.png](<${savedPath('1')}>) cut off?`);
+  expect(written()).toBe(`Why is [image.pdf](<${savedPath('1')}>) cut off?`);
   expect(fail).not.toHaveBeenCalled();
 });
 
 it('takes a file’s links out with its tile, and a failed upload’s link with it', async () => {
   vi.mocked(saveAttachment)
-    .mockResolvedValueOnce({ path: savedPath('3'), name: 'shot.png', mediaType: 'image/png' })
+    .mockResolvedValueOnce({ path: savedPath('3'), name: 'shot.pdf', mediaType: 'application/pdf' })
     .mockRejectedValueOnce(new Error('Attachment exceeds 20 MiB'));
   const input = message();
   input.focus();
   await act(async () => {
     paste(input, [
-      new File(['shot'], 'shot.png', { type: 'image/png' }),
+      new File(['shot'], 'shot.pdf', { type: 'application/pdf' }),
       new File(['huge'], 'huge.bin', { type: 'application/octet-stream' }),
     ]);
   });
   await until(() => !container.querySelector('.tray li[aria-busy]'));
-  expect(written()).toBe(`[shot.png](<${savedPath('3')}>) `);
+  expect(written()).toBe(`[shot.pdf](<${savedPath('3')}>) `);
   expect(fail).toHaveBeenCalledOnce();
 
   await act(async () =>
-    container.querySelector<HTMLElement>('[aria-label="Remove attachment shot.png"]')!.click(),
+    container.querySelector<HTMLElement>('[aria-label="Remove attachment shot.pdf"]')!.click(),
   );
   expect(written()).toBe('');
   expect(chips()).toEqual([]);
@@ -506,43 +514,43 @@ it('restores an undone link to an upload as the copy that landed, or not at all 
   const input = message();
   input.focus();
   await act(async () => {
-    paste(input, [new File(['one'], 'one.png', { type: 'image/png' })]);
+    paste(input, [new File(['one'], 'one.pdf', { type: 'application/pdf' })]);
   });
   await until(() => lands.length === 1);
   // Undone before it landed: redo brings back the saved file, not the upload.
   await act(async () => press(input, 'z', { metaKey: true }));
   expect(written()).toBe('');
   await act(async () =>
-    lands[0]({ path: savedPath('5'), name: 'one.png', mediaType: 'image/png' }),
+    lands[0]({ path: savedPath('5'), name: 'one.pdf', mediaType: 'application/pdf' }),
   );
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   await act(async () => press(input, 'z', { metaKey: true, shiftKey: true }));
-  expect(written()).toBe(`[one.png](<${savedPath('5')}>) `);
+  expect(written()).toBe(`[one.pdf](<${savedPath('5')}>) `);
 
   // Typed over before it landed: undo brings back the saved file.
   await act(async () => {
-    paste(input, [new File(['two'], 'two.png', { type: 'image/png' })]);
+    paste(input, [new File(['two'], 'two.pdf', { type: 'application/pdf' })]);
   });
   await until(() => lands.length === 2);
   input.setSelectionRange(0, input.value.length);
   await act(async () => insertText(input, 'replaced'));
   await act(async () =>
-    lands[1]({ path: savedPath('6'), name: 'two.png', mediaType: 'image/png' }),
+    lands[1]({ path: savedPath('6'), name: 'two.pdf', mediaType: 'application/pdf' }),
   );
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   await act(async () => press(input, 'z', { metaKey: true }));
-  expect(written()).toBe(`[one.png](<${savedPath('5')}>) [two.png](<${savedPath('6')}>) `);
+  expect(written()).toBe(`[one.pdf](<${savedPath('5')}>) [two.pdf](<${savedPath('6')}>) `);
 
   // Undone before it failed: redo brings back no link.
   await act(async () => {
-    paste(input, [new File(['three'], 'three.png', { type: 'image/png' })]);
+    paste(input, [new File(['three'], 'three.pdf', { type: 'application/pdf' })]);
   });
   await until(() => fails.length === 3);
   await act(async () => press(input, 'z', { metaKey: true }));
   await act(async () => fails[2](new Error('Attachment exceeds 20 MiB')));
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   await act(async () => press(input, 'z', { metaKey: true, shiftKey: true }));
-  expect(written()).toBe(`[one.png](<${savedPath('5')}>) [two.png](<${savedPath('6')}>) `);
+  expect(written()).toBe(`[one.pdf](<${savedPath('5')}>) [two.pdf](<${savedPath('6')}>) `);
   expect(fail).toHaveBeenCalledOnce();
 });
 
@@ -582,12 +590,12 @@ it('settles a chip cut while its file uploaded and pasted back after it landed',
   input.focus();
   await act(async () => insertText(input, 'See '));
   await act(async () => {
-    paste(input, [new File(['cut'], 'cut.png', { type: 'image/png' })]);
+    paste(input, [new File(['cut'], 'cut.pdf', { type: 'application/pdf' })]);
   });
   await until(() => land !== undefined);
   // Cutting the chip puts its written link, still to the upload, on the clipboard.
   let clipboard = '';
-  input.setSelectionRange('See '.length, 'See cut.png'.length);
+  input.setSelectionRange('See '.length, 'See cut.pdf'.length);
   await act(async () => {
     const event = new Event('cut', { bubbles: true, cancelable: true });
     Object.defineProperty(event, 'clipboardData', {
@@ -595,22 +603,24 @@ it('settles a chip cut while its file uploaded and pasted back after it landed',
     });
     input.dispatchEvent(event);
   });
-  expect(clipboard).toMatch(/^\[cut\.png\]\(<upload:[\w-]+>\)$/);
+  expect(clipboard).toMatch(/^\[cut\.pdf\]\(<upload:[\w-]+>\)$/);
   expect(written()).toBe('See  ');
-  await act(async () => land!({ path: savedPath('8'), name: 'cut.png', mediaType: 'image/png' }));
+  await act(async () =>
+    land!({ path: savedPath('8'), name: 'cut.pdf', mediaType: 'application/pdf' }),
+  );
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   // Pasted back, it links the saved file.
   await act(async () => insertText(input, clipboard));
-  expect(written()).toBe(`See [cut.png](<${savedPath('8')}>) `);
-  expect(chips()).toEqual(['cut.png']);
+  expect(written()).toBe(`See [cut.pdf](<${savedPath('8')}>) `);
+  expect(chips()).toEqual(['cut.pdf']);
 });
 
 it('sends a link to an upload that landed as the saved file', async () => {
-  settleUpload('sent-upload', { path: savedPath('9'), name: 'x.png' });
-  const attachment = { path: savedPath('9'), name: 'x.png', mediaType: 'image/png' };
+  settleUpload('sent-upload', { path: savedPath('9'), name: 'x.pdf' });
+  const attachment = { path: savedPath('9'), name: 'x.pdf', mediaType: 'application/pdf' };
   await act(async () =>
     seedComposerDraft(thread.id, {
-      text: 'Fix [x.png](<upload:sent-upload>) and [y.png](<upload:never-landed>)',
+      text: 'Fix [x.pdf](<upload:sent-upload>) and [y.pdf](<upload:never-landed>)',
       attachments: [attachment],
     }),
   );
@@ -618,49 +628,49 @@ it('sends a link to an upload that landed as the saved file', async () => {
   await until(() => vi.mocked(invoke).mock.calls.some(([command]) => command === 'compose_send'));
   const [, args] = vi.mocked(invoke).mock.calls.find(([command]) => command === 'compose_send')!;
   expect((args as { message: { prompt: string } }).message.prompt).toBe(
-    `Fix [x.png](<${savedPath('9')}>) and`,
+    `Fix [x.pdf](<${savedPath('9')}>) and`,
   );
 });
 
 it('links the same file pasted twice the same way, as one tile, whichever lands first', async () => {
   const lands: ((attachment: Attachment) => void)[] = [];
   vi.mocked(saveAttachment).mockImplementation(() => new Promise((resolve) => lands.push(resolve)));
-  const shot = { path: savedPath('a'), name: 'image.png', mediaType: 'image/png' };
-  const link = `[image.png](<${shot.path}>)`;
+  const shot = { path: savedPath('a'), name: 'image.pdf', mediaType: 'application/pdf' };
+  const link = `[image.pdf](<${shot.path}>)`;
   const input = message();
   input.focus();
   // Pasted again after the first landed.
   await act(async () => {
-    paste(input, [new File(['same'], 'image.png', { type: 'image/png' })]);
+    paste(input, [new File(['same'], 'image.pdf', { type: 'application/pdf' })]);
   });
   await until(() => lands.length === 1);
   await act(async () => lands[0](shot));
   await act(async () => insertText(input, 'and '));
   await act(async () => {
-    paste(input, [new File(['same'], 'image.png', { type: 'image/png' })]);
+    paste(input, [new File(['same'], 'image.pdf', { type: 'application/pdf' })]);
   });
   await until(() => lands.length === 2);
   await act(async () => lands[1](shot));
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   expect(written()).toBe(`${link} and ${link} `);
-  expect(chips()).toEqual(['image.png', 'image.png']);
+  expect(chips()).toEqual(['image.pdf', 'image.pdf']);
   expect(container.querySelectorAll('.tray > li')).toHaveLength(1);
 
   // Pasted twice before either landed, the second landing first.
   await act(async () => insertText(input, 'then '));
   await act(async () => {
-    paste(input, [new File(['other'], 'shot.png', { type: 'image/png' })]);
+    paste(input, [new File(['other'], 'shot.pdf', { type: 'application/pdf' })]);
   });
   await act(async () => {
-    paste(input, [new File(['other'], 'shot.png', { type: 'image/png' })]);
+    paste(input, [new File(['other'], 'shot.pdf', { type: 'application/pdf' })]);
   });
   await until(() => lands.length === 4);
-  expect(chips().slice(-2)).toEqual(['shot.png', 'shot 2.png']);
-  const other = { path: savedPath('b'), name: 'shot.png', mediaType: 'image/png' };
+  expect(chips().slice(-2)).toEqual(['shot.pdf', 'shot 2.pdf']);
+  const other = { path: savedPath('b'), name: 'shot.pdf', mediaType: 'application/pdf' };
   await act(async () => lands[3](other));
   await act(async () => lands[2](other));
   await until(() => !container.querySelector('.tray li[aria-busy]'));
-  const otherLink = `[shot.png](<${other.path}>)`;
+  const otherLink = `[shot.pdf](<${other.path}>)`;
   expect(written()).toBe(`${link} and ${link} then ${otherLink} ${otherLink} `);
   expect(container.querySelectorAll('.tray > li')).toHaveLength(2);
   // Undo still steps back through states the landings rewrote.
@@ -685,29 +695,29 @@ async function select(
 it('keeps the selection in place when a landing renames chips around it', async () => {
   const lands: ((attachment: Attachment) => void)[] = [];
   vi.mocked(saveAttachment).mockImplementation(() => new Promise((resolve) => lands.push(resolve)));
-  const shot = { path: savedPath('c'), name: 'image.png', mediaType: 'image/png' };
+  const shot = { path: savedPath('c'), name: 'image.pdf', mediaType: 'application/pdf' };
   const input = message();
   input.focus();
   await act(async () => insertText(input, 'Look '));
   await act(async () => {
-    paste(input, [new File(['same'], 'image.png', { type: 'image/png' })]);
+    paste(input, [new File(['same'], 'image.pdf', { type: 'application/pdf' })]);
   });
   await until(() => lands.length === 1);
   await act(async () => lands[0](shot));
   // The same file again, before the first link, then back to the prose.
   await select(input, 0);
   await act(async () => {
-    paste(input, [new File(['same'], 'image.png', { type: 'image/png' })]);
+    paste(input, [new File(['same'], 'image.pdf', { type: 'application/pdf' })]);
   });
   await until(() => lands.length === 2);
-  expect(input.value).toBe('image 2.png Look image.png ');
-  await select(input, 'image 2.png L'.length, 'image 2.png Loo'.length, 'backward');
+  expect(input.value).toBe('image 2.pdf Look image.pdf ');
+  await select(input, 'image 2.pdf L'.length, 'image 2.pdf Loo'.length, 'backward');
   await act(async () => lands[1](shot));
   await until(() => !container.querySelector('.tray li[aria-busy]'));
-  expect(input.value).toBe('image.png Look image.png ');
+  expect(input.value).toBe('image.pdf Look image.pdf ');
   expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([
-    'image.png L'.length,
-    'image.png Loo'.length,
+    'image.pdf L'.length,
+    'image.pdf Loo'.length,
     'backward',
   ]);
   expect(fail).not.toHaveBeenCalled();
@@ -720,18 +730,18 @@ it('keeps the undo history when a paste that was undone lands', async () => {
   );
   const path = savedPath('d');
   hostHolds([path]);
-  const links = `[a.png](<${path}>) [b.png](<${path}>) `;
+  const links = `[a.pdf](<${path}>) [b.pdf](<${path}>) `;
   const input = message();
   input.focus();
   // Two links to one file under two names, as pasted from elsewhere.
   await act(async () => insertText(input, links));
   await act(async () => {
-    paste(input, [new File(['same'], 'a.png', { type: 'image/png' })]);
+    paste(input, [new File(['same'], 'a.pdf', { type: 'application/pdf' })]);
   });
   await until(() => land !== undefined);
   await act(async () => press(input, 'z', { metaKey: true }));
   expect(written()).toBe(links);
-  await act(async () => land!({ path, name: 'a.png', mediaType: 'image/png' }));
+  await act(async () => land!({ path, name: 'a.pdf', mediaType: 'application/pdf' }));
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   expect(written()).toBe(links);
   await act(async () => press(input, 'z', { metaKey: true }));
@@ -744,46 +754,43 @@ it('links the same bytes under another extension as the file the message has', a
   const directory = '/home/u/.local/share/river-pilot/attachments';
   vi.mocked(saveAttachment)
     .mockResolvedValueOnce({
-      path: `${directory}/${hash}.png`,
-      name: 'shot.png',
-      mediaType: 'image/png',
+      path: `${directory}/${hash}.pdf`,
+      name: 'shot.pdf',
+      mediaType: 'application/pdf',
     })
     .mockResolvedValueOnce({
-      path: `${directory}/${hash}.PNG`,
-      name: 'shot.PNG',
-      mediaType: 'image/png',
+      path: `${directory}/${hash}.PDF`,
+      name: 'shot.PDF',
+      mediaType: 'application/pdf',
     });
   const input = message();
   input.focus();
   await act(async () => {
-    paste(input, [new File(['same'], 'shot.png', { type: 'image/png' })]);
+    paste(input, [new File(['same'], 'shot.pdf', { type: 'application/pdf' })]);
   });
   await until(() => composerDraft(thread).attachments.length === 1);
   await act(async () => {
-    paste(input, [new File(['same'], 'shot.PNG', { type: 'image/png' })]);
+    paste(input, [new File(['same'], 'shot.PDF', { type: 'application/pdf' })]);
   });
   await until(() => !container.querySelector('.tray li[aria-busy]'));
-  const link = `[shot.png](<${directory}/${hash}.png>)`;
+  const link = `[shot.pdf](<${directory}/${hash}.pdf>)`;
   expect(written()).toBe(`${link} ${link} `);
   expect(composerDraft(thread).attachments.map((a) => a.path)).toEqual([
-    `${directory}/${hash}.png`,
+    `${directory}/${hash}.pdf`,
   ]);
-  // Its preview stays under the path the message keeps, not the one it dropped.
-  expect(localPreview(`${directory}/${hash}.png`)).toBe(`data:image/png;base64,${btoa('same')}`);
-  expect(localPreview(`${directory}/${hash}.PNG`)).toBeUndefined();
   expect(fail).not.toHaveBeenCalled();
 });
 
 it('names a file pasted twice the same, and undo still works, when its uploads land out of order', async () => {
   const lands: ((attachment: Attachment) => void)[] = [];
   vi.mocked(saveAttachment).mockImplementation(() => new Promise((resolve) => lands.push(resolve)));
-  const a = { path: savedPath('1'), name: 'image.png', mediaType: 'image/png' };
-  const b = { path: savedPath('2'), name: 'image.png', mediaType: 'image/png' };
+  const a = { path: savedPath('1'), name: 'image.pdf', mediaType: 'application/pdf' };
+  const b = { path: savedPath('2'), name: 'image.pdf', mediaType: 'application/pdf' };
   const input = message();
   input.focus();
   const pasteImage = (content: string) =>
     act(async () => {
-      paste(input, [new File([content], 'image.png', { type: 'image/png' })]);
+      paste(input, [new File([content], 'image.pdf', { type: 'application/pdf' })]);
     });
   await pasteImage('a');
   await until(() => lands.length === 1);
@@ -791,15 +798,15 @@ it('names a file pasted twice the same, and undo still works, when its uploads l
   await pasteImage('b');
   await pasteImage('b');
   await until(() => lands.length === 3);
-  expect(chips()).toEqual(['image.png', 'image 2.png', 'image 3.png']);
+  expect(chips()).toEqual(['image.pdf', 'image 2.pdf', 'image 3.pdf']);
   // The second picture's copy lands before it.
   await act(async () => lands[2](b));
   await act(async () => lands[1](b));
   await until(() => !container.querySelector('.tray li[aria-busy]'));
-  const all = `[image.png](<${a.path}>) [image 3.png](<${b.path}>) [image 3.png](<${b.path}>) `;
+  const all = `[image.pdf](<${a.path}>) [image 3.pdf](<${b.path}>) [image 3.pdf](<${b.path}>) `;
   expect(written()).toBe(all);
   await act(async () => press(input, 'z', { metaKey: true }));
-  expect(written()).toBe(`[image.png](<${a.path}>) [image 2.png](<${b.path}>) `);
+  expect(written()).toBe(`[image.pdf](<${a.path}>) [image 2.pdf](<${b.path}>) `);
   await act(async () => press(input, 'z', { metaKey: true, shiftKey: true }));
   expect(written()).toBe(all);
   expect(fail).not.toHaveBeenCalled();
@@ -822,17 +829,17 @@ const tiles = () => container.querySelectorAll('.tray > li').length;
 it('takes a file out when its last link is deleted, and brings it back on undo', async () => {
   vi.mocked(saveAttachment).mockResolvedValue({
     path: savedPath('3'),
-    name: 'image.png',
-    mediaType: 'image/png',
+    name: 'image.pdf',
+    mediaType: 'application/pdf',
   });
-  const link = `[image.png](<${savedPath('3')}>)`;
+  const link = `[image.pdf](<${savedPath('3')}>)`;
   const input = message();
   input.focus();
   await act(async () => insertText(input, 'See '));
   // The same file twice: one tile, two links.
   for (const content of ['same', 'same'])
     await act(async () => {
-      paste(input, [new File([content], 'image.png', { type: 'image/png' })]);
+      paste(input, [new File([content], 'image.pdf', { type: 'application/pdf' })]);
     });
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   expect(written()).toBe(`See ${link} ${link} `);
@@ -862,18 +869,18 @@ it('takes a file out when its last link is deleted, and brings it back on undo',
 it('moves a file with its chip when the chip is cut and pasted back', async () => {
   vi.mocked(saveAttachment).mockResolvedValueOnce({
     path: savedPath('4'),
-    name: 'shot.png',
-    mediaType: 'image/png',
+    name: 'shot.pdf',
+    mediaType: 'application/pdf',
   });
   const input = message();
   input.focus();
   await act(async () => {
-    paste(input, [new File(['shot'], 'shot.png', { type: 'image/png' })]);
+    paste(input, [new File(['shot'], 'shot.pdf', { type: 'application/pdf' })]);
   });
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   await act(async () => insertText(input, 'is broken'));
   let clipboard = '';
-  input.setSelectionRange(0, 'shot.png'.length);
+  input.setSelectionRange(0, 'shot.pdf'.length);
   await act(async () => {
     const event = new Event('cut', { bubbles: true, cancelable: true });
     Object.defineProperty(event, 'clipboardData', {
@@ -884,7 +891,7 @@ it('moves a file with its chip when the chip is cut and pasted back', async () =
   expect(tiles()).toBe(0);
   input.setSelectionRange(input.value.length, input.value.length);
   await act(async () => insertText(input, ` ${clipboard}`));
-  expect(written()).toBe(` is broken [shot.png](<${savedPath('4')}>)`);
+  expect(written()).toBe(` is broken [shot.pdf](<${savedPath('4')}>)`);
   expect(composerDraft(thread).attachments.map((a) => a.path)).toEqual([savedPath('4')]);
 });
 
@@ -896,23 +903,25 @@ it('leaves out a file whose link was deleted while it uploaded, until an undo', 
   const input = message();
   input.focus();
   await act(async () => {
-    paste(input, [new File(['late'], 'late.png', { type: 'image/png' })]);
+    paste(input, [new File(['late'], 'late.pdf', { type: 'application/pdf' })]);
   });
   await until(() => land !== undefined);
   await backspace(input);
   await backspace(input);
   expect(written()).toBe('');
-  await act(async () => land!({ path: savedPath('5'), name: 'late.png', mediaType: 'image/png' }));
+  await act(async () =>
+    land!({ path: savedPath('5'), name: 'late.pdf', mediaType: 'application/pdf' }),
+  );
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   expect(composerDraft(thread).attachments).toEqual([]);
   expect(localPreview(savedPath('5'))).toBeUndefined();
   await act(async () => press(input, 'z', { metaKey: true }));
-  expect(written()).toBe(`[late.png](<${savedPath('5')}>) `);
+  expect(written()).toBe(`[late.pdf](<${savedPath('5')}>) `);
   expect(composerDraft(thread).attachments.map((a) => a.path)).toEqual([savedPath('5')]);
 });
 
 it('keeps a file a draft had before links, whatever is typed', async () => {
-  const old = { path: savedPath('6'), name: 'old.png', mediaType: 'image/png' };
+  const old = { path: savedPath('6'), name: 'old.pdf', mediaType: 'application/pdf' };
   await act(async () => seedComposerDraft(thread.id, { text: 'Look', attachments: [old] }));
   const input = message();
   input.focus();
@@ -925,18 +934,18 @@ it('keeps a file a draft had before links, whatever is typed', async () => {
 it('keeps one file for the same bytes when a cut chip comes back beside a copy', async () => {
   const hash = 'f'.repeat(64);
   const directory = '/home/u/.local/share/river-pilot/attachments';
-  const lower = `${directory}/${hash}.png`;
+  const lower = `${directory}/${hash}.pdf`;
   vi.mocked(saveAttachment)
-    .mockResolvedValueOnce({ path: lower, name: 'shot.png', mediaType: 'image/png' })
+    .mockResolvedValueOnce({ path: lower, name: 'shot.pdf', mediaType: 'application/pdf' })
     .mockResolvedValueOnce({
-      path: `${directory}/${hash}.PNG`,
-      name: 'shot.PNG',
-      mediaType: 'image/png',
+      path: `${directory}/${hash}.PDF`,
+      name: 'shot.PDF',
+      mediaType: 'application/pdf',
     });
   const input = message();
   input.focus();
   await act(async () => {
-    paste(input, [new File(['same'], 'shot.png', { type: 'image/png' })]);
+    paste(input, [new File(['same'], 'shot.pdf', { type: 'application/pdf' })]);
   });
   await until(() => composerDraft(thread).attachments.length === 1);
   // Cut the chip, which takes the file out.
@@ -950,9 +959,9 @@ it('keeps one file for the same bytes when a cut chip comes back beside a copy',
     input.dispatchEvent(event);
   });
   expect(composerDraft(thread).attachments).toEqual([]);
-  // The same bytes again, as shot.PNG, are the file that was cut.
+  // The same bytes again, as shot.PDF, are the file that was cut.
   await act(async () => {
-    paste(input, [new File(['same'], 'shot.PNG', { type: 'image/png' })]);
+    paste(input, [new File(['same'], 'shot.PDF', { type: 'application/pdf' })]);
   });
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   expect(composerDraft(thread).attachments.map((a) => a.path)).toEqual([lower]);
@@ -961,7 +970,7 @@ it('keeps one file for the same bytes when a cut chip comes back beside a copy',
   expect(composerDraft(thread).attachments.map((a) => a.path)).toEqual([lower]);
   expect(tiles()).toBe(1);
   expect(written()).toMatch(
-    new RegExp(`^\\[shot\\.PNG\\]\\(<${lower}>\\) \\[shot\\.png\\]\\(<${lower}>\\)`),
+    new RegExp(`^\\[shot\\.PDF\\]\\(<${lower}>\\) \\[shot\\.pdf\\]\\(<${lower}>\\)`),
   );
   expect(fail).not.toHaveBeenCalled();
 });
@@ -970,7 +979,7 @@ it('keeps one file for the same bytes when a cut chip comes back beside a copy',
  * A saved file under a hash no other test saves: the files whose links a
  * message lost stay on its thread's shelf for the window's life.
  */
-const freshPath = (tag: string, extension = '.png') =>
+const freshPath = (tag: string, extension = '.pdf') =>
   `/home/u/.local/share/river-pilot/attachments/${tag.padEnd(64, '0')}${extension}`;
 
 /**
@@ -1003,17 +1012,15 @@ it('attaches the files a message pasted from another thread links, and sends the
   hostHolds([shot, log]);
   const input = message();
   input.focus();
-  const pasted = `Compare [shot.png](<${shot}>) with [log.txt](<${log}>)`;
+  const pasted = `Compare [shot.pdf](<${shot}>) with [log.txt](<${log}>)`;
   await act(async () => insertText(input, pasted));
   await until(() => composerDraft(thread).attachments.length === 2);
   expect(composerDraft(thread).attachments).toEqual([
-    { path: shot, name: 'shot.png', mediaType: 'image/png' },
+    { path: shot, name: 'shot.pdf', mediaType: 'application/pdf' },
     { path: log, name: 'log.txt', mediaType: 'text/plain' },
   ]);
-  expect(chips()).toEqual(['shot.png', 'log.txt']);
+  expect(chips()).toEqual(['shot.pdf', 'log.txt']);
   expect(tiles()).toBe(2);
-  // The picture shows from what the host read, without reading it again.
-  expect(localPreview(shot)).toBe('data:image/png;base64,AQID');
   const message_ = await sent();
   expect(message_.prompt).toBe(pasted);
   expect(message_.attachments.map((file) => file.path)).toEqual([shot, log]);
@@ -1022,14 +1029,18 @@ it('attaches the files a message pasted from another thread links, and sends the
 
 it('brings back the files of a whole message cut and pasted back, without asking the host', async () => {
   vi.mocked(saveAttachment)
-    .mockResolvedValueOnce({ path: freshPath('c1'), name: 'one.png', mediaType: 'image/png' })
-    .mockResolvedValueOnce({ path: freshPath('d1'), name: 'two.png', mediaType: 'image/png' });
+    .mockResolvedValueOnce({ path: freshPath('c1'), name: 'one.pdf', mediaType: 'application/pdf' })
+    .mockResolvedValueOnce({
+      path: freshPath('d1'),
+      name: 'two.pdf',
+      mediaType: 'application/pdf',
+    });
   const input = message();
   input.focus();
   await act(async () => insertText(input, 'Compare '));
-  for (const name of ['one.png', 'two.png'])
+  for (const name of ['one.pdf', 'two.pdf'])
     await act(async () => {
-      paste(input, [new File([name], name, { type: 'image/png' })]);
+      paste(input, [new File([name], name, { type: 'application/pdf' })]);
     });
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   const whole = written();
@@ -1060,7 +1071,7 @@ it('sends a pasted message once the host has answered for its files', async () =
   hostHolds([shot], new Promise<void>((resolve) => (answer = resolve)));
   const input = message();
   input.focus();
-  await act(async () => insertText(input, `See [shot.png](<${shot}>)`));
+  await act(async () => insertText(input, `See [shot.pdf](<${shot}>)`));
   expect(container.querySelector('.tray li[aria-busy]')).not.toBeNull();
   await act(async () => container.querySelector<HTMLElement>('[aria-label="Send"]')!.click());
   await act(() => new Promise((done) => setTimeout(done, 30)));
@@ -1079,7 +1090,7 @@ it('keeps out the file of a pasted link undone before the host answered, until a
   hostHolds([shot], new Promise<void>((resolve) => (answer = resolve)));
   const input = message();
   input.focus();
-  await act(async () => insertText(input, `See [shot.png](<${shot}>)`));
+  await act(async () => insertText(input, `See [shot.pdf](<${shot}>)`));
   await act(async () => press(input, 'z', { metaKey: true }));
   expect(written()).toBe('');
   await act(async () => answer());
@@ -1097,26 +1108,26 @@ it('reports a pasted link to a file the host does not have, and sends the text a
   hostHolds([]);
   const input = message();
   input.focus();
-  await act(async () => insertText(input, `See [gone.png](<${gone}>)`));
+  await act(async () => insertText(input, `See [gone.pdf](<${gone}>)`));
   await until(() => fail.mock.calls.length > 0);
-  expect(String(fail.mock.calls[0][0])).toMatch(/gone\.png is not on this thread's host/);
-  expect(chips()).toEqual(['gone.png']);
+  expect(String(fail.mock.calls[0][0])).toMatch(/gone\.pdf is not on this thread's host/);
+  expect(chips()).toEqual(['gone.pdf']);
   expect(tiles()).toBe(0);
   const message_ = await sent();
-  expect(message_.prompt).toBe(`See [gone.png](<${gone}>)`);
+  expect(message_.prompt).toBe(`See [gone.pdf](<${gone}>)`);
   expect(message_.attachments).toEqual([]);
 });
 
 it('sends each link pointing at the copy of its file the message carries', async () => {
   const here = freshPath('21');
-  const there = `/Users/v/Library/Application Support/river-pilot/attachments/${'21'.padEnd(64, '0')}.png`;
+  const there = `/Users/v/Library/Application Support/river-pilot/attachments/${'21'.padEnd(64, '0')}.pdf`;
   await act(async () =>
     seedComposerDraft(thread.id, {
-      text: `See [shot.png](<${there}>)`,
-      attachments: [{ path: here, name: 'shot.png', mediaType: 'image/png' }],
+      text: `See [shot.pdf](<${there}>)`,
+      attachments: [{ path: here, name: 'shot.pdf', mediaType: 'application/pdf' }],
     }),
   );
-  expect((await sent()).prompt).toBe(`See [shot.png](<${here}>)`);
+  expect((await sent()).prompt).toBe(`See [shot.pdf](<${here}>)`);
 });
 
 it('attaches the file a chip pasted from another message names once its upload lands there', async () => {
@@ -1126,16 +1137,16 @@ it('attaches the file a chip pasted from another message names once its upload l
   beginUpload('elsewhere', 'other-thread');
   const input = message();
   input.focus();
-  await act(async () => insertText(input, 'See [shot.png](<upload:elsewhere>)'));
+  await act(async () => insertText(input, 'See [shot.pdf](<upload:elsewhere>)'));
   expect(container.querySelector('.tray li[aria-busy]')).not.toBeNull();
   await act(async () => container.querySelector<HTMLElement>('[aria-label="Send"]')!.click());
   await act(() => new Promise((done) => setTimeout(done, 30)));
   expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'compose_send')).toBe(false);
-  await act(async () => settleUpload('elsewhere', { path: shot, name: 'shot.png' }));
+  await act(async () => settleUpload('elsewhere', { path: shot, name: 'shot.pdf' }));
   await until(() => vi.mocked(invoke).mock.calls.some(([command]) => command === 'compose_send'));
   const [, args] = vi.mocked(invoke).mock.calls.find(([command]) => command === 'compose_send')!;
   const sent_ = (args as { message: { prompt: string; attachments: Attachment[] } }).message;
-  expect(sent_.prompt).toBe(`See [shot.png](<${shot}>)`);
+  expect(sent_.prompt).toBe(`See [shot.pdf](<${shot}>)`);
   expect(sent_.attachments.map((file) => file.path)).toEqual([shot]);
   expect(fail).not.toHaveBeenCalled();
 });
@@ -1144,25 +1155,25 @@ it('asks again at Send for a file the draft links but lacks, as after a restart'
   const shot = freshPath('41');
   hostHolds([shot]);
   await act(async () =>
-    seedComposerDraft(thread.id, { text: `See [shot.png](<${shot}>)`, attachments: [] }),
+    seedComposerDraft(thread.id, { text: `See [shot.pdf](<${shot}>)`, attachments: [] }),
   );
   const message_ = await sent();
-  expect(message_.prompt).toBe(`See [shot.png](<${shot}>)`);
+  expect(message_.prompt).toBe(`See [shot.pdf](<${shot}>)`);
   expect(message_.attachments.map((file) => file.path)).toEqual([shot]);
   expect(fail).not.toHaveBeenCalled();
 });
 
 it('takes out every link to a file with its tile, whatever host or extension it names', async () => {
   const here = freshPath('51');
-  const there = `/Users/v/Library/Application Support/river-pilot/attachments/${'51'.padEnd(64, '0')}.PNG`;
+  const there = `/Users/v/Library/Application Support/river-pilot/attachments/${'51'.padEnd(64, '0')}.PDF`;
   await act(async () =>
     seedComposerDraft(thread.id, {
-      text: `See [shot.png](<${there}>) and [shot.png](<${here}>) twice`,
-      attachments: [{ path: here, name: 'shot.png', mediaType: 'image/png' }],
+      text: `See [shot.pdf](<${there}>) and [shot.pdf](<${here}>) twice`,
+      attachments: [{ path: here, name: 'shot.pdf', mediaType: 'application/pdf' }],
     }),
   );
   await act(async () =>
-    container.querySelector<HTMLElement>('[aria-label="Remove attachment shot.png"]')!.click(),
+    container.querySelector<HTMLElement>('[aria-label="Remove attachment shot.pdf"]')!.click(),
   );
   expect(written()).toBe('See and twice');
   expect(composerDraft(thread).attachments).toEqual([]);
@@ -1176,17 +1187,17 @@ it('follows a pasted chip of another message’s upload in this draft: to the fi
   const input = message();
   input.focus();
   await act(async () =>
-    insertText(input, 'See [shot.png](<upload:copied>) and [lost.png](<upload:doomed>)'),
+    insertText(input, 'See [shot.pdf](<upload:copied>) and [lost.pdf](<upload:doomed>)'),
   );
-  await act(async () => settleUpload('copied', { path: shot, name: 'shot.png' }));
+  await act(async () => settleUpload('copied', { path: shot, name: 'shot.pdf' }));
   await act(async () => settleUpload('doomed', undefined));
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   // The draft reads as the other message does: the landed file, and no failed one.
-  expect(written()).toBe(`See [shot.png](<${shot}>) and`);
+  expect(written()).toBe(`See [shot.pdf](<${shot}>) and`);
   expect(composerDraft(thread).attachments.map((file) => file.path)).toEqual([shot]);
   // Removing its tile then leaves nothing for Send to bring back.
   await act(async () =>
-    container.querySelector<HTMLElement>('[aria-label="Remove attachment shot.png"]')!.click(),
+    container.querySelector<HTMLElement>('[aria-label="Remove attachment shot.pdf"]')!.click(),
   );
   expect(written()).toBe('See and');
   const message_ = await sent();
@@ -1196,11 +1207,11 @@ it('follows a pasted chip of another message’s upload in this draft: to the fi
 
 it('takes a file another of its links names when the first cannot be found', async () => {
   const found = freshPath('71');
-  const gone = found.replace(/\.png$/, '.PNG');
+  const gone = found.replace(/\.pdf$/, '.PDF');
   hostHolds([found]);
   const input = message();
   input.focus();
-  await act(async () => insertText(input, `See [shot.PNG](<${gone}>) and [shot.png](<${found}>)`));
+  await act(async () => insertText(input, `See [shot.PDF](<${gone}>) and [shot.pdf](<${found}>)`));
   await until(() => composerDraft(thread).attachments.length === 1);
   expect(composerDraft(thread).attachments[0].path).toBe(found);
   expect(fail).not.toHaveBeenCalled();
@@ -1213,9 +1224,9 @@ it('lands pasted files in the order the text links them, uploading or saved', as
   beginUpload('ordered', 'other-thread');
   const input = message();
   input.focus();
-  await act(async () => insertText(input, `[a.png](<upload:ordered>) then [b.png](<${second}>)`));
+  await act(async () => insertText(input, `[a.pdf](<upload:ordered>) then [b.pdf](<${second}>)`));
   await act(() => new Promise((done) => setTimeout(done, 30)));
-  await act(async () => settleUpload('ordered', { path: first, name: 'a.png' }));
+  await act(async () => settleUpload('ordered', { path: first, name: 'a.pdf' }));
   const message_ = await sent();
   expect(message_.attachments.map((file) => file.path)).toEqual([first, second]);
 });
@@ -1223,7 +1234,6 @@ it('lands pasted files in the order the text links them, uploading or saved', as
 it('keeps a Windows-saved dropped image as a composer chip, thumbnail, and removable attachment', async () => {
   const hash = '9a'.repeat(32);
   const winNative = `C:\\Users\\_dev\\AppData\\Local\\river-pilot\\attachments\\${hash}.png`;
-  const winSlash = `C:/Users/_dev/AppData/Local/river-pilot/attachments/${hash}.png`;
   vi.mocked(saveAttachment).mockResolvedValueOnce({
     path: winNative,
     name: 'win-shot.png',
@@ -1237,16 +1247,18 @@ it('keeps a Windows-saved dropped image as a composer chip, thumbnail, and remov
     ]);
   });
   await until(() => !composer.querySelector('.tray li[aria-busy]'));
-  // Chip stays an atomic attachment chip rather than raw Markdown text.
-  expect(input.value).toBe('win-shot.png ');
-  expect(chips()).toEqual(['win-shot.png']);
-  expect(written()).toBe(`[win-shot.png](<${winSlash}>) `);
-  expect(composer.querySelector('img[alt="win-shot.png"]')?.getAttribute('src')).toBe(
+  // A picture writes no link: it waits as a tile named Image 1.
+  expect(input.value).toBe('');
+  expect(chips()).toEqual([]);
+  expect(composerDraft(thread).attachments.map((file) => [file.path, file.name])).toEqual([
+    [winNative, 'Image 1'],
+  ]);
+  expect(composer.querySelector('img[alt="Image 1"]')?.getAttribute('src')).toBe(
     `data:image/png;base64,${btoa('image')}`,
   );
-  // Clicking Remove clears both the tile and the normalized link in the composer.
+  // Clicking Remove clears the tile.
   await act(async () =>
-    composer.querySelector<HTMLElement>('[aria-label="Remove attachment win-shot.png"]')!.click(),
+    composer.querySelector<HTMLElement>('[aria-label="Remove attachment Image 1"]')!.click(),
   );
   expect(composerDraft(thread)).toEqual({ text: '', attachments: [] });
   expect(chips()).toEqual([]);
@@ -1256,7 +1268,6 @@ it('keeps a Windows-saved dropped image as a composer chip, thumbnail, and remov
 it('attaches a dropped image even when document.execCommand returns false (unfocused WebView2)', async () => {
   const hash = '9b'.repeat(32);
   const winNative = `C:\\Users\\dev\\AppData\\Local\\river-pilot\\attachments\\${hash}.png`;
-  const winSlash = `C:/Users/dev/AppData/Local/river-pilot/attachments/${hash}.png`;
   vi.mocked(saveAttachment).mockResolvedValueOnce({
     path: winNative,
     name: 'unfocused.png',
@@ -1274,9 +1285,8 @@ it('attaches a dropped image even when document.execCommand returns false (unfoc
     ]);
   });
   await until(() => !container.querySelector('.tray li[aria-busy]'));
-  expect(input.value).toBe('unfocused.png ');
-  expect(chips()).toEqual(['unfocused.png']);
-  expect(written()).toBe(`[unfocused.png](<${winSlash}>) `);
+  expect(input.value).toBe('');
+  expect(chips()).toEqual([]);
   expect(composerDraft(thread).attachments.map((file) => file.path)).toEqual([winNative]);
   expect(fail).not.toHaveBeenCalled();
 });
@@ -1303,10 +1313,10 @@ it('previews dropped Windows images whose File.type is empty or a legacy alias',
     ]);
   });
   await until(() => !composer.querySelector('.tray li[aria-busy]'));
-  expect(composer.querySelector('img[alt="photo.webp"]')?.getAttribute('src')).toBe(
+  expect(composer.querySelector('img[alt="Image 1"]')?.getAttribute('src')).toBe(
     `data:image/webp;base64,${btoa('webp-bytes')}`,
   );
-  expect(composer.querySelector('img[alt="legacy.png"]')?.getAttribute('src')).toBe(
+  expect(composer.querySelector('img[alt="Image 2"]')?.getAttribute('src')).toBe(
     `data:image/png;base64,${btoa('png-bytes')}`,
   );
   expect(fail).not.toHaveBeenCalled();
@@ -1344,9 +1354,9 @@ it('handles unknown prototype-named extensions with empty File.type without stal
   expect(composerDraft(thread).attachments.map((file) => file.name)).toEqual([
     'notes.constructor',
     'notes.__proto__',
-    'after.png',
+    'Image 1',
   ]);
-  expect(composer.querySelector('img[alt="after.png"]')?.getAttribute('src')).toBe(
+  expect(composer.querySelector('img[alt="Image 1"]')?.getAttribute('src')).toBe(
     `data:image/png;base64,${btoa('png')}`,
   );
   expect(fail).not.toHaveBeenCalled();
@@ -1420,4 +1430,39 @@ it('keeps the drop outline when a descendant dragleave bubbles with null related
   } finally {
     outside.remove();
   }
+});
+
+it('names pasted pictures Image N, and offers them to @ by that name', async () => {
+  const input = message();
+  input.focus();
+  await act(async () => {
+    paste(input, [
+      new File(['one'], 'Screenshot 2026-12-09 at 17.01.02.png', { type: 'image/png' }),
+      new File(['two'], 'other.png', { type: 'image/png' }),
+    ]);
+  });
+  await until(() => !container.querySelector('.tray li[aria-busy]'));
+  expect(input.value).toBe('');
+  expect(composerDraft(thread).attachments.map((file) => file.name)).toEqual([
+    'Image 1',
+    'Image 2',
+  ]);
+  expect(
+    [...container.querySelectorAll('.attachment-label')].map((label) => label.textContent),
+  ).toEqual(['Image 1', 'Image 2']);
+  await act(async () => insertText(input, 'Look at @image2'));
+  const options = [...container.querySelectorAll('[role="option"]')];
+  expect(options.map((option) => option.querySelector('strong')?.textContent)).toContain('Image 2');
+  expect(options.map((option) => option.querySelector('strong')?.textContent)).not.toContain(
+    'Image 1',
+  );
+  const image2 = options.find(
+    (option) => option.querySelector('strong')?.textContent === 'Image 2',
+  )!;
+  await act(async () =>
+    image2.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })),
+  );
+  expect(input.value).toBe('Look at Image 2 ');
+  // Let the caret move the completion asked for land here, not in a later test.
+  await act(() => new Promise<void>((done) => requestAnimationFrame(() => done())));
 });

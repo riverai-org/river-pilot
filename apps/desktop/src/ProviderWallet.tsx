@@ -1,8 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { backend } from './api';
 import { useSignIn } from './ChatgptControls';
+import { openWebUrl } from './openLink';
 import {
   clearPendingSavedCardCharge,
   createProviderWalletCheckout,
@@ -411,7 +411,7 @@ export function QuickTopUpPanel({
         if (disposed.current) return;
         if (safeUrl) {
           setActionUrl(safeUrl);
-          void openUrl(safeUrl).catch(() => {});
+          void openWebUrl(safeUrl).catch(() => {});
         }
         setBusy('polling');
         setError('');
@@ -548,8 +548,11 @@ export function QuickTopUpPanel({
     try {
       const view = await createProviderWalletCheckout(wallet.account, amountCents);
       if (disposed.current) return;
+      if (!isSafeHttpsUrl(view.checkoutUrl)) {
+        throw new Error('Checkout returned an invalid URL.');
+      }
       setActionUrl(view.checkoutUrl);
-      await openUrl(view.checkoutUrl);
+      await openWebUrl(view.checkoutUrl);
       if (disposed.current) return;
       checkoutBaseline.current = wallet.balanceMicroUsd;
       checkoutDeadline.current = Date.now() + checkoutPollMaxMs;
@@ -573,7 +576,7 @@ export function QuickTopUpPanel({
             <button
               type="button"
               onClick={() => {
-                if (wallet.billingUrl) void openUrl(wallet.billingUrl).catch(() => {});
+                if (wallet.billingUrl) void openWebUrl(wallet.billingUrl).catch(() => {});
               }}
             >
               Open Billing
@@ -662,7 +665,7 @@ export function QuickTopUpPanel({
                   type="button"
                   onClick={() => {
                     if (pendingCharge.redirectUrl) {
-                      void openUrl(pendingCharge.redirectUrl).catch(() => {});
+                      void openWebUrl(pendingCharge.redirectUrl).catch(() => {});
                     }
                   }}
                 >
@@ -753,9 +756,10 @@ export function QuickTopUpPanel({
               {' '}
               <a
                 href={displayedActionUrl}
+                rel="noopener noreferrer"
                 onClick={(event) => {
                   event.preventDefault();
-                  void openUrl(displayedActionUrl).catch(() => {});
+                  void openWebUrl(displayedActionUrl).catch(() => {});
                 }}
               >
                 Open in browser
@@ -875,7 +879,7 @@ export function ProviderWalletCard({
             <button
               type="button"
               onClick={() => {
-                if (wallet.billingUrl) void openUrl(wallet.billingUrl).catch(() => {});
+                if (wallet.billingUrl) void openWebUrl(wallet.billingUrl).catch(() => {});
               }}
             >
               Open Billing

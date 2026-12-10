@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use parking_lot::{Condvar, Mutex, MutexGuard};
-use tracing::{debug, error, warn};
+use tracing::{debug, warn};
 
 use crate::{app::Core, store::Store};
 
@@ -205,6 +205,16 @@ impl StoreLock {
     pub fn try_lock(&self) -> Option<StoreGuard<'_>> {
         let asked = Instant::now();
         let guard = self.store.try_lock()?;
+        Some(self.guard(guard, Location::caller(), asked))
+    }
+
+    /// Tries to acquire the store lock within `timeout`, returning `None` if a
+    /// detached thread is still holding it past the bound (used during final
+    /// shutdown checkpointing so daemon exit cannot hang indefinitely).
+    #[track_caller]
+    pub fn try_lock_for(&self, timeout: Duration) -> Option<StoreGuard<'_>> {
+        let asked = Instant::now();
+        let guard = self.store.try_lock_for(timeout)?;
         Some(self.guard(guard, Location::caller(), asked))
     }
 
@@ -432,56 +442,10 @@ impl Histogram {
     }
 }
 
-/// Stops `store` checkpointing the write-ahead log inside the commit that
-/// crosses the threshold, under the lock, and checkpoints every second from
-/// a connection of its own instead. Each commit wakes `log::COMMITTED`.
+/// Ensures `store`'s integrated background WAL checkpointer is running so
+/// commits never checkpoint synchronously under the store lock while keeping
+/// the `wal_hook`, commit tracker, backoff policy, and shutdown lifecycle
+/// consolidated in one checkpointer.
 pub fn checkpoint_in_background(core: &Core) -> Result<()> {
-    let checkpointer = {
-        let mut store = core.state.store.lock();
-        let path = store
-            .conn
-            .path()
-            .context("Thread database has no file path")?
-            .to_owned();
-        let conn = crate::store::connect(&path, rusqlite::OpenFlags::default(), store.lock())
-            .with_context(|| format!("Opening the checkpoint connection to {path}"))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.pragma_update(None, "journal_size_limit", crate::store::JOURNAL_SIZE_LIMIT)?;
-        crate::log::watch_commits_only(&mut store.conn)?;
-        Arc::new(Mutex::new(conn))
-    };
-    core.runtime().spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(1));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            interval.tick().await;
-            let conn = checkpointer.clone();
-            let checkpoint = tokio::task::spawn_blocking(move || {
-                let started = Instant::now();
-                let (busy, log, moved): (i64, i64, i64) =
-                    conn.lock()
-                        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
-                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                        })?;
-                debug!(
-                    busy,
-                    log,
-                    moved,
-                    ms = started.elapsed().as_millis(),
-                    "checkpointed the thread database"
-                );
-                anyhow::Ok(())
-            })
-            .await
-            .context("Joining the thread database checkpoint")
-            .and_then(|result| result);
-            if let Err(error) = checkpoint {
-                error!(
-                    error = format!("{error:#}"),
-                    "checkpointing the thread database"
-                );
-            }
-        }
-    });
-    Ok(())
+    core.state.store.lock().ensure_background_checkpointer()
 }

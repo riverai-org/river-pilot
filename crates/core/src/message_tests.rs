@@ -131,7 +131,7 @@ fn prompt_frames_each_message_as_earlier_builds_did() -> Result<()> {
     assert_eq!(
         prompt(&store, &owner, "r1", None, &tick)?,
         human(
-            "Tick: no event woke you for 60 minutes. Read your scratchpad, check what you are waiting on, act, update the scratchpad, end your turn."
+            "Tick: no event woke you for 60 minutes. Check what is open in your scratchpad; if nothing changed, leave the scratchpad unchanged and end your turn. Otherwise act, update the scratchpad, and end your turn."
         )
     );
     let reminder = Message::Notice {

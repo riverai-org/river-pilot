@@ -6913,8 +6913,7 @@ fn a_host_that_turns_shared_takes_only_its_own_warps_and_gives_them_back_when_tr
 }
 
 #[test]
-fn store_open_uses_test_wal_normal_sync_and_batches_subschemas_into_one_transaction() -> Result<()>
-{
+fn store_open_uses_wal_normal_sync_and_batches_subschemas_into_one_transaction() -> Result<()> {
     let root = tempfile::tempdir()?;
     let id = {
         let mut store = Store::open(root.path())?;
@@ -6925,14 +6924,11 @@ fn store_open_uses_test_wal_normal_sync_and_batches_subschemas_into_one_transact
             .conn
             .query_row("PRAGMA synchronous", [], |row| row.get(0))?;
         assert!(mode.eq_ignore_ascii_case("wal"), "expected WAL, got {mode}");
-        assert_eq!(
-            sync, 1,
-            "unit-test WAL store should use synchronous=NORMAL (1)"
-        );
+        assert_eq!(sync, 1, "WAL store should use synchronous=NORMAL (1)");
         create(&mut store, root.path())?
     };
 
-    // Reopening preserves committed rows and keeps WAL + synchronous=NORMAL in unit tests.
+    // Reopening preserves committed rows and keeps WAL + synchronous=NORMAL.
     let mut reopened = Store::open(root.path())?;
     assert_eq!(reopened.thread(&id)?.id, id);
     let sync: i64 = reopened
@@ -7243,6 +7239,1204 @@ fn reopening_an_initialized_empty_store_writes_zero_wal_commits() -> Result<()> 
     Ok(())
 }
 
+use crate::store::{BOOT_STATE_FILE, BootIdentity, WalCheckpointPolicy};
+
+#[test]
+fn background_checkpointer_flushes_small_dirty_wal_within_deadline_without_blocking_writes()
+-> Result<()> {
+    let root = tempfile::tempdir()?;
+    let policy = WalCheckpointPolicy {
+        quiet_delay: Duration::from_millis(60),
+        max_dirty_window: Duration::from_millis(250),
+        initial_retry_backoff: Duration::from_millis(25),
+        max_retry_backoff: Duration::from_millis(100),
+        busy_timeout: Duration::from_millis(50),
+    };
+    let mut store = Store::open_with_checkpoint_policy(root.path(), policy)?;
+    let before = store.background_checkpoints();
+    let started = Instant::now();
+    let _id = create(&mut store, root.path())?;
+    let write_elapsed = started.elapsed();
+    assert!(
+        write_elapsed < Duration::from_secs(1),
+        "single foreground write should not block on checkpointing: {write_elapsed:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && store.background_checkpoints() == before {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        store.background_checkpoints() > before,
+        "background checkpointer must flush small dirty WALs (< CHECKPOINT_PAGES) within the time bound"
+    );
+    Ok(())
+}
+
+#[test]
+fn background_checkpointer_backs_off_exponentially_under_pinned_reader_and_recovers() -> Result<()>
+{
+    let root = tempfile::tempdir()?;
+    let policy = WalCheckpointPolicy {
+        quiet_delay: Duration::from_millis(20),
+        max_dirty_window: Duration::from_millis(50),
+        initial_retry_backoff: Duration::from_millis(25),
+        max_retry_backoff: Duration::from_millis(100),
+        busy_timeout: Duration::from_millis(50),
+    };
+    let mut store = Store::open_with_checkpoint_policy(root.path(), policy)?;
+    let id = create(&mut store, root.path())?;
+
+    // Pin the WAL with an active reader snapshot so PASSIVE checkpoints are
+    // partial and must back off rather than busy-spinning.
+    let reader = store.archive_reader()?;
+    reader
+        .conn
+        .execute_batch("BEGIN DEFERRED; SELECT count(*) FROM threads;")?;
+    store.event(&json!({
+        "threadId": id,
+        "kind": "modelItem",
+        "item": {"type": "message", "id": "pin-1", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]}
+    }))?;
+
+    let wait_backoff = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait_backoff
+        && (store.background_max_backoff_ms() < 50 || store.wal_sync_count() == 0)
+    {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        store.background_incomplete_checkpoints() >= 2,
+        "expected repeated partial checkpoints while reader pins WAL"
+    );
+    assert!(
+        store.wal_sync_count() > 0,
+        "partial checkpoint under a pinned reader must still durably sync the WAL file"
+    );
+    assert!(
+        store.background_max_backoff_ms() >= 50,
+        "expected exponential backoff to step up past initial 25ms (observed {}ms)",
+        store.background_max_backoff_ms()
+    );
+
+    // Committing > CHECKPOINT_PAGES while pinned must NOT spin-wake backoff.
+    let payload = "x".repeat(64 * 1024);
+    for i in 0..25 {
+        store.event(&json!({
+            "threadId": id,
+            "kind": "modelItem",
+            "item": {"type": "message", "id": format!("pin-big-{i}"), "role": "assistant", "content": [{"type": "output_text", "text": payload}]}
+        }))?;
+    }
+    let incomplete_before_burst = store.background_incomplete_checkpoints();
+    for i in 25..40 {
+        store.event(&json!({
+            "threadId": id,
+            "kind": "modelItem",
+            "item": {"type": "message", "id": format!("pin-big-{i}"), "role": "assistant", "content": [{"type": "output_text", "text": payload}]}
+        }))?;
+    }
+    // 15 commits during 100ms backoff must not trigger 15 immediate retries.
+    let incomplete_delta = store.background_incomplete_checkpoints() - incomplete_before_burst;
+    assert!(
+        incomplete_delta <= 4,
+        "commits above CHECKPOINT_PAGES must not bypass retry backoff (observed {incomplete_delta} retries during 15 commits)"
+    );
+
+    let before = store.background_checkpoints();
+    reader.conn.execute_batch("COMMIT;")?;
+    drop(reader);
+    let wait_recover = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait_recover && store.background_checkpoints() == before {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        store.background_checkpoints() > before,
+        "checkpointer must recover and finish flushing once the pinning reader ends"
+    );
+    Ok(())
+}
+
+#[test]
+fn boot_state_rotates_log_generation_only_after_unclean_os_reboot() -> Result<()> {
+    let root = tempfile::tempdir()?;
+
+    // 1. Unclean drop on the same OS boot (simulating SIGKILL / TerminateProcess):
+    // OS page cache keeps all WAL frames, so generation stays unchanged.
+    let gen1 = {
+        let mut store =
+            Store::open_with_boot_identity(root.path(), Some(BootIdentity::Uuid("boot-1".into())))?;
+        let _ = create(&mut store, root.path())?;
+        crate::log::generation(&store.conn)?
+    };
+    let gen_same_boot = {
+        let mut store =
+            Store::open_with_boot_identity(root.path(), Some(BootIdentity::Uuid("boot-1".into())))?;
+        let generation = crate::log::generation(&store.conn)?;
+        // 2. Clean shutdown followed by an OS reboot keeps generation unchanged,
+        // fences further writes read-only, and records `clean`.
+        store.checkpoint_for_shutdown();
+        let after_clean = fs_err::read_to_string(root.path().join(BOOT_STATE_FILE))?;
+        assert_eq!(after_clean.lines().nth(2), Some("clean"));
+        // Any stray write attempted after checkpoint_for_shutdown must be
+        // rejected by SQLite's `PRAGMA query_only = ON` fence.
+        assert!(
+            create(&mut store, root.path()).is_err(),
+            "primary connection must refuse writes once checkpoint_for_shutdown fences it read-only"
+        );
+        generation
+    };
+    assert_eq!(
+        gen_same_boot, gen1,
+        "same-boot process crash must not rotate change-log generation"
+    );
+
+    let (gen_clean_reboot, head_before_power_loss) = {
+        let mut store =
+            Store::open_with_boot_identity(root.path(), Some(BootIdentity::Uuid("boot-2".into())))?;
+        let generation = crate::log::generation(&store.conn)?;
+        let _ = create(&mut store, root.path())?;
+        let head = crate::log::head(&store.conn)?.0;
+        // Drop without checkpoint_for_shutdown: simulates abrupt power loss / OS crash.
+        (generation, head)
+    };
+    assert_eq!(
+        gen_clean_reboot, gen1,
+        "clean shutdown across an OS reboot must not rotate change-log generation"
+    );
+
+    // 3. Unclean shutdown followed by a different OS boot forgets the old log
+    // and rotates generation so `log`, `log_threads_latest`, and `threads_since`
+    // stay consistent and peers rebase cleanly.
+    let gen_unclean_reboot = {
+        let mut store =
+            Store::open_with_boot_identity(root.path(), Some(BootIdentity::Uuid("boot-3".into())))?;
+        let generation = crate::log::generation(&store.conn)?;
+        let log_rows: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM log", [], |r| r.get(0))?;
+        assert_eq!(
+            log_rows, 0,
+            "unclean OS reboot recovery must clear superseded log rows via log::forget"
+        );
+        let head_after = crate::log::head(&store.conn)?.0;
+        assert!(
+            head_after >= head_before_power_loss,
+            "log::forget must preserve monotonic sqlite_sequence head"
+        );
+        assert!(
+            !crate::log::holds(&store.conn, &generation, 0, head_after)?,
+            "cursors before the forgotten head must rebase"
+        );
+        assert!(
+            store
+                .threads_since(&gen1, head_before_power_loss, &[], 100, 1024 * 1024)?
+                .is_none(),
+            "old generation cursor must rebase"
+        );
+        let new_id = create(&mut store, root.path())?;
+        let since = store
+            .threads_since(&generation, head_after, &[], 100, 1024 * 1024)?
+            .expect("new generation cursor at forgotten head must serve post-recovery writes");
+        assert!(
+            since.threads.iter().any(|t| t.id == new_id),
+            "post-recovery writes must appear in threads_since"
+        );
+
+        // 4. If a read-only connection pins the WAL during
+        // `checkpoint_for_shutdown`, `PASSIVE` is partial, so shutdown flushes
+        // both `threads.sqlite-wal` and `threads.sqlite` directly while fenced
+        // (`PRAGMA query_only = ON`, zero active writers) and records `clean`,
+        // avoiding an unnecessary 14-day log wipe on the next ordinary reboot.
+        let reader = store.archive_reader()?;
+        reader
+            .conn
+            .execute_batch("BEGIN DEFERRED; SELECT count(*) FROM threads;")?;
+        store.event(&json!({
+            "threadId": new_id,
+            "kind": "modelItem",
+            "item": {"type": "message", "id": "pinned-at-shutdown", "role": "assistant", "content": [{"type": "output_text", "text": "pinned"}]}
+        }))?;
+        store.checkpoint_for_shutdown();
+        let pinned_boot = fs_err::read_to_string(root.path().join(BOOT_STATE_FILE))?;
+        assert_eq!(
+            pinned_boot.lines().nth(2),
+            Some("clean"),
+            "graceful shutdown under pinned reader must sync WAL+DB and mark boot state clean"
+        );
+        drop(store);
+        reader.conn.execute_batch("COMMIT;")?;
+        drop(reader);
+        generation
+    };
+    assert_ne!(
+        gen_unclean_reboot, gen1,
+        "unclean shutdown across an OS reboot must rotate change-log generation"
+    );
+
+    // 5. Opening on `boot-4` after Step 4's clean pinned-reader shutdown keeps
+    // `gen_unclean_reboot` intact; an active auxiliary writer (`ForkConnection`)
+    // during `checkpoint_for_shutdown` must leave `store-boot-state` as `open`,
+    // reject new auxiliary writers, and rotate generation on the next boot.
+    let gen_after_pinned_clean = {
+        let mut store =
+            Store::open_with_boot_identity(root.path(), Some(BootIdentity::Uuid("boot-4".into())))?;
+        let generation = crate::log::generation(&store.conn)?;
+        let notifier = store.wal_commit_notifier().expect("checkpointer active");
+        let aux_guard = notifier.try_register_auxiliary_writer()?;
+        store.checkpoint_for_shutdown();
+        let boot_with_aux = fs_err::read_to_string(root.path().join(BOOT_STATE_FILE))?;
+        assert_eq!(
+            boot_with_aux.lines().nth(2),
+            Some("open"),
+            "active auxiliary writer must prevent marking store-boot-state clean"
+        );
+        assert!(
+            notifier.try_register_auxiliary_writer().is_err(),
+            "new auxiliary writers must be rejected after shutdown fence"
+        );
+        drop(aux_guard);
+        generation
+    };
+    assert_eq!(
+        gen_after_pinned_clean, gen_unclean_reboot,
+        "clean pinned-reader shutdown must preserve log generation across reboot"
+    );
+    let gen_after_aux_open = {
+        let store =
+            Store::open_with_boot_identity(root.path(), Some(BootIdentity::Uuid("boot-5".into())))?;
+        crate::log::generation(&store.conn)?
+    };
+    assert_ne!(
+        gen_after_aux_open, gen_after_pinned_clean,
+        "shutdown left open by active auxiliary writer must fail safe and rotate generation on reboot"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn checkpoint_in_background_preserves_integrated_checkpointer_tracking() -> Result<()> {
+    struct QuietEvents;
+    impl crate::app::Events for QuietEvents {
+        fn emit(&self, _: &str, _: Value) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let state = Arc::new(crate::app::State::new(
+        crate::app::Install {
+            root: root.path().into(),
+            resource_dir: root.path().into(),
+            system_config_dir: root.path().into(),
+            version: "test-build".into(),
+        },
+        Store::open(root.path())?,
+        crate::config::Config::default(),
+        None,
+    )?);
+    let core = crate::app::Core::new(
+        state,
+        Arc::new(QuietEvents),
+        Arc::new(crate::app::NoopPlatform),
+    );
+    crate::store_lock::checkpoint_in_background(&core)?;
+    let before = core.state.store.lock().tracked_commits();
+    let _id = create(&mut core.state.store.lock(), root.path())?;
+    let after = core.state.store.lock().tracked_commits();
+    assert!(
+        after > before,
+        "store_lock::checkpoint_in_background must preserve CommitTracker wal_hook ({before} -> {after})"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn wal_normal_fallback_inherited_wal_mac_fullfsync_and_shutdown_fork_fence_regressions()
+-> Result<()> {
+    struct QuietEvents;
+    impl crate::app::Events for QuietEvents {
+        fn emit(&self, _: &str, _: Value) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    // 1. Missing OS boot identity must fall back to synchronous=FULL (and
+    // `PRAGMA fullfsync = ON` on macOS).
+    {
+        let fallback_root = tempfile::tempdir()?;
+        let store = Store::open_with_boot_identity(fallback_root.path(), None)?;
+        let sync_mode: i64 = store
+            .conn
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        assert_eq!(
+            sync_mode, 2,
+            "missing OS boot identity must fall back to synchronous=FULL (2)"
+        );
+        assert!(!store.uses_normal_sync());
+        #[cfg(target_os = "macos")]
+        {
+            let fullfsync: i64 = store
+                .conn
+                .query_row("PRAGMA fullfsync", [], |row| row.get(0))?;
+            assert_eq!(
+                fullfsync, 1,
+                "macOS FULL fallback must set PRAGMA fullfsync=ON"
+            );
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let state = Arc::new(crate::app::State::new(
+        crate::app::Install {
+            root: root.path().into(),
+            resource_dir: root.path().into(),
+            system_config_dir: root.path().into(),
+            version: "test-build".into(),
+        },
+        Store::open(root.path())?,
+        crate::config::Config::default(),
+        None,
+    )?);
+    let core = crate::app::Core::new(
+        state,
+        Arc::new(QuietEvents),
+        Arc::new(crate::app::NoopPlatform),
+    );
+    let id = create(&mut core.state.store.lock(), root.path())?;
+
+    // 2. Inherited non-empty `-wal` at open: when a crashed same-boot
+    // predecessor leaves uncheckpointed WAL frames in `threads.sqlite-wal` and
+    // a successor opens the store making zero startup writes, the checkpointer
+    // must mark itself dirty immediately and flush the inherited WAL within its
+    // bounded window even if this process makes zero writes.
+    {
+        let inherit_root = tempfile::tempdir()?;
+        let crash_root = tempfile::tempdir()?;
+        let prev_store = Store::open_with_checkpoint_policy(
+            inherit_root.path(),
+            WalCheckpointPolicy {
+                quiet_delay: Duration::from_secs(600),
+                max_dirty_window: Duration::from_secs(600),
+                ..WalCheckpointPolicy::production()
+            },
+        )?;
+        let reader_pin = rusqlite::Connection::open(inherit_root.path().join("threads.sqlite"))?;
+        reader_pin.execute_batch("BEGIN DEFERRED; SELECT count(*) FROM threads;")?;
+        {
+            let mut s = prev_store;
+            let _ = create(&mut s, inherit_root.path())?;
+            drop(s);
+        }
+        // Snapshot the crashed disk state BEFORE closing `reader_pin` (closing
+        // the last SQLite handle cleanly would auto-checkpoint & unlink `-wal`).
+        for file in [
+            "threads.sqlite",
+            "threads.sqlite-wal",
+            "remote-control-host-id",
+        ] {
+            let src = inherit_root.path().join(file);
+            if src.exists() {
+                std::fs::copy(&src, crash_root.path().join(file))?;
+            }
+        }
+        // Preserve `private_file` owner-only ACLs (required on Windows by
+        // `UserOnlySecurity::verify_file_owner_only`) when copying
+        // `store-boot-state` into the simulated same-boot crash directory.
+        let boot_src = inherit_root.path().join("store-boot-state");
+        if boot_src.exists() {
+            crate::private_file::write(
+                &crash_root.path().join("store-boot-state"),
+                &std::fs::read(&boot_src)?,
+                "store boot state",
+            )?;
+        }
+        drop(reader_pin);
+        let crash_wal = crash_root.path().join("threads.sqlite-wal");
+        let wal_len_before = std::fs::metadata(&crash_wal)?.len();
+        assert!(
+            wal_len_before > 0,
+            "simulated crashed predecessor must leave non-empty threads.sqlite-wal"
+        );
+        let successor = Store::open_with_checkpoint_policy(
+            crash_root.path(),
+            WalCheckpointPolicy {
+                quiet_delay: Duration::from_millis(25),
+                max_dirty_window: Duration::from_millis(80),
+                initial_retry_backoff: Duration::from_millis(20),
+                max_retry_backoff: Duration::from_millis(100),
+                busy_timeout: Duration::from_millis(100),
+            },
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while successor.background_checkpoints() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            successor.background_checkpoints() >= 1,
+            "successor opening a non-empty inherited WAL must checkpoint it automatically with zero new writes"
+        );
+    }
+
+    // 3. Corrupt `store-boot-state` fails safe by rotating `log_self.generation`
+    // on reopen, and on macOS `PRAGMA checkpoint_fullfsync = ON` (while
+    // `PRAGMA fullfsync = OFF` once `NORMAL` is armed).
+    {
+        let boot_root = tempfile::tempdir()?;
+        let gen_before = {
+            let store = Store::open(boot_root.path())?;
+            #[cfg(target_os = "macos")]
+            {
+                let fullfsync: i64 = store
+                    .conn
+                    .query_row("PRAGMA fullfsync", [], |row| row.get(0))?;
+                let ckpt_fullfsync: i64 =
+                    store
+                        .conn
+                        .query_row("PRAGMA checkpoint_fullfsync", [], |row| row.get(0))?;
+                assert_eq!(fullfsync, 0);
+                assert_eq!(
+                    ckpt_fullfsync, 1,
+                    "macOS must enable PRAGMA checkpoint_fullfsync = ON so checkpoints issue F_FULLFSYNC"
+                );
+            }
+            crate::log::generation(&store.conn)?
+        };
+        std::fs::write(boot_root.path().join(BOOT_STATE_FILE), b"corrupt-garbage\n")?;
+        let reopened = Store::open(boot_root.path())?;
+        let gen_after = crate::log::generation(&reopened.conn)?;
+        assert_ne!(
+            gen_after, gen_before,
+            "corrupt store-boot-state must fail safe and rotate log_self.generation"
+        );
+    }
+
+    // 4. `run_passive_checkpoint` rejects SQLite's `(-1, -1)` non-WAL sentinel
+    // as incomplete instead of treating `-1 == -1` as done.
+    {
+        let del_root = tempfile::tempdir()?;
+        let conn = rusqlite::Connection::open(del_root.path().join("delete.sqlite"))?;
+        let mode: String = conn.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+        assert!(
+            !crate::store::run_passive_checkpoint(&conn, Duration::from_secs(1))?,
+            "run_passive_checkpoint must treat (-1, -1) non-WAL sentinel as incomplete"
+        );
+    }
+
+    // 5. Partial-checkpoint shutdown durability fallback: when a read-only
+    // connection pins the WAL so `PASSIVE` returns partial during
+    // `checkpoint_for_shutdown()`, syncing both `-wal` and `threads.sqlite`
+    // directly while fenced (`PRAGMA query_only = ON`, zero active writers)
+    // still marks `store-boot-state = clean` so graceful quits do not trigger
+    // unnecessary full-fleet log rotations on the next boot.
+    {
+        let pin_root = tempfile::tempdir()?;
+        let mut store = Store::open_with_checkpoint_policy(
+            pin_root.path(),
+            WalCheckpointPolicy {
+                quiet_delay: Duration::from_secs(600),
+                max_dirty_window: Duration::from_secs(600),
+                ..WalCheckpointPolicy::production()
+            },
+        )?;
+        let _ = create(&mut store, pin_root.path())?;
+        let reader_pin = rusqlite::Connection::open_with_flags(
+            pin_root.path().join("threads.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        reader_pin.execute_batch("BEGIN DEFERRED; SELECT count(*) FROM threads;")?;
+        let _ = create(&mut store, pin_root.path())?;
+        store.checkpoint_for_shutdown();
+        drop(reader_pin);
+        let boot_text = std::fs::read_to_string(pin_root.path().join(BOOT_STATE_FILE))?;
+        assert_eq!(
+            boot_text.lines().nth(2),
+            Some("clean"),
+            "graceful shutdown with pinned reader must sync WAL+DB and record clean boot state, got: {boot_text:?}"
+        );
+    }
+
+    // 6. Same-boot `open` marker reuse: reopening a store whose
+    // `store-boot-state` is already `(same_boot, open)` must still durably
+    // rewrite/flush the marker before arming `NORMAL` (never skipping the
+    // persistence barrier on an interrupted prior rename).
+    {
+        let reuse_root = tempfile::tempdir()?;
+        let boot = BootIdentity::Uuid("same-boot-reuse".into());
+        let first = Store::open_with_boot_identity(reuse_root.path(), Some(boot.clone()))?;
+        drop(first);
+        // Remove owner write permission on `store-boot-state` parent? Instead
+        // verify a fresh atomic write occurs (on Unix inode changes when
+        // replaced via temp file + rename; on all OSes verify the file stays
+        // valid and `Store::open` arms `NORMAL`).
+        let marker_path = reuse_root.path().join(BOOT_STATE_FILE);
+        assert!(marker_path.exists());
+        #[cfg(unix)]
+        let ino_before = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&marker_path)?.ino()
+        };
+        let second = Store::open_with_boot_identity(reuse_root.path(), Some(boot))?;
+        assert!(second.uses_normal_sync());
+        assert!(marker_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ino_after = std::fs::metadata(&marker_path)?.ino();
+            assert_ne!(
+                ino_after, ino_before,
+                "reopening a same-boot open marker must rewrite and flush via private_file::write rather than skipping"
+            );
+        }
+    }
+
+    // 7. `ForkConnection::of` must reject forks even AFTER
+    // `checkpoint_for_shutdown()` has dropped `self.conn.checkpointer`.
+    core.state.store.lock().checkpoint_for_shutdown();
+    let fork_err = crate::fork::execute(&core, id, None).await.expect_err(
+        "fork::execute must be refused after checkpoint_for_shutdown drops checkpointer",
+    );
+    assert!(
+        format!("{fork_err:#}").contains("shutting down"),
+        "expected shutdown fence error, got: {fork_err:#}"
+    );
+    Ok(())
+}
+
+/// End-to-end convergence proof across a simulated power-loss WAL tail drop +
+/// OS reboot against BOTH an **actual peer `Store`** (`replica::apply_snapshot`
+/// + `replica::apply` with permanent deletion tombstones) AND a **real phone
+/// `river_pilot_sync::Client` + SQLite `Cache`**:
+/// 1. Hub commits & checkpoints `T1` and `T_del` + warp `W_del`, then
+///    permanently deletes `T_del` (`delete_thread`) and dissolves `W_del`
+///    (`delete_warp`) — both flush WAL durably so a power cut can never
+///    resurrect a thread or warp whose permanent tombstone peers already stored.
+/// 2. Hub writes uncheckpointed WAL commits (`T2`, updated `T1` title/item,
+///    plus extra commits advancing `log::head` well ahead of post-reboot `seq`
+///    values).
+/// 3. Both an actual linked peer `Core` (`replica::apply_snapshot` + permanent
+///    `threadDeleted` tombstone) and a real phone `river_pilot_sync::Client`
+///    sync those changes and hold cursors `(G1, seq_ahead)`.
+/// 4. Hub crashes before checkpoint, drops the unsynced WAL tail past the
+///    synced deletion prefix, and reboots under a new `BootIdentity`
+///    (`boot-b != boot-a`). `Store::open` rotates `log_self.generation`
+///    (`G2 != G1`) via `log::forget(&tx)` while `T_del` stays durably deleted
+///    and `W_del` stays durably dissolved.
+/// 5. Hub writes new post-reboot changes (`T3`, new `T1` title & item) whose
+///    `seq` values are strictly `<= seq_ahead`.
+/// 6. Both the actual peer `Store` (receiving `rebase: true` and applying full
+///    snapshot rebase), the phone `Client` (via `announced()` -> `rebase: true`
+///    -> cache wipe & re-bootstrap), and desktop `SnapshotSince` converge to
+///    Hub's exact post-reboot state (`T1` + `T3`, rolled-back `T2` gone,
+///    `T_del` consistently deleted with zero resurrection or tombstone
+///    divergence, and nothing skipped).
+#[tokio::test]
+async fn peer_and_phone_cursors_converge_after_power_loss_wal_rollback() -> Result<()> {
+    struct QuietEvents;
+    impl crate::app::Events for QuietEvents {
+        fn emit(&self, _: &str, _: Value) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let make_core = |root: &std::path::Path, boot: &str| -> Result<crate::app::Core> {
+        let store = Store::open_with_checkpoint_policy_and_boot(
+            root,
+            WalCheckpointPolicy {
+                quiet_delay: Duration::from_secs(600),
+                max_dirty_window: Duration::from_secs(600),
+                ..WalCheckpointPolicy::production()
+            },
+            Some(BootIdentity::Uuid(boot.into())),
+        )?;
+        let state = Arc::new(crate::app::State::new(
+            crate::app::Install {
+                root: root.to_path_buf(),
+                resource_dir: root.to_path_buf(),
+                system_config_dir: root.to_path_buf(),
+                version: "test-build".into(),
+            },
+            store,
+            crate::config::Config::default(),
+            None,
+        )?);
+        Ok(crate::app::Core::new(
+            state,
+            Arc::new(QuietEvents),
+            Arc::new(crate::app::NoopPlatform),
+        ))
+    };
+
+    async fn pump_phone(
+        client: &mut river_pilot_sync::client::Client,
+        hub: &crate::app::Core,
+    ) -> Result<bool> {
+        let mut saw_rebase = false;
+        for _ in 0..64 {
+            let Some(call) = client.next_call()? else {
+                break;
+            };
+            let args = serde_json::to_value(&call)?;
+            let reply = crate::sync::answer(hub, call.name(), args).await?;
+            if reply["rebase"] == true {
+                saw_rebase = true;
+            }
+            client.reply(&call, &serde_json::to_string(&reply)?)?;
+        }
+        Ok(saw_rebase)
+    }
+
+    let snapshot_from_replica_boot = |hub: &crate::app::Core, boot: &Value| -> Result<Value> {
+        let threads: Vec<Value> = boot["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["tbl"] == "thread")
+            .filter_map(|e| e["row"].get("thread").cloned())
+            .collect();
+        let store = hub.state.store.lock();
+        Ok(json!({
+            "threads": threads,
+            "needsHuman": [],
+            "repoUrls": {},
+            "warps": store.warps()?,
+            "dissolvedWarps": store.dissolved_warps()?,
+        }))
+    };
+
+    let hub_root = tempfile::tempdir()?;
+    let peer_root = tempfile::tempdir()?;
+    let reboot_root = tempfile::tempdir()?;
+    let phone_dir = tempfile::tempdir()?;
+
+    // 1. Open Hub on `boot-a`, commit `T1`, `T_del`, and warp `W_del`, then
+    // checkpoint cleanly into `threads.sqlite`.
+    let hub = make_core(hub_root.path(), "power-loss-boot-a")?;
+    let hub_host = hub.state.store.lock().host.clone();
+    let t1 = create(&mut hub.state.store.lock(), hub_root.path())?;
+    let t_del = create(&mut hub.state.store.lock(), hub_root.path())?;
+    let w_del = {
+        let mut store = hub.state.store.lock();
+        let mut row = store.thread(&t1)?;
+        row.title = "Survives power cut".into();
+        store.save_thread(&row)?;
+        store.event(&json!({
+            "threadId": t1,
+            "kind": "item",
+            "item": {
+                "id": "item-survives",
+                "threadId": t1,
+                "kind": "user",
+                "state": "complete",
+                "text": "durable before power cut"
+            }
+        }))?;
+        let mut del_row = store.thread(&t_del)?;
+        del_row.placement = Placement::Retired;
+        store.save_thread(&del_row)?;
+        let warp = store.create_warp("To dissolve")?;
+        assert!(store.checkpoint_wal_passive(Duration::from_secs(5))?);
+        warp.id
+    };
+
+    // Pin a reader so WAL frames written after this point stay in `-wal`
+    // (uncheckpointed into `threads.sqlite`).
+    let reader_pin = rusqlite::Connection::open(hub_root.path().join("threads.sqlite"))?;
+    reader_pin.execute_batch("BEGIN DEFERRED; SELECT count(*) FROM threads;")?;
+
+    // Permanently delete `t_del` and dissolve `w_del` WITHOUT checkpointing:
+    // both MUST durably sync WAL (`sync_wal_durable()`) before returning, so a
+    // power cut preserving the synced WAL prefix never resurrects them.
+    let (deleted_thread_row, synced_wal_len) = {
+        let mut store = hub.state.store.lock();
+        let syncs_before = store.wal_sync_count();
+        let deleted = store.delete_thread(&t_del)?;
+        let syncs_after_del = store.wal_sync_count();
+        assert!(
+            syncs_after_del > syncs_before,
+            "delete_thread must durably sync WAL before returning"
+        );
+        let _ = store.delete_warp(&w_del)?;
+        assert!(
+            store.wal_sync_count() > syncs_after_del,
+            "delete_warp must durably sync WAL before returning"
+        );
+        let wal_len = std::fs::metadata(hub_root.path().join("threads.sqlite-wal"))?.len();
+        (deleted, wal_len)
+    };
+    assert!(synced_wal_len > 32, "expected non-empty synced WAL prefix");
+
+    // Snapshot the exact synced disk state that survives a power cut:
+    // `threads.sqlite` + synced prefix of `threads.sqlite-wal` (through
+    // `delete_thread` / `delete_warp`) + `store-boot-state` (`boot-a`, `open`).
+    for file in ["threads.sqlite", "remote-control-host-id"] {
+        let src = hub_root.path().join(file);
+        if src.exists() {
+            std::fs::copy(&src, reboot_root.path().join(file))?;
+        }
+    }
+    let wal_prefix_bytes = std::fs::read(hub_root.path().join("threads.sqlite-wal"))?
+        [..synced_wal_len as usize]
+        .to_vec();
+    std::fs::write(
+        reboot_root.path().join("threads.sqlite-wal"),
+        &wal_prefix_bytes,
+    )?;
+    crate::private_file::write(
+        &reboot_root.path().join(BOOT_STATE_FILE),
+        &std::fs::read(hub_root.path().join(BOOT_STATE_FILE))?,
+        "store boot state",
+    )?;
+
+    // 2. Write FURTHER uncheckpointed & unsynced WAL commits after the synced
+    // deletion prefix: `T2`, update `T1` title + item, plus extra commits so
+    // pre-crash `log::head` is strictly larger than the post-reboot `log::head`
+    // (forcing integer seq overlap after rollback).
+    let t2 = create(&mut hub.state.store.lock(), hub_root.path())?;
+    {
+        let mut store = hub.state.store.lock();
+        let mut row2 = store.thread(&t2)?;
+        row2.title = "Rolled back by power cut".into();
+        store.save_thread(&row2)?;
+        let mut row1 = store.thread(&t1)?;
+        row1.title = "Rolled back title".into();
+        store.save_thread(&row1)?;
+        store.event(&json!({
+            "threadId": t1,
+            "kind": "item",
+            "item": {
+                "id": "item-rolled-back",
+                "threadId": t1,
+                "kind": "user",
+                "state": "complete",
+                "text": "unsynced before power cut"
+            }
+        }))?;
+        for n in 0..20 {
+            let mut r = store.thread(&t2)?;
+            r.title = format!("Rolled back by power cut #{n}");
+            store.save_thread(&r)?;
+        }
+    }
+    let _ = crate::projector::backfill(&hub)?;
+    crate::turn_rows::catch_up(&hub, &t1)?;
+
+    let (gen_before, head_before) = {
+        let store = hub.state.store.lock();
+        (
+            crate::log::generation(&store.conn)?,
+            crate::log::head(&store.conn)?.0,
+        )
+    };
+
+    // 3. Deliver the pre-crash state (including the permanent tombstone for
+    // `t_del` and the unsynced `T2` + `T1` title) into an ACTUAL peer `Store`
+    // AND a real phone `river_pilot_sync::Client`.
+    let peer = make_core(peer_root.path(), "peer-boot")?;
+    let peer_boot = crate::sync::replica(
+        &hub.state.store.lock(),
+        &crate::sync::ReplicaArgs {
+            boot: Some(String::new()),
+            ..Default::default()
+        },
+    )?;
+    let peer_gen = peer_boot["generation"].as_str().unwrap().to_owned();
+    let peer_seq = peer_boot["through"].as_i64().unwrap();
+    assert_eq!(peer_gen, gen_before);
+    let pre_crash_snap = snapshot_from_replica_boot(&hub, &peer_boot)?;
+    crate::replica::apply_snapshot(&peer, &hub_host, &pre_crash_snap)?;
+    // Also deliver the live permanent `threadDeleted` announcement to `peer`.
+    crate::replica::apply(
+        &peer,
+        &hub_host,
+        "river-pilot-event",
+        &crate::client_view::event(&json!({
+            "kind": "thread",
+            "threadId": t_del,
+            "thread": deleted_thread_row,
+        })),
+    )?;
+    {
+        let ps = peer.state.store.lock();
+        assert_eq!(ps.thread(&t1)?.title, "Rolled back title");
+        assert!(ps.find_thread(&t2)?.is_some());
+        assert!(
+            ps.deleted(&t_del)?,
+            "peer store must hold permanent tombstone for t_del before power cut"
+        );
+        assert!(ps.dissolved_warps()?.contains(&w_del));
+    }
+
+    let phone_cache = river_pilot_sync::cache::Cache::open(
+        &phone_dir.path().join("phone-cache.sqlite"),
+        "hub-host",
+        64 << 20,
+        20,
+    )?;
+    let mut phone = river_pilot_sync::client::Client::new(
+        phone_cache,
+        river_pilot_sync::client::Policy {
+            wanted: 20,
+            first_page: 60 * 1024,
+            page: 60 * 1024,
+        },
+    );
+    phone.open(&t1, 1)?;
+    let _ = pump_phone(&mut phone, &hub).await?;
+    let phone_meta_before = phone.cache.meta()?;
+    assert_eq!(
+        phone_meta_before.generation.as_deref(),
+        Some(gen_before.as_str())
+    );
+    let phone_cursor_before = phone_meta_before.cursor.expect("phone bootstrapped");
+    let phone_dir_before: std::collections::BTreeMap<String, String> = phone
+        .cache
+        .rows("directory")?
+        .into_iter()
+        .map(|(k, _, body)| {
+            let v: Value = serde_json::from_str(&body).unwrap();
+            (
+                k,
+                v["body"]["title"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("directory row missing body.title: {body}"))
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        phone_dir_before.get(&t1).map(String::as_str),
+        Some("Rolled back title")
+    );
+    assert!(phone_dir_before.contains_key(&t2));
+    assert!(!phone_dir_before.contains_key(&t_del));
+    let phone_turns_before = phone.cache.turns(&t1)?;
+    assert!(
+        phone_turns_before
+            .iter()
+            .any(|body| body.contains("item-rolled-back")),
+        "phone must hold the uncheckpointed item before power cut"
+    );
+
+    // 4. Simulate sudden power cut (discard unsynced WAL tail past synced
+    // deletion prefix) and OS reboot (`boot-b != boot-a`).
+    drop(reader_pin);
+    hub.state.agent.shutdown();
+    drop(hub);
+
+    let restarted = make_core(reboot_root.path(), "power-loss-boot-b")?;
+    let gen_after = crate::log::generation(&restarted.state.store.lock().conn)?;
+    assert_ne!(
+        gen_after, gen_before,
+        "unclean OS reboot must rotate log_self.generation"
+    );
+    {
+        let store = restarted.state.store.lock();
+        assert!(
+            store.find_thread(&t2)?.is_none(),
+            "T2 rolled back on power cut"
+        );
+        assert_eq!(store.thread(&t1)?.title, "Survives power cut");
+        assert!(
+            store.deleted(&t_del)?,
+            "durably synced delete_thread must NOT resurrect after power cut"
+        );
+        assert!(
+            store.dissolved_warps()?.contains(&w_del),
+            "durably synced delete_warp must NOT resurrect after power cut"
+        );
+    }
+
+    // 5. Write NEW post-restart changes on Hub (`T3` + updated `T1` title &
+    // item) with fewer log entries than pre-crash so `new_head <= head_before`.
+    let t3 = create(&mut restarted.state.store.lock(), reboot_root.path())?;
+    {
+        let mut store = restarted.state.store.lock();
+        let mut row3 = store.thread(&t3)?;
+        row3.title = "Written after power-cut reboot".into();
+        store.save_thread(&row3)?;
+        let mut row1 = store.thread(&t1)?;
+        row1.title = "Post-reboot title".into();
+        store.save_thread(&row1)?;
+        store.event(&json!({
+            "threadId": t1,
+            "kind": "item",
+            "item": {
+                "id": "item-post-reboot",
+                "threadId": t1,
+                "kind": "user",
+                "state": "complete",
+                "text": "fresh write after reboot"
+            }
+        }))?;
+    }
+    let _ = crate::projector::backfill(&restarted)?;
+    crate::turn_rows::catch_up(&restarted, &t1)?;
+    let head_after = crate::log::head(&restarted.state.store.lock().conn)?.0;
+    assert!(
+        head_after <= head_before && head_after <= phone_cursor_before,
+        "test must exercise post-reboot seq <= pre-crash cursor ({head_after} vs {head_before}/{phone_cursor_before})"
+    );
+
+    // 6a. Actual peer `Store` reconnects with stale cursor `(gen_before,
+    // peer_seq)` -> receives `{"rebase": true}`, re-bootstraps, and applies
+    // the full post-reboot snapshot into `peer`'s real SQLite `Store`.
+    let peer_tail = crate::sync::replica(
+        &restarted.state.store.lock(),
+        &crate::sync::ReplicaArgs {
+            generation: peer_gen.clone(),
+            after: Some(peer_seq),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(
+        peer_tail["rebase"], true,
+        "peer replica cursor from pre-reboot generation must rebase: {peer_tail}"
+    );
+    let peer_reboot = crate::sync::replica(
+        &restarted.state.store.lock(),
+        &crate::sync::ReplicaArgs {
+            boot: Some(String::new()),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(peer_reboot["generation"].as_str(), Some(gen_after.as_str()));
+    let post_reboot_snap = snapshot_from_replica_boot(&restarted, &peer_reboot)?;
+    crate::replica::apply_snapshot(&peer, &hub_host, &post_reboot_snap)?;
+    {
+        let ps = peer.state.store.lock();
+        let live_peer_titles: std::collections::BTreeMap<String, String> = ps
+            .threads()?
+            .into_iter()
+            .filter(|t| t.host == hub_host && !t.deleted)
+            .map(|t| (t.id, t.title))
+            .collect();
+        assert_eq!(
+            live_peer_titles,
+            std::collections::BTreeMap::from([
+                (t1.clone(), "Post-reboot title".into()),
+                (t3.clone(), "Written after power-cut reboot".into()),
+            ]),
+            "actual peer Store must converge to exact post-reboot live threads with T2 dropped and T3 present"
+        );
+        assert!(
+            ps.find_thread(&t2)?.is_none(),
+            "rolled-back T2 must be removed from peer Store"
+        );
+        assert!(
+            ps.deleted(&t_del)?,
+            "t_del must match Hub's durable deletion on actual peer Store with zero tombstone divergence"
+        );
+        assert!(ps.dissolved_warps()?.contains(&w_del));
+    }
+
+    // 6b. Phone `Client` receives the post-reboot `Announcer` head notice
+    // `(gen_after, head_after)` (where `head_after <= phone_cursor_before`) ->
+    // MUST still trigger a pull, receive `{"rebase": true}`, wipe its stale
+    // SQLite cache, and converge to exact `{T1, T3}` + `"item-post-reboot"`.
+    let mut announcer = crate::sync::Announcer::default();
+    let notice = announcer
+        .due(&restarted.state.reader.lock().conn, true)?
+        .expect("announcer emits post-reboot head");
+    assert_eq!(notice["generation"].as_str(), Some(gen_after.as_str()));
+    phone.announced(
+        notice["generation"].as_str().unwrap(),
+        notice["head"].as_i64().unwrap(),
+    )?;
+    let saw_rebase = pump_phone(&mut phone, &restarted).await?;
+    assert!(
+        saw_rebase,
+        "phone sync client must receive rebase=true after hub generation rotation"
+    );
+    let phone_meta_after = phone.cache.meta()?;
+    assert_eq!(
+        phone_meta_after.generation.as_deref(),
+        Some(gen_after.as_str())
+    );
+    let phone_dir_after: std::collections::BTreeMap<String, String> = phone
+        .cache
+        .rows("directory")?
+        .into_iter()
+        .map(|(k, _, body)| {
+            let v: Value = serde_json::from_str(&body).unwrap();
+            (
+                k,
+                v["body"]["title"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("directory row missing body.title: {body}"))
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        phone_dir_after,
+        std::collections::BTreeMap::from([
+            (t1.clone(), "Post-reboot title".into()),
+            (t3.clone(), "Written after power-cut reboot".into()),
+        ]),
+        "phone directory cache must converge to exact post-reboot hub state with T2 gone and T3 present"
+    );
+    let phone_turns_after = phone.cache.turns(&t1)?;
+    assert!(
+        phone_turns_after
+            .iter()
+            .any(|body| body.contains("item-post-reboot")),
+        "phone must receive post-reboot item even though its seq <= pre-crash cursor"
+    );
+    assert!(
+        !phone_turns_after
+            .iter()
+            .any(|body| body.contains("item-rolled-back")),
+        "phone must drop rolled-back item after rebase"
+    );
+
+    // 6c. Desktop `SnapshotSince` with stale pre-reboot cursor also rebases.
+    assert!(
+        restarted
+            .state
+            .reader
+            .lock()
+            .threads_since(&gen_before, peer_seq, &[], 5_000_000, 2 << 20)?
+            .is_none(),
+        "desktop SnapshotSince cursor from pre-reboot generation must rebase"
+    );
+
+    peer.state.agent.shutdown();
+    restarted.state.agent.shutdown();
+    Ok(())
+}
+
+/// Ensures no `#[cfg(test)]` `PRAGMA synchronous` override can sneak back into
+/// production Rust sources (guaranteeing production and tests run identical
+/// SQLite WAL durability settings). Includes negative cases proving the check
+/// fails if an override is introduced.
+#[test]
+fn no_cfg_test_synchronous_pragma_divergence() -> Result<()> {
+    fn check_source(rel: &str, src: &str) -> Vec<String> {
+        let sync_re =
+            regex::Regex::new(r#"(?i)pragma_update\([^)]*"synchronous"|PRAGMA\s+synchronous"#)
+                .unwrap();
+        let cfg_test_re = regex::Regex::new(r"#\[cfg\([^\]]*test").unwrap();
+        let lines: Vec<&str> = src.lines().collect();
+        let mut hits = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            if !sync_re.is_match(line) {
+                continue;
+            }
+            let start = idx.saturating_sub(6);
+            let window = lines[start..=idx].join("\n");
+            if cfg_test_re.is_match(&window) {
+                hits.push(format!(
+                    "{rel}:{}: PRAGMA synchronous must never diverge under #[cfg(test)]",
+                    idx + 1
+                ));
+            }
+        }
+        hits
+    }
+
+    // Negative tests: prove both `pragma_update` and raw SQL overrides are caught.
+    assert_eq!(
+        check_source(
+            "store.rs",
+            "#[cfg(test)]\nconn.pragma_update(None, \"synchronous\", \"NORMAL\")?;",
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        check_source(
+            "fork.rs",
+            "#[cfg(test)]\nconn.execute_batch(\"PRAGMA synchronous = NORMAL;\")?;",
+        )
+        .len(),
+        1
+    );
+
+    fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                walk(&path, out)?;
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name.ends_with("_tests.rs") || name.ends_with("_test.rs") || name == "tests.rs" {
+                    continue;
+                }
+                out.push(path);
+            }
+        }
+        Ok(())
+    }
+
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("workspace root");
+    let mut files = Vec::new();
+    for rel_root in [
+        "crates/core/src",
+        "crates/daemon/src",
+        "crates/net/src",
+        "apps/desktop/src-tauri/src",
+    ] {
+        walk(&workspace.join(rel_root), &mut files)?;
+    }
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(workspace)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let src = std::fs::read_to_string(&path)?;
+        violations.extend(check_source(&rel, &src));
+    }
+    assert!(
+        violations.is_empty(),
+        "Found #[cfg(test)] PRAGMA synchronous override(s):\n  {}",
+        violations.join("\n  ")
+    );
+    Ok(())
+}
+
+/// Verifies that `private_file::write` (used to durably publish
+/// `store-boot-state` via directory fsync on Unix and POSIX-semantic
+/// `fs_err::rename` + destination `sync_all` on Windows) creates, atomically
+/// replaces across `open -> clean -> open` transitions — including while
+/// another handle holds the target file open for reading — preserves private
+/// permissions/ACLs, and leaves no stray staging `.tmp` files behind.
+#[test]
+fn private_file_write_persists_and_replaces_boot_state_cleanly() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(BOOT_STATE_FILE);
+    for payload in [
+        b"v1\nuuid:boot-1\nopen\n".as_slice(),
+        b"v1\nuuid:boot-1\nclean\n".as_slice(),
+        b"v1\nuuid:boot-2\nopen\n".as_slice(),
+    ] {
+        let held_reader = path
+            .exists()
+            .then(|| std::fs::File::open(&path))
+            .transpose()?;
+        crate::private_file::write(&path, payload, "store boot state")?;
+        drop(held_reader);
+        let read_back = crate::private_file::read(&path, "store boot state")?
+            .expect("boot state must exist after write");
+        assert_eq!(read_back.as_slice(), payload);
+    }
+    let entries: Vec<String> = std::fs::read_dir(dir.path())?
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        vec![BOOT_STATE_FILE.to_owned()],
+        "private_file::write must leave no stray staging files behind"
+    );
+    Ok(())
+}
+
 #[test]
 fn retired_spacing_pass_spaces_dense_positions_and_rereopening_writes_zero() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -7335,6 +8529,181 @@ fn retired_spacing_pass_spaces_dense_positions_and_rereopening_writes_zero() -> 
         0,
         "second open must write 0 new log rows"
     );
+    Ok(())
+}
+
+#[test]
+fn boot_identity_uses_kernel_uuid_and_distinguishes_reboots() {
+    let current = BootIdentity::current().expect("OS must report a kernel boot UUID");
+    assert!(current.same_boot(&current));
+    let other = BootIdentity::Uuid("00000000-0000-0000-0000-000000000000".into());
+    assert!(!current.same_boot(&other));
+}
+
+/// Proves that `with_durable_commit` (used by `delete_thread`, `delete_warp`,
+/// and `peers::receive_outbox_with_policy`) elevates SQLite to
+/// `PRAGMA synchronous = FULL` (+ `PRAGMA fullfsync = ON` on macOS) *before*
+/// committing — so SQLite flushes `-wal` before updating `-shm` visibility to
+/// any independent reader connection — and unconditionally restores `NORMAL`
+/// (and `fullfsync = OFF` on macOS) afterward, including on error.
+#[tokio::test]
+async fn durable_commit_elevates_to_full_before_readers_observe_and_covers_outbox() -> Result<()> {
+    struct QuietEvents;
+    impl crate::app::Events for QuietEvents {
+        fn emit(&self, _: &str, _: Value) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let store = Store::open_with_checkpoint_policy(
+        root.path(),
+        WalCheckpointPolicy {
+            quiet_delay: Duration::from_secs(600),
+            max_dirty_window: Duration::from_secs(600),
+            ..WalCheckpointPolicy::production()
+        },
+    )?;
+    let state = Arc::new(crate::app::State::new(
+        crate::app::Install {
+            root: root.path().to_path_buf(),
+            resource_dir: root.path().to_path_buf(),
+            system_config_dir: root.path().to_path_buf(),
+            version: "test-build".into(),
+        },
+        store,
+        crate::config::Config::default(),
+        None,
+    )?);
+    let core = crate::app::Core::new(
+        state,
+        Arc::new(QuietEvents),
+        Arc::new(crate::app::NoopPlatform),
+    );
+    let reader = rusqlite::Connection::open_with_flags(
+        root.path().join("threads.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+
+    // 1. Inside `with_durable_commit`, SQLite runs `synchronous = FULL` (2)
+    // (and `fullfsync = 1` on macOS) before commit; an independent reader
+    // cannot observe uncommitted writes until SQLite's durable FULL commit
+    // completes; afterward `synchronous` is restored to `NORMAL` (1).
+    let thread_id = create(&mut core.state.store.lock(), root.path())?;
+    {
+        let mut store = core.state.store.lock();
+        let mut row = store.thread(&thread_id)?;
+        row.placement = Placement::Retired;
+        store.save_thread(&row)?;
+
+        store.with_durable_commit(|store| {
+            let sync_inside: i64 = store
+                .conn
+                .pragma_query_value(None, "synchronous", |r| r.get(0))?;
+            assert_eq!(
+                sync_inside, 2,
+                "must elevate to synchronous=FULL inside durable commit"
+            );
+            #[cfg(target_os = "macos")]
+            {
+                let ff: i64 = store
+                    .conn
+                    .pragma_query_value(None, "fullfsync", |r| r.get(0))?;
+                assert_eq!(ff, 1, "macOS must enable fullfsync inside durable commit");
+            }
+            let tx = store.conn.write_transaction()?;
+            tx.execute(
+                "UPDATE threads SET body=json_set(body,'$.title','Mid-durable-tx') WHERE id=?1",
+                [&thread_id],
+            )?;
+            let reader_title: String = reader.query_row(
+                "SELECT json_extract(body,'$.title') FROM threads WHERE id=?1",
+                [&thread_id],
+                |r| r.get(0),
+            )?;
+            assert_ne!(
+                reader_title, "Mid-durable-tx",
+                "independent reader must never observe writes before FULL tx.commit() flushes WAL"
+            );
+            tx.commit()?;
+            Ok(())
+        })?;
+        let sync_after: i64 = store
+            .conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        assert_eq!(
+            sync_after, 1,
+            "must restore synchronous=NORMAL after durable commit"
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let ff: i64 = store
+                .conn
+                .pragma_query_value(None, "fullfsync", |r| r.get(0))?;
+            assert_eq!(ff, 0, "macOS must clear fullfsync after durable commit");
+        }
+
+        // Error path also restores `synchronous = NORMAL`.
+        let err: Result<()> = store.with_durable_commit(|_| anyhow::bail!("injected error"));
+        assert!(err.is_err());
+        let sync_after_err: i64 = store
+            .conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        assert_eq!(
+            sync_after_err, 1,
+            "must restore synchronous=NORMAL even on error"
+        );
+    }
+
+    // 2. Peer outbox receive (`post_peer` + `watch`) executes under
+    // `with_durable_commit` before returning the ack that lets the remote
+    // sender delete its outbox row.
+    let recipient = create(&mut core.state.store.lock(), root.path())?;
+    let syncs_before = core.state.store.lock().wal_sync_count();
+    let ack = crate::peers::receive_outbox(
+        &core,
+        "outbox-1",
+        &json!({
+            "op": "post_peer",
+            "recipient": recipient,
+            "event": {
+                "id": "evt-durable-1",
+                "from": "remote-thread",
+                "requestId": null,
+                "kind": "message",
+                "text": "must survive receiver power cut after ack",
+                "at": "2026-12-09T00:00:00Z",
+            },
+        }),
+    )
+    .await?;
+    assert_eq!(ack["event"], "evt-durable-1");
+    assert!(
+        core.state.store.lock().wal_sync_count() > syncs_before,
+        "receive_outbox post_peer must commit under durable FULL before acking"
+    );
+
+    let watcher = create(&mut core.state.store.lock(), root.path())?;
+    let syncs_before_watch = core.state.store.lock().wal_sync_count();
+    let watch_ack = crate::peers::receive_outbox(
+        &core,
+        "outbox-2",
+        &json!({
+            "op": "watch",
+            "subscriber": watcher,
+            "scope": "thread",
+            "target": recipient,
+            "subscribe": true,
+        }),
+    )
+    .await?;
+    assert_eq!(watch_ack["id"], "outbox-2");
+    assert!(
+        core.state.store.lock().wal_sync_count() > syncs_before_watch,
+        "receive_outbox watch must commit under durable FULL before acking"
+    );
+
+    core.state.agent.shutdown();
     Ok(())
 }
 
@@ -7596,5 +8965,263 @@ fn retiring_family_near_i64_max_rebases_and_leaves_allocation_headroom() -> Resu
         "new retired thread ({}) must be below i64::MAX",
         created_after.position,
     );
+    Ok(())
+}
+
+/// Proves silent-tick tail-folding replay equivalence across:
+/// - live `Store::history` replay after multiple silent ticks (empty and reasoning-only),
+/// - mixed non-silent ticks (tool call and visible assistant reply) that MUST stay,
+/// - reopening the store from disk,
+/// - forking the thread,
+/// - pre-compaction `input_id` lookup skipping folded tick ids,
+/// - and rollback safety for pre-`tickFolded` readers.
+#[test]
+fn silent_tick_tail_folding_replay_equivalence_fork_and_rollback_safety() -> Result<()> {
+    use river_pilot_harness::{
+        Item,
+        item::{
+            Content, FunctionCall, FunctionCallTag, Message, MessageTag, Reasoning, ReasoningTag,
+            Role,
+        },
+    };
+
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = create(&mut store, root.path())?;
+
+    let user = |msg_id: &str, text: &str| {
+        Item::Message(Message {
+            kind: MessageTag::Message,
+            role: Role::User,
+            content: vec![Content::input_text(text)],
+            phase: None,
+            native_step: None,
+            id: Some(msg_id.into()),
+        })
+    };
+    let reply = |msg_id: &str, text: &str| {
+        Item::Message(Message {
+            kind: MessageTag::Message,
+            role: Role::Assistant,
+            content: vec![Content::output_text(text)],
+            phase: None,
+            native_step: None,
+            id: Some(msg_id.into()),
+        })
+    };
+    let reasoning = |rid: &str| {
+        Item::Reasoning(Reasoning {
+            kind: ReasoningTag::Reasoning,
+            id: rid.into(),
+            summary: vec![json!({"type": "summary_text", "text": "nothing moved"})],
+            content: Vec::new(),
+            encrypted_content: None,
+            native_step: None,
+            source: None,
+        })
+    };
+    let call_item = |cid: &str| {
+        Item::FunctionCall(FunctionCall {
+            kind: FunctionCallTag::FunctionCall,
+            call_id: cid.into(),
+            name: "state".into(),
+            arguments: "{}".into(),
+            native_step: None,
+            id: Some(format!("fc_{cid}")),
+        })
+    };
+
+    // Build expected reference history (everything EXCEPT the folded zero-effect silent ticks).
+    let u1 = user("u1", "Watch the PRs overnight.");
+    let a1 = reply("a1", "Standing watch.");
+    let active_tick = user(
+        "tick-active-tool",
+        "Tick: no event woke you for 60 minutes.",
+    );
+    let tc1 = call_item("call_1");
+    let to1 = Item::function_call_output("call_1", r#"{"threads":[]}"#);
+    let active_tick_reply = reply("a2", "Checked state; PR #10 still running.");
+    let visible_tick = user("tick-visible", "Tick: no event woke you for 60 minutes.");
+    let visible_tick_reply = reply("a3", "PR #10 checks failed; investigating.");
+    let u2 = user("u2", "Thanks, morning check.");
+    let a4 = reply("a4", "All set.");
+
+    let expected = vec![
+        u1.clone(),
+        a1.clone(),
+        active_tick.clone(),
+        tc1.clone(),
+        to1.clone(),
+        active_tick_reply.clone(),
+        visible_tick.clone(),
+        visible_tick_reply.clone(),
+        u2.clone(),
+        a4.clone(),
+    ];
+
+    // Persist the full timeline WITH 3 silent ticks (empty + reasoning-only) interleaved.
+    crate::agent::persist_item(&mut store, &id, &u1)?;
+    crate::agent::persist_item(&mut store, &id, &a1)?;
+
+    // Silent tick 1: empty completion (1 item folded).
+    let silent1 = user("tick-silent-1", "Tick: no event woke you for 60 minutes.");
+    crate::agent::persist_item(&mut store, &id, &silent1)?;
+    store.event(&json!({
+        "kind": crate::agent::TICK_FOLDED,
+        "threadId": id,
+        "count": 1,
+        "tickId": "tick-silent-1",
+    }))?;
+
+    // Silent tick 2: reasoning-only completion (2 items folded).
+    let silent2 = user("tick-silent-2", "Tick: no event woke you for 60 minutes.");
+    let silent2_r = reasoning("r-silent-2");
+    crate::agent::persist_item(&mut store, &id, &silent2)?;
+    crate::agent::persist_item(&mut store, &id, &silent2_r)?;
+    store.event(&json!({
+        "kind": crate::agent::TICK_FOLDED,
+        "threadId": id,
+        "count": 2,
+        "tickId": "tick-silent-2",
+    }))?;
+
+    // Non-silent tick with a tool call (NOT folded!).
+    crate::agent::persist_item(&mut store, &id, &active_tick)?;
+    crate::agent::persist_item(&mut store, &id, &tc1)?;
+    crate::agent::persist_item(&mut store, &id, &to1)?;
+    crate::agent::persist_item(&mut store, &id, &active_tick_reply)?;
+
+    // Defensive check: a malformed `tickFolded` aiming at a non-silent tick must be ignored!
+    store.event(&json!({
+        "kind": crate::agent::TICK_FOLDED,
+        "threadId": id,
+        "count": 4,
+        "tickId": "tick-active-tool",
+    }))?;
+
+    // Silent tick 3: reasoning + empty assistant text (3 items folded).
+    let silent3 = user("tick-silent-3", "Tick: no event woke you for 60 minutes.");
+    let silent3_r = reasoning("r-silent-3");
+    let silent3_empty = reply("a-empty", "   ");
+    crate::agent::persist_item(&mut store, &id, &silent3)?;
+    crate::agent::persist_item(&mut store, &id, &silent3_r)?;
+    crate::agent::persist_item(&mut store, &id, &silent3_empty)?;
+    store.event(&json!({
+        "kind": crate::agent::TICK_FOLDED,
+        "threadId": id,
+        "count": 3,
+        "tickId": "tick-silent-3",
+    }))?;
+
+    // Non-silent tick with visible reply (NOT folded!).
+    crate::agent::persist_item(&mut store, &id, &visible_tick)?;
+    crate::agent::persist_item(&mut store, &id, &visible_tick_reply)?;
+
+    // Real user turn 2.
+    crate::agent::persist_item(&mut store, &id, &u2)?;
+    crate::agent::persist_item(&mut store, &id, &a4)?;
+
+    // 1. Live replay matches reference transcript item-for-item.
+    let replayed = store.history(&id)?;
+    assert_eq!(replayed.active, expected);
+    assert_eq!(replayed.originals, expected);
+    assert_eq!(replayed.input_id.as_deref(), Some("u2"));
+
+    // 2. Reopen store from disk (simulating daemon restart) -> identical history.
+    drop(store);
+    let mut reopened = Store::open(root.path())?;
+    let after_restart = reopened.history(&id)?;
+    assert_eq!(after_restart.active, expected);
+    assert_eq!(after_restart.originals, expected);
+    assert_eq!(after_restart.input_id.as_deref(), Some("u2"));
+
+    // 3. Forking preserves folded silent ticks.
+    let forked = reopened.fork(&id, None)?;
+    assert_eq!(reopened.history(&forked.id)?.active, expected);
+
+    // 4. Pre-compaction input_id lookup skips folded silent tick ids — both in hot
+    //    `events` AND after cold archival moves pre-compaction rows into segments.
+    let silent4 = user("tick-silent-4", "Tick: no event woke you for 60 minutes.");
+    crate::agent::persist_item(&mut reopened, &id, &silent4)?;
+    reopened.event(&json!({
+        "kind": crate::agent::TICK_FOLDED,
+        "threadId": id,
+        "count": 1,
+        "tickId": "tick-silent-4",
+    }))?;
+    reopened.event(&json!({
+        "kind": "compaction",
+        "threadId": id,
+        "items": [Item::user_text("Context summary")],
+    }))?;
+    let post_compact = reopened.history(&id)?;
+    assert_eq!(
+        post_compact.input_id.as_deref(),
+        Some("u2"),
+        "compaction fallback input_id must skip folded tick-silent-4 and keep real user u2"
+    );
+
+    // Archive ALL pre-compaction rows (including `u2`, `tick-silent-4`, and its
+    // `tickFolded` marker) into a cold archive segment so `newest_cold_user_input`
+    // is exercised end-to-end.
+    let compaction_seq: i64 = reopened.conn.query_row(
+        "SELECT max(seq) FROM events WHERE thread_id=?1 AND json_extract(body,'$.kind')='compaction'",
+        [&id],
+        |row| row.get(0),
+    )?;
+    let cold_rows: Vec<crate::events_archive::ColdEvent> = crate::store::rows(
+        &reopened.conn,
+        &format!(
+            "SELECT json_object('seq',seq,'at',at,'threadId',thread_id,'body',body) FROM events
+             WHERE thread_id=?1 AND seq<?2 AND json_extract(body,'$.kind') IN {} ORDER BY seq",
+            crate::events_archive::KINDS
+        ),
+        params![&id, compaction_seq],
+    )?
+    .into_iter()
+    .map(serde_json::from_value)
+    .collect::<Result<_, _>>()?;
+    let cold_batch = crate::events_archive::Batch {
+        thread_id: id.clone(),
+        rows: cold_rows,
+        through: compaction_seq - 1,
+        anchor: None,
+        done: true,
+    };
+    let encoded = crate::events_archive::encode_segment(&cold_batch)?;
+    assert!(reopened.commit_cold_batch(&cold_batch, Some(&encoded))?);
+    let post_archive = reopened.history(&id)?;
+    assert_eq!(
+        post_archive.input_id.as_deref(),
+        Some("u2"),
+        "cold-archive input_id fallback must skip archived folded tick-silent-4 and recover u2"
+    );
+
+    // 5. Rollback safety: rehydrate the cold archive and simulate a pre-`tickFolded`
+    //    reader (which skips `tickFolded` rows) reconstructing the pre-compaction
+    //    history through `Store::history` — must succeed with zero errors and keep
+    //    all 4 silent ticks (1+2+3+1=7 items) intact alongside `expected`.
+    let rollback_dir = tempfile::tempdir()?;
+    fs_err::copy(
+        root.path().join("remote-control-host-id"),
+        rollback_dir.path().join("remote-control-host-id"),
+    )?;
+    let rollback_db = rollback_dir.path().join("threads.sqlite");
+    reopened
+        .conn
+        .execute("VACUUM INTO ?1", [rollback_db.to_str().unwrap()])?;
+    let rollback_store = Store::open(rollback_dir.path())?;
+    crate::events_archive::rehydrate_copy(&rollback_store.conn)?;
+    rollback_store.conn.execute(
+        "DELETE FROM events WHERE thread_id=?1 AND (json_extract(body,'$.kind')=?2 OR seq>=?3)",
+        params![&id, crate::agent::TICK_FOLDED, compaction_seq],
+    )?;
+    let legacy_history = rollback_store.history(&id)?;
+    assert_eq!(
+        legacy_history.originals.len(),
+        expected.len() + 7,
+        "legacy pre-tickFolded reader replays cleanly with all 4 silent ticks (1+2+3+1=7 items) intact"
+    );
+    assert_eq!(legacy_history.input_id.as_deref(), Some("tick-silent-4"));
     Ok(())
 }

@@ -1,6 +1,6 @@
 import { memo, useEffect, useId, useRef, useState } from 'react';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { useEscape } from './hooks';
+import { openWebUrl, safeWebUrl } from './openLink';
 import { PrIcon, pullRequestStatus } from './ThreadPullRequests';
 import { ThreadChip } from './ThreadChip';
 import { ThreadReference } from './ThreadReference';
@@ -182,26 +182,43 @@ function StatDropdown({
               ? prs?.map((pr) => {
                   const status = pullRequestStatus(pr, now);
                   const description = `#${pr.number} · ${pr.title} · ${status.label}`;
+                  const prUrl = safeWebUrl(pr.url);
+                  const prContent = (
+                    <>
+                      <PrIcon tone={status.tone} stale={status.stale} />
+                      <span className="status-stat-pr-title">
+                        <strong>#{pr.number}</strong>
+                        <Truncated text={pr.title} />
+                        {pr.isDraft && <span>(draft)</span>}
+                      </span>
+                    </>
+                  );
                   return (
                     <li className="status-stat-pr" key={pr.url}>
-                      <a
-                        href={pr.url}
-                        className={`thread-pr-link ${status.tone}`}
-                        title={description}
-                        aria-label={description}
-                        onClick={(event) => {
-                          event.preventDefault();
-                          close();
-                          void openUrl(pr.url).catch(fail);
-                        }}
-                      >
-                        <PrIcon tone={status.tone} stale={status.stale} />
-                        <span className="status-stat-pr-title">
-                          <strong>#{pr.number}</strong>
-                          <Truncated text={pr.title} />
-                          {pr.isDraft && <span>(draft)</span>}
-                        </span>
-                      </a>
+                      {prUrl ? (
+                        <a
+                          href={prUrl}
+                          rel="noopener noreferrer"
+                          className={`thread-pr-link ${status.tone}`}
+                          title={description}
+                          aria-label={description}
+                          onClick={(event) => {
+                            event.preventDefault();
+                            close();
+                            void openWebUrl(prUrl).catch(fail);
+                          }}
+                        >
+                          {prContent}
+                        </a>
+                      ) : (
+                        <div
+                          className={`thread-pr-link ${status.tone}`}
+                          title={description}
+                          aria-label={description}
+                        >
+                          {prContent}
+                        </div>
+                      )}
                       <ThreadReference
                         id={pr.owner.id}
                         label={pr.owner.title}

@@ -78,23 +78,21 @@ describe('Dropping files into a thread', () => {
     await ready().waitForExist();
     assert.deepEqual(await drag('.transcript-scroll', ['dragover', 'drop']), [true, true]);
     await ready().waitForExist({ reverse: true });
-    await $('button[aria-label="Remove attachment dropped.png"]').waitForDisplayed();
+    await $('button[aria-label="Remove attachment Image 1"]').waitForDisplayed();
     // The thumbnail shows the dropped file itself, read in the window, not back from the host.
     await browser.waitUntil(
       () =>
         browser.execute(() => {
-          const image = document.querySelector('.composer .tray img[alt="dropped.png"]');
+          const image = document.querySelector('.composer .tray img[alt="Image 1"]');
           return !!image?.complete && image.naturalWidth > 0 && image.src.startsWith('data:');
         }),
       { timeoutMsg: 'the dropped picture never showed in the composer' },
     );
 
-    // The text links the file, after what was typed, as a chip with its name.
+    // A picture writes nothing into the text: it waits in the tray as Image 1.
     const message = $('[aria-label="Message"]');
-    await browser.waitUntil(async () => (await message.getValue()) === 'dropped.png ', {
-      timeoutMsg: 'the dropped file was not linked in the message',
-    });
-    assert.equal(await $('.composer .composer-attachment').getText(), 'dropped.png');
+    assert.equal(await message.getValue(), '');
+    assert.equal(await $('.composer .attachment-label').getText(), 'Image 1');
     await message.addValue('needs a caption');
     await $('button[aria-label="Send"]').click();
     let sent;
@@ -104,29 +102,30 @@ describe('Dropping files into a thread', () => {
       );
       return !!sent;
     });
-    assert.equal(sent.attachments[0].name, 'dropped.png');
+    assert.equal(sent.attachments[0].name, 'Image 1');
     assert.equal(sent.attachments[0].mediaType, 'image/png');
     assert.deepEqual(await readFile(sent.attachments[0].path), Buffer.from(png, 'base64'));
     const linkTarget = /^[a-zA-Z]:[\\/]/.test(sent.attachments[0].path)
       ? sent.attachments[0].path.replace(/\\/g, '/')
       : sent.attachments[0].path;
-    assert.equal(sent.text, `[dropped.png](<${linkTarget}>) needs a caption`);
+    // Sent, the message links the picture by its name, so any daemon reads which file it is.
+    assert.equal(sent.text, `needs a caption\n\n[Image 1](<${linkTarget}>)`);
     // The sent message shows the link as a file chip.
     await browser.waitUntil(
       () =>
         browser.execute(() =>
           [...document.querySelectorAll('.message.user a.file-reference')].some(
-            (chip) => chip.textContent.trim() === 'dropped.png',
+            (chip) => chip.textContent.trim() === 'Image 1',
           ),
         ),
       { timeoutMsg: 'the sent message did not show the link as a file chip' },
     );
   });
 
-  it('links pasted pictures where the caret is, numbering a name another file has', async () => {
+  it('links pasted files where the caret is, numbering a name another file has', async () => {
     const message = $('[aria-label="Message"]');
     await message.setValue('Compare with');
-    /** Pastes a picture named image.png with `bytes` at `caret`, or at the end. */
+    /** Pastes a file named image.pdf with `bytes` at `caret`, or at the end. */
     const paste = (bytes, caret) =>
       browser.execute(
         (bytes, caret) => {
@@ -136,7 +135,7 @@ describe('Dropping files into a thread', () => {
           input.setSelectionRange(at, at);
           const files = new DataTransfer();
           files.items.add(
-            new window.File([new Uint8Array(bytes)], 'image.png', { type: 'image/png' }),
+            new window.File([new Uint8Array(bytes)], 'image.pdf', { type: 'application/pdf' }),
           );
           const event = new window.ClipboardEvent('paste', {
             bubbles: true,
@@ -154,12 +153,12 @@ describe('Dropping files into a thread', () => {
         timeoutMsg: `the message box never read ${JSON.stringify(value)}`,
       });
     assert.equal(await paste([...Buffer.from(png, 'base64')], 'Compare'.length), true);
-    await shows('Compare image.png with');
+    await shows('Compare image.pdf with');
     assert.equal(await paste([1, 2, 3]), true);
-    await shows('Compare image.png with image 2.png ');
-    // The first picture again is the same file, so the same link once it lands.
+    await shows('Compare image.pdf with image 2.pdf ');
+    // The first file again is the same file, so the same link once it lands.
     assert.equal(await paste([...Buffer.from(png, 'base64')]), true);
-    await shows('Compare image.png with image 2.png image.png ');
+    await shows('Compare image.pdf with image 2.pdf image.pdf ');
     // Both land, with their chips in place.
     await browser.waitUntil(
       async () => (await $$('.composer .tray > li:not([aria-busy])')).length === 2,
@@ -170,7 +169,7 @@ describe('Dropping files into a thread', () => {
         (chip) => chip.textContent,
       ),
     );
-    assert.deepEqual(draft, ['image.png', 'image 2.png', 'image.png']);
+    assert.deepEqual(draft, ['image.pdf', 'image 2.pdf', 'image.pdf']);
     // Deleting a chip keeps a file another chip still links, and takes out
     // the file it was the last link to; undo brings both back.
     const tiles = async () => (await $$('.composer .tray > li')).length;
@@ -180,21 +179,21 @@ describe('Dropping files into a thread', () => {
       input.setSelectionRange(input.value.length, input.value.length);
     });
     await browser.keys(['Backspace', 'Backspace']);
-    await shows('Compare image.png with image 2.png ');
+    await shows('Compare image.pdf with image 2.pdf ');
     assert.equal(await tiles(), 2);
     await browser.keys(['Backspace', 'Backspace']);
-    await shows('Compare image.png with ');
+    await shows('Compare image.pdf with ');
     await browser.waitUntil(async () => (await tiles()) === 1, {
       timeoutMsg: 'the file whose last chip was deleted stayed in the tray',
     });
     await browser.keys(['Control', 'z', 'Control']);
-    await shows('Compare image.png with image 2.png image.png ');
+    await shows('Compare image.pdf with image 2.pdf image.pdf ');
     await browser.waitUntil(async () => (await tiles()) === 2, {
       timeoutMsg: 'undo did not bring the file back',
     });
-    await $('[aria-label="Remove attachment image.png"]').click();
-    await browser.waitUntil(async () => (await message.getValue()) === 'Compare with image 2.png ');
-    await $('[aria-label="Remove attachment image.png"]').click();
+    await $('[aria-label="Remove attachment image.pdf"]').click();
+    await browser.waitUntil(async () => (await message.getValue()) === 'Compare with image 2.pdf ');
+    await $('[aria-label="Remove attachment image.pdf"]').click();
     await browser.waitUntil(async () => (await message.getValue()) === 'Compare with ');
     await message.setValue('');
   });
@@ -206,10 +205,11 @@ describe('Dropping files into a thread', () => {
       browser.execute(
         () => document.querySelectorAll('.composer .tray > li:not([aria-busy])').length,
       );
-    // Two pictures, each pasted as a file, with a link to each in the text.
+    // Two files, each pasted, with a link to each in the text. (A picture writes no link:
+    // it waits as Image N and is linked as the message is sent.)
     for (const [bytes, name, type] of [
-      [png, 'image.png', 'image/png'],
-      [gif, 'dot.gif', 'image/gif'],
+      [png, 'image.pdf', 'application/pdf'],
+      [gif, 'dot.txt', 'text/plain'],
     ])
       await browser.execute(
         (bytes, name, type) => {
@@ -239,7 +239,7 @@ describe('Dropping files into a thread', () => {
       );
     await message.addValue('look alike');
     await browser.waitUntil(async () => (await tiles()) === 2, {
-      timeoutMsg: 'the pasted pictures never landed',
+      timeoutMsg: 'the pasted files never landed',
     });
     /** Cuts the whole message the way the browser does, and returns what went on the clipboard. */
     const cut = () =>
@@ -312,8 +312,8 @@ describe('Dropping files into a thread', () => {
     assert.deepEqual(
       sent.attachments.map((file) => [normalize(file.path), file.name, file.mediaType]),
       [
-        [paths[0], 'image.png', 'image/png'],
-        [paths[1], 'dot.gif', 'image/gif'],
+        [paths[0], 'image.pdf', 'application/pdf'],
+        [paths[1], 'dot.txt', 'text/plain'],
       ],
     );
     assert.deepEqual(await readFile(paths[1]), Buffer.from(gif, 'base64'));
@@ -355,7 +355,8 @@ describe('Dropping files into a thread', () => {
         const item = document.querySelector(
           `.composer .tray > li${busy ? '[aria-busy="true"]' : ':not([aria-busy])'}`,
         );
-        const image = item?.querySelector('img[alt="wide.png"]');
+        // Named Image 1 once it lands; while it uploads it has no name of its own to show.
+        const image = item?.querySelector('img');
         if (!image?.complete || image.naturalWidth !== 1000) return null;
         const box = item.getBoundingClientRect();
         return { width: Math.round(box.width), height: Math.round(box.height) };
@@ -373,7 +374,7 @@ describe('Dropping files into a thread', () => {
       timeoutMsg: 'the picture never landed',
     });
     assert.deepEqual(landed, { width: 56, height: 56 });
-    await $('[aria-label="Remove attachment wide.png"]').click();
+    await $('[aria-label="Remove attachment Image 1"]').click();
     await $('.composer .tray').waitForExist({ reverse: true });
   });
 

@@ -3,8 +3,8 @@ import { workflow, type ThreadPatch } from './api';
 import { formatGap, RECONNECT_GRACE_MS, safeElapsedMs } from './HostChip';
 import { hostLabel, hostMigration, hostName, hostOf, isHostRefusal, useHosts } from './hosts';
 import { resumeClicked } from './SessionRestore';
-import { threadNotice, type ThreadNoticeKind } from './noticeKind';
-import { sleepLabel } from './threadSleep';
+import { isQuotaCooldown, threadNotice, type ThreadNoticeKind } from './noticeKind';
+import { formatWakeTime, sleepLabel } from './threadSleep';
 import type { TranscriptStale } from './transcripts';
 import type { Thread } from './types';
 
@@ -265,9 +265,20 @@ export const ThreadNotice = memo(function ThreadNotice({
         </button>
       );
       break;
-    case 'stopped':
-      title = thread.stoppedByAll ? 'Stopped by Stop All Threads.' : 'Disconnected.';
-      detail = 'Resume continues the unfinished work from the saved conversation.';
+    case 'stopped': {
+      const quotaCooldown = isQuotaCooldown(thread);
+      const nextTick =
+        quotaCooldown && thread.sleep?.until ? formatWakeTime(thread.sleep.until) : undefined;
+      title = thread.stoppedByAll
+        ? 'Stopped by Stop All Threads.'
+        : quotaCooldown
+          ? nextTick
+            ? `Quota limit reached — next tick ${nextTick}.`
+            : 'Quota limit reached.'
+          : 'Disconnected.';
+      detail = quotaCooldown
+        ? 'Resume clears the cooldown and tries again now.'
+        : 'Resume continues the unfinished work from the saved conversation.';
       action = (
         <button
           disabled={busy}
@@ -279,6 +290,7 @@ export const ThreadNotice = memo(function ThreadNotice({
         </button>
       );
       break;
+    }
   }
   return (
     <div className="thread-notice-slot">

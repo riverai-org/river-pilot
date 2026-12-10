@@ -207,7 +207,7 @@ pub fn purge(core: &Core, id: &str, budget: usize) -> Result<bool> {
         crate::queue::emit(core, thread)?;
     }
     crate::needs_human::emit(core)?;
-    remove_dir(&core.state.root.join("captures").join(id))?;
+    remove_captures(core, id)?;
     crate::agent::sweep_tmpdirs(core);
     {
         let mut archive = core.state.archive.lock();
@@ -429,6 +429,13 @@ fn drop_vacated_warps(store: &mut Store, id: &str) -> Result<()> {
         [id],
     )?;
     Ok(())
+}
+
+/// Removes deleted thread `id`'s captures: here as it is purged, and by a
+/// copy that finished writing there after the purge
+/// (`agent::record_made_images`).
+pub(crate) fn remove_captures(core: &Core, id: &str) -> Result<()> {
+    remove_dir(&core.state.root.join("captures").join(id))
 }
 
 fn remove_dir(directory: &std::path::Path) -> Result<()> {

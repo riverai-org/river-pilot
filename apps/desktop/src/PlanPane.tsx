@@ -7,6 +7,7 @@ import {
   useEffectEvent,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -40,9 +41,11 @@ import { useLaunchCommitted } from './compose';
 import { useSubmitting } from './outbox';
 import { registerPlanDraft } from './planDrafts';
 import { rememberSavedPlan } from './planStore';
-import { copyRichSelection } from './richCopy';
+import { copyShownRichText } from './contentActions';
+import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
+import { copyRichSelection, elementRichHtml, markdownToRichHtml } from './richCopy';
 import { KeyConfig, pressed } from './keys';
-import { DocumentQuote, type QuoteTarget } from './QuoteSelection';
+import { DocumentQuote, quoteInMessage, type QuoteTarget } from './QuoteSelection';
 import { buildPlanClicked, completePlanClicked, trashPlanClicked } from './planButtons';
 import {
   briefHtmlSource,
@@ -194,7 +197,27 @@ function PlanSession({
   const showEditor = mode === 'editor';
   const isPlan = !plan || plan.kind === 'plan';
   const preview = useRef<HTMLDivElement>(null);
+  const contentMenu = useRef<ContentContextMenuHandle>(null);
+  const previewMarkdown = useMemo(() => {
+    if (showEditor || canRenderInlineHtml) return '';
+    return renderHtmlInline && latest
+      ? briefMarkdownFallback(latest, editing ? draft.plan : undefined)
+      : currentSource;
+  }, [
+    showEditor,
+    canRenderInlineHtml,
+    renderHtmlInline,
+    latest,
+    editing,
+    draft.plan,
+    currentSource,
+  ]);
+  const previewMarkdownRef = useRef(previewMarkdown);
+  useLayoutEffect(() => {
+    previewMarkdownRef.current = previewMarkdown;
+  }, [previewMarkdown]);
   const [renderedText, setRenderedText] = useState<string>();
+  const renderedTextRef = useRef<string | undefined>(undefined);
   const restorePreviewScroll = useCallback(() => {
     if (preview.current)
       preview.current.scrollTop = Number(localStorage.getItem(`${storageKey}-scroll`)) || 0;
@@ -754,6 +777,7 @@ function PlanSession({
             ref={preview}
             tabIndex={0}
             onCopy={copyRichSelection}
+            onContextMenu={(event) => contentMenu.current?.handleContextMenu(event)}
             onScroll={(event) =>
               localStorage.setItem(`${storageKey}-scroll`, String(event.currentTarget.scrollTop))
             }
@@ -761,15 +785,12 @@ function PlanSession({
             {overview}
             <div className="markdown">
               <DocumentMarkdown
-                text={
-                  renderHtmlInline && latest
-                    ? briefMarkdownFallback(latest, editing ? draft.plan : undefined)
-                    : currentSource
-                }
+                text={previewMarkdown}
                 cwd={workspacePath(thread)}
                 host={fileHost(thread) ?? null}
                 openDocument={view}
                 onReady={(text) => {
+                  renderedTextRef.current = text;
                   setRenderedText(text);
                   restorePreviewScroll();
                 }}
@@ -780,7 +801,38 @@ function PlanSession({
         </DocumentReaderLayout>
       )}
       {!showEditor && !canRenderInlineHtml && (
-        <DocumentQuote scroller={preview} target={quoteTarget} />
+        <>
+          <DocumentQuote scroller={preview} target={quoteTarget} />
+          <ContentContextMenu
+            ref={contentMenu}
+            scroller={preview}
+            quote={quoteTarget ? (text) => quoteInMessage(quoteTarget.threadId, text) : undefined}
+            quoteDisabled={quoteTarget?.locked ?? true}
+            documentCopy={
+              previewMarkdown.trim()
+                ? {
+                    label: isPlan
+                      ? 'Copy plan'
+                      : plan?.kind === 'brief'
+                        ? 'Copy brief'
+                        : 'Copy note',
+                    copy: (anchor) => {
+                      const text = previewMarkdownRef.current;
+                      if (!text.trim()) return;
+                      const body = preview.current?.querySelector('.markdown') ?? null;
+                      const domCurrent =
+                        body !== null &&
+                        renderedTextRef.current === text &&
+                        !body.querySelector('[aria-busy="true"], [role="alert"]');
+                      const html = domCurrent ? elementRichHtml(body) : markdownToRichHtml(text);
+                      copyShownRichText(text, html, anchor);
+                    },
+                  }
+                : undefined
+            }
+            label="Document actions"
+          />
+        </>
       )}
     </div>
   );

@@ -712,6 +712,8 @@ where
             app.manage(Quitting::default());
             app.manage(crate::update::record_launch());
             crate::window_events::start(app.handle());
+            #[cfg(target_os = "macos")]
+            crate::screenshots::start(app.handle());
             if cfg!(unix) || instance_for_setup.is_some() {
                 let signal_app = app.handle().clone();
                 let is_renamed = instance_for_setup.is_some();
@@ -990,6 +992,9 @@ where
             cancel_path_hash,
             open_external_file,
             open_image_file,
+            crate::dev_server::dev_server_here,
+            #[cfg(target_os = "macos")]
+            crate::screenshots::read_screenshot,
             write_document,
             rename_document,
             watch_document,
@@ -1029,6 +1034,7 @@ where
             crate::themes::open_themes_folder,
             crate::dock_icon::set_dock_icon,
             crate::licenses::third_party_notices,
+            crate::lookup::look_up_text,
             crate::window_fit::window_fit,
             crate::window_fit::set_edge_to_edge_full_screen,
             crate::compose::compose_load,

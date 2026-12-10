@@ -196,6 +196,12 @@
 .work-pr {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--accent);
+  text-decoration: none;
+}
+a.work-pr:hover,
+a.work-pr:focus-visible {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  text-decoration: underline;
 }
 .work-entry-title {
   display: grid;
@@ -218,20 +224,26 @@
   font-weight: 400;
 }
 .work-owner,
-.work-evidence button {
+.work-evidence button,
+.work-evidence-link {
   padding: 0;
   border: 0;
   background: transparent;
   text-align: left;
+  text-decoration: none;
 }
 .work-owner {
   color: var(--muted);
   font-size: 11px;
 }
 .work-owner:hover,
-.work-evidence button:hover {
+.work-owner:focus-visible,
+.work-evidence button:hover,
+.work-evidence-link:hover,
+.work-evidence-link:focus-visible {
   background: transparent;
   color: var(--text);
+  text-decoration: underline;
 }
 .work-evidence {
   font-size: 11px;
@@ -242,9 +254,11 @@
   padding-left: 14px;
   margin: 0 0 8px;
 }
-.work-evidence button {
+.work-evidence button,
+.work-evidence-link {
   color: var(--muted);
   overflow-wrap: anywhere;
+  cursor: pointer;
 }
 .work-planned summary {
   cursor: pointer;

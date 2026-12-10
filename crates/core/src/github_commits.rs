@@ -109,6 +109,11 @@ pub async fn resolve(
     if wanted.is_empty() {
         return Ok(answers);
     }
+    if crate::pr_poller::pollers().quota_paused() {
+        bail!(
+            "GitHub GraphQL quota is low; River Pilot paused commit lookups until the window resets"
+        );
+    }
     let mut args = vec![
         "api".to_owned(),
         "graphql".to_owned(),

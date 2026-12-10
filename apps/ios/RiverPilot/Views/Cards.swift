@@ -26,6 +26,7 @@ struct QuestionCard: View {
     /// card's Answer sends it with the chosen option, as the box does.
     @Binding var written: String
     private let sharesBox: Bool
+    private let onClearWritten: ((String) -> Void)?
     @State private var sending = false
     @State private var failed = false
     @State private var typing: Set<String> = []
@@ -37,7 +38,8 @@ struct QuestionCard: View {
 
     init(
         item: Item, hostId: String, store: ThreadStore, placement: RequestPlacement = .transcript,
-        answers: Binding<[String: Answer]>? = nil, written: Binding<String>? = nil, step: Int = 0
+        answers: Binding<[String: Answer]>? = nil, written: Binding<String>? = nil,
+        onClearWritten: ((String) -> Void)? = nil, step: Int = 0
     ) {
         self.item = item
         self.hostId = hostId
@@ -46,6 +48,7 @@ struct QuestionCard: View {
         _answers = answers ?? Binding.constant([:])
         _written = written ?? Binding.constant("")
         sharesBox = written != nil
+        self.onClearWritten = onClearWritten
         _local = State(initialValue: [:])
         _step = State(initialValue: step)
         owned = answers == nil
@@ -111,7 +114,9 @@ struct QuestionCard: View {
         .disabled(sending)
         .sheet(isPresented: $reading) {
             // The sheet edits the same answers, so progress and edits survive opening and closing it.
-            LongQuestionSheet(item: item, hostId: hostId, store: store, answers: shared, written: $written, step: shown)
+            LongQuestionSheet(
+                item: item, hostId: hostId, store: store, answers: shared, written: $written,
+                onClearWritten: onClearWritten, step: shown)
         }
     }
 
@@ -346,7 +351,14 @@ struct QuestionCard: View {
         Task {
             do {
                 try await store.answer(host: hostId, threadId: item.threadId, id: item.id, answers: answers)
-                if sentBox, written.trimmingCharacters(in: .whitespacesAndNewlines) == text { written = "" }
+                if sentBox {
+                    writing = nil
+                    if let onClearWritten {
+                        onClearWritten(text)
+                    } else if written.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+                        written = ""
+                    }
+                }
             } catch {
                 store.error = "Answering a question failed: \(error.localizedDescription)"
                 failed = true
@@ -441,12 +453,15 @@ struct LongQuestionSheet: View {
     let store: ThreadStore
     @Binding var answers: [String: Answer]
     @Binding var written: String
+    var onClearWritten: ((String) -> Void)? = nil
     var step = 0
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
-            QuestionCard(item: item, hostId: hostId, store: store, placement: .sheet, answers: $answers, written: $written, step: step)
+            QuestionCard(
+                item: item, hostId: hostId, store: store, placement: .sheet,
+                answers: $answers, written: $written, onClearWritten: onClearWritten, step: step)
                 .frame(maxHeight: .infinity, alignment: .top)
                 .background(Theme.Palette.page)
                 .navigationTitle("Question")

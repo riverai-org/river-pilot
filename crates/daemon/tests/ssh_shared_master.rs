@@ -12,8 +12,10 @@
 )]
 
 use std::{
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -52,30 +54,59 @@ impl Sshd {
             ensure!(made.success(), "ssh-keygen made no {key}");
         }
         fs_err::copy(path.join("client_key.pub"), path.join("authorized_keys"))?;
-        let port = std::net::TcpListener::bind("127.0.0.1:0")?
-            .local_addr()?
-            .port();
-        fs_err::write(
-            path.join("sshd_config"),
-            format!(
-                "Port {port}\nListenAddress 127.0.0.1\nHostKey {dir}/host_key\nAuthorizedKeysFile {dir}/authorized_keys\nPidFile none\nUsePAM no\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel ERROR\n",
-                dir = path.display()
-            ),
-        )?;
-        let sshd = Command::new(sshd)
-            .args(["-D", "-e", "-f"])
-            .arg(path.join("sshd_config"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let this = Self { dir, port, sshd };
-        let deadline = Instant::now() + WAIT;
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            ensure!(Instant::now() < deadline, "the private sshd never listened");
-            std::thread::sleep(Duration::from_millis(20));
+        for _ in 0..5 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")?
+                .local_addr()?
+                .port();
+            fs_err::write(
+                path.join("sshd_config"),
+                format!(
+                    "Port {port}\nListenAddress 127.0.0.1\nHostKey {dir}/host_key\nAuthorizedKeysFile {dir}/authorized_keys\nPidFile none\nUsePAM no\nStrictModes no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nLogLevel INFO\n",
+                    dir = path.display()
+                ),
+            )?;
+            let mut sshd = Command::new(sshd)
+                .args(["-D", "-e", "-f"])
+                .arg(path.join("sshd_config"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let stderr = sshd.stderr.take().context("piped sshd stderr")?;
+            let expected = format!("Server listening on 127.0.0.1 port {port}.");
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                let mut listened = false;
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    if line.contains(&expected) {
+                        listened = true;
+                        let _ = ready_tx.send(true);
+                        break;
+                    }
+                    line.clear();
+                }
+                if !listened {
+                    let _ = ready_tx.send(false);
+                }
+                let _ = std::io::copy(&mut reader, &mut std::io::sink());
+            });
+            match ready_rx.recv_timeout(WAIT) {
+                Ok(true) => return Ok(Self { dir, port, sshd }),
+                Ok(false) => {
+                    // Port bind race with another process: reap and pick a fresh port.
+                    let _ = sshd.kill();
+                    let _ = sshd.wait();
+                }
+                Err(_) => {
+                    let _ = sshd.kill();
+                    let _ = sshd.wait();
+                    anyhow::bail!("the private sshd never listened");
+                }
+            }
         }
-        Ok(this)
+        anyhow::bail!("the private sshd failed to bind a port after 5 attempts")
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -106,10 +137,23 @@ impl Drop for Sshd {
                 let name = entry.file_name();
                 if name.to_string_lossy().starts_with("cm-") {
                     let _ = Command::new("ssh")
-                        .arg("-o")
+                        .args([
+                            "-F",
+                            "/dev/null",
+                            "-o",
+                            "BatchMode=yes",
+                            "-o",
+                            "ControlMaster=no",
+                            "-o",
+                            "ControlPersist=no",
+                            "-o",
+                            "ProxyCommand=false",
+                            "-o",
+                        ])
                         .arg(format!("ControlPath={}", entry.path().display()))
                         .args(["-O", "exit", "probe"])
                         .stdin(Stdio::null())
+                        .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();
                 }
@@ -133,11 +177,29 @@ fn target(config: &Path) -> Target {
 }
 
 /// Whether a shared master for `probe` answers.
+///
+/// Overrides `ControlMaster`, `ControlPersist`, and `ProxyCommand` from
+/// `config`: OpenSSH's `muxclient()` calls `fatal()` when `connect()` fails
+/// for `-O check`, but if `connect()` races a dying master and
+/// `mux_client_hello_exchange()` fails mid-teardown, `muxclient()` returns
+/// `-1` and `ssh` falls through to open a fresh connection—which with
+/// `ControlMaster auto` + `ControlPersist` spawns a brand-new shared master
+/// in the test's own process group.
 fn master_answers(config: &Path) -> bool {
     Command::new("ssh")
         .arg("-F")
         .arg(config)
-        .args(["-O", "check", "probe"])
+        .args([
+            "-o",
+            "ControlMaster=no",
+            "-o",
+            "ControlPersist=no",
+            "-o",
+            "ProxyCommand=false",
+            "-O",
+            "check",
+            "probe",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

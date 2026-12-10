@@ -160,6 +160,9 @@ pub mod machine;
 pub mod machine_memory;
 #[cfg(test)]
 mod machine_memory_tests;
+pub mod made_images;
+#[cfg(test)]
+mod made_images_tests;
 pub mod memory;
 pub mod memory_agent;
 pub mod memory_dream;
@@ -250,6 +253,9 @@ mod plans_tests;
 pub mod pr;
 #[cfg(test)]
 mod pr_index_fixture_tests;
+pub mod pr_mentions;
+#[cfg(test)]
+mod pr_mentions_tests;
 pub mod pr_poller;
 #[cfg(test)]
 mod pr_poller_tests;

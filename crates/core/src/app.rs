@@ -821,7 +821,10 @@ pub fn start(core: &Core) {
         let mut last_sweep: Option<std::time::Instant> = None;
         loop {
             let sweep = last_sweep.is_none_or(|at| {
-                at.elapsed() >= crate::needs_human::REFRESH_INTERVAL.to_std().unwrap_or_default()
+                at.elapsed()
+                    >= crate::needs_human::REFRESH_INTERVAL
+                        .to_std()
+                        .unwrap_or_default()
             });
             if sweep {
                 last_sweep = Some(std::time::Instant::now());
@@ -829,38 +832,39 @@ pub fn start(core: &Core) {
                     error!(%error, "resolving workspace repository URLs");
                 }
             }
-            if let Err(error) = crate::needs_human::refresh_decisions(&handle).await {
-                error!(%error, "refreshing needs-you decisions");
-            }
-            let ids = crate::store::rows(
-                &handle.state.store.lock().conn,
-                "SELECT json_quote(thread_id) FROM prs WHERE json_extract(body,'$.state')='OPEN' AND (?1 OR (json_extract(body,'$.mergeable')='UNKNOWN' AND julianday(json_extract(body,'$.unknownSince'))>julianday('now',?2))) GROUP BY thread_id",
-                rusqlite::params![
-                    sweep,
-                    format!(
-                        "-{} seconds",
-                        crate::needs_human::UNKNOWN_RETRY_WINDOW.num_seconds()
-                    )
-                ],
-            );
-            match ids {
-                Ok(ids) => {
-                    for id in ids {
-                        if let Some(id) = id.as_str()
-                            && let Err(error) = crate::workflow::execute(
-                                &handle,
-                                id,
-                                "refresh_prs",
-                                json!({"automatic":true}),
-                                false,
-                            )
-                            .await
-                        {
-                            error!(%error,"refreshing background PR status");
+            let ids = handle.state.store.lock().pr_refresh_threads(sweep);
+            let refresh_threads = async {
+                match ids {
+                    Ok(ids) => {
+                        let results = futures_util::future::join_all(ids.into_iter().map(|id| {
+                            let handle = &handle;
+                            async move {
+                                crate::workflow::execute(
+                                    handle,
+                                    &id,
+                                    "refresh_prs",
+                                    json!({"automatic":true}),
+                                    false,
+                                )
+                                .await
+                            }
+                        }))
+                        .await;
+                        for result in results {
+                            if let Err(error) = result {
+                                error!(%error, "refreshing background PR status");
+                            }
                         }
                     }
+                    Err(error) => error!(%error, "listing PR owners for refresh"),
                 }
-                Err(error) => error!(%error,"listing PR owners for refresh"),
+            };
+            let (decisions, ()) = tokio::join!(
+                crate::needs_human::refresh_decisions(&handle),
+                refresh_threads,
+            );
+            if let Err(error) = decisions {
+                error!(%error, "refreshing needs-you decisions");
             }
             tokio::time::sleep(
                 crate::needs_human::UNKNOWN_RETRY

@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use river_pilot_daemon::ipc::{AsyncLocalListener, connect_async};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -213,61 +213,140 @@ fn local_stream_shutdown_both_is_sticky_before_and_during_read() -> Result<()> {
     Ok(())
 }
 
+const SUPERVISE_HELPER_MARKER: &str = "__river_pilot_supervise_child_helper__";
+const SUPERVISE_HELPER_PID_PREFIX: &str = "SUPERVISE_CHILD_PID=";
+
+#[test]
+#[ignore = "helper child process invoked by supervise_terminates_and_reaps_slow_starting_child_on_stop_event"]
+fn supervise_slow_starting_child_helper() {
+    use std::io::Write as _;
+
+    let args: Vec<String> = std::env::args().collect();
+    let invoked = args
+        .windows(2)
+        .any(|pair| pair[0] == "--skip" && pair[1] == SUPERVISE_HELPER_MARKER);
+    if !invoked {
+        return;
+    }
+    // Leading newline separates our marker from libtest's inline test-name output.
+    println!("\n{SUPERVISE_HELPER_PID_PREFIX}{}", std::process::id());
+    let _ = std::io::stdout().flush();
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+fn parse_helper_pid(log_text: &str) -> Option<u32> {
+    // Accept only complete newline-terminated lines so a concurrent partial
+    // write to the supervisor log cannot yield a truncated PID.
+    let mut rest = log_text;
+    while let Some((line, tail)) = rest.split_once('\n') {
+        rest = tail;
+        let line = line.trim_end_matches('\r');
+        if let Some(pid) = line.strip_prefix(SUPERVISE_HELPER_PID_PREFIX)
+            && let Ok(pid) = pid.parse::<u32>()
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
 #[test]
 fn supervise_terminates_and_reaps_slow_starting_child_on_stop_event() -> Result<()> {
+    struct SupervisorGuard {
+        stop_event: String,
+        handle: Option<std::thread::JoinHandle<Result<()>>>,
+    }
+
+    impl SupervisorGuard {
+        fn finish(mut self) -> Result<()> {
+            self.handle
+                .take()
+                .expect("supervisor handle present")
+                .join()
+                .expect("supervise thread panicked")
+        }
+    }
+
+    impl Drop for SupervisorGuard {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                let _ = river_pilot_installer::ipc::signal_named_event(&self.stop_event);
+                let _ = handle.join();
+            }
+        }
+    }
+
     let dir = tempfile::tempdir()?;
     let log = dir.path().join("daemon.log");
-    let pid_file = dir.path().join("child.pid");
     let stop_event = river_pilot_installer::ipc::supervisor_stop_event_name_for_path(
         &dir.path().join("daemon.sock"),
     );
     let daemon_stop_event =
         river_pilot_installer::ipc::stop_event_name_for_path(&dir.path().join("daemon.sock"));
 
-    // Spawn a child via `supervise` that writes its PID and sleeps for 60s without
-    // ever creating `daemon_stop_event` (simulating a daemon stuck in slow startup).
-    let ps_script = format!(
-        "$PID | Set-Content -Path '{}'; Start-Sleep -Seconds 60",
-        pid_file.display()
-    );
+    // Spawn the already-loaded test binary as a lightweight child that logs its
+    // PID and sleeps for 60s without ever creating `daemon_stop_event`
+    // (simulating a daemon stuck in slow startup), avoiding cold-starting
+    // legacy Windows PowerShell 5.1 (`powershell.exe` / .NET Framework 4.8).
+    let exe = std::env::current_exe()?
+        .to_str()
+        .context("current_exe path is not valid UTF-8")?
+        .to_owned();
     let cmd = vec![
-        "powershell.exe".to_owned(),
-        "-NoProfile".to_owned(),
-        "-Command".to_owned(),
-        ps_script,
+        exe,
+        "--ignored".to_owned(),
+        "--exact".to_owned(),
+        "supervise_slow_starting_child_helper".to_owned(),
+        "--skip".to_owned(),
+        SUPERVISE_HELPER_MARKER.to_owned(),
+        "--nocapture".to_owned(),
+        "--test-threads=1".to_owned(),
     ];
     let log_for_sup = log.clone();
     let stop_for_sup = stop_event.clone();
     let daemon_stop_for_sup = daemon_stop_event.clone();
-    let sup = std::thread::spawn(move || {
-        river_pilot_daemon::control::supervise_with_grace(
-            &log_for_sup,
-            Some(&stop_for_sup),
-            Some(&daemon_stop_for_sup),
-            &cmd,
-            Duration::from_secs(2),
-        )
-    });
+    let sup = SupervisorGuard {
+        stop_event: stop_event.clone(),
+        handle: Some(std::thread::spawn(move || {
+            river_pilot_daemon::control::supervise_with_grace(
+                &log_for_sup,
+                Some(&stop_for_sup),
+                Some(&daemon_stop_for_sup),
+                &cmd,
+                Duration::from_secs(2),
+            )
+        })),
+    };
 
-    // Wait for the child to write its PID.
+    // Wait for the child to emit its PID to the supervisor log.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let child_pid: u32 = loop {
-        if let Ok(text) = std::fs::read_to_string(&pid_file)
-            && let Ok(pid) = text.trim().parse::<u32>()
+        if let Ok(text) = std::fs::read_to_string(&log)
+            && let Some(pid) = parse_helper_pid(&text)
         {
             break pid;
         }
+        if sup
+            .handle
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
+            sup.finish()?;
+            let logged = std::fs::read_to_string(&log).unwrap_or_default();
+            anyhow::bail!("supervise exited before child logged its PID; log:\n{logged}");
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "child did not write its PID in time"
+            "child did not log its PID in time; log:\n{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(50));
     };
 
     // Signal the supervisor stop event and confirm `supervise` exits cleanly
-    // (after its 5s grace window + kill + wait) with the child terminated.
+    // (after its 2s grace window + kill + wait) with the child terminated.
     assert!(river_pilot_installer::ipc::signal_named_event(&stop_event)?);
-    sup.join().expect("supervise thread panicked")?;
+    sup.finish()?;
     assert!(
         !river_pilot_daemon::owner::running(child_pid),
         "supervise must terminate and reap child pid {child_pid} before returning"

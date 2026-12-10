@@ -1,7 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { useEffect, useRef, useState } from 'react';
 import { backend } from './api';
+import { openWebUrl } from './openLink';
 import { claimEscape } from './hooks';
 import { loadHosts } from './hosts';
 import { imeKey } from './keys';
@@ -253,7 +253,7 @@ export function AddHost({
     if (!waiting || opened.current.has(waiting)) return;
     opened.current.add(waiting);
     // The page may be opened on another device: one that does not open here is no error.
-    void openUrl(waiting).catch(() => {});
+    void openWebUrl(waiting).catch(() => {});
   }, [waiting]);
 
   const busy = phase.kind === 'installing' || phase.kind === 'adding';
@@ -507,7 +507,7 @@ export function HostSteps({
                   {host} uses Tailscale SSH, which asks you to approve this connection in your
                   browser.
                 </span>
-                <button type="button" onClick={() => void openUrl(step.check!).catch(() => {})}>
+                <button type="button" onClick={() => void openWebUrl(step.check!).catch(() => {})}>
                   Open sign-in page
                 </button>
               </div>

@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { prCheckPreview, prMergeTokens } from '../src/prMergeTokens';
+import { gatingChecks, prCheckPreview, prMergeTokens } from '../src/prMergeTokens';
 import type { PullRequest } from '../src/types';
 
 const pr: PullRequest = {
@@ -123,4 +123,51 @@ it('shows a queued PR as queued, not awaiting a merge, and an ejected one with i
       mergeQueue: { state: 'ejected', reason: 'merge_conflict', at: '' },
     }),
   ).toEqual(['conflicts', 'removed from merge queue']);
+});
+
+it('counts only required checks when required checks are present, including lean snapshots', () => {
+  const withRequired: Partial<PullRequest> = {
+    checks: 'passed',
+    reviewDecision: 'REVIEW_REQUIRED',
+    checkDetails: [
+      { name: 'CI', state: 'passed', link: 'https://ci.example/ci', required: true },
+      { name: 'Advisory fail', state: 'failed', link: 'https://ci.example/a', required: false },
+      { name: 'Advisory pending', state: 'pending', link: 'https://ci.example/b', required: false },
+    ],
+  };
+  expect(gatingChecks({ ...pr, ...withRequired }).map((c) => c.name)).toEqual(['CI']);
+  expect(labels(withRequired)).toEqual(['review required']);
+
+  // Lean snapshot where passed required checks were stripped, leaving only advisory failures.
+  const leanAdvisory: Partial<PullRequest> = {
+    checks: 'passed',
+    reviewDecision: 'REVIEW_REQUIRED',
+    checkDetails: [
+      { name: 'Advisory fail', state: 'failed', link: 'https://ci.example/a', required: false },
+      { name: 'Advisory pending', state: 'pending', link: 'https://ci.example/b', required: false },
+    ],
+  };
+  expect(gatingChecks({ ...pr, ...leanAdvisory })).toEqual([]);
+  expect(labels(leanAdvisory)).toEqual(['review required']);
+
+  // Lean snapshot where required checks were cancelled and stripped, leaving advisory failures.
+  const leanCancelled: Partial<PullRequest> = {
+    checks: 'cancelled',
+    checkDetails: [
+      { name: 'Advisory fail', state: 'failed', link: 'https://ci.example/a', required: false },
+      { name: 'Advisory pending', state: 'pending', link: 'https://ci.example/b', required: false },
+    ],
+  };
+  expect(gatingChecks({ ...pr, ...leanCancelled })).toEqual([]);
+  expect(labels(leanCancelled)).toEqual([]);
+
+  // Repo with no required checks (checks === 'failed' and all required: false): still counts failures.
+  const unprotected: Partial<PullRequest> = {
+    checks: 'failed',
+    checkDetails: [
+      { name: 'Lint', state: 'failed', link: 'https://ci.example/lint', required: false },
+    ],
+  };
+  expect(gatingChecks({ ...pr, ...unprotected }).map((c) => c.name)).toEqual(['Lint']);
+  expect(labels(unprotected)).toEqual(['1 failing']);
 });

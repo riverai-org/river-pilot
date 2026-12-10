@@ -4,7 +4,7 @@ import SwiftUI
 struct ThreadView: View {
     let model: AppModel
     let key: ThreadKey
-    @State private var draft = ""
+    @State private var draft = ComposerDraft()
     @State private var stopAction = ActionSubmission()
     @State private var atBottom = true
     @State private var visibleEntryID: String?
@@ -298,7 +298,10 @@ struct ThreadView: View {
                         Group {
                             if docked.kind == .question {
                                 // The card scrolls a long question itself and keeps Skip and Answer in view.
-                                QuestionCard(item: docked, hostId: key.host, store: store, placement: .docked, answers: $dockedAnswers, written: $draft)
+                                QuestionCard(
+                                    item: docked, hostId: key.host, store: store, placement: .docked,
+                                    answers: $dockedAnswers, written: $draft.text(for: draft.generation),
+                                    onClearWritten: { clearDraftIfUnchanged(matchingTrimmed: $0) })
                             } else {
                                 ScrollView { ApprovalCard(item: docked, hostId: key.host, store: store, placement: .docked) }
                                     .scrollBounceBehavior(.basedOnSize)
@@ -417,7 +420,7 @@ struct ThreadView: View {
                     }
                     if send.command == nil {
                         Button("Restore") {
-                            draft = send.item.text
+                            restoreDraft(send.item.text)
                             store.discardPending(key, id: send.id)
                         }
                         .disabled(!draft.isEmpty)
@@ -430,11 +433,23 @@ struct ThreadView: View {
         }
     }
 
-    private func sendMessage(_ text: String, delivery: Delivery) {
+    private func sendMessage(delivery: Delivery) {
+        guard let text = draft.takeForSend() else { return }
+        composerFocused = false
         atBottom = true
         keeper.cancel()
         store.send(host: key.host, threadId: key.thread, prompt: text, delivery: delivery)
-        draft = ""
+    }
+
+    private func clearDraftIfUnchanged(matchingTrimmed text: String) {
+        if draft.clearIfUnchanged(matchingTrimmed: text) {
+            composerFocused = false
+        }
+    }
+
+    private func restoreDraft(_ text: String) {
+        draft.restore(text)
+        composerFocused = false
     }
 
     /// The message box: a glass capsule, Stop as a plain square while the
@@ -443,17 +458,23 @@ struct ThreadView: View {
     /// docked, a message answers it.
     @ViewBuilder
     private func composer(host: HostState, thread: RiverPilotThread, docked: Item?) -> some View {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = draft.trimmedText
         let question = docked.flatMap { $0.kind == .question && ($0.request?.questions?.count ?? 0) == 1 ? $0.request?.questions?.first : nil }
         let sendable = !text.isEmpty && !answering && (host.online || store.queuesSends(key))
+        let session = draft.generation
         HStack(alignment: .bottom, spacing: 4) {
-            TextField(question == nil ? "Message…" : "Or answer in your own words…", text: $draft, axis: .vertical)
-                .lineLimit(1...6)
-                .padding(.vertical, 8)
-                .padding(.leading, 12)
-                .frame(minHeight: 40)
-                .focused($composerFocused)
-                .accessibilityIdentifier("composer")
+            TextField(
+                question == nil ? "Message…" : "Or answer in your own words…",
+                text: $draft.text(for: session),
+                axis: .vertical
+            )
+            .lineLimit(1...6)
+            .padding(.vertical, 8)
+            .padding(.leading, 12)
+            .frame(minHeight: 40)
+            .focused($composerFocused)
+            .accessibilityIdentifier("composer")
+            .id(session)
             if thread.isRunning {
                 Button {
                     guard let request = stopAction.begin() else { return }
@@ -483,12 +504,13 @@ struct ThreadView: View {
                 .accessibilityIdentifier("stop")
             }
             Button {
-                guard !text.isEmpty else { return }
                 if let docked, let question {
-                    answer(docked, question: question, text: text)
+                    let current = draft.trimmedText
+                    guard !current.isEmpty else { return }
+                    answer(docked, question: question, text: current)
                     return
                 }
-                sendMessage(text, delivery: thread.sendDelivery)
+                sendMessage(delivery: thread.sendDelivery)
             } label: {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 16, weight: .bold))
@@ -508,6 +530,7 @@ struct ThreadView: View {
 
     /// Answers the docked question with what the box holds, and the option chosen, if any.
     private func answer(_ item: Item, question: Question, text: String) {
+        guard !answering else { return }
         let answer = (dockedAnswers[question.id] ?? Answer()).written(text)
         answering = true
         answerFailed = false
@@ -515,13 +538,26 @@ struct ThreadView: View {
             do {
                 try await store.answer(host: key.host, threadId: item.threadId, id: item.id, answers: [question.id: answer])
                 // Only what was sent is cleared; words typed since stay.
-                if draft.trimmingCharacters(in: .whitespacesAndNewlines) == text { draft = "" }
+                clearDraftIfUnchanged(matchingTrimmed: text)
             } catch {
                 store.error = "Answering a question failed: \(error.localizedDescription)"
                 answerFailed = true
             }
             answering = false
         }
+    }
+}
+
+extension Binding where Value == ComposerDraft {
+    /// A `TextField` binding tied to one editing `session`. Once `ComposerDraft.clear()`
+    /// or `restore(_:)` advances `generation`, reads return empty and late writes from
+    /// the dismantled field are dropped.
+    @MainActor
+    func text(for session: Int) -> Binding<String> {
+        Binding<String>(
+            get: { wrappedValue.text(for: session) },
+            set: { _ = wrappedValue.update($0, from: session) }
+        )
     }
 }
 

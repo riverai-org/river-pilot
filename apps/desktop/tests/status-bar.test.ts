@@ -21,7 +21,8 @@ describe('update channel badge', () => {
       channel: 'main',
       development: false,
       label: 'Main',
-      title: 'Update channel: Main · Installed build: 261002-deadbeef (Release). Open update settings.',
+      title:
+        'Update channel: Main · Installed build: 261002-deadbeef (Release). Open update settings.',
     },
     {
       installedChannel: 'main',
@@ -35,7 +36,8 @@ describe('update channel badge', () => {
       channel: 'release',
       development: false,
       label: 'Release',
-      title: 'Update channel: Release · Installed build: 261002-deadbeef (Main). Open update settings.',
+      title:
+        'Update channel: Release · Installed build: 261002-deadbeef (Main). Open update settings.',
     },
     {
       installedChannel: 'release',
@@ -254,11 +256,35 @@ describe('a worktree cleanup removed', () => {
         thread,
       }),
     );
-    expect(html).toContain('Worktree removed after PR #7 merged');
+    expect(html).toContain('Worktree removed after ');
+    expect(html).toContain(
+      '<a class="setup-pr-link" href="https://github.com/o/r/pull/7" rel="noopener noreferrer"',
+    );
+    expect(html).toContain('>PR #7</a> merged');
     expect(html).toContain('river-pilot/feature-2');
     expect(html).toContain('aria-label="Recreate the worktree now"');
     expect(html).toContain('aria-label="Dismiss the removed worktree note"');
     expect(html).not.toContain('role="alert"');
+
+    // Unsafe PR URLs stay plain text rather than becoming links.
+    const unsafe = renderToStaticMarkup(
+      createElement(StatusBar, {
+        attach: { state: 'local' },
+        refreshAll: () => {},
+        openHosts: () => {},
+        threads: [],
+        config: defaultConfig,
+        home: '',
+        fail: () => {},
+        openEndpoints: () => {},
+        thread: {
+          ...thread,
+          worktreeRemoved: { ...thread.worktreeRemoved!, pullRequest: 'javascript:alert(1)' },
+        },
+      }),
+    );
+    expect(unsafe).toContain('Worktree removed after PR #7 merged');
+    expect(unsafe).not.toContain('setup-pr-link');
   });
 });
 

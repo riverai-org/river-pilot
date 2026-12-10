@@ -59,9 +59,11 @@ import {
   savesWaiting,
   useDocumentSaves,
 } from './documentSaves';
-import { copyRichSelection } from './richCopy';
+import { copyShownRichText } from './contentActions';
+import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
+import { copyRichSelection, elementRichHtml, markdownToRichHtml } from './richCopy';
 import { KeyConfig, pressed } from './keys';
-import { DocumentQuote, type QuoteTarget } from './QuoteSelection';
+import { DocumentQuote, quoteInMessage, type QuoteTarget } from './QuoteSelection';
 
 window.addEventListener('beforeunload', (event) => {
   if (unsavedDraftErrors.size) {
@@ -177,6 +179,7 @@ export default function FileEditor({
   const generation = useRef(0);
   const editor = useRef<EditorView | null>(null);
   const rendered = useRef<HTMLDivElement>(null);
+  const contentMenu = useRef<ContentContextMenuHandle>(null);
   const dirty = !!buffer && (!!buffer.retainText || buffer.text !== buffer.base.content);
   const conflict =
     !!buffer && (buffer.base.hash !== buffer.disk.hash || buffer.base.path !== buffer.disk.path);
@@ -588,6 +591,7 @@ export default function FileEditor({
                   tabIndex={0}
                   ref={rendered}
                   onCopy={copyRichSelection}
+                  onContextMenu={(event) => contentMenu.current?.handleContextMenu(event)}
                 >
                   <div className="markdown">
                     <Markdown
@@ -600,6 +604,29 @@ export default function FileEditor({
                 </div>
               </DocumentReaderLayout>
               <DocumentQuote scroller={rendered} target={quoteTarget} />
+              <ContentContextMenu
+                ref={contentMenu}
+                scroller={rendered}
+                quote={
+                  quoteTarget ? (text) => quoteInMessage(quoteTarget.threadId, text) : undefined
+                }
+                quoteDisabled={quoteTarget?.locked ?? true}
+                documentCopy={
+                  buffer.text.trim()
+                    ? {
+                        label: 'Copy file',
+                        copy: (anchor) => {
+                          const text = current.current?.text ?? buffer.text;
+                          if (!text.trim()) return;
+                          const body = rendered.current?.querySelector('.markdown');
+                          const html = body ? elementRichHtml(body) : markdownToRichHtml(text);
+                          copyShownRichText(text, html, anchor);
+                        },
+                      }
+                    : undefined
+                }
+                label="Document actions"
+              />
             </>
           )}
         </>

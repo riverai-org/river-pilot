@@ -181,7 +181,7 @@ impl Store {
                         THEN 'resolved' ELSE json_extract(body,'$.item.state') END)
              ELSE json_set(body,'$.threadId',?1,'$.originThreadId',coalesce(json_extract(body,'$.originThreadId'),?2)) END
              FROM {events} WHERE thread_id=?2 AND seq<=?3 AND
-                (json_extract(body,'$.kind') IN ('modelItem','durableItem','memoryItem','workspaceItem','hostedItem','compaction','notification') OR
+                (json_extract(body,'$.kind') IN ('modelItem','durableItem','memoryItem','workspaceItem','hostedItem','tickFolded','compaction','notification') OR
                 (json_extract(body,'$.kind')='item' AND
                     (json_extract(body,'$.item.kind')='compaction' OR
                     (json_extract(body,'$.item.kind') IN ('user','assistant','reasoning','tool') AND
@@ -786,11 +786,16 @@ struct ForkConnection {
     replicas: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, String>>>,
     shared_pin_epochs: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, u64>>>,
     lock: Option<crate::store::StoreLock>,
+    wal_notifier: Option<crate::store::WalCommitNotifier>,
+    normal_sync: bool,
 }
 
 impl ForkConnection {
     fn of(core: &Core) -> Result<Self> {
         let store = core.state.store.lock();
+        if store.is_shutdown_fenced() {
+            bail!("Store is shutting down");
+        }
         Ok(Self {
             path: PathBuf::from(
                 store
@@ -803,6 +808,8 @@ impl ForkConnection {
             replicas: store.replicas.clone(),
             shared_pin_epochs: store.shared_pin_epochs.clone(),
             lock: store.lock(),
+            wal_notifier: store.wal_commit_notifier(),
+            normal_sync: store.uses_normal_sync(),
         })
     }
 
@@ -817,17 +824,31 @@ impl ForkConnection {
         }
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
-        // Production retains synchronous=FULL (see `Store::open_with`);
-        // disposable unit-test stores use synchronous=NORMAL under WAL.
-        #[cfg(test)]
-        {
+        // Match `Store::open_with`: use synchronous=NORMAL whenever WAL is
+        // active and the main store has boot-state tracking armed (honoring
+        // `synchronous=FULL` fallback), and hand WAL commits to the main
+        // store's background checkpointer so forks neither stall on sync
+        // auto-checkpoints nor leave uncheckpointed frames past the <=10 s
+        // durability bound.
+        let use_normal = if self.normal_sync {
             let journal_mode: String =
                 conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-            if journal_mode.eq_ignore_ascii_case("wal") {
-                conn.pragma_update(None, "synchronous", "NORMAL")?;
-            }
+            journal_mode.eq_ignore_ascii_case("wal")
+        } else {
+            false
+        };
+        if use_normal {
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+        } else {
+            #[cfg(target_os = "macos")]
+            conn.pragma_update(None, "fullfsync", true)?;
         }
         conn.pragma_update(None, "journal_size_limit", crate::store::JOURNAL_SIZE_LIMIT)?;
+        if let Some(notifier) = self.wal_notifier {
+            let guard = notifier.try_register_auxiliary_writer()?;
+            conn.attach_auxiliary_writer(guard);
+            crate::log::watch_commits_with(&mut conn, notifier.into_hook())?;
+        }
         Ok(Store {
             threads: ThreadCache::watch(&mut conn)?,
             conn,

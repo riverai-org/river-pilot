@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { workflow } from '../src/api';
+import { act as dispatchAct, workflow } from '../src/api';
 import { canRestore } from '../src/SessionRestore';
 import { hostsSnapshot, setHostsForTest } from '../src/hosts';
 import { ThreadNotice } from '../src/ThreadNotice';
@@ -138,6 +138,30 @@ describe('which notice a thread shows', () => {
     ).toBeNull();
     expect(threadNotice(thread({ status: 'delegating' }))).toBeNull();
   });
+
+  it('offers the stopped notice strip with Resume for a quota-cooled persistent thread', () => {
+    const quotaThread = thread({
+      status: 'failed',
+      persistent: { tickSecs: 3600, failures: 1, retryAfter: until },
+      sleep: { until, reminder: 'tick', pending: false, tick: true },
+    });
+    expect(threadNotice(quotaThread)).toBe('stopped');
+    expect(canRestore(quotaThread)).toBe(true);
+    // A non-tick explicit sleep still takes priority over stopped.
+    expect(
+      threadNotice(
+        thread({
+          status: 'failed',
+          persistent: { tickSecs: 3600, failures: 1, retryAfter: until },
+          sleep: asleep,
+        }),
+      ),
+    ).toBe('sleeping');
+    // Hold, retirement, or finished delegation still prevent offering Resume.
+    expect(threadNotice({ ...quotaThread, hold: 'Paused' })).toBeNull();
+    expect(threadNotice({ ...quotaThread, placement: 'retired' })).toBe('retired');
+    expect(threadNotice({ ...quotaThread, delegation: 'finished' })).toBeNull();
+  });
 });
 
 describe('the notice strip', () => {
@@ -179,6 +203,24 @@ describe('the notice strip', () => {
   it('renders nothing for a thread with nothing to say', () => {
     const host = show(thread());
     expect(host.childElementCount).toBe(0);
+  });
+
+  it('renders the quota cooldown notice with a working Resume action', async () => {
+    vi.mocked(dispatchAct).mockResolvedValueOnce({ request: 'r-quota' });
+    const host = show(
+      thread({
+        status: 'failed',
+        persistent: { tickSecs: 3600, failures: 1, retryAfter: until },
+        sleep: { until, reminder: 'tick', pending: false, tick: true },
+      }),
+    );
+    expect(host.textContent).toContain('Quota limit reached — next tick ');
+    const button = host.querySelector('button')!;
+    expect(button.textContent).toBe('Resume');
+    await act(async () => button.click());
+    expect(dispatchAct).toHaveBeenCalledWith(
+      expect.objectContaining({ action: 'resume', id: 'caller' }),
+    );
   });
 
   it('acknowledges Wake now at once, sends the wake, and reports a failure', async () => {

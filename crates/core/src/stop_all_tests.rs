@@ -167,14 +167,7 @@ async fn stop_all_pauses_ticking_persistent_threads_and_resume_all_releases_only
         let stopped_by_hand = create(&mut store, "Stopped by hand")?;
         let acting = create(&mut store, "Acts for you")?;
         for id in [&ticking, &stopped_by_hand, &acting] {
-            store.set_persistent(
-                id,
-                Some(crate::model::Persistence {
-                    tick_secs: 60,
-                    failures: 0,
-                    last_failure: None,
-                }),
-            )?;
+            store.set_persistent(id, Some(crate::model::Persistence::new(60)))?;
             let mut thread = store.thread(id)?;
             store.arm_tick(&mut thread)?;
             store.save_thread(&thread)?;
@@ -855,11 +848,7 @@ async fn kill_thread_after_the_work_is_done_leaves_the_thread_idle_without_a_hol
         let mut store = core.state.store.lock();
         let id = create(&mut store, "Woken after its work was done")?;
         let mut thread = store.thread(&id)?;
-        thread.persistent = Some(crate::model::Persistence {
-            tick_secs: 3600,
-            failures: 0,
-            last_failure: None,
-        });
+        thread.persistent = Some(crate::model::Persistence::new(3600));
         store.save_thread(&thread)?;
         store.event(&json!({"kind":"status","threadId":id,"status":"running","turn":true}))?;
         id
@@ -1022,14 +1011,7 @@ async fn a_thread_acting_for_the_user_or_a_captain_resumes_a_thread_stop_all_and
         let by_captain = create(&mut store, "Resumed by its captain")?;
         store.set_delegate(&chief, true)?;
         for id in [&by_chief, &by_captain] {
-            store.set_persistent(
-                id,
-                Some(crate::model::Persistence {
-                    tick_secs: 60,
-                    failures: 0,
-                    last_failure: None,
-                }),
-            )?;
+            store.set_persistent(id, Some(crate::model::Persistence::new(60)))?;
             running(&mut store, id)?;
         }
         (chief, captain, stranger, by_chief, by_captain)
@@ -1850,6 +1832,7 @@ async fn a_kill_while_a_session_starts_drops_what_that_session_sends() -> Result
         prompt: "Do work".into(),
         skills: Vec::new(),
         attachments: Vec::new(),
+        fold_if_silent: false,
     };
     let epoch = core.state.agent.kill_epoch(&id);
 
@@ -2030,6 +2013,7 @@ async fn a_send_during_a_plain_kill_starts_a_new_session_after_the_old_one_ends(
         prompt: "First".into(),
         skills: Vec::new(),
         attachments: Vec::new(),
+        fold_if_silent: false,
     };
     let epoch = core.state.agent.kill_epoch(&id);
     assert!(core.state.agent.send(&core, &thread, turn, epoch)?);
@@ -2949,11 +2933,7 @@ async fn a_stop_as_a_delegating_threads_tick_is_chosen_leaves_it_unmarked_and_un
     {
         let store = core.state.store.lock();
         let mut thread = store.thread(&id)?;
-        thread.persistent = Some(crate::model::Persistence {
-            tick_secs: 600,
-            failures: 0,
-            last_failure: None,
-        });
+        thread.persistent = Some(crate::model::Persistence::new(600));
         thread.status = Status::Delegating;
         thread.reminder = Some(crate::model::ThreadReminder {
             until: "2000-01-01T00:00:00Z".into(),
@@ -3000,14 +2980,7 @@ async fn a_stop_on_a_later_thread_while_startup_resumes_persistent_threads_keeps
     let first = create(&mut store, "Persistent, resumed first")?;
     let last = create(&mut store, "Persistent, stopped as the first resumes")?;
     for id in [&first, &last] {
-        store.set_persistent(
-            id,
-            Some(crate::model::Persistence {
-                tick_secs: 600,
-                failures: 0,
-                last_failure: None,
-            }),
-        )?;
+        store.set_persistent(id, Some(crate::model::Persistence::new(600)))?;
         store.enqueue(id, "Do work".into(), Vec::new(), Vec::new())?;
     }
     drop(store);
@@ -3116,14 +3089,7 @@ async fn stop_all_during_a_drained_build_keeps_its_pause_and_queues_nothing() ->
     let (model, requests) = hanging_model()?;
     let mut store = Store::open(root.path())?;
     let id = create(&mut store, "Built while Stop All lands")?;
-    store.set_persistent(
-        &id,
-        Some(crate::model::Persistence {
-            tick_secs: 600,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    store.set_persistent(&id, Some(crate::model::Persistence::new(600)))?;
     drop(store);
     let core = core_with_model(root.path(), &model.url)?;
     let (plan, revision) = {
@@ -3181,11 +3147,7 @@ async fn a_tick_due_on_a_delegating_thread_stop_all_stopped_starts_nothing() -> 
     {
         let store = core.state.store.lock();
         let mut thread = store.thread(&id)?;
-        thread.persistent = Some(crate::model::Persistence {
-            tick_secs: 600,
-            failures: 0,
-            last_failure: None,
-        });
+        thread.persistent = Some(crate::model::Persistence::new(600));
         thread.status = Status::Delegating;
         store.save_thread(&thread)?;
     }
@@ -3278,14 +3240,7 @@ async fn rejected_after_stop_all(rejected: Rejected) -> Result<()> {
         store.post_peer(&id, &sender, None, PeerKind::Message, "Update")?;
     }
     if !resumes {
-        store.set_persistent(
-            &id,
-            Some(crate::model::Persistence {
-                tick_secs: 600,
-                failures: 0,
-                last_failure: None,
-            }),
-        )?;
+        store.set_persistent(&id, Some(crate::model::Persistence::new(600)))?;
     }
     if matches!(
         rejected,
@@ -5333,11 +5288,7 @@ async fn stop_all_at_the_gate(start: TurnStart) -> Result<()> {
     let mut store = Store::open(root.path())?;
     let id = create(&mut store, &format!("{start:?}, then Stop All"))?;
     let sender = create(&mut store, "Sender")?;
-    let persistent = Some(crate::model::Persistence {
-        tick_secs: 600,
-        failures: 0,
-        last_failure: None,
-    });
+    let persistent = Some(crate::model::Persistence::new(600));
     match start {
         TurnStart::PersistentResume => {
             store.set_persistent(&id, persistent.clone())?;
@@ -5615,14 +5566,7 @@ async fn stop_after_the_user_acted(entry: Entry) -> Result<()> {
         running(&mut store, &id)?;
     }
     if matches!(entry, Entry::PersistentAtStartup) {
-        store.set_persistent(
-            &id,
-            Some(crate::model::Persistence {
-                tick_secs: 600,
-                failures: 0,
-                last_failure: None,
-            }),
-        )?;
+        store.set_persistent(&id, Some(crate::model::Persistence::new(600)))?;
     }
     drop(store);
     let core = core_with_model(root.path(), &model.url)?;
@@ -5816,14 +5760,7 @@ async fn a_persistent_threads_held_message_starts_after_the_restart() -> Result<
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;
     let id = create(&mut store, "Persistent, sent during a drain")?;
-    store.set_persistent(
-        &id,
-        Some(crate::model::Persistence {
-            tick_secs: 60,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    store.set_persistent(&id, Some(crate::model::Persistence::new(60)))?;
     drop(store);
     let core = core_with_model(root.path(), "http://127.0.0.1:1/v1")?;
     let drain = crate::agent::drain(&core);
@@ -6404,11 +6341,7 @@ async fn a_delegating_threads_reminder_due_during_a_drain_counts_no_running_turn
         let id = create(&mut store, "Delegating, reminded during a drain")?;
         let mut thread = store.thread(&id)?;
         thread.status = Status::Delegating;
-        thread.persistent = Some(crate::model::Persistence {
-            tick_secs: 3600,
-            failures: 0,
-            last_failure: None,
-        });
+        thread.persistent = Some(crate::model::Persistence::new(3600));
         thread.reminder = Some(crate::model::ThreadReminder {
             until: "2000-01-01T00:00:00.000Z".into(),
             text: "Check the children".into(),
@@ -7508,11 +7441,7 @@ async fn restart_with_a_held_steer_being_edited(persistent: bool, delegating: bo
             let id = create(&mut store, "Sent to during a drain, then restarted")?;
             if persistent {
                 let mut thread = store.thread(&id)?;
-                thread.persistent = Some(crate::model::Persistence {
-                    tick_secs: 3600,
-                    failures: 0,
-                    last_failure: None,
-                });
+                thread.persistent = Some(crate::model::Persistence::new(3600));
                 store.save_thread(&thread)?;
             }
             if delegating {
@@ -8475,11 +8404,7 @@ async fn a_persistent_thread_a_failed_wake_left_failed_is_retried_by_its_tick() 
     {
         let store = core.state.store.lock();
         let mut thread = store.thread(&id)?;
-        thread.persistent = Some(crate::model::Persistence {
-            tick_secs: 3600,
-            failures: 0,
-            last_failure: None,
-        });
+        thread.persistent = Some(crate::model::Persistence::new(3600));
         store.save_thread(&thread)?;
     }
     assert!(core.state.agent.wake_peer(&core, &id).is_err());
@@ -8714,14 +8639,7 @@ async fn captain_stopped_mid_report(
         let captain = create(&mut store, "Captain")?;
         let worker = create(&mut store, "Worker")?;
         if persistent {
-            store.set_persistent(
-                &captain,
-                Some(crate::model::Persistence {
-                    tick_secs: 3600,
-                    failures: 0,
-                    last_failure: None,
-                }),
-            )?;
+            store.set_persistent(&captain, Some(crate::model::Persistence::new(3600)))?;
         }
         if earlier_request {
             let (message, _) = store.enqueue_request(
@@ -9080,14 +8998,7 @@ async fn a_cleared_running_mark_keeps_its_callers_request_open() -> Result<()> {
                     store.event(&json!({"kind":"item","threadId":id,"item":{"id":"unfinished-text","threadId":id,"kind":"assistant","state":"complete","text":"Investigating; not ready yet."}}))?;
                 }
                 if persistent {
-                    store.set_persistent(
-                        &id,
-                        Some(crate::model::Persistence {
-                            tick_secs: 3600,
-                            failures: 0,
-                            last_failure: None,
-                        }),
-                    )?;
+                    store.set_persistent(&id, Some(crate::model::Persistence::new(3600)))?;
                 }
                 assert_eq!(store.requests(&id, RequestState::Active)?.len(), 1);
                 (caller, watcher, message.id)

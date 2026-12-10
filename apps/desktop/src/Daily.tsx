@@ -13,7 +13,8 @@ import {
 } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { openFileDialog } from './fileDialog';
-import { openUrl } from '@tauri-apps/plugin-opener';
+import { openWebUrl, safeWebUrl } from './openLink';
+import { report } from './report';
 import { act, backend } from './api';
 import { copyText } from './clipboard';
 import { fitTextHeight } from './composerAssist';
@@ -1075,32 +1076,35 @@ export function FileView({ file }: { file: DailyFile }) {
     };
   }, [file.id, textual, expanded]);
   const loaded = text?.id === file.id ? text : undefined;
-  const name =
-    file.kind === 'link' && file.url ? (
-      <a
-        href={file.url}
-        onClick={(event) => {
-          event.preventDefault();
-          void openUrl(file.url!);
-        }}
-      >
-        {file.name}
-      </a>
-    ) : textual ? (
-      <button
-        className="daily-file-name"
-        aria-expanded={expanded}
-        onClick={() => {
-          setExpanded(!expanded);
-        }}
-      >
-        {file.name}
-      </button>
-    ) : (
-      <span className="daily-file-name" title={file.path}>
-        {file.name}
-      </span>
-    );
+  const linkUrl = file.kind === 'link' ? safeWebUrl(file.url) : undefined;
+  const name = linkUrl ? (
+    <a
+      href={linkUrl}
+      rel="noopener noreferrer"
+      title={linkUrl}
+      onClick={(event) => {
+        event.preventDefault();
+        void openWebUrl(linkUrl).catch((error: unknown) => void report(error));
+      }}
+    >
+      {file.name}
+    </a>
+  ) : textual ? (
+    <button
+      type="button"
+      className="daily-file-name"
+      aria-expanded={expanded}
+      onClick={() => {
+        setExpanded(!expanded);
+      }}
+    >
+      {file.name}
+    </button>
+  ) : (
+    <span className="daily-file-name" title={file.path}>
+      {file.name}
+    </span>
+  );
   return (
     <figure className={`daily-file daily-file-${file.kind}`}>
       <figcaption>

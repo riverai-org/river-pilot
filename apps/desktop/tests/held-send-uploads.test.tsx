@@ -271,7 +271,8 @@ it('sends a pasted picture with a held message once it has uploaded', async () =
   await sendHeldWhile(async () => {
     await act(async () => lands[0].resolve(saved('a1', 'pasted.png')));
   });
-  expect(sent()[0].prompt).toContain(`[pasted.png](<${savedPath('a1')}>)`);
+  // A picture waits unlinked as Image 1, and is linked by that name as it is sent.
+  expect(sent()[0].prompt).toBe(`Why is this cut off?\n\n[Image 1](<${savedPath('a1')}>)`);
   expect(sent()[0].attachments.map((file) => file.path)).toEqual([savedPath('a1')]);
   await until(() => written().text === '');
   expect(written().attachments).toEqual([]);
@@ -324,11 +325,13 @@ it('sends nothing and keeps everything when the host, asked afresh, still serves
   await until(() => asked() > before);
   await until(() => !message().readOnly);
   expect(sent()).toEqual([]);
-  expect(written().text).toBe(`Why is this cut off? [pasted.png](<${savedPath('d1')}>) `);
+  expect(written().text).toBe('Why is this cut off?');
   expect(written().attachments.map((file) => file.path)).toEqual([savedPath('d1')]);
   expect(notice()?.textContent).toContain('isn’t served by any provider here');
   // A file added once the composer is free again stays for the next message.
   await act(async () => paste(message(), [new File(['two'], 'later.png', { type: 'image/png' })]));
   await until(() => lands.length === 2);
-  expect(written().text).toContain('later.png');
+  await act(async () => lands[1].resolve(saved('d2', 'later.png')));
+  await until(() => written().attachments.length === 2);
+  expect(written().attachments.map((file) => file.name)).toEqual(['Image 1', 'Image 2']);
 });

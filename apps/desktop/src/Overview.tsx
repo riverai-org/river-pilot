@@ -298,7 +298,11 @@ export const OverviewThreads = memo(function OverviewThreads({
                     <ThreadIndicator {...indicatorOf(thread)} host={thread.host} />
                   </td>
                   <td data-column="title">
-                    <button type="button" className={thread.untitled ? 'untitled' : undefined}>
+                    <button
+                      type="button"
+                      className={thread.untitled ? 'untitled' : undefined}
+                      title={thread.title}
+                    >
                       {thread.title}
                     </button>
                   </td>

@@ -63,10 +63,8 @@ describe('River Pilot persistent thread', () => {
     assert.equal(armed.persistent.tickSecs, 3600);
     assert.equal(armed.sleep.tick, true);
     assert.equal(armed.status, 'idle');
-    assert.equal(
-      await row().$('.thread-indicator').getAttribute('aria-label'),
-      'Persistent · armed',
-    );
+    const armedLabel = await row().$('.thread-indicator').getAttribute('aria-label');
+    assert.ok(armedLabel?.startsWith('Persistent · armed · next tick '), armedLabel);
     await act({ action: 'set_persistent', persistent: { tickSecs: 2 } });
     await browser.waitUntil(async () => (await ticks()).length >= 1, { timeout: 20000 });
     const [tick] = await ticks();

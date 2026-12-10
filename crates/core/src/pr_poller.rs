@@ -174,9 +174,29 @@ pub struct Pollers {
     wake: Arc<Notify>,
 }
 
+/// Most recent PR snapshots kept after their last subscriber drops, so
+/// one-shot readers (`pr_preview`, `pr_status`, `refresh_prs`) reuse fresh
+/// observations instead of hitting GitHub again.
+const CACHE_CAP: usize = 512;
+
+#[derive(Clone)]
+struct Cached {
+    snapshot: Option<Arc<Snapshot>>,
+    /// When the poll that read `snapshot` started.
+    observed: Option<Instant>,
+    /// When the latest settled attempt (success or failure) for this canonical
+    /// PR started; older completions never overwrite a newer attempt.
+    attempted: Instant,
+    /// Set when a poll at or after `observed` failed; cleared on a newer
+    /// successful poll or `publish()`. While set, `current()` does not serve
+    /// `snapshot` as a fresh (`note: None`) observation.
+    error: Option<String>,
+}
+
 #[derive(Default)]
 struct Shared {
     entries: HashMap<String, Entry>,
+    cache: HashMap<String, Cached>,
     ticking: bool,
     quota: Option<Quota>,
     generations: u64,
@@ -276,10 +296,12 @@ impl Pollers {
     pub fn publish(&self, url: &str, snapshot: Snapshot, started: Instant) {
         let mut shared = self.shared.lock();
         let quota = shared.quota;
+        let snapshot = Arc::new(snapshot);
+        cache_insert(&mut shared.cache, url, snapshot.clone(), started);
         let Some(entry) = shared.entries.get_mut(url) else {
             return;
         };
-        entry.snapshot = Some(Arc::new(snapshot));
+        entry.snapshot = Some(snapshot);
         entry.observed = Some(started);
         entry.state.send_replace(Some(Arc::new(Polled {
             snapshot: entry.snapshot.clone(),
@@ -288,6 +310,12 @@ impl Pollers {
             error: None,
             quota,
         })));
+    }
+
+    /// Whether the shared GraphQL quota is currently below its pause floor.
+    pub fn quota_paused(&self) -> bool {
+        let now = Instant::now();
+        self.shared.lock().quota.is_some_and(|quota| quota.low(now))
     }
 
     /// PRs with a subscriber.
@@ -299,10 +327,39 @@ impl Pollers {
         self.len() == 0
     }
 
-    /// A snapshot no older than `max_age`, from the shared poll when one is
-    /// fresh enough; `Duration::ZERO` forces a new read. While the GraphQL
-    /// quota is low, the latest snapshot with a note saying so.
+    /// A snapshot no older than `max_age`, from the shared poll or retained
+    /// cache when one is fresh enough; `Duration::ZERO` forces a new read.
+    /// While the GraphQL quota is low, the latest snapshot with a note saying
+    /// so.
     pub async fn current(&self, cwd: &str, url: &str, max_age: Duration) -> Result<Current> {
+        let asked = Instant::now();
+        let key = cache_key(url);
+        {
+            let shared = self.shared.lock();
+            if let Some(cached) = shared.cache.get(&key)
+                && let Some(snapshot) = cached.snapshot.as_ref()
+                && let Some(observed) = cached.observed
+            {
+                let snapshot = snapshot_for_url(snapshot, url);
+                if cached.error.is_none() && max_age > Duration::ZERO && observed + max_age >= asked
+                {
+                    return Ok(Current {
+                        snapshot,
+                        note: None,
+                    });
+                }
+                if let Some(quota) = shared.quota.filter(|quota| quota.low(asked)) {
+                    let age = asked.saturating_duration_since(observed).as_secs();
+                    return Ok(Current {
+                        snapshot,
+                        note: Some(format!(
+                            "{}, and this state is {age}s old",
+                            paused_note(quota, asked)
+                        )),
+                    });
+                }
+            }
+        }
         self.subscribe(cwd, url)
             .current(max_age, self.timing.read_timeout)
             .await
@@ -575,6 +632,20 @@ async fn read_batch(
 ) {
     let urls = prs.iter().map(|(url, _)| url.clone()).collect();
     let answers = (source.fetch)(cwd.clone(), urls).await;
+    let refused_quota = if answers
+        .iter()
+        .any(|answer| matches!(answer, Read::Refused(_)))
+    {
+        (source.quota)(cwd.clone())
+            .await
+            .map_err(|error| {
+                let error = format!("{error:#}");
+                warn!(%error, "reading the GraphQL quota failed");
+            })
+            .ok()
+    } else {
+        None
+    };
     let reads = prs
         .into_iter()
         .zip(answers)
@@ -582,6 +653,7 @@ async fn read_batch(
             let (source, shared, wake, cwd) =
                 (source.clone(), shared.clone(), wake.clone(), cwd.clone());
             async move {
+                let refused = matches!(answer, Read::Refused(_));
                 let result = match answer {
                     Read::Page(page) => {
                         (source.finish)(cwd.clone(), url.clone(), Some(*page)).await
@@ -591,6 +663,7 @@ async fn read_batch(
                 };
                 let quota = match &result {
                     Ok(read) => read.quota,
+                    Err(_) if refused => refused_quota,
                     Err(error) if pr::rate_limited(&format!("{error:#}")) => (source.quota)(cwd)
                         .await
                         .map_err(|error| {
@@ -702,6 +775,7 @@ fn settle(
     if entry.observed.is_some_and(|observed| observed > started) {
         return;
     }
+    let mut cached_snapshot = None;
     let error = match result {
         Ok(read) => {
             let changed = entry.snapshot.as_deref() != Some(&read.snapshot);
@@ -715,6 +789,7 @@ fn settle(
             }
             entry.observed = Some(started);
             entry.failures = 0;
+            cached_snapshot = entry.snapshot.clone();
             None
         }
         Err(error) => {
@@ -743,9 +818,93 @@ fn settle(
         snapshot: entry.snapshot.clone(),
         started,
         observed: entry.observed,
-        error,
+        error: error.clone(),
         quota,
     })));
+    if let Some(snapshot) = cached_snapshot {
+        cache_insert(&mut shared.cache, url, snapshot, started);
+    } else if let Some(error) = error {
+        cache_error(&mut shared.cache, url, error, started);
+    }
+}
+
+/// Canonical cache key for a PR URL so equivalent spellings (such as
+/// lowercased decision URLs vs. mixed-case attachment URLs) share retained
+/// snapshots and failure invalidation.
+fn cache_key(url: &str) -> String {
+    crate::needs_human::pr_url(url).unwrap_or_else(|| url.to_ascii_lowercase())
+}
+
+/// Returns `snapshot` with `url` preserved as its `url` field so callers that
+/// key attachments by `snapshot.url` never see a differently cased ID from a
+/// cache hit.
+fn snapshot_for_url(snapshot: &Arc<Snapshot>, url: &str) -> Arc<Snapshot> {
+    if snapshot.url == url {
+        snapshot.clone()
+    } else {
+        let mut owned = (**snapshot).clone();
+        owned.url = url.to_owned();
+        Arc::new(owned)
+    }
+}
+
+fn cache_evict_if_full(cache: &mut HashMap<String, Cached>, key: &str) {
+    if cache.len() >= CACHE_CAP
+        && !cache.contains_key(key)
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, entry)| entry.attempted)
+            .map(|(key, _)| key.clone())
+    {
+        cache.remove(&oldest);
+    }
+}
+
+fn cache_insert(
+    cache: &mut HashMap<String, Cached>,
+    url: &str,
+    snapshot: Arc<Snapshot>,
+    observed: Instant,
+) {
+    let key = cache_key(url);
+    if cache
+        .get(&key)
+        .is_some_and(|existing| existing.attempted > observed)
+    {
+        return;
+    }
+    cache_evict_if_full(cache, &key);
+    cache.insert(
+        key,
+        Cached {
+            snapshot: Some(snapshot),
+            observed: Some(observed),
+            attempted: observed,
+            error: None,
+        },
+    );
+}
+
+fn cache_error(cache: &mut HashMap<String, Cached>, url: &str, error: String, started: Instant) {
+    let key = cache_key(url);
+    if let Some(existing) = cache.get_mut(&key) {
+        if existing.attempted > started {
+            return;
+        }
+        existing.attempted = started;
+        existing.error = Some(error);
+        return;
+    }
+    cache_evict_if_full(cache, &key);
+    cache.insert(
+        key,
+        Cached {
+            snapshot: None,
+            observed: None,
+            attempted: started,
+            error: Some(error),
+        },
+    );
 }
 
 /// Hands every PR's readers the shared quota once it turns low or recovers,
@@ -765,11 +924,20 @@ fn republish_quota(shared: &mut Shared, quota: Option<Quota>) {
     }
 }
 
-/// How long until the next poll: `interval`, or, while GitHub reports the
-/// GraphQL quota below its floor (`Quota::low`), until the window resets.
+/// How long until the next poll: `interval`, stretched as the hourly GraphQL
+/// quota drops below half (2× under 50%, 4× under 33%), or until the window
+/// resets once the quota drops below its floor (`Quota::low`, under 20%).
 pub fn next_delay(interval: Duration, quota: Option<Quota>, now: Instant) -> Duration {
-    match quota.filter(|quota| quota.low(now)) {
-        Some(quota) => quota.reset.saturating_duration_since(now) + Duration::from_secs(1),
-        None => interval,
+    let Some(quota) = quota.filter(|quota| now < quota.reset) else {
+        return interval;
+    };
+    if quota.low(now) {
+        quota.reset.saturating_duration_since(now) + Duration::from_secs(1)
+    } else if quota.remaining * 3 < quota.limit {
+        interval.saturating_mul(4)
+    } else if quota.remaining * 2 < quota.limit {
+        interval.saturating_mul(2)
+    } else {
+        interval
     }
 }

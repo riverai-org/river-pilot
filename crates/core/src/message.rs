@@ -264,7 +264,7 @@ impl Message {
             } => answer_body(store, question, questions, *via, from.as_deref())?,
             Self::Notice { notice } => match notice {
                 Notice::Tick { minutes } => format!(
-                    "Tick: no event woke you for {minutes} minutes. Read your scratchpad, check what you are waiting on, act, update the scratchpad, end your turn."
+                    "Tick: no event woke you for {minutes} minutes. Check what is open in your scratchpad; if nothing changed, leave the scratchpad unchanged and end your turn. Otherwise act, update the scratchpad, and end your turn."
                 ),
                 Notice::Reminder { text } => format!("Reminder: {text}"),
                 Notice::Interrupted { since } => crate::queue::resume_prompt(since, now)

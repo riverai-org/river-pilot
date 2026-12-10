@@ -1878,14 +1878,7 @@ fn skip_reasons_distinguish_thread_plan_and_sql_gates_and_cap_diagnostics() -> R
     // Persistent threads with an armed safety-net tick remain eligible after real human turns,
     // while scheduled turns (such as hourly ticks or restart notices) skip as ScheduledTurn.
     let (_p_root, mut p_store, p_seq) = fixture()?;
-    let armed = p_store.set_persistent(
-        CHAT,
-        Some(crate::model::Persistence {
-            tick_secs: 3600,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    let armed = p_store.set_persistent(CHAT, Some(crate::model::Persistence::new(3600)))?;
     assert!(armed.armed_tick());
     assert!(exchange_result(&p_store.conn, &p_store.host, CHAT, p_seq)?.is_ok());
     p_store.conn.execute(
@@ -2175,14 +2168,11 @@ async fn daemon_prefetch_warms_cache_dedups_in_flight_and_debug_info_inspects_an
 
     // 7. A persistent thread whose safety-net tick is armed gets a prefetch
     //    after a human turn, and none after a scheduled one.
-    let armed = core.state.store.lock().set_persistent(
-        CHAT,
-        Some(crate::model::Persistence {
-            tick_secs: 3600,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    let armed = core
+        .state
+        .store
+        .lock()
+        .set_persistent(CHAT, Some(crate::model::Persistence::new(3600)))?;
     assert!(armed.armed_tick());
     core.state.previews.evict_thread(CHAT);
     let task = prefetch(&core, CHAT).expect("opted in");

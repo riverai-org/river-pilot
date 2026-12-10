@@ -456,14 +456,7 @@ fn persistent_threads_are_never_nudged_or_held() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;
     let (parent, child) = family(&mut store)?;
-    store.set_persistent(
-        &child,
-        Some(Persistence {
-            tick_secs: 600,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    store.set_persistent(&child, Some(Persistence::new(600)))?;
     request(
         &mut store,
         &child,

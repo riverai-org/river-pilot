@@ -18,9 +18,14 @@ export function needTarget(
     if (!threadId) throw new Error('Thread link is missing its thread ID');
     return { kind: 'thread', threadId };
   }
+  if (!URL.canParse(need.url)) throw new Error('Unsupported pull request link');
   const url = new URL(need.url);
   if (url.protocol !== 'https:' || url.username || url.password)
-    throw new Error(`Unsupported pull request link: ${need.url}`);
+    throw new Error(
+      url.username || url.password
+        ? 'Unsupported pull request link (credentials are not allowed)'
+        : `Unsupported pull request link (${url.protocol})`,
+    );
   return { kind: 'url', url: url.href };
 }
 

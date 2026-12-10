@@ -1,4 +1,4 @@
-import { openUrl } from '@tauri-apps/plugin-opener';
+import { openWebUrl, safeWebUrl } from './openLink';
 import {
   useEffect,
   useEffectEvent,
@@ -248,7 +248,7 @@ export function PresetNotice({
   fail(error: unknown): void;
 }) {
   if (!preset.notice && !preset.experimental) return null;
-  const url = preset.noticeUrl;
+  const url = safeWebUrl(preset.noticeUrl);
   return (
     <p className="muted" data-notice={preset.id}>
       {preset.experimental && <strong>Experimental. </strong>}
@@ -258,12 +258,14 @@ export function PresetNotice({
           {' '}
           <a
             href={url}
+            rel="noopener noreferrer"
+            title={url}
             onClick={(event) => {
               event.preventDefault();
-              void openUrl(url).catch(fail);
+              void openWebUrl(url).catch(fail);
             }}
           >
-            {url.replace(/^https:\/\//, '')}
+            {preset.noticeUrl!.replace(/^https:\/\//, '')}
           </a>
         </>
       )}

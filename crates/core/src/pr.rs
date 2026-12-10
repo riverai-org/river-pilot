@@ -594,19 +594,20 @@ pub async fn quota(machine: &Machine, cwd: &str) -> Result<Quota> {
 
 /// One PR's answer from `fetch_batch`.
 pub enum Read {
-    /// The whole PR fit on the batched page; `finish` turns it into a
-    /// snapshot.
+    /// The first page from the batched query; `finish` turns it into a
+    /// snapshot, following any remaining pages on its own.
     Page(Box<Value>),
-    /// The PR has more pages, or the batch failed; read it alone with `fetch`.
+    /// The batch failed; read the PR alone with `fetch`.
     Alone,
     /// GitHub refused the batch for the rate limit.
     Refused(String),
 }
 
 /// Reads `urls`, at most `BATCH` of them, with one aliased query, and
-/// answers in `urls` order. A PR whose reviews, comments, or checks run past
-/// the first page is `Read::Alone`, so it does not hold up the rest; so is
-/// every PR of a batch that failed for any reason but the rate limit.
+/// answers in `urls` order. Every PR in a successful batch keeps its first
+/// page (`Read::Page`) so `finish` only fetches subsequent pages if any
+/// connection has more. Every PR of a batch that failed for any reason but
+/// the rate limit is `Read::Alone`.
 pub async fn fetch_batch(machine: &Machine, cwd: &str, urls: &[String]) -> Vec<Read> {
     let response = match batch_response(machine, cwd, urls).await {
         Ok(response) => response,
@@ -620,30 +621,22 @@ pub async fn fetch_batch(machine: &Machine, cwd: &str, urls: &[String]) -> Vec<R
             return urls.iter().map(|_| Read::Alone).collect();
         }
     };
-    let mut reads = Vec::with_capacity(urls.len());
-    for i in 0..urls.len() {
-        let page = json!({"data": {
-            "rateLimit": response["data"]["rateLimit"],
-            "repository": response["data"][format!("p{i}")],
-        }});
-        if has_more_pages(&page["data"]["repository"]["pullRequest"]) {
-            reads.push(Read::Alone);
-        } else {
-            reads.push(Read::Page(Box::new(page)));
-        }
-    }
-    reads
+    batch_reads(&response, urls.len())
 }
 
-/// Whether any paginated connection of a PR page has another page.
-pub fn has_more_pages(detail: &Value) -> bool {
-    [
-        &detail["reviewThreads"],
-        &detail["comments"],
-        &detail["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"],
-    ]
-    .iter()
-    .any(|connection| connection["pageInfo"]["hasNextPage"].as_bool() == Some(true))
+/// Splits a successful `batch_response` into one `Read::Page` per PR, keeping
+/// page 1 even when a connection has `hasNextPage: true` so `finish` only
+/// fetches subsequent pages.
+pub fn batch_reads(response: &Value, count: usize) -> Vec<Read> {
+    (0..count)
+        .map(|i| {
+            let page = json!({"data": {
+                "rateLimit": response["data"]["rateLimit"],
+                "repository": response["data"][format!("p{i}")],
+            }});
+            Read::Page(Box::new(page))
+        })
+        .collect()
 }
 
 /// Fails when the PR's head moved between pages, so a snapshot never mixes

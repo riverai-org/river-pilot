@@ -2297,13 +2297,26 @@ impl Store {
                         recipients.dedup();
                         return self.digest(id, Settled::Stalled, recipients);
                     }
-                    if !self.replied_this_turn(id)? {
+                    let watchers = self.watchers(id)?;
+                    if watchers.is_empty() || !self.replied_this_turn(id)? {
                         return Ok(Vec::new());
                     }
-                    Settled::Replied
+                    return self.digest(id, Settled::Replied, watchers);
                 }
                 Status::Waiting => Settled::Waiting,
-                Status::Failed => Settled::Failed,
+                Status::Failed => {
+                    if self
+                        .thread(id)?
+                        .persistent
+                        .as_ref()
+                        .is_some_and(|persistent| persistent.failures > 1)
+                        && crate::sleep::is_quota_failure(&self.latest_error(id)?)
+                        && self.previous_streak_error_was_quota(id)?
+                    {
+                        return Ok(Vec::new());
+                    }
+                    Settled::Failed
+                }
                 Status::Disconnected => Settled::Disconnected,
                 Status::Killed => Settled::Killed,
                 Status::Delegating => Settled::Delegating,
@@ -2359,13 +2372,46 @@ impl Store {
         .and_then(|text| text.as_str().map(str::to_owned)))
     }
 
+    fn previous_streak_error_was_quota(&self, id: &str) -> Result<bool> {
+        let previous: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT json_extract(body,'$.text') FROM items
+                 WHERE thread_id=?1
+                   AND json_extract(body,'$.kind')='error'
+                   AND seq > coalesce((SELECT seq FROM events WHERE thread_id=?1 AND json_extract(body,'$.kind')='status' AND json_extract(body,'$.status') IN ('idle','delegating') ORDER BY seq DESC LIMIT 1), 0)
+                 ORDER BY seq DESC LIMIT 1 OFFSET 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(previous
+            .as_deref()
+            .is_some_and(crate::sleep::is_quota_failure))
+    }
+
     fn replied_this_turn(&self, id: &str) -> Result<bool> {
-        Ok(self.conn.query_row(
-            "SELECT coalesce((SELECT json_extract(body,'$.completedSeq') FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='assistant' ORDER BY seq DESC LIMIT 1),0)
-                > coalesce((SELECT seq FROM events WHERE thread_id=?1 AND json_extract(body,'$.turn')=1 ORDER BY seq DESC LIMIT 1),0)",
+        let turn_seq: i64 = self.conn.query_row(
+            "SELECT coalesce((SELECT seq FROM events WHERE thread_id=?1 AND json_extract(body,'$.turn')=1 ORDER BY seq DESC LIMIT 1), 0)",
             [id],
             |row| row.get(0),
-        )?)
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT coalesce(json_extract(body,'$.text'),'') FROM items
+             WHERE thread_id=?1
+               AND seq > ?2
+               AND json_extract(body,'$.kind')='assistant'
+               AND coalesce(json_extract(body,'$.completedSeq'),0) > ?2",
+        )?;
+        let mut rows = stmt.query(params![id, turn_seq])?;
+        while let Some(row) = rows.next()? {
+            let text: String = row.get(0)?;
+            if !text.trim().is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Drops the retired thread's own watches and tells its watchers.

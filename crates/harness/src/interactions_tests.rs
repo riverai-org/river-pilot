@@ -2577,6 +2577,746 @@ async fn completed_streams_still_reject_unsigned_thoughts_and_non_object_call_ar
     );
 }
 
+#[test]
+fn oversized_images_are_resized_and_unreadable_ones_become_notes() {
+    use std::io::Cursor;
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba};
+
+    let encode = |img: &DynamicImage, fmt: ImageFormat, mime: &str| {
+        let mut bytes = Cursor::new(Vec::new());
+        img.write_to(&mut bytes, fmt).unwrap();
+        format!("data:{mime};base64,{}", STANDARD.encode(bytes.into_inner()))
+    };
+
+    let mut seed = 7_u32;
+    let photo = RgbImage::from_fn(2400, 120, |x, y| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        Rgb([(x / 8) as u8, (y / 2) as u8, (seed % 48) as u8])
+    });
+    let opaque_png = encode(
+        &DynamicImage::ImageRgba8(DynamicImage::ImageRgb8(photo.clone()).to_rgba8()),
+        ImageFormat::Png,
+        "image/png",
+    );
+    let mut transparent = DynamicImage::ImageRgb8(photo).to_rgba8();
+    transparent.put_pixel(3, 3, Rgba([0, 0, 0, 0]));
+    let transparent_png = encode(
+        &DynamicImage::ImageRgba8(transparent),
+        ImageFormat::Png,
+        "image/png",
+    );
+    let small_png = encode(
+        &DynamicImage::ImageRgb8(RgbImage::from_pixel(20, 10, Rgb([10, 20, 30]))),
+        ImageFormat::Png,
+        "image/png",
+    );
+
+    let heic_bytes = b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic";
+    let heic_data = STANDARD.encode(heic_bytes);
+    let heif_bytes = b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00mif1heic";
+    let heif_data = STANDARD.encode(heif_bytes);
+
+    let mut req = request();
+    req.input = vec![Item::user(vec![
+        Content::InputImage {
+            image_url: opaque_png,
+        },
+        Content::InputImage {
+            image_url: transparent_png,
+        },
+        Content::InputImage {
+            image_url: small_png.clone(),
+        },
+        Content::InputImage {
+            image_url: "https://example.com/chart.png".into(),
+        },
+        Content::InputImage {
+            image_url: "data:image/png;base64,AAAA".into(),
+        },
+        Content::InputImage {
+            image_url: format!("data:image/heic;base64,{heic_data}"),
+        },
+        Content::InputImage {
+            image_url: format!("data:image/heif;base64,{heif_data}"),
+        },
+        Content::InputImage {
+            image_url: "data:image/heic;base64,AAAA".into(),
+        },
+    ])];
+
+    let parts = body(&req).unwrap()["input"][0]["content"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(parts.len(), 8);
+
+    assert_eq!(parts[0]["type"], "image");
+    assert_eq!(parts[0]["mime_type"], "image/jpeg");
+    let opaque_bytes = STANDARD.decode(parts[0]["data"].as_str().unwrap()).unwrap();
+    assert!(opaque_bytes.len() <= 5_000_000);
+    let opaque_decoded = image::load_from_memory(&opaque_bytes).unwrap();
+    assert_eq!(
+        (opaque_decoded.width(), opaque_decoded.height()),
+        (2000, 100)
+    );
+
+    assert_eq!(parts[1]["type"], "image");
+    assert_eq!(parts[1]["mime_type"], "image/png");
+    let alpha_bytes = STANDARD.decode(parts[1]["data"].as_str().unwrap()).unwrap();
+    assert!(alpha_bytes.len() <= 5_000_000);
+    let alpha_decoded = image::load_from_memory(&alpha_bytes).unwrap();
+    assert!(alpha_decoded.color().has_alpha());
+    assert!(alpha_decoded.width() <= 2000 && alpha_decoded.height() <= 2000);
+
+    assert_eq!(parts[2]["type"], "image");
+    assert_eq!(parts[2]["mime_type"], "image/png");
+    assert_eq!(
+        parts[2]["data"].as_str().unwrap(),
+        small_png.strip_prefix("data:image/png;base64,").unwrap()
+    );
+
+    assert_eq!(
+        parts[3],
+        json!({"type":"image","uri":"https://example.com/chart.png"})
+    );
+
+    assert_eq!(parts[4]["type"], "text");
+    assert!(
+        parts[4]["text"]
+            .as_str()
+            .unwrap()
+            .contains("An image was here, but it could not be sent"),
+        "{}",
+        parts[4]
+    );
+
+    // Valid ISO-BMFF HEIC/HEIF attachments are preserved for Gemini; corrupt
+    // bytes labelled as image/heic still become a note.
+    assert_eq!(
+        parts[5],
+        json!({"type":"image","mime_type":"image/heic","data":heic_data})
+    );
+    assert_eq!(
+        parts[6],
+        json!({"type":"image","mime_type":"image/heif","data":heif_data})
+    );
+    assert_eq!(parts[7]["type"], "text");
+    assert!(
+        parts[7]["text"]
+            .as_str()
+            .unwrap()
+            .contains("An image was here, but it could not be sent"),
+        "{}",
+        parts[7]
+    );
+}
+
+#[test]
+fn resizing_an_exif_oriented_jpeg_preserves_upright_orientation() {
+    use std::io::Cursor;
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ImageFormat, Rgb, RgbImage};
+
+    // Stored 2400x120 landscape JPEG with red in the stored top-left corner
+    // and blue elsewhere, plus EXIF Orientation=6 (Rotate 90 CW -> 120x2400
+    // upright portrait, resized to 100x2000 with red in the upright top-right).
+    let stored = RgbImage::from_fn(2400, 120, |x, y| {
+        if x < 600 && y < 60 {
+            Rgb([220, 20, 20])
+        } else {
+            Rgb([20, 20, 220])
+        }
+    });
+    let mut jpeg = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(stored)
+        .write_to(&mut jpeg, ImageFormat::Jpeg)
+        .unwrap();
+    let raw = jpeg.into_inner();
+    assert_eq!(&raw[..2], b"\xff\xd8");
+    const EXIF_ROTATE_90_CW: &[u8] = &[
+        0xFF, 0xE1, 0x00, 0x22, // APP1, length 34
+        b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif header
+        b'M', b'M', 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08, // Big-endian TIFF, IFD0 @ 8
+        0x00, 0x01, // 1 entry
+        0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00,
+        0x00, // Orientation = 6
+        0x00, 0x00, 0x00, 0x00, // Next IFD = 0
+    ];
+    let mut oriented = Vec::with_capacity(raw.len() + EXIF_ROTATE_90_CW.len());
+    oriented.extend_from_slice(&raw[..2]);
+    oriented.extend_from_slice(EXIF_ROTATE_90_CW);
+    oriented.extend_from_slice(&raw[2..]);
+
+    let mut req = request();
+    req.input = vec![Item::user(vec![Content::InputImage {
+        image_url: format!("data:image/jpeg;base64,{}", STANDARD.encode(&oriented)),
+    }])];
+    let part = &body(&req).unwrap()["input"][0]["content"][0];
+    assert_eq!(part["type"], "image");
+    assert_eq!(part["mime_type"], "image/jpeg");
+    let decoded =
+        image::load_from_memory(&STANDARD.decode(part["data"].as_str().unwrap()).unwrap())
+            .unwrap()
+            .to_rgb8();
+    assert_eq!((decoded.width(), decoded.height()), (100, 2000));
+    let top_right = decoded.get_pixel(75, 200);
+    let top_left = decoded.get_pixel(25, 200);
+    let bottom_right = decoded.get_pixel(75, 1500);
+    assert!(
+        top_right[0] > 180 && top_right[2] < 60,
+        "expected red at upright top-right after Rotate90, got {top_right:?}"
+    );
+    assert!(
+        top_left[2] > 180 && top_left[0] < 60,
+        "expected blue at upright top-left after Rotate90, got {top_left:?}"
+    );
+    assert!(
+        bottom_right[2] > 180 && bottom_right[0] < 60,
+        "expected blue at upright bottom-right after Rotate90, got {bottom_right:?}"
+    );
+}
+
+#[test]
+fn oversized_decoded_dimensions_hit_memory_limit_and_become_a_note() {
+    use std::io::Cursor;
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{ImageFormat, Rgb, RgbImage};
+
+    // Encode a tiny valid JPEG and rewrite its SOF0 dimensions to 20000x20000
+    // (~1.2 GiB decoded RGB8, above `image`'s default 512 MiB allocation limit).
+    let mut cursor = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(RgbImage::from_pixel(1, 1, Rgb([0, 0, 0])))
+        .write_to(&mut cursor, ImageFormat::Jpeg)
+        .unwrap();
+    let mut jpeg = cursor.into_inner();
+    let sof0 = jpeg
+        .windows(2)
+        .position(|w| w == [0xFF, 0xC0])
+        .expect("SOF0 marker");
+    let dim = 20_000_u16.to_be_bytes();
+    jpeg[sof0 + 5..sof0 + 7].copy_from_slice(&dim);
+    jpeg[sof0 + 7..sof0 + 9].copy_from_slice(&dim);
+
+    let encoded = STANDARD.encode(&jpeg);
+    let err = format!(
+        "{:#}",
+        crate::messages::resize_image_base64(&encoded).unwrap_err()
+    );
+    assert!(
+        err.contains("decoding oversized image") && err.contains("Memory limit exceeded"),
+        "expected decode memory limit error, got: {err}"
+    );
+
+    let mut req = request();
+    req.input = vec![Item::user(vec![Content::InputImage {
+        image_url: format!("data:image/jpeg;base64,{encoded}"),
+    }])];
+    let part = &body(&req).unwrap()["input"][0]["content"][0];
+    assert_eq!(part["type"], "text");
+    assert!(
+        part["text"]
+            .as_str()
+            .unwrap()
+            .contains("An image was here, but it could not be sent"),
+        "{part}"
+    );
+}
+
+#[test]
+fn image_resizing_is_deterministic_and_leaves_other_providers_unchanged() {
+    use std::io::Cursor;
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba};
+
+    let mut seed = 17_u32;
+    let photo = RgbImage::from_fn(2100, 64, |x, y| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        Rgb([(x / 10) as u8, (y * 4) as u8, (seed % 64) as u8])
+    });
+    let mut opaque_buf = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(photo.clone())
+        .write_to(&mut opaque_buf, ImageFormat::Png)
+        .unwrap();
+    let opaque_url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(opaque_buf.into_inner())
+    );
+
+    let mut alpha = DynamicImage::ImageRgb8(photo).to_rgba8();
+    alpha.put_pixel(1, 1, Rgba([0, 0, 0, 0]));
+    let mut alpha_buf = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(alpha)
+        .write_to(&mut alpha_buf, ImageFormat::Png)
+        .unwrap();
+    let alpha_url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(alpha_buf.into_inner())
+    );
+
+    let mut req = request();
+    req.input = vec![Item::user(vec![
+        Content::InputImage {
+            image_url: opaque_url.clone(),
+        },
+        Content::InputImage {
+            image_url: alpha_url.clone(),
+        },
+    ])];
+
+    // Repeated serialization of the same history yields identical re-encoded
+    // bytes so prompt caches stay stable from turn to turn.
+    let first = body(&req).unwrap();
+    let second = body(&req).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first["input"][0]["content"][0]["mime_type"], "image/jpeg");
+    assert_eq!(first["input"][0]["content"][1]["mime_type"], "image/png");
+    assert_ne!(
+        first["input"][0]["content"][0]["data"].as_str().unwrap(),
+        opaque_url.split_once(',').unwrap().1
+    );
+    assert_ne!(
+        first["input"][0]["content"][1]["data"].as_str().unwrap(),
+        alpha_url.split_once(',').unwrap().1
+    );
+
+    let claude_first = crate::messages::body(&req).unwrap();
+    let claude_second = crate::messages::body(&req).unwrap();
+    assert_eq!(claude_first, claude_second);
+    assert_eq!(
+        claude_first["messages"][0]["content"][0]["source"]["media_type"],
+        "image/jpeg"
+    );
+    assert_eq!(
+        claude_first["messages"][0]["content"][1]["source"]["media_type"],
+        "image/png"
+    );
+    assert_ne!(
+        claude_first["messages"][0]["content"][0]["source"]["data"]
+            .as_str()
+            .unwrap(),
+        opaque_url.split_once(',').unwrap().1
+    );
+    assert_ne!(
+        claude_first["messages"][0]["content"][1]["source"]["data"]
+            .as_str()
+            .unwrap(),
+        alpha_url.split_once(',').unwrap().1
+    );
+
+    // OpenAI Responses and Chat Completions leave image URLs untouched.
+    let responses_body = req.body();
+    assert_eq!(
+        responses_body["input"][0]["content"][0]["image_url"],
+        opaque_url
+    );
+    assert_eq!(
+        responses_body["input"][0]["content"][1]["image_url"],
+        alpha_url
+    );
+    let chat_body = crate::chat::body(&req, &crate::Dialect::default());
+    let chat_user = chat_body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap();
+    assert_eq!(chat_user["content"][0]["image_url"]["url"], opaque_url);
+    assert_eq!(chat_user["content"][1]["image_url"]["url"], alpha_url);
+}
+
+#[test]
+fn omitting_images_preserves_course_correction_classification() {
+    let base_items = vec![
+        Item::user_text("Open screen"),
+        serde_json::from_value(json!({
+            "type": "function_call",
+            "call_id": "call_view",
+            "name": "view_image",
+            "arguments": "{\"path\":\"screen.png\"}"
+        }))
+        .unwrap(),
+        Item::function_call_output("call_view", "attached"),
+        Item::user(vec![Content::InputImage {
+            image_url: "data:image/png;base64,AAAA".into(),
+        }]),
+    ];
+
+    // Case 1: tool result -> image-only user message -> follow-up user steer.
+    // Omitting the image must NOT mark the omitted image as a course correction
+    // and must leave the follow-up user steer marked.
+    let mut steered = request();
+    steered.input = base_items.clone();
+    steered.input.push(Item::user_text("Read b instead"));
+
+    let omitted = crate::interactions::body_omitting_images(&steered, steered.input.len()).unwrap();
+    let user_steps: Vec<&Value> = omitted["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| step["type"] == "user_input")
+        .collect();
+    assert_eq!(user_steps.len(), 3, "{user_steps:#?}");
+    assert_eq!(
+        user_steps[1]["content"],
+        json!([{"type":"text","text":crate::messages::IMAGE_LEFT_OUT}]),
+        "omitted image-only tool screenshot must not receive COURSE_CORRECTION_NOTE"
+    );
+    assert_eq!(
+        user_steps[2]["content"],
+        json!([
+            {"type":"text","text":"Read b instead"},
+            {"type":"text","text":COURSE_CORRECTION_NOTE},
+        ]),
+        "actual user steer must still receive COURSE_CORRECTION_NOTE"
+    );
+
+    // Case 2: tool result -> image-only user message with no follow-up steer.
+    // Omitting the image must produce zero course-correction notes.
+    let mut screenshot_only = request();
+    screenshot_only.input = base_items;
+    let omitted_only =
+        crate::interactions::body_omitting_images(&screenshot_only, screenshot_only.input.len())
+            .unwrap();
+    let notes = omitted_only["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|step| step["content"].as_array().into_iter().flatten())
+        .filter_map(|part| part["text"].as_str())
+        .filter(|text| *text == COURSE_CORRECTION_NOTE)
+        .count();
+    assert_eq!(notes, 0, "{omitted_only:#}");
+}
+
+#[tokio::test]
+async fn stalled_image_uploads_retry_without_images_and_remember_left_out_prefix() {
+    use std::io::Cursor;
+
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+
+    const READ_LIMIT: usize = 512 * 1024;
+
+    #[derive(Clone)]
+    enum Reply {
+        Silent,
+        LateJson(&'static str),
+        Answer,
+    }
+
+    async fn upload_endpoint(
+        replies: Vec<Reply>,
+    ) -> (Endpoint, Arc<Mutex<Vec<Value>>>, Arc<tokio::sync::Notify>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        let stalled_tx = stalled.clone();
+        let answer = sse(events(false));
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0_u8; 64 * 1024];
+                let mut req = Vec::new();
+                let (head, length) = loop {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0, "the client closed before its request arrived");
+                    req.extend_from_slice(&buffer[..count]);
+                    let Some(head) = req.windows(4).position(|part| part == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let length: usize = String::from_utf8_lossy(&req[..head])
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    break (head + 4, length);
+                };
+                if length > READ_LIMIT && !matches!(reply, Reply::Answer) {
+                    record.lock().push(Value::Null);
+                } else {
+                    while req.len() < head + length {
+                        let count = socket.read(&mut buffer).await.unwrap();
+                        assert!(count > 0, "the client closed before its request arrived");
+                        req.extend_from_slice(&buffer[..count]);
+                    }
+                    let parsed = serde_json::from_slice(&req[head..head + length]).unwrap();
+                    record.lock().push(parsed);
+                }
+                let response = match reply {
+                    Reply::Silent => {
+                        stalled_tx.notify_one();
+                        held.push(socket);
+                        continue;
+                    }
+                    Reply::LateJson(body) => format!(
+                        "HTTP/1.1 408 Request Timeout\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                    Reply::Answer => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    ),
+                };
+                let _ = socket.write_all(response.as_bytes()).await;
+                held.push(socket);
+            }
+        });
+        (
+            Endpoint {
+                base_url: format!("http://{address}/v1beta"),
+                auth: AuthScheme::GoogApiKey,
+                credential: Credential::Token("test-key".into()),
+            },
+            seen,
+            stalled,
+        )
+    }
+
+    async fn run_silent_retries(
+        client: &InteractionsClient,
+        request: &Request,
+        stalled: &tokio::sync::Notify,
+    ) -> (anyhow::Result<Completion>, Vec<Retry>) {
+        let (sink, mut receiver) = mpsc::channel(100);
+        let retry_seen = Arc::new(tokio::sync::Notify::new());
+        let retry_tx = retry_seen.clone();
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let finished_tx = finished.clone();
+        let (result, retries, ()) = tokio::join!(
+            async {
+                let result = client.stream(request, sink).await;
+                finished_tx.notify_waiters();
+                result
+            },
+            async {
+                let mut retries = Vec::new();
+                while let Some(event) = receiver.recv().await {
+                    if let StreamEvent::Retry {
+                        retry: Some(retry),
+                        discard,
+                    } = event
+                    {
+                        assert!(discard, "a retried attempt's output is discarded");
+                        retries.push(retry);
+                        retry_tx.notify_one();
+                    }
+                }
+                retries
+            },
+            async {
+                let done = finished.notified();
+                tokio::pin!(done);
+                done.as_mut().enable();
+                tokio::select! {
+                    biased;
+                    () = &mut done => return,
+                    () = stalled.notified() => {}
+                }
+                let retry = retry_seen.notified();
+                tokio::pin!(retry);
+                retry.as_mut().enable();
+                tokio::time::pause();
+                tokio::select! {
+                    biased;
+                    () = &mut done => {}
+                    () = retry => {}
+                }
+                tokio::time::resume();
+            }
+        );
+        (result, retries)
+    }
+
+    let mut seed = 99_u32;
+    let noisy = DynamicImage::ImageRgb8(RgbImage::from_fn(1200, 1200, |_, _| {
+        Rgb(std::array::from_fn(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        }))
+    }));
+    let mut png = Cursor::new(Vec::new());
+    noisy.write_to(&mut png, ImageFormat::Png).unwrap();
+    let big_url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(png.into_inner())
+    );
+    let mut small = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(RgbImage::from_pixel(20, 10, Rgb([1, 2, 3])))
+        .write_to(&mut small, ImageFormat::Png)
+        .unwrap();
+    let small_url = format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(small.into_inner())
+    );
+
+    let big_user = || {
+        let mut parts = vec![Content::input_text("Look")];
+        parts.extend((0..5).map(|_| Content::InputImage {
+            image_url: big_url.clone(),
+        }));
+        Item::user(parts)
+    };
+    let part_kinds = |sent: &Value| -> Vec<Vec<String>> {
+        sent["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| {
+                step["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|part| match part["text"].as_str() {
+                        Some(text) if text == crate::messages::IMAGE_LEFT_OUT => {
+                            "left out".to_owned()
+                        }
+                        _ => part["type"].as_str().unwrap().to_owned(),
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+
+    let cases = [
+        Reply::Silent,
+        Reply::LateJson(
+            r#"{"error":{"code":"rejected","message":"the model service rejected the request","retryable":false,"retry_after_seconds":null}}"#,
+        ),
+        Reply::LateJson(
+            r#"{"error":{"code":"request_timeout","message":"the request body did not finish arriving in time; retry shortly","retryable":true,"retry_after_seconds":0}}"#,
+        ),
+    ];
+
+    for stall in cases {
+        let is_silent = matches!(stall, Reply::Silent);
+        let (endpoint, seen, stalled) =
+            upload_endpoint(vec![stall, Reply::Answer, Reply::Answer]).await;
+        let client = InteractionsClient::new(
+            endpoint,
+            RetryPolicy {
+                attempts: 3,
+                base_delay: Duration::from_millis(5),
+                idle_timeout: Duration::from_secs(60),
+                first_byte_timeout: Duration::from_secs(60),
+                first_event_timeout: Duration::from_secs(60),
+                unreachable_window: Duration::from_secs(60),
+                ..RetryPolicy::default()
+            },
+        )
+        .unwrap();
+
+        let mut req = request();
+        req.input = vec![big_user()];
+        let (result, retries) = if is_silent {
+            run_silent_retries(&client, &req, &stalled).await
+        } else {
+            run_retries(&client, &req).await
+        };
+        result.unwrap();
+        assert_eq!(retries.len(), 1, "{retries:?}");
+        assert!(
+            retries[0].reason.contains("MB request with 5 images")
+                && retries[0].reason.contains("MB of it sent"),
+            "{}",
+            retries[0].reason
+        );
+        {
+            let seen = seen.lock();
+            assert_eq!(seen[0], Value::Null);
+            assert_eq!(
+                part_kinds(&seen[1]),
+                vec![vec![
+                    "text", "left out", "left out", "left out", "left out", "left out"
+                ]]
+            );
+        }
+
+        // Next turn of the same history leaves earlier images out from the start
+        // while keeping newly attached images.
+        let mut next = request();
+        next.input = vec![
+            big_user(),
+            Item::user(vec![
+                Content::input_text("Now look at this"),
+                Content::InputImage {
+                    image_url: small_url.clone(),
+                },
+            ]),
+        ];
+        let (result, retries) = run_retries(&client, &next).await;
+        result.unwrap();
+        assert!(retries.is_empty(), "{retries:?}");
+        let seen = seen.lock();
+        assert_eq!(
+            part_kinds(&seen[2]),
+            vec![
+                vec![
+                    "text", "left out", "left out", "left out", "left out", "left out"
+                ],
+                vec!["text", "image"],
+            ]
+        );
+    }
+
+    // A 408 after the full image body arrived keeps its images on retry.
+    let (endpoint, seen, _stalled) = upload_endpoint(vec![
+        Reply::LateJson(
+            r#"{"error":{"code":"request_timeout","message":"the request body did not finish arriving in time; retry shortly","retryable":true,"retry_after_seconds":0}}"#,
+        ),
+        Reply::Answer,
+    ])
+    .await;
+    let client = InteractionsClient::new(
+        endpoint,
+        RetryPolicy {
+            attempts: 3,
+            base_delay: Duration::from_millis(5),
+            idle_timeout: Duration::from_secs(60),
+            first_byte_timeout: Duration::from_secs(60),
+            first_event_timeout: Duration::from_secs(60),
+            ..RetryPolicy::default()
+        },
+    )
+    .unwrap();
+    let mut small_req = request();
+    small_req.input = vec![Item::user(vec![
+        Content::input_text("Small"),
+        Content::InputImage {
+            image_url: small_url,
+        },
+    ])];
+    let (result, retries) = run_retries(&client, &small_req).await;
+    result.unwrap();
+    assert_eq!(retries.len(), 1);
+    assert!(
+        retries[0]
+            .reason
+            .contains("request with 1 image, all of it sent"),
+        "{}",
+        retries[0].reason
+    );
+    let seen = seen.lock();
+    assert_eq!(seen[0], seen[1]);
+    assert_eq!(part_kinds(&seen[1]), vec![vec!["text", "image"]]);
+}
+
 #[tokio::test]
 #[ignore = "requires an explicitly configured live Gemini endpoint and auth"]
 async fn live_native_tool_loop_and_prompt_cache() {

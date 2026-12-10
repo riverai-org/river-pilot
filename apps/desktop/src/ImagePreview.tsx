@@ -101,14 +101,18 @@ function subscribePreviews(listener: () => void) {
 
 /**
  * The previews with an image to enlarge in the series of `opener`, in the
- * order they appear: those inside its `data-image-gallery` element, such as
- * a thread's transcript or a workspace tab. A preview outside any is a series
- * of one.
+ * order they appear: those owned directly by its nearest `data-image-gallery`
+ * element, such as a thread's transcript or a workspace tab, excluding
+ * previews inside nested `data-image-gallery` sub-galleries (such as a work
+ * run's picture strip). A preview outside any is a series of one.
  */
 function seriesOf(opener: Element): Element[] {
   const gallery = opener.closest('[data-image-gallery]');
   return gallery
-    ? [...gallery.querySelectorAll('.image-preview')].filter((preview) => enlargeable.has(preview))
+    ? [...gallery.querySelectorAll('.image-preview')].filter(
+        (preview) =>
+          enlargeable.has(preview) && preview.closest('[data-image-gallery]') === gallery,
+      )
     : [opener];
 }
 

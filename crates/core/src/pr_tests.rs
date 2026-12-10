@@ -1059,10 +1059,61 @@ fn pages_from_two_heads_are_rejected() {
     );
 }
 
-#[test]
-fn a_page_with_more_to_read_is_read_alone() {
-    let mut detail = json!({"reviewThreads":{"pageInfo":{"hasNextPage":false}},"comments":{"pageInfo":{"hasNextPage":false}}});
-    assert!(!crate::pr::has_more_pages(&detail));
-    detail["commits"] = json!({"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":true}}}}}]});
-    assert!(crate::pr::has_more_pages(&detail));
+#[tokio::test]
+async fn batch_reads_keeps_first_page_for_paginated_prs_so_detail_pages_only_fetches_later_pages() {
+    let batch_response = json!({
+        "data": {
+            "rateLimit": {"remaining": 4999, "limit": 5000, "resetAt": "2026-11-03T21:30:06Z"},
+            "p0": {
+                "pullRequest": {
+                    "headRefOid": "aaa",
+                    "reviewThreads": {"pageInfo": {"hasNextPage": true, "endCursor": "t1"}, "nodes": []},
+                    "comments": {"pageInfo": {"hasNextPage": false}, "nodes": []},
+                    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"pageInfo": {"hasNextPage": false}, "nodes": []}}}}]}
+                }
+            }
+        }
+    });
+    let mut reads = crate::pr::batch_reads(&batch_response, 1);
+    let crate::pr::Read::Page(page1) = reads.remove(0) else {
+        panic!("batch_reads must keep page 1 even when hasNextPage is true");
+    };
+    let second = json!({
+        "data": {
+            "repository": {
+                "pullRequest": {
+                    "headRefOid": "aaa",
+                    "reviewThreads": {"pageInfo": {"hasNextPage": false}, "nodes": []},
+                    "comments": {"pageInfo": {"hasNextPage": false}, "nodes": []},
+                    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"pageInfo": {"hasNextPage": false}, "nodes": []}}}}]}
+                }
+            }
+        }
+    });
+    let mut first = Some(*page1);
+    let mut remote_calls = Vec::new();
+    let pages = crate::pr::detail_pages(|cursors| {
+        let cached = if cursors.is_none() {
+            first.take()
+        } else {
+            None
+        };
+        if cached.is_none() {
+            remote_calls.push(cursors);
+        }
+        let second = second.clone();
+        async move { Ok(cached.unwrap_or(second)) }
+    })
+    .await
+    .unwrap();
+    assert_eq!(pages.len(), 2);
+    assert_eq!(
+        remote_calls,
+        vec![Some(crate::pr::Cursors {
+            threads: Some("t1".into()),
+            comments: None,
+            checks: None,
+        })],
+        "the batched first page is reused and only page 2 is fetched"
+    );
 }

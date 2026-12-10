@@ -12,6 +12,7 @@ import { HostsBlock } from './HostsBlock';
 import { fileHost, hostEpoch, hostOf, hostReady, useHosts } from './hosts';
 import { linkReturns } from './linkEpoch';
 import { useAsksHost } from './model-catalog';
+import { openWebUrl, safeWebUrl } from './openLink';
 import { groupLead } from './providerGroups';
 import { usePresets } from './ProviderSettings';
 import { routePrivacyFor, type RoutePrivacyInfo } from './ProviderWallet';
@@ -696,6 +697,7 @@ export function StatusBar({
       case 'build':
         return badge ? (
           <button
+            type="button"
             className="status-build"
             aria-label="Update channel"
             title={badge.title}
@@ -721,15 +723,36 @@ export function StatusBar({
     void workflow(threadId, 'dismiss_setup').catch(fail);
   };
   // A setup notice shows whatever the widgets are.
+  const removedPrUrl =
+    thread && setup?.state === 'failed' && thread.worktreeRemoved
+      ? safeWebUrl(thread.worktreeRemoved.pullRequest)
+      : undefined;
   const setupNotice =
     thread && setup?.state === 'failed' && thread.worktreeRemoved ? (
       <span className="setup removed" role="status" aria-label="Workspace connection">
         <span className="status-dot idle" aria-hidden="true" />
         <span className="setup-detail" title={setupDetail}>
-          Worktree removed after PR #{thread.worktreeRemoved.number} merged · the next message
-          recreates it on {thread.worktreeRemoved.branch}
+          Worktree removed after{' '}
+          {removedPrUrl ? (
+            <a
+              className="setup-pr-link"
+              href={removedPrUrl}
+              rel="noopener noreferrer"
+              title={`Open PR #${thread.worktreeRemoved.number} on GitHub (${removedPrUrl})`}
+              onClick={(event) => {
+                event.preventDefault();
+                void openWebUrl(removedPrUrl).catch(fail);
+              }}
+            >
+              PR #{thread.worktreeRemoved.number}
+            </a>
+          ) : (
+            `PR #${thread.worktreeRemoved.number}`
+          )}{' '}
+          merged · the next message recreates it on {thread.worktreeRemoved.branch}
         </span>
         <button
+          type="button"
           onClick={() => recreateWorktree(thread.id, 'retry_setup')}
           aria-label="Recreate the worktree now"
           title="A fresh worktree in the same folder on a new branch off the default branch"
@@ -738,6 +761,7 @@ export function StatusBar({
         </button>
         {chooseFolder && (
           <button
+            type="button"
             onClick={() => chooseWorktreeFolder(chooseFolder, thread.id)}
             aria-label="Choose a folder for this thread"
           >
@@ -745,6 +769,7 @@ export function StatusBar({
           </button>
         )}
         <button
+          type="button"
           onClick={() => dismissSetup(thread.id)}
           aria-label="Dismiss the removed worktree note"
           title="Keep the thread on its folder without recreating the worktree"
@@ -770,6 +795,7 @@ export function StatusBar({
           <>
             {setup.reason === 'branch_deleted' && (
               <button
+                type="button"
                 onClick={() => recreateWorktree(thread.id, 'recreate_worktree')}
                 aria-label="Recreate the worktree off the default branch"
                 title="A fresh worktree at the same path on a new branch off the default branch"
@@ -779,6 +805,7 @@ export function StatusBar({
             )}
             {chooseFolder && (
               <button
+                type="button"
                 onClick={() => chooseWorktreeFolder(chooseFolder, thread.id)}
                 aria-label="Choose a folder for this thread"
               >
@@ -786,6 +813,7 @@ export function StatusBar({
               </button>
             )}
             <button
+              type="button"
               onClick={() => {
                 void workflow(thread.id, 'retry_setup').catch(fail);
               }}
@@ -794,6 +822,7 @@ export function StatusBar({
               Retry
             </button>
             <button
+              type="button"
               onClick={() => dismissSetup(thread.id)}
               aria-label="Dismiss workspace setup failure"
             >
@@ -819,7 +848,7 @@ export function StatusBar({
       <span className="status-reported-text" title={hostNoticeText}>
         {hostNoticeText}
       </span>
-      <button onClick={() => manageHosts(openHosts)} aria-label="Open host settings">
+      <button type="button" onClick={() => manageHosts(openHosts)} aria-label="Open host settings">
         Hosts
       </button>
     </span>

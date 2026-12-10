@@ -1397,6 +1397,7 @@ mod moves {
                 prompt: "late".into(),
                 skills: Vec::new(),
                 attachments: Vec::new(),
+                fold_if_silent: false,
             };
             assert!(!agent.send(&core, &thread, turn, epoch)?);
             assert!(
@@ -1789,11 +1790,7 @@ fn give_live_state(store: &mut Store, id: &str) -> Result<()> {
         due: Some("2099-01-01T00:00:00Z".into()),
         ..Default::default()
     });
-    thread.persistent = Some(crate::model::Persistence {
-        tick_secs: 3600,
-        failures: 0,
-        last_failure: None,
-    });
+    thread.persistent = Some(crate::model::Persistence::new(3600));
     thread.retire_on_idle = true;
     thread.request_id = Some("request-1".into());
     thread.peer_only = true;
@@ -4067,5 +4064,304 @@ fn archive_writer_peak_memory() -> Result<()> {
         started.elapsed().as_secs_f64(),
         written >> 20,
     );
+    Ok(())
+}
+
+#[test]
+fn read_thread_records_bounds_history_and_leans_prs_while_details_and_state_stay_complete()
+-> Result<()> {
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let id = create(&mut store, data.path())?;
+
+    // 20 completed + 2 active requests.
+    for i in 0..22 {
+        let req_id = format!("req-{i:02}");
+        let state = if i < 20 { "completed" } else { "active" };
+        let body = json!({
+            "id": req_id,
+            "threadId": id,
+            "caller": {"kind": "user"},
+            "state": state,
+            "startedSeq": i + 1,
+        });
+        store.conn.execute(
+            "INSERT INTO requests(id,thread_id,body) VALUES(?1,?2,?3)",
+            rusqlite::params![req_id, id, body.to_string()],
+        )?;
+    }
+
+    // 55 resolved + 2 open decisions (55 > RESOLVED_NEEDS_LIMIT = 50).
+    for i in 0..57 {
+        let need: crate::needs_human::DeclaredNeed = serde_json::from_value(json!({
+            "kind": "decision",
+            "url": format!("thread:{id}"),
+            "title": format!("Decision {i:02}"),
+            "question": format!("Question {i:02}?"),
+            "blocked_on": "Reply",
+            "context": "Large decision context ".repeat(20),
+            "options": ["One", "Two"],
+        }))?;
+        let declared = store.declare_needs(&id, Some(&format!("n-{i}")), &[need])?;
+        if i < 55 {
+            let need_id = declared[0]["id"].as_str().unwrap().to_owned();
+            store.resolve_need(&id, crate::needs_human::ResolveNeed { need: need_id })?;
+        }
+    }
+
+    // 12 resolved + 2 pending standalone questions (plus the 57 decision questions above -> total 67 resolved + 4 pending).
+    for i in 0..14 {
+        let item = store.ask_question(
+            &id,
+            json!({"questions": [{"question": format!("Standalone Q {i:02}?")}]}),
+        )?;
+        if i < 12 {
+            store.conn.execute(
+                "UPDATE items SET body=json_set(body,'$.state','resolved') WHERE thread_id=?1 AND id=?2",
+                rusqlite::params![id, item.id],
+            )?;
+        }
+    }
+
+    // 120 journal entries (> READ_THREAD_JOURNAL_LIMIT = 100).
+    for i in 0..120 {
+        store.journal(&id, "note", &format!("Entry {i:03}"), json!({"i": i}))?;
+    }
+
+    // PR with 10 passed + 1 pending + 1 failed check.
+    let checks: Vec<Value> = (0..10)
+        .map(|c| json!({"name": format!("pass-{c}"), "state": "passed", "required": true}))
+        .chain([
+            json!({"name": "pending-check", "state": "pending", "required": true}),
+            json!({"name": "failed-check", "state": "failed", "required": true}),
+        ])
+        .collect();
+    let url = "https://github.com/acme/repo/pull/77";
+    store.save_pr(
+        &id,
+        json!({"id": url, "url": url, "number": 77, "state": "OPEN", "checks": "failed", "checkDetails": checks}),
+    )?;
+
+    let records = store.read_thread(
+        &id,
+        crate::records::ReadThread {
+            id: None,
+            view: Some(crate::records::ThreadView::Records),
+            before: None,
+        },
+    )?;
+    // Requests: 2 active + 5 newest completed = 7, oldest-to-newest.
+    let reqs = records["requests"].as_array().unwrap();
+    assert_eq!(reqs.len(), 7);
+    let req_ids: Vec<&str> = reqs.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        req_ids,
+        vec![
+            "req-15", "req-16", "req-17", "req-18", "req-19", "req-20", "req-21"
+        ]
+    );
+
+    // Journal: newest 100 (`READ_THREAD_JOURNAL_LIMIT`).
+    assert_eq!(
+        records["journal"].as_array().unwrap().len(),
+        crate::records::READ_THREAD_JOURNAL_LIMIT
+    );
+
+    // Human decisions: 2 open (full) + 50 newest resolved (lean with `question`, matching resolvedNeeds).
+    let decisions = records["humanDecisions"].as_array().unwrap();
+    let resolved_needs = records["resolvedNeeds"].as_array().unwrap();
+    assert_eq!(
+        resolved_needs.len(),
+        crate::needs_human::RESOLVED_NEEDS_LIMIT
+    );
+    assert_eq!(
+        decisions.len(),
+        2 + crate::needs_human::RESOLVED_NEEDS_LIMIT
+    );
+    for resolved in resolved_needs {
+        assert!(
+            decisions.contains(resolved),
+            "resolvedNeeds entry must match humanDecisions entry: {resolved}"
+        );
+        assert!(
+            resolved["question"]
+                .as_str()
+                .is_some_and(|q| q.starts_with("Question ") && q.ends_with('?')),
+            "lean resolved need must preserve question: {resolved}"
+        );
+        assert!(resolved.get("declaration").is_none());
+        assert!(resolved.get("context").is_none());
+    }
+    let open_decisions: Vec<&Value> = decisions.iter().filter(|d| d["resolved"] != true).collect();
+    assert_eq!(open_decisions.len(), 2);
+    assert!(
+        open_decisions
+            .iter()
+            .all(|d| d.get("declaration").is_some() && d.get("context").is_some()),
+        "open humanDecisions keep their full declaration and context"
+    );
+
+    // Questions: all pending + newest 5 resolved.
+    let questions = records["questions"].as_array().unwrap();
+    let pending_qs = questions
+        .iter()
+        .filter(|q| q["state"] != "resolved")
+        .count();
+    let resolved_qs = questions
+        .iter()
+        .filter(|q| q["state"] == "resolved")
+        .count();
+    assert_eq!(pending_qs, 4);
+    assert_eq!(resolved_qs, 5);
+
+    // PRs: lean `checkDetails` (only failed + pending).
+    let pr_checks = records["prs"][0]["checkDetails"].as_array().unwrap();
+    assert_eq!(pr_checks.len(), 2);
+    assert!(
+        pr_checks
+            .iter()
+            .all(|c| matches!(c["state"].as_str(), Some("failed" | "pending")))
+    );
+
+    // `Store::details()` remains completely untouched for exports/archives.
+    let full = store.details(&id)?;
+    assert_eq!(full["requests"].as_array().unwrap().len(), 22);
+    assert_eq!(full["humanDecisions"].as_array().unwrap().len(), 57);
+    assert_eq!(full["questions"].as_array().unwrap().len(), 71);
+    assert!(full["journal"].as_array().unwrap().len() >= 120);
+    assert_eq!(full["prs"][0]["checkDetails"].as_array().unwrap().len(), 12);
+
+    // `view=state` keeps every state field intact.
+    let view_state = store.read_thread(
+        &id,
+        crate::records::ReadThread {
+            id: None,
+            view: Some(crate::records::ThreadView::State),
+            before: None,
+        },
+    )?;
+    for key in [
+        "threadId",
+        "title",
+        "status",
+        "activeTurn",
+        "placement",
+        "queued",
+        "runningTools",
+        "waitingOnTools",
+        "unresolvedWork",
+        "requests",
+        "peerInbox",
+        "pendingAnswers",
+        "children",
+        "outgoingRequests",
+        "needsHuman",
+        "resolvedNeeds",
+    ] {
+        assert!(view_state.get(key).is_some(), "view=state missing `{key}`");
+    }
+    assert_eq!(view_state["requests"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        view_state["resolvedNeeds"].as_array().unwrap().len(),
+        crate::needs_human::RESOLVED_NEEDS_LIMIT
+    );
+    Ok(())
+}
+
+#[test]
+fn read_thread_records_backfills_legacy_decision_answers_past_question_cap() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let staff = create(&mut store, data.path())?;
+    store.set_delegate(&staff, true)?;
+    let worker = create(&mut store, data.path())?;
+
+    // Answer 7 decisions (> READ_THREAD_RESOLVED_QUESTIONS_LIMIT = 5, within RESOLVED_NEEDS_LIMIT = 50).
+    let mut expected_ids = Vec::new();
+    for i in 0..7 {
+        let need: crate::needs_human::DeclaredNeed = serde_json::from_value(json!({
+            "kind": "decision",
+            "url": format!("thread:{worker}"),
+            "title": format!("Legacy choice {i:02}"),
+            "question": format!("Legacy question {i:02}?"),
+            "blocked_on": "Pick an option.",
+            "context": "Legacy decision context.",
+            "options": ["Ship", "Hold"],
+        }))?;
+        store.declare_needs(&worker, Some(&format!("n-{i}")), &[need])?;
+        let open = store.needs_human(Some(&worker))?.remove(0);
+        let q_item: crate::model::Item = serde_json::from_value(open.question.clone().unwrap())?;
+        let qid = q_item.request.unwrap().questions[0].id.clone();
+        store.answer_question(
+            &worker,
+            &q_item.id,
+            std::collections::BTreeMap::from([(
+                qid,
+                serde_json::from_value(json!({
+                    "selected": ["Ship"],
+                    "text": format!("Note #{i:02}"),
+                }))?,
+            )]),
+        )?;
+        expected_ids.push((
+            open.id,
+            format!("Legacy question {i:02}?"),
+            format!("Note #{i:02}"),
+        ));
+    }
+
+    // Simulate legacy rows persisted before `resolve_need_row` wrote `$.answer` onto `human_decisions`:
+    // the recorded answer now lives ONLY on the referenced question item in `items`.
+    store.conn.execute(
+        "UPDATE human_decisions SET body=json_remove(body,'$.answer') WHERE thread_id=?1",
+        [&worker],
+    )?;
+
+    let records = store.read_thread(
+        &worker,
+        crate::records::ReadThread {
+            id: None,
+            view: Some(crate::records::ThreadView::Records),
+            before: None,
+        },
+    )?;
+    // Question history is bounded to newest 5, trimming the oldest 2 question items.
+    assert_eq!(
+        records["questions"].as_array().unwrap().len(),
+        crate::records::READ_THREAD_RESOLVED_QUESTIONS_LIMIT
+    );
+    let resolved_needs = records["resolvedNeeds"].as_array().unwrap();
+    let human_decisions = records["humanDecisions"].as_array().unwrap();
+    assert_eq!(resolved_needs.len(), 7);
+    assert_eq!(human_decisions.len(), 7);
+
+    let state = store.state(&staff, Default::default())?;
+    let state_resolved = state["resolvedNeeds"].as_array().unwrap();
+    assert_eq!(state_resolved.len(), 7);
+
+    // Every decision — including the oldest 2 whose question items were trimmed from `questions` —
+    // must retain its backfilled recorded `answer` and `question` across `resolvedNeeds`,
+    // `humanDecisions`, and `state.resolvedNeeds`.
+    for (id, question, note) in expected_ids {
+        let rec_entry = resolved_needs
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id} in read_thread.resolvedNeeds"));
+        assert_eq!(rec_entry["question"], question);
+        assert_eq!(
+            rec_entry["answer"],
+            json!({"selected": ["Ship"], "text": note}),
+            "legacy decision {id} must backfill its recorded answer"
+        );
+        assert!(
+            human_decisions.contains(rec_entry),
+            "read_thread.humanDecisions must match backfilled resolvedNeeds entry for {id}"
+        );
+        let state_entry = state_resolved
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("missing {id} in state.resolvedNeeds"));
+        assert_eq!(state_entry, rec_entry);
+    }
     Ok(())
 }

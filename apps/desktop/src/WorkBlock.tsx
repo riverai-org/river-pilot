@@ -15,8 +15,8 @@ export interface WorkRun {
 
 /**
  * The transcript's entries: each run of work folded into one, and the rest as
- * they are. A viewed image is the agent looking, so it folds with the rest of
- * the work; an image reaches the conversation only where the agent puts it.
+ * they are. A viewed or made image folds with the rest of the work; its
+ * picture shows under the folded work (`TurnImages`).
  */
 export function groupWork(items: Item[], continuing: boolean): (Item | WorkRun)[] {
   const visible = items.filter((item) => item.kind !== 'assistant' || item.text.trim());

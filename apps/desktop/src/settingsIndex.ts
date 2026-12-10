@@ -7,7 +7,7 @@ export const SETTINGS_INDEX = [
   {
     page: 'general',
     label: 'General',
-    groups: ['Workspace', 'Worktrees', 'Notifications', 'Search', 'Power', 'Daily'],
+    groups: ['Workspace', 'Worktrees', 'Notifications', 'Search', 'Browser', 'Power', 'Daily'],
   },
   {
     page: 'appearance',

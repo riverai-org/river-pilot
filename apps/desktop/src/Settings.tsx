@@ -41,6 +41,8 @@ import { HostsSettings } from './HostsSettings';
 import { MemoryUsageSettings } from './MemoryUsageSettings';
 import { EditorFontSetting } from './EditorFontSetting';
 import { FullScreenSetting } from './FullScreenSetting';
+import { setOpenDevServers, useOpenDevServers } from './devServer';
+import { setAttachScreenshots, useAttachScreenshots } from './screenshots';
 import { setReportOverComposer, useReportOverComposer } from './reportPlacement';
 import { WebSearchSettings } from './WebSearchSettings';
 import { AppearanceSettings } from './AppearanceSettings';
@@ -420,6 +422,8 @@ export function Settings({
   const capabilities = useContext(DaemonCapabilities);
   const isSharedClient = sharedClient ?? Boolean(updates.status?.clientOnly);
   const reportOverComposer = useReportOverComposer();
+  const openDevServers = useOpenDevServers();
+  const attachScreenshots = useAttachScreenshots();
   const suggestNext = suggestMyNextMessage.use();
   const check = (path: string[], current: boolean, label: string, badge?: string) => (
     <label className="check" data-search={path.join('.')}>
@@ -638,6 +642,20 @@ export function Settings({
                     larger; existing history is indexed in the background.
                   </p>
                 </SettingsGroup>
+                <SettingsGroup title="Browser">
+                  <label className="check">
+                    <input
+                      type="checkbox"
+                      checked={openDevServers}
+                      onChange={(event) => setOpenDevServers(event.target.checked)}
+                    />
+                    <span>Open local servers agents start</span>
+                  </label>
+                  <p className="muted">
+                    When an agent’s command starts a server on this computer, such as
+                    http://localhost:5175, its page opens in the browser once. Saved on this device.
+                  </p>
+                </SettingsGroup>
                 <SettingsGroup title="Power">
                   {check(
                     ['keepAwake'],
@@ -736,6 +754,23 @@ export function Settings({
                           the conversation.
                         </p>
                       </SettingsMore>
+                      {mac && (
+                        <>
+                          <label className="check">
+                            <input
+                              type="checkbox"
+                              checked={attachScreenshots}
+                              onChange={(event) => setAttachScreenshots(event.target.checked)}
+                            />
+                            <span>Put screenshots you take into the message box</span>
+                          </label>
+                          <p className="muted">
+                            A screenshot taken while River Pilot is in front joins the message you
+                            are writing, as Image 1, Image 2 and so on; type @ to mention one.
+                            Saved on this device.
+                          </p>
+                        </>
+                      )}
                       {mac && <FullScreenSetting fail={fail} />}
                     </SettingsGroup>
                   }

@@ -568,7 +568,7 @@ pub fn sniffed_media_type(bytes: &[u8]) -> Result<&'static str> {
     }
 }
 
-fn resize_image_source(source: &mut Value) -> Result<()> {
+pub(crate) fn resize_image_base64(data: &str) -> Result<(&'static str, Option<String>)> {
     const MAX_DIMENSION: u32 = 2_000;
     const MAX_BYTES: usize = 5_000_000;
     /// A resized image with nothing see-through is re-encoded as a JPEG at
@@ -576,26 +576,32 @@ fn resize_image_source(source: &mut Value) -> Result<()> {
     /// size. Confirmed by the maintainer, 2026-11-30.
     const JPEG_QUALITY: u8 = 85;
 
-    let data = source["data"]
-        .as_str()
-        .context("image source has no base64 data")?;
     let bytes = STANDARD.decode(data).context("decoding image base64")?;
-    source["media_type"] = json!(sniffed_media_type(&bytes)?);
+    let media_type = sniffed_media_type(&bytes)?;
     let reader = || ImageReader::new(Cursor::new(&bytes)).with_guessed_format();
     let (width, height) = reader()?
         .into_dimensions()
         .context("reading image dimensions")?;
     if width <= MAX_DIMENSION && height <= MAX_DIMENSION && bytes.len() <= MAX_BYTES {
-        return Ok(());
+        return Ok((media_type, None));
     }
-    let image = reader()?.decode().context("decoding oversized image")?;
+    use image::{ImageDecoder as _, metadata::Orientation};
+
+    let orientation = reader()?
+        .into_decoder()
+        .and_then(|mut decoder| decoder.orientation())
+        .unwrap_or(Orientation::NoTransforms);
+    // Keep `ImageReader::decode` so `image`'s default decoded-allocation limit
+    // still bounds decompressed pixel buffers before decoding.
+    let mut image = reader()?.decode().context("decoding oversized image")?;
+    image.apply_orientation(orientation);
     // A picture with nothing see-through goes as JPEG. PNG keeps every pixel,
     // which makes a photograph several times the size of the JPEG it came from.
     let opaque =
         !image.color().has_alpha() || image.to_rgba8().pixels().all(|pixel| pixel.0[3] == u8::MAX);
     // `resize` scales to the largest size within its bounds, so an image over
     // the byte limit alone keeps its own size.
-    let mut resized = if width > MAX_DIMENSION || height > MAX_DIMENSION {
+    let mut resized = if image.width() > MAX_DIMENSION || image.height() > MAX_DIMENSION {
         image.resize(MAX_DIMENSION, MAX_DIMENSION, FilterType::Triangle)
     } else {
         image
@@ -614,8 +620,7 @@ fn resize_image_source(source: &mut Value) -> Result<()> {
             "image/png"
         };
         if encoded.get_ref().len() <= MAX_BYTES {
-            *source = json!({"type":"base64","media_type":media_type,"data":STANDARD.encode(encoded.into_inner())});
-            return Ok(());
+            return Ok((media_type, Some(STANDARD.encode(encoded.into_inner()))));
         }
         resized = resized.resize(
             (resized.width() / 2).max(1),
@@ -625,15 +630,27 @@ fn resize_image_source(source: &mut Value) -> Result<()> {
     }
 }
 
+fn resize_image_source(source: &mut Value) -> Result<()> {
+    let data = source["data"]
+        .as_str()
+        .context("image source has no base64 data")?;
+    let (media_type, resized) = resize_image_base64(data)?;
+    match resized {
+        Some(data) => *source = json!({"type":"base64","media_type":media_type,"data":data}),
+        None => source["media_type"] = json!(media_type),
+    }
+    Ok(())
+}
+
 /// What takes an image's place in a request sent again without its images.
-const IMAGE_LEFT_OUT: &str = "[An image was here. It was left out because this request could not be sent in time with its images. If the text names the image's file, open that file to see the image.]";
+pub(crate) const IMAGE_LEFT_OUT: &str = "[An image was here. It was left out because this request could not be sent in time with its images. If the text names the image's file, open that file to see the image.]";
 
 /// The start of a history whose images a request could not carry: its first
 /// `through` input items, which `fingerprint` stands for.
 #[derive(Clone, Copy)]
-struct LeftOut {
-    through: usize,
-    fingerprint: u64,
+pub(crate) struct LeftOut {
+    pub(crate) through: usize,
+    pub(crate) fingerprint: u64,
 }
 
 /// Stands for the items of `items`, in order: each message's role, ID, text
@@ -642,7 +659,7 @@ struct LeftOut {
 /// that moved into its start are not taken for the ones that were left out. A
 /// tool result is its call's ID alone: a result that arrives in place of its
 /// placeholder changes nothing.
-fn fingerprint(items: &[Item]) -> u64 {
+pub(crate) fn fingerprint(items: &[Item]) -> u64 {
     let mut hasher = DefaultHasher::new();
     for item in items {
         match item {
@@ -717,11 +734,11 @@ fn without_images(request: &Request, through: usize) -> Request {
 /// A request body with images on its way out, sent in pieces so that a
 /// failure can tell an upload that had not finished from an endpoint that
 /// was slow to answer.
-struct Upload {
-    size: usize,
-    images: usize,
+pub(crate) struct Upload {
+    pub(crate) size: usize,
+    pub(crate) images: usize,
     /// How much of the body the connection has taken so far.
-    handed_over: Arc<AtomicUsize>,
+    pub(crate) handed_over: Arc<AtomicUsize>,
 }
 
 impl Upload {
@@ -729,7 +746,7 @@ impl Upload {
 
     /// `bytes` as a body that counts each piece the connection takes. A body
     /// made again, as after a refreshed sign-in, counts from nothing.
-    fn body(&self, bytes: Vec<u8>) -> reqwest::Body {
+    pub(crate) fn body(&self, bytes: Arc<[u8]>) -> reqwest::Body {
         self.handed_over.store(0, Ordering::Relaxed);
         let handed_over = self.handed_over.clone();
         let pieces = (0..bytes.len()).step_by(Self::PIECE).map(move |start| {
@@ -740,7 +757,7 @@ impl Upload {
         reqwest::Body::wrap_stream(futures_util::stream::iter(pieces))
     }
 
-    fn unfinished(&self) -> bool {
+    pub(crate) fn unfinished(&self) -> bool {
         self.handed_over.load(Ordering::Relaxed) < self.size
     }
 }
@@ -895,9 +912,11 @@ impl MessagesClient {
         let upload = match image_blocks(body) {
             0 => None,
             images => {
-                let bytes = serde_json::to_vec(body).map_err(|error| {
-                    RequestError::Terminal(format!("encoding the request: {error}"))
-                })?;
+                let bytes: Arc<[u8]> = serde_json::to_vec(body)
+                    .map_err(|error| {
+                        RequestError::Terminal(format!("encoding the request: {error}"))
+                    })?
+                    .into();
                 let upload = Upload {
                     size: bytes.len(),
                     images,
@@ -919,7 +938,7 @@ impl MessagesClient {
                 Some((upload, bytes)) => request
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .header(reqwest::header::CONTENT_LENGTH, upload.size)
-                    .body(upload.body(bytes.clone())),
+                    .body(upload.body(Arc::clone(bytes))),
                 None => request.json(body),
             }
         };
@@ -978,9 +997,11 @@ impl MessagesClient {
             );
             return Err(RequestError::Terminal(format!("HTTP {status}")));
         }
+        let mut upload_stalled = false;
         let late = match &upload {
             Some((upload, _)) if status == reqwest::StatusCode::REQUEST_TIMEOUT => {
-                stalled.store(upload.unfinished(), Ordering::Relaxed);
+                upload_stalled = upload.unfinished();
+                stalled.store(upload_stalled, Ordering::Relaxed);
                 format!(" (sending {upload})")
             }
             _ => String::new(),
@@ -998,6 +1019,9 @@ impl MessagesClient {
         let text = text.unwrap_or_default();
         if let Some(error) = crate::responses::usage_refusal(&self.dialect, &text) {
             return Err(error);
+        }
+        if upload_stalled {
+            return Err(RequestError::Retryable { message, after });
         }
         if !quota
             && let Some(error) =
@@ -2859,38 +2883,42 @@ mod tests {
         Answer,
     }
 
-    async fn endpoint(replies: Vec<Reply>) -> (Endpoint, Arc<Mutex<Vec<Value>>>) {
+    struct MockEndpoint {
+        endpoint: Endpoint,
+        seen: Arc<Mutex<Vec<Value>>>,
+        stalled: Arc<tokio::sync::Notify>,
+    }
+
+    async fn endpoint(replies: Vec<Reply>) -> MockEndpoint {
         serving(Arc::new(Mutex::new(replies.into()))).await
     }
 
     /// Gives one connection each reply in order, and the last one to every
     /// further connection. Records each request body, or null for one left
-    /// unread.
-    async fn serving(
-        replies: Arc<Mutex<std::collections::VecDeque<Reply>>>,
-    ) -> (Endpoint, Arc<Mutex<Vec<Value>>>) {
+    /// unread. Connections closed before a request arrives are ignored rather
+    /// than killing the listener, and `Reply::Silent` notifies `stalled` once
+    /// the request has been recorded and parked.
+    async fn serving(replies: Arc<Mutex<std::collections::VecDeque<Reply>>>) -> MockEndpoint {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let stalled = Arc::new(tokio::sync::Notify::new());
         let record = seen.clone();
+        let stalled_tx = stalled.clone();
         tokio::spawn(async move {
             let mut held = Vec::new();
             loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let reply = {
-                    let mut replies = replies.lock();
-                    match replies.len() {
-                        1 => replies[0],
-                        _ => replies.pop_front().unwrap(),
-                    }
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
                 };
                 let mut request = Vec::new();
                 let mut buffer = vec![0; 1 << 16];
-                let (head, length) = loop {
-                    let count = socket.read(&mut buffer).await.unwrap();
-                    assert!(count > 0, "the client closed before its request arrived");
-                    request.extend_from_slice(&buffer[..count]);
+                let Some((head, length)) = (loop {
+                    match socket.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break None,
+                        Ok(count) => request.extend_from_slice(&buffer[..count]),
+                    }
                     let Some(head) = request.windows(4).position(|part| part == b"\r\n\r\n") else {
                         continue;
                     };
@@ -2902,22 +2930,40 @@ mod tests {
                                 .map(|value| value.trim().parse().unwrap())
                         })
                         .unwrap();
-                    break (head + 4, length);
+                    break Some((head + 4, length));
+                }) else {
+                    continue;
                 };
+                let reply = *replies.lock().front().unwrap();
                 if length > READ_LIMIT && !matches!(reply, Reply::Answer) {
                     record.lock().push(Value::Null);
                 } else {
+                    let mut complete = true;
                     while request.len() < head + length {
-                        let count = socket.read(&mut buffer).await.unwrap();
-                        assert!(count > 0, "the client closed before its request arrived");
-                        request.extend_from_slice(&buffer[..count]);
+                        match socket.read(&mut buffer).await {
+                            Ok(0) | Err(_) => {
+                                complete = false;
+                                break;
+                            }
+                            Ok(count) => request.extend_from_slice(&buffer[..count]),
+                        }
+                    }
+                    if !complete {
+                        continue;
                     }
                     let body = serde_json::from_slice(&request[head..head + length]).unwrap();
                     record.lock().push(body);
                 }
+                {
+                    let mut replies = replies.lock();
+                    if replies.len() > 1 {
+                        let _ = replies.pop_front();
+                    }
+                }
                 let response = match reply {
                     Reply::Silent => {
                         held.push(socket);
+                        stalled_tx.notify_one();
                         continue;
                     }
                     Reply::Cut => continue,
@@ -2930,18 +2976,19 @@ mod tests {
                         ANSWER.len()
                     ),
                 };
-                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.write_all(response.as_bytes()).await;
                 held.push(socket);
             }
         });
-        (
-            Endpoint {
+        MockEndpoint {
+            endpoint: Endpoint {
                 base_url: format!("http://{address}/v1"),
                 auth: AuthScheme::ApiKey,
                 credential: Credential::Token("key".into()),
             },
             seen,
-        )
+            stalled,
+        }
     }
 
     /// Gives up on a silent endpoint after 300 ms.
@@ -3056,9 +3103,67 @@ mod tests {
         })
     }
 
+    /// Streams `request` against a mock whose first reply is `Reply::Silent`.
+    /// Waits for the server to park the silent connection, pauses virtual time
+    /// so Tokio auto-advances straight to `first_event_timeout`, and resumes
+    /// real time as soon as the retry is emitted so the follow-up attempt runs
+    /// without racing the clock.
+    async fn stream_silent(
+        client: &MessagesClient,
+        request: &Request,
+        stalled: &tokio::sync::Notify,
+    ) -> (Result<Completion>, Vec<String>) {
+        let (sink, mut events) = tokio::sync::mpsc::channel(100);
+        let retry_seen = Arc::new(tokio::sync::Notify::new());
+        let retry_tx = retry_seen.clone();
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let finished_tx = finished.clone();
+        let (result, reasons, ()) = tokio::join!(
+            async {
+                let result = client.stream(request, sink).await;
+                finished_tx.notify_waiters();
+                result
+            },
+            async {
+                let mut reasons = Vec::new();
+                while let Some(event) = events.recv().await {
+                    if let StreamEvent::Retry {
+                        retry: Some(retry), ..
+                    } = event
+                    {
+                        reasons.push(retry.reason);
+                        retry_tx.notify_one();
+                    }
+                }
+                reasons
+            },
+            async {
+                let done = finished.notified();
+                tokio::pin!(done);
+                done.as_mut().enable();
+                tokio::select! {
+                    biased;
+                    () = &mut done => return,
+                    () = stalled.notified() => {}
+                }
+                let retry = retry_seen.notified();
+                tokio::pin!(retry);
+                retry.as_mut().enable();
+                tokio::time::pause();
+                tokio::select! {
+                    biased;
+                    () = &mut done => {}
+                    () = retry => {}
+                }
+                tokio::time::resume();
+            }
+        );
+        (result, reasons)
+    }
+
     #[test]
     fn a_body_made_again_counts_what_it_sends_from_nothing() {
-        let bytes = vec![0_u8; 3 * Upload::PIECE];
+        let bytes: Arc<[u8]> = vec![0_u8; 3 * Upload::PIECE].into();
         let upload = Upload {
             size: bytes.len(),
             images: 1,
@@ -3074,11 +3179,15 @@ mod tests {
     #[tokio::test]
     async fn a_request_too_large_to_send_in_time_is_sent_again_without_its_images() {
         for stall in [Reply::Silent, Reply::Late] {
-            let (endpoint, seen) = endpoint(vec![stall, Reply::Answer]).await;
-            let client = MessagesClient::new(endpoint, quick()).unwrap();
-            let (result, reasons) = stream(&client, &asking(vec![too_large("Look")])).await;
+            let mock = endpoint(vec![stall, Reply::Answer]).await;
+            let client = MessagesClient::new(mock.endpoint, patient()).unwrap();
+            let request = asking(vec![too_large("Look")]);
+            let (result, reasons) = match stall {
+                Reply::Silent => stream_silent(&client, &request, &mock.stalled).await,
+                _ => stream(&client, &request).await,
+            };
             result.unwrap();
-            let seen = seen.lock().clone();
+            let seen = mock.seen.lock().clone();
             assert_eq!(seen[0], Value::Null, "the first request was read whole");
             assert_eq!(blocks(&seen[1]), [large("left out")]);
             assert_eq!(reasons.len(), 1, "{reasons:?}");
@@ -3094,11 +3203,15 @@ mod tests {
     #[tokio::test]
     async fn a_slow_answer_to_a_request_that_arrived_whole_keeps_its_images() {
         for slow in [Reply::Silent, Reply::Late] {
-            let (endpoint, seen) = endpoint(vec![slow, Reply::Answer]).await;
-            let client = MessagesClient::new(endpoint, quick()).unwrap();
-            let (result, reasons) = stream(&client, &asking(vec![with_picture("Look")])).await;
+            let mock = endpoint(vec![slow, Reply::Answer]).await;
+            let client = MessagesClient::new(mock.endpoint, patient()).unwrap();
+            let request = asking(vec![with_picture("Look")]);
+            let (result, reasons) = match slow {
+                Reply::Silent => stream_silent(&client, &request, &mock.stalled).await,
+                _ => stream(&client, &request).await,
+            };
             result.unwrap();
-            let seen = seen.lock().clone();
+            let seen = mock.seen.lock().clone();
             assert_eq!(blocks(&seen[1]), [["text", "image"]]);
             assert_eq!(seen[0], seen[1]);
             assert!(
@@ -3111,12 +3224,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_connection_lost_while_sending_keeps_the_images() {
-        let (endpoint, seen) = endpoint(vec![Reply::Cut, Reply::Answer]).await;
-        let client = MessagesClient::new(endpoint, patient()).unwrap();
+        let mock = endpoint(vec![Reply::Cut, Reply::Answer]).await;
+        let client = MessagesClient::new(mock.endpoint, patient()).unwrap();
         let (result, reasons) = stream(&client, &asking(vec![too_large("Look")])).await;
         result.unwrap();
         assert_eq!(reasons.len(), 1, "{reasons:?}");
-        let seen = seen.lock();
+        let seen = mock.seen.lock();
         assert_eq!(seen[0], Value::Null);
         assert_eq!(blocks(&seen[1]), [large("image")]);
         assert!(client.left_out.lock().is_none());
@@ -3124,10 +3237,10 @@ mod tests {
 
     #[tokio::test]
     async fn later_requests_leave_the_same_images_out_and_send_new_ones() {
-        let (endpoint, seen) = endpoint(vec![Reply::Silent, Reply::Answer]).await;
-        let client = MessagesClient::new(endpoint, quick()).unwrap();
+        let mock = endpoint(vec![Reply::Silent, Reply::Answer]).await;
+        let client = MessagesClient::new(mock.endpoint, patient()).unwrap();
         let first = too_large("Look");
-        stream(&client, &asking(vec![first.clone()]))
+        stream_silent(&client, &asking(vec![first.clone()]), &mock.stalled)
             .await
             .0
             .unwrap();
@@ -3142,7 +3255,7 @@ mod tests {
         result.unwrap();
         assert!(reasons.is_empty(), "{reasons:?}");
         assert_eq!(
-            blocks(&seen.lock()[2]),
+            blocks(&mock.seen.lock()[2]),
             [large("left out"), vec!["text"], vec!["text", "image"]]
         );
 
@@ -3150,7 +3263,7 @@ mod tests {
         let rewritten = asking(vec![with_picture("A summary"), with_picture("Look again")]);
         stream(&client, &rewritten).await.0.unwrap();
         assert_eq!(
-            blocks(&seen.lock()[3]),
+            blocks(&mock.seen.lock()[3]),
             [["text", "image", "text", "image"]]
         );
     }
@@ -3158,34 +3271,37 @@ mod tests {
     #[tokio::test]
     async fn a_request_that_fails_without_its_images_too_keeps_them_next_time() {
         let replies = Arc::new(Mutex::new([Reply::Late].into()));
-        let (endpoint, seen) = serving(replies.clone()).await;
+        let mock = serving(replies.clone()).await;
         let policy = RetryPolicy {
             unreachable_window: Duration::from_millis(700),
             ..patient()
         };
-        let client = MessagesClient::new(endpoint, policy).unwrap();
+        let client = MessagesClient::new(mock.endpoint, policy).unwrap();
         let request = asking(vec![too_large("Look")]);
         let (result, _) = stream(&client, &request).await;
         assert!(result.is_err());
-        let attempts = seen.lock().len();
+        let attempts = mock.seen.lock().len();
         assert!(attempts >= 2, "{attempts} attempts");
-        assert_eq!(blocks(&seen.lock()[1]), [large("left out")]);
+        assert_eq!(blocks(&mock.seen.lock()[1]), [large("left out")]);
 
         // The endpoint answers again: nothing was learnt about the pictures, so they are sent.
         *replies.lock() = [Reply::Answer].into();
         stream(&client, &request).await.0.unwrap();
-        assert_eq!(blocks(seen.lock().last().unwrap()), [large("image")]);
+        assert_eq!(blocks(mock.seen.lock().last().unwrap()), [large("image")]);
     }
 
     #[tokio::test]
     async fn a_picture_that_moved_into_the_start_of_a_rewritten_history_is_sent() {
-        let (endpoint, seen) = endpoint(vec![Reply::Silent, Reply::Answer]).await;
-        let client = MessagesClient::new(endpoint, quick()).unwrap();
+        let mock = endpoint(vec![Reply::Silent, Reply::Answer]).await;
+        let client = MessagesClient::new(mock.endpoint, patient()).unwrap();
         let first = Item::user_text("First");
         let history = asking(vec![first.clone(), assistant("Seen."), too_large("Look")]);
-        stream(&client, &history).await.0.unwrap();
+        stream_silent(&client, &history, &mock.stalled)
+            .await
+            .0
+            .unwrap();
         assert_eq!(
-            blocks(&seen.lock()[1]),
+            blocks(&mock.seen.lock()[1]),
             [vec!["text"], vec!["text"], large("left out")]
         );
 
@@ -3199,15 +3315,15 @@ mod tests {
         ]);
         stream(&client, &rewritten).await.0.unwrap();
         assert_eq!(
-            blocks(&seen.lock()[2]),
+            blocks(&mock.seen.lock()[2]),
             [vec!["text", "text", "image"], vec!["text"], vec!["text"]]
         );
     }
 
     #[tokio::test]
     async fn a_picture_replaced_by_one_of_the_same_size_is_sent() {
-        let (endpoint, seen) = endpoint(vec![Reply::Late, Reply::Answer]).await;
-        let client = MessagesClient::new(endpoint, patient()).unwrap();
+        let mock = endpoint(vec![Reply::Late, Reply::Answer]).await;
+        let client = MessagesClient::new(mock.endpoint, patient()).unwrap();
         // The same words and large pictures, with one small picture of another colour.
         let coloured = |colour: [u8; 3]| {
             let image = image::RgbImage::from_pixel(20, 10, image::Rgb(colour));
@@ -3230,19 +3346,22 @@ mod tests {
         stream(&client, &asking(vec![blue])).await.0.unwrap();
         let mut whole = vec!["text"];
         whole.extend(["image"; 6]);
-        assert_eq!(blocks(&seen.lock()[2]), [whole]);
+        assert_eq!(blocks(&mock.seen.lock()[2]), [whole]);
     }
 
     #[tokio::test]
     async fn a_tool_result_that_arrives_later_does_not_bring_the_images_back() {
-        let (endpoint, seen) = endpoint(vec![Reply::Silent, Reply::Answer]).await;
-        let client = MessagesClient::new(endpoint, quick()).unwrap();
+        let mock = endpoint(vec![Reply::Silent, Reply::Answer]).await;
+        let client = MessagesClient::new(mock.endpoint, patient()).unwrap();
         let waiting = asking(vec![
             too_large("Look"),
             call("c1"),
             output("c1", RUNNING_PLACEHOLDER),
         ]);
-        stream(&client, &waiting).await.0.unwrap();
+        stream_silent(&client, &waiting, &mock.stalled)
+            .await
+            .0
+            .unwrap();
 
         // The same history once the call has answered, at another length than its placeholder.
         let answered = asking(vec![
@@ -3257,16 +3376,19 @@ mod tests {
         let (result, reasons) = stream(&client, &answered).await;
         result.unwrap();
         assert!(reasons.is_empty(), "{reasons:?}");
-        assert_eq!(blocks(&seen.lock()[2])[0], large("left out"));
+        assert_eq!(blocks(&mock.seen.lock()[2])[0], large("left out"));
     }
 
     #[tokio::test]
     async fn a_stalled_request_without_images_is_sent_again_as_it_is() {
-        let (endpoint, seen) = endpoint(vec![Reply::Silent, Reply::Answer]).await;
-        let client = MessagesClient::new(endpoint, quick()).unwrap();
+        let mock = endpoint(vec![Reply::Silent, Reply::Answer]).await;
+        let client = MessagesClient::new(mock.endpoint, patient()).unwrap();
         let request = asking(vec![Item::user_text("Look")]);
-        stream(&client, &request).await.0.unwrap();
-        let seen = seen.lock().clone();
+        stream_silent(&client, &request, &mock.stalled)
+            .await
+            .0
+            .unwrap();
+        let seen = mock.seen.lock().clone();
         assert_eq!(seen[0], seen[1]);
         assert!(client.left_out.lock().is_none());
     }
@@ -3311,5 +3433,76 @@ mod tests {
             "{reasons:?}"
         );
         assert!(client.left_out.lock().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_non_retryable_408_during_an_unfinished_upload_still_retries_without_images() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0_u8; 64 * 1024];
+                let mut request = Vec::new();
+                let (head, length) = loop {
+                    let count = socket.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                    let Some(head) = request.windows(4).position(|part| part == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let length: usize = String::from_utf8_lossy(&request[..head])
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse().unwrap())
+                        })
+                        .unwrap();
+                    break (head + 4, length);
+                };
+                if attempt == 0 {
+                    record.lock().push(Value::Null);
+                    let body = r#"{"error":{"code":"rejected","message":"the model service rejected the request","retryable":false,"retry_after_seconds":null}}"#;
+                    let response = format!(
+                        "HTTP/1.1 408 Request Timeout\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    held.push(socket);
+                } else {
+                    while request.len() < head + length {
+                        let count = socket.read(&mut buffer).await.unwrap();
+                        assert!(count > 0);
+                        request.extend_from_slice(&buffer[..count]);
+                    }
+                    let body = serde_json::from_slice(&request[head..head + length]).unwrap();
+                    record.lock().push(body);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ANSWER}",
+                        ANSWER.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    held.push(socket);
+                }
+            }
+        });
+        let endpoint = Endpoint {
+            base_url: format!("http://{address}/v1"),
+            auth: AuthScheme::ApiKey,
+            credential: Credential::Token("key".into()),
+        };
+        let client = MessagesClient::new(endpoint, patient()).unwrap();
+        let (result, reasons) = stream(&client, &asking(vec![too_large("Look")])).await;
+        result.unwrap();
+        let seen = seen.lock().clone();
+        assert_eq!(seen[0], Value::Null);
+        assert_eq!(blocks(&seen[1]), [large("left out")]);
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
     }
 }

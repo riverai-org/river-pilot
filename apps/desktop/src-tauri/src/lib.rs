@@ -21,6 +21,7 @@ pub mod browser;
 mod browser;
 mod compose;
 mod daemon;
+mod dev_server;
 mod dock_icon;
 #[cfg(target_os = "macos")]
 mod dock_menu;
@@ -33,6 +34,7 @@ mod licenses;
 mod links;
 #[cfg(any(target_os = "linux", test))]
 mod linux_resize;
+mod lookup;
 #[cfg(feature = "desktop-test")]
 mod notification_fixture;
 #[cfg(target_os = "macos")]
@@ -46,6 +48,8 @@ mod page_preview;
 mod pinch;
 mod platform;
 mod retired_shared_profiles;
+#[cfg(target_os = "macos")]
+mod screenshots;
 mod simulator;
 mod single_instance;
 #[cfg(target_os = "macos")]

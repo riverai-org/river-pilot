@@ -1,6 +1,21 @@
-import { memo, useRef, useState } from 'react';
+import { memo, useLayoutEffect, useRef, useState } from 'react';
+import {
+  ContentContextMenu,
+  registerDiffCopy,
+  type ContentContextMenuHandle,
+} from './ContentContextMenu';
+import { DocumentQuote, quoteInMessage, type QuoteTarget } from './QuoteSelection';
 import { useThreadDiff } from './threadDiffs';
 import type { FileDiff, Thread, ThreadDiff } from './types';
+
+function formatFileDiff(file: FileDiff): string {
+  return file.hunks
+    .map(
+      (hunk) =>
+        `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@\n${hunk.lines.join('\n')}`,
+    )
+    .join('\n');
+}
 
 /** Lines drawn open before the files after them start closed. */
 const OPEN_LINES = 1500;
@@ -54,7 +69,15 @@ export function openByDefault(files: readonly FileDiff[]): Set<string> {
  * A thread's Changes tab: the files it changed and each file's diff against
  * the thread's base. Read only.
  */
-export function ThreadChanges({ thread, active }: { thread: Thread; active: boolean }) {
+export function ThreadChanges({
+  thread,
+  active,
+  quoteTarget,
+}: {
+  thread: Thread;
+  active: boolean;
+  quoteTarget?: QuoteTarget;
+}) {
   // A turn that ends, or a new folder, may have changed the checkout.
   // A thread its host has not confirmed is read once it is.
   const { diff, failed } = useThreadDiff(
@@ -65,6 +88,8 @@ export function ThreadChanges({ thread, active }: { thread: Thread; active: bool
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
   const [selected, setSelected] = useState<string>();
   const sections = useRef(new Map<string, HTMLElement>());
+  const diffs = useRef<HTMLDivElement>(null);
+  const contentMenu = useRef<ContentContextMenuHandle>(null);
   const files = diff?.state === 'ready' ? diff.files : undefined;
   const [defaults, setDefaults] = useState({ files, open: openByDefault(files ?? []) });
   if (defaults.files !== files) setDefaults({ files, open: openByDefault(files ?? []) });
@@ -137,7 +162,11 @@ export function ThreadChanges({ thread, active }: { thread: Thread; active: bool
             );
           })}
         </nav>
-        <div className="changes-diffs">
+        <div
+          className="changes-diffs"
+          ref={diffs}
+          onContextMenu={(event) => contentMenu.current?.handleContextMenu(event)}
+        >
           {diff.files.map((file) => (
             <FileSection
               key={file.path}
@@ -151,6 +180,14 @@ export function ThreadChanges({ thread, active }: { thread: Thread; active: bool
             />
           ))}
         </div>
+        <DocumentQuote scroller={diffs} target={quoteTarget} />
+        <ContentContextMenu
+          ref={contentMenu}
+          scroller={diffs}
+          quote={quoteTarget ? (text) => quoteInMessage(quoteTarget.threadId, text) : undefined}
+          quoteDisabled={quoteTarget?.locked ?? true}
+          label="Diff actions"
+        />
       </div>
     </div>
   );
@@ -194,6 +231,11 @@ function FileSection({
 }
 
 const FileBody = memo(function FileBody({ file }: { file: FileDiff }) {
+  const diffRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!diffRef.current || file.content !== 'text' || file.hunks.length === 0) return;
+    return registerDiffCopy(diffRef.current, () => formatFileDiff(file));
+  }, [file]);
   if (file.content !== 'text' || file.hunks.length === 0)
     return (
       <p className="changes-note">
@@ -205,7 +247,7 @@ const FileBody = memo(function FileBody({ file }: { file: FileDiff }) {
       </p>
     );
   return (
-    <div className="changes-diff">
+    <div className="changes-diff" ref={diffRef}>
       <div className="changes-lines">
         {file.hunks.map((hunk) => {
           let before = hunk.oldStart;

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { act } from './api';
+import { isQuotaCooldown } from './noticeKind';
 import type { Thread } from './types';
 
 export function ResumeThread({ thread, fail }: { thread: Thread; fail(error: unknown): void }) {
@@ -29,11 +30,12 @@ export function resumeClicked(id: string) {
 }
 
 export function canRestore(thread: Thread): boolean {
+  const quota = isQuotaCooldown(thread);
   return (
-    thread.status === 'disconnected' &&
+    (thread.status === 'disconnected' || quota) &&
     thread.placement !== 'retired' &&
     !thread.hold &&
-    !thread.sleep &&
+    (quota || !thread.sleep) &&
     !thread.setup &&
     thread.delegation !== 'finished'
   );

@@ -72,6 +72,8 @@ const show = async (index: PrIndex) => {
 };
 const rows = () => [...container.querySelectorAll<HTMLElement>('.prs-row')];
 const numbers = () => rows().map((row) => row.querySelector('.prs-number')!.textContent);
+const link = (text: string) =>
+  [...container.querySelectorAll('a')].find((each) => each.textContent === text)!;
 const button = (text: string) =>
   [...container.querySelectorAll('button')].find((each) => each.textContent === text)!;
 const press = (key: string) =>
@@ -183,7 +185,10 @@ it('shows the selected pull request: its thread, branch, checks by name, and its
     ['test', 'passed'],
     ['typecheck', 'failed'],
   ]);
-  await act(async () => button('test').click());
+  const checkLink = link('test');
+  expect(checkLink.getAttribute('href')).toBe('https://ci.example/test');
+  expect(checkLink.getAttribute('rel')).toBe('noopener noreferrer');
+  await act(async () => checkLink.click());
   await act(async () => button('Open on GitHub').click());
   expect(vi.mocked(openUrl).mock.calls).toEqual([
     ['https://ci.example/test'],
@@ -253,4 +258,156 @@ it('reports a failed read instead of showing it, and says the list is unavailabl
   expect(fail).toHaveBeenCalledWith(error);
   expect(container.querySelector('[role="status"]')).not.toBeNull();
   expect(container.textContent).not.toContain('offline');
+});
+
+it('makes PR numbers clickable in list rows across states and in the detail header without hijacking row selection', async () => {
+  await show({
+    threads: [...threads, { id: 'child', title: 'Delegated worker' }],
+    prs: [
+      pr(10, 'a', { readyToMerge: true, via: 'child' }),
+      pr(11, 'b'),
+      pr(12, 'a', { state: 'MERGED' }),
+      pr(13, 'b', { state: 'CLOSED' }),
+    ],
+  });
+  // Row 0 (#10) is selected initially; clicking #11 in row 1 opens GitHub without changing selection or stealing focus.
+  const secondNumber = rows()[1].querySelector<HTMLAnchorElement>('a.prs-number-link')!;
+  expect(secondNumber.getAttribute('href')).toBe('https://github.com/owner/repo/pull/11');
+  expect(secondNumber.getAttribute('rel')).toBe('noopener noreferrer');
+  const mousedown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+  await act(async () => {
+    secondNumber.dispatchEvent(mousedown);
+  });
+  expect(mousedown.defaultPrevented).toBe(true);
+  await act(async () => {
+    secondNumber.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }),
+    );
+    secondNumber.dispatchEvent(
+      new MouseEvent('click', { bubbles: true, cancelable: true, detail: 2 }),
+    );
+    secondNumber.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true }));
+  });
+  expect(openUrl).toHaveBeenCalledExactlyOnceWith('https://github.com/owner/repo/pull/11');
+  expect(container.querySelector<HTMLElement>('.prs-detail')!.dataset.pr).toBe(
+    rows()[0].dataset.pr,
+  );
+  expect(openThread).not.toHaveBeenCalled();
+
+  // Clicking the row body still selects PR #11 in the detail pane.
+  await act(async () => rows()[1].click());
+  expect(container.querySelector<HTMLElement>('.prs-detail')!.dataset.pr).toBe(
+    rows()[1].dataset.pr,
+  );
+
+  // Clicking the detail header link opens the selected PR on GitHub and stays non-draggable for text selection.
+  const headerLink = container.querySelector<HTMLAnchorElement>('.prs-detail a.prs-header-link')!;
+  expect(headerLink.getAttribute('href')).toBe('https://github.com/owner/repo/pull/11');
+  expect(headerLink.getAttribute('rel')).toBe('noopener noreferrer');
+  expect(headerLink.draggable).toBe(false);
+  await act(async () => headerLink.click());
+  expect(openUrl).toHaveBeenLastCalledWith('https://github.com/owner/repo/pull/11');
+
+  // Pressing Enter on the focused PR number link does not call openThread.
+  await act(async () => rows()[0].click());
+  const firstNumber = rows()[0].querySelector<HTMLAnchorElement>('a.prs-number-link')!;
+  firstNumber.focus();
+  await act(async () => {
+    firstNumber.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  });
+  expect(openThread).not.toHaveBeenCalled();
+
+  // Clicking the delegated `via` thread button opens the child thread.
+  await act(async () => button('Delegated worker').click());
+  expect(openThread).toHaveBeenCalledExactlyOnceWith('child');
+
+  // Merged and Closed segments also render clickable PR number links.
+  await act(async () => button('Merged').click());
+  const mergedNumber = rows()[0].querySelector<HTMLAnchorElement>('a.prs-number-link')!;
+  expect(mergedNumber.getAttribute('href')).toBe('https://github.com/owner/repo/pull/12');
+  await act(async () => mergedNumber.click());
+  expect(openUrl).toHaveBeenLastCalledWith('https://github.com/owner/repo/pull/12');
+
+  await act(async () => button('Closed').click());
+  const closedNumber = rows()[0].querySelector<HTMLAnchorElement>('a.prs-number-link')!;
+  expect(closedNumber.getAttribute('href')).toBe('https://github.com/owner/repo/pull/13');
+  await act(async () => closedNumber.click());
+  expect(openUrl).toHaveBeenLastCalledWith('https://github.com/owner/repo/pull/13');
+});
+
+it('does not turn unsafe PR or check URLs into clickable links', async () => {
+  await show({
+    threads,
+    prs: [
+      pr(20, 'a', {
+        url: 'javascript:alert(1)',
+        checkDetails: [
+          { name: 'bad-scheme', state: 'failed', link: 'file:///etc/passwd' },
+          { name: 'creds', state: 'passed', link: 'https://user:pass@ci.example/run/1' },
+        ],
+      }),
+    ],
+  });
+  expect(container.querySelector('a.prs-number-link')).toBeNull();
+  expect(container.querySelector('.prs-detail a.prs-header-link')).toBeNull();
+  expect(container.querySelector('.prs-checks a')).toBeNull();
+  expect(button('Open on GitHub').disabled).toBe(true);
+  expect(openUrl).not.toHaveBeenCalled();
+});
+
+it('keeps advisory failures out of Blocked and aligns Checks summary with required checks', async () => {
+  await show({
+    threads,
+    prs: [
+      pr(42, 'a', {
+        checks: 'passed',
+        reviewDecision: 'REVIEW_REQUIRED',
+        checkDetails: [
+          { name: 'CI / Discover', state: 'passed', link: 'https://ci.example/1', required: true },
+          {
+            name: 'Advisory / Lint',
+            state: 'failed',
+            link: 'https://ci.example/2',
+            required: false,
+          },
+          {
+            name: 'Advisory / Bench',
+            state: 'pending',
+            link: 'https://ci.example/3',
+            required: false,
+          },
+        ],
+      }),
+    ],
+  });
+  expect(rows()[0].dataset.group).toBe('other');
+  expect(rows()[0].querySelector('.prs-state')!.textContent).toBe('review required');
+  expect(container.querySelector('.prs-checks h3 span')!.textContent).toBe('required passed');
+  expect(container.querySelector('.prs-detail dd .pr-merge-state')!.textContent).toBe(
+    'review required',
+  );
+});
+
+it('keeps unknown via thread IDs inert and labels lean advisory-only snapshots as required passed', async () => {
+  await show({
+    threads,
+    prs: [
+      pr(43, 'a', {
+        via: 'deleted-worker-id',
+        checks: 'passed',
+        reviewDecision: 'REVIEW_REQUIRED',
+        checkDetails: [
+          {
+            name: 'Advisory / Lint',
+            state: 'failed',
+            link: 'https://ci.example/2',
+            required: false,
+          },
+        ],
+      }),
+    ],
+  });
+  expect(button('deleted-worker-id')).toBeUndefined();
+  expect(container.querySelector('.prs-detail dl')!.textContent).toContain('via deleted-worker-id');
+  expect(container.querySelector('.prs-checks h3 span')!.textContent).toBe('required passed');
 });

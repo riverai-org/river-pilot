@@ -1,15 +1,18 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local, SecondsFormat, Utc};
-use rusqlite::{TransactionBehavior, params};
-use serde_json::json;
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
     app::Core,
-    delegation::{Caller, RequestState},
+    delegation::{Caller, RequestState, WorkRequest},
     message::{Message, Notice},
     model::{
         Delegation, Item, ItemKind, ItemState, Persistence, Placement, Status, Thread,
@@ -20,6 +23,14 @@ use crate::{
 };
 
 pub const DEFAULT_TICK_SECS: u64 = 60 * 60;
+/// Longest interval a quiet persistent thread backs off to before checking
+/// again on its safety-net tick (8 hours). Threads configured with an even
+/// longer `tick_secs` keep their configured interval.
+pub const MAX_QUIET_TICK_SECS: u64 = 8 * 60 * 60;
+/// Upper bound on a server-supplied `reset_at` / `retry_after_seconds`
+/// cooldown (7 days) so a missing, corrupted, or absurd timestamp can never
+/// stall a persistent thread indefinitely.
+pub const MAX_QUOTA_COOLDOWN_SECS: u64 = 7 * 24 * 60 * 60;
 const TICK_REMINDER: &str = "tick";
 /// Most a tick waits past its interval (`tick_delay`).
 const MAX_TICK_PHASE: Duration = Duration::from_secs(10 * 60);
@@ -145,14 +156,69 @@ pub fn local_time() -> String {
     Local::now().to_rfc3339_opts(SecondsFormat::Secs, false)
 }
 
-/// Seconds until the next safety-net tick: the configured interval after a
-/// successful turn, or 1, 2, 4… minutes (capped at the interval) after
-/// consecutive failures.
+/// Seconds until the next safety-net tick: the configured interval after an
+/// active turn, doubling on consecutive zero-tool silent ticks up to
+/// `MAX_QUIET_TICK_SECS` (or `tick_secs` if larger) when `tick_secs >=
+/// DEFAULT_TICK_SECS`, keeping explicit short intervals (`tick_secs <
+/// DEFAULT_TICK_SECS`) fixed at `tick_secs`, or 1, 2, 4… minutes (capped at
+/// `tick_secs`) after consecutive transient failures.
 pub fn tick_interval(persistent: &Persistence) -> u64 {
     match persistent.failures {
-        0 => persistent.tick_secs,
+        0 => {
+            if persistent.tick_secs < DEFAULT_TICK_SECS {
+                return persistent.tick_secs;
+            }
+            let cap = persistent.tick_secs.max(MAX_QUIET_TICK_SECS);
+            persistent
+                .tick_secs
+                .saturating_mul(1u64 << persistent.quiet_ticks.min(16))
+                .min(cap)
+        }
         failures => (60u64 << (failures - 1).min(20)).min(persistent.tick_secs),
     }
+}
+
+/// Whether `detail` is a provider quota-exhaustion error (`quota_code`).
+pub(crate) fn is_quota_failure(detail: &str) -> bool {
+    crate::providers::parse_limit_error_details(detail).is_some_and(|parsed| parsed.is_quota)
+}
+
+/// Earliest UTC timestamp a persistent thread should next attempt a safety-net
+/// tick after failing with `detail`. Returns `None` for non-quota errors (and
+/// for an explicit `reset_at` already in the past, where quota has renewed or
+/// clocks slightly disagree) so normal short failure backoff applies.
+pub(crate) fn quota_retry_after(
+    detail: &str,
+    tick_secs: u64,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let parsed = crate::providers::parse_limit_error_details(detail)?;
+    if !parsed.is_quota {
+        return None;
+    }
+    let max_at = now + chrono::Duration::seconds(MAX_QUOTA_COOLDOWN_SECS as i64);
+    if let Some(at) = parsed.reset_at {
+        return (at > now).then(|| at.min(max_at));
+    }
+    if let Some(secs) = parsed.retry_after_seconds {
+        let clamped = secs.min(MAX_QUOTA_COOLDOWN_SECS);
+        return Some(now + chrono::Duration::seconds(clamped as i64));
+    }
+    let cooldown = tick_secs.clamp(MAX_QUIET_TICK_SECS, MAX_QUOTA_COOLDOWN_SECS);
+    Some(now + chrono::Duration::seconds(cooldown as i64))
+}
+
+fn is_tick_user_item(item: &Value) -> bool {
+    item.get("message")
+        .and_then(|value| serde_json::from_value::<Message>(value.clone()).ok())
+        .is_some_and(|message| {
+            matches!(
+                message,
+                Message::Notice {
+                    notice: Notice::Tick { .. }
+                }
+            )
+        })
 }
 
 /// How long after thread `id` on `host` goes idle, or fails, its tick
@@ -293,7 +359,7 @@ impl Store {
             || !self.open_task_signals(id)?.is_empty())
     }
 
-    fn enqueue_reminder(&mut self, id: &str, notice: Notice) -> Result<QueuedMessage> {
+    pub(crate) fn enqueue_reminder(&mut self, id: &str, notice: Notice) -> Result<QueuedMessage> {
         let message = Message::Notice { notice };
         let prompt = message.body(self, id, &self.now()?)?;
         let (mut queued, _) =
@@ -330,12 +396,173 @@ impl Store {
         let last_failure = thread.persistent.take().and_then(|old| old.last_failure);
         thread.persistent = persistent.map(|persistent| Persistence {
             failures: 0,
+            quiet_ticks: 0,
+            retry_after: None,
             last_failure,
             ..persistent
         });
         self.arm_tick(&mut thread)?;
         self.save_thread(&thread)?;
         Ok(thread)
+    }
+
+    /// Whether every currently active request on thread `id` is a scheduled
+    /// safety-net `Notice::Tick` with no subsequent human, answer, or peer
+    /// inputs (so the harness allows a silent completion without injecting a
+    /// final-answer reminder, while human messages, delivered answers,
+    /// thread-caller requests, and reminders still require an answer).
+    pub(crate) fn tick_only_turn(&self, id: &str) -> Result<bool> {
+        let active = self.requests(id, RequestState::Active)?;
+        if active.is_empty()
+            || active
+                .iter()
+                .any(|request| !matches!(request.caller, Caller::User))
+        {
+            return Ok(false);
+        }
+        let mut min_seq: Option<i64> = None;
+        let mut tick_ids = HashSet::with_capacity(active.len());
+        for request in &active {
+            let input_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT json_extract(body,'$.inputId') FROM requests WHERE thread_id=?1 AND id=?2",
+                    params![id, request.id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(input_id) = input_id.as_deref()
+                && input_id != request.id
+            {
+                return Ok(false);
+            }
+            let row: Option<(i64, String)> = self
+                .conn
+                .query_row(
+                    "SELECT seq, body FROM items WHERE thread_id=?1 AND id=?2",
+                    params![id, request.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((item_seq, body)) = row else {
+                return Ok(false);
+            };
+            let item: Value = serde_json::from_str(&body)?;
+            if !is_tick_user_item(&item) {
+                return Ok(false);
+            }
+            min_seq = Some(min_seq.map_or(item_seq, |cur| cur.min(item_seq)));
+            tick_ids.insert(request.id.as_str());
+        }
+        let turn_start_seq = min_seq.unwrap_or(0);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, json_extract(body,'$.kind') FROM items WHERE thread_id=?1 AND seq>?2",
+        )?;
+        let mut rows = stmt.query(params![id, turn_start_seq])?;
+        while let Some(row) = rows.next()? {
+            let item_id: String = row.get(0)?;
+            if tick_ids.contains(item_id.as_str()) {
+                continue;
+            }
+            let kind: Option<String> = row.get(1)?;
+            if matches!(kind.as_deref(), Some("user" | "peer")) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the turn answering `requests` was a quiet safety-net tick:
+    /// every request is a `Notice::Tick` with no replaced `inputId`, no
+    /// non-tick user/peer/question/approval/error/notification item arrived
+    /// during the turn, zero tool calls ran, and no visible assistant reply
+    /// text was produced. Any tool call (including read-only pollers such as
+    /// `pr_status`, `read_file`, or `web_search`) keeps the tick active so
+    /// polling threads do not back off.
+    pub(crate) fn quiet_tick_turn(&self, id: &str, requests: &[WorkRequest]) -> Result<bool> {
+        if requests.is_empty()
+            || requests
+                .iter()
+                .any(|request| !matches!(request.caller, Caller::User))
+        {
+            return Ok(false);
+        }
+        let mut min_seq: Option<i64> = None;
+        let mut tick_ids = HashSet::with_capacity(requests.len());
+        for request in requests {
+            let input_id: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT json_extract(body,'$.inputId') FROM requests WHERE thread_id=?1 AND id=?2",
+                    params![id, request.id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(input_id) = input_id.as_deref()
+                && input_id != request.id
+            {
+                return Ok(false);
+            }
+            let row: Option<(i64, String)> = self
+                .conn
+                .query_row(
+                    "SELECT seq, body FROM items WHERE thread_id=?1 AND id=?2",
+                    params![id, request.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((item_seq, body)) = row else {
+                return Ok(false);
+            };
+            let item: Value = serde_json::from_str(&body)?;
+            if !is_tick_user_item(&item) {
+                return Ok(false);
+            }
+            let started_seq: i64 = self
+                .conn
+                .query_row(
+                    "SELECT coalesce(json_extract(body,'$.startedSeq'),0) FROM requests WHERE thread_id=?1 AND id=?2",
+                    params![id, request.id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            let boundary = if started_seq > 0 {
+                started_seq.min(item_seq)
+            } else {
+                item_seq
+            };
+            min_seq = Some(min_seq.map_or(boundary, |cur| cur.min(boundary)));
+            tick_ids.insert(request.id.as_str());
+        }
+        let turn_start_seq = min_seq.unwrap_or(0);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, body FROM items WHERE thread_id=?1 AND seq>?2 ORDER BY seq")?;
+        let mut rows = stmt.query(params![id, turn_start_seq])?;
+        while let Some(row) = rows.next()? {
+            let item_id: String = row.get(0)?;
+            if tick_ids.contains(item_id.as_str()) {
+                continue;
+            }
+            let body: String = row.get(1)?;
+            let item: Value = serde_json::from_str(&body)?;
+            if item["notification"] == true {
+                return Ok(false);
+            }
+            match item["kind"].as_str() {
+                Some("reasoning" | "compaction" | "system") => {}
+                Some("assistant") => {
+                    if !item["text"].as_str().unwrap_or_default().trim().is_empty() {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// Arms the safety-net tick of an idle persistent thread with nothing
@@ -350,15 +577,30 @@ impl Store {
             return Ok(());
         };
         match thread.status {
-            Status::Idle if self.sleep_ready(thread, false)? => persistent.failures = 0,
+            Status::Idle if self.sleep_ready(thread, false)? => {
+                persistent.failures = 0;
+                persistent.retry_after = None;
+            }
             Status::Failed | Status::Disconnected | Status::Killed if thread.hold.is_empty() => {
                 persistent.failures += 1;
             }
             _ => return Ok(()),
         }
-        let until = Utc::now()
-            + chrono::Duration::from_std(tick_delay(&self.host, &thread.id, &persistent))
-                .context("Tick delay out of range")?;
+        let now = Utc::now();
+        let until = if thread.status == Status::Failed
+            && let Some(retry_at) = persistent
+                .retry_after
+                .as_deref()
+                .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                .map(|at| at.with_timezone(&Utc))
+        {
+            let stagger = phase(&self.host, &thread.id, MAX_TICK_PHASE);
+            retry_at.max(now)
+                + chrono::Duration::from_std(stagger).context("Tick delay out of range")?
+        } else {
+            now + chrono::Duration::from_std(tick_delay(&self.host, &thread.id, &persistent))
+                .context("Tick delay out of range")?
+        };
         thread.persistent = Some(persistent);
         thread.sleep = Some(ThreadSleep {
             until: until.to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -378,10 +620,10 @@ impl Store {
     /// A disconnected persistent thread's tick carries the restart recovery
     /// prompt and goes first; its reminder waits for the next idle.
     pub fn wake_requests_due(&mut self, now: &str) -> Result<Vec<(Thread, QueuedMessage)>> {
-        let now = DateTime::parse_from_rfc3339(now)
+        let now_utc = DateTime::parse_from_rfc3339(now)
             .context("Invalid tick check timestamp")?
-            .with_timezone(&Utc)
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
+            .with_timezone(&Utc);
+        let now = now_utc.to_rfc3339_opts(SecondsFormat::Millis, true);
         let mut woke = Vec::new();
         let reminders = rows(&self.conn, DUE_REMINDERS, [&now, &self.host])?;
         for value in reminders {
@@ -424,7 +666,21 @@ impl Store {
             let notice = match interrupted_at {
                 Some(since) => Notice::Interrupted { since },
                 None if sleep.tick => Notice::Tick {
-                    minutes: tick_interval(&persistent).div_ceil(60),
+                    minutes: if persistent.retry_after.is_some() {
+                        persistent
+                            .last_failure
+                            .as_ref()
+                            .and_then(|failure| DateTime::parse_from_rfc3339(&failure.at).ok())
+                            .map(|at| {
+                                let elapsed = now_utc
+                                    .signed_duration_since(at.with_timezone(&Utc))
+                                    .num_seconds();
+                                (elapsed.max(1) as u64).div_ceil(60)
+                            })
+                            .unwrap_or_else(|| persistent.tick_secs.div_ceil(60))
+                    } else {
+                        tick_interval(&persistent).div_ceil(60)
+                    },
                 },
                 None => Notice::Reminder {
                     text: sleep.reminder.clone(),

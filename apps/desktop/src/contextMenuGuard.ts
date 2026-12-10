@@ -12,63 +12,6 @@ const NON_EDITABLE_INPUT_TYPES = new Set([
   'submit',
 ]);
 
-/** Interactive controls and chrome islands inside content surfaces that suppress the browser menu. */
-const CHROME_IN_CONTENT = [
-  'button:not(.message-reference)',
-  '[role="button"]',
-  'summary',
-  'input',
-  'select',
-  '.message-meta',
-  '.peer-reply-header',
-  '.markdown-table-tools',
-  '.image-actions',
-  '.cm-gutters',
-  '.cm-panels',
-  '.cm-tooltip',
-].join(', ');
-
-/**
- * Reading and editing content surfaces where right-click opens the native OS
- * context menu (Copy, Look Up, Translate, Services, spelling) unless a more
- * specific child menu (such as `LinkContextMenu`, image, or Mermaid) handled it.
- */
-const CONTENT_SURFACE = [
-  '.message',
-  '.markdown',
-  '.plan-overview',
-  '.plan-tasks',
-  '.changes-diff',
-  '.inline-diff',
-  '.cm-content',
-  '.cm-selectionLayer',
-  '.cm-selectionBackground',
-  '.daily-rendered',
-  '.daily-body',
-  '.daily-results',
-  '.daily-file-preview',
-  '.approval-command',
-  '.approval-fields',
-  '.approval-text',
-  '.approval-reason',
-  '.approval-answered',
-  '.decision-brief',
-  '.need-headline',
-  '.need-why',
-  '.need-brief',
-  '.need-recommendation',
-  '.need-body',
-  '.document-error',
-  '.plan-load-error',
-  '.plan-load-warning',
-  '.plan-warning',
-  '.error-details',
-  '.status-reported-text',
-  '.notice-card p',
-  '[role="document"]',
-  'pre',
-].join(', ');
-
 const SELECTION_HIT_SLOP_X = 2;
 const SELECTION_HIT_SLOP_Y = 3;
 
@@ -91,6 +34,189 @@ function pointInRect(x: number, y: number, rect: DOMRect): boolean {
 
 function visibleRects(range: Range): DOMRect[] {
   return [...(range.getClientRects?.() ?? [])].filter((rect) => rect.width > 0 && rect.height > 0);
+}
+
+export interface SnapshotRange {
+  range: Range;
+  rects: DOMRect[];
+}
+
+export interface PreContextSnapshot {
+  hadSelection: boolean;
+  ranges: SnapshotRange[];
+  clientX: number;
+  clientY: number;
+  fromPointerDown: boolean;
+  consumedEvent: Event | null;
+}
+
+let preContextTrackerInstalled = false;
+let preContextSnapshot: PreContextSnapshot | null = null;
+let preContextResetTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearPreContextSnapshot() {
+  clearTimeout(preContextResetTimer);
+  preContextResetTimer = undefined;
+  preContextSnapshot = null;
+}
+
+function schedulePreContextReset() {
+  clearTimeout(preContextResetTimer);
+  preContextResetTimer = setTimeout(clearPreContextSnapshot, 0);
+}
+
+export function captureDomRanges(doc: Document): SnapshotRange[] {
+  const selection = doc.getSelection();
+  if (
+    !selection ||
+    selection.isCollapsed ||
+    selection.rangeCount === 0 ||
+    selection.toString().length === 0
+  ) {
+    return [];
+  }
+  const ranges: SnapshotRange[] = [];
+  for (let i = 0; i < selection.rangeCount; i++) {
+    const range = selection.getRangeAt(i);
+    if (range.collapsed) continue;
+    ranges.push({ range: range.cloneRange(), rects: visibleRects(range) });
+  }
+  return ranges;
+}
+
+export function sameRanges(selection: Selection, expected: readonly SnapshotRange[]): boolean {
+  if (selection.isCollapsed || selection.rangeCount !== expected.length) return false;
+  for (let i = 0; i < expected.length; i++) {
+    const live = selection.getRangeAt(i);
+    const saved = expected[i].range;
+    if (
+      live.startContainer !== saved.startContainer ||
+      live.startOffset !== saved.startOffset ||
+      live.endContainer !== saved.endContainer ||
+      live.endOffset !== saved.endOffset
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function restoreRanges(doc: Document, ranges: readonly SnapshotRange[]) {
+  const connected = ranges
+    .map((entry) => entry.range)
+    .filter((range) => range.startContainer.isConnected && range.endContainer.isConnected);
+  if (connected.length === 0) return;
+  const selection = doc.getSelection();
+  if (!selection) return;
+  selection.removeAllRanges();
+  for (const range of connected) selection.addRange(range.cloneRange());
+}
+
+function isContextualPress(event: MouseEvent): boolean {
+  if (event.button === 2) return true;
+  // macOS Control+primary-click opens the contextual menu and triggers
+  // WebKit's `shouldSelectOnContextualMenuClick` before `contextmenu`.
+  return event.button === 0 && event.ctrlKey && !event.metaKey && !event.altKey;
+}
+
+/**
+ * Tracks the pre-existing selection on secondary-button and macOS Control-click
+ * presses before WebKit's `shouldSelectOnContextualMenuClick` mutates it:
+ * - Lets link handlers tell a pre-existing spanning selection apart from a
+ *   fresh macOS contextual word auto-selection on an unselected link.
+ * - Lets `ContentContextMenu` preserve an existing multi-word/spanning selection
+ *   if right-clicking inside it causes the browser to collapse or shrink it,
+ *   while allowing standard macOS contextual word selection on unselected text.
+ */
+export function ensurePreContextTracker() {
+  if (
+    preContextTrackerInstalled ||
+    typeof document === 'undefined' ||
+    typeof window === 'undefined'
+  ) {
+    return;
+  }
+  preContextTrackerInstalled = true;
+
+  const onDown = (event: MouseEvent) => {
+    if (!isContextualPress(event)) {
+      clearPreContextSnapshot();
+      return;
+    }
+    // `mousedown` follows `pointerdown` for the same contextual press; keep the
+    // earliest snapshot captured before any native contextual selection mutation.
+    if (
+      event.type === 'mousedown' &&
+      preContextSnapshot?.fromPointerDown &&
+      preContextSnapshot.consumedEvent === null
+    ) {
+      return;
+    }
+    clearTimeout(preContextResetTimer);
+    preContextResetTimer = undefined;
+    const targetNode = event.target instanceof Node ? event.target : null;
+    const doc = targetNode?.ownerDocument ?? document;
+    const ranges = captureDomRanges(doc);
+    preContextSnapshot = {
+      hadSelection: ranges.length > 0,
+      ranges,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      fromPointerDown: event.type === 'pointerdown',
+      consumedEvent: null,
+    };
+  };
+
+  const onUp = (event: MouseEvent) => {
+    if (!preContextSnapshot) return;
+    if (event.button === 2 || event.button === 0) {
+      // Windows dispatches `contextmenu` synchronously right after `mouseup`,
+      // so defer cleanup to the next macrotask rather than clearing synchronously.
+      schedulePreContextReset();
+    }
+  };
+
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (['Control', 'Meta', 'Shift', 'Alt'].includes(event.key)) return;
+    clearPreContextSnapshot();
+  };
+
+  document.addEventListener('pointerdown', onDown, true);
+  document.addEventListener('mousedown', onDown, true);
+  window.addEventListener('pointerup', onUp, true);
+  window.addEventListener('mouseup', onUp, true);
+  window.addEventListener('pointercancel', clearPreContextSnapshot, true);
+  window.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('blur', clearPreContextSnapshot);
+}
+
+ensurePreContextTracker();
+
+/**
+ * Returns the pre-context selection snapshot associated with `nativeEvent`,
+ * binding it to `nativeEvent` so both link checks and `ContentContextMenu` on
+ * the same bubbling event observe the exact same pre-click selection state.
+ */
+export function takePreContextSnapshot(
+  nativeEvent: Event | undefined,
+  coords: Pick<MouseEvent, 'clientX' | 'clientY'>,
+): PreContextSnapshot | null {
+  ensurePreContextTracker();
+  if (!preContextSnapshot) return null;
+  const hasPointerCoords = coords.clientX !== 0 || coords.clientY !== 0;
+  const pointerMismatch =
+    !hasPointerCoords && (preContextSnapshot.clientX !== 0 || preContextSnapshot.clientY !== 0);
+  if (
+    !pointerMismatch &&
+    (preContextSnapshot.consumedEvent === null ||
+      (nativeEvent !== undefined && preContextSnapshot.consumedEvent === nativeEvent))
+  ) {
+    if (nativeEvent) preContextSnapshot.consumedEvent = nativeEvent;
+    schedulePreContextReset();
+    return preContextSnapshot;
+  }
+  clearPreContextSnapshot();
+  return null;
 }
 
 function pointerHitsRange(range: Range, event: Pick<MouseEvent, 'clientX' | 'clientY'>): boolean {
@@ -126,57 +252,34 @@ function clampedInsideRange(range: Range, elementRange: Range): Range | null {
 /**
  * Whether `target` is an editable control that keeps the native OS editing
  * context menu (Cut / Copy / Paste / Spelling). Respects nested
- * `contenteditable="false"` islands (such as CodeMirror widgets)
- * inside an editable ancestor.
+ * `contenteditable="false"` islands (such as CodeMirror widgets) inside an
+ * editable ancestor, and includes CodeMirror's `.cm-selectionLayer` /
+ * `.cm-selectionBackground` when its sibling `.cm-content` is editable.
  */
 export function isEditableTarget(target: EventTarget | null): boolean {
   const element = targetElement(target);
   if (!element) return false;
   const host = element.closest('input, textarea, [contenteditable]');
-  if (!host) return false;
-  if (host instanceof HTMLTextAreaElement) return true;
-  if (host instanceof HTMLInputElement) return !NON_EDITABLE_INPUT_TYPES.has(host.type);
-  const value = host.getAttribute('contenteditable');
-  return value !== null && value.toLowerCase() !== 'false';
+  if (host) {
+    if (host instanceof HTMLTextAreaElement) return true;
+    if (host instanceof HTMLInputElement) return !NON_EDITABLE_INPUT_TYPES.has(host.type);
+    const value = host.getAttribute('contenteditable');
+    return value !== null && value.toLowerCase() !== 'false';
+  }
+  const cmSelection = element.closest('.cm-selectionLayer, .cm-selectionBackground');
+  if (cmSelection) {
+    const content = cmSelection.closest('.cm-editor')?.querySelector('.cm-content');
+    if (content) return isEditableTarget(content);
+  }
+  return false;
 }
 
-/**
- * Whether `target` sits inside a reading or editing content surface rather than
- * app chrome. Interactive chrome controls inside content (buttons, disclosure
- * summaries, hover toolbars, CodeMirror gutters/panels/tooltips) return `false`
- * so the guard still suppresses the WebView's default Reload / Inspect menu.
- */
-export function isContentTarget(target: EventTarget | null): boolean {
-  const element = targetElement(target);
-  if (!element) return false;
-  if (element.closest(CHROME_IN_CONTENT)) return false;
-  return element.closest(CONTENT_SURFACE) !== null;
-}
-
-/**
- * Whether a `contextmenu` event on a link or reference chip lands on an active
- * text selection that genuinely spans beyond `element`.
- *
- * Clamping each selection range to `element`'s contents and comparing actual
- * selected text avoids WebKit boundary-normalization false positives (where an
- * intra-link word selection or macOS contextual auto-selection starts at the
- * trailing offset of the preceding text node, or where `selectNode(element)`
- * places endpoints on the parent element without selecting outside text) and
- * rejects zero-character boundary touches at the start or end of `element`.
- *
- * When only part of a link is covered by a spanning selection and layout rects
- * are available, pointer coordinates are hit-tested against the selected subset
- * so right-clicking the unselected remainder of the link still opens
- * `LinkContextMenu`.
- */
-export function isContextMenuOnSpanningLinkSelection(
+function rangesSpanLink(
   element: Element,
+  ranges: readonly Range[],
   event: Pick<MouseEvent, 'clientX' | 'clientY'>,
 ): boolean {
   const doc = element.ownerDocument;
-  const selection = doc.getSelection();
-  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false;
-
   const elementRange = doc.createRange();
   try {
     elementRange.selectNodeContents(element);
@@ -186,8 +289,7 @@ export function isContextMenuOnSpanningLinkSelection(
 
   const elementText = elementRange.toString().trim();
 
-  for (let i = 0; i < selection.rangeCount; i++) {
-    const range = selection.getRangeAt(i);
+  for (const range of ranges) {
     const insideRange = clampedInsideRange(range, elementRange);
     if (!insideRange) continue;
 
@@ -207,77 +309,66 @@ export function isContextMenuOnSpanningLinkSelection(
 }
 
 /**
- * Fallback for selectable text outside `CONTENT_SURFACE`: when a user has a
- * visible non-collapsed selection covering the right-clicked target (and not an
- * interactive chrome control), keep the native OS context menu available so
- * Copy / Look Up / Translate remain reachable everywhere text can be selected.
+ * Whether a `contextmenu` event on a link or reference chip lands on a
+ * pre-existing text selection that genuinely spans beyond `element`.
+ *
+ * Clamping each selection range to `element`'s contents and comparing actual
+ * selected text avoids WebKit boundary-normalization false positives (where an
+ * intra-link word selection or macOS contextual auto-selection starts at the
+ * trailing offset of the preceding text node, or where `selectNode(element)`
+ * places endpoints on the parent element without selecting outside text) and
+ * rejects zero-character boundary touches at the start or end of `element`.
+ *
+ * When a contextual mouse press started with no selection, a fresh macOS
+ * WebKit contextual word selection on the link never counts as a spanning
+ * selection so `LinkContextMenu` always opens. Conversely, when a pre-existing
+ * spanning selection existed before the press, spanning is checked against the
+ * pre-click snapshot so `ContentContextMenu` still receives it even if WebKit
+ * shrank the selection to a single word inside the link.
+ *
+ * When only part of a link is covered by a spanning selection and layout rects
+ * are available, pointer coordinates are hit-tested against the selected subset
+ * so right-clicking the unselected remainder of the link still opens
+ * `LinkContextMenu`.
  */
-function isContextMenuOnTargetSelection(event: Event): boolean {
-  const element = targetElement(event.target);
-  if (!element || element.closest(CHROME_IN_CONTENT)) return false;
+export function isContextMenuOnSpanningLinkSelection(
+  element: Element,
+  event: Pick<MouseEvent, 'clientX' | 'clientY'> & { nativeEvent?: Event },
+): boolean {
+  const nativeEvent = event.nativeEvent ?? (event instanceof Event ? event : undefined);
+  const snapshot = nativeEvent ? takePreContextSnapshot(nativeEvent, event) : null;
+  if (snapshot) {
+    if (!snapshot.hadSelection) return false;
+    return rangesSpanLink(
+      element,
+      snapshot.ranges.map((entry) => entry.range),
+      event,
+    );
+  }
 
   const doc = element.ownerDocument;
   const selection = doc.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount === 0) return false;
-
-  const elementRange = doc.createRange();
-  try {
-    elementRange.selectNodeContents(element);
-  } catch {
-    return false;
-  }
-
-  const coords =
-    'clientX' in event && 'clientY' in event
-      ? { clientX: Number(event.clientX), clientY: Number(event.clientY) }
-      : { clientX: 0, clientY: 0 };
-
+  const ranges: Range[] = [];
   for (let i = 0; i < selection.rangeCount; i++) {
-    const range = selection.getRangeAt(i);
-    const insideRange = clampedInsideRange(range, elementRange);
-    if (!insideRange || !insideRange.toString().trim()) continue;
-
-    const selectionContainer = targetElement(range.commonAncestorContainer);
-    if (
-      selectionContainer &&
-      element !== selectionContainer &&
-      element.contains(selectionContainer)
-    ) {
-      // Target is an outer container wrapping the selection (such as empty
-      // scroll space in `.cm-scroller` or `.messages`), not the selected node.
-      const rects = visibleRects(insideRange);
-      if (
-        rects.length === 0 ||
-        (coords.clientX === 0 && coords.clientY === 0) ||
-        !rects.some((rect) => pointInRect(coords.clientX, coords.clientY, rect))
-      ) {
-        continue;
-      }
-      return true;
-    }
-
-    if (pointerHitsRange(insideRange, coords)) return true;
+    ranges.push(selection.getRangeAt(i));
   }
-  return false;
+  return rangesSpanLink(element, ranges, event);
 }
 
 /**
  * Suppresses the WebView's default browser context menu (`Reload`, `Back`,
- * `Forward`, `Inspect`) on app chrome while allowing the native OS context menu
- * on editable controls, non-editable reading/editing content surfaces, and any
- * active text selection outside chrome controls. Returns an unsubscribe callback.
+ * `Forward`, `Inspect`) everywhere except editable text controls (`input`,
+ * `textarea`, `contenteditable`, and editable CodeMirror editors). Custom
+ * menus (`ContentContextMenu`, `LinkContextMenu`, etc.) handle their own
+ * events before this guard runs. Returns an unsubscribe callback.
  */
 export function installContextMenuGuard(root: EventTarget = document): () => void {
   const listener = (event: Event) => {
     if (event.defaultPrevented) return;
-    if (
-      isEditableTarget(event.target) ||
-      isContentTarget(event.target) ||
-      isContextMenuOnTargetSelection(event)
-    ) {
-      return;
+    if (!isEditableTarget(event.target)) {
+      event.preventDefault();
     }
-    event.preventDefault();
   };
   root.addEventListener('contextmenu', listener);
   return () => root.removeEventListener('contextmenu', listener);

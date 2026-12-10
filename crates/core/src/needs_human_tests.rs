@@ -2530,14 +2530,7 @@ async fn ask_question_posts_decisions_without_pausing_any_thread() -> Result<()>
     let persistent = create(&mut store, root.path())?;
     let plain = create(&mut store, root.path())?;
     store.set_delegate(&delegate, true)?;
-    store.set_persistent(
-        &persistent,
-        Some(Persistence {
-            tick_secs: 600,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    store.set_persistent(&persistent, Some(Persistence::new(600)))?;
     for id in [&delegate, &persistent, &plain] {
         store.event(&json!({"kind":"status","threadId":id,"status":"running","turn":true}))?;
     }
@@ -2625,14 +2618,7 @@ fn posted_questions_outlive_thread_requests_and_wake_an_idle_persistent_thread()
     let mut store = Store::open(root.path())?;
     let owner = create(&mut store, root.path())?;
     let caller = create(&mut store, root.path())?;
-    store.set_persistent(
-        &owner,
-        Some(Persistence {
-            tick_secs: 600,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    store.set_persistent(&owner, Some(Persistence::new(600)))?;
     let request = store
         .enqueue_request(
             &owner,
@@ -3433,6 +3419,149 @@ fn read_thread_on_a_reader_leaves_a_settled_need_for_the_writer() -> Result<()> 
     assert_eq!(reader.settled_needs()?.len(), 1);
     store.reconcile_needs()?;
     assert!(reader.settled_needs()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn background_pr_refresh_skips_retired_deleted_and_peer_host_threads() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let active = create(&mut store, root.path())?;
+    let retired = create(&mut store, root.path())?;
+    let retired_with_need = create(&mut store, root.path())?;
+    let deleted = create(&mut store, root.path())?;
+    let remote = create(&mut store, root.path())?;
+
+    let pr_json = |n: u64| {
+        let url = format!("https://github.com/acme/repo/pull/{n}");
+        json!({
+            "id": url,
+            "url": url,
+            "number": n,
+            "title": format!("PR {n}"),
+            "state": "OPEN",
+            "checks": "pending",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+        })
+    };
+    store.save_pr(&active, pr_json(1))?;
+    store.save_pr(&retired, pr_json(2))?;
+    store.save_pr(&retired_with_need, pr_json(3))?;
+    store.save_pr(&deleted, pr_json(4))?;
+    store.save_pr(&remote, pr_json(5))?;
+
+    let need_url = "https://github.com/acme/repo/pull/3".to_owned();
+    store.declare_needs(
+        &retired_with_need,
+        Some("n1"),
+        &[approval(&need_url, "Merge PR 3")],
+    )?;
+    let remote_need_url = "https://github.com/acme/repo/pull/5".to_owned();
+    store.declare_needs(
+        &remote,
+        Some("n2"),
+        &[approval(&remote_need_url, "Merge PR 5")],
+    )?;
+
+    store.patch(json!({"id": retired, "placement": "retired"}))?;
+    store.patch(json!({"id": retired_with_need, "placement": "retired"}))?;
+    store.patch(json!({"id": deleted, "placement": "retired"}))?;
+    store.delete_thread(&deleted)?;
+    store.conn.execute(
+        "UPDATE threads SET body=json_set(body,'$.host','other-host') WHERE id=?1",
+        [&remote],
+    )?;
+
+    assert_eq!(
+        store.pr_refresh_threads(true)?,
+        vec![active.clone()],
+        "only active local threads have their attached PRs polled in the background"
+    );
+    assert_eq!(
+        store.decision_prs_to_refresh()?,
+        vec![(need_url.clone(), retired_with_need.clone())],
+        "a retired local thread's unresolved PR-linked need still refreshes, while remote-host and deleted ones do not"
+    );
+
+    // A fresher decision-PR observation is displayed even when an unrelated
+    // retired thread still holds an older attached row for the same PR.
+    let mut fresh = pr_json(3);
+    fresh["checks"] = json!("passed");
+    store.conn.execute(
+        "UPDATE prs SET body=json_set(body,'$.lastCheckedAt','2020-01-01T00:00:00Z') WHERE id=?1",
+        [&need_url],
+    )?;
+    store.observe_needs_pr(&fresh)?;
+    let listed = store.needs_human(None)?;
+    let card = listed
+        .iter()
+        .find(|item| item.url == need_url)
+        .expect("need card for PR 3");
+    assert_eq!(
+        card.pr.as_ref().unwrap()["checks"],
+        json!("passed"),
+        "a fresher decision refresh must not be hidden by a stale attached PR row"
+    );
+    assert_eq!(card.pr.as_ref().unwrap()["readyToMerge"], json!(true));
+
+    // A subsequent poll failure on the attached PR propagates to matching
+    // decisions so merge readiness is cleared even though the decision's last
+    // successful check is newer than the attachment's.
+    store.pr_error(&retired_with_need, &need_url, "GitHub unavailable")?;
+    let listed = store.needs_human(None)?;
+    let card = listed
+        .iter()
+        .find(|item| item.url == need_url)
+        .expect("need card for PR 3 after error");
+    assert_eq!(
+        card.pr.as_ref().unwrap()["error"],
+        json!("GitHub unavailable"),
+        "later attachment refresh failure must reach the displayed decision snapshot"
+    );
+    assert_eq!(card.pr.as_ref().unwrap()["readyToMerge"], json!(false));
+
+    // Attach a green PR, declare a need, retire the thread, then fail its
+    // first decision refresh (before `human_decisions.pr` has `lastCheckedAt`):
+    // the failure must surface on the card and clear `readyToMerge`.
+    let retired_green = create(&mut store, root.path())?;
+    let mut green_pr = pr_json(7);
+    green_pr["checks"] = json!("passed");
+    let green_url = green_pr["url"].as_str().unwrap().to_owned();
+    store.save_pr(&retired_green, green_pr)?;
+    store.declare_needs(
+        &retired_green,
+        Some("n3"),
+        &[approval(&green_url, "Merge PR 7")],
+    )?;
+    store.patch(json!({"id": retired_green, "placement": "retired"}))?;
+    store.record_decision_pr_error(&green_url, "GitHub rate limited")?;
+    let listed = store.needs_human(None)?;
+    let card = listed
+        .iter()
+        .find(|item| item.url == green_url)
+        .expect("need card for retired green PR 7 after first decision refresh fails");
+    assert_eq!(
+        card.pr.as_ref().unwrap()["error"],
+        json!("GitHub rate limited"),
+        "first failed decision refresh on a retired thread must not be hidden by its green attachment"
+    );
+    assert_eq!(card.pr.as_ref().unwrap()["readyToMerge"], json!(false));
+
+    // A PR attached by a local delegated child (`$.via`) under an active
+    // remote-owned parent stays in `pr_refresh_threads`.
+    let local_child = create(&mut store, root.path())?;
+    let mut via_pr = pr_json(6);
+    via_pr["via"] = json!(local_child);
+    store.save_pr(&remote, via_pr)?;
+    let mut expected = vec![active, remote];
+    expected.sort();
+    let mut actual = store.pr_refresh_threads(true)?;
+    actual.sort();
+    assert_eq!(
+        actual, expected,
+        "local delegated child attachments under an active remote parent remain polled locally"
+    );
     Ok(())
 }
 

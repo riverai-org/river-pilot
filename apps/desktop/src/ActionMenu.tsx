@@ -25,6 +25,8 @@ export interface MenuAction {
   icon?: string;
   /** The key that does the same, shown after the label. */
   shortcut?: string;
+  /** Optional keydown matcher for the advertised shortcut while a selection-preserving menu is open. */
+  matchesShortcut?(event: globalThis.KeyboardEvent): boolean;
   /** The item is what the window shows now; the menu opens on it. */
   current?: boolean;
 }
@@ -86,6 +88,31 @@ function restoreSelection(ranges: Range[]) {
   for (const range of connected) selection.addRange(range);
 }
 
+function hasEditableSelection(target: EventTarget | null): boolean {
+  if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+    return (
+      target.selectionStart !== null &&
+      target.selectionEnd !== null &&
+      target.selectionStart !== target.selectionEnd
+    );
+  }
+  if (
+    target instanceof HTMLElement &&
+    (target.isContentEditable || Boolean(target.closest('.cm-content[contenteditable="true"]')))
+  ) {
+    const sel = target.ownerDocument.getSelection();
+    return Boolean(
+      sel &&
+      !sel.isCollapsed &&
+      sel.anchorNode &&
+      sel.focusNode &&
+      target.contains(sel.anchorNode) &&
+      target.contains(sel.focusNode),
+    );
+  }
+  return false;
+}
+
 /** Runs `changeFocus` while preserving any active document text selection (e.g. in WebKitGTK). */
 function focusPreservingSelection(changeFocus: () => void) {
   const saved = snapshotSelection();
@@ -118,6 +145,8 @@ export function ActionMenu({
   const activeRef = useRef(-1);
   const ranAction = useRef(false);
   const dismissedSelection = useRef<Range[]>([]);
+  const preservedSelection = useRef<Range[]>([]);
+  const postActionSelection = useRef<Range[]>([]);
   const setActiveItem = (index: number) => {
     activeRef.current = index;
     setActive(index);
@@ -125,7 +154,9 @@ export function ActionMenu({
   useDismiss(true, toggle ? [menu, toggle] : menu, close);
   useEffect(() => {
     const previous = document.activeElement;
-    if (!preserveSelection) {
+    if (preserveSelection) {
+      preservedSelection.current = snapshotSelection();
+    } else {
       (
         menu.current?.querySelector<HTMLElement>('[role="menuitem"][aria-current="true"]') ??
         menu.current?.querySelector<HTMLElement>('[role="menuitem"]:not([aria-disabled="true"])')
@@ -134,9 +165,11 @@ export function ActionMenu({
     return () => {
       // Restore focus when closing the menu leaves focus nowhere (for example when the
       // focused menu container or item unmounts). In selection-preserving mode, keep any
-      // surviving text selection intact across focus restoration unless an action cleared it.
+      // surviving text selection intact across focus restoration and WebKit post-click
+      // button focus unless the chosen action deliberately cleared the selection.
       const current = document.activeElement;
       const saved = dismissedSelection.current;
+      const afterAction = postActionSelection.current;
       if (
         previous instanceof HTMLElement &&
         previous.isConnected &&
@@ -144,14 +177,26 @@ export function ActionMenu({
         (!current || current === document.body || !current.isConnected)
       ) {
         if (preserveSelection) {
-          const ranges = !ranAction.current && saved.length ? saved : snapshotSelection();
+          const ranges = ranAction.current
+            ? afterAction
+            : saved.length
+              ? saved
+              : snapshotSelection();
           previous.focus({ preventScroll: true });
           restoreSelection(ranges);
         } else {
           previous.focus({ preventScroll: true });
         }
-      } else if (preserveSelection && !ranAction.current && saved.length) {
-        restoreSelection(saved);
+      } else if (preserveSelection) {
+        if (
+          ranAction.current &&
+          afterAction.length > 0 &&
+          (document.getSelection()?.isCollapsed ?? true)
+        ) {
+          restoreSelection(afterAction);
+        } else if (!ranAction.current && saved.length) {
+          restoreSelection(saved);
+        }
       }
     };
   }, [preserveSelection]);
@@ -177,9 +222,29 @@ export function ActionMenu({
       ranAction.current = true;
       close();
       chosen.run();
+      postActionSelection.current = snapshotSelection();
       return;
     }
-    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const shortcutMatch = actions.find(
+      (action) => action.unavailable === undefined && action.matchesShortcut?.(event),
+    );
+    if (shortcutMatch) {
+      if (hasEditableSelection(event.target)) {
+        close();
+        return;
+      }
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      ranAction.current = true;
+      close();
+      shortcutMatch.run();
+      postActionSelection.current = snapshotSelection();
+      return;
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey) {
+      if (!['Meta', 'Control', 'Alt', 'Shift'].includes(event.key)) close();
+      return;
+    }
     const enabled = actions.flatMap((action, index) =>
       action.unavailable === undefined ? [index] : [],
     );
@@ -206,11 +271,23 @@ export function ActionMenu({
       setActiveItem(next);
     }
   });
+  const onExternalFocusOrInput = useEffectEvent((event: Event) => {
+    const target = event.target;
+    if (target instanceof Node && menu.current?.contains(target)) return;
+    close();
+  });
   useEffect(() => {
     if (!preserveSelection) return;
     const listener = (event: globalThis.KeyboardEvent) => onPreservedKey(event);
+    const dismissOutside = (event: Event) => onExternalFocusOrInput(event);
     window.addEventListener('keydown', listener, true);
-    return () => window.removeEventListener('keydown', listener, true);
+    document.addEventListener('focusin', dismissOutside, true);
+    document.addEventListener('input', dismissOutside, true);
+    return () => {
+      window.removeEventListener('keydown', listener, true);
+      document.removeEventListener('focusin', dismissOutside, true);
+      document.removeEventListener('input', dismissOutside, true);
+    };
   }, [preserveSelection]);
   const move = (event: KeyboardEvent<HTMLDivElement>) => {
     // Escape closes this menu only, before a lightbox around it hears the key.
@@ -248,7 +325,23 @@ export function ActionMenu({
     <div
       className="action-menu"
       onKeyDown={preserveSelection ? undefined : move}
-      onMouseDown={preserveSelection ? (event) => event.preventDefault() : undefined}
+      onPointerDown={
+        preserveSelection
+          ? () => {
+              const current = snapshotSelection();
+              if (current.length > 0) preservedSelection.current = current;
+            }
+          : undefined
+      }
+      onMouseDown={
+        preserveSelection
+          ? (event) => {
+              event.preventDefault();
+              const current = snapshotSelection();
+              if (current.length > 0) preservedSelection.current = current;
+            }
+          : undefined
+      }
     >
       <ContextMenu
         ref={menu}
@@ -279,9 +372,20 @@ export function ActionMenu({
               onMouseLeave={preserveSelection ? () => setActiveItem(-1) : undefined}
               onClick={() => {
                 if (action.unavailable !== undefined) return;
+                if (
+                  preserveSelection &&
+                  preservedSelection.current.length > 0 &&
+                  (document.getSelection()?.isCollapsed ?? true)
+                ) {
+                  restoreSelection(preservedSelection.current);
+                }
+                preservedSelection.current = [];
                 ranAction.current = true;
                 close();
                 action.run();
+                if (preserveSelection) {
+                  postActionSelection.current = snapshotSelection();
+                }
               }}
             >
               {action.dot && <span className={`status-dot ${action.dot}`} aria-hidden="true" />}

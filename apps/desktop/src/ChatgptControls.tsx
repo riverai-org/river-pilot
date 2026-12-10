@@ -1,8 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import { ErrorDetails } from './ErrorDetails';
 import { listen } from '@tauri-apps/api/event';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { openWebUrl, safeWebUrl } from './openLink';
 import type { SignInConfig } from './types';
 
 export interface ChatgptStatus {
@@ -279,6 +279,7 @@ export function AccountControls({
   const awaitingCode = !!(pending && status?.awaitingCode);
   // The page a code sign-in opened, to open again or copy to another device.
   const [codePage, setCodePage] = useState('');
+  const safeCodePage = safeWebUrl(codePage);
   const [code, setCode] = useState('');
   const beginCode = async () => {
     const page = await perform?.('code_begin');
@@ -287,7 +288,7 @@ export function AccountControls({
     setCode('');
     // A host without a browser is why this exists: the page may open on
     // another device, so failing to open it here is no error.
-    void openUrl(page).catch(() => {});
+    void openWebUrl(page).catch(() => {});
   };
   const finishCode = async () => {
     if ((await perform?.('code_finish', code.trim())) !== undefined) setCode('');
@@ -345,16 +346,24 @@ export function AccountControls({
           {codePage && (
             <p className="muted">
               The sign-in page:{' '}
-              <a
-                href={codePage}
-                onClick={(event) => {
-                  event.preventDefault();
-                  void openUrl(codePage).catch(() => {});
-                }}
-              >
-                open it
-              </a>
-              , or open <code className="selectable">{codePage}</code> on any device.
+              {safeCodePage ? (
+                <>
+                  <a
+                    href={safeCodePage}
+                    rel="noopener noreferrer"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      void openWebUrl(safeCodePage).catch(() => {});
+                    }}
+                  >
+                    open it
+                  </a>
+                  , or open{' '}
+                </>
+              ) : (
+                'open '
+              )}
+              <code className="selectable">{codePage}</code> on any device.
             </p>
           )}
           <label>

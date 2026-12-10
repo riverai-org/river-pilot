@@ -33,10 +33,38 @@ const thread = (id: string, patch: Partial<Thread> = {}): Thread => ({
 beforeEach(() => vi.resetAllMocks());
 
 describe('session restore', () => {
-  it('offers interrupted active and backlog threads, including unfinished children', () => {
+  it('offers interrupted active and backlog threads, including unfinished children and quota-cooled persistent threads', () => {
     expect(canRestore(thread('active'))).toBe(true);
     expect(canRestore(thread('backlog', { placement: 'backlog' }))).toBe(true);
     expect(canRestore(thread('child', { parent: 'parent', delegation: 'working' }))).toBe(true);
+    expect(
+      canRestore(
+        thread('quota', {
+          status: 'failed',
+          persistent: { tickSecs: 3600, failures: 1, retryAfter: '2030-01-01T05:00:00Z' },
+          sleep: {
+            until: '2030-01-01T05:00:00Z',
+            reminder: 'tick',
+            pending: false,
+            tick: true,
+          },
+        }),
+      ),
+    ).toBe(true);
+    expect(
+      canRestore(
+        thread('quota-sleeping', {
+          status: 'failed',
+          persistent: { tickSecs: 3600, failures: 1, retryAfter: '2030-01-01T05:00:00Z' },
+          sleep: {
+            until: '2030-01-01T05:00:00Z',
+            reminder: 'Check back',
+            pending: false,
+            tick: false,
+          },
+        }),
+      ),
+    ).toBe(false);
   });
 
   it.each<Partial<Thread>>([

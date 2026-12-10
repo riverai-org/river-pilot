@@ -131,7 +131,11 @@ describe('PR ownership in a thread lineage', () => {
     forge[url].state = 'MERGED';
     forge[url].mergedAt = new Date().toISOString();
     await replaceForge(forge);
-    const merged = await workflow(child.id, 'pr_status');
+    // The forge changed externally within pr_poller's 5 s retained cache window;
+    // watch_pr polls the forge directly, updates the retained cache, and records the merge.
+    const watched = await workflow(child.id, 'watch_pr', { until: ['closed'] });
+    assert.equal(watched.pr.state, 'MERGED');
+    const merged = await workflow(child.id, 'pr_status', { url });
     assert.equal(merged.pr.state, 'MERGED');
     const mergeDigest = async () =>
       (await readTranscript(invoke, watcher)).find(

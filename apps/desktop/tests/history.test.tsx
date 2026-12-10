@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { Activity } from '../src/Activity';
 import { historyReport } from '../src/lab/fixtures/history';
 import type { Thread } from '../src/types';
@@ -23,7 +24,7 @@ vi.mock('../src/clipboard', () => ({
     copied.text = text;
   }),
 }));
-vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }));
+vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn().mockResolvedValue(undefined) }));
 
 let root: Root;
 let view: HTMLElement;
@@ -106,4 +107,29 @@ it('previews the text that Copy for summary puts on the clipboard', async () => 
   expect(preview.textContent).toBe(copied.text);
   await search('tide table');
   expect(preview.textContent).toBe(copied.text);
+});
+
+it('opens merged PR pills and evidence URLs in the browser without toggling details', async () => {
+  vi.mocked(openUrl).mockClear();
+  const prLink = view.querySelector<HTMLAnchorElement>('a.work-pr')!;
+  const details = prLink.closest('details')!;
+  expect(prLink.getAttribute('rel')).toBe('noopener noreferrer');
+  expect(details.open).toBe(false);
+  await click(prLink);
+  expect(openUrl).toHaveBeenCalledExactlyOnceWith(prLink.getAttribute('href'));
+  expect(details.open).toBe(false);
+
+  // Clicking the thread owner button inside summary opens the thread without toggling details.
+  const ownerButton = details.querySelector<HTMLButtonElement>('.work-owner')!;
+  expect(ownerButton.type).toBe('button');
+  await click(ownerButton);
+  expect(details.open).toBe(false);
+
+  // Evidence URLs render as semantic links with safe rel attributes.
+  const evidenceLink = details.querySelector<HTMLAnchorElement>(
+    '.work-evidence a.work-evidence-link',
+  )!;
+  expect(evidenceLink.getAttribute('rel')).toBe('noopener noreferrer');
+  await click(evidenceLink);
+  expect(openUrl).toHaveBeenLastCalledWith(evidenceLink.getAttribute('href'));
 });

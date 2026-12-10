@@ -4,6 +4,7 @@ import type { ThreadPatch } from './api';
 import type { Attachment, Thread } from './types';
 import { knownHostIds, subscribeHosts } from './hosts';
 import { confirmed } from './provisional';
+import { withPictureLinks, withoutPictureLinks } from './pictureNames';
 import { focusElsewhereInPane } from './splitView';
 
 /**
@@ -89,7 +90,8 @@ function nextRev(): number {
 
 /** Seeds the composer with the drafts the compose store holds; call before the first render. */
 export function loadDrafts(saved: readonly StoredDraft[]) {
-  for (const draft of saved) {
+  for (const kept of saved) {
+    const draft = { ...kept, text: withoutPictureLinks(kept.text, kept.attachments ?? []) };
     stored.set(draft.threadId, draft);
     lastRev = Math.max(lastRev, draft.rev);
   }
@@ -368,7 +370,13 @@ async function write(id: string) {
   clearTimeout(entry.timer);
   unsaved.delete(id);
   try {
-    await invoke<boolean>('compose_save_draft', { draft: entry.draft });
+    // Saved with its pictures linked by name, as it would be sent, so an older
+    // build that opens the draft still reads which file each `Image N` is.
+    const draft = {
+      ...entry.draft,
+      text: withPictureLinks(entry.draft.text, entry.draft.attachments),
+    };
+    await invoke<boolean>('compose_save_draft', { draft });
     const known = stored.get(id);
     if (!known || known.rev <= entry.draft.rev) stored.set(id, entry.draft);
   } catch (error) {

@@ -68,7 +68,7 @@ describe('thread indicator', () => {
         draft: 'Later',
       }),
     );
-    expect(armed).toContain('aria-label="Persistent · armed"');
+    expect(armed).toMatch(/aria-label="Persistent · armed · next tick [^"]+"/);
     expect(armed).toContain(' armed"');
     expect(armed).toContain('data-shape="dashed-ring"');
     expect(armed).toContain('data-indicator="armed"');
@@ -80,8 +80,18 @@ describe('thread indicator', () => {
         sleep,
       }),
     );
-    expect(rearmed).toContain('aria-label="Persistent · armed"');
+    expect(rearmed).toMatch(/aria-label="Persistent · armed · next tick [^"]+"/);
     expect(rearmed).toContain('data-indicator="armed"');
+    const quotaCooldown = renderToStaticMarkup(
+      createElement(ThreadIndicator, {
+        status: 'failed',
+        unread: false,
+        persistent: { tickSecs: 3600, failures: 1, retryAfter: sleep.until },
+        sleep,
+      }),
+    );
+    expect(quotaCooldown).toMatch(/aria-label="Persistent · quota cooldown · next tick [^"]+"/);
+    expect(quotaCooldown).toContain('data-indicator="armed"');
     const paused = renderToStaticMarkup(
       createElement(ThreadIndicator, {
         status: 'idle',

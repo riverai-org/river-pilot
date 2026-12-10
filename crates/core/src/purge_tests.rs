@@ -836,3 +836,33 @@ async fn a_purge_refuses_an_id_that_is_not_a_uuid_and_removes_nothing() -> Resul
     core.state.agent.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn pictures_copied_for_a_thread_purged_meanwhile_leave_no_captures() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let workspace_dir = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let id = thread(&core)?;
+    let picture = workspace_dir.path().join("shot.png");
+    fs_err::write(&picture, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")?;
+    let since = std::time::SystemTime::now() - Duration::from_secs(1);
+    let captures = root.path().join("captures").join(&id);
+    // The thread is deleted and purged while its command's pictures are copied.
+    core.state.store.lock().mark_deleted(&id)?;
+    assert!(purge(&core, &id, usize::MAX)?);
+    crate::agent::record_made_images_for_test(
+        &core,
+        &id,
+        "call",
+        since,
+        vec![picture.display().to_string()],
+    )
+    .await;
+    ensure!(
+        !captures.exists(),
+        "a copy that finished after the purge left {}",
+        captures.display()
+    );
+    core.state.agent.shutdown();
+    Ok(())
+}

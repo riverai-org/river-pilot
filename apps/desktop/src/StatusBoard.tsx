@@ -15,8 +15,8 @@ import {
 } from 'react';
 import { NavigationContext, type NavigationEntry } from './navigation';
 import { listen } from '@tauri-apps/api/event';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { workflow } from './api';
+import { openWebUrl, safeWebUrl } from './openLink';
 import { rowsStore } from './rows';
 import { useWearsSortie } from './sortie/worn';
 import { DestinationHeader } from './DestinationHeader';
@@ -180,22 +180,32 @@ function part(
         {value.label}
       </span>
     );
-  if (value.kind === 'pr')
+  if (value.kind === 'pr') {
+    const prUrl = safeWebUrl(value.url);
+    if (!prUrl) {
+      return (
+        <span key={index} {...props}>
+          <PrIcon tone={value.state?.toLowerCase() ?? 'unknown'} />
+          <span>{value.label}</span>
+        </span>
+      );
+    }
     return (
       <a
         key={index}
         {...props}
-        href={value.url}
+        href={prUrl}
+        rel="noopener noreferrer"
         onClick={(event) => {
           event.preventDefault();
-          if (value.url) void openUrl(value.url).catch(fail);
-          else fail(new Error(`Pull request ${value.id} has no URL`));
+          void openWebUrl(prUrl).catch(fail);
         }}
       >
         <PrIcon tone={value.state?.toLowerCase() ?? 'unknown'} />
         <span>{value.label}</span>
       </a>
     );
+  }
   return (
     <button
       key={index}
@@ -747,7 +757,9 @@ export function StatusBoard({
             {error && (
               <div role="alert" className="status-error">
                 <span title={error}>{error}</span>
-                <button onClick={refresh}>Retry</button>
+                <button type="button" onClick={refresh}>
+                  Retry
+                </button>
               </div>
             )}
           </div>

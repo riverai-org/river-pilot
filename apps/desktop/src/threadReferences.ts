@@ -44,8 +44,13 @@ function subscribe(notify: () => void) {
       listeners.forEach((listener) => listener());
     },
     (error) => void report(error),
-    // A merged or closed PR still names its repository: linked hosts send them too.
-    true,
+    // Keep linked-host polling open-only here: a full pr_index returns every historical PR
+    // un-leaned (multi-MB on active hosts), which saturates slow links when Needs you or peer
+    // messages are open. Because completeHosts() requires a complete index, linked-host threads
+    // in Needs you and peer messages stay unknown (bare #N and short name#N stay plain rather than
+    // mis-linking; explicit owner/repo#N and URLs still link) unless a view that lists closed PRs
+    // has loaded that host's full index, until a bounded per-thread PR-references call lands.
+    false,
   );
   return () => {
     listeners.delete(notify);

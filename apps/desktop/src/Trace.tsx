@@ -1,7 +1,7 @@
 import { type ReactNode, useContext, useEffect, useId, useState } from 'react';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { fileReference } from './fileReference';
 import { FileHost, OpenThread, OwnerSilent, RunningCalls, ThreadTitles, ToolFiles } from './hooks';
+import { openWebUrl } from './openLink';
 import { ImagePreview } from './ImagePreview';
 import { InlineDiff } from './InlineDiff';
 import { FileLink, Markdown } from './Markdown';
@@ -757,12 +757,13 @@ function PrToolLine({
           <a
             className="pr-tool-link"
             href={url}
+            rel="noopener noreferrer"
             title={url}
             onClick={(event) => {
               event.preventDefault();
               event.stopPropagation();
               setError('');
-              void openUrl(url).catch((error: unknown) =>
+              void openWebUrl(url).catch((error: unknown) =>
                 setError(`Could not open ${name}: ${String(error)}`),
               );
             }}

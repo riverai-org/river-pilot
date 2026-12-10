@@ -6,7 +6,8 @@ import { report } from './report';
  * A thread's PRs as River Pilot knows them (`PrContext` in `crates/core/src/pr_report.rs`):
  * `known` only from an answer that is complete (merged and closed PRs included) and comes from
  * the host that owns the thread. Anything else (a replica, an open-only list, an answer pending
- * or failed) is unknown, and against it a bare `#N` links nowhere rather than to the workspace.
+ * or failed) is unknown, and against it bare `#N` and short `name#N` references link nowhere
+ * rather than risking a wrong repository.
  */
 export type PrContext = { known: true; prs: readonly string[] } | { known: false };
 

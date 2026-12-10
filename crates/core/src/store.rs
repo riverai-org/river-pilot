@@ -8,9 +8,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -26,6 +26,14 @@ use crate::{
 };
 
 pub const SCRATCHPAD_MAX_BYTES: usize = 16 * 1024;
+/// Sidecar recording the OS boot identity and whether the store shut down
+/// after a complete WAL checkpoint (`open` vs `clean`). Stored outside SQLite
+/// so on-disk database schema stays identical across builds.
+pub const BOOT_STATE_FILE: &str = "store-boot-state";
+/// Maximum time a clean-shutdown or upgrade-drain passive WAL checkpoint waits
+/// for SQLite's lock, keeping quit and restart responsive.
+pub const SHUTDOWN_CHECKPOINT_TIMEOUT: Duration = Duration::from_millis(250);
+const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// When the store last recorded anything, read from the ends of the event
 /// log, journal and process samples, and the daemon's run mark, rather than
 /// a scan of any. The daemon marks every minute and as it stops that it ran
@@ -113,14 +121,42 @@ impl StoreLock {
 /// connection closes, before the lock goes.
 pub struct StoreConnection {
     checkpointer: Option<WalCheckpointer>,
+    shutdown: Option<CleanShutdownTrack>,
     conn: Connection,
+    /// Dropped AFTER `conn` closes SQLite so `active_writers` can never
+    /// decrement while a SQLite commit or hook is still executing on `conn`.
+    auxiliary_writer: Option<AuxiliaryWriterGuard>,
     lock: Option<StoreLock>,
+}
+
+struct CleanShutdownTrack {
+    root: PathBuf,
+    boot: BootIdentity,
+    tracker: Arc<CommitTracker>,
+}
+
+/// Tracks an open auxiliary writer connection (such as `ForkConnection`)
+/// against a store's `CommitTracker`, so `checkpoint_for_shutdown` never
+/// records a `clean` shutdown boot marker while another writer could still
+/// commit.
+pub(crate) struct AuxiliaryWriterGuard {
+    tracker: Arc<CommitTracker>,
+}
+
+impl Drop for AuxiliaryWriterGuard {
+    fn drop(&mut self) {
+        self.tracker.active_writers.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl StoreConnection {
     /// The store's lock this connection holds, for another to share.
     pub fn lock(&self) -> Option<StoreLock> {
         self.lock.clone()
+    }
+
+    pub(crate) fn attach_auxiliary_writer(&mut self, guard: AuxiliaryWriterGuard) {
+        self.auxiliary_writer = Some(guard);
     }
 
     /// Begins a write transaction (`BEGIN IMMEDIATE`) for transactions that
@@ -156,35 +192,228 @@ impl std::ops::DerefMut for StoreConnection {
 /// hooks before `sqlite3_close` again.
 impl Drop for StoreConnection {
     fn drop(&mut self) {
+        // Stop the background checkpointer before touching the connection or
+        // closing SQLite so it cannot race shutdown cleanup.
+        drop(self.checkpointer.take());
+        drop(self.shutdown.take());
         let _ = self.conn.rollback_hook(None::<fn()>);
         let _ = self
             .conn
             .update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
+        let _ = self.conn.commit_hook(None::<fn() -> bool>);
         let _ = self
             .conn
             .wal_hook(None::<fn(&mut rusqlite::hooks::Wal, i32) -> rusqlite::Result<()>>);
     }
 }
 
+/// Tuning parameters for the background WAL checkpointer. Production uses
+/// [`WalCheckpointPolicy::production`], which keeps the maximum uncheckpointed
+/// OS-crash/power-loss window strictly at or below 10 s while deferring briefly
+/// during write bursts and backing off exponentially when readers pin the WAL.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WalCheckpointPolicy {
+    pub(crate) quiet_delay: Duration,
+    pub(crate) max_dirty_window: Duration,
+    pub(crate) initial_retry_backoff: Duration,
+    pub(crate) max_retry_backoff: Duration,
+    pub(crate) busy_timeout: Duration,
+}
+
+impl WalCheckpointPolicy {
+    pub(crate) const fn production() -> Self {
+        Self {
+            quiet_delay: Duration::from_secs(2),
+            max_dirty_window: Duration::from_secs(8),
+            initial_retry_backoff: Duration::from_millis(250),
+            max_retry_backoff: Duration::from_secs(2),
+            busy_timeout: Duration::from_millis(100),
+        }
+    }
+}
+
+/// Lock-free hot-path tracker shared between WAL commit hooks, auxiliary
+/// writers, and the background checkpointer.
+struct CommitTracker {
+    dirty: AtomicBool,
+    /// Incremented in `wal_hook` AFTER SQLite writes frames to `main`'s `-wal`
+    /// (never incremented by `TEMP`-only SQLite transactions).
+    commits: AtomicU64,
+    /// Whether the parent directory has been synced for the current WAL file
+    /// (Unix ext4/XFS requires syncing the parent directory once when a fresh
+    /// `-wal` directory entry is created under `synchronous=NORMAL`).
+    #[cfg(unix)]
+    wal_dir_synced: AtomicBool,
+    active_writers: AtomicUsize,
+    shutdown_fenced: AtomicBool,
+    #[cfg(test)]
+    wal_syncs: AtomicU64,
+}
+
+fn wal_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+/// Durably syncs `threads.sqlite-wal` (and on Unix, syncs its parent directory
+/// once per newly created WAL file) when a long-lived reader blocks
+/// `PRAGMA wal_checkpoint(PASSIVE)`, before broadcasting permanent deletion
+/// tombstones, or during a partial shutdown checkpoint.
+fn sync_wal_file(wal_path: &Path, #[cfg(unix)] dir_synced: &AtomicBool) -> Result<()> {
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(wal_path)
+    {
+        Ok(file) => {
+            file.sync_data()
+                .with_context(|| format!("syncing WAL file {}", wal_path.display()))?;
+            #[cfg(unix)]
+            if !dir_synced.load(Ordering::Acquire) {
+                if let Some(parent) = wal_path.parent() {
+                    let dir = std::fs::File::open(parent).with_context(|| {
+                        format!("opening WAL parent directory {}", parent.display())
+                    })?;
+                    dir.sync_all().with_context(|| {
+                        format!("syncing WAL parent directory {}", parent.display())
+                    })?;
+                }
+                dir_synced.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            dir_synced.store(false, Ordering::Release);
+            Ok(())
+        }
+        Err(error) => {
+            Err(error).with_context(|| format!("opening WAL file {} for sync", wal_path.display()))
+        }
+    }
+}
+
 struct CheckpointSignal {
-    needed: bool,
+    dirty: bool,
+    immediate: bool,
+    in_progress: bool,
     stop: bool,
 }
 
+struct CheckpointInProgressGuard {
+    signal: Arc<(parking_lot::Mutex<CheckpointSignal>, parking_lot::Condvar)>,
+}
+
+impl Drop for CheckpointInProgressGuard {
+    fn drop(&mut self) {
+        let (mutex, condvar) = &*self.signal;
+        let mut state = mutex.lock();
+        state.in_progress = false;
+        condvar.notify_all();
+    }
+}
+
+/// Cloneable handle that lets auxiliary writers (such as `ForkConnection`)
+/// notify the main store's background checkpointer without holding a mutex on
+/// steady commits.
+#[derive(Clone)]
+pub(crate) struct WalCommitNotifier {
+    tracker: Arc<CommitTracker>,
+    signal: Arc<(parking_lot::Mutex<CheckpointSignal>, parking_lot::Condvar)>,
+}
+
+impl WalCommitNotifier {
+    /// Registers an auxiliary writer connection (`ForkConnection`) against this
+    /// store's tracker using a SeqCst fence paired with
+    /// `Store::checkpoint_for_shutdown`. Fails once shutdown has fenced the
+    /// store so no new auxiliary writer can open after `clean` is recorded.
+    pub(crate) fn try_register_auxiliary_writer(&self) -> Result<AuxiliaryWriterGuard> {
+        self.tracker.active_writers.fetch_add(1, Ordering::SeqCst);
+        let guard = AuxiliaryWriterGuard {
+            tracker: self.tracker.clone(),
+        };
+        if self.tracker.shutdown_fenced.load(Ordering::SeqCst) {
+            bail!("Store is shutting down");
+        }
+        Ok(guard)
+    }
+
+    /// Marks the WAL dirty once (used when startup writes committed before
+    /// `watch_commits_with` was installed, or when an inherited non-empty
+    /// `-wal` exists at open).
+    pub(crate) fn mark_dirty(&self) {
+        self.tracker.commits.fetch_add(1, Ordering::SeqCst);
+        let became_dirty = !self.tracker.dirty.swap(true, Ordering::SeqCst);
+        if became_dirty {
+            let (mutex, condvar) = &*self.signal;
+            let mut state = mutex.lock();
+            if !state.stop && !state.dirty {
+                state.dirty = true;
+                condvar.notify_one();
+            }
+        }
+    }
+
+    pub(crate) fn into_hook(self) -> impl FnMut(i32) + Send + 'static {
+        move |pages: i32| {
+            // SeqCst pairs with the checkpointer's dirty-clear + commit-check
+            // barrier so a commit can never be missed between a full
+            // checkpoint and clearing the dirty flag.
+            self.tracker.commits.fetch_add(1, Ordering::SeqCst);
+            let became_dirty = !self.tracker.dirty.swap(true, Ordering::SeqCst);
+            let hit_page_limit = pages >= crate::log::CHECKPOINT_PAGES;
+            if became_dirty || hit_page_limit {
+                let (mutex, condvar) = &*self.signal;
+                let mut state = mutex.lock();
+                if !state.stop {
+                    // Only wake the worker on a real state transition so
+                    // commits with `pages >= CHECKPOINT_PAGES` during retry
+                    // backoff do not repeatedly wake the sleeping worker.
+                    let should_notify = !state.dirty || (hit_page_limit && !state.immediate);
+                    state.dirty = true;
+                    if hit_page_limit {
+                        state.immediate = true;
+                    }
+                    if should_notify {
+                        condvar.notify_one();
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct WalCheckpointer {
+    tracker: Arc<CommitTracker>,
     signal: Arc<(parking_lot::Mutex<CheckpointSignal>, parking_lot::Condvar)>,
     #[cfg(test)]
     completed: Arc<AtomicU64>,
     #[cfg(test)]
     incomplete: Arc<AtomicU64>,
+    #[cfg(test)]
+    max_observed_backoff_ms: Arc<AtomicU64>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WalCheckpointer {
-    fn start(path: PathBuf, lock: Option<StoreLock>) -> Result<Self> {
+    fn start(path: PathBuf, lock: Option<StoreLock>, policy: WalCheckpointPolicy) -> Result<Self> {
+        let tracker = Arc::new(CommitTracker {
+            dirty: AtomicBool::new(false),
+            commits: AtomicU64::new(0),
+            #[cfg(unix)]
+            wal_dir_synced: AtomicBool::new(false),
+            active_writers: AtomicUsize::new(0),
+            shutdown_fenced: AtomicBool::new(false),
+            #[cfg(test)]
+            wal_syncs: AtomicU64::new(0),
+        });
+        let wal_path = wal_path_for(&path);
         let signal = Arc::new((
             parking_lot::Mutex::new(CheckpointSignal {
-                needed: false,
+                dirty: false,
+                immediate: false,
+                in_progress: false,
                 stop: false,
             }),
             parking_lot::Condvar::new(),
@@ -197,98 +426,223 @@ impl WalCheckpointer {
         let incomplete = Arc::new(AtomicU64::new(0));
         #[cfg(test)]
         let worker_incomplete = incomplete.clone();
+        #[cfg(test)]
+        let max_observed_backoff_ms = Arc::new(AtomicU64::new(0));
+        #[cfg(test)]
+        let worker_max_backoff_ms = max_observed_backoff_ms.clone();
+        let worker_tracker = tracker.clone();
         let worker_signal = signal.clone();
         let thread = std::thread::Builder::new()
             .name("river-pilot-wal-checkpoint".into())
             .spawn(move || {
                 let (mutex, condvar) = &*worker_signal;
+                let mut retry_backoff = policy.initial_retry_backoff;
                 loop {
                     {
                         let mut state = mutex.lock();
-                        while !state.needed && !state.stop {
+                        while !state.dirty && !state.immediate && !state.stop {
                             condvar.wait(&mut state);
                         }
                         if state.stop {
                             return;
                         }
-                        state.needed = false;
-                    }
-                    let retry = match connect(&path, OpenFlags::default(), lock.clone()) {
-                        Ok(conn) => {
-                            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
-                            let _ = conn.pragma_update(None, "wal_autocheckpoint", 0);
-                            let _ =
-                                conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT);
-                            match conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
-                                Ok((
-                                    row.get::<_, i64>(0)?,
-                                    row.get::<_, i64>(1)?,
-                                    row.get::<_, i64>(2)?,
-                                ))
-                            }) {
-                                Ok((busy, log, moved)) => {
-                                    let partial = busy != 0 || (log > 0 && moved < log);
-                                    tracing::debug!(
-                                        busy,
-                                        log,
-                                        moved,
-                                        partial,
-                                        "background WAL checkpoint"
-                                    );
-                                    #[cfg(test)]
-                                    if partial {
-                                        worker_incomplete.fetch_add(1, Ordering::Relaxed);
-                                    } else if log > 0 && moved == log {
-                                        worker_completed.fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    partial
-                                }
-                                Err(error) => {
-                                    tracing::debug!(%error, "background WAL checkpoint");
-                                    #[cfg(test)]
-                                    worker_incomplete.fetch_add(1, Ordering::Relaxed);
-                                    true
-                                }
+                        // Defer briefly during active write bursts so we do not
+                        // contend with interactive writes, but never exceed
+                        // `max_dirty_window` from the first uncheckpointed
+                        // commit (bounding OS-crash rollback to <= ~10 s).
+                        let dirty_since = Instant::now();
+                        let deadline = dirty_since + policy.max_dirty_window;
+                        while !state.immediate && !state.stop {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            let observed = worker_tracker.commits.load(Ordering::SeqCst);
+                            let wait_for = policy
+                                .quiet_delay
+                                .min(deadline.saturating_duration_since(now));
+                            if wait_for.is_zero() {
+                                break;
+                            }
+                            let _ = condvar.wait_for(&mut state, wait_for);
+                            if state.stop {
+                                return;
+                            }
+                            if state.immediate {
+                                break;
+                            }
+                            if worker_tracker.commits.load(Ordering::SeqCst) == observed {
+                                break;
                             }
                         }
-                        Err(error) => {
-                            tracing::debug!(%error, "opening background WAL checkpoint connection");
-                            true
+                        if state.stop {
+                            return;
+                        }
+                        while state.in_progress && !state.stop {
+                            condvar.wait(&mut state);
+                        }
+                        if state.stop {
+                            return;
+                        }
+                        state.immediate = false;
+                        state.in_progress = true;
+                    }
+                    let seen_commits = worker_tracker.commits.load(Ordering::SeqCst);
+                    let retry = {
+                        let _in_progress = CheckpointInProgressGuard {
+                            signal: worker_signal.clone(),
+                        };
+                        match connect(&path, OpenFlags::default(), lock.clone()) {
+                            Ok(conn) => {
+                                let _ = conn.busy_timeout(policy.busy_timeout);
+                                let _ = conn.pragma_update(None, "wal_autocheckpoint", 0);
+                                let _ = conn.pragma_update(
+                                    None,
+                                    "journal_size_limit",
+                                    JOURNAL_SIZE_LIMIT,
+                                );
+                                // On macOS APFS, SQLite's default checkpoint uses
+                                // plain `fsync()`, which does not flush the drive
+                                // write cache on sudden power loss. Enabling
+                                // `checkpoint_fullfsync = ON` makes periodic
+                                // checkpoints use `F_FULLFSYNC` so the <= 10 s
+                                // power-loss bound genuinely holds on Apple SSDs.
+                                #[cfg(target_os = "macos")]
+                                let _ = conn.pragma_update(None, "checkpoint_fullfsync", true);
+                                match conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                                    Ok((
+                                        row.get::<_, i64>(0)?,
+                                        row.get::<_, i64>(1)?,
+                                        row.get::<_, i64>(2)?,
+                                    ))
+                                }) {
+                                    Ok((busy, log, moved)) => {
+                                        let partial = busy != 0
+                                            || log < 0
+                                            || moved < 0
+                                            || (log > 0 && moved < log);
+                                        tracing::debug!(
+                                            busy,
+                                            log,
+                                            moved,
+                                            partial,
+                                            "background WAL checkpoint"
+                                        );
+                                        #[cfg(test)]
+                                        if partial {
+                                            worker_incomplete.fetch_add(1, Ordering::Relaxed);
+                                        } else if log > 0 && moved == log {
+                                            worker_completed.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                        partial
+                                    }
+                                    Err(error) => {
+                                        #[cfg(test)]
+                                        worker_incomplete.fetch_add(1, Ordering::Relaxed);
+                                        tracing::warn!(
+                                            %error,
+                                            "background WAL checkpoint failed; retrying with backoff"
+                                        );
+                                        true
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                tracing::debug!(
+                                    %error,
+                                    "opening background WAL checkpoint connection"
+                                );
+                                true
+                            }
                         }
                     };
                     if retry {
+                        // Even when a pinned reader blocks `PASSIVE` from
+                        // copying newer frames into the main DB, directly sync
+                        // `threads.sqlite-wal` so the <= 10 s durability bound
+                        // still holds for every committed frame.
+                        match sync_wal_file(
+                            &wal_path,
+                            #[cfg(unix)]
+                            &worker_tracker.wal_dir_synced,
+                        ) {
+                            Ok(()) => {
+                                #[cfg(test)]
+                                worker_tracker.wal_syncs.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    error = format!("{error:#}"),
+                                    "syncing WAL file after partial checkpoint"
+                                );
+                            }
+                        }
+                        let wait = retry_backoff;
+                        #[cfg(test)]
+                        worker_max_backoff_ms.fetch_max(
+                            u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                            Ordering::Relaxed,
+                        );
+                        retry_backoff = retry_backoff
+                            .saturating_mul(2)
+                            .min(policy.max_retry_backoff);
                         let mut state = mutex.lock();
                         if state.stop {
                             return;
                         }
-                        let _ = condvar.wait_for(&mut state, std::time::Duration::from_millis(250));
+                        // Set `dirty` and `immediate` before sleeping and loop
+                        // until `retry_until` so commits with `pages >=
+                        // CHECKPOINT_PAGES` or spurious wakeups never bypass
+                        // exponential backoff.
+                        state.dirty = true;
+                        state.immediate = true;
+                        let retry_until = Instant::now() + wait;
+                        while !state.stop {
+                            let remaining = retry_until.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            let _ = condvar.wait_for(&mut state, remaining);
+                        }
                         if state.stop {
                             return;
                         }
-                        state.needed = true;
+                    } else {
+                        retry_backoff = policy.initial_retry_backoff;
+                        let mut state = mutex.lock();
+                        if state.stop {
+                            return;
+                        }
+                        worker_tracker.dirty.store(false, Ordering::SeqCst);
+                        if worker_tracker.commits.load(Ordering::SeqCst) == seen_commits
+                            && !state.immediate
+                        {
+                            state.dirty = false;
+                        } else {
+                            worker_tracker.dirty.store(true, Ordering::SeqCst);
+                            state.dirty = true;
+                        }
                     }
                 }
             })
             .context("spawning WAL checkpointer thread")?;
         Ok(Self {
+            tracker,
             signal,
             #[cfg(test)]
             completed,
             #[cfg(test)]
             incomplete,
+            #[cfg(test)]
+            max_observed_backoff_ms,
             thread: Some(thread),
         })
     }
 
-    fn notifier(&self) -> impl FnMut(i32) + Send + 'static {
-        let signal = self.signal.clone();
-        move |_| {
-            let (mutex, condvar) = &*signal;
-            let mut state = mutex.lock();
-            if !state.stop && !state.needed {
-                state.needed = true;
-                condvar.notify_one();
-            }
+    fn notifier(&self) -> WalCommitNotifier {
+        WalCommitNotifier {
+            tracker: self.tracker.clone(),
+            signal: self.signal.clone(),
         }
     }
 }
@@ -299,12 +653,226 @@ impl Drop for WalCheckpointer {
         {
             let mut state = mutex.lock();
             state.stop = true;
-            condvar.notify_one();
+            condvar.notify_all();
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
+}
+
+/// Runs a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` with a bounded busy
+/// timeout, restoring `DEFAULT_BUSY_TIMEOUT` before returning. Returns `true`
+/// when all WAL frames were moved into the main database file.
+pub(crate) fn run_passive_checkpoint(conn: &Connection, busy_timeout: Duration) -> Result<bool> {
+    let _ = conn.busy_timeout(busy_timeout);
+    let outcome = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    });
+    let _ = conn.busy_timeout(DEFAULT_BUSY_TIMEOUT);
+    let (busy, log, moved) = outcome.context("running passive WAL checkpoint")?;
+    Ok(busy == 0 && log >= 0 && moved >= 0 && (log == 0 || moved == log))
+}
+
+/// Identifies the current OS boot using a kernel-minted per-boot identifier
+/// (Linux `/proc/sys/kernel/random/boot_id`, macOS `kern.bootsessionuuid`,
+/// Windows `NtQuerySystemInformation(SystemBootEnvironmentInformation)`
+/// `BootIdentifier` GUID) so recovery can reliably tell a same-boot process
+/// crash (`SIGKILL` / `TerminateProcess`, where the OS page cache preserves all
+/// committed WAL frames) apart from an OS kernel crash or hard power loss
+/// without clock-step fragility.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BootIdentity {
+    Uuid(String),
+}
+
+impl BootIdentity {
+    pub(crate) fn current() -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+            let trimmed = id.trim();
+            (!trimmed.is_empty()).then(|| Self::Uuid(trimmed.to_owned()))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_boot_identity()
+        }
+        #[cfg(windows)]
+        {
+            windows_boot_identity()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            None
+        }
+    }
+
+    pub(crate) fn same_boot(&self, current: &Self) -> bool {
+        self == current
+    }
+
+    fn encode(&self) -> String {
+        let Self::Uuid(id) = self;
+        format!("uuid:{id}")
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        let id = raw.strip_prefix("uuid:")?.trim();
+        (!id.is_empty()).then(|| Self::Uuid(id.to_owned()))
+    }
+}
+
+#[cfg(windows)]
+fn windows_boot_identity() -> Option<BootIdentity> {
+    // `SystemBootEnvironmentInformation` (class 90): returns a kernel-minted
+    // 128-bit `BootIdentifier` GUID refreshed on every OS boot (Windows 8+ /
+    // Server 2012+), completely independent of wall-clock / NTP adjustments.
+    const SYSTEM_BOOT_ENVIRONMENT_INFORMATION: u32 = 90;
+    #[repr(C, align(8))]
+    struct AlignedBuf([u8; 64]);
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(
+            system_information_class: u32,
+            system_information: *mut std::ffi::c_void,
+            system_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+    }
+    let mut buf = AlignedBuf([0u8; 64]);
+    let mut returned: u32 = 0;
+    // SAFETY: `buf` is an 8-byte-aligned 64-byte writable buffer larger than
+    // `SYSTEM_BOOT_ENVIRONMENT_INFORMATION` (32 bytes), and `returned` is a
+    // valid writable `u32` out-pointer.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_BOOT_ENVIRONMENT_INFORMATION,
+            buf.0.as_mut_ptr().cast(),
+            buf.0.len() as u32,
+            &mut returned,
+        )
+    };
+    if status < 0 || returned < 16 {
+        return None;
+    }
+    let guid = &buf.0[..16];
+    if guid.iter().all(|&b| b == 0) {
+        return None;
+    }
+    let d1 = u32::from_le_bytes([guid[0], guid[1], guid[2], guid[3]]);
+    let d2 = u16::from_le_bytes([guid[4], guid[5]]);
+    let d3 = u16::from_le_bytes([guid[6], guid[7]]);
+    Some(BootIdentity::Uuid(format!(
+        "{d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        guid[8], guid[9], guid[10], guid[11], guid[12], guid[13], guid[14], guid[15]
+    )))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_boot_identity() -> Option<BootIdentity> {
+    let mut buf = [0u8; 128];
+    let mut len = buf.len();
+    // SAFETY: `kern.bootsessionuuid` is a NUL-terminated static C string, and
+    // `buf` is writable for `len` bytes.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc == 0 && len > 0 {
+        let slice = &buf[..len.min(buf.len())];
+        if let Ok(text) = std::str::from_utf8(slice) {
+            let trimmed = text.trim_end_matches('\0').trim();
+            if !trimmed.is_empty() {
+                return Some(BootIdentity::Uuid(trimmed.to_owned()));
+            }
+        }
+    }
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    let mut tv_len = std::mem::size_of::<libc::timeval>();
+    // SAFETY: `kern.boottime` returns a `libc::timeval` of size `tv_len`.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.boottime".as_ptr(),
+            (&mut tv as *mut libc::timeval).cast(),
+            &mut tv_len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && tv_len == std::mem::size_of::<libc::timeval>())
+        .then(|| BootIdentity::Uuid(format!("boottime:{}:{}", tv.tv_sec, tv.tv_usec)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BootState {
+    boot: BootIdentity,
+    clean: bool,
+}
+
+impl BootState {
+    fn encode(&self) -> Vec<u8> {
+        let status = if self.clean { "clean" } else { "open" };
+        format!("v1\n{}\n{}\n", self.boot.encode(), status).into_bytes()
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let mut lines = text.lines();
+        if lines.next()? != "v1" {
+            return None;
+        }
+        let boot = BootIdentity::parse(lines.next()?)?;
+        let clean = match lines.next()? {
+            "clean" => true,
+            "open" => false,
+            _ => return None,
+        };
+        Some(Self { boot, clean })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BootStateRead {
+    /// No `store-boot-state` file exists yet (fresh store or upgrade from an
+    /// older build).
+    Missing,
+    /// Valid previously written boot state.
+    Valid(BootState),
+    /// Existing `store-boot-state` could not be read or parsed; fail safe by
+    /// treating the prior shutdown as unclean and rotating `log_self.generation`.
+    Corrupt,
+}
+
+fn read_boot_state(root: &Path) -> BootStateRead {
+    match crate::private_file::read(&root.join(BOOT_STATE_FILE), "store boot state") {
+        Ok(None) => BootStateRead::Missing,
+        Ok(Some(bytes)) => match BootState::parse(&bytes) {
+            Some(state) => BootStateRead::Valid(state),
+            None => BootStateRead::Corrupt,
+        },
+        Err(_) => BootStateRead::Corrupt,
+    }
+}
+
+fn write_boot_state(root: &Path, state: &BootState) -> Result<()> {
+    crate::private_file::write(
+        &root.join(BOOT_STATE_FILE),
+        &state.encode(),
+        "store boot state",
+    )
 }
 
 /// Opens the store's database at `path` with `flags`, holding `lock`, the
@@ -318,6 +886,8 @@ pub fn connect(
 ) -> rusqlite::Result<StoreConnection> {
     Ok(StoreConnection {
         checkpointer: None,
+        shutdown: None,
+        auxiliary_writer: None,
         conn: Connection::open_with_flags(path, flags)?,
         lock,
     })
@@ -460,13 +1030,81 @@ impl Store {
     }
 
     fn open_with(root: &Path, lock: Option<StoreLock>) -> Result<Self> {
+        Self::open_with_options(
+            root,
+            lock,
+            WalCheckpointPolicy::production(),
+            BootIdentity::current(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_checkpoint_policy(
+        root: &Path,
+        policy: WalCheckpointPolicy,
+    ) -> Result<Self> {
+        Self::open_with_options(root, None, policy, BootIdentity::current())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_boot_identity(root: &Path, boot: Option<BootIdentity>) -> Result<Self> {
+        Self::open_with_options(root, None, WalCheckpointPolicy::production(), boot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_checkpoint_policy_and_boot(
+        root: &Path,
+        policy: WalCheckpointPolicy,
+        boot: Option<BootIdentity>,
+    ) -> Result<Self> {
+        Self::open_with_options(root, None, policy, boot)
+    }
+
+    fn open_with_options(
+        root: &Path,
+        lock: Option<StoreLock>,
+        checkpoint_policy: WalCheckpointPolicy,
+        current_boot: Option<BootIdentity>,
+    ) -> Result<Self> {
         let mut watch = Stopwatch::start("store open");
         fs_err::create_dir_all(root)?;
         crate::modules::on_before_store_open(root)?;
         let fresh = !root.join("threads.sqlite").try_exists()?;
+        let wal_file = wal_path_for(&root.join("threads.sqlite"));
+        // Capture whether a crashed predecessor on the same boot left unsynced
+        // WAL frames in `threads.sqlite-wal` before opening SQLite.
+        let inherited_wal = !fresh && std::fs::metadata(&wal_file).is_ok_and(|m| m.len() > 0);
+        let prior_boot = if fresh {
+            BootStateRead::Missing
+        } else {
+            read_boot_state(root)
+        };
+        let needs_generation_rotation = match (&prior_boot, &current_boot) {
+            (BootStateRead::Corrupt, _) => {
+                warn!(
+                    "store-boot-state was corrupt or unreadable; rotating log generation fail-safe"
+                );
+                true
+            }
+            (BootStateRead::Valid(prev), None) if !prev.clean => {
+                warn!(
+                    "store-boot-state was open and current OS boot identity is unavailable; rotating log generation fail-safe"
+                );
+                true
+            }
+            (BootStateRead::Valid(prev), Some(curr))
+                if !prev.clean && !prev.boot.same_boot(curr) =>
+            {
+                warn!(
+                    "store reopened after an unclean OS reboot; forgot change log and rotated generation so peers resync cleanly"
+                );
+                true
+            }
+            _ => false,
+        };
         let mut conn = connect(root.join("threads.sqlite"), OpenFlags::default(), lock)
             .context("opening thread database")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
         if fresh {
             // Before the first table: a new store returns the pages archived
             // events leave a step at a time (`Store::reclaim_cold_pages`). An
@@ -475,21 +1113,57 @@ impl Store {
         }
         conn.pragma_update(None, "wal_autocheckpoint", 0)?;
         conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)?;
-        // Production retains SQLite's default synchronous=FULL so every
-        // committed `log(generation, seq)` entry and command receipt is synced
-        // before it can be observed by peers or trigger external effects;
-        // disposable unit-test databases use synchronous=NORMAL under WAL to
-        // avoid per-commit fsync barriers on CI runners.
-        #[cfg(test)]
+        // On macOS APFS, enable `checkpoint_fullfsync = ON` so clean-shutdown,
+        // upgrade-drain, and periodic checkpoints issue `F_FULLFSYNC` instead
+        // of plain `fsync()`, and enable `fullfsync = ON` while operating in
+        // `synchronous=FULL` (the unclean-reboot rotation transaction and any
+        // `FULL` fallback path). `fullfsync` is cleared only once `NORMAL` is
+        // armed below.
+        #[cfg(target_os = "macos")]
         {
-            let journal_mode: String =
-                conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
-            if journal_mode.eq_ignore_ascii_case("wal") {
-                conn.pragma_update(None, "synchronous", "NORMAL")?;
+            conn.pragma_update(None, "checkpoint_fullfsync", true)?;
+            conn.pragma_update(None, "fullfsync", true)?;
+        }
+        let journal_mode: String =
+            conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        let wal_active = journal_mode.eq_ignore_ascii_case("wal");
+        if !wal_active {
+            warn!(%journal_mode, "SQLite WAL mode unavailable; retaining synchronous=FULL");
+        }
+        // Always durably write and flush `store-boot-state = (current_boot,
+        // open)` before arming `synchronous=NORMAL` (even when a same-boot
+        // `open` marker is already readable, since an earlier startup could
+        // have been killed between rename and directory/NTFS flush). When
+        // `needs_generation_rotation` is true, retain `synchronous=FULL` and
+        // preserve the prior/corrupt `store-boot-state` on disk until
+        // `log::forget(&tx)` commits durably below.
+        let mut armed_boot: Option<BootIdentity> = None;
+        if wal_active && !needs_generation_rotation {
+            if let Some(boot) = current_boot.clone() {
+                match write_boot_state(
+                    root,
+                    &BootState {
+                        boot: boot.clone(),
+                        clean: false,
+                    },
+                ) {
+                    Ok(()) => {
+                        #[cfg(target_os = "macos")]
+                        conn.pragma_update(None, "fullfsync", false)?;
+                        conn.pragma_update(None, "synchronous", "NORMAL")?;
+                        armed_boot = Some(boot);
+                    }
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            "could not persist open store boot state; retaining synchronous=FULL"
+                        );
+                    }
+                }
+            } else {
+                warn!("could not determine OS boot identity; retaining synchronous=FULL");
             }
         }
-        #[cfg(not(test))]
-        conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         conn.pragma_update(None, "foreign_keys", true)?;
         {
             let tx = conn.write_transaction()?;
@@ -509,6 +1183,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS milestones(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS milestone_revisions(id TEXT REFERENCES milestones(id), revision INTEGER, body TEXT NOT NULL, PRIMARY KEY(id,revision));
             CREATE TABLE IF NOT EXISTS prs(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS pr_preview_cache(url TEXT PRIMARY KEY, kind TEXT NOT NULL, body TEXT NOT NULL, checked_at TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS pr_preview_cache_checked ON pr_preview_cache(checked_at);
             CREATE TABLE IF NOT EXISTS human_decisions(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), body TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS human_decisions_url ON human_decisions(json_extract(body,'$.url'));
             CREATE TABLE IF NOT EXISTS repo_urls(id TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -689,6 +1365,16 @@ impl Store {
             )?;
             tx.execute_batch(crate::log::MARKS_SCHEMA)?;
             crate::log::schema(&tx, &store.host).context("Creating the change log")?;
+            if needs_generation_rotation {
+                // An unclean shutdown across an OS reboot (or a corrupt boot
+                // marker) may have rolled back up to <= 10 s of uncheckpointed
+                // `synchronous=NORMAL` WAL commits; forgetting the superseded
+                // log clears `log`, rotates `log_self.generation` (preserving
+                // `sqlite_sequence`), and keeps `log_threads_latest` /
+                // `log_items_latest` consistent so peers and windows cleanly
+                // rebase.
+                crate::log::forget(&tx).context("Forgetting change log after unclean OS reboot")?;
+            }
             crate::log::seed_latest_backfill(&tx).context("Seeding online change-log backfill")?;
             tx.execute_batch(&crate::replica::unconfirmed_schema())?;
             tx.execute_batch(crate::replica::GONE_UNCONFIRMED_SCHEMA)?;
@@ -696,10 +1382,84 @@ impl Store {
             tx.execute_batch(crate::replica::REFRESH_SCHEMA)?;
             tx.commit()?;
         }
+        if wal_active && matches!(prior_boot, BootStateRead::Corrupt) {
+            // Corrupt/unreadable boot marker: run a full
+            // `PRAGMA wal_checkpoint(TRUNCATE)` under `synchronous=FULL` (and
+            // `fullfsync=ON` on macOS) before arming `NORMAL`, so any
+            // preexisting WAL frames are freshly flushed into `threads.sqlite`.
+            let (busy, log, moved): (i64, i64, i64) = store
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .context("recovering WAL via wal_checkpoint(TRUNCATE) after corrupt boot state")?;
+            if busy != 0 || log < 0 || moved < 0 || (log > 0 && moved < log) {
+                warn!(
+                    busy,
+                    log, moved, "partial WAL TRUNCATE recovery after corrupt boot state"
+                );
+            }
+        }
         watch.lap("replica refresh index");
-        let checkpointer = WalCheckpointer::start(root.join("threads.sqlite"), store.conn.lock())?;
-        crate::log::watch_commits_with(&mut store.conn, checkpointer.notifier())?;
-        store.conn.checkpointer = Some(checkpointer);
+        let tracker = if wal_active {
+            let checkpointer = WalCheckpointer::start(
+                root.join("threads.sqlite"),
+                store.conn.lock(),
+                checkpoint_policy,
+            )?;
+            let tracker = checkpointer.tracker.clone();
+            let notifier = checkpointer.notifier();
+            crate::log::watch_commits_with(&mut store.conn, notifier.clone().into_hook())?;
+            let wal_non_empty = std::fs::metadata(&wal_file).is_ok_and(|m| m.len() > 0);
+            if inherited_wal || wal_non_empty {
+                // Mark dirty when startup commits or a crashed predecessor on
+                // the same boot left non-empty WAL frames on disk, so the
+                // background checkpointer flushes them within its bounded
+                // window even if this process makes zero writes.
+                notifier.mark_dirty();
+            }
+            store.conn.checkpointer = Some(checkpointer);
+            Some(tracker)
+        } else {
+            None
+        };
+        // If `needs_generation_rotation` deferred arming `synchronous=NORMAL`
+        // until after `log::forget(&tx)` committed durably under `FULL` (with
+        // `fullfsync=ON` on macOS), write `store-boot-state = (current_boot,
+        // open)` and switch to `NORMAL` now.
+        if wal_active && armed_boot.is_none() && needs_generation_rotation {
+            if let Some(boot) = current_boot {
+                match write_boot_state(
+                    root,
+                    &BootState {
+                        boot: boot.clone(),
+                        clean: false,
+                    },
+                ) {
+                    Ok(()) => {
+                        #[cfg(target_os = "macos")]
+                        store.conn.pragma_update(None, "fullfsync", false)?;
+                        store.conn.pragma_update(None, "synchronous", "NORMAL")?;
+                        armed_boot = Some(boot);
+                    }
+                    Err(error) => {
+                        warn!(
+                            %error,
+                            "could not persist open store boot state; retaining synchronous=FULL"
+                        );
+                    }
+                }
+            } else {
+                warn!("could not determine OS boot identity; retaining synchronous=FULL");
+            }
+        }
+        if let (Some(boot), Some(tracker)) = (armed_boot, tracker) {
+            store.conn.shutdown = Some(CleanShutdownTrack {
+                root: root.to_path_buf(),
+                boot,
+                tracker,
+            });
+        }
         watch.lap("change log");
         store.conn.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS owned(id TEXT PRIMARY KEY); DELETE FROM owned;",
@@ -1137,6 +1897,216 @@ impl Store {
         self.conn.lock()
     }
 
+    /// Returns a cloneable commit notifier for auxiliary writer connections
+    /// (such as `ForkConnection`) that share this store's background
+    /// checkpointer.
+    pub(crate) fn wal_commit_notifier(&self) -> Option<WalCommitNotifier> {
+        self.conn
+            .checkpointer
+            .as_ref()
+            .map(WalCheckpointer::notifier)
+    }
+
+    /// Whether this store has been fenced for clean shutdown (`ForkConnection::of`
+    /// checks this even after `checkpointer` has been dropped).
+    pub(crate) fn is_shutdown_fenced(&self) -> bool {
+        self.conn
+            .shutdown
+            .as_ref()
+            .is_some_and(|s| s.tracker.shutdown_fenced.load(Ordering::SeqCst))
+    }
+
+    /// Whether this store is operating under `PRAGMA synchronous = NORMAL`
+    /// (true when boot-state tracking is armed; false after a `synchronous=FULL`
+    /// fallback). Propagated to auxiliary `ForkConnection` writers.
+    pub(crate) fn uses_normal_sync(&self) -> bool {
+        self.conn.shutdown.is_some()
+    }
+
+    /// Ensures the store's integrated background WAL checkpointer is running
+    /// (called by `store_lock::checkpoint_in_background` on daemon startup
+    /// instead of installing a duplicate checkpointer that overwrites the
+    /// `wal_hook`).
+    pub(crate) fn ensure_background_checkpointer(&mut self) -> Result<()> {
+        if self.conn.checkpointer.is_some() {
+            return Ok(());
+        }
+        let path = self
+            .conn
+            .path()
+            .context("Thread database has no file path")?;
+        let checkpointer = WalCheckpointer::start(
+            PathBuf::from(path),
+            self.conn.lock(),
+            WalCheckpointPolicy::production(),
+        )?;
+        crate::log::watch_commits_with(&mut self.conn, checkpointer.notifier().into_hook())?;
+        self.conn.checkpointer = Some(checkpointer);
+        Ok(())
+    }
+
+    /// Runs a non-blocking `PRAGMA wal_checkpoint(PASSIVE)` bounded by
+    /// `busy_timeout`. Waits up to `busy_timeout` for any in-flight background
+    /// checkpoint to finish first so SQLite's `WAL_CKPT_LOCK` never causes a
+    /// spurious busy return. Returns `true` when every WAL frame was moved to
+    /// the main database file. Used before upgrade drain and clean shutdown.
+    pub fn checkpoint_wal_passive(&self, busy_timeout: Duration) -> Result<bool> {
+        let _guard = if let Some(checkpointer) = &self.conn.checkpointer {
+            let (mutex, condvar) = &*checkpointer.signal;
+            let mut state = mutex.lock();
+            let deadline = Instant::now() + busy_timeout;
+            while state.in_progress {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
+                let _ = condvar.wait_for(&mut state, remaining);
+            }
+            state.in_progress = true;
+            Some(CheckpointInProgressGuard {
+                signal: checkpointer.signal.clone(),
+            })
+        } else {
+            None
+        };
+        run_passive_checkpoint(&self.conn, busy_timeout)
+    }
+
+    /// Executes `f` with `PRAGMA synchronous = FULL` (and `PRAGMA fullfsync =
+    /// ON` on macOS) so SQLite flushes `-wal` to stable storage *inside* the
+    /// transaction commit *before* updating the WAL-index (`-shm`) and before
+    /// any independent read connection (such as `sync::replica`) can observe
+    /// the write. Used for irreversible cross-host state boundaries
+    /// (`delete_thread`, `delete_warp`, and acknowledged peer outbox receives).
+    /// Restores `PRAGMA synchronous = NORMAL` (and `fullfsync = OFF` on macOS)
+    /// unconditionally before returning, including on error.
+    pub(crate) fn with_durable_commit<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        debug_assert!(
+            self.conn.is_autocommit(),
+            "with_durable_commit must wrap an outermost SQLite transaction"
+        );
+        if !self.uses_normal_sync() {
+            return f(self);
+        }
+        #[cfg(target_os = "macos")]
+        self.conn.pragma_update(None, "fullfsync", true)?;
+        if let Err(error) = self.conn.pragma_update(None, "synchronous", "FULL") {
+            #[cfg(target_os = "macos")]
+            let _ = self.conn.pragma_update(None, "fullfsync", false);
+            return Err(error.into());
+        }
+        let outcome = f(self);
+        #[cfg(target_os = "macos")]
+        if let Err(error) = self.conn.pragma_update(None, "fullfsync", false) {
+            warn!(%error, "could not clear fullfsync after durable commit; retaining fullfsync");
+        }
+        if let Err(error) = self.conn.pragma_update(None, "synchronous", "NORMAL") {
+            warn!(%error, "could not restore synchronous=NORMAL after durable commit; retaining FULL");
+        }
+        #[cfg(test)]
+        if outcome.is_ok()
+            && let Some(cp) = &self.conn.checkpointer
+        {
+            cp.tracker.wal_syncs.fetch_add(1, Ordering::Relaxed);
+        }
+        outcome
+    }
+
+    /// Fences all further writes on this store and any auxiliary writer, stops
+    /// the background checkpointer, runs a bounded passive WAL checkpoint, and
+    /// records `store-boot-state` as `clean` when every committed frame is
+    /// durably flushed to disk (either by a complete `PASSIVE` checkpoint or,
+    /// if a read snapshot pinned the WAL within the 250 ms budget, by syncing
+    /// both `threads.sqlite-wal` and `threads.sqlite` directly while fenced
+    /// with `PRAGMA query_only = ON` and zero active writers). Never delays
+    /// quit noticeably or fails shutdown.
+    pub fn checkpoint_for_shutdown(&mut self) {
+        drop(self.conn.checkpointer.take());
+        let Some(shutdown) = self.conn.shutdown.as_ref() else {
+            let _ = run_passive_checkpoint(&self.conn, SHUTDOWN_CHECKPOINT_TIMEOUT);
+            return;
+        };
+        // SeqCst fence paired with `try_register_auxiliary_writer`: rejects
+        // any new `ForkConnection` before we inspect `active_writers`.
+        shutdown
+            .tracker
+            .shutdown_fenced
+            .store(true, Ordering::SeqCst);
+        if shutdown.tracker.active_writers.load(Ordering::SeqCst) > 0 {
+            warn!("auxiliary writers still active during shutdown; leaving store boot state open");
+            let _ = run_passive_checkpoint(&self.conn, SHUTDOWN_CHECKPOINT_TIMEOUT);
+            return;
+        }
+        // Fence the primary connection itself via SQLite's `PRAGMA query_only`
+        // so no surviving detached thread (e.g. config watcher) can commit
+        // another write after `clean` is persisted.
+        if let Err(error) = self.conn.pragma_update(None, "query_only", true) {
+            warn!(%error, "could not fence primary store connection read-only; leaving boot state open");
+            let _ = run_passive_checkpoint(&self.conn, SHUTDOWN_CHECKPOINT_TIMEOUT);
+            return;
+        }
+        let commits_before = shutdown.tracker.commits.load(Ordering::SeqCst);
+        let durably_flushed = match run_passive_checkpoint(&self.conn, SHUTDOWN_CHECKPOINT_TIMEOUT)
+        {
+            Ok(true) => true,
+            Ok(false) => {
+                // A read-only connection pinned WAL during the 250 ms budget;
+                // flush both `threads.sqlite-wal` and `threads.sqlite` directly
+                // so a graceful quit does not falsely trigger a full-fleet log
+                // rotation on the next boot.
+                let db_path = shutdown.root.join("threads.sqlite");
+                let wal_path = wal_path_for(&db_path);
+                let wal_ok = sync_wal_file(
+                    &wal_path,
+                    #[cfg(unix)]
+                    &shutdown.tracker.wal_dir_synced,
+                );
+                let db_ok = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&db_path)
+                    .and_then(|file| file.sync_all());
+                match (wal_ok, db_ok) {
+                    (Ok(()), Ok(())) => true,
+                    (Err(error), _) => {
+                        warn!(%error, "shutdown fallback WAL sync failed; leaving boot state open");
+                        false
+                    }
+                    (_, Err(error)) => {
+                        warn!(%error, "shutdown fallback main DB sync failed; leaving boot state open");
+                        false
+                    }
+                }
+            }
+            Err(error) => {
+                warn!(%error, "shutdown passive WAL checkpoint failed; leaving boot state open");
+                false
+            }
+        };
+        if durably_flushed {
+            if shutdown.tracker.commits.load(Ordering::SeqCst) == commits_before
+                && shutdown.tracker.active_writers.load(Ordering::SeqCst) == 0
+            {
+                if let Err(error) = write_boot_state(
+                    &shutdown.root,
+                    &BootState {
+                        boot: shutdown.boot.clone(),
+                        clean: true,
+                    },
+                ) {
+                    warn!(%error, "recording clean shutdown store boot state");
+                }
+            } else {
+                warn!(
+                    "concurrent write observed during shutdown checkpoint; leaving boot state open"
+                );
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn background_checkpoints(&self) -> u64 {
         self.conn
@@ -1151,6 +2121,30 @@ impl Store {
             .checkpointer
             .as_ref()
             .map_or(0, |cp| cp.incomplete.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn background_max_backoff_ms(&self) -> u64 {
+        self.conn
+            .checkpointer
+            .as_ref()
+            .map_or(0, |cp| cp.max_observed_backoff_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wal_sync_count(&self) -> u64 {
+        self.conn
+            .checkpointer
+            .as_ref()
+            .map_or(0, |cp| cp.tracker.wal_syncs.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_commits(&self) -> u64 {
+        self.conn
+            .checkpointer
+            .as_ref()
+            .map_or(0, |cp| cp.tracker.commits.load(Ordering::SeqCst))
     }
 
     /// Remembers every host this store holds copies of threads from, or a
@@ -2005,7 +2999,7 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    fn latest_error(&self, id: &str) -> Result<String> {
+    pub(crate) fn latest_error(&self, id: &str) -> Result<String> {
         let text: Option<String> = self.conn.query_row(
             "SELECT json_extract(body,'$.text') FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='error' ORDER BY seq DESC LIMIT 1",
             [id],
@@ -2484,39 +3478,46 @@ impl Store {
     /// marks it deleted. Its other
     /// rows are left for `crate::purge`.
     pub fn delete_thread(&mut self, id: &str) -> Result<Thread> {
-        self.atomically("delete_thread", |store| {
-            let thread = store.thread(id)?;
-            store.writable(id)?;
-            if thread.placement != Placement::Retired {
-                bail!("Retire thread {id} before deleting it");
-            }
-            store.require_lease(&thread)?;
-            if thread.status.busy() || thread.active_turn {
-                bail!("Thread {id} is running; stop it and retire it before deleting it");
-            }
-            if thread.publication.is_some() {
-                bail!("Thread {id} is published; unpublish it before deleting it");
-            }
-            // A thread worktree cleanup left dormant runs nothing.
-            if (thread.setup.is_some() && crate::worktree_cleanup::dormant_note(&thread).is_none())
-                || crate::fork::copying(&thread)
-            {
-                bail!("Thread {id} is still being set up; wait for it to finish before deleting it");
-            }
-            let children: i64 = store.conn.query_row(
-                &format!(
-                    "SELECT count(*) FROM threads WHERE json_extract(body,'$.parent')=?1 AND id NOT IN {DELETED_IDS}"
-                ),
-                [id],
-                |row| row.get(0),
-            )?;
-            if children > 0 {
-                bail!(
-                    "Thread {id} has {children} subthread{}; delete them first",
-                    if children == 1 { "" } else { "s" }
-                );
-            }
-            store.mark_deleted(id)
+        // Commit under `PRAGMA synchronous = FULL` (+ macOS `fullfsync = ON`)
+        // so SQLite flushes `-wal` before updating `-shm` visibility; no
+        // independent replication reader (`sync::replica`) can observe and
+        // broadcast a permanent tombstone before the deletion is durable.
+        self.with_durable_commit(|store| {
+            store.atomically("delete_thread", |store| {
+                let thread = store.thread(id)?;
+                store.writable(id)?;
+                if thread.placement != Placement::Retired {
+                    bail!("Retire thread {id} before deleting it");
+                }
+                store.require_lease(&thread)?;
+                if thread.status.busy() || thread.active_turn {
+                    bail!("Thread {id} is running; stop it and retire it before deleting it");
+                }
+                if thread.publication.is_some() {
+                    bail!("Thread {id} is published; unpublish it before deleting it");
+                }
+                // A thread worktree cleanup left dormant runs nothing.
+                if (thread.setup.is_some()
+                    && crate::worktree_cleanup::dormant_note(&thread).is_none())
+                    || crate::fork::copying(&thread)
+                {
+                    bail!("Thread {id} is still being set up; wait for it to finish before deleting it");
+                }
+                let children: i64 = store.conn.query_row(
+                    &format!(
+                        "SELECT count(*) FROM threads WHERE json_extract(body,'$.parent')=?1 AND id NOT IN {DELETED_IDS}"
+                    ),
+                    [id],
+                    |row| row.get(0),
+                )?;
+                if children > 0 {
+                    bail!(
+                        "Thread {id} has {children} subthread{}; delete them first",
+                        if children == 1 { "" } else { "s" }
+                    );
+                }
+                store.mark_deleted(id)
+            })
         })
     }
 
@@ -2702,6 +3703,18 @@ impl Store {
         } else {
             std::collections::HashSet::new()
         };
+        if thread.model != old.model
+            && let Some(persistent) = &mut thread.persistent
+            && persistent.retry_after.is_some()
+        {
+            persistent.retry_after = None;
+            persistent.failures = 0;
+            persistent.quiet_ticks = 0;
+            if thread.armed_tick() {
+                thread.sleep = None;
+            }
+            self.arm_tick(&mut thread)?;
+        }
         if thread.placement != old.placement {
             if thread.placement == Placement::Retired {
                 thread.last_used_at = self.now()?;
@@ -3329,6 +4342,9 @@ impl Store {
                     "SELECT json_extract(body,'$.item.id') FROM events INDEXED BY events_kind_thread
                         WHERE json_extract(body,'$.kind')='modelItem' AND thread_id=?1 AND seq<?2
                             AND json_extract(body,'$.item.role')='user' AND json_extract(body,'$.item.id') IS NOT NULL
+                            AND NOT EXISTS(SELECT 1 FROM events f INDEXED BY events_kind_thread
+                                WHERE f.thread_id=?1 AND json_extract(f.body,'$.kind')='tickFolded'
+                                    AND f.seq<?2 AND json_extract(f.body,'$.tickId')=json_extract(events.body,'$.item.id'))
                         ORDER BY seq DESC LIMIT 1",
                     params![thread_id, before],
                     |row| row.get(0),
@@ -3516,6 +4532,7 @@ impl Store {
         }
         let mut open_task = None;
         let mut report_delivered = false;
+        let mut quiet_tick = false;
         if let Some(status) = event.get("status") {
             let mut status: Status = serde_json::from_value(status.clone())?;
             let callers = if turn_ended && status == Status::Delegating {
@@ -3550,6 +4567,17 @@ impl Store {
                 let sleeping = completion == Status::Idle
                     && !before.queue_paused
                     && before.sleep.as_ref().is_some_and(|sleep| sleep.pending);
+                if completion == Status::Idle
+                    && !sleeping
+                    && event["status"] == "idle"
+                    && before.persistent.as_ref().is_some_and(|persistent| {
+                        persistent.failures == 0
+                            && persistent.tick_secs >= crate::sleep::DEFAULT_TICK_SECS
+                    })
+                {
+                    let active = self.requests(id, RequestState::Active)?;
+                    quiet_tick = self.quiet_tick_turn(id, &active)?;
+                }
                 if sleeping {
                     self.complete(id, completion, Some("sleeping"), callers)?;
                 } else if self.holds_requests(&before, &signals) {
@@ -3595,6 +4623,12 @@ impl Store {
             if let Some(persistent) = &mut thread.persistent {
                 if turn_ended {
                     persistent.failures = 0;
+                    persistent.retry_after = None;
+                    if quiet_tick && persistent.tick_secs >= crate::sleep::DEFAULT_TICK_SECS {
+                        persistent.quiet_ticks = persistent.quiet_ticks.saturating_add(1);
+                    } else {
+                        persistent.quiet_ticks = 0;
+                    }
                 }
                 let reason = match thread.status {
                     _ if !was_busy => None,
@@ -3607,6 +4641,17 @@ impl Store {
                     _ => None,
                 };
                 if let Some(reason) = reason {
+                    persistent.quiet_ticks = 0;
+                    persistent.retry_after = if thread.status == Status::Failed {
+                        crate::sleep::quota_retry_after(
+                            &reason,
+                            persistent.tick_secs,
+                            chrono::Utc::now(),
+                        )
+                        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                    } else {
+                        None
+                    };
                     persistent.last_failure = Some(TurnFailure {
                         at: self.now()?,
                         reason,
@@ -4336,7 +5381,7 @@ pub(crate) fn writable(conn: &Connection, id: &str) -> Result<()> {
 const SETTLED: &str = "NOT EXISTS(SELECT 1 FROM items WHERE items.thread_id=t.id AND json_extract(items.body,'$.kind') IN ('reasoning','assistant') AND json_extract(items.body,'$.state')='running') AND NOT EXISTS(SELECT 1 FROM items WHERE items.thread_id=t.id AND json_extract(items.body,'$.kind')='tool' AND json_extract(items.body,'$.state') IN ('pending','running'))";
 
 /// The event kinds `Store::history` reads.
-const HISTORY_KINDS: &str = "('modelItem','durableItem','memoryItem','workspaceItem','placeholderItem','hostedItem','heldMoved','compaction','toolOutputCapture')";
+const HISTORY_KINDS: &str = "('modelItem','durableItem','memoryItem','workspaceItem','placeholderItem','hostedItem','heldMoved','tickFolded','compaction','toolOutputCapture')";
 
 fn history_kind(body: &str) -> Result<bool> {
     let kind: Value = serde_json::from_str(body)?;
@@ -4350,6 +5395,7 @@ fn history_kind(body: &str) -> Result<bool> {
                 | "placeholderItem"
                 | "hostedItem"
                 | "heldMoved"
+                | "tickFolded"
                 | "compaction"
                 | "toolOutputCapture"
         )
@@ -4396,6 +5442,11 @@ fn apply_history_event(
                 serde_json::from_value(event["items"].take()).context("decoding held items")?;
             history.move_to_end(&held);
         }
+        Some("tickFolded") => {
+            let count = event["count"].as_u64().unwrap_or(0) as usize;
+            let tick_id = event["tickId"].as_str();
+            history.fold_tail(count, tick_id);
+        }
         _ => {}
     }
     Ok(())
@@ -4405,11 +5456,23 @@ fn apply_history_event(
 /// `Store::history` names when a compaction summarized every one away and
 /// `events` no longer holds it.
 fn newest_cold_user_input(conn: &Connection, thread: &str, before: i64) -> Result<Option<String>> {
-    let newest = crate::events_archive::newest(conn, thread, 0..=before - 1, |body| {
-        body["kind"] == "modelItem"
-            && body["item"]["role"] == "user"
-            && body["item"]["id"].is_string()
-    })?;
+    let mut hot_folded: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(body,'$.tickId') FROM events INDEXED BY events_kind_thread
+                WHERE thread_id=?1 AND json_extract(body,'$.kind')='tickFolded' AND seq<?2
+                    AND json_extract(body,'$.tickId') IS NOT NULL",
+        )?;
+        for id in stmt.query_map(params![thread, before], |row| row.get::<_, String>(0))? {
+            hot_folded.insert(id?);
+        }
+    }
+    let newest = crate::events_archive::newest_unfolded_user_input(
+        conn,
+        thread,
+        0..=before - 1,
+        &hot_folded,
+    )?;
     newest
         .map(|row| -> Result<String> {
             let body: Value = serde_json::from_str(&row.body)?;
@@ -4779,6 +5842,35 @@ impl Indexed {
                 }
             }
         }
+    }
+
+    /// Folds a strictly zero-effect silent tick (`tick` user item plus any
+    /// reasoning-only / empty assistant items) off the tail of `items`.
+    fn fold_tail(&mut self, count: usize, tick_id: Option<&str>) {
+        if count == 0 || count > self.items.len() {
+            return;
+        }
+        let start = self.items.len() - count;
+        let matches_tick = match &self.items[start] {
+            river_pilot_harness::Item::Message(message)
+                if message.role == river_pilot_harness::item::Role::User =>
+            {
+                tick_id.is_none_or(|id| message.id.as_deref() == Some(id))
+            }
+            _ => false,
+        };
+        if !matches_tick
+            || !self.items[start + 1..]
+                .iter()
+                .all(river_pilot_harness::coordinator::is_silent_completion_item)
+        {
+            return;
+        }
+        self.items.truncate(start);
+        self.outputs.retain(|_, positions| {
+            positions.retain(|position| *position < start);
+            !positions.is_empty()
+        });
     }
 }
 

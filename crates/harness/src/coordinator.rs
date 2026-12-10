@@ -128,8 +128,32 @@ pub enum Input {
         text: String,
         attachments: Vec<Attachment>,
         skills: Vec<Skill>,
+        /// When true (scheduled `Notice::Tick` turns only), the turn's items
+        /// are folded from the tail of model history if it ends idle with zero
+        /// tool calls, zero user-visible assistant text, zero durable/peer
+        /// updates, zero compactions, and zero mid-turn steers.
+        fold_if_silent: bool,
     },
     PeerWake,
+}
+
+/// Whether `item` carries no tool call, no hosted tool record, and no
+/// user-visible assistant text (reasoning-only or empty assistant text
+/// without annotations). Used by silent-tick tail-folding on both live turns
+/// and store replay.
+pub fn is_silent_completion_item(item: &Item) -> bool {
+    match item {
+        Item::Reasoning(_) => true,
+        Item::Message(message) if message.role == Role::Assistant => {
+            message.content.iter().all(|part| match part {
+                Content::OutputText { text, annotations } => {
+                    text.trim().is_empty() && annotations.is_empty()
+                }
+                _ => false,
+            })
+        }
+        _ => false,
+    }
 }
 
 /// Bound on context compaction through the model, including its retries.
@@ -344,6 +368,14 @@ pub enum Event {
     /// acknowledging it.
     Held {
         items: Vec<HeldItem>,
+        receipt: oneshot::Sender<Result<()>>,
+    },
+    /// A zero-effect silent tick was folded from the tail of model history.
+    /// The consumer must durably record the fold before acknowledging it so
+    /// replay produces the same history.
+    Folded {
+        count: usize,
+        tick_id: Option<String>,
         receipt: oneshot::Sender<Result<()>>,
     },
     Effect(Effect),
@@ -720,6 +752,23 @@ struct Loop {
     /// Heartbeats sent since the last real activity; each doubles the wait.
     heartbeats: u32,
     waiting_on_tools: bool,
+    /// Pre-turn snapshot for a `fold_if_silent` tick turn so a strictly
+    /// zero-effect tick can be folded back off the tail of history.
+    silent_tick: Option<SilentTick>,
+}
+
+struct SilentTick {
+    pre_history_len: usize,
+    pre_originals_len: usize,
+    pre_sent: usize,
+    pre_input_id: Option<String>,
+    saved_last_request: bool,
+    pre_last_request: Option<LastRequest>,
+    pre_last_usage: Usage,
+    pre_calibration_estimate: u64,
+    pre_calibration_reasoning_included: Option<bool>,
+    tick_id: Option<String>,
+    disqualified: bool,
 }
 
 struct Awaiting {
@@ -997,6 +1046,7 @@ pub fn spawn(
             last_activity: Instant::now(),
             heartbeats: 0,
             waiting_on_tools: false,
+            silent_tick: None,
         };
         state.restore(history);
         let thread_id = state.settings.thread_id.clone();
@@ -1180,6 +1230,7 @@ impl Loop {
         self.last_activity = Instant::now();
         self.heartbeats = 0;
         self.released = false;
+        self.silent_tick = None;
     }
 
     /// Whether the loop may drop the thread's history now: it keeps none of
@@ -1197,6 +1248,7 @@ impl Loop {
         self.history = Vec::new();
         self.originals = Vec::new();
         self.last_request = None;
+        self.silent_tick = None;
         self.released = true;
         self.host.released();
         debug!(thread_id = %self.settings.thread_id, "released idle history");
@@ -1270,12 +1322,98 @@ impl Loop {
     async fn end_turn(&mut self, status: Status) {
         self.abort_model().await;
         self.requested_compaction = None;
+        self.silent_tick = None;
         self.phase = Phase::Idle;
         self.idle_since = Instant::now();
         self.turn.busy.store(false, Ordering::SeqCst);
         self.wake = false;
         self.awaiting = None;
         self.emit(Event::Status(status)).await;
+    }
+
+    fn disqualify_silent_tick(&mut self) {
+        if let Some(tick) = &mut self.silent_tick {
+            tick.disqualified = true;
+        }
+    }
+
+    fn silent_tick_fold_count(&self) -> Option<usize> {
+        let tick = self.silent_tick.as_ref()?;
+        if tick.disqualified
+            || !self.running.is_empty()
+            || !self.canceling.is_empty()
+            || !self.held.is_empty()
+            || self.reply_sent
+            || self.held_answer.is_some()
+            || self.retried_empty_completion
+        {
+            return None;
+        }
+        let hist_added = self.history.len().checked_sub(tick.pre_history_len)?;
+        let orig_added = self.originals.len().checked_sub(tick.pre_originals_len)?;
+        if hist_added == 0 || hist_added != orig_added {
+            return None;
+        }
+        let check_tail = |items: &[Item]| {
+            let Some((first, rest)) = items.split_first() else {
+                return false;
+            };
+            let is_tick_user = matches!(
+                first,
+                Item::Message(message)
+                    if message.role == Role::User
+                        && tick
+                            .tick_id
+                            .as_deref()
+                            .is_none_or(|id| message.id.as_deref() == Some(id))
+            );
+            is_tick_user && rest.iter().all(is_silent_completion_item)
+        };
+        if !check_tail(&self.history[tick.pre_history_len..])
+            || !check_tail(&self.originals[tick.pre_originals_len..])
+        {
+            return None;
+        }
+        Some(orig_added)
+    }
+
+    async fn fold_silent_tick_if_eligible(&mut self) -> Result<()> {
+        let Some(count) = self.silent_tick_fold_count() else {
+            return Ok(());
+        };
+        let tick = self.silent_tick.take().expect("checked above");
+        let (receipt, recorded) = oneshot::channel();
+        self.emit(Event::Folded {
+            count,
+            tick_id: tick.tick_id.clone(),
+            receipt,
+        })
+        .await;
+        recorded
+            .await
+            .context("Agent event consumer exited before recording folded silent tick")?
+            .with_context(|| {
+                format!(
+                    "Recording folded silent tick for thread {}",
+                    self.settings.thread_id
+                )
+            })?;
+        self.history.truncate(tick.pre_history_len);
+        self.originals.truncate(tick.pre_originals_len);
+        self.sent = tick.pre_sent;
+        self.input_id = tick.pre_input_id;
+        if tick.saved_last_request {
+            self.last_request = tick.pre_last_request;
+        }
+        self.last_usage = tick.pre_last_usage;
+        self.calibration_estimate = tick.pre_calibration_estimate;
+        self.calibration_reasoning_included = tick.pre_calibration_reasoning_included;
+        debug!(
+            thread_id = %self.settings.thread_id,
+            count,
+            "folded zero-effect silent tick from model history"
+        );
+        Ok(())
     }
 
     async fn run(&mut self, inputs: &mut mpsc::Receiver<Input>) -> Result<()> {
@@ -1372,6 +1510,7 @@ impl Loop {
                         None => {}
                         Some(Input::PeerWake) => {
                             self.peer_wake.store(false, Ordering::SeqCst);
+                            self.disqualify_silent_tick();
                             match (self.host.has_updates(), self.host.awaiting_user()) {
                                 (Ok(true), Ok(false)) => {
                                     self.begin_turn().await;
@@ -1381,8 +1520,8 @@ impl Loop {
                                 _ => {}
                             }
                         }
-                        Some(Input::User { id, text, attachments, skills }) => {
-                            self.user(id, text, attachments, skills).await?;
+                        Some(Input::User { id, text, attachments, skills, fold_if_silent }) => {
+                            self.user(id, text, attachments, skills, fold_if_silent).await?;
                         }
                     }
                     // `reload` left the loop busy until the input began a
@@ -1551,6 +1690,7 @@ impl Loop {
     async fn fail_session(&mut self, message: String) {
         self.abort_model().await;
         self.abort_ops();
+        self.silent_tick = None;
         self.emit(Event::Error(message)).await;
         self.phase = Phase::Idle;
         self.idle_since = Instant::now();
@@ -1564,7 +1704,19 @@ impl Loop {
         text: String,
         attachments: Vec<Attachment>,
         skills: Vec<Skill>,
+        fold_if_silent: bool,
     ) -> Result<()> {
+        let can_arm_silent_tick = fold_if_silent
+            && !self.in_turn()
+            && self.silent_tick.is_none()
+            && self.running.is_empty()
+            && self.canceling.is_empty()
+            && self.held.is_empty()
+            && attachments.is_empty()
+            && skills.is_empty();
+        if !can_arm_silent_tick {
+            self.silent_tick = None;
+        }
         self.retried_after_compaction = false;
         self.retried_empty_completion = false;
         self.stalled_truncations = 0;
@@ -1601,12 +1753,19 @@ impl Loop {
             if attachment.media_type.starts_with("image/") {
                 match fs_err::read(&attachment.path) {
                     // The path ties the image to the message's link to it, and
-                    // outlives the pixels when compaction drops them.
+                    // outlives the pixels when compaction drops them. The name
+                    // is what the message calls it, as "Image 1", when it has
+                    // no link to the picture.
                     Ok(bytes) => content.extend([
-                        Content::input_text(format!(
-                            "Attached image: {}",
-                            attachment.path.display()
-                        )),
+                        Content::input_text(if attachment.name.is_empty() {
+                            format!("Attached image: {}", attachment.path.display())
+                        } else {
+                            format!(
+                                "Attached image \"{}\": {}",
+                                attachment.name,
+                                attachment.path.display()
+                            )
+                        }),
                         Content::InputImage {
                             image_url: data_url(&attachment.media_type, &bytes),
                         },
@@ -1641,6 +1800,21 @@ impl Loop {
         }
         if self.settings.sampling_steer == SamplingSteer::Preempt {
             self.preempt().await;
+        }
+        if can_arm_silent_tick {
+            self.silent_tick = Some(SilentTick {
+                pre_history_len: self.history.len(),
+                pre_originals_len: self.originals.len(),
+                pre_sent: self.sent,
+                pre_input_id: self.input_id.clone(),
+                saved_last_request: false,
+                pre_last_request: None,
+                pre_last_usage: self.last_usage.clone(),
+                pre_calibration_estimate: self.calibration_estimate,
+                pre_calibration_reasoning_included: self.calibration_reasoning_included,
+                tick_id: id.clone(),
+                disqualified: false,
+            });
         }
         self.append(item).await?;
         self.input_id = id.clone();
@@ -1777,6 +1951,7 @@ impl Loop {
             return Ok(());
         }
         debug!(?kind, bytes = current.len(), "appending the current copy");
+        self.disqualify_silent_tick();
         self.append(kind.item(current)).await?;
         self.seen.set(kind, current.to_owned());
         Ok(())
@@ -1794,6 +1969,7 @@ impl Loop {
         if !moved && cwd == self.settings.cwd {
             return Ok(());
         }
+        self.disqualify_silent_tick();
         let executor = executor.unwrap_or_else(|| self.executor.clone());
         let discovery = executor.discover(&cwd).await?;
         let skills = if self.settings.read_only {
@@ -1871,6 +2047,9 @@ impl Loop {
         }
         match self.host.updates() {
             Ok(items) => {
+                if !items.is_empty() {
+                    self.disqualify_silent_tick();
+                }
                 if let Some(id) = items.iter().rev().find_map(|item| match item {
                     Item::Message(message) if message.role == Role::User => message.id.clone(),
                     _ => None,
@@ -1888,6 +2067,7 @@ impl Loop {
             }
         }
         if let Some(plan) = self.requested_compaction.take() {
+            self.disqualify_silent_tick();
             self.start_compaction(plan).await?;
         } else {
             self.maybe_compact().await?;
@@ -1896,17 +2076,20 @@ impl Loop {
             return Ok(());
         }
         if self.reply_sent && !self.reply_noted {
+            self.disqualify_silent_tick();
             self.append(Item::developer_breakpoint_text(REPLY_SENT_NOTE))
                 .await?;
             self.reply_noted = true;
         }
         let pending: HashSet<String> = self.running.keys().cloned().collect();
         for call_id in compaction::orphaned_placeholders(&self.history, &pending) {
+            self.disqualify_silent_tick();
             self.append(Item::function_call_output(call_id, compaction::INTERRUPTED))
                 .await?;
         }
         let repaired = compaction::repair(&mut self.history, &pending);
         if repaired > 0 {
+            self.disqualify_silent_tick();
             warn!(
                 repaired,
                 "history had unpaired tool calls before a model call; repaired"
@@ -1928,6 +2111,7 @@ impl Loop {
             .cloned()
             .collect();
         for call_id in unanswered {
+            self.disqualify_silent_tick();
             self.append(Item::function_call_output(call_id, RUNNING_PLACEHOLDER))
                 .await?;
         }
@@ -2028,11 +2212,17 @@ impl Loop {
             prefix_hash,
             ..prefix
         };
-        self.last_request = Some(LastRequest {
+        let previous = self.last_request.replace(LastRequest {
             instructions: self.instructions.clone(),
             tools: self.tool_definitions.clone(),
             history: self.history.clone(),
         });
+        if let Some(tick) = &mut self.silent_tick
+            && !tick.saved_last_request
+        {
+            tick.pre_last_request = previous;
+            tick.saved_last_request = true;
+        }
         prefix
     }
 
@@ -2105,6 +2295,7 @@ impl Loop {
     }
 
     async fn start_compaction(&mut self, plan: compaction::Plan) -> Result<()> {
+        self.disqualify_silent_tick();
         match plan.summary {
             compaction::Summary::Local(items) => {
                 debug!(
@@ -2175,6 +2366,7 @@ impl Loop {
         split: usize,
         head_tokens: u64,
     ) -> Result<()> {
+        self.disqualify_silent_tick();
         let budget = self.budget();
         let pending: HashSet<String> = self.running.keys().cloned().collect();
         let mut history = compacted;
@@ -2241,6 +2433,15 @@ impl Loop {
             .items
             .iter()
             .any(|item| matches!(item, Item::FunctionCall(_)));
+        if truncated
+            || paused
+            || !answers_current_request
+            || had_calls
+            || spoke
+            || !completion.items.iter().all(is_silent_completion_item)
+        {
+            self.disqualify_silent_tick();
+        }
         let empty_final_answer = !had_calls
             && completion.items.iter().any(|item| {
                 matches!(item, Item::Message(message) if message.phase.as_deref() == Some("final_answer"))
@@ -2604,6 +2805,7 @@ impl Loop {
                 }
             };
         if self.wake || has_updates {
+            self.disqualify_silent_tick();
             self.wake = false;
             self.call_model().await?;
             return Ok(());
@@ -2617,6 +2819,9 @@ impl Loop {
                     return Ok(());
                 }
             };
+            if awaiting_user || asked {
+                self.disqualify_silent_tick();
+            }
             if !awaiting_user && !asked {
                 let reviews = match self.host.pending_reviews() {
                     Ok(reviews) => reviews,
@@ -2627,6 +2832,7 @@ impl Loop {
                     }
                 };
                 if !reviews.is_empty() {
+                    self.disqualify_silent_tick();
                     let children = reviews
                         .iter()
                         .map(|review| review.thread.as_str())
@@ -2663,16 +2869,24 @@ impl Loop {
                 } else {
                     None
                 };
-                let quiet_ending =
-                    held_answer.is_some() || (self.retried_empty_completion && empty_final_answer);
+                let silent_tick = self.silent_tick_fold_count().is_some();
+                let quiet_ending = held_answer.is_some()
+                    || silent_tick
+                    || (self.retried_empty_completion && empty_final_answer);
                 if quiet_ending {
-                    debug!(model = %self.settings.model, held = held_answer.is_some(), "ending the turn quietly after a reminder");
+                    debug!(
+                        model = %self.settings.model,
+                        held = held_answer.is_some(),
+                        silent_tick,
+                        "ending the turn quietly"
+                    );
                 }
                 if let Some((input_id, item_id)) = held_answer {
                     self.reply_sent = true;
                     self.emit(Event::Reply { input_id, item_id }).await;
                 }
                 if !awaiting_user && !quiet_ending {
+                    self.disqualify_silent_tick();
                     if self.retried_empty_completion {
                         self.failed(format!(
                             "Model {} neither continued work nor gave a final answer after a reminder. Queued requests were not advanced. Send a message to retry.",
@@ -2691,6 +2905,7 @@ impl Loop {
                     return Ok(());
                 }
             }
+            self.fold_silent_tick_if_eligible().await?;
             self.end_turn(Status::Idle).await;
         }
         Ok(())

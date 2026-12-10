@@ -111,6 +111,12 @@ describe('Explicit PR ownership', () => {
     offline[urls[1]].error = 'Forge is offline';
     await replaceForge(JSON.stringify(offline));
     try {
+      // The forge went offline externally within pr_poller's 5 s retained cache window;
+      // a forced preview read polls the forge directly and invalidates the retained cache.
+      await assert.rejects(
+        workflow(owner, 'pr_preview', { url: urls[1], force: true }),
+        /Forge is offline/,
+      );
       await assert.rejects(workflow(owner, 'pr_status', { url: urls[1] }), /Forge is offline/);
       await $('[aria-label="Detach PR #52"]').click();
       await $('[aria-label="Detach PR #52"]').waitForExist({ reverse: true });
@@ -221,6 +227,10 @@ describe('Explicit PR ownership', () => {
       forge[url].state = 'MERGED';
       forge[url].mergedAt = new Date().toISOString();
       await replaceForge(JSON.stringify(forge));
+      // External merge within pr_poller's 5 s retained cache window: watch_pr observes
+      // the merge directly and refreshes the retained cache for pr_status.
+      const watched = await workflow(owner, 'watch_pr', { url, until: ['closed'] });
+      assert.equal(watched.pr.state, 'MERGED');
       await workflow(owner, 'pr_status', { url });
       await card(approval.id).waitForExist({ reverse: true });
       await card(other.id).waitForDisplayed();

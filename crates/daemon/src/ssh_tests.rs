@@ -1440,3 +1440,290 @@ exit 255
     }
     Ok(())
 }
+
+/// Deterministic regression test: when `wait` resolves in `tokio::select!`
+/// before `stdout` has yielded its buffered `--progress` bytes (and even while
+/// `stderr` is still open or also unread), `read_rsync_streams` must drain
+/// `stdout` (including an unterminated final progress line at EOF) and `stderr`
+/// concurrently before returning.
+#[tokio::test]
+async fn rsync_streams_drain_buffered_progress_when_wait_wins_select() -> Result<()> {
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    /// Reader that yields `Pending` once on the initial `select!` poll so an
+    /// already-resolved `wait` future always wins `select!`, then serves the
+    /// buffered bytes during the post-exit drain.
+    struct PendingOnceReader {
+        yielded_pending: bool,
+        data: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl PendingOnceReader {
+        fn new(bytes: &[u8]) -> Self {
+            Self {
+                yielded_pending: false,
+                data: std::io::Cursor::new(bytes.to_vec()),
+            }
+        }
+    }
+
+    impl tokio::io::AsyncRead for PendingOnceReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if !self.yielded_pending {
+                self.yielded_pending = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            let slice = std::io::BufRead::fill_buf(&mut self.data)?;
+            let take = slice.len().min(buf.remaining());
+            buf.put_slice(&slice[..take]);
+            std::io::BufRead::consume(&mut self.data, take);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[cfg(unix)]
+    fn exit_status(code: u32) -> std::process::ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(i32::try_from(code).expect("exit code fits i32") << 8)
+    }
+
+    #[cfg(windows)]
+    fn exit_status(code: u32) -> std::process::ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(code)
+    }
+
+    // 1. Success exit: `wait` wins immediately while stdout still holds the
+    //    rsync 3 progress bytes (`3,000,000 100%`).
+    let reached = std::sync::atomic::AtomicU64::new(0);
+    let result = read_rsync_streams(
+        "box",
+        PendingOnceReader::new(
+            b"payload.bin\n\r          1,000   0%    0.00kB/s    0:00:00  \r      3,000,000 100%    2.79GB/s    0:00:00 (xfr#1, to-chk=0/1)\n",
+        ),
+        PendingOnceReader::new(b""),
+        std::future::ready(Ok(exit_status(0))),
+        Duration::from_secs(5),
+        &|sent| {
+            reached.fetch_max(sent, std::sync::atomic::Ordering::SeqCst);
+        },
+        &|_| {},
+    )
+    .await?;
+    assert!(result.status.is_some_and(|s| s.success()));
+    assert_eq!(
+        reached.load(std::sync::atomic::Ordering::SeqCst),
+        3_000_000,
+        "post-exit stdout drain must report buffered progress on exit 0"
+    );
+
+    // 2. Retryable drop (exit 12): `wait` wins immediately while BOTH stdout
+    //    progress (`1,500,000 50%`) and stderr diagnostics remain unread.
+    let reached = std::sync::atomic::AtomicU64::new(0);
+    let result = read_rsync_streams(
+        "box",
+        PendingOnceReader::new(b"      1,500,000  50%    2.79GB/s    0:00:00\n"),
+        PendingOnceReader::new(b"rsync error: error in rsync protocol data stream (code 12)\n"),
+        std::future::ready(Ok(exit_status(12))),
+        Duration::from_secs(5),
+        &|sent| {
+            reached.fetch_max(sent, std::sync::atomic::Ordering::SeqCst);
+        },
+        &|_| {},
+    )
+    .await?;
+    assert_eq!(result.status.and_then(|s| s.code()), Some(12));
+    assert_eq!(
+        reached.load(std::sync::atomic::Ordering::SeqCst),
+        1_500_000,
+        "post-exit stdout drain must report buffered progress on drop so rsync resets stuck count"
+    );
+    assert!(
+        result
+            .tail
+            .iter()
+            .any(|line| line.contains("protocol data stream")),
+        "post-exit stderr drain must preserve diagnostics alongside stdout drain: {:?}",
+        result.tail
+    );
+
+    // 3. Unterminated final progress line (no trailing \r/\n) at EOF while
+    //    stderr is held open by a stray grandchild: concurrent join drains
+    //    stdout immediately even though stderr hits STDERR_DRAIN.
+    let (_hold_stderr_writer, stalled_stderr) = tokio::io::duplex(64);
+    let reached = std::sync::atomic::AtomicU64::new(0);
+    let result = read_rsync_streams(
+        "box",
+        PendingOnceReader::new(b"3000000 100% 2.79GB/s 0:00:00"),
+        stalled_stderr,
+        std::future::ready(Ok(exit_status(0))),
+        Duration::from_secs(5),
+        &|sent| {
+            reached.fetch_max(sent, std::sync::atomic::Ordering::SeqCst);
+        },
+        &|_| {},
+    )
+    .await?;
+    assert!(result.status.is_some_and(|s| s.success()));
+    assert_eq!(
+        reached.load(std::sync::atomic::Ordering::SeqCst),
+        3_000_000,
+        "concurrent drain must flush unterminated final progress even when stderr stays open"
+    );
+
+    Ok(())
+}
+
+/// Regression test for `rsync_once` dropping buffered stdout `--progress`
+/// lines when `child.wait()` wins `tokio::select!` on a fast-exiting rsync
+/// (both on `exit 0` and on retryable drops like `exit 12`, and when the
+/// final progress line has no trailing `\r`/`\n`). Runs in its own process
+/// because it prepends a stand-in `rsync` to `PATH`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rsync_once_drains_buffered_progress_after_fast_exit() -> Result<()> {
+    const NAME: &str = "ssh::tests::rsync_once_drains_buffered_progress_after_fast_exit";
+    let Some(root) = std::env::var_os("RIVER_PILOT_TEST_FAST_RSYNC").map(PathBuf::from) else {
+        let root = tempfile::Builder::new().tempdir_in("/tmp")?;
+        let bin = root.path().join("bin");
+        fs_err::create_dir_all(&bin)?;
+        let mkfifo = std::process::Command::new("mkfifo")
+            .arg(root.path().join("alive.fifo"))
+            .status()?;
+        anyhow::ensure!(mkfifo.success(), "mkfifo failed");
+        river_pilot_harness::fixture::executable(
+            &bin.join("rsync"),
+            format!(
+                r#"#!/bin/sh
+# Causal handshake: emit "gate" on stderr so `messages` runs while stdout is
+# still empty, then open alive.fifo for writing (unblocked once `messages` opens
+# the read end), write the progress line to stdout, and exit immediately. The
+# kernel closes alive.fifo on exit, so `messages` returns only after stdout
+# holds the unread progress line and the child has already exited.
+printf 'gate\n' >&2
+exec 9>'{root}/alive.fifo'
+if [ -f '{root}/fail' ]; then
+  printf '      1,500,000  50%%    2.79GB/s    0:00:00\n'
+  printf 'rsync error: error in rsync protocol data stream (code 12)\n' >&2
+  exit 12
+fi
+if [ -f '{root}/no_eol' ]; then
+  printf '3000000 100%% 2.79GB/s 0:00:00'
+  exit 0
+fi
+printf 'payload.bin\n\r          1,000   0%%    0.00kB/s    0:00:00  \r      3,000,000 100%%    2.79GB/s    0:00:00 (xfr#1, to-chk=0/1)\n'
+exit 0
+"#,
+                root = root.path().display()
+            ),
+        )?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([NAME, "--exact", "--nocapture"])
+            .env(
+                "PATH",
+                format!("{}:{}", bin.display(), std::env::var("PATH")?),
+            )
+            .env("RIVER_PILOT_TEST_FAST_RSYNC", root.path())
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        anyhow::ensure!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{NAME} failed in its own process:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    };
+
+    let target = target(PathBuf::from("/bin/false"), "testhost", Vec::new());
+    let src = std::ffi::OsStr::new("/tmp/unused-src");
+    let dst = std::ffi::OsStr::new("testhost:/tmp/unused-dst");
+    let fifo = root.join("alive.fifo");
+    let wait_for_exit = |line: String| {
+        if line == "gate" {
+            let mut reader = fs_err::File::open(&fifo).expect("open alive.fifo");
+            let mut sink = Vec::new();
+            std::io::Read::read_to_end(&mut reader, &mut sink).expect("read alive.fifo to EOF");
+        }
+    };
+
+    for iter in 0..25 {
+        let reached = std::sync::atomic::AtomicU64::new(0);
+        let failure = rsync_once(
+            &target,
+            src,
+            dst,
+            Duration::from_secs(5),
+            &|sent| {
+                reached.fetch_max(sent, std::sync::atomic::Ordering::SeqCst);
+            },
+            &wait_for_exit,
+        )
+        .await?;
+        assert!(failure.is_none(), "exit 0 iter {iter} unexpectedly failed");
+        assert_eq!(
+            reached.load(std::sync::atomic::Ordering::SeqCst),
+            3_000_000,
+            "exit 0 iter {iter} dropped final buffered progress"
+        );
+    }
+
+    fs_err::write(root.join("no_eol"), b"1")?;
+    for iter in 0..10 {
+        let reached = std::sync::atomic::AtomicU64::new(0);
+        let failure = rsync_once(
+            &target,
+            src,
+            dst,
+            Duration::from_secs(5),
+            &|sent| {
+                reached.fetch_max(sent, std::sync::atomic::Ordering::SeqCst);
+            },
+            &wait_for_exit,
+        )
+        .await?;
+        assert!(failure.is_none(), "no_eol iter {iter} unexpectedly failed");
+        assert_eq!(
+            reached.load(std::sync::atomic::Ordering::SeqCst),
+            3_000_000,
+            "no_eol iter {iter} dropped trailing unterminated progress line"
+        );
+    }
+    fs_err::remove_file(root.join("no_eol"))?;
+
+    fs_err::write(root.join("fail"), b"1")?;
+    for iter in 0..25 {
+        let reached = std::sync::atomic::AtomicU64::new(0);
+        let failure = rsync_once(
+            &target,
+            src,
+            dst,
+            Duration::from_secs(5),
+            &|sent| {
+                reached.fetch_max(sent, std::sync::atomic::Ordering::SeqCst);
+            },
+            &wait_for_exit,
+        )
+        .await?;
+        let failure = failure.expect("exit 12 must return retryable RsyncFailure");
+        assert!(
+            failure.reason.contains("the connection broke")
+                && failure.reason.contains("protocol data stream"),
+            "exit 12 iter {iter} lost stderr diagnostic: {}",
+            failure.reason
+        );
+        assert_eq!(
+            reached.load(std::sync::atomic::Ordering::SeqCst),
+            1_500_000,
+            "exit 12 iter {iter} dropped buffered progress before drop"
+        );
+    }
+    Ok(())
+}

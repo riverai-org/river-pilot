@@ -35,7 +35,13 @@ export function sleepDeadline(input: string, now = new Date()): string {
  */
 let wakeClock: { language: string; format: Intl.DateTimeFormat } | undefined;
 
-export function sleepLabel(sleep: NonNullable<Thread['sleep']>): string {
+export function formatWakeTime(until: string): string | undefined {
+  const date = new Date(until);
+  if (!Number.isFinite(date.getTime())) return undefined;
+  return formatLocalWakeDate(date);
+}
+
+function formatLocalWakeDate(until: Date): string {
   const language = typeof navigator === 'undefined' ? '' : navigator.language;
   if (wakeClock?.language !== language)
     wakeClock = {
@@ -48,8 +54,7 @@ export function sleepLabel(sleep: NonNullable<Thread['sleep']>): string {
         timeZone: 'UTC',
       }),
     };
-  const until = new Date(sleep.until);
-  const time = wakeClock.format.format(
+  return wakeClock.format.format(
     Date.UTC(
       until.getFullYear(),
       until.getMonth(),
@@ -58,5 +63,9 @@ export function sleepLabel(sleep: NonNullable<Thread['sleep']>): string {
       until.getMinutes(),
     ),
   );
+}
+
+export function sleepLabel(sleep: NonNullable<Thread['sleep']>): string {
+  const time = formatLocalWakeDate(new Date(sleep.until));
   return `${sleep.pending ? 'Sleep after reply' : 'Sleeping'} · ${time}`;
 }

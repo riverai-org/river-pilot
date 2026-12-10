@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { workflow } from './api';
+import { openWebUrl, safeWebUrl } from './openLink';
 import { followPrIndex, type PrIndex } from './prIndex';
 import { CopyValue, refreshDetailsNow } from './ThreadHeader';
 import { Timestamp } from './Timestamp';
@@ -194,6 +194,7 @@ export function PullRequests({
           {candidates.map((p) => (
             <button
               key={p.url}
+              type="button"
               disabled={!!loading}
               onClick={() => {
                 void attach(p.url);
@@ -209,61 +210,74 @@ export function PullRequests({
           {hideClosed ? 'No open pull requests in this view.' : 'No pull requests attached yet.'}
         </p>
       )}
-      {visible.map((p) => (
-        <section className="pr-row" key={`${p.threadId} ${p.url}`}>
-          {(all || p.via) && (
-            <div className="pr-owner">
-              {all &&
-                (index?.threads.find((thread) => thread.id === p.threadId)?.title ??
-                  'Unknown thread')}
-              {all && p.via && ' · '}
-              {pullRequestVia(p, all ? (index?.threads ?? threads) : threads)}
+      {visible.map((p) => {
+        const prUrl = safeWebUrl(p.url);
+        return (
+          <section className="pr-row" key={`${p.threadId} ${p.url}`}>
+            {(all || p.via) && (
+              <div className="pr-owner">
+                {all &&
+                  (index?.threads.find((thread) => thread.id === p.threadId)?.title ??
+                    'Unknown thread')}
+                {all && p.via && ' · '}
+                {pullRequestVia(p, all ? (index?.threads ?? threads) : threads)}
+              </div>
+            )}
+            {prUrl ? (
+              <a
+                className="pr-title"
+                href={prUrl}
+                rel="noopener noreferrer"
+                title={prUrl}
+                onClick={(event) => {
+                  event.preventDefault();
+                  void openWebUrl(prUrl).catch(fail);
+                }}
+              >
+                #{p.number} {p.title} ↗
+              </a>
+            ) : (
+              <span className="pr-title">
+                #{p.number} {p.title}
+              </span>
+            )}
+            <div>
+              {p.isDraft ? 'Draft · ' : ''}
+              {p.state.toLowerCase()} · Checks {p.checks} · {p.reviewDecision || 'No review'} ·{' '}
+              {p.mergeQueue?.state === 'queued' ? 'queued to merge' : p.mergeable}
+              {p.state === 'OPEN' && p.mergeQueue?.state !== 'queued' && p.autoMerge
+                ? ' · auto-merge armed'
+                : ''}
             </div>
-          )}
-          <button
-            className="pr-title"
-            onClick={() => {
-              void openUrl(p.url).catch(fail);
-            }}
-          >
-            #{p.number} {p.title} ↗
-          </button>
-          <div>
-            {p.isDraft ? 'Draft · ' : ''}
-            {p.state.toLowerCase()} · Checks {p.checks} · {p.reviewDecision || 'No review'} ·{' '}
-            {p.mergeQueue?.state === 'queued' ? 'queued to merge' : p.mergeable}
-            {p.state === 'OPEN' && p.mergeQueue?.state !== 'queued' && p.autoMerge
-              ? ' · auto-merge armed'
-              : ''}
-          </div>
-          <div className="row">
-            <CopyValue label="PR URL" value={p.url} fail={fail}>
-              Copy URL
-            </CopyValue>
-            <button
-              type="button"
-              disabled={!!loading}
-              aria-label={`Detach PR #${p.number}`}
-              title="Remove this attachment from River Pilot. The GitHub PR is unchanged."
-              onClick={() => {
-                void act('detach_pr', { url: p.url }, p.threadId);
-              }}
-            >
-              {loading?.operation === 'detach_pr' && loading.url === p.url
-                ? 'Detaching…'
-                : 'Detach'}
-            </button>
-          </div>
-          <p>
-            <CopyValue label="PR branch" value={p.headRefName} fail={fail} /> → {p.baseRefName}
-          </p>
-          <small>
-            Checked <Timestamp at={p.lastCheckedAt} />
-            {now - Date.parse(p.lastCheckedAt) > 120_000 ? ' · Stale' : ''}
-          </small>
-          {p.error && <p role="alert">Refresh failed; showing last observation. {p.error}</p>}
-        </section>
-      ))}
+            <div className="row">
+              <CopyValue label="PR URL" value={p.url} fail={fail}>
+                Copy URL
+              </CopyValue>
+              <button
+                type="button"
+                disabled={!!loading}
+                aria-label={`Detach PR #${p.number}`}
+                title="Remove this attachment from River Pilot. The GitHub PR is unchanged."
+                onClick={() => {
+                  void act('detach_pr', { url: p.url }, p.threadId);
+                }}
+              >
+                {loading?.operation === 'detach_pr' && loading.url === p.url
+                  ? 'Detaching…'
+                  : 'Detach'}
+              </button>
+            </div>
+            <p>
+              <CopyValue label="PR branch" value={p.headRefName} fail={fail} /> → {p.baseRefName}
+            </p>
+            <small>
+              Checked <Timestamp at={p.lastCheckedAt} />
+              {now - Date.parse(p.lastCheckedAt) > 120_000 ? ' · Stale' : ''}
+            </small>
+            {p.error && <p role="alert">Refresh failed; showing last observation. {p.error}</p>}
+          </section>
+        );
+      })}
     </div>
   );
 }

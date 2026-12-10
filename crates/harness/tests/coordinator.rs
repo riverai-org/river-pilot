@@ -389,6 +389,12 @@ fn spawn_on(
                     river_pilot_harness::HeldItem::move_to_end(&items, &mut persisted.lock());
                     let _ = receipt.send(Ok(()));
                 }
+                Event::Folded { count, receipt, .. } => {
+                    let mut items = persisted.lock();
+                    let keep = items.len().saturating_sub(count);
+                    items.truncate(keep);
+                    let _ = receipt.send(Ok(()));
+                }
                 event => {
                     if events.send(event).await.is_err() {
                         break;
@@ -495,6 +501,7 @@ async fn file_instructions_keep_the_prefix_until_edited_and_fail_the_turn_when_m
                 text: "Work".into(),
                 attachments: vec![],
                 skills: vec![],
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -616,6 +623,7 @@ async fn thread_instructions_refresh_after_tools_and_between_turns() {
                 text: "Check instructions".into(),
                 attachments: vec![],
                 skills: vec![],
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -968,6 +976,7 @@ async fn steer_during_sampling(streamed: Vec<StreamEvent>) -> (Vec<Item>, Vec<Re
             text: "steer".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -1108,6 +1117,7 @@ async fn a_large_steer_during_sampling_counts_toward_compaction() {
             text: "x".repeat(80_000),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -1331,6 +1341,7 @@ async fn workspace_switch_refreshes_tools_instructions_and_skills_in_the_same_tu
             text: "Switch workspace".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -1803,6 +1814,7 @@ async fn text_turn_persists_items_and_goes_idle() {
             text: "hi".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -1880,6 +1892,7 @@ async fn empty_completions_after_tools_require_a_reply_before_idle() {
                 text: "Complete this request".into(),
                 attachments: vec![],
                 skills: vec![],
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -1991,6 +2004,7 @@ async fn repeated_empty_completions_fail_without_idle_and_a_new_request_can_retr
                 text: "Complete this request".into(),
                 attachments: vec![],
                 skills: vec![],
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -2730,6 +2744,7 @@ async fn pending_reviews_let_a_parent_end_its_turn_on_a_decision_it_asked() {
             text: "Review the child".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -2761,6 +2776,7 @@ async fn a_thread_that_asked_ends_its_turn_on_an_empty_completion() {
             text: "Ask before shipping".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -2795,6 +2811,7 @@ async fn pending_reviews_remind_the_parent_and_allow_incremental_acceptance() {
             text: "Finish delegated work".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -2838,6 +2855,7 @@ async fn pending_reviews_fail_after_one_ignored_reminder_and_reset_on_new_work()
                 text: "Resolve the child".into(),
                 attachments: vec![],
                 skills: vec![],
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -2892,6 +2910,7 @@ async fn a_new_delivery_from_a_reminded_child_is_a_new_review_not_an_ignored_one
             text: "Review the standing child".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -2937,6 +2956,7 @@ async fn pending_reviews_allow_a_user_decision_and_do_not_nudge_without_ready_re
                 text: "Do the work".into(),
                 attachments: vec![],
                 skills: vec![],
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -2991,6 +3011,7 @@ async fn an_empty_completion_can_yield_to_a_pending_user_decision() {
             text: "Ask before proceeding".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -3184,6 +3205,7 @@ async fn fast_tool_result_lands_in_the_same_turn_without_placeholder() {
             text: "run".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -3239,6 +3261,7 @@ async fn a_steer_while_dispatched_calls_run_calls_the_model_without_waiting_out_
             text: "change course".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -3357,6 +3380,7 @@ async fn slow_tool_gets_a_placeholder_then_wakes_a_later_turn() {
                 text: "run".into(),
                 attachments: vec![],
                 skills: vec![],
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -3893,7 +3917,12 @@ async fn an_oversized_timeout_neither_ends_the_session_nor_silences_the_heartbea
         vec![call(
             "huge",
             "bash",
-            json!({"command": "true", "timeout_secs": u64::MAX}),
+            json!({
+                // On Windows `windows_shell()` runs PowerShell (`pwsh`), where POSIX `true`
+                // triggers PSModulePath discovery + MSYS2 `true.exe`; `exit 0` is built in.
+                "command": if cfg!(windows) { "exit 0" } else { "true" },
+                "timeout_secs": u64::MAX
+            }),
         )],
         vec![],
     ]);
@@ -3982,6 +4011,7 @@ async fn results_during_a_model_call_are_delivered_before_idle() {
                 text: "validate".into(),
                 attachments: vec![],
                 skills: vec![],
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -4438,6 +4468,7 @@ async fn reply_event_keeps_originating_input_when_next_input_is_queued() {
             text: "First request".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -4455,6 +4486,7 @@ async fn reply_event_keeps_originating_input_when_next_input_is_queued() {
                                 text: "Second request".into(),
                                 attachments: vec![],
                                 skills: vec![],
+                                fold_if_silent: false,
                             })
                             .unwrap();
                     }
@@ -4731,6 +4763,7 @@ async fn reply_lifecycle_inflight_answer_does_not_satisfy_a_steer() {
             text: "Changed request".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -4853,6 +4886,7 @@ async fn notification_scope_survives_model_and_tool_steers() {
                 text: "Original request".into(),
                 attachments: vec![],
                 skills: vec![],
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -4873,6 +4907,7 @@ async fn notification_scope_survives_model_and_tool_steers() {
                 text: "Changed request".into(),
                 attachments: vec![],
                 skills: vec![],
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -4938,6 +4973,7 @@ async fn notification_allows_silent_completion_but_not_for_the_next_input() {
             text: "First request".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -4962,6 +4998,7 @@ async fn notification_allows_silent_completion_but_not_for_the_next_input() {
             text: "Second request".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -5003,6 +5040,7 @@ async fn stop_cancels_running_tools() {
             text: "run".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -5054,6 +5092,7 @@ async fn failed_turn_finishes_running_tools_before_accepting_another_message() {
             text: "run".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -5084,6 +5123,7 @@ async fn failed_turn_finishes_running_tools_before_accepting_another_message() {
             text: "try again".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -5125,6 +5165,7 @@ async fn ask_policy_routes_shell_through_approval() {
             text: "run".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -5208,6 +5249,7 @@ async fn file_tools_use_the_threads_own_tmpdir_without_asking_and_ask_outside_it
                     text: "scratch".into(),
                     attachments: vec![],
                     skills: vec![],
+                    fold_if_silent: false,
                 })
                 .await
                 .unwrap();
@@ -5274,6 +5316,7 @@ async fn a_tmpdir_path_without_a_thread_tmpdir_fails_instead_of_naming_a_folder(
             text: "scratch".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -5318,6 +5361,7 @@ async fn unavailable_tool_and_host_tool_are_handled() {
             text: "plan".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -5365,6 +5409,7 @@ async fn a_rejected_call_still_gets_a_follow_up_turn() {
             text: "edit".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -5389,6 +5434,7 @@ async fn say(handle: &river_pilot_harness::Handle, text: &str) {
             text: text.into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -5769,6 +5815,7 @@ async fn compaction_keeps_inputs_responsive(requested: bool) {
             text: "additional request".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -6136,6 +6183,7 @@ async fn attached_images_reach_the_model_after_their_paths() {
                 attachment(&notes, "text/plain"),
             ],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -6154,7 +6202,10 @@ async fn attached_images_reach_the_model_after_their_paths() {
         content,
         vec![
             Content::input_text(text),
-            Content::input_text(format!("Attached image: {}", image.display())),
+            Content::input_text(format!(
+                "Attached image \"screen.png\": {}",
+                image.display()
+            )),
             Content::InputImage {
                 image_url: "data:image/png;base64,cG5n".into()
             },
@@ -6532,7 +6583,13 @@ async fn compaction_clears_old_tool_output_before_asking_the_model() {
         vec![call(
             "c1",
             "bash",
-            json!({"command": "printf 'x%.0s' $(seq 3000)"}),
+            json!({
+                "command": if cfg!(windows) {
+                    "[Console]::Write('x' * 3000)"
+                } else {
+                    "printf 'x%.0s' $(seq 3000)"
+                }
+            }),
         )],
         vec![assistant("one")],
         vec![assistant("two")],
@@ -6933,26 +6990,33 @@ fn assistant_said(event: &Event, text: &str) -> bool {
 #[tokio::test]
 async fn a_steer_while_a_tool_runs_reaches_the_model_at_once_without_dropping_the_tool() {
     let dir = tempfile::tempdir().unwrap();
+    // Gate the long-running tool with a semaphore rather than a shell `sleep 2`:
+    // on a loaded host (especially Windows `pwsh`) a real shell sleep can either
+    // outlast `drain_until` or finish before the steer arrives.
+    let gated = Arc::new(GatedHost {
+        release: Semaphore::new(0),
+        fail: false,
+        own_timeout: None,
+    });
     let client = Scripted::new(vec![
-        vec![call(
-            "c1",
-            "bash",
-            json!({"command": "sleep 2; echo slept"}),
-        )],
+        vec![call("c1", "validate", json!({}))],
         vec![assistant("ack")],
         vec![assistant("steered")],
+        vec![assistant("done")],
     ]);
     let (tx, mut events) = mpsc::channel(256);
     let handle = spawn(
         settings(dir.path()),
         History::default(),
         client.clone(),
-        host(),
+        gated.clone(),
         tx,
     );
     say(&handle, "first").await;
     drain_until(&mut events, |e| assistant_said(e, "ack")).await;
     say(&handle, "change course").await;
+    let during = drain_until(&mut events, |e| assistant_said(e, "steered")).await;
+    gated.release.add_permits(1);
     let rest = drain_until(&mut events, idle).await;
     let requests = client.requests.lock();
     assert!(requests.len() >= 4, "{}", requests.len());
@@ -6962,16 +7026,16 @@ async fn a_steer_while_a_tool_runs_reaches_the_model_at_once_without_dropping_th
         third.contains(river_pilot_harness::context::RUNNING_PLACEHOLDER),
         "steer was delivered while the tool still ran: {third}"
     );
-    assert!(rest.iter().any(|e| assistant_said(e, "steered")));
+    assert!(during.iter().any(|e| assistant_said(e, "steered")));
     let results = outputs(&rest);
     assert!(
         results
             .iter()
-            .any(|(id, out)| id == "c1" && out.contains("slept")),
+            .any(|(id, out)| id == "c1" && out.contains("passed")),
         "{results:?}"
     );
     let last = serde_json::to_string(&requests.last().unwrap().input).unwrap();
-    assert!(last.contains("slept"), "{last}");
+    assert!(last.contains("passed"), "{last}");
 }
 
 #[tokio::test]
@@ -7010,6 +7074,7 @@ async fn a_steer_during_a_stream_is_delivered_once_with_the_tool_results() {
             text: "steer".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -7297,6 +7362,7 @@ async fn history_persistence_failure_blocks_acceptance_execution_and_completion(
                 text: "Do work".into(),
                 attachments: vec![],
                 skills: vec![],
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -7381,6 +7447,7 @@ async fn lost_persistence_receipt_fails_closed() {
             text: "Work".into(),
             attachments: vec![],
             skills: vec![],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -7458,6 +7525,7 @@ async fn tool_and_approval_panics_become_terminal_results() {
                 text: "Run the tool".into(),
                 attachments: vec![],
                 skills: vec![],
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -8482,6 +8550,7 @@ async fn messages_and_peer_wakes_that_meet_a_release_are_all_answered() {
                     text: message.clone(),
                     attachments: vec![],
                     skills: vec![],
+                    fold_if_silent: false,
                 })
                 .await
                 .unwrap();
@@ -8529,6 +8598,7 @@ fn message(id: &str, text: &str) -> Input {
         text: text.into(),
         attachments: vec![],
         skills: vec![],
+        fold_if_silent: false,
     }
 }
 
@@ -8684,6 +8754,12 @@ fn spawn_stored_holding(
                 }
                 Event::Held { items, receipt } => {
                     river_pilot_harness::HeldItem::move_to_end(&items, &mut persisted.lock());
+                    let _ = receipt.send(Ok(()));
+                }
+                Event::Folded { count, receipt, .. } => {
+                    let mut items = persisted.lock();
+                    let keep = items.len().saturating_sub(count);
+                    items.truncate(keep);
                     let _ = receipt.send(Ok(()));
                 }
                 event => {
@@ -9331,6 +9407,7 @@ async fn repo_local_skill_use_is_wrapped_with_untrusted_framing() {
                     description: "Ship".into(),
                 },
             ],
+            fold_if_silent: false,
         })
         .await
         .unwrap();
@@ -9354,4 +9431,591 @@ async fn repo_local_skill_use_is_wrapped_with_untrusted_framing() {
     );
     slash_handle.kill();
     handle.kill();
+}
+
+struct FailingScratchpadHost {
+    scratchpad: Mutex<String>,
+    fail_next: Mutex<bool>,
+}
+
+impl Host for FailingScratchpadHost {
+    fn specs(&self) -> Vec<Spec> {
+        vec![Spec {
+            name: "scratchpad".into(),
+            description: "Replace the scratchpad".into(),
+            parameters: json!({"type":"object","properties":{"text":{"type":"string"},"revision":{"type":"integer"}}}),
+            class: river_pilot_harness::Class::Record,
+        }]
+    }
+
+    fn scratchpad(&self) -> Result<Option<String>> {
+        Ok(Some(self.scratchpad.lock().clone()))
+    }
+
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Value,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Value>> {
+        let name = name.to_owned();
+        Box::pin(async move {
+            anyhow::ensure!(name == "scratchpad", "unexpected tool {name}");
+            let mut fail = self.fail_next.lock();
+            if *fail {
+                *fail = false;
+                anyhow::bail!("Scratchpad changed: stale revision");
+            }
+            let text = arguments["text"].as_str().unwrap_or_default().to_owned();
+            *self.scratchpad.lock() = text.clone();
+            Ok(json!({"revision": 1, "bytes": text.len()}))
+        })
+    }
+
+    fn approve<'a>(&'a self, _: Approval) -> BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+
+    fn policy(&self) -> Policy {
+        Policy::default()
+    }
+}
+
+#[tokio::test]
+async fn scratchpad_self_write_appends_durable_copy_and_survives_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(FailingScratchpadHost {
+        scratchpad: Mutex::new("- initial loop".into()),
+        fail_next: Mutex::new(true),
+    });
+    let persisted = Arc::new(Mutex::new(Vec::new()));
+
+    // Session 1:
+    // Req 0: initial scratchpad injected; model tries scratchpad write -> FAILS (stale revision).
+    // Req 1: error returned; Durable::Scratchpad is still the initial loop. Model retries -> SUCCEEDS.
+    // Req 2: after successful self-write, Durable::Scratchpad IS appended as the authoritative recency copy.
+    let client1 = Scripted::new(vec![
+        vec![call(
+            "sp_fail",
+            "scratchpad",
+            json!({"text": "- failed stale write", "revision": 0}),
+        )],
+        vec![call(
+            "sp_ok",
+            "scratchpad",
+            json!({"text": "- saved by model self-write", "revision": 1}),
+        )],
+        vec![assistant("Scratchpad updated.")],
+    ]);
+    let (tx1, mut rx1) = mpsc::channel(256);
+    let handle1 = spawn_persisting(
+        settings(dir.path()),
+        History::default(),
+        client1.clone(),
+        host.clone(),
+        tx1,
+        persisted.clone(),
+    );
+    say(&handle1, "Update scratchpad").await;
+    drain_until(&mut rx1, idle).await;
+    handle1.kill();
+
+    {
+        let reqs = client1.requests.lock();
+        assert_eq!(reqs.len(), 3);
+        let scratchpad_copies = |req: &Request| -> Vec<String> {
+            req.input
+                .iter()
+                .filter_map(|item| Durable::Scratchpad.body(item).map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(scratchpad_copies(&reqs[0]), vec!["- initial loop"]);
+        assert_eq!(
+            scratchpad_copies(&reqs[1]),
+            vec!["- initial loop"],
+            "failed scratchpad call leaves Durable::Scratchpad untouched"
+        );
+        assert_eq!(
+            scratchpad_copies(&reqs[2]),
+            vec!["- initial loop", "- saved by model self-write"],
+            "successful scratchpad self-write appends authoritative Durable::Scratchpad copy"
+        );
+    }
+
+    // Session 2 (restart from persisted history):
+    // Req 0: persisted Durable::Scratchpad matches host -> no extra copy on restart.
+    // Then external user edits scratchpad to "- user edited in tab" ->
+    // Req 1: Durable::Scratchpad("- user edited in tab") IS appended cleanly.
+    // Then model self-writes "- pre-compaction truth" + calls `compact` ->
+    // Req 2 appends Durable::Scratchpad("- pre-compaction truth"),
+    // compaction summary call receives "- pre-compaction truth" in <scratchpad>...</scratchpad>,
+    // AND post-compaction request re-injects Durable::Scratchpad("- pre-compaction truth").
+    let mut cfg2 = settings(dir.path());
+    cfg2.window = 40_000;
+    cfg2.compaction_threshold = 0.9;
+    cfg2.compaction_keep_tokens = 1;
+    cfg2.compaction_keep_messages = 1;
+    let client2 = Scripted::new(vec![
+        // Turn after restart
+        vec![assistant("Resumed with latest scratchpad.")],
+        // Turn after user edit in Scratchpad tab -> model writes new scratchpad
+        vec![call(
+            "sp_pre_compact",
+            "scratchpad",
+            json!({"text": "- pre-compaction truth", "revision": 2}),
+        )],
+        // Model calls compact tool (compaction summary goes to `client2.summary_requests`)
+        vec![call("do_compact", "compact", json!({}))],
+        // Post-compaction continuation
+        vec![assistant("Post-compaction turn sees latest scratchpad.")],
+    ]);
+    let (tx2, mut rx2) = mpsc::channel(256);
+    let history = History::from(persisted.lock().clone());
+    let handle2 = spawn_persisting(
+        cfg2,
+        history,
+        client2.clone(),
+        host.clone(),
+        tx2,
+        persisted.clone(),
+    );
+    say(
+        &handle2,
+        &format!("Status check after restart: {}", "history ".repeat(1000)),
+    )
+    .await;
+    drain_until(&mut rx2, idle).await;
+
+    // Simulate external edit in Scratchpad UI tab.
+    *host.scratchpad.lock() = "- user edited in tab".into();
+    say(&handle2, "Continue and compact now.").await;
+    drain_until(&mut rx2, idle).await;
+    handle2.kill();
+
+    let reqs = client2.requests.lock();
+    let summaries = client2.summary_requests.lock();
+    assert_eq!(
+        reqs.len(),
+        4,
+        "restart, user-edit, compact-call, post-compact"
+    );
+    assert_eq!(summaries.len(), 1, "Summary::Model compaction ran");
+    let scratchpad_copies = |req: &Request| -> Vec<String> {
+        req.input
+            .iter()
+            .filter_map(|item| Durable::Scratchpad.body(item).map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(
+        scratchpad_copies(&reqs[0]),
+        vec!["- initial loop", "- saved by model self-write"],
+        "restart sees the persisted Durable::Scratchpad copy without re-appending"
+    );
+    assert_eq!(
+        scratchpad_copies(&reqs[1]),
+        vec![
+            "- initial loop",
+            "- saved by model self-write",
+            "- user edited in tab"
+        ],
+        "external user edit in the Scratchpad tab MUST append Durable::Scratchpad"
+    );
+    assert_eq!(
+        scratchpad_copies(&reqs[2]),
+        vec![
+            "- initial loop",
+            "- saved by model self-write",
+            "- user edited in tab",
+            "- pre-compaction truth"
+        ],
+        "self-write sp_pre_compact appends Durable::Scratchpad before the next model call"
+    );
+    // Verify Summary::Model received the self-written scratchpad in its prompt.
+    let summary_prompt_text = match summaries[0].input.last() {
+        Some(Item::Message(message)) => match message.content.as_slice() {
+            [Content::InputText { text, .. }] => text.as_str(),
+            other => panic!("unexpected summary prompt content: {other:?}"),
+        },
+        other => panic!("unexpected summary prompt item: {other:?}"),
+    };
+    assert!(
+        summary_prompt_text.contains("<scratchpad>\n- pre-compaction truth\n</scratchpad>"),
+        "compaction summarizer must receive latest self-written scratchpad: {summary_prompt_text}"
+    );
+    // Req 3 is the post-compaction request: verify Durable::Scratchpad("- pre-compaction truth") was re-appended!
+    assert_eq!(
+        scratchpad_copies(&reqs[3]),
+        vec!["- pre-compaction truth"],
+        "post-compaction request MUST re-inject latest self-written scratchpad"
+    );
+}
+
+#[tokio::test]
+async fn silent_tick_with_zero_effect_folds_tail_and_preserves_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(TestHost {
+        approve: true,
+        approvals: Mutex::default(),
+        calls: Mutex::default(),
+        policy: Policy::default(),
+    });
+    let persisted = Arc::new(Mutex::new(Vec::new()));
+    let client = Scripted::new(vec![
+        // Turn 1: real user turn
+        vec![assistant("Watching.")],
+        // Silent tick 1: completely empty completion
+        vec![],
+        // Silent tick 2: reasoning + empty whitespace assistant text
+        vec![thinking("checking open loops"), assistant("   ")],
+        // Turn 2: real follow-up user turn
+        vec![assistant("Follow-up done.")],
+    ]);
+    let (tx, mut rx) = mpsc::channel(256);
+    let handle = spawn_persisting(
+        settings(dir.path()),
+        History::default(),
+        client.clone(),
+        host.clone(),
+        tx,
+        persisted.clone(),
+    );
+
+    say(&handle, "Watch the queue.").await;
+    let ev1 = drain_until(&mut rx, idle).await;
+    assert!(matches!(ev1.last(), Some(Event::Status(Status::Idle))));
+    let after_turn1 = persisted.lock().clone();
+
+    // Silent tick 1 (empty completion).
+    handle
+        .send(Input::User {
+            id: Some("tick-1".into()),
+            text: "Tick: no event woke you for 60 minutes.".into(),
+            attachments: vec![],
+            skills: vec![],
+            fold_if_silent: true,
+        })
+        .await
+        .unwrap();
+    let ev_tick1 = drain_until(&mut rx, idle).await;
+    assert!(
+        matches!(ev_tick1.last(), Some(Event::Status(Status::Idle))),
+        "silent tick ends cleanly idle without empty-completion retry: {ev_tick1:?}"
+    );
+    assert_eq!(
+        *persisted.lock(),
+        after_turn1,
+        "persisted history after silent tick 1 equals pre-tick history"
+    );
+
+    // Silent tick 2 (reasoning-only + whitespace assistant message).
+    handle
+        .send(Input::User {
+            id: Some("tick-2".into()),
+            text: "Tick: no event woke you for 60 minutes.".into(),
+            attachments: vec![],
+            skills: vec![],
+            fold_if_silent: true,
+        })
+        .await
+        .unwrap();
+    let ev_tick2 = drain_until(&mut rx, idle).await;
+    assert!(matches!(ev_tick2.last(), Some(Event::Status(Status::Idle))));
+    assert_eq!(
+        *persisted.lock(),
+        after_turn1,
+        "persisted history after silent tick 2 equals pre-tick history"
+    );
+
+    // Turn 2: normal follow-up.
+    say(&handle, "Any updates?").await;
+    let ev2 = drain_until(&mut rx, idle).await;
+    assert!(matches!(ev2.last(), Some(Event::Status(Status::Idle))));
+    handle.kill();
+
+    let reqs = client.requests.lock();
+    assert_eq!(reqs.len(), 4);
+    // Req 0 = [U1, Workspace]; Req 1 (tick 1) extends Req 0 + A1; Req 2 (tick 2) has IDENTICAL prefix to Req 1!
+    assert_eq!(reqs[1].input[..reqs[0].input.len()], reqs[0].input[..]);
+    assert_eq!(
+        reqs[2].input.len(),
+        reqs[1].input.len(),
+        "second quiet tick has zero history growth"
+    );
+    assert_eq!(
+        reqs[2].input[..reqs[1].input.len() - 1],
+        reqs[1].input[..reqs[1].input.len() - 1],
+        "prefix before tick 2 is byte-identical to prefix before tick 1"
+    );
+    // Req 3 (Turn 2) has ZERO silent ticks in its input and repeats the exact Turn 1 items!
+    let req3_json = input_text(&reqs[3]);
+    assert!(
+        !req3_json.contains("Tick: no event woke you")
+            && !req3_json.contains("checking open loops"),
+        "folded silent ticks must not appear in subsequent turn requests: {req3_json}"
+    );
+    assert_eq!(
+        reqs[3].input[..reqs[1].input.len() - 1],
+        reqs[1].input[..reqs[1].input.len() - 1],
+        "Turn 2 keeps the exact pre-tick prefix"
+    );
+    // Check Prefix hash continuity: Turn 2's prefix_hash matches Turn 1's request_hash!
+    let p1 = prefixes(&ev1);
+    let p2 = prefixes(&ev2);
+    assert_eq!(p2[0].diverged_at, None);
+    assert_eq!(
+        p2[0].prefix_hash.as_deref(),
+        Some(p1[0].request_hash.as_str()),
+        "restored last_request preserves exact prefix hash continuity across folded silent ticks"
+    );
+}
+
+#[tokio::test]
+async fn ticks_with_tools_visible_text_hosted_items_durable_updates_or_peers_are_never_folded() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(CrowdedHost {
+        release: Semaphore::new(10),
+        scratchpad: Mutex::new(String::new()),
+        pending: Mutex::new(Vec::new()),
+    });
+    let persisted = Arc::new(Mutex::new(Vec::new()));
+    let client = Scripted::new(vec![
+        // Turn 1: baseline
+        vec![assistant("Ready.")],
+        // Tick A: has a tool call -> MUST NOT fold
+        vec![call("c1", "validate", json!({}))],
+        vec![assistant("Validated.")],
+        // Tick B: has visible assistant text -> MUST NOT fold
+        vec![assistant("Everything looks healthy.")],
+        // Tick C: has provider-hosted web_search_call (Item::Other) -> MUST NOT fold
+        vec![
+            Item::Other(json!({"type": "web_search_call", "id": "ws_1", "status": "completed"})),
+            assistant("Checked status page."),
+        ],
+        // Tick D: external scratchpad update injected during tick -> MUST NOT fold even with empty reply!
+        vec![],
+        vec![assistant("Acknowledged updated scratchpad.")],
+        // Tick E: peer event arrived via host.updates() during tick -> MUST NOT fold even with empty reply!
+        vec![],
+        vec![assistant("Noted peer update.")],
+        // Follow-up turn to inspect full history
+        vec![assistant("Done.")],
+    ]);
+    let (tx, mut rx) = mpsc::channel(256);
+    let handle = spawn_persisting(
+        settings(dir.path()),
+        History::default(),
+        client.clone(),
+        host.clone(),
+        tx,
+        persisted.clone(),
+    );
+    say(&handle, "Start").await;
+    drain_until(&mut rx, idle).await;
+
+    let send_tick = |h: &river_pilot_harness::Handle, tid: &str| {
+        let tid = tid.to_owned();
+        let h = h.clone();
+        async move {
+            h.send(Input::User {
+                id: Some(tid.clone()),
+                text: format!("Tick {tid}: no event woke you for 60 minutes."),
+                attachments: vec![],
+                skills: vec![],
+                fold_if_silent: true,
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    // Tick A (tool call)
+    send_tick(&handle, "tick-tool").await;
+    drain_until(&mut rx, idle).await;
+
+    // Tick B (visible text)
+    send_tick(&handle, "tick-text").await;
+    drain_until(&mut rx, idle).await;
+
+    // Tick C (hosted item)
+    send_tick(&handle, "tick-hosted").await;
+    drain_until(&mut rx, idle).await;
+
+    // Tick D (durable scratchpad update injected during tick)
+    *host.scratchpad.lock() = "- user changed scratchpad before tick D".into();
+    send_tick(&handle, "tick-durable").await;
+    drain_until(&mut rx, idle).await;
+
+    // Tick E (peer update arrived before tick E)
+    host.pending
+        .lock()
+        .push(Item::developer_text("Peer event: PR #99 merged"));
+    send_tick(&handle, "tick-peer").await;
+    drain_until(&mut rx, idle).await;
+
+    say(&handle, "Final check").await;
+    drain_until(&mut rx, idle).await;
+    handle.kill();
+
+    let reqs = client.requests.lock();
+    let final_json = input_text(reqs.last().unwrap());
+    for marker in [
+        "Tick tick-tool",
+        "Validated.",
+        "Tick tick-text",
+        "Everything looks healthy.",
+        "Tick tick-hosted",
+        "web_search_call",
+        "Tick tick-durable",
+        "user changed scratchpad before tick D",
+        "Tick tick-peer",
+        "Peer event: PR #99 merged",
+    ] {
+        assert!(
+            final_json.contains(marker),
+            "non-silent tick artifact `{marker}` must NEVER be folded: {final_json}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn silent_tick_disqualified_by_mid_turn_steer() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(TestHost {
+        approve: true,
+        approvals: Mutex::default(),
+        calls: Mutex::default(),
+        policy: Policy::default(),
+    });
+    let persisted = Arc::new(Mutex::new(Vec::new()));
+    let client = Scripted::new(vec![
+        // Turn 1
+        vec![assistant("Ready.")],
+        // Tick request (gated so steer arrives mid-turn!)
+        vec![],
+        // Steer response
+        vec![assistant("Handled mid-turn steer.")],
+        // Follow-up
+        vec![assistant("Done.")],
+    ]);
+    let gate = Arc::new(Semaphore::new(0));
+    let (tx, mut rx) = mpsc::channel(256);
+    let handle = spawn_persisting(
+        settings(dir.path()),
+        History::default(),
+        client.clone(),
+        host,
+        tx,
+        persisted.clone(),
+    );
+    say(&handle, "Start").await;
+    drain_until(&mut rx, idle).await;
+
+    // Gate the tick request so we can steer while it is sampling.
+    client.stream_gates.lock().push_back(gate.clone());
+    handle
+        .send(Input::User {
+            id: Some("tick-steered".into()),
+            text: "Tick: no event woke you for 60 minutes.".into(),
+            attachments: vec![],
+            skills: vec![],
+            fold_if_silent: true,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.requests.lock().len() < 2 {
+            client.request_started.notified().await;
+        }
+    })
+    .await
+    .expect("tick request started");
+
+    // Mid-turn steer arrives before tick finishes!
+    handle
+        .send(Input::User {
+            id: Some("steer-1".into()),
+            text: "Urgent user steer during tick!".into(),
+            attachments: vec![],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    gate.add_permits(1);
+    drain_until(&mut rx, idle).await;
+
+    say(&handle, "Confirm history").await;
+    drain_until(&mut rx, idle).await;
+    handle.kill();
+
+    let reqs = client.requests.lock();
+    let final_json = input_text(reqs.last().unwrap());
+    assert!(
+        final_json.contains("Urgent user steer during tick!")
+            && final_json.contains("Handled mid-turn steer."),
+        "mid-turn steer must disqualify silent-tick folding and stay in history: {final_json}"
+    );
+}
+
+#[tokio::test]
+async fn user_message_with_identical_tick_text_is_never_folded() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Arc::new(TestHost {
+        approve: true,
+        approvals: Mutex::default(),
+        calls: Mutex::default(),
+        policy: Policy::default(),
+    });
+    let persisted = Arc::new(Mutex::new(Vec::new()));
+    let client = Scripted::new(vec![
+        // Turn 1
+        vec![assistant("Ready.")],
+        // Turn 2: user types the EXACT tick prompt text (fold_if_silent=false).
+        // Model returns empty first -> must trigger empty-completion reminder, NOT fold!
+        vec![],
+        // Model answers reminder
+        vec![assistant("No changes.")],
+        // Turn 3: follow-up confirms Turn 2 is still in history
+        vec![assistant("Confirmed.")],
+    ]);
+    let (tx, mut rx) = mpsc::channel(256);
+    let handle = spawn_persisting(
+        settings(dir.path()),
+        History::default(),
+        client.clone(),
+        host,
+        tx,
+        persisted.clone(),
+    );
+    say(&handle, "Start").await;
+    drain_until(&mut rx, idle).await;
+
+    let tick_text = "Tick: no event woke you for 60 minutes.";
+    handle
+        .send(Input::User {
+            id: Some("user-same-as-tick".into()),
+            text: tick_text.into(),
+            attachments: vec![],
+            skills: vec![],
+            fold_if_silent: false,
+        })
+        .await
+        .unwrap();
+    drain_until(&mut rx, idle).await;
+
+    say(&handle, "Follow-up").await;
+    drain_until(&mut rx, idle).await;
+    handle.kill();
+
+    let reqs = client.requests.lock();
+    assert_eq!(
+        reqs.len(),
+        4,
+        "user message with tick text must trigger empty-completion reminder instead of silent-folding"
+    );
+    let final_json = input_text(reqs.last().unwrap());
+    assert!(
+        final_json.contains(tick_text) && final_json.contains("No changes."),
+        "user message with identical tick text must stay in history: {final_json}"
+    );
 }

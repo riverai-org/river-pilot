@@ -24,6 +24,27 @@ function queueToken(pr: PullRequest): PrMergeToken | null {
   return null;
 }
 
+/**
+ * Checks that gate the merge: when any check is marked `required`, only required
+ * checks gate; when every listed check is explicitly non-required (`required === false`)
+ * (as in a lean snapshot whose passed/cancelled required checks were stripped, or an
+ * unprotected repo), only entries consistent with `pr.checks` gate; otherwise every check gates.
+ */
+export function gatingChecks(pr: Pick<PullRequest, 'checks' | 'checkDetails'>): Check[] {
+  const checks = pr.checkDetails ?? [];
+  if (checks.some((check) => check.required === true)) {
+    return checks.filter((check) => check.required === true);
+  }
+  if (checks.length > 0 && checks.every((check) => check.required === false)) {
+    return checks.filter((check) => {
+      if (check.state === 'failed') return pr.checks === 'failed';
+      if (check.state === 'pending') return pr.checks === 'failed' || pr.checks === 'pending';
+      return true;
+    });
+  }
+  return checks;
+}
+
 export function prMergeTokens(pr: PullRequest): PrMergeToken[] {
   const queue = queueToken(pr);
   const error: PrMergeToken[] = pr.error
@@ -43,9 +64,10 @@ export function prMergeTokens(pr: PullRequest): PrMergeToken[] {
       { kind: 'ready', label: 'awaiting your merge' },
     ];
 
+  const gating = gatingChecks(pr);
   const tokens: PrMergeToken[] = [];
   for (const state of ['failed', 'pending'] as const) {
-    const checks = pr.checkDetails?.filter((check) => check.state === state) ?? [];
+    const checks = gating.filter((check) => check.state === state);
     if (checks.length || pr.checks === state)
       tokens.push({
         kind: state,

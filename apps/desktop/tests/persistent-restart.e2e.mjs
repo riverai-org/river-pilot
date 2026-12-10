@@ -80,9 +80,12 @@ describe('River Pilot persistent thread across a restart', () => {
     patchThread({ status: 'running', activeTurn: true, persistent: { tickSecs: 2 } });
     await restart();
 
-    await browser.waitUntil(async () => (await userItems('River Pilot restarted at ')).length === 1, {
-      timeout: 20000,
-    });
+    await browser.waitUntil(
+      async () => (await userItems('River Pilot restarted at ')).length === 1,
+      {
+        timeout: 20000,
+      },
+    );
     const [notice] = await userItems('River Pilot restarted at ');
     assert.equal(notice.scheduled, true);
     assert.equal(notice.interruptedAt, undefined);
@@ -105,10 +108,8 @@ describe('River Pilot persistent thread across a restart', () => {
     assert.equal(rearmed.activeTurn, false);
     await row().$('.thread-indicator.armed').waitForDisplayed();
     await row().$('[data-indicator="armed"]').waitForExist();
-    assert.equal(
-      await row().$('.thread-indicator').getAttribute('aria-label'),
-      'Persistent · armed',
-    );
+    const rearmedLabel = await row().$('.thread-indicator').getAttribute('aria-label');
+    assert.ok(rearmedLabel?.startsWith('Persistent · armed · next tick '), rearmedLabel);
     assert.equal((await userItems('River Pilot restarted at ')).length, 1);
     assert.equal((await userItems('Interrupted ~')).length, 0);
     assert.equal(

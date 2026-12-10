@@ -28,14 +28,7 @@ async fn a_script_event_wakes_a_persistent_idle_thread_as_a_peer_event_not_a_req
     let (model, requests) = hanging_model()?;
     let mut store = Store::open(root.path())?;
     let id = create(&mut store, "Alert relay")?;
-    store.set_persistent(
-        &id,
-        Some(Persistence {
-            tick_secs: 3600,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    store.set_persistent(&id, Some(Persistence::new(3600)))?;
     drop(store);
     let core = core_with_model(root.path(), &model.url)?;
 

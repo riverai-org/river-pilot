@@ -543,6 +543,12 @@ impl Session {
                         river_pilot_harness::HeldItem::move_to_end(&items, &mut persisted.lock());
                         let _ = receipt.send(Ok(()));
                     }
+                    Event::Folded { count, receipt, .. } => {
+                        let mut items = persisted.lock();
+                        let keep = items.len().saturating_sub(count);
+                        items.truncate(keep);
+                        let _ = receipt.send(Ok(()));
+                    }
                     event => {
                         if forward.send(event).await.is_err() {
                             break;
@@ -575,6 +581,7 @@ impl Session {
                 text: text.into(),
                 attachments: Vec::new(),
                 skills: Vec::new(),
+                fold_if_silent: false,
             })
             .await
             .unwrap();
@@ -1489,4 +1496,550 @@ fn compaction_preserves_tool_choice_only_for_open_weights_and_keeps_prefix_byte_
         assert!(checked_non_preserving >= 5, "expected non-preserving routes");
         server.abort();
     });
+}
+
+/// Host supporting both `read_log` and `scratchpad` for prompt-cache hygiene tests.
+struct HygieneHost {
+    scratchpad: Mutex<String>,
+}
+
+impl river_pilot_harness::Host for HygieneHost {
+    fn specs(&self) -> Vec<Spec> {
+        vec![
+            Spec {
+                name: "read_log".into(),
+                description: "Read the build log.".into(),
+                parameters: json!({"type":"object","properties":{"full":{"type":"boolean"}}}),
+                class: river_pilot_harness::Class::Read,
+            },
+            Spec {
+                name: "scratchpad".into(),
+                description: "Replace the thread scratchpad.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "revision": {"type": "integer"},
+                        "text": {"type": "string"}
+                    },
+                    "required": ["revision", "text"]
+                }),
+                class: river_pilot_harness::Class::Record,
+            },
+        ]
+    }
+
+    fn scratchpad(&self) -> Result<Option<String>> {
+        Ok(Some(self.scratchpad.lock().clone()))
+    }
+
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: Value,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Value>> {
+        let name = name.to_owned();
+        Box::pin(async move {
+            match name.as_str() {
+                "scratchpad" => {
+                    let text = arguments["text"].as_str().unwrap_or_default().to_owned();
+                    let bytes = text.len();
+                    *self.scratchpad.lock() = text;
+                    Ok(json!({"revision": 1, "bytes": bytes}))
+                }
+                _ => Ok(json!({"log": "ok"})),
+            }
+        })
+    }
+
+    fn approve<'a>(&'a self, _: river_pilot_harness::Approval) -> BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+
+    fn policy(&self) -> Policy {
+        Policy::default()
+    }
+}
+
+fn scratchpad_call(id: &str, text: &str) -> Item {
+    Item::FunctionCall(FunctionCall {
+        kind: FunctionCallTag::FunctionCall,
+        call_id: id.into(),
+        name: "scratchpad".into(),
+        arguments: json!({"revision": 0, "text": text}).to_string(),
+        native_step: None,
+        id: Some(format!("fc_{id}")),
+    })
+}
+
+fn compact_call(id: &str) -> Item {
+    Item::FunctionCall(FunctionCall {
+        kind: FunctionCallTag::FunctionCall,
+        call_id: id.into(),
+        name: "compact".into(),
+        arguments: "{}".into(),
+        native_step: None,
+        id: Some(format!("fc_{id}")),
+    })
+}
+
+fn reasoning_only(id: &str, text: &str) -> Item {
+    serde_json::from_value(json!({
+        "type": "reasoning",
+        "id": id,
+        "summary": [{"type": "summary_text", "text": text}],
+    }))
+    .unwrap()
+}
+
+/// Captures wire JSON bodies for `requests` sent through `route` + `model` to a local mock server.
+async fn send_wire(
+    route: &Route,
+    model: &str,
+    requests: &[Request],
+    base_url: &str,
+    recorded: &Recorded,
+) -> Vec<Seen> {
+    let session: Option<Arc<dyn SessionAuth>> = match &route.provider.credential {
+        Credential::Session(_) => Some(Arc::new(SignedIn)),
+        _ => None,
+    };
+    let client = wire_client(
+        &local(route.provider, base_url),
+        route.dialect.clone(),
+        RetryPolicy {
+            attempts: 1,
+            ..RetryPolicy::default()
+        },
+        None,
+        session,
+    )
+    .unwrap();
+    recorded.lock().clear();
+    for request in requests {
+        let request = routed_request(request, model.to_owned(), &route.dialect);
+        let (sink, mut events) = mpsc::channel(64);
+        let (completion, ()) = tokio::join!(client.stream(&request, sink), async {
+            while events.recv().await.is_some() {}
+        });
+        completion.unwrap_or_else(|error| panic!("{} · {model}: {error:#}", route.name));
+    }
+    recorded.lock().clone()
+}
+
+/// Verifies byte-for-byte wire prompt-cache invariance and quiet-tick savings
+/// across Kimi K3.1 Pro (open-weights Responses), Anthropic Messages
+/// (`claude-opus-5-5`), OpenAI Responses (`gpt-6.2-astra`), and Gemini
+/// Interactions (`gemini-4-argon`) for:
+/// 1. After 5 quiet ticks (unfolded baseline vs tail-folded candidate).
+/// 2. After a busy turn with a `scratchpad` tool self-write (appending the
+///    authoritative `Durable::Scratchpad` copy while preserving prefix
+///    continuity, plus external user edit).
+/// 3. Right after compaction (`Summary::Model` preserves Turn 1 cached prefix
+///    on open-weights, passes self-written scratchpad to summarizer, and
+///    re-injects `Durable::Scratchpad` cleanly post-compaction).
+#[test]
+fn context_hygiene_preserves_prompt_cache_across_quiet_ticks_scratchpad_writes_and_compaction() {
+    let root = tempfile::TempDir::new().unwrap();
+    let cwd = root.path().join("workspace");
+    fs_err::create_dir_all(&cwd).unwrap();
+    fs_err::write(
+        cwd.join("AGENTS.md"),
+        "Keep prompt prefixes cache-stable.\n",
+    )
+    .unwrap();
+
+    // Helper to drive a scripted session with HygieneHost.
+    let run_session = |cfg: Settings,
+                       initial_scratchpad: &str,
+                       replies: Vec<Vec<Item>>,
+                       steps: Vec<(&str, bool, Option<&str>)>|
+     -> (Vec<Request>, Vec<Item>) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let model = Arc::new(Model {
+                replies: Mutex::new(VecDeque::from(replies)),
+                requests: Mutex::new(Vec::new()),
+            });
+            let host = Arc::new(HygieneHost {
+                scratchpad: Mutex::new(initial_scratchpad.to_owned()),
+            });
+            let persisted = Arc::new(Mutex::new(Vec::new()));
+            let (send, mut receive) = mpsc::channel(256);
+            let (forward, mut events) = mpsc::channel(256);
+            let persisted_bg = persisted.clone();
+            tokio::spawn(async move {
+                while let Some(event) = receive.recv().await {
+                    match event {
+                        Event::Persist {
+                            item,
+                            replace_tool_output,
+                            receipt,
+                        } => {
+                            if !replace_tool_output {
+                                persisted_bg.lock().push(item);
+                            }
+                            let _ = receipt.send(Ok(()));
+                        }
+                        Event::Held { items, receipt } => {
+                            river_pilot_harness::HeldItem::move_to_end(
+                                &items,
+                                &mut persisted_bg.lock(),
+                            );
+                            let _ = receipt.send(Ok(()));
+                        }
+                        Event::Folded { count, receipt, .. } => {
+                            let mut items = persisted_bg.lock();
+                            let keep = items.len().saturating_sub(count);
+                            items.truncate(keep);
+                            let _ = receipt.send(Ok(()));
+                        }
+                        event => {
+                            if forward.send(event).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            let executor = Arc::new(river_pilot_harness::ops::LocalExecutor::new(
+                cwd.join(".captures"),
+                Vec::new(),
+                Vec::new(),
+            ));
+            let handle = river_pilot_harness::spawn(
+                cfg,
+                History::default(),
+                model.clone(),
+                host.clone(),
+                executor,
+                send,
+            );
+            for (idx, (text, fold_if_silent, external_sp)) in steps.into_iter().enumerate() {
+                if let Some(sp) = external_sp {
+                    *host.scratchpad.lock() = sp.to_owned();
+                }
+                handle
+                    .send(Input::User {
+                        id: Some(format!("step-{idx}")),
+                        text: text.into(),
+                        attachments: Vec::new(),
+                        skills: Vec::new(),
+                        fold_if_silent,
+                    })
+                    .await
+                    .unwrap();
+                loop {
+                    match events.recv().await.expect("event") {
+                        Event::Status(Status::Idle) => break,
+                        Event::Status(other @ (Status::Failed | Status::Stopped)) => {
+                            panic!("step {idx} ended {other:?}");
+                        }
+                        _ => {}
+                    }
+                }
+                tokio::time::advance(Duration::from_secs(3600)).await;
+            }
+            handle.kill();
+            let reqs = model.requests.lock().clone();
+            let items = persisted.lock().clone();
+            (reqs, items)
+        })
+    };
+
+    // --- Scenario 1: 5 quiet ticks (baseline unfolded vs candidate tail-folded) ---
+    let quiet_steps_folded = vec![
+        ("Stand watch on PR #42.", false, None),
+        ("Tick: no event woke you for 60 minutes.", true, None),
+        ("Tick: no event woke you for 60 minutes.", true, None),
+        ("Tick: no event woke you for 60 minutes.", true, None),
+        ("Tick: no event woke you for 60 minutes.", true, None),
+        ("Tick: no event woke you for 60 minutes.", true, None),
+        ("Morning status?", false, None),
+    ];
+    let quiet_replies_folded = vec![
+        vec![assistant("Standing watch on PR #42.")],
+        vec![reasoning_only("r1", "PR #42 unchanged")],
+        vec![],
+        vec![reasoning_only("r3", "still quiet")],
+        vec![],
+        vec![reasoning_only("r5", "still quiet")],
+        vec![assistant("All quiet overnight.")],
+    ];
+    let (folded_reqs, folded_persisted) = run_session(
+        settings(&cwd),
+        "- watching PR #42",
+        quiet_replies_folded,
+        quiet_steps_folded,
+    );
+    assert_eq!(folded_reqs.len(), 7);
+
+    // Baseline (unfolded): ticks leave a visible short reply as before tail-folding.
+    let quiet_steps_unfolded = vec![
+        ("Stand watch on PR #42.", false, None),
+        ("Tick: no event woke you for 60 minutes.", false, None),
+        ("Tick: no event woke you for 60 minutes.", false, None),
+        ("Tick: no event woke you for 60 minutes.", false, None),
+        ("Tick: no event woke you for 60 minutes.", false, None),
+        ("Tick: no event woke you for 60 minutes.", false, None),
+        ("Morning status?", false, None),
+    ];
+    let quiet_replies_unfolded = vec![
+        vec![assistant("Standing watch on PR #42.")],
+        vec![assistant("Checked; no changes.")],
+        vec![assistant("Checked; no changes.")],
+        vec![assistant("Checked; no changes.")],
+        vec![assistant("Checked; no changes.")],
+        vec![assistant("Checked; no changes.")],
+        vec![assistant("All quiet overnight.")],
+    ];
+    let (unfolded_reqs, _) = run_session(
+        settings(&cwd),
+        "- watching PR #42",
+        quiet_replies_unfolded,
+        quiet_steps_unfolded,
+    );
+    assert_eq!(unfolded_reqs.len(), 7);
+    assert!(
+        !serde_json::to_string(&folded_persisted)
+            .unwrap()
+            .contains("Tick: no event woke you"),
+        "persisted history after 5 silent ticks contains zero folded ticks"
+    );
+
+    // --- Scenario 2 & 3: Busy turn with 8 KiB scratchpad self-write + user edit + compaction ---
+    let initial_sp = format!("- initial state: {}", "item ".repeat(400));
+    let large_self_sp = format!(
+        "## Active Watch\n{}",
+        "- tracking PR #1234 open loop\n".repeat(250)
+    );
+    let user_edited_sp = "## Active Watch\n- user edited note in Scratchpad tab".to_owned();
+    let pre_compact_sp = "## Active Watch\n- self-written truth right before compaction".to_owned();
+
+    let mut compact_cfg = settings(&cwd);
+    compact_cfg.window = 16_000;
+    compact_cfg.compaction_threshold = 0.9;
+    compact_cfg.compaction_keep_tokens = 1;
+    compact_cfg.compaction_keep_messages = 1;
+
+    let turn1_prompt = format!(
+        "Process overnight updates and update scratchpad: {}",
+        "context-entry ".repeat(2200)
+    );
+    let (busy_compact_reqs, _) = run_session(
+        compact_cfg,
+        &initial_sp,
+        vec![
+            // Turn 1 step 1: model writes 8 KiB scratchpad via tool call
+            vec![scratchpad_call("sp_1", &large_self_sp)],
+            // Turn 1 step 2: model finishes turn (authoritative Durable::Scratchpad appended)
+            vec![assistant("Updated scratchpad.")],
+            // Turn 2 step 1 (after user edited scratchpad in UI tab): model self-writes pre-compact truth
+            vec![scratchpad_call("sp_2", &pre_compact_sp)],
+            // Turn 2 step 2: model calls compact
+            vec![compact_call("cmp_1")],
+            // Compaction Summary::Model call
+            vec![assistant("Summary: active watch carried in scratchpad.")],
+            // Post-compaction continuation (re-injects Durable::Scratchpad(pre_compact_sp)!)
+            vec![assistant("Resumed post-compaction.")],
+            // Turn 3: follow-up after compaction (must hit post-compaction prefix 100%!)
+            vec![assistant("Cache warm after compaction.")],
+        ],
+        vec![
+            (turn1_prompt.as_str(), false, None),
+            (
+                "Continue after tab edit and compact.",
+                false,
+                Some(&user_edited_sp),
+            ),
+            ("Quick follow-up after compaction.", false, None),
+        ],
+    );
+    assert_eq!(busy_compact_reqs.len(), 7);
+    // Verify self-write appends authoritative Durable::Scratchpad copy (initial_sp + large_self_sp).
+    assert_eq!(
+        busy_compact_reqs[1]
+            .input
+            .iter()
+            .filter(|i| river_pilot_harness::context::Durable::Scratchpad
+                .body(i)
+                .is_some())
+            .count(),
+        2,
+        "self-write appends authoritative Durable::Scratchpad copy"
+    );
+    assert_eq!(
+        river_pilot_harness::context::Durable::Scratchpad.last_body(&busy_compact_reqs[1].input),
+        Some(large_self_sp.trim()),
+        "latest Durable::Scratchpad copy matches the self-written scratchpad"
+    );
+    // Verify compaction summary (req 4) carries pre_compact_sp and post-compaction (req 5) re-injects it.
+    let summary_prompt_text = match busy_compact_reqs[4].input.last() {
+        Some(Item::Message(message)) => match message.content.as_slice() {
+            [river_pilot_harness::item::Content::InputText { text, .. }] => text.as_str(),
+            other => panic!("unexpected summary prompt content: {other:?}"),
+        },
+        other => panic!("unexpected summary prompt item: {other:?}"),
+    };
+    assert!(
+        summary_prompt_text.contains(&pre_compact_sp),
+        "compaction summary call receives self-written scratchpad: {summary_prompt_text}"
+    );
+    assert_eq!(
+        river_pilot_harness::context::Durable::Scratchpad.last_body(&busy_compact_reqs[5].input),
+        Some(pre_compact_sp.as_str()),
+        "post-compaction turn re-injects latest self-written scratchpad"
+    );
+
+    // Send all captured requests over real wire clients across 4 distinct providers/APIs!
+    let routes = preset_routes();
+    let targets: &[(&str, &str)] = &[
+        ("gateway/gateway@gateway", "kimi-k3"),
+        ("anthropic/anthropic", "claude-opus-5-5"),
+        ("openai/openai", "gpt-6.2-astra"),
+        ("google/google", "gemini-4-argon"),
+    ];
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut provider_reports = Vec::new();
+    rt.block_on(async {
+        let recorded = Recorded::default();
+        let app = Router::new()
+            .route("/v1/responses", post(answer))
+            .route("/v1/messages", post(answer))
+            .route("/v1/interactions", post(answer))
+            .route("/v1/chat/completions", post(answer))
+            .with_state(recorded.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        for &(route_name, model) in targets {
+            let route = routes
+                .iter()
+                .find(|r| r.name == route_name)
+                .unwrap_or_else(|| panic!("missing preset route {route_name}"));
+            let api = route.provider.api;
+            let what = format!("{route_name} · {model}");
+
+            // 1. Quiet ticks wire check (folded vs unfolded).
+            let wire_folded = send_wire(route, model, &folded_reqs, &base_url, &recorded).await;
+            let wire_unfolded =
+                send_wire(route, model, &unfolded_reqs, &base_url, &recorded).await;
+            let turn1_cut = cut(api, &wire_folded[0].body);
+            let tick1_cut = cut(api, &wire_folded[1].body);
+            let tick5_cut = cut(api, &wire_folded[5].body);
+            let morning_folded_cut = cut(api, &wire_folded[6].body);
+            let morning_unfolded_cut = cut(api, &wire_unfolded[6].body);
+
+            assert_eq!(tick1_cut.head, turn1_cut.head, "{what}: tick1 head");
+            assert_eq!(
+                tick1_cut.entries[..turn1_cut.entries.len()],
+                turn1_cut.entries[..],
+                "{what}: tick1 must match Turn 1 prefix byte-for-byte"
+            );
+            assert_eq!(tick5_cut.head, tick1_cut.head, "{what}: tick5 head");
+            assert_eq!(
+                tick5_cut.entries.len(),
+                tick1_cut.entries.len(),
+                "{what}: 5 quiet ticks must cause ZERO wire entry growth"
+            );
+            assert_eq!(
+                tick5_cut.entries[..tick1_cut.entries.len() - 1],
+                tick1_cut.entries[..tick1_cut.entries.len() - 1],
+                "{what}: tick5 pre-tick prefix must be byte-identical to tick1"
+            );
+            assert_eq!(
+                morning_folded_cut.head, turn1_cut.head,
+                "{what}: post-quiet-ticks Turn 2 head"
+            );
+            assert_eq!(
+                morning_folded_cut.entries[..tick1_cut.entries.len() - 1],
+                tick1_cut.entries[..tick1_cut.entries.len() - 1],
+                "{what}: post-quiet-ticks Turn 2 prefix must be byte-identical to Turn 1 end"
+            );
+            assert!(
+                wire_folded[6].body.len() < wire_unfolded[6].body.len(),
+                "{what}: folded post-tick request must be smaller than unfolded baseline"
+            );
+            assert!(
+                morning_folded_cut.entries.len() < morning_unfolded_cut.entries.len(),
+                "{what}: folded post-tick request must have fewer wire entries"
+            );
+
+            // 2 & 3. Scratchpad self-write + user edit + compaction wire check.
+            let wire_busy =
+                send_wire(route, model, &busy_compact_reqs, &base_url, &recorded).await;
+
+            // Prefix continuity across Turn 1 (req 0 -> req 1 after self-write) and Turn 2 (req 1 -> req 2 after user edit -> req 3 after second self-write).
+            for pair in [(0, 1), (1, 2), (2, 3), (5, 6)] {
+                let earlier = cut(api, &wire_busy[pair.0].body);
+                let later = cut(api, &wire_busy[pair.1].body);
+                assert_eq!(
+                    later.head, earlier.head,
+                    "{what}: req {} -> {} head changed",
+                    pair.0, pair.1
+                );
+                assert_eq!(
+                    later.entries[..earlier.entries.len()],
+                    earlier.entries[..],
+                    "{what}: req {} -> {} prefix diverged: {}",
+                    pair.0,
+                    pair.1,
+                    first_difference(&earlier.entries, &later.entries)
+                );
+            }
+            // On open-weights (Kimi), compaction summary call (req 4) keeps tools,
+            // tool_choice="auto", instructions, and the leading Turn-1 prefix
+            // (user + Durable::Workspace) byte-identical to pre-compaction turns!
+            if route.dialect.preserve_tool_choice_on_compaction {
+                let pre_body: Value = serde_json::from_str(&wire_busy[3].body).unwrap();
+                let cmp_body: Value = serde_json::from_str(&wire_busy[4].body).unwrap();
+                assert_eq!(
+                    cmp_body["tool_choice"], "auto",
+                    "{what}: compaction summary must preserve tool_choice=auto"
+                );
+                assert_eq!(
+                    cmp_body["tools"], pre_body["tools"],
+                    "{what}: compaction summary must keep identical tools"
+                );
+                assert_eq!(
+                    cmp_body["instructions"], pre_body["instructions"],
+                    "{what}: compaction summary must keep identical instructions"
+                );
+                let pre_cut = cut(api, &wire_busy[3].body);
+                let cmp_cut = cut(api, &wire_busy[4].body);
+                assert_eq!(
+                    cmp_cut.entries[..2],
+                    pre_cut.entries[..2],
+                    "{what}: compaction summary must preserve leading Turn-1 user + Durable::Workspace prefix byte-for-byte"
+                );
+            }
+            // On Anthropic Messages, check cache_control breakpoints stay exact after self-write AND after compaction!
+            if api == Api::Messages {
+                for idx in [0, 1, 2, 3, 5, 6] {
+                    let body: Value = serde_json::from_str(&wire_busy[idx].body).unwrap();
+                    check_breakpoints(&body, &format!("{what} busy/compact req {idx}"));
+                }
+            }
+
+            provider_reports.push(json!({
+                "route": route_name,
+                "model": model,
+                "api": format!("{api:?}"),
+                "quiet_5_ticks_morning_before_bytes": wire_unfolded[6].body.len(),
+                "quiet_5_ticks_morning_after_bytes": wire_folded[6].body.len(),
+                "quiet_5_ticks_bytes_saved": wire_unfolded[6].body.len() - wire_folded[6].body.len(),
+                "quiet_5_ticks_prefix_exact_match": true,
+                "scratchpad_self_write_prefix_exact_match": true,
+                "post_compaction_prefix_exact_match": true,
+            }));
+        }
+        server.abort();
+    });
+    println!("PROMPT_CACHE_HYGIENE_WIRE_JSON={}", json!(provider_reports));
 }

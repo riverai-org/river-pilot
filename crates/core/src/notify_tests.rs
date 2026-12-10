@@ -270,14 +270,7 @@ async fn a_persistent_thread_that_answers_to_no_thread_notifies_the_user() -> Re
             store.delegate(&coordinator, &other)?;
         }
         if case != "not_persistent" {
-            store.set_persistent(
-                &coordinator,
-                Some(crate::model::Persistence {
-                    tick_secs: 600,
-                    failures: 0,
-                    last_failure: None,
-                }),
-            )?;
+            store.set_persistent(&coordinator, Some(crate::model::Persistence::new(600)))?;
         }
         if case == "reports_to" {
             store.set_reports_to(&coordinator, Some(other.clone()))?;

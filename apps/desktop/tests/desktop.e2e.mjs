@@ -723,7 +723,10 @@ describe('River Pilot desktop', () => {
     );
     await reloadApp();
     await threadButton('Unread tool reply').$('.thread-unread-dot').waitForExist();
-    const gate = new globalThis.URL('/test/gates/queue-tool', process.env.RIVER_PILOT_TEST_MODEL_URL);
+    const gate = new globalThis.URL(
+      '/test/gates/queue-tool',
+      process.env.RIVER_PILOT_TEST_MODEL_URL,
+    );
     const released = await fetch(gate, {
       method: 'POST',
       signal: globalThis.AbortSignal.timeout(3000),
@@ -1847,7 +1850,9 @@ describe('River Pilot composer', () => {
     await selectFiles();
     await browser.waitUntil(async () => (await $$('.composer .tray > li')).length === 2);
     assert.equal(await $('.composer input[type="file"]').getValue(), '');
-    await $('[aria-label="Remove attachment pixel.png"]').click();
+    // A picture waits as Image 1, its file's own name nowhere in the composer.
+    assert.ok(!(await message().getValue()).includes('pixel.png'), await message().getValue());
+    await $('[aria-label="Remove attachment Image 1"]').click();
     await browser.waitUntil(async () => (await $$('.composer .tray > li')).length === 1);
     await selectFiles();
     await browser.waitUntil(async () => (await $$('.composer .tray > li')).length === 2);
@@ -1876,12 +1881,14 @@ describe('River Pilot composer', () => {
     const user = history.find((item) => item.type === 'message' && item.role === 'user');
     const image = user.content.findIndex((part) => part.type === 'input_image');
     assert.equal(user.content[image].image_url, `data:image/png;base64,${png}`);
-    // The model reads which file the text links, and the image comes after its path.
-    const path = /^Attached image: (.+\/attachments\/[0-9a-f]{64}\.png)$/.exec(
+    // The model reads which file each name is: the sent text links it by name, and the image
+    // comes after its name and path.
+    const path = /^Attached image "Image 1": (.+\/attachments\/[0-9a-f]{64}\.png)$/.exec(
       user.content[image - 1].text,
     )?.[1];
     assert.ok(path, `the image has no path before it: ${JSON.stringify(user.content)}`);
-    assert.ok(user.content[0].text.includes(`[pixel.png](<${path}>)`), user.content[0].text);
+    assert.ok(user.content[0].text.includes(`[Image 1](<${path}>)`), user.content[0].text);
+    assert.ok(!user.content[0].text.includes('pixel.png'), user.content[0].text);
     const file = user.content.find(
       (part) => part.type === 'input_text' && part.text.startsWith('Attached file: '),
     );
@@ -2033,7 +2040,10 @@ describe('River Pilot send after the turn', () => {
       { timeoutMsg: 'Steering was not acknowledged while keeping the two after-turn messages' },
     );
     await browser.saveScreenshot('test-results/queue-working.png');
-    const gate = new globalThis.URL('/test/gates/queue-tool', process.env.RIVER_PILOT_TEST_MODEL_URL);
+    const gate = new globalThis.URL(
+      '/test/gates/queue-tool',
+      process.env.RIVER_PILOT_TEST_MODEL_URL,
+    );
     await browser.waitUntil(
       async () => {
         const response = await fetch(gate, { signal: globalThis.AbortSignal.timeout(3000) });
@@ -2630,8 +2640,8 @@ conn.close()
     await browser.waitUntil(() =>
       browser.execute(
         (threadId, artifactId) => {
-          const location = JSON.parse(window.sessionStorage.getItem('river-pilot-navigation')).current
-            .location;
+          const location = JSON.parse(window.sessionStorage.getItem('river-pilot-navigation'))
+            .current.location;
           return (
             location.thread === threadId &&
             location.document?.kind === 'plan' &&
@@ -2749,7 +2759,10 @@ conn.close()
       await builtBubble.$('.markdown-code-block pre code.language-json').isExisting(),
       false,
     );
-    assert.equal(await builtBubble.$('.plan-task.completed input[type="checkbox"]').isSelected(), true);
+    assert.equal(
+      await builtBubble.$('.plan-task.completed input[type="checkbox"]').isSelected(),
+      true,
+    );
     await browser.waitUntil(async () => (await threadStatus('Plan review')).includes('idle'));
     await reloadApp();
     await $('.workspace-panel:not([hidden]) .plan-preview h1').waitForDisplayed();

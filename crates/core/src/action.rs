@@ -1519,11 +1519,25 @@ pub async fn dispatch(core: &Core, actor: Actor, action: Action) -> Result<Value
             let epochs = pressed.context("the counts as the user acted")?;
             #[cfg(test)]
             action_pause::at(&id, "sampled").await;
-            let thread = state.store.lock().thread(&id)?;
-            if thread.stopped_by_all {
+            let (stopped_by_all, peer_only_quota) = {
+                let store = state.store.lock();
+                let thread = store.thread(&id)?;
+                let quota = thread.status == Status::Failed
+                    && thread
+                        .persistent
+                        .as_ref()
+                        .is_some_and(|persistent| persistent.retry_after.is_some());
+                let peer_only_quota = quota && store.peer_only_interruption(&thread)?;
+                (thread.stopped_by_all, peer_only_quota)
+            };
+            if stopped_by_all {
                 // A Resume its checks reject changed nothing (`resume_stopped`),
                 // so there is nothing to put back.
+                let thread = state.store.lock().thread(&id)?;
                 resume_stopped(core, &thread, epochs, actor.for_user())?;
+                json!({"resumed": id})
+            } else if peer_only_quota {
+                resume_peer_only_quota(core, &id, epochs)?;
                 json!({"resumed": id})
             } else {
                 let (request, _) = queue::submit_as(
@@ -2391,6 +2405,23 @@ pub(crate) enum DeliveryOutcome {
     Killed,
 }
 
+/// Only structured `Notice::Tick` messages with no attachments or skills may
+/// be tail-folded when silent — never prompt-text matching, so user messages
+/// or reminders carrying identical wording are never folded.
+pub(crate) fn is_silent_fold_tick(
+    message: &crate::queue::QueuedMessage,
+    attachments: &[crate::model::Attachment],
+) -> bool {
+    attachments.is_empty()
+        && message.skills.is_empty()
+        && matches!(
+            message.message,
+            Some(crate::message::Message::Notice {
+                notice: crate::message::Notice::Tick { .. }
+            })
+        )
+}
+
 pub(crate) async fn send(
     core: &Core,
     message: &QueuedMessage,
@@ -2469,11 +2500,13 @@ pub(crate) async fn send(
         }
         crate::message::queued_prompt(&store, message)?
     };
+    let fold_if_silent = is_silent_fold_tick(message, attachments);
     let turn = Turn {
         id: message.id.clone(),
         prompt,
         skills: message.skills.clone(),
         attachments: attachments.clone(),
+        fold_if_silent,
     };
     let started = async {
         if state.agent.kill_epoch(id) != epoch {
@@ -2635,6 +2668,60 @@ fn take_for_stop_all(
 /// Resume resumes it.
 pub(crate) const STOP_ALL_RESUMED: &str = "Stop All Threads cut your last turn short, and Resume has resumed you. What you were working on is above: continue where you left off.";
 
+/// What River Pilot tells a persistent thread whose peer-only turn failed on
+/// quota exhaustion when Resume clears the cooldown.
+const QUOTA_RESUMED: &str = "Quota cooldown was cleared by Resume. What you were working on is above: continue where you left off.";
+
+fn resume_peer_only_quota(core: &Core, id: &str, epochs: crate::agent::Epochs) -> Result<()> {
+    let state = &core.state;
+    let resumed_peer = {
+        let mut store = state.store.lock();
+        let current = store.thread(id)?;
+        let quota = current.status == Status::Failed
+            && current
+                .persistent
+                .as_ref()
+                .is_some_and(|persistent| persistent.retry_after.is_some());
+        if !quota || !store.peer_only_interruption(&current)? {
+            bail!(
+                "Thread {id} was not interrupted (it is {:?}); there is nothing to resume",
+                current.status
+            );
+        }
+        let checked = store.check_resume(&current, true)?;
+        store.check_peer_resume(&current)?;
+        if !state.agent.release_queue(&mut store, checked, epochs)? {
+            return Ok(());
+        }
+        let mut current = store.thread(id)?;
+        if let Some(persistent) = &mut current.persistent {
+            persistent.retry_after = None;
+            persistent.failures = 0;
+            persistent.quiet_ticks = 0;
+        }
+        if current.armed_tick() {
+            current.sleep = None;
+        }
+        store.save_thread(&current)?;
+        let event = store.post_peer(
+            id,
+            crate::errors::SENDER,
+            None,
+            crate::delegation::PeerKind::Message,
+            QUOTA_RESUMED,
+        )?;
+        store.event(&json!({"threadId": id, "kind": "status", "status": "idle"}))?;
+        event
+    };
+    crate::delegation::emit_peers(core, id, std::slice::from_ref(&resumed_peer));
+    if let Err(error) = state.agent.wake_peer(core, id) {
+        crate::errors::internal(core, Some(id), "Waking the resumed thread", &error);
+    }
+    let current = state.store.lock().thread(id)?;
+    crate::warps::emit_threads(core, std::slice::from_ref(&current))?;
+    Ok(())
+}
+
 fn resume_stopped(
     core: &Core,
     thread: &crate::model::Thread,
@@ -2671,6 +2758,13 @@ fn resume_stopped(
         let mut current = store.thread(&id)?;
         current.stopped_by_all = false;
         current.interrupted_by_all = false;
+        if let Some(persistent) = &mut current.persistent
+            && persistent.retry_after.is_some()
+        {
+            persistent.retry_after = None;
+            persistent.failures = 0;
+            persistent.quiet_ticks = 0;
+        }
         if persistent {
             store.arm_tick(&mut current)?;
         }

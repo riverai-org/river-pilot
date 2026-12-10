@@ -1606,6 +1606,98 @@ async fn held_in_part(retired: bool) -> Result<(Pair, String)> {
     Ok((pair, id))
 }
 
+/// The last write of a whole fetch of 20,000 items holds the store a chunk
+/// at a time, and a reader between two chunks sees the replica incomplete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_fetch_writes_its_items_a_chunk_at_a_time() -> Result<()> {
+    const ITEMS: usize = 20_000;
+    let pair = linked(&[])?;
+    let id = thread(&pair.owner, "Theirs")?;
+    link_up(&pair).await?;
+    {
+        let store = pair.owner.state.store.lock();
+        let tx = store.conn.unchecked_transaction()?;
+        for n in 0..ITEMS {
+            let item = json!({
+                "id": format!("i{n:05}"), "threadId": id, "kind": "assistant",
+                "state": "complete", "text": "x".repeat(64),
+            });
+            tx.execute(
+                "INSERT INTO items(thread_id,id,body,seq) VALUES(?1,?2,?3,?4)",
+                rusqlite::params![id, format!("i{n:05}"), item.to_string(), n as i64 + 1],
+            )?;
+        }
+        tx.commit()?;
+    }
+    let peer = pair
+        .hub
+        .state
+        .peers
+        .get(&pair.host)
+        .expect("the owner is linked");
+    let fetched =
+        crate::replica::fetch_items(&pair.hub, &peer, &id, &crate::replica::CatchUp::default())
+            .await?
+            .context("the thread is held")?;
+
+    let done = Arc::new(AtomicBool::new(false));
+    let seen = std::thread::Builder::new()
+        .name("replica-reader".into())
+        .spawn({
+            let (hub, id, done) = (pair.hub.clone(), id.clone(), done.clone());
+            move || -> Result<Vec<(bool, i64)>> {
+                let mut seen = Vec::new();
+                while !done.load(Ordering::Acquire) {
+                    let reader = hub.state.reader.lock();
+                    let held: i64 = reader.conn.query_row(
+                        "SELECT count(*) FROM items WHERE thread_id=?1",
+                        [&id],
+                        |row| row.get(0),
+                    )?;
+                    seen.push((reader.replica_complete(&id)?, held));
+                    drop(reader);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Ok(seen)
+            }
+        })?;
+    pair.hub.state.store.reset();
+    let applied = tokio::task::spawn_blocking({
+        let (hub, host) = (pair.hub.clone(), pair.host.clone());
+        let none = crate::replica::CatchUp::default();
+        move || crate::replica::apply_fetched(&hub, &host, &fetched, &none)
+    })
+    .await??;
+    let held = pair
+        .hub
+        .state
+        .store
+        .sites()
+        .values()
+        .map(|site| site.hold.max)
+        .max()
+        .unwrap_or_default();
+    done.store(true, Ordering::Release);
+    let seen = seen.join().expect("the reader ran")?;
+
+    assert_eq!(applied, ITEMS);
+    assert!(
+        held <= Duration::from_millis(250),
+        "the store was held {held:?} at once"
+    );
+    assert!(
+        seen.iter().all(|(complete, _)| !complete),
+        "a reader saw the replica complete before its items were"
+    );
+    assert!(
+        seen.iter()
+            .any(|(_, held)| *held > 0 && *held < ITEMS as i64),
+        "no reader read between two chunks"
+    );
+    assert_eq!(item_ids(&pair.hub, &id)?.len(), ITEMS);
+    Ok(())
+}
+
 /// A whole thread arrives in pages, each read at another point of its
 /// owner, and none of it reaches the replica's items until the owner has
 /// said what changed since the first page. An item of an early page edited
@@ -4159,7 +4251,7 @@ async fn shared_host_paginated_fetch_and_failed_sync_filter_forged_items_and_nee
         "spoofed needs must never enter peer.needs_human even when transcript fetch fails: {merged}"
     );
 
-    // Complete paginated fetch path (`fetch_items` -> `replica_stage` -> `apply_fetched` -> `replica_swap`):
+    // Complete paginated fetch path (`fetch_items` -> `replica_stage` -> `apply_fetched` -> `replica_swap_chunk`):
     // valid initial page followed by a final correction containing a forged nested `threadId`
     // pointing at `personal_tid` must drop the forged item.
     struct PaginatedFetchSession {
@@ -8028,6 +8120,231 @@ async fn admit_wakes_immediately_on_unregister_and_never_allows_two_live_links()
     assert!(
         peers2.listed("host-a", &live_a),
         "original live link must remain the sole listed peer"
+    );
+    Ok(())
+}
+
+struct TrackedInbound {
+    connected: std::sync::atomic::AtomicBool,
+    silent: Mutex<Duration>,
+    silent_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Session for TrackedInbound {
+    fn request(
+        &self,
+        _request: crate::session::Request,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>> {
+        Box::pin(async { Ok(Value::Null) })
+    }
+    fn connected(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+    fn state(&self) -> Value {
+        json!({ "state": if self.connected() { "connected" } else { "reconnecting" } })
+    }
+    fn silent_for(&self) -> Option<Duration> {
+        let silent = *self.silent.lock();
+        self.silent_calls.fetch_add(1, Ordering::Release);
+        Some(silent)
+    }
+    fn close(&self) {
+        self.connected.store(false, Ordering::Release);
+    }
+}
+
+async fn wait_silent_probes(target: &TrackedInbound, expected: usize) {
+    // Each conflicting `admit` probes `silent_for` twice: once in `try_register`
+    // and once in `Conflict::new`. Yield on the paused current-thread runtime
+    // until `expected` probes have completed and the waiter has parked.
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+        if target.silent_calls.load(Ordering::Acquire) >= expected {
+            tokio::task::yield_now().await;
+            return;
+        }
+    }
+    panic!(
+        "admit never completed {expected} silent_for probes (saw {})",
+        target.silent_calls.load(Ordering::Acquire)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn admit_wakes_sibling_when_try_register_replaces_disconnected_peer() -> Result<()> {
+    // Exact production interleaving when a peer restarts over a split
+    // Control + Data link (such as native `river-pilot/link/1`):
+    // 1. Old session is still `connected() == true` in `by_host`.
+    // 2. New peer's `Data` enters `admit()`, sees conflict, and parks on `unlinked`.
+    // 3. Old session flips `connected() -> false` (control closed) before calling `unregister`.
+    // 4. New peer's `Control` (same `Arc<dyn Session>`) calls `admit()`, replacing old in `by_host`.
+    // 5. Old session's late `unregister` sees `!Arc::ptr_eq` and is a no-op.
+    // 6. Waiting `Data` MUST wake at elapsed == ZERO via `try_register`'s notify instead of sleeping `STALE_AFTER`.
+    let peers = Arc::new(Peers::default());
+    let old = Arc::new(TrackedInbound {
+        connected: std::sync::atomic::AtomicBool::new(true),
+        silent: Mutex::new(Duration::ZERO),
+        silent_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let old_session: Arc<dyn Session> = old.clone();
+    let new_session: Arc<dyn Session> = Arc::new(TrackedInbound {
+        connected: std::sync::atomic::AtomicBool::new(true),
+        silent: Mutex::new(Duration::ZERO),
+        silent_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    peers.register(Arc::new(Peer::new(
+        "host-a".into(),
+        "box-a".into(),
+        old_session.clone(),
+    )))?;
+
+    let peers_data = peers.clone();
+    let data_session = new_session.clone();
+    let data_task = tokio::spawn(async move {
+        peers_data
+            .admit(Arc::new(Peer::new(
+                "host-a".into(),
+                "box-a".into(),
+                data_session,
+            )))
+            .await
+    });
+    wait_silent_probes(&old, 2).await;
+    assert!(
+        !data_task.is_finished(),
+        "Data admit must wait while old session is still live"
+    );
+
+    // Old control closes (`connected() == false`) before reaching `unregister`.
+    old.connected.store(false, Ordering::Release);
+    // Sibling `Control` arrives and replaces old in `by_host`.
+    peers
+        .admit(Arc::new(Peer::new(
+            "host-a".into(),
+            "box-a".into(),
+            new_session.clone(),
+        )))
+        .await?;
+    // Old session's late `unregister` is a no-op because `by_host` already holds `new_session`.
+    peers.unregister("host-a", &old_session);
+    assert!(
+        peers.listed("host-a", &new_session),
+        "late unregister of replaced session must leave new session listed"
+    );
+
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), data_task)
+        .await
+        .context("Data admit stayed asleep after try_register replaced old session")???;
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "Data admit must wake immediately on replacement without advancing timers"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn admit_wakes_sibling_when_try_register_replaces_stale_peer() -> Result<()> {
+    // Advance paused time past `STALE_AFTER` once so `Instant::now() - STALE_AFTER`
+    // below can never underflow regardless of host boot time.
+    tokio::time::advance(crate::peers::STALE_AFTER + Duration::from_secs(1)).await;
+
+    // Stale-session replacement (`silent >= STALE_AFTER`) also wakes a waiting
+    // sibling at elapsed == ZERO, while a distinct competing session that wakes
+    // still respects the new live link and is refused at its deadline.
+    let peers = Arc::new(Peers::default());
+    let stale_old = Arc::new(TrackedInbound {
+        connected: std::sync::atomic::AtomicBool::new(true),
+        silent: Mutex::new(Duration::ZERO),
+        silent_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let stale_old_session: Arc<dyn Session> = stale_old.clone();
+    let stale_old_peer = Arc::new(Peer::new(
+        "host-a".into(),
+        "box-a".into(),
+        stale_old_session.clone(),
+    ));
+    peers.register(stale_old_peer.clone())?;
+
+    let winner: Arc<dyn Session> = Arc::new(TrackedInbound {
+        connected: std::sync::atomic::AtomicBool::new(true),
+        silent: Mutex::new(Duration::ZERO),
+        silent_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let rival: Arc<dyn Session> = Arc::new(TrackedInbound {
+        connected: std::sync::atomic::AtomicBool::new(true),
+        silent: Mutex::new(Duration::ZERO),
+        silent_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let peers_winner = peers.clone();
+    let winner_data = winner.clone();
+    let winner_task = tokio::spawn(async move {
+        peers_winner
+            .admit(Arc::new(Peer::new(
+                "host-a".into(),
+                "box-a".into(),
+                winner_data,
+            )))
+            .await
+    });
+    wait_silent_probes(&stale_old, 2).await;
+    assert!(!winner_task.is_finished());
+
+    let peers_rival = peers.clone();
+    let rival_session = rival.clone();
+    let rival_task = tokio::spawn(async move {
+        peers_rival
+            .admit(Arc::new(Peer::new(
+                "host-a".into(),
+                "box-a".into(),
+                rival_session,
+            )))
+            .await
+    });
+    wait_silent_probes(&stale_old, 4).await;
+    assert!(!rival_task.is_finished());
+
+    // Make `stale_old` past `STALE_AFTER` while still `connected() == true` and
+    // let `winner` Control replace it directly at t = 0 (15 s before either
+    // waiter's `sleep_until` deadline).
+    *stale_old.silent.lock() = crate::peers::STALE_AFTER;
+    stale_old_peer.set_listed_for_test(tokio::time::Instant::now() - crate::peers::STALE_AFTER);
+    peers
+        .admit(Arc::new(Peer::new(
+            "host-a".into(),
+            "box-a".into(),
+            winner.clone(),
+        )))
+        .await?;
+
+    let started = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(1), winner_task)
+        .await
+        .context("winner Data admit must wake immediately on stale replacement")???;
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "winner Data admit must wake immediately from try_register notify, not its deadline"
+    );
+    assert!(
+        !rival_task.is_finished(),
+        "rival must remain parked while winner stays live"
+    );
+
+    // Paused time auto-advances to rival's original STALE_AFTER deadline, where
+    // rival must still be refused while winner remains listed.
+    let rival_err = rival_task
+        .await?
+        .expect_err("distinct competing session must still be refused after winner took slot");
+    assert!(
+        format!("{rival_err:#}").contains("already linked"),
+        "expected duplicate live-link refusal for rival, got: {rival_err:#}"
+    );
+    assert!(
+        peers.listed("host-a", &winner),
+        "winner session must remain the sole listed peer"
     );
     Ok(())
 }

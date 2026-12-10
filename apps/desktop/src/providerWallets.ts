@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { backend } from './api';
 import { selfHostId } from './hosts';
+import { safeWebUrl } from './openLink';
 import { rowsStore, type Changes } from './rows';
 import type {
   CheckoutTopupView,
@@ -73,22 +74,10 @@ const VALID_RAILS = new Set<ProviderWalletBillingRail>([
   'unknown',
 ]);
 
-/** Validates that `raw` is a clean `https://` URL with no embedded credentials. */
+/** Validates that `raw` is a clean `https://` URL with no embedded credentials or whitespace/control chars. */
 export function isSafeHttpsUrl(raw: string | null | undefined): raw is string {
-  if (!raw || typeof raw !== 'string') return false;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 2048) return false;
-  try {
-    const parsed = new URL(trimmed);
-    return (
-      parsed.protocol === 'https:' &&
-      parsed.hostname.length > 0 &&
-      !parsed.username &&
-      !parsed.password
-    );
-  } catch {
-    return false;
-  }
+  if (!raw || typeof raw !== 'string' || raw.length > 2048) return false;
+  return safeWebUrl(raw, { httpsOnly: true }) !== undefined;
 }
 
 /**

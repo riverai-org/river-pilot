@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { hostOf, useHosts, useOwnerSilence } from './hosts';
 import { animateThreadSpinners } from './threadSpinner';
 import type { Status, Thread } from './types';
-import { sleepLabel } from './threadSleep';
+import { formatWakeTime, sleepLabel } from './threadSleep';
 import { threadShape } from './threadShape';
 
 const labels: Record<Status, string> = {
@@ -74,7 +74,14 @@ export function threadIndicatorState({
         : statusLabel;
   const waiting = (status === 'idle' || status === 'delegating') && delegatedStatus;
   const review = status === 'idle' && ((awaitingReview && !waiting) || waiting === 'ready');
-  const armed = Boolean(persistent && sleep && !sleep.pending && sleep.tick);
+  const armedTick = persistent && sleep && !sleep.pending && sleep.tick ? sleep : undefined;
+  const armed = Boolean(armedTick);
+  const armedNextTick = armedTick ? formatWakeTime(armedTick.until) : undefined;
+  const armedPrefix =
+    status === 'failed' && persistent?.retryAfter
+      ? 'Persistent · quota cooldown'
+      : 'Persistent · armed';
+  const armedLabel = armedNextTick ? `${armedPrefix} · next tick ${armedNextTick}` : armedPrefix;
   const paused = Boolean(persistent && status === 'idle' && queuePaused && !sleep);
   const sleeping = sleep && !sleep.pending && !armed;
   const running = status === 'running' && !sleeping;
@@ -101,7 +108,7 @@ export function threadIndicatorState({
       : hasDraft
         ? 'Unsent draft'
         : armed
-          ? `Persistent · armed${unread ? ' · Unread' : ''}`
+          ? `${armedLabel}${unread ? ' · Unread' : ''}`
           : paused
             ? `Persistent · paused${unread ? ' · Unread' : ''}`
             : sleeping

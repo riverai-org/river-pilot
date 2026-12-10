@@ -950,14 +950,7 @@ mod tests {
                     store.save_thread(&thread)?;
                 }
                 "persistent" => {
-                    store.set_persistent(
-                        &id,
-                        Some(crate::model::Persistence {
-                            tick_secs: 60,
-                            failures: 0,
-                            last_failure: None,
-                        }),
-                    )?;
+                    store.set_persistent(&id, Some(crate::model::Persistence::new(60)))?;
                 }
                 _ => {}
             }

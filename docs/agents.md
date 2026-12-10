@@ -41,11 +41,23 @@ tick is the safety net: when the thread goes idle it arms a deadline
 (`persistent.tickSecs`, 60 minutes by default), an event wake clears it, and
 if nothing woke the thread for the whole interval, plus a fixed delay of up to
 10 minutes taken from a hash of the host and thread ids, River Pilot starts a turn
-with a tick prompt. `sleep_thread` still works and takes precedence; its reminder
-arrives as a request that starts a turn instead of a sidebar alert.
+with a tick prompt. Consecutive zero-tool, silent safety-net ticks
+(`persistent.quietTicks`) double the interval up to 8 hours (or
+`persistent.tickSecs` when configured longer) when `persistent.tickSecs` is at
+least 60 minutes; explicit shorter intervals (`tick_minutes < 60`) stay fixed
+at `persistent.tickSecs`. Any human message, peer event, watch digest, dated
+reminder, or answered question wakes the thread immediately and resets the
+interval; a tick that calls a tool or replies also resets it to
+`persistent.tickSecs`.
+`sleep_thread` still works and takes precedence; its reminder arrives as a
+request that starts a turn instead of a sidebar alert.
 
-A failed turn re-arms with backoff (1, 2, 4… minutes, capped at the interval),
-plus the same kind of fixed delay, up to the backoff. The count behind the
+A transient failed turn re-arms with backoff (1, 2, 4… minutes, capped at the
+interval), plus the same kind of fixed delay, up to the backoff. Terminal quota
+exhaustion (`429` or streamed quota errors) cools down until the provider's
+`reset_at` (or `retry_after_seconds`, capped at 7 days, defaulting to an 8-hour
+floor when absent; `persistent.retryAfter`) instead of retrying every minute,
+and clears immediately if you switch models or resume. The count behind the
 backoff (`persistent.failures`) is of turns that ended failed, disconnected or
 killed since a turn last ended idle, and resets whenever one does;
 `persistent.lastFailure` (its time and reason) keeps the latest such turn
@@ -380,7 +392,7 @@ A bare `#N` names the sender's own PR with that number, including one a delegate
 child attached, which its top-level ancestor holds, whatever the child's parent
 is now. With none, it names the workspace's PR, unless the message names another
 repository. A thread another host runs has its PRs there, so its bare numbers
-get no line. The ordinary `details` reply carries a thread's PRs for its chat
+and short `name#N` references get no line. The ordinary `details` reply carries a thread's PRs for its chat
 (`referencePrs`): every PR it attached, or `null` when this daemon answers from
 its replica of another host's thread. Only prose counts,
 read with a CommonMark parser as the chat's Markdown reads it: references and

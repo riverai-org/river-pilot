@@ -259,6 +259,10 @@ describe('Links to PRs, commits and files', () => {
       { timeoutMsg: 'the scripted turn did not finish' },
     );
     const transcript = '.messages-content';
+    // In commentary and notify_user (no other repository named), bare #41/#42 link to the
+    // workspace repository. In the final reply, river-pilot/sdk#53 names another repository and
+    // neither #41 nor #42 is attached to this thread, so bare #41/#42 stay plain while confirmed
+    // commits and qualified river-pilot/sdk#53 still link.
     await expectLinks(
       transcript,
       [
@@ -267,14 +271,13 @@ describe('Links to PRs, commits and files', () => {
         ['#42', pull(42)],
         ['#41', pull(41)],
         ['5a7eadc316', commit(head)],
-        ['#41', pull(41)],
         [merged, commit(merged)],
-        ['#42', pull(42)],
         ['5a7eadc316', commit(head)],
         ['river-pilot/sdk#53', pull(53, sdk)],
       ],
       'transcript',
     );
+    assert.ok((await $(transcript).getText()).includes(`Merged #41 as ${merged} and opened #42`));
     assert.ok((await $(transcript).getText()).includes('Request 615d93e3 is an id'));
     // A commit link names its commit in a tooltip.
     assert.equal(
@@ -346,7 +349,9 @@ describe('Links to PRs, commits and files', () => {
       'question-answered',
     );
 
-    // A message from another thread.
+    // A message from another thread: with #42 attached to the sending thread, bare #42 resolves
+    // to that thread's own PR even alongside another repository (river-pilot/sdk#53).
+    await workflow(peer, 'attach_pr', { url: pull(42) });
     const sent = await workflow(peer, 'warp', {
       op: 'send',
       thread,

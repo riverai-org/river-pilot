@@ -196,11 +196,7 @@ fn seed(store: &mut Store, scale: f64) -> Result<Seeded> {
     }
     for id in &heavy {
         let mut thread = store.thread(id)?;
-        thread.persistent = Some(Persistence {
-            tick_secs: 3600,
-            failures: 0,
-            last_failure: None,
-        });
+        thread.persistent = Some(Persistence::new(3600));
         store.save_thread(&thread)?;
     }
     for id in &coordinators {

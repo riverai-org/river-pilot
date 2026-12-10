@@ -54,6 +54,15 @@ const ITEMS_PAGE: usize = 512 * 1024;
 /// and keeps the pages it staged; the next continues from them.
 const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// How long one chunk of a whole fetch's final write holds the store.
+const SWAP_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How long whole fetches hold `peer.syncing` before they let a waiting log
+/// pass go first: the fetches queued ahead of a pass share one slice
+/// (`Peer::fetch_slice`), so a pass waits at most this and a page per fetch,
+/// and fetches move for at least this between passes however busy the owner is.
+pub(crate) const FETCH_SLICE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A thread's fields that belong to the hub showing it, not to its owner:
 /// the sidebar order and the unsent draft and scroll place.
 // COMPAT(hub-local fields): removed with the peer tail.
@@ -135,10 +144,12 @@ pub(crate) const REFRESH_IDS: &str = concat!(
 );
 
 /// A whole fetch of a replica arrives in pages, staged in `replica_pages`;
-/// the replica's `items` change once, when it ends (`Store::replica_swap`).
+/// the replica's `items` change when it ends, a chunk at a time, and the
+/// replica is complete only after the last (`Store::replica_swap_chunk`).
 /// `replica_fetch` holds the fetch's `token`, the owner's log cursor its
-/// first page was read at, the item seq its pages reach, and `whole` once
-/// its last page is staged. Every write names the token, so a fetch that
+/// first page was read at, the item seq its pages reach, and `whole`: 1
+/// once its last page is staged, 2 once its swap claims it, when no other
+/// fetch resumes or stages it any more. Every write names the token, so a fetch that
 /// another replaced writes nothing. Triggers drop both tables' rows when
 /// the replica becomes complete or its thread's row goes, whatever does
 /// either, so no fetch continues from an earlier life of the replica.
@@ -182,6 +193,48 @@ fn stage(conn: &rusqlite::Connection, thread_id: &str, items: &[Value]) -> Resul
         )?;
     }
     Ok(())
+}
+
+/// Fails unless the swap of the fetch `token` of `thread_id` still owns its
+/// staging.
+fn swap_owned(conn: &rusqlite::Connection, thread_id: &str, token: &str) -> Result<()> {
+    let owned: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM replica_fetch WHERE thread_id=?1 AND token=?2 AND whole=2)",
+        params![thread_id, token],
+        |row| row.get(0),
+    )?;
+    if !owned {
+        bail!("another fetch of {thread_id} replaced this one");
+    }
+    Ok(())
+}
+
+/// A whole fetch's staged rows becoming its replica's items, a chunk at a
+/// time (`Store::replica_swap_chunk`).
+pub struct Swap {
+    thread_id: String,
+    token: String,
+    generation: String,
+    through: i64,
+    up_to: i64,
+    step: SwapStep,
+    /// How many rows were staged.
+    pub staged: usize,
+    /// The staged bodies that replaced another body held.
+    pub replaced: Vec<Value>,
+    /// The ids held up to `upTo` that the owner no longer has.
+    pub discarded: Vec<Value>,
+}
+
+enum SwapStep {
+    /// Writing the staged rows after this id.
+    Write(String),
+    /// Dropping the held rows not staged, after this id.
+    Discard(String),
+    /// Ending the fetch and setting the deletion cursor.
+    Cursor,
+    /// Dropping the staged rows.
+    Pages,
 }
 
 /// `sent` with its `HUB_LOCAL` fields as `stored`, this hub's row, has them.
@@ -694,10 +747,10 @@ impl Store {
         Ok(written)
     }
 
-    /// The whole fetch of this replica that is under way.
+    /// The whole fetch of this replica that is under way and no swap claims.
     pub fn replica_fetch(&self, thread_id: &str) -> Result<Option<Staging>> {
         let fetch = self.conn.query_row(
-            "SELECT token, generation, seq, after_seq FROM replica_fetch WHERE thread_id=?1",
+            "SELECT token, generation, seq, after_seq FROM replica_fetch WHERE thread_id=?1 AND whole<2",
             [thread_id],
             |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?), row.get(3)?)),
         );
@@ -722,7 +775,7 @@ impl Store {
     /// `reached` and is the last when `whole`. `begins` is the owner's log
     /// cursor a first page was read at: a fetch that begins drops whatever
     /// an earlier one staged. A fetch another replaced stages nothing.
-    fn replica_stage(
+    pub(crate) fn replica_stage(
         &mut self,
         (thread_id, token): (&str, &str),
         items: &[Value],
@@ -738,7 +791,7 @@ impl Store {
             )?;
         }
         let own = tx.execute(
-            "UPDATE replica_fetch SET after_seq=?3, whole=?4 WHERE thread_id=?1 AND token=?2",
+            "UPDATE replica_fetch SET after_seq=?3, whole=?4 WHERE thread_id=?1 AND token=?2 AND whole<2",
             params![thread_id, token, reached, whole],
         )?;
         if own == 0 {
@@ -760,25 +813,24 @@ impl Store {
         .collect())
     }
 
-    /// Ends the fetch `token`. `answer` is what changed since its first
-    /// page was read, which brings the staged pages to one point of the
-    /// owner. In one commit the staged rows, so corrected, replace the
-    /// replica's items up to the owner's `upTo` (a row past it arrived live
-    /// and stays), and `goneThrough` becomes its deletion cursor. A fetch
-    /// another replaced, or whose last page is not staged, replaces nothing.
-    /// Returns how many items were staged, those that replaced another body
-    /// held, and the ids held that the owner no longer has.
-    pub fn replica_swap(
+    /// Begins ending the fetch `token`. `answer` is what changed since its
+    /// first page was read: it brings the staged pages to one point of the
+    /// owner. `replica_swap_chunk` then makes the staged rows the replica's
+    /// items up to the owner's `upTo` (a row past it arrived live and
+    /// stays), and `goneThrough` its deletion cursor. `None` when the thread
+    /// was deleted. A fetch another replaced, or whose last page is not
+    /// staged, replaces nothing.
+    pub fn replica_swap_begin(
         &mut self,
         (thread_id, token): (&str, &str),
         answer: &Value,
-    ) -> Result<(usize, Vec<Value>, Vec<Value>)> {
+    ) -> Result<Option<Swap>> {
         let thread = self.thread(thread_id)?;
         if self.owns(&thread) {
             bail!("thread {thread_id} is owned here; a peer cannot write its items");
         }
         if thread.deleted {
-            return Ok((0, Vec::new(), Vec::new()));
+            return Ok(None);
         }
         let listed = |field: &str| {
             answer[field]
@@ -794,54 +846,154 @@ impl Store {
             bail!("the answer that ends a fetch of {thread_id} names no cursor");
         };
         let tx = self.conn.savepoint()?;
-        let own = tx.execute(
-            "DELETE FROM replica_fetch WHERE thread_id=?1 AND token=?2 AND whole",
+        let claimed = tx.execute(
+            "UPDATE replica_fetch SET whole=2 WHERE thread_id=?1 AND token=?2 AND whole=1",
             params![thread_id, token],
         )?;
-        if own == 0 {
+        if claimed == 0 {
             bail!("another fetch of {thread_id} replaced this one");
         }
+        // Complete only once the last chunk lands, also for a complete replica fetched whole after a rebase.
+        tx.execute(
+            "DELETE FROM replica_complete WHERE thread_id=?1",
+            [thread_id],
+        )?;
         stage(&tx, thread_id, listed("items")?)?;
         tx.execute(
             "DELETE FROM replica_pages WHERE thread_id=?1 AND id IN (SELECT value FROM json_each(?2))",
             params![thread_id, json!(listed("gone")?).to_string()],
         )?;
-        let replaced = rows(
-            &tx,
-            "SELECT json_array(json(s.body), json(i.body)) FROM replica_pages s JOIN items i ON i.thread_id=s.thread_id AND i.id=s.id
-                WHERE s.thread_id=?1 AND i.body<>s.body",
-            [thread_id],
-        )?
-        .into_iter()
-        .filter_map(|mut pair| (pair[0] != pair[1]).then(|| pair[0].take()))
-        .collect();
-        let discarded = rows(
-            &tx,
-            "SELECT json_quote(id) FROM items WHERE thread_id=?1 AND seq<=?2 AND id NOT IN (SELECT id FROM replica_pages WHERE thread_id=?1)",
-            params![thread_id, up_to],
-        )?;
         // No deletion cursor while the rows go in: its trigger would mark each as one an event inserted.
         tx.execute("DELETE FROM replica_gone WHERE thread_id=?1", [thread_id])?;
-        tx.execute(
-            "DELETE FROM items WHERE thread_id=?1 AND seq<=?2",
-            params![thread_id, up_to],
-        )?;
-        let staged = tx.execute(
-            "INSERT INTO items SELECT thread_id,id,body,seq FROM replica_pages WHERE thread_id=?1
-                ON CONFLICT(thread_id,id) DO UPDATE SET body=excluded.body, seq=excluded.seq",
-            [thread_id],
-        )?;
-        tx.execute(
-            "INSERT INTO replica_gone(thread_id,generation,seq) VALUES(?1,?2,?3)",
-            params![thread_id, generation, through],
-        )?;
-        tx.execute(
-            "DELETE FROM replica_gone_unconfirmed WHERE thread_id=?1 AND id NOT IN (SELECT id FROM items WHERE thread_id=?1 AND seq>?2)",
-            params![thread_id, up_to],
-        )?;
-        tx.execute("DELETE FROM replica_pages WHERE thread_id=?1", [thread_id])?;
         tx.commit()?;
-        Ok((staged, replaced, discarded))
+        Ok(Some(Swap {
+            thread_id: thread_id.to_owned(),
+            token: token.to_owned(),
+            generation: generation.to_owned(),
+            through,
+            up_to,
+            step: SwapStep::Write(String::new()),
+            staged: 0,
+            replaced: Vec::new(),
+            discarded: Vec::new(),
+        }))
+    }
+
+    /// Moves `swap` on until `until`, in one commit; whether it has ended.
+    /// The replica stays incomplete until it ends: a reader between two
+    /// chunks may see some rows written, never a complete replica.
+    pub fn replica_swap_chunk(
+        &mut self,
+        swap: &mut Swap,
+        until: std::time::Instant,
+    ) -> Result<bool> {
+        const BATCH: i64 = 256;
+        let thread_id = swap.thread_id.clone();
+        let tx = self.conn.savepoint()?;
+        loop {
+            match &mut swap.step {
+                SwapStep::Write(after) => {
+                    swap_owned(&tx, &thread_id, &swap.token)?;
+                    let (last, count): (Option<String>, i64) = tx
+                        .prepare_cached(
+                            "SELECT max(id), count(*) FROM (SELECT id FROM replica_pages
+                                WHERE thread_id=?1 AND id>?2 ORDER BY id LIMIT ?3)",
+                        )?
+                        .query_row(params![thread_id, after.as_str(), BATCH], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })?;
+                    let Some(last) = last else {
+                        swap.step = SwapStep::Discard(String::new());
+                        continue;
+                    };
+                    let range = params![thread_id, after.as_str(), last];
+                    swap.replaced.extend(
+                        rows(
+                            &tx,
+                            "SELECT json_array(json(s.body), json(i.body)) FROM replica_pages s
+                                JOIN items i ON i.thread_id=s.thread_id AND i.id=s.id
+                                WHERE s.thread_id=?1 AND s.id>?2 AND s.id<=?3 AND i.body<>s.body",
+                            range,
+                        )?
+                        .into_iter()
+                        .filter_map(|mut pair| (pair[0] != pair[1]).then(|| pair[0].take())),
+                    );
+                    tx.prepare_cached(
+                        "INSERT INTO items(thread_id,id,body,seq)
+                            SELECT thread_id,id,body,seq FROM replica_pages WHERE thread_id=?1 AND id>?2 AND id<=?3
+                            ON CONFLICT(thread_id,id) DO UPDATE SET body=excluded.body, seq=excluded.seq
+                            WHERE items.body<>excluded.body OR items.seq<>excluded.seq",
+                    )?
+                    .execute(range)?;
+                    swap.staged += usize::try_from(count)?;
+                    *after = last;
+                }
+                SwapStep::Discard(after) => {
+                    swap_owned(&tx, &thread_id, &swap.token)?;
+                    let gone: Vec<String> = tx
+                        .prepare_cached(
+                            "SELECT id FROM items WHERE thread_id=?1 AND seq<=?2 AND id>?3
+                                AND NOT EXISTS (SELECT 1 FROM replica_pages p WHERE p.thread_id=?1 AND p.id=items.id)
+                                ORDER BY id LIMIT ?4",
+                        )?
+                        .query_map(params![thread_id, swap.up_to, after.as_str(), BATCH], |row| row.get(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    let Some(last) = gone.last() else {
+                        swap.step = SwapStep::Cursor;
+                        continue;
+                    };
+                    *after = last.clone();
+                    for id in gone {
+                        tx.prepare_cached("DELETE FROM items WHERE thread_id=?1 AND id=?2")?
+                            .execute(params![thread_id, id])?;
+                        swap.discarded.push(json!(id));
+                    }
+                }
+                SwapStep::Cursor => {
+                    let own = tx.execute(
+                        "DELETE FROM replica_fetch WHERE thread_id=?1 AND token=?2 AND whole=2",
+                        params![thread_id, swap.token],
+                    )?;
+                    if own == 0 {
+                        bail!("another fetch of {thread_id} replaced this one");
+                    }
+                    tx.execute(
+                        "INSERT INTO replica_gone(thread_id,generation,seq) VALUES(?1,?2,?3)",
+                        params![thread_id, swap.generation, swap.through],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM replica_gone_unconfirmed WHERE thread_id=?1 AND id NOT IN (SELECT id FROM items WHERE thread_id=?1 AND seq>?2)",
+                        params![thread_id, swap.up_to],
+                    )?;
+                    swap.step = SwapStep::Pages;
+                }
+                // A fetch that began since dropped these pages itself and stages its own;
+                // this one fails, so its caller does not mark the replica complete under it.
+                SwapStep::Pages => {
+                    let dropped = tx.execute(
+                        "DELETE FROM replica_pages WHERE rowid IN (SELECT rowid FROM replica_pages WHERE thread_id=?1 LIMIT ?2)
+                            AND NOT EXISTS (SELECT 1 FROM replica_fetch WHERE thread_id=?1)",
+                        params![thread_id, BATCH * 8],
+                    )?;
+                    if dropped == 0 {
+                        let newer: bool = tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM replica_fetch WHERE thread_id=?1)",
+                            [&thread_id],
+                            |row| row.get(0),
+                        )?;
+                        tx.commit()?;
+                        if newer {
+                            bail!("another fetch of {thread_id} began as this one ended");
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+            if std::time::Instant::now() >= until {
+                tx.commit()?;
+                return Ok(false);
+            }
+        }
     }
 
     /// The bodies this replica holds for `ids`, or for every item of the
@@ -2480,7 +2632,7 @@ pub async fn fetch_items(
     thread_id: &str,
     catch_up: &CatchUp,
 ) -> Result<Option<Fetched>> {
-    fetch(core, peer, thread_id, catch_up, false).await
+    fetch(core, peer, thread_id, catch_up, None).await
 }
 
 /// A whole fetch stopped between its pages because a log pass waits for
@@ -2496,14 +2648,14 @@ impl std::fmt::Display for YieldedToTail {
 
 impl std::error::Error for YieldedToTail {}
 
-/// `fetch_items`; with `yield_to_tail`, a whole fetch stops after a staged
-/// page while a log pass waits (`YieldedToTail`).
+/// `fetch_items`; past `yield_at`, a whole fetch stops after a staged page
+/// while a log pass waits (`YieldedToTail`).
 async fn fetch(
     core: &Core,
     peer: &crate::peers::Peer,
     thread_id: &str,
     catch_up: &CatchUp,
-    yield_to_tail: bool,
+    yield_at: Option<tokio::time::Instant>,
 ) -> Result<Option<Fetched>> {
     let kept = |core: &Core| core.state.store.lock().thread(thread_id).is_ok();
     let fetched = |answer: Value, brought: Brought, bytes: usize| {
@@ -2598,7 +2750,7 @@ async fn fetch(
         if !more {
             break (token, cursor, reached);
         }
-        if yield_to_tail && peer.tail_waiting() {
+        if yield_at.is_some_and(|at| tokio::time::Instant::now() >= at) && peer.tail_waiting() {
             return Err(YieldedToTail.into());
         }
         staged = Some((token, cursor, reached));
@@ -2638,14 +2790,29 @@ pub fn apply_fetched(
     let thread_id = answer["threadId"]
         .as_str()
         .context("items_since answer names no thread")?;
-    let (thread, (items, replaced, discarded)) = {
+    let (thread, swap) = {
         let mut store = core.state.store.lock();
         let thread = store.thread(thread_id)?;
         if thread.host != peer {
             bail!("thread {thread_id} is not {peer}'s");
         }
-        (thread, store.replica_swap((thread_id, token), answer)?)
+        (
+            thread,
+            store.replica_swap_begin((thread_id, token), answer)?,
+        )
     };
+    let Some(mut swap) = swap else {
+        return Ok(0);
+    };
+    while !core.state.store.lock_fair(|store| {
+        store.replica_swap_chunk(&mut swap, std::time::Instant::now() + SWAP_SLICE)
+    })? {}
+    let Swap {
+        staged: items,
+        replaced,
+        discarded,
+        ..
+    } = swap;
     if !discarded.is_empty() {
         core.emit_from(
             peer,
@@ -2920,6 +3087,13 @@ async fn complete_from(
     let fetching = std::time::Instant::now();
     let (one_at_a_time, mut ends, catch_up, generation, fetched) = loop {
         let one_at_a_time = peer.syncing.clone().lock_owned().await;
+        let yield_at = {
+            let mut slice = peer.fetch_slice.lock();
+            match *slice {
+                Some(at) if peer.tail_waiting() => at,
+                _ => *slice.insert(tokio::time::Instant::now() + FETCH_SLICE),
+            }
+        };
         if core.state.store.lock().replica_complete(thread_id)? {
             return Ok(());
         }
@@ -2946,7 +3120,7 @@ async fn complete_from(
                 peer.generation.load(std::sync::atomic::Ordering::Relaxed),
             )
         };
-        let fetched = fetch(core, &peer, thread_id, &catch_up, true).await;
+        let fetched = fetch(core, &peer, thread_id, &catch_up, Some(yield_at)).await;
         if fetched
             .as_ref()
             .is_err_and(|error| error.is::<YieldedToTail>())

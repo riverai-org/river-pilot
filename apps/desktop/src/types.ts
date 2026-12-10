@@ -90,7 +90,12 @@ export interface Thread {
   reminder?: { until: string; text: string } | null;
   retry?: RetryState | null;
   /** Never idles: events wake it and an armed tick in `sleep` is the safety net. */
-  persistent?: { tickSecs: number; failures?: number } | null;
+  persistent?: {
+    tickSecs: number;
+    failures?: number;
+    quietTicks?: number;
+    retryAfter?: string;
+  } | null;
   /** The open task the thread went idle with, and the nudge that brings it back. */
   nudge?: { task?: string; due?: string; count?: number; request?: string } | null;
   /** Sorted first within its placement; pins its warp's run. */
@@ -641,6 +646,7 @@ export interface PullRequest {
     name: string;
     state: 'failed' | 'pending' | 'passed' | 'skipped' | 'cancelled';
     link: string;
+    required?: boolean;
   }[];
   mergeable: string;
   mergeStateStatus?: string;

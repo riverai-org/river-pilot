@@ -141,6 +141,9 @@ pub const LOCAL: &[&str] = &[
     // Deleted threads whose rows this host has purged; each host purges
     // its own copy (`crate::purge`).
     "purged_threads",
+    // Per-host cache of GitHub PR previews and non-PR misses for the thread PRs
+    // side panel (`crate::pr_mentions`); never replicated.
+    "pr_preview_cache",
     // The phones paired with this daemon (`crate::phone_pairing`): each
     // pairs with one daemon, never with its peers.
     "paired_phones",
@@ -184,19 +187,21 @@ pub fn watch_commits(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.wal_hook(Some(committed_and_signal))
 }
 
-/// Like `watch_commits`, and also invokes `on_checkpoint(pages)` when a
-/// commit reaches `CHECKPOINT_PAGES` so a per-store background checkpointer
-/// can run `PRAGMA wal_checkpoint(PASSIVE)` off the write connection.
+/// Like `watch_commits`, and also invokes `on_commit(pages)` on every WAL
+/// commit so a per-store background checkpointer can track dirty WAL age and
+/// run `PRAGMA wal_checkpoint(PASSIVE)` off the write connection.
 pub(crate) fn watch_commits_with(
     conn: &mut Connection,
-    mut on_checkpoint: impl FnMut(i32) + Send + 'static,
+    mut on_commit: impl FnMut(i32) + Send + 'static,
 ) -> rusqlite::Result<()> {
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
     conn.wal_hook(Some(move |_: &mut Wal, pages: i32| {
+        // Record commit completion BEFORE waking readers on `COMMITTED` so
+        // readers woken by this commit see the updated commit counter.
+        on_commit(pages);
         COMMITTED.notify_waiters();
         if pages >= CHECKPOINT_PAGES {
             WAL_CHECKPOINT_NEEDED.notify_one();
-            on_checkpoint(pages);
         }
         Ok(())
     }))

@@ -240,6 +240,11 @@ pub fn mentions(text: &str, known: &Known) -> Vec<String> {
     let listed_as =
         |name: &str| -> Vec<&Repo> { listed.iter().filter(|repo| repo.name() == name).collect() };
     let resolve = |name: &str| -> Option<Repo> {
+        // Without the thread's complete PRs, another owner's repository with the
+        // same short name could be attached, so short names cannot be resolved uniquely.
+        if known.prs == PrContext::Unknown {
+            return None;
+        }
         let name = name.to_ascii_lowercase();
         match paths(&name).len() {
             0 => match listed_as(&name)[..] {

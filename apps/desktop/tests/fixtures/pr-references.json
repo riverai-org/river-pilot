@@ -30,10 +30,10 @@
       "expected": []
     },
     {
-      "name": "unknown PRs leave a bare number plain",
-      "text": "#12 merged; acme/infra#3 next.",
+      "name": "unknown PRs leave bare numbers and short names plain",
+      "text": "#12 merged; widgets#13, hardware#14, and acme/infra#3 next.",
       "prs": null,
-      "listed": ["acme/widgets"],
+      "listed": ["acme/widgets", "acme/hardware"],
       "expected": ["https://github.com/acme/infra/pull/3"]
     },
     {

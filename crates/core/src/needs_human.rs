@@ -589,6 +589,54 @@ impl NeedsHuman {
     }
 }
 
+/// Maximum number of recent resolved needs included in `state` and `read_thread` payloads.
+pub(crate) const RESOLVED_NEEDS_LIMIT: usize = 50;
+
+/// Compact representation of a resolved need for `state` (`resolvedNeeds`) and
+/// `read_thread` (`resolvedNeeds` and resolved entries of `humanDecisions`).
+/// Strips the duplicated `declaration`, `context`, `body`, `options`,
+/// `recommendation`, `recommendations`, `blockedOn`, `priority`, and `pr` blobs
+/// while keeping every identifier, link, `question`, resolution field, and
+/// recorded user `answer` that callers inspect.
+pub(crate) fn lean_resolved_need(need: Value) -> Value {
+    let mut out = json!({
+        "id": need["id"],
+        "kind": need["kind"],
+        "threadId": need["threadId"],
+        "threadTitle": need["threadTitle"],
+        "title": need["title"],
+        "url": need["url"],
+        "resolution": need["resolution"],
+        "resolvedAt": need["resolvedAt"],
+        "resolved": need["resolved"],
+    });
+    if let Some(question) = need
+        .get("question")
+        .and_then(Value::as_str)
+        .filter(|q| !q.trim().is_empty())
+        .or_else(|| {
+            need.pointer("/declaration/question")
+                .and_then(Value::as_str)
+                .filter(|q| !q.trim().is_empty())
+        })
+    {
+        out["question"] = json!(question);
+    }
+    if let Some(question_id) = need.get("questionId").filter(|v| !v.is_null()) {
+        out["questionId"] = question_id.clone();
+    }
+    if let Some(answer) = need.get("answer").filter(|v| !v.is_null()) {
+        out["answer"] = answer.clone();
+    }
+    if let Some(pr_state) = need.get("prState").filter(|v| !v.is_null()) {
+        out["prState"] = pr_state.clone();
+    }
+    if let Some(via) = need.get("via").filter(|v| !v.is_null()) {
+        out["via"] = via.clone();
+    }
+    out
+}
+
 impl Store {
     pub(crate) fn needs_schema(conn: &Connection) -> Result<()> {
         crate::store::atomically_conn(conn, "needs_schema", |conn| {
@@ -791,6 +839,7 @@ impl Store {
                     [&url],
                 )?
                 .pop()
+                && is_newer_pr(&pr, need.pr.as_ref())
             {
                 need.pr = Some(pr);
             }
@@ -1290,14 +1339,45 @@ impl Store {
         self.listed_resolutions(thread)
     }
 
-    /// The needs `need_resolutions` lists, without first resolving settled
-    /// ones; safe on a read-only connection.
+    /// Backfills a legacy row's `$.answer` from its stored question item if
+    /// missing, then compacts the resolved row via `lean_resolved_need`.
+    pub(crate) fn compact_resolved_need(&self, mut row: Value) -> Result<Value> {
+        self.attach_resolution_answer(&mut row)?;
+        Ok(lean_resolved_need(row))
+    }
+
+    /// The newest resolved needs for `thread` (or globally when `None`), in
+    /// lean shape, without first resolving settled ones; safe on a read-only
+    /// connection.
     pub(crate) fn listed_resolutions(&self, thread: Option<&str>) -> Result<Vec<Value>> {
         rows(
             &self.conn,
-            "SELECT body FROM human_decisions WHERE (?1 IS NULL OR thread_id=?1) AND json_extract(body,'$.resolved')=1 ORDER BY json_extract(body,'$.resolvedAt') DESC LIMIT 100",
-            [thread],
-        )
+            "SELECT body FROM human_decisions WHERE (?1 IS NULL OR thread_id=?1) AND json_extract(body,'$.resolved')=1 ORDER BY json_extract(body,'$.resolvedAt') DESC, rowid DESC LIMIT ?2",
+            params![thread, RESOLVED_NEEDS_LIMIT as i64],
+        )?
+        .into_iter()
+        .map(|row| self.compact_resolved_need(row))
+        .collect()
+    }
+
+    /// The newest resolved needs belonging to `thread_ids`, in lean shape;
+    /// safe on a read-only connection.
+    pub(crate) fn listed_resolutions_for_threads(
+        &self,
+        thread_ids: &HashSet<&str>,
+    ) -> Result<Vec<Value>> {
+        if thread_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<&str> = thread_ids.iter().copied().collect();
+        rows(
+            &self.conn,
+            "SELECT body FROM human_decisions WHERE thread_id IN (SELECT value FROM json_each(?1)) AND json_extract(body,'$.resolved')=1 ORDER BY json_extract(body,'$.resolvedAt') DESC, rowid DESC LIMIT ?2",
+            params![serde_json::to_string(&ids)?, RESOLVED_NEEDS_LIMIT as i64],
+        )?
+        .into_iter()
+        .map(|row| self.compact_resolved_need(row))
+        .collect()
     }
 
     /// Resolved decision cards for one thread, newest first (bounded to 100),
@@ -1394,7 +1474,7 @@ impl Store {
     /// answer payload directly.
     pub(crate) fn attach_resolution_answer(&self, decision: &mut Value) -> Result<()> {
         if decision["resolved"] != true
-            || decision.get("answer").is_some()
+            || decision.get("answer").is_some_and(|v| !v.is_null())
             || !matches!(
                 decision["resolution"].as_str(),
                 Some("answered" | "not answered")
@@ -1569,14 +1649,32 @@ impl Store {
         Ok(())
     }
 
-    /// The PR URL and declaring thread of each unresolved PR-linked need whose
-    /// PR the attached-PR refresh does not poll and is due a read
-    /// (`refresh_interval`). A decision outlives its PR, so its PR stops
+    /// Local active threads whose open PRs are due a background refresh:
+    /// deleted, retired, and peer-host threads are excluded, while locally
+    /// attached PRs from a local delegated child under an active remote parent
+    /// (`$.via`) remain polled here.
+    pub(crate) fn pr_refresh_threads(&self, sweep: bool) -> Result<Vec<String>> {
+        Ok(rows(
+            &self.conn,
+            "SELECT json_quote(p.thread_id) FROM prs p JOIN threads t ON t.id=p.thread_id WHERE json_extract(p.body,'$.state')='OPEN' AND json_extract(t.body,'$.deleted') IS NOT 1 AND json_extract(t.body,'$.placement')!='retired' AND (json_extract(t.body,'$.host') IN (SELECT host FROM local_host) OR EXISTS(SELECT 1 FROM threads v WHERE v.id=json_extract(p.body,'$.via') AND json_extract(v.body,'$.deleted') IS NOT 1 AND json_extract(v.body,'$.host') IN (SELECT host FROM local_host))) AND (?1 OR (json_extract(p.body,'$.mergeable')='UNKNOWN' AND julianday(json_extract(p.body,'$.unknownSince'))>julianday('now',?2))) GROUP BY p.thread_id",
+            params![
+                sweep,
+                format!("-{} seconds", UNKNOWN_RETRY_WINDOW.num_seconds())
+            ],
+        )?
+        .into_iter()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect())
+    }
+
+    /// The PR URL and declaring thread of each unresolved PR-linked need on
+    /// this host whose PR the attached-PR refresh does not poll and is due a
+    /// read (`refresh_interval`). A decision outlives its PR, so its PR stops
     /// being polled once a fetch succeeds and finds it merged or closed.
     pub(crate) fn decision_prs_to_refresh(&self) -> Result<Vec<(String, String)>> {
         rows(
             &self.conn,
-            "SELECT json_array(json_extract(d.body,'$.prUrl'),json_extract(d.body,'$.threadId'),json_extract(d.body,'$.lastCheckedAt'),json_object('state',json_extract(d.body,'$.pr.state'),'mergeable',json_extract(d.body,'$.pr.mergeable'),'unknownSince',json_extract(d.body,'$.pr.unknownSince'))) FROM human_decisions d WHERE json_extract(d.body,'$.prUrl') IS NOT NULL AND d.thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1) AND (json_extract(d.body,'$.lastCheckedAt') IS NULL OR julianday(json_extract(d.body,'$.lastCheckedAt'))<=julianday('now',?1)) AND json_extract(d.body,'$.resolved') IS NOT 1 AND (json_extract(d.body,'$.declaredKind') IS NOT 'decision' OR json_extract(d.body,'$.declaredAction') IS 1 OR json_extract(d.body,'$.pr.checks') IS NULL OR json_extract(d.body,'$.pr.error') IS NOT NULL OR coalesce(json_extract(d.body,'$.prState'),'OPEN') NOT IN ('MERGED','CLOSED')) AND NOT EXISTS(SELECT 1 FROM prs p WHERE lower(json_extract(p.body,'$.url'))=json_extract(d.body,'$.prUrl') AND json_extract(p.body,'$.state')='OPEN') GROUP BY json_extract(d.body,'$.prUrl')",
+            "SELECT json_array(json_extract(d.body,'$.prUrl'),json_extract(d.body,'$.threadId'),json_extract(d.body,'$.lastCheckedAt'),json_object('state',json_extract(d.body,'$.pr.state'),'mergeable',json_extract(d.body,'$.pr.mergeable'),'unknownSince',json_extract(d.body,'$.pr.unknownSince'))) FROM human_decisions d JOIN threads t ON t.id=d.thread_id WHERE json_extract(d.body,'$.prUrl') IS NOT NULL AND json_extract(t.body,'$.deleted') IS NOT 1 AND json_extract(t.body,'$.host') IN (SELECT host FROM local_host) AND (json_extract(d.body,'$.lastCheckedAt') IS NULL OR julianday(json_extract(d.body,'$.lastCheckedAt'))<=julianday('now',?1)) AND json_extract(d.body,'$.resolved') IS NOT 1 AND (json_extract(d.body,'$.declaredKind') IS NOT 'decision' OR json_extract(d.body,'$.declaredAction') IS 1 OR json_extract(d.body,'$.pr.checks') IS NULL OR json_extract(d.body,'$.pr.error') IS NOT NULL OR coalesce(json_extract(d.body,'$.prState'),'OPEN') NOT IN ('MERGED','CLOSED')) AND NOT EXISTS(SELECT 1 FROM prs p JOIN threads pt ON pt.id=p.thread_id WHERE lower(json_extract(p.body,'$.url'))=json_extract(d.body,'$.prUrl') AND json_extract(p.body,'$.state')='OPEN' AND json_extract(pt.body,'$.deleted') IS NOT 1 AND json_extract(pt.body,'$.placement')!='retired' AND (json_extract(pt.body,'$.host') IN (SELECT host FROM local_host) OR EXISTS(SELECT 1 FROM threads v WHERE v.id=json_extract(p.body,'$.via') AND json_extract(v.body,'$.deleted') IS NOT 1 AND json_extract(v.body,'$.host') IN (SELECT host FROM local_host)))) GROUP BY json_extract(d.body,'$.prUrl')",
             [format!("-{} seconds", UNKNOWN_RETRY.num_seconds())],
         )?
         .into_iter()
@@ -1595,6 +1693,21 @@ impl Store {
             ))
         })
         .collect()
+    }
+
+    /// Records a failed decision-PR refresh on both matching unresolved
+    /// decisions and any matching attached `prs` row, so a retired thread's
+    /// previously green attachment cannot hide the newer failure.
+    pub(crate) fn record_decision_pr_error(&self, url: &str, error: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE human_decisions SET body=json_set(body,'$.pr.error',?2) WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)",
+            params![url, error],
+        )?;
+        self.conn.execute(
+            "UPDATE prs SET body=json_set(body,'$.error',?2) WHERE lower(json_extract(body,'$.url'))=lower(?1)",
+            params![url, error],
+        )?;
+        Ok(())
     }
 }
 
@@ -1847,15 +1960,51 @@ pub async fn publish_periodically(core: &Core, period: Duration) {
 
 pub async fn refresh_decisions(core: &Core) -> Result<()> {
     let decisions = core.state.store.lock().decision_prs_to_refresh()?;
-    for (url, thread) in decisions {
-        let (url, thread) = (url.as_str(), thread.as_str());
-        core.state.store.lock().conn.execute("UPDATE human_decisions SET body=json_set(body,'$.lastCheckedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE json_extract(body,'$.resolved') IS NOT 1 AND json_extract(body,'$.prUrl')=?1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", [url])?;
-        if let Err(error) =
-            crate::workflow::execute(core, thread, "pr_status", json!({"url":url}), false).await
-        {
-            core.state.store.lock().conn.execute("UPDATE human_decisions SET body=json_set(body,'$.pr.error',?2) WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", params![url, format!("{error:#}")])?;
-            tracing::warn!(%url, error = format!("{error:#}"), "refreshing needs-you decision PR");
+    if decisions.is_empty() {
+        return Ok(());
+    }
+    {
+        let store = core.state.store.lock();
+        for (url, _) in &decisions {
+            store.conn.execute("UPDATE human_decisions SET body=json_set(body,'$.lastCheckedAt',strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE json_extract(body,'$.resolved') IS NOT 1 AND json_extract(body,'$.prUrl')=?1 AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)", [url.as_str()])?;
         }
     }
+    let results =
+        futures_util::future::join_all(decisions.into_iter().map(|(url, thread)| async move {
+            if let Err(error) =
+                crate::workflow::execute(core, &thread, "pr_status", json!({"url": url}), false)
+                    .await
+            {
+                core.state
+                    .store
+                    .lock()
+                    .record_decision_pr_error(url.as_str(), &format!("{error:#}"))?;
+                tracing::warn!(%url, error = format!("{error:#}"), "refreshing needs-you decision PR");
+            }
+            Ok::<(), anyhow::Error>(())
+        }))
+        .await;
+    for result in results {
+        result?;
+    }
     Ok(())
+}
+
+/// Whether `candidate` (from `prs`) is at least as fresh as `current` (from
+/// `human_decisions.pr`), so a fresher decision-PR refresh is not hidden by a
+/// stale attached-PR row on an unrelated retired thread.
+fn is_newer_pr(candidate: &Value, current: Option<&Value>) -> bool {
+    let Some(current) = current else {
+        return true;
+    };
+    let parsed = |value: &Value| {
+        value["lastCheckedAt"]
+            .as_str()
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+    };
+    match (parsed(candidate), parsed(current)) {
+        (Some(candidate_at), Some(current_at)) => candidate_at >= current_at,
+        (_, None) => true,
+        (None, Some(_)) => false,
+    }
 }

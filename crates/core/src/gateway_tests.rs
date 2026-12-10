@@ -203,14 +203,7 @@ fn a_persistent_thread_tick_and_the_gateway_resume_never_both_queue() -> Result<
     let root = tempfile::tempdir()?;
     let mut store = Store::open(root.path())?;
     let id = create(&mut store, "Standing watch")?;
-    store.set_persistent(
-        &id,
-        Some(Persistence {
-            tick_secs: 600,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    store.set_persistent(&id, Some(Persistence::new(600)))?;
     accept(&mut store, &id, Caller::User)?;
     fail(&mut store, &id, Some(gateway_failure()))?;
     let thread = store.thread(&id)?;
@@ -234,14 +227,7 @@ fn a_persistent_thread_tick_and_the_gateway_resume_never_both_queue() -> Result<
     assert_eq!(store.queued(Some(&id))?.len(), 1);
 
     let late = create(&mut store, "Late watch")?;
-    store.set_persistent(
-        &late,
-        Some(Persistence {
-            tick_secs: 600,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    store.set_persistent(&late, Some(Persistence::new(600)))?;
     accept(&mut store, &late, Caller::User)?;
     fail(&mut store, &late, Some(gateway_failure()))?;
     let woke = store.wake_requests_due("2099-06-15T16:00:00.000Z")?;

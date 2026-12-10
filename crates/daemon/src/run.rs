@@ -145,8 +145,26 @@ pub fn run_daemon_to_its_end(
         .thread_name(thread_name)
         .build()
         .context("starting the tokio runtime")?;
-    let stopped = runtime.block_on(run_daemon(dirs, isolation));
+    let mut shutdown_core: Option<Core> = None;
+    let stopped = runtime.block_on(run_daemon_inner(dirs, isolation, Some(&mut shutdown_core)));
     drop(runtime);
+    // Run the clean-shutdown WAL fence & checkpoint strictly AFTER
+    // `drop(runtime)` has finished all Tokio tasks (which may still record
+    // interrupted tool calls while stopping) so no runtime task can commit
+    // after `store-boot-state` is marked `clean`.
+    if stopped.is_ok()
+        && let Some(core) = shutdown_core
+    {
+        if let Some(mut store) = core
+            .state
+            .store
+            .try_lock_for(river_pilot_core::store::SHUTDOWN_CHECKPOINT_TIMEOUT)
+        {
+            store.checkpoint_for_shutdown();
+        } else {
+            warn!("store lock still held after runtime drop; skipping clean shutdown boot marker");
+        }
+    }
     river_pilot_harness::environment::kill_shared_leaders();
     stopped
 }
@@ -178,6 +196,14 @@ pub fn run_daemon_to_its_end(
 pub async fn run_daemon(
     dirs: &Dirs,
     isolation: river_pilot_harness::isolation::ToolIsolation,
+) -> Result<Stopped> {
+    run_daemon_inner(dirs, isolation, None).await
+}
+
+async fn run_daemon_inner(
+    dirs: &Dirs,
+    isolation: river_pilot_harness::isolation::ToolIsolation,
+    shutdown_core: Option<&mut Option<Core>>,
 ) -> Result<Stopped> {
     let started = Instant::now();
     fs_err::create_dir_all(&dirs.root)?;
@@ -523,6 +549,20 @@ pub async fn run_daemon(
         let settled = core.state.agent.settle_external_approvals(&core);
         river_pilot_core::process::record_stop(&core);
         drop(sessions);
+        // Drain most WAL frames before returning so final shutdown checkpoint
+        // after `drop(runtime)` completes in milliseconds; do not mark `clean`
+        // or fence writes yet because runtime tasks shutting down during
+        // `drop(runtime)` may still record interrupted tool calls.
+        let pre_flush_core = core.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let store = pre_flush_core.state.store.lock();
+            let _ = store
+                .checkpoint_wal_passive(river_pilot_core::store::SHUTDOWN_CHECKPOINT_TIMEOUT);
+        })
+        .await;
+        if let Some(slot) = shutdown_core {
+            *slot = Some(core.clone());
+        }
         fs_err::remove_file(&dirs.socket).ok();
         let restart = match stopped {
             Ok(restart) => {
@@ -1346,6 +1386,18 @@ async fn serve(
         // also when heal dies.
         let _drain = river_pilot_core::agent::drain(core);
         info!(peer = %describe_peer(peer_pid), "draining for an upgrade");
+        // Checkpoint the WAL before confirming the drain so an updater
+        // restart starts with committed frames flushed to the main DB.
+        let drain_core = core.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let store = drain_core.state.store.lock();
+            if let Err(error) =
+                store.checkpoint_wal_passive(river_pilot_core::store::SHUTDOWN_CHECKPOINT_TIMEOUT)
+            {
+                warn!(%error, "WAL checkpoint while draining for upgrade");
+            }
+        })
+        .await;
         out.send(json!({ "draining": true }).to_string().into())
             .await
             .context("the drain's writer is gone")?;

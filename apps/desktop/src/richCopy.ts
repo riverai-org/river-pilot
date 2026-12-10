@@ -1460,8 +1460,8 @@ export function selectionClipboard(container: HTMLElement): RichClipboardData | 
     within = summary;
   }
 
-  // Fenced code blocks and tool `<pre>` blocks stay pure plain text.
-  if (within.closest('pre')) {
+  // Fenced code blocks, tool `<pre>` blocks, diffs, and read-only CodeMirror views stay pure plain text.
+  if (within.closest('pre, .changes-diff, .inline-diff, .cm-content')) {
     return { plain: selection.toString() };
   }
 
@@ -1537,6 +1537,37 @@ export function elementRichHtml(root: Element): string | undefined {
   sanitized.append(...sanitizeChildren(root, doc));
   if (!hasRichMarkup(sanitized)) return undefined;
   return serializeFragment(sanitized, doc);
+}
+
+function preformattedRoot(root: Element): Element | null {
+  if (root.matches('pre, .changes-diff, .inline-diff, .cm-content')) return root;
+  if (root.children.length === 1 && root.firstElementChild?.matches('pre')) {
+    const hasOutsideText = Array.from(root.childNodes).some(
+      (node) => node.nodeType === Node.TEXT_NODE && (node.textContent ?? '').trim().length > 0,
+    );
+    if (!hasOutsideText) return root.firstElementChild;
+  }
+  return null;
+}
+
+/**
+ * Serializes a rendered reading container into clean `text/plain` (stripping
+ * UI chrome, hidden TeX annotations, and closed details bodies) alongside
+ * clean semantic `text/html` when rich markup is present.
+ */
+export function elementClipboard(root: Element): RichClipboardData | undefined {
+  const pre = preformattedRoot(root);
+  if (pre) {
+    const plain = pre.textContent ?? '';
+    return plain.trim() ? { plain } : undefined;
+  }
+  const doc = root.ownerDocument;
+  const clone = doc.createDocumentFragment();
+  for (const child of root.childNodes) clone.append(child.cloneNode(true));
+  const plain = fragmentToPlainText(clone);
+  if (!plain.trim()) return undefined;
+  const html = elementRichHtml(root);
+  return html ? { plain, html } : { plain };
 }
 
 /**

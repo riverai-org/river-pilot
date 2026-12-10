@@ -1,5 +1,5 @@
-import { memo, useCallback, useContext, useRef, type ReactNode } from 'react';
-import { copyShownRichText } from './contentActions';
+import { memo, useCallback, useContext, useLayoutEffect, useRef, type ReactNode } from 'react';
+import { copyMessageClicked, registerMessageCopy } from './ContentContextMenu';
 import { shouldOfferReader } from './readerStore';
 import { elementRichHtml, markdownToRichHtml, messageMarkdownBody } from './richCopy';
 import { CutText } from './transcriptView';
@@ -44,6 +44,12 @@ export const MessageMeta = memo(function MessageMeta({
     }
     return markdownToRichHtml(text, { breaks: item.kind === 'user' || item.kind === 'peer' });
   }, [item.kind, text]);
+  useLayoutEffect(() => {
+    if (cut || !text.trim()) return;
+    const article = meta.current?.closest('article.message');
+    if (!article) return;
+    return registerMessageCopy(article, { text, html: messageHtml, fail });
+  }, [cut, text, messageHtml, fail]);
   const forkFrom =
     forkAt ??
     (item.state === 'complete' && (item.kind === 'user' || item.kind === 'assistant')
@@ -65,7 +71,7 @@ export const MessageMeta = memo(function MessageMeta({
           aria-label="Copy message"
           title="Copy"
           onClick={(event) => {
-            copyShownRichText(text, messageHtml(), event.currentTarget, fail);
+            copyMessageClicked(text, event.currentTarget, fail, messageHtml());
           }}
         >
           <CopyIcon />

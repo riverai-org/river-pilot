@@ -2402,3 +2402,47 @@ async fn flag_schema_version_protects_rollback_while_flagged_threads_exist() -> 
     );
     Ok(())
 }
+
+#[test]
+fn only_structured_notice_tick_enables_silent_folding_never_identical_user_text()
+-> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut store = Store::open(root.path())?;
+    let id = crate::store_tests::create(&mut store, root.path())?;
+    let exact_tick_text = "Tick: no event woke you for 60 minutes. Read your scratchpad.";
+
+    // 1. A real scheduled `Notice::Tick` enables silent folding.
+    let tick = store.enqueue_reminder(&id, crate::message::Notice::Tick { minutes: 60 })?;
+    assert!(
+        crate::action::is_silent_fold_tick(&tick, &[]),
+        "structured Notice::Tick must enable fold_if_silent"
+    );
+
+    // 2. A user message carrying the EXACT identical tick text MUST NOT fold.
+    let user_same_text = store.enqueue(&id, exact_tick_text.into(), Vec::new(), Vec::new())?;
+    assert!(
+        !crate::action::is_silent_fold_tick(&user_same_text, &[]),
+        "human user message with identical tick text must NEVER enable fold_if_silent"
+    );
+
+    // 3. A `Notice::Reminder` carrying identical tick text MUST NOT fold.
+    let reminder_same_text = store.enqueue_reminder(
+        &id,
+        crate::message::Notice::Reminder {
+            text: exact_tick_text.into(),
+        },
+    )?;
+    assert!(
+        !crate::action::is_silent_fold_tick(&reminder_same_text, &[]),
+        "Notice::Reminder with identical tick text must NEVER enable fold_if_silent"
+    );
+
+    // 4. An unstructured legacy scheduled row (`message: None`) MUST NOT fold by wording.
+    let mut legacy = tick.clone();
+    legacy.message = None;
+    assert!(
+        !crate::action::is_silent_fold_tick(&legacy, &[]),
+        "unstructured message=None row must NEVER trigger prompt-text matching"
+    );
+    Ok(())
+}

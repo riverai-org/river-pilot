@@ -23,6 +23,20 @@ export type NoticeFacts = Pick<
   'status' | 'placement' | 'hold' | 'sleep' | 'setup' | 'movedTo' | 'delegation' | 'persistent'
 >;
 
+/**
+ * Whether a persistent thread is paused in quota cooldown after a terminal
+ * quota error (`status === 'failed'` with `persistent.retryAfter` and no
+ * non-tick sleep reminder), so explicit Resume can clear the cooldown and try
+ * again immediately.
+ */
+export function isQuotaCooldown(thread: Pick<Thread, 'status' | 'persistent' | 'sleep'>): boolean {
+  return (
+    thread.status === 'failed' &&
+    Boolean(thread.persistent?.retryAfter) &&
+    (!thread.sleep || Boolean(thread.sleep.tick))
+  );
+}
+
 const applies: Record<ThreadNoticeKind, (thread: NoticeFacts) => boolean> = {
   moved: (thread) => !!thread.movedTo,
   retired: (thread) => thread.placement === 'retired',
@@ -32,12 +46,16 @@ const applies: Record<ThreadNoticeKind, (thread: NoticeFacts) => boolean> = {
     !!thread.sleep && !thread.sleep.pending && !(thread.persistent && thread.sleep.tick),
   // The threads `canRestore` in SessionRestore offers Resume to, less the
   // retired ones the rule above already took.
-  stopped: (thread) =>
-    thread.status === 'disconnected' &&
-    !thread.hold &&
-    !thread.sleep &&
-    !thread.setup &&
-    thread.delegation !== 'finished',
+  stopped: (thread) => {
+    const quota = isQuotaCooldown(thread);
+    return (
+      (thread.status === 'disconnected' || quota) &&
+      !thread.hold &&
+      (quota || !thread.sleep) &&
+      !thread.setup &&
+      thread.delegation !== 'finished'
+    );
+  },
 };
 
 /**

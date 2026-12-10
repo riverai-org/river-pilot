@@ -147,6 +147,26 @@ describe('composer drafts', () => {
     expect(composerDraft(t)).toEqual({ text: '', attachments: [] });
   });
 
+  it('saves pictures linked by name for an older build, and reads them back unlinked', async () => {
+    const disk = store();
+    const t = thread();
+    const path = `/h/attachments/${'a'.repeat(64)}.png`;
+    const picture = { path, name: 'Image 1', mediaType: 'image/png' };
+    composerDraft(t);
+    updateComposerDraft(t.id, () => ({ text: 'Why is Image 1 cut off?', attachments: [picture] }));
+    await flushDrafts();
+    const saved = disk.disk.get(t.id)!;
+    expect(saved.text).toBe(`Why is Image 1 cut off?\n\n[Image 1](<${path}>)`);
+    // In memory the composer still holds no link.
+    expect(composerDraft(t).text).toBe('Why is Image 1 cut off?');
+    const reopened = { ...saved, threadId: crypto.randomUUID() };
+    loadDrafts([reopened]);
+    expect(composerDraft({ id: reopened.threadId, draft: '' })).toEqual({
+      text: 'Why is Image 1 cut off?',
+      attachments: [picture],
+    });
+  });
+
   it('keeps text typed while the send was being saved', async () => {
     const disk = store();
     const t = thread();

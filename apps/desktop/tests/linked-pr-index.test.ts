@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { workflow } from '../src/api';
 import { setHostsForTest } from '../src/hosts';
-import { PEER_INDEX_FLOOR_MS, followPrIndex, type PrIndex } from '../src/prIndex';
+import {
+  PEER_INDEX_BACKOFF_MAX_MS,
+  PEER_INDEX_FLOOR_MS,
+  followPrIndex,
+  type PrIndex,
+} from '../src/prIndex';
 import type { PullRequest } from '../src/types';
 
 const listeners = vi.hoisted(() => new Map<string, Set<(event: { payload: unknown }) => void>>());
@@ -159,4 +164,102 @@ it('asks a host for its open PRs only, and for every PR while a view lists close
   expect(lastAsk()).toEqual({ host: 'vm' });
   stopClosed();
   stopSidebar();
+});
+
+it('backs off after a timed-out request with changes queued, never runs two in flight, and resets on success', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const defer = () => {
+    let resolve!: (value: PrIndex) => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<PrIndex>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  let pending = defer();
+  answers.timeoutHost = pending.promise;
+  hosts('timeoutHost', 'connected');
+  const shown: PrIndex[] = [];
+  const stop = followPrIndex((value) => shown.push(value), vi.fn(), true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(asksOf('timeoutHost')).toBe(1);
+
+  // Changes and peer-synced arriving during a 30 s timeout never start a second in-flight call.
+  await vi.advanceTimersByTimeAsync(15_000);
+  emit('river-pilot-changed', 'vm-thread');
+  emit('river-pilot-peer-synced', { host: 'timeoutHost' });
+  expect(asksOf('timeoutHost'), 'force must not bypass an in-flight request').toBe(1);
+
+  // The request times out after 30 s (> PEER_INDEX_FLOOR_MS): it must back off instead of refiring immediately.
+  await vi.advanceTimersByTimeAsync(15_000);
+  const next1 = defer();
+  answers.timeoutHost = next1.promise;
+  pending.reject(new Error('[link] peer did not answer within 30s'));
+  pending = next1;
+  await vi.advanceTimersByTimeAsync(0);
+  expect(asksOf('timeoutHost'), 'no immediate refire after a 30 s timeout').toBe(1);
+
+  await vi.advanceTimersByTimeAsync(PEER_INDEX_FLOOR_MS - 1);
+  expect(asksOf('timeoutHost'), 'still waiting out the first failure backoff').toBe(1);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(asksOf('timeoutHost'), 'retries after the first backoff window').toBe(2);
+
+  // A second consecutive timeout doubles the backoff (20 s).
+  await vi.advanceTimersByTimeAsync(30_000);
+  emit('river-pilot-changed', 'vm-thread');
+  const next2 = defer();
+  answers.timeoutHost = next2.promise;
+  pending.reject(new Error('[link] peer did not answer within 30s'));
+  pending = next2;
+  await vi.advanceTimersByTimeAsync(PEER_INDEX_FLOOR_MS * 2 - 1);
+  expect(asksOf('timeoutHost'), 'second failure backs off twice as long').toBe(2);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(asksOf('timeoutHost')).toBe(3);
+
+  // Further failures cap at PEER_INDEX_BACKOFF_MAX_MS.
+  for (const expectedDelay of [PEER_INDEX_FLOOR_MS * 4, PEER_INDEX_BACKOFF_MAX_MS]) {
+    emit('river-pilot-changed', 'vm-thread');
+    const next = defer();
+    answers.timeoutHost = next.promise;
+    pending.reject(new Error('[link] peer did not answer within 30s'));
+    pending = next;
+    await vi.advanceTimersByTimeAsync(expectedDelay - 1);
+    const before = asksOf('timeoutHost');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(asksOf('timeoutHost')).toBe(before + 1);
+  }
+
+  // Once a request succeeds, backoff resets: normal floor pacing resumes and a subsequent failure
+  // starts back at PEER_INDEX_FLOOR_MS (10 s), not PEER_INDEX_BACKOFF_MAX_MS (60 s).
+  const settledAsks = asksOf('timeoutHost');
+  pending.resolve(index([pr('9', 'vm-thread')], ['vm-thread']));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(shownIds(shown)).toEqual(['1', '9']);
+
+  const afterSuccess = defer();
+  answers.timeoutHost = afterSuccess.promise;
+  emit('river-pilot-changed', 'vm-thread');
+  await vi.advanceTimersByTimeAsync(PEER_INDEX_FLOOR_MS);
+  expect(asksOf('timeoutHost'), 'normal floor pacing resumes after success').toBe(settledAsks + 1);
+
+  await vi.advanceTimersByTimeAsync(30_000);
+  emit('river-pilot-changed', 'vm-thread');
+  const postResetRetry = defer();
+  answers.timeoutHost = postResetRetry.promise;
+  afterSuccess.reject(new Error('[link] peer did not answer within 30s'));
+  await vi.advanceTimersByTimeAsync(PEER_INDEX_FLOOR_MS - 1);
+  expect(asksOf('timeoutHost'), 'post-success failure still waits the initial backoff').toBe(
+    settledAsks + 1,
+  );
+  await vi.advanceTimersByTimeAsync(1);
+  expect(asksOf('timeoutHost'), 'backoff reset to initial floor after success, not 60 s cap').toBe(
+    settledAsks + 2,
+  );
+  postResetRetry.resolve(index([pr('10', 'vm-thread')], ['vm-thread']));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(shownIds(shown)).toEqual(['1', '10']);
+
+  stop();
+  warn.mockRestore();
 });

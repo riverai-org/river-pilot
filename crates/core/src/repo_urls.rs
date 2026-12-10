@@ -263,6 +263,25 @@ pub fn merged(core: &Core, store: &Store) -> Result<Value> {
     Ok(Value::Object(all))
 }
 
+/// The repository URL of `id`'s workspace from the host that owns `id`: this
+/// daemon's local cache when `id` is local, or the owning peer's advertised
+/// map when `id` is a replica. Returns `None` when a peer-owned thread's owner
+/// is offline or has not advertised a URL for `id`, never falling back to a
+/// local filesystem-path cache lookup.
+pub fn for_thread(core: &Core, store: &Store, id: &str) -> Result<Option<String>> {
+    let thread = store.thread(id)?;
+    if thread.host.is_empty() || thread.host == store.host {
+        return store.repo_url(id);
+    }
+    Ok(core.state.peers.get(&thread.host).and_then(|peer| {
+        peer.repo_urls
+            .lock()
+            .get(id)
+            .and_then(|value| value.as_str())
+            .map(str::to_owned)
+    }))
+}
+
 /// Looks up each workspace's repository without the store lock, then records
 /// every result in one transaction and publishes the URLs once.
 async fn resolve(core: &Core, cwds: Vec<String>, before: HashMap<String, String>) -> Result<()> {

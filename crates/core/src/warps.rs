@@ -306,17 +306,23 @@ impl Store {
             .iter()
             .filter(|t| t.placement == Placement::Retired)
             .count();
-        let tx = self.conn.transaction()?;
-        if let Some(warp) = warp {
-            let data = json!({"warp":warp.id,"warpName":warp.name,"threads":members.len(),"retired":retired});
-            tx.execute(
-                "INSERT INTO journal(thread_id,kind,text,data) SELECT thread_id,'warp_dissolved','Warp dissolved',?1 FROM journal_actor WHERE singleton=1 AND (thread_id IS NULL OR thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1))",
-                [serde_json::to_string(&data)?],
-            )?;
-        }
-        dissolve(&tx, &[id], &mut members)?;
-        tx.commit()?;
-        Ok(members)
+        // Commit under `PRAGMA synchronous = FULL` (+ macOS `fullfsync = ON`)
+        // so SQLite flushes `-wal` before updating `-shm` visibility; no
+        // independent replication reader can observe a permanent
+        // `dissolved_warps` tombstone before the dissolution is durable.
+        self.with_durable_commit(|store| {
+            let tx = store.conn.transaction()?;
+            if let Some(warp) = warp {
+                let data = json!({"warp":warp.id,"warpName":warp.name,"threads":members.len(),"retired":retired});
+                tx.execute(
+                    "INSERT INTO journal(thread_id,kind,text,data) SELECT thread_id,'warp_dissolved','Warp dissolved',?1 FROM journal_actor WHERE singleton=1 AND (thread_id IS NULL OR thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1))",
+                    [serde_json::to_string(&data)?],
+                )?;
+            }
+            dissolve(&tx, &[id], &mut members)?;
+            tx.commit()?;
+            Ok(members)
+        })
     }
 
     /// The ids of every warp this store has seen dissolved, here or on a
@@ -1919,11 +1925,9 @@ pub async fn execute(core: &Core, caller: &str, input: Value) -> Result<Value> {
                 }
                 if let Some(persistent) = persistent {
                     let mut thread = store.thread(&id)?;
-                    thread.persistent = Some(crate::model::Persistence {
-                        tick_secs: persistent.tick_minutes.max(1) * 60,
-                        failures: 0,
-                        last_failure: None,
-                    });
+                    thread.persistent = Some(crate::model::Persistence::new(
+                        persistent.tick_minutes.max(1) * 60,
+                    ));
                     store.save_thread(&thread)?;
                 }
                 if role == Some(SpawnRole::Reviewer) {

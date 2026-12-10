@@ -134,6 +134,7 @@ button:disabled {
   opacity: 0.4;
   cursor: default;
 }
+a:focus-visible,
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
@@ -5646,12 +5647,20 @@ body.sorting .warp-header {
   font-size: 11px;
 }
 .pr-row .pr-title {
+  display: inline-block;
   font-size: 12px;
   font-weight: 600;
   padding: 0;
   border: 0;
   background: transparent;
+  color: var(--text);
   text-align: left;
+  text-decoration: none;
+}
+.pr-row a.pr-title:hover,
+.pr-row a.pr-title:focus-visible {
+  color: var(--accent);
+  text-decoration: underline;
 }
 .pr-row > div {
   margin: 8px 0;
@@ -6422,6 +6431,15 @@ body,
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.status-bar .setup-pr-link {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.status-bar .setup-pr-link:hover,
+.status-bar .setup-pr-link:focus-visible {
+  color: var(--accent);
 }
 .status-bar .setup.failed {
   /* Room for the failure, which still gives way to the update control (`.status-updates`). */
@@ -7699,7 +7717,9 @@ body,
 }
 .context-menu {
   position: fixed;
-  z-index: 50;
+  z-index: 200;
+  user-select: none;
+  -webkit-user-select: none;
   min-width: 180px;
   background: var(--canvas);
   border: 1px solid var(--border);
@@ -7730,11 +7750,13 @@ body,
 .context-menu button .status-dot {
   margin-right: 6px;
 }
+.content-context-menu [role='menuitem'],
 .custom-header-menu [role='menuitem'] {
   display: flex;
   align-items: center;
   gap: 16px;
 }
+.content-context-menu kbd,
 .custom-header-menu kbd {
   margin-left: auto;
   color: var(--subtle);
@@ -13070,4 +13092,29 @@ button.attachment-file:hover {
 .palette li.palette-connect p {
   margin: 0 0 6px;
   color: var(--muted);
+}
+/* The pictures a run of work made, under it while it is folded (TurnImages). */
+.turn-images {
+  --attachment-height: calc(96 * var(--chat-unit, 1px));
+  margin: 4px 0 10px;
+}
+.turn-image-place {
+  height: var(--attachment-height);
+}
+.turn-images-earlier {
+  align-self: center;
+  font-size: 0.85em;
+}
+/* A picture's name in the tray, which the message can mention (`@Image 1`). */
+.attachment-label {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  color: var(--text);
+  font-size: 10px;
+  line-height: 16px;
+  pointer-events: none;
 }

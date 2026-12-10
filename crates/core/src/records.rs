@@ -45,6 +45,12 @@ pub enum ThreadView {
     Transcript,
 }
 
+/// Bounds for `read_thread` (`view=records`) payloads; `Store::details()`
+/// keeps the full history for exports and archives.
+pub(crate) const READ_THREAD_JOURNAL_LIMIT: usize = 100;
+pub(crate) const READ_THREAD_COMPLETED_REQUESTS_LIMIT: usize = 5;
+pub(crate) const READ_THREAD_RESOLVED_QUESTIONS_LIMIT: usize = 5;
+
 /// Indexed predicate matching artifacts whose owning thread is not deleted.
 /// Uses `NOT EXISTS` on `threads(id)` primary key instead of scanning every
 /// thread row via `NOT IN (SELECT id FROM threads WHERE ...)`.
@@ -131,7 +137,7 @@ impl Store {
         };
         let mut result = match view {
             ThreadView::Records => {
-                let mut details = self.recorded(id, PeerEvents::Outstanding)?;
+                let mut details = self.recorded(id, RecordScope::Agent)?;
                 if scoped {
                     if let Some(plans) = details["delegatedPlans"].as_array_mut() {
                         plans.retain(|plan| plan["threadId"].as_str().is_none_or(&can_read));
@@ -290,15 +296,16 @@ impl Store {
 
     /// Everything recorded about a thread, for exports and archives.
     pub fn details(&self, id: &str) -> Result<Value> {
-        self.recorded(id, PeerEvents::All)
+        self.recorded(id, RecordScope::Archive)
     }
 
-    /// What is recorded about a thread, with `events` of the peer events it
-    /// received. An archive must restore every one. `read_thread`'s records
-    /// view leaves out the delivered ones its transcript view shows: a busy
-    /// thread's whole inbox made each result tens of megabytes, saved in
-    /// full every time it outgrew a tool result.
-    fn recorded(&self, id: &str, events: PeerEvents) -> Result<Value> {
+    /// What is recorded about a thread, scoped to either full archive export
+    /// (`RecordScope::Archive`) or bounded agent inspection (`RecordScope::Agent`).
+    /// An archive must restore every record. `read_thread`'s records view
+    /// keeps every active/open record, bounds historical completed/resolved
+    /// lists, trims PR `checkDetails` to failing/pending via `pr::lean`, and
+    /// leaves out already-delivered peer events that `view=transcript` shows.
+    fn recorded(&self, id: &str, scope: RecordScope) -> Result<Value> {
         let mut details = self.header_details(id, false, None)?;
         details["workspaces"] = json!(rows(
             &self.conn,
@@ -322,11 +329,19 @@ impl Store {
             "SELECT body FROM milestones WHERE thread_id=?1 ORDER BY rowid DESC",
             [id]
         )?);
-        details["prs"] = json!(self.prs(id)?);
+        let prs = match scope {
+            RecordScope::Archive => self.prs(id)?,
+            RecordScope::Agent => self.prs(id)?.into_iter().map(crate::pr::lean).collect(),
+        };
+        details["prs"] = json!(prs);
+        let journal_limit = match scope {
+            RecordScope::Archive => 200_i64,
+            RecordScope::Agent => READ_THREAD_JOURNAL_LIMIT as i64,
+        };
         details["journal"] = json!(rows(
             &self.conn,
-            "SELECT json_object('id',id,'at',at,'kind',kind,'text',text,'data',json(data)) FROM journal WHERE thread_id=?1 ORDER BY id DESC LIMIT 200",
-            [id]
+            "SELECT json_object('id',id,'at',at,'kind',kind,'text',text,'data',json(data)) FROM journal WHERE thread_id=?1 ORDER BY id DESC LIMIT ?2",
+            params![id, journal_limit]
         )?);
         details["queued"] = json!(
             self.queued(Some(id))?
@@ -334,17 +349,46 @@ impl Store {
                 .chain(self.pending_answers(id)?)
                 .collect::<Vec<_>>()
         );
-        details["requests"] = json!(rows(
-            &self.conn,
-            "SELECT body FROM requests WHERE thread_id=?1 ORDER BY rowid",
-            [id]
+        details["requests"] = json!(match scope {
+            RecordScope::Archive => rows(
+                &self.conn,
+                "SELECT body FROM requests WHERE thread_id=?1 ORDER BY rowid",
+                [id]
+            )?,
+            RecordScope::Agent => rows(
+                &self.conn,
+                "SELECT body FROM requests WHERE thread_id=?1 AND (json_extract(body,'$.state') IS NOT 'completed' OR rowid IN (SELECT rowid FROM requests WHERE thread_id=?1 AND json_extract(body,'$.state')='completed' ORDER BY rowid DESC LIMIT ?2)) ORDER BY rowid",
+                params![id, READ_THREAD_COMPLETED_REQUESTS_LIMIT as i64]
+            )?,
+        });
+        details["peerInbox"] = json!(self.peer_inbox(
+            id,
+            match scope {
+                RecordScope::Archive => PeerEvents::All,
+                RecordScope::Agent => PeerEvents::Outstanding,
+            },
         )?);
-        details["peerInbox"] = json!(self.peer_inbox(id, events)?);
-        details["humanDecisions"] = json!(rows(
-            &self.conn,
-            "SELECT body FROM human_decisions WHERE thread_id=?1 ORDER BY rowid",
-            [id]
-        )?);
+        details["humanDecisions"] = json!(match scope {
+            RecordScope::Archive => rows(
+                &self.conn,
+                "SELECT body FROM human_decisions WHERE thread_id=?1 ORDER BY rowid",
+                [id]
+            )?,
+            RecordScope::Agent => rows(
+                &self.conn,
+                "SELECT body FROM human_decisions WHERE thread_id=?1 AND (json_extract(body,'$.resolved') IS NOT 1 OR id IN (SELECT id FROM human_decisions WHERE thread_id=?1 AND json_extract(body,'$.resolved')=1 ORDER BY json_extract(body,'$.resolvedAt') DESC, rowid DESC LIMIT ?2)) ORDER BY rowid",
+                params![id, crate::needs_human::RESOLVED_NEEDS_LIMIT as i64]
+            )?
+            .into_iter()
+            .map(|row| {
+                if row["resolved"] == true {
+                    self.compact_resolved_need(row)
+                } else {
+                    Ok(row)
+                }
+            })
+            .collect::<Result<Vec<_>>>()?,
+        });
         // The user's Done on the thread's cards travels with them, so a
         // restore keeps a completed card done through a re-declaration.
         details["completedNeeds"] = json!(rows(
@@ -352,11 +396,18 @@ impl Store {
             "SELECT json_object('id', c.id, 'declaration', json(c.declaration)) FROM completed_needs c JOIN human_decisions d ON d.id=c.id WHERE d.thread_id=?1 ORDER BY c.id",
             [id]
         )?);
-        details["questions"] = json!(rows(
-            &self.conn,
-            "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='question' ORDER BY seq",
-            [id]
-        )?);
+        details["questions"] = json!(match scope {
+            RecordScope::Archive => rows(
+                &self.conn,
+                "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='question' ORDER BY seq",
+                [id]
+            )?,
+            RecordScope::Agent => rows(
+                &self.conn,
+                "SELECT body FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='question' AND (json_extract(body,'$.state') IS NOT 'resolved' OR seq IN (SELECT seq FROM items WHERE thread_id=?1 AND json_extract(body,'$.kind')='question' AND json_extract(body,'$.state')='resolved' ORDER BY seq DESC LIMIT ?2)) ORDER BY seq",
+                params![id, READ_THREAD_RESOLVED_QUESTIONS_LIMIT as i64]
+            )?,
+        });
         Ok(details)
     }
 
@@ -1611,6 +1662,12 @@ impl Store {
             .clamp(1, 6);
         let delay = format!("+{} seconds", (60_u64 << failures).min(3600));
         self.conn.execute("UPDATE prs SET body=json_set(body,'$.error',?2,'$.failures',?3,'$.retryAt',strftime('%Y-%m-%dT%H:%M:%fZ','now',?4)) WHERE id=?1",params![id,error,failures,delay])?;
+        if let Some(url) = current["url"].as_str().and_then(crate::needs_human::pr_url) {
+            self.conn.execute(
+                "UPDATE human_decisions SET body=json_set(body,'$.pr.error',?2) WHERE json_extract(body,'$.prUrl')=?1 AND json_extract(body,'$.resolved') IS NOT 1 AND json_extract(body,'$.pr') IS NOT NULL AND thread_id NOT IN (SELECT id FROM threads WHERE json_extract(body,'$.deleted')=1)",
+                params![url, error],
+            )?;
+        }
         Ok(())
     }
 
@@ -2897,6 +2954,14 @@ pub(crate) const PEER_INBOX_HISTORY: &str = "SELECT seq, json_object('event',jso
 
 /// The same for the recipient's `PeerEvents::Outstanding` events.
 const PEER_INBOX_OUTSTANDING: &str = "SELECT seq, json_object('event',json(body),'consumed',consumed) FROM peer_inbox WHERE recipient=?1 AND (consumed=0 OR NOT EXISTS (SELECT 1 FROM items WHERE items.thread_id=peer_inbox.recipient AND items.id=json_extract(peer_inbox.body,'$.id')))";
+
+/// Whether `Store::recorded` builds a full export/archive or a bounded view
+/// for `read_thread` (`view=records`).
+#[derive(Clone, Copy)]
+enum RecordScope {
+    Archive,
+    Agent,
+}
 
 /// Which of the peer events a thread received a view of its records carries.
 #[derive(Clone, Copy)]

@@ -778,14 +778,7 @@ fn periodic_scans_skip_moved_copies_and_keep_scanning_the_rest() -> Result<()> {
     let sleeper = create(&mut store)?;
     let staying = create(&mut store)?;
     let nudged = create(&mut store)?;
-    store.set_persistent(
-        &persistent,
-        Some(crate::model::Persistence {
-            tick_secs: 600,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    store.set_persistent(&persistent, Some(crate::model::Persistence::new(600)))?;
     store.sleep_thread(&sleeper, FUTURE, "Check the rollout", false)?;
     store.sleep_thread(&staying, FUTURE, "Still here", false)?;
     for (id, pending) in [(&persistent, false), (&sleeper, true), (&nudged, false)] {

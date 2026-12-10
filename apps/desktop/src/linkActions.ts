@@ -6,7 +6,7 @@ import { fileReference } from './fileReference';
 import { ownerSupports } from './HostChip';
 import { fileArgs, hostsSnapshot } from './hosts';
 import { externalBrowserClickLabel, isExternalBrowserClick, isMac } from './keys';
-import { openExternalUrl } from './openLink';
+import { openExternalUrl, openWebUrl, safeWebUrl } from './openLink';
 import { report } from './report';
 import { showToast } from './Toast';
 import {
@@ -70,14 +70,19 @@ export { externalBrowserClickLabel, isExternalBrowserClick };
 
 /** Dispatches an internal browser tab open on macOS, falling back to the OS default browser. */
 export function dispatchBrowserTab(url: string, threadId?: string) {
+  const safe = safeWebUrl(url);
+  if (!safe) {
+    void openWebUrl(url).catch((error: unknown) => void report(error, threadId));
+    return;
+  }
   if (supportsInternalBrowser()) {
     window.dispatchEvent(
       new CustomEvent(OPEN_WORKSPACE_BROWSER, {
-        detail: { url, threadId } satisfies WorkspaceBrowserRequest,
+        detail: { url: safe, threadId } satisfies WorkspaceBrowserRequest,
       }),
     );
   } else {
-    void openExternalUrl(url).catch((error: unknown) => void report(error, threadId));
+    void openExternalUrl(safe).catch((error: unknown) => void report(error, threadId));
   }
 }
 

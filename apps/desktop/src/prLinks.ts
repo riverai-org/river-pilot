@@ -11,15 +11,16 @@ interface Repository {
 }
 
 /**
- * Links GitHub references in reply prose. `owner/repo#N` links to that repository, and
- * `name #N` to the one known repository called `name`: the workspace's, a repository in
- * `repositories`, or one the message links to or names as `owner/repo`. A `name#N` whose name
- * resolves to no single repository stays plain. A bare `#N` links to the thread's own PR with
- * that number (`prs`) when one repository has one, and stays plain when several do, or while the
- * thread's PRs are not known (`PrContext`); with none,
- * it links to the workspace repository only when the message names no other repository,
- * because then the number could belong to either. No repository is guessed: an unlinked number
- * is better than a link to the wrong pull request.
+ * `owner/repo#N` links to that repository, and `name #N` to the one known repository called
+ * `name` (the workspace's, a repository in `repositories`, or one the message links to or names
+ * as `owner/repo`) once the thread's PRs are known (`PrContext`). While the thread's PRs are not
+ * known, another owner's repository with the same short name could be attached, so both bare `#N`
+ * and short `name #N` / `name#N` stay plain. A `name#N` whose name resolves to no single
+ * repository stays plain. A bare `#N` links to the thread's own PR with that number (`prs`) when
+ * one repository has one, and stays plain when several do, or while the thread's PRs are not
+ * known (`PrContext`); with none, it links to the workspace repository only when the message
+ * names no other repository, because then the number could belong to either. No repository is
+ * guessed: an unlinked number is better than a link to the wrong pull request.
  *
  * `listed` holds the repositories GitHub lists for the owners of the known ones. Many of their
  * names are common words, so a listed repository is only a target of `name #N` when no known
@@ -329,8 +330,13 @@ function listedTargets(repoName: string, { named, listed }: Context) {
   return named.has(name) ? undefined : listed.get(name);
 }
 
-/** The one repository `name #N` means, known or else listed; none when it is not unique. */
+/**
+ * The one repository `name #N` means, known or else listed; none when it is not unique or while
+ * the thread's PRs are not known (an unretrieved attached PR under another owner could share
+ * `name`, making the short name ambiguous).
+ */
 function shortNameTarget(repoName: string, context: Context): Repository | undefined {
+  if (!context.prsKnown) return undefined;
   const name = repoName.toLowerCase();
   if (context.named.get(name)?.size === 1) return context.known.get(name)?.[0];
   const listed = listedTargets(repoName, context);

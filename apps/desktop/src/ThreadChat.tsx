@@ -54,6 +54,7 @@ import {
   useDraftSuggestionDebug,
 } from './draftSuggestion';
 import { ChatFontSize } from './chatTypography';
+import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { PeerExchange, PeerMessage } from './PeerMessage';
 import { copyRichSelection } from './richCopy';
 import { QuoteSelection, quoteText, useInsertRequests, useQuoteRequests } from './QuoteSelection';
@@ -98,6 +99,8 @@ import {
   withoutUploads,
   withSettledUploads,
 } from './attachmentReferences';
+import { matchImages, nextImageName, withPictureLinks } from './pictureNames';
+import { useScreenshots } from './screenshots';
 import { ComposerAttachments, type Upload } from './ComposerAttachments';
 import { formatGap, useOwnerSupports, useSelfHost } from './HostChip';
 import {
@@ -181,6 +184,8 @@ import {
 } from './model-availability';
 import { ProviderSetup, setupError } from './SetupPrompt';
 import { groupWork, threadTotals, workDone, WorkContent } from './WorkBlock';
+import { TurnImages } from './TurnImages';
+import { useDevServerOpener } from './devServer';
 import { localTimestamp } from './Timestamp';
 import {
   collapseUpdates,
@@ -585,6 +590,7 @@ export function ThreadChat({
       host: fileHost(current) ?? null,
       repoUrl: refs.repoUrl,
       repositories: refs.repositories,
+      prs: refs.prs,
       listed: refs.listed,
     });
   }, []);
@@ -673,6 +679,13 @@ export function ThreadChat({
             text: `/${skill.name} `,
           }))
       : [
+          ...matchImages(attachments, query).map((image): CompletionOption => ({
+            key: `image:${image.path}`,
+            kind: 'image',
+            label: image.name,
+            detail: 'Attached picture',
+            text: `${image.name} `,
+          })),
           ...matchThreads(
             directory,
             query,
@@ -775,7 +788,14 @@ export function ThreadChat({
       name: file.name || 'pasted.png',
     }));
     for (const { id } of files) beginUpload(id, thread.id);
-    const linked = linkFiles(files);
+    // A picture writes nothing into the text: it shows in the tray as "Image N", which the
+    // message can name (`@Image 1`) and which links it by that name as it is sent
+    // (`withPictureLinks`). Any other file is linked where it was put.
+    const pictures = new Set<string>(
+      files.filter(({ file }) => isPicture(attachmentMediaType(file))).map(({ id }) => id),
+    );
+    const others = files.filter(({ id }) => !pictures.has(id));
+    const linked = linkFiles(others);
     // Snapshot whether a Send is already in flight before any await: if not,
     // track this attach synchronously so a Send pressed right after a drop
     // waits for deferred reads and uploads to finish before submitting.
@@ -794,13 +814,15 @@ export function ThreadChat({
         const file = attached ?? (saved && (shelved(files, saved.path) ?? saved));
         settleUpload(id, file && { path: file.path, name: file.name });
         // A file whose link was deleted while it uploaded stays out, ready for an undo.
-        const linked = !!file && linksFile(current.text, id, file.path);
+        const linked = !!file && (pictures.has(id) || linksFile(current.text, id, file.path));
         if (file && !attached && !linked) shelve(files, file);
         kept = linked ? file?.path : undefined;
+        const added =
+          file && pictures.has(id) ? { ...file, name: nextImageName(current.attachments) } : file;
         return {
           text: settle(current.text, id, file).text,
           attachments:
-            !file || attached || !linked ? current.attachments : [...current.attachments, file],
+            !added || attached || !linked ? current.attachments : [...current.attachments, added],
         };
       });
       return kept;
@@ -817,10 +839,10 @@ export function ThreadChat({
         throw error;
       }
       // A box locked while a message was sent took no links; they follow the next message's text.
-      if (!linked && files.length)
+      if (!linked && others.length)
         updateDraft((current) => ({
           ...current,
-          text: `${current.text}${/\S$/.test(current.text) ? ' ' : ''}${uploadLinks(files, current.text)} `,
+          text: `${current.text}${/\S$/.test(current.text) ? ' ' : ''}${uploadLinks(others, current.text)} `,
         }));
       const started: Promise<void>[] = [];
       let before: Promise<unknown> = Promise.resolve();
@@ -999,6 +1021,8 @@ export function ThreadChat({
   useLayoutEffect(() => {
     attachLatest.current = attach;
   });
+  // A screenshot taken while this message box has the focus goes into the message.
+  useScreenshots(focused, composer, (files) => void attachLatest.current(files).catch(fail));
   function insertDroppedUris(uris: string[]) {
     if (!uris.length) return;
     const text = uris.join('\n');
@@ -1068,6 +1092,7 @@ export function ThreadChat({
     [fileDrop, fail],
   );
   const list = useRef<HTMLDivElement>(null);
+  const contentMenu = useRef<ContentContextMenuHandle>(null);
   const runningTools = thread.runningTools;
   const runningCalls = useMemo(
     () => ({
@@ -1513,8 +1538,8 @@ export function ThreadChat({
     const current = composerDraft(thread);
     // A link to an upload that landed reads as the saved file; one that never
     // landed goes. Every link names the file the message carries.
-    const prompt = canonicalLinks(
-      withoutUploads(withSettledUploads(current.text, 0).text),
+    const prompt = withPictureLinks(
+      canonicalLinks(withoutUploads(withSettledUploads(current.text, 0).text), current.attachments),
       current.attachments,
     );
     if (!prompt.trim() && current.attachments.length === 0) return;
@@ -1597,6 +1622,7 @@ export function ThreadChat({
           data-image-gallery=""
           ref={list}
           onCopy={copyRichSelection}
+          onContextMenu={(event) => contentMenu.current?.handleContextMenu(event)}
           onScroll={(event) => {
             const position = event.currentTarget.scrollTop;
             const upwards = position < observedScroll.current;
@@ -1682,6 +1708,7 @@ export function ThreadChat({
                           cwd={workspacePath(thread)}
                           items={heldItems}
                           threadId={thread.id}
+                          threadHost={fileHost(thread, hosts)}
                           status={thread.status}
                           walletOverflow={walletOverflow}
                           openDocument={openDocument}
@@ -1726,6 +1753,17 @@ export function ThreadChat({
             config.memory?.enabled && !thread.published && !ownerLink ? rememberQuote : undefined
           }
           disabled={composerLocked}
+        />
+        <ContentContextMenu
+          ref={contentMenu}
+          scroller={list}
+          quote={quote}
+          quoteDisabled={composerLocked}
+          remember={
+            config.memory?.enabled && !thread.published && !ownerLink ? rememberQuote : undefined
+          }
+          fail={fail}
+          label="Chat actions"
         />
         {remembering && (
           <RememberDialog
@@ -2025,7 +2063,9 @@ export function ThreadChat({
                           ? 'Files'
                           : option.kind === 'brief'
                             ? 'Briefs'
-                            : 'Threads'}
+                            : option.kind === 'image'
+                              ? 'Pictures'
+                              : 'Threads'}
                       </li>
                     )}
                     <li
@@ -2346,6 +2386,7 @@ export const Transcript = memo(function Transcript({
   cwd,
   items,
   threadId,
+  threadHost,
   status,
   walletOverflow,
   openDocument,
@@ -2362,6 +2403,8 @@ export const Transcript = memo(function Transcript({
   turns?: readonly TurnEntry[];
   cwd: string;
   threadId: string;
+  /** The host the thread runs on, as `fileHost` gives it: `undefined` for this computer. */
+  threadHost?: string;
   status: Thread['status'];
   /** Present when this local thread runs on a session provider so quota errors check preset overflow eligibility. */
   walletOverflow?: { sourcePreset: string; model: string; threadId: string; config: Config };
@@ -2381,6 +2424,7 @@ export const Transcript = memo(function Transcript({
   const references = useContext(ThreadRepositories);
   const briefs = useContext(DecisionBriefs);
   const listed = turns && fromTurns(threadId, turns, items);
+  useDevServerOpener(threadId, threadHost, items, status);
   const shownItems = listed ? listed.filter((row): row is Item => row.kind !== 'collapsed') : items;
   const questions = questionReplies(shownItems);
   /** A decision the dock held: its answer shows where it was sent, with its question, not where it was asked. */
@@ -2921,75 +2965,79 @@ const CollapsedUpdates = memo(
       }
     });
     return (
-      <details
-        ref={element}
-        className="message trace work-block collapsed-updates"
-        data-item-id={items[0]?.id ?? span.itemId}
-        data-scroll-items={items.map((item) => item.id).join(' ')}
-        data-running-calls={
-          items
-            .filter(
-              (item) =>
-                item.kind === 'tool' && (item.state === 'running' || item.state === 'pending'),
-            )
-            .map((item) => item.id)
-            .join(' ') || undefined
-        }
-        data-complete="true"
-        data-active={span.active || undefined}
-        open={expanded}
-        onToggle={(event) => {
-          const { open } = event.currentTarget;
-          if (span.itemId && span.seqs) {
-            if (open) openedPreviews.set(span.itemId, span.seqs);
-            else openedPreviews.delete(span.itemId);
+      <>
+        <details
+          ref={element}
+          className="message trace work-block collapsed-updates"
+          data-item-id={items[0]?.id ?? span.itemId}
+          data-scroll-items={items.map((item) => item.id).join(' ')}
+          data-running-calls={
+            items
+              .filter(
+                (item) =>
+                  item.kind === 'tool' && (item.state === 'running' || item.state === 'pending'),
+              )
+              .map((item) => item.id)
+              .join(' ') || undefined
           }
-          setExpanded(open);
-        }}
-      >
-        <summary title={localTimestamp(span.startAt)} onClick={closeWithMotion}>
-          <span>
-            {span.events} {span.events === 1 ? 'event' : 'events'}
-            {span.active ? (
-              <>
-                {' · '}
-                {silent ? (
-                  <span className="owner-silent">not responding</span>
-                ) : (
-                  <span className="shimmer">Working{elapsed ? ` ${elapsed}` : ''}</span>
-                )}
-                {span.lastTool ? ` · ${span.lastTool}` : ''}
-              </>
-            ) : elapsed ? (
-              ` · Worked for ${elapsed}`
-            ) : (
-              ''
-            )}
-            {done && ` · ${done}`}
-          </span>
-        </summary>
-        {expanded && (
-          <div className="work-content">
-            {!span.entries.length && <p role="status">Loading events…</p>}
-            {span.entries.map((entry) =>
-              entry.kind === 'work' ? (
-                <WorkContent key={entry.id} run={entry} />
+          data-complete="true"
+          data-active={span.active || undefined}
+          open={expanded}
+          onToggle={(event) => {
+            const { open } = event.currentTarget;
+            if (span.itemId && span.seqs) {
+              if (open) openedPreviews.set(span.itemId, span.seqs);
+              else openedPreviews.delete(span.itemId);
+            }
+            setExpanded(open);
+          }}
+        >
+          <summary title={localTimestamp(span.startAt)} onClick={closeWithMotion}>
+            <span>
+              {span.events} {span.events === 1 ? 'event' : 'events'}
+              {span.active ? (
+                <>
+                  {' · '}
+                  {silent ? (
+                    <span className="owner-silent">not responding</span>
+                  ) : (
+                    <span className="shimmer">Working{elapsed ? ` ${elapsed}` : ''}</span>
+                  )}
+                  {span.lastTool ? ` · ${span.lastTool}` : ''}
+                </>
+              ) : elapsed ? (
+                ` · Worked for ${elapsed}`
               ) : (
-                <CollapsedEntry
-                  key={entry.id}
-                  entry={entry}
-                  cwd={cwd}
-                  references={references}
-                  liveTasks={liveTasks}
-                  openDocument={openDocument}
-                  fail={fail}
-                  fork={fork}
-                />
-              ),
-            )}
-          </div>
-        )}
-      </details>
+                ''
+              )}
+              {done && ` · ${done}`}
+            </span>
+          </summary>
+          {expanded && (
+            <div className="work-content">
+              {!span.entries.length && <p role="status">Loading events…</p>}
+              {span.entries.map((entry) =>
+                entry.kind === 'work' ? (
+                  <WorkContent key={entry.id} run={entry} />
+                ) : (
+                  <CollapsedEntry
+                    key={entry.id}
+                    entry={entry}
+                    cwd={cwd}
+                    references={references}
+                    liveTasks={liveTasks}
+                    openDocument={openDocument}
+                    fail={fail}
+                    fork={fork}
+                  />
+                ),
+              )}
+            </div>
+          )}
+        </details>
+        {/* What the work made stays in sight while it is folded. */}
+        <TurnImages items={items} />
+      </>
     );
   },
   (previous, next) =>
@@ -3436,7 +3484,7 @@ interface Completion {
 interface CompletionOption {
   key: string;
   /** What it inserts; a list that mixes threads and files heads each kind. */
-  kind: 'skill' | 'file' | 'thread' | 'brief';
+  kind: 'skill' | 'file' | 'thread' | 'brief' | 'image';
   label: string;
   detail: string;
   /** Replaces the trigger and query in the draft. */

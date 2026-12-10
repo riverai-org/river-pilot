@@ -515,7 +515,12 @@ pub fn restore(
         let result = (|| -> Result<()> {
             if existing.exists() {
                 fs_err::create_dir_all(&aside)?;
-                for name in [DATABASE, "threads.sqlite-wal", "threads.sqlite-shm"] {
+                for name in [
+                    DATABASE,
+                    "threads.sqlite-wal",
+                    "threads.sqlite-shm",
+                    crate::store::BOOT_STATE_FILE,
+                ] {
                     let path = root.join(name);
                     if path.exists() {
                         fs_err::rename(&path, aside.join(name))?;

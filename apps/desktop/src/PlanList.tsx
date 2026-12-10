@@ -280,6 +280,7 @@ export function PlanList({
           </h1>
         </div>
         <button
+          type="button"
           className="new-plan-button"
           onClick={() => {
             create();
@@ -292,7 +293,9 @@ export function PlanList({
       {error && (
         <div className="plan-load-error" role="alert">
           <p>Couldn't load the plans list: {error}</p>
-          <button onClick={retry}>Retry</button>
+          <button type="button" onClick={retry}>
+            Retry
+          </button>
         </div>
       )}
       {actionError && <p role="alert">{actionError}</p>}
@@ -303,7 +306,9 @@ export function PlanList({
               {host.name} unreachable; its plans are not listed.{' '}
             </span>
           ))}
-          <button onClick={retry}>Retry</button>
+          <button type="button" onClick={retry}>
+            Retry
+          </button>
         </p>
       )}
       {!index && !error && <p role="status">Loading plans…</p>}
@@ -344,6 +349,7 @@ export function PlanList({
           actions={(row) =>
             rowActions(row).length > 0 && (
               <button
+                type="button"
                 aria-label={`Actions for ${row.plan.title}`}
                 aria-haspopup="menu"
                 aria-expanded={menu?.id === row.plan.id}

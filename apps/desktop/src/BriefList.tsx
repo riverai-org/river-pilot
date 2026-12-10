@@ -274,7 +274,9 @@ export function BriefList({
       {error && (
         <div className="plan-load-error" role="alert">
           <p>Couldn't load the briefs list: {error}</p>
-          <button onClick={retry}>Retry</button>
+          <button type="button" onClick={retry}>
+            Retry
+          </button>
         </div>
       )}
       {!!index?.unreachable?.length && (
@@ -284,7 +286,9 @@ export function BriefList({
               {host.name} unreachable; its briefs are not listed.{' '}
             </span>
           ))}
-          <button onClick={retry}>Retry</button>
+          <button type="button" onClick={retry}>
+            Retry
+          </button>
         </p>
       )}
       {!index && !error && <p role="status">Loading briefs…</p>}

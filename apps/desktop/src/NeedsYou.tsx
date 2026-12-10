@@ -9,8 +9,8 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { useOwnerSupports, useSelfHost } from './HostChip';
+import { openWebUrl, safeWebUrl } from './openLink';
 import { shownNeed } from './citationMarkers';
 import { Actions, FileHost, FileThread, Recommendation, recommendedOptions } from './hooks';
 import { ThreadRepositories } from './githubRepositories';
@@ -502,6 +502,7 @@ export function NeedCard({
     const asked = (card: ReactNode) =>
       asker ? <ThreadFiles thread={asker}>{card}</ThreadFiles> : card;
     const recommended = recommendedOptions(need);
+    const needPrUrl = need.pr ? safeWebUrl(need.pr.url) : undefined;
     return (
       <li
         className={`need-question${selected ? ' selected' : ''}`}
@@ -511,16 +512,24 @@ export function NeedCard({
         <Context {...origin} openDeclarer={() => openThread(need.threadId, item.id, need.id)} />
         {need.pr && (
           <>
-            <a
-              className="need-pr-link"
-              href={need.pr.url}
-              onClick={(event) => {
-                event.preventDefault();
-                void openUrl(need.pr!.url).catch(fail);
-              }}
-            >
-              #{need.pr.number} {need.pr.title}
-            </a>
+            {needPrUrl ? (
+              <a
+                className="need-pr-link"
+                href={needPrUrl}
+                rel="noopener noreferrer"
+                title={`Open PR #${need.pr.number} on GitHub (${needPrUrl})`}
+                onClick={(event) => {
+                  event.preventDefault();
+                  void openWebUrl(needPrUrl).catch(fail);
+                }}
+              >
+                #{need.pr.number} {need.pr.title}
+              </a>
+            ) : (
+              <span className="need-pr-link">
+                #{need.pr.number} {need.pr.title}
+              </span>
+            )}
             <PrMergeState pr={need.pr} fail={fail} />
           </>
         )}
@@ -842,7 +851,7 @@ function Need({
   async function open() {
     try {
       const target = needTarget(need);
-      if (target.kind === 'url') await openUrl(target.url);
+      if (target.kind === 'url') await openWebUrl(target.url);
       else openThread(target.threadId, target.itemId);
     } catch (error) {
       fail(error);
@@ -923,6 +932,14 @@ function Need({
     </span>
   );
   const openDeclarer = () => openThread(need.threadId, need.itemId, need.id);
+  const externalNeedUrl = safeWebUrl(need.url, { httpsOnly: true });
+  const internalNeedUrl = need.url.startsWith('thread:') ? need.url : undefined;
+  const headerHref =
+    need.kind === 'question' || need.kind === 'approval' || !need.url
+      ? `thread:${need.threadId}`
+      : (externalNeedUrl ?? internalNeedUrl ?? '#');
+  const openHref = externalNeedUrl ?? internalNeedUrl ?? '#';
+  const externalRel = externalNeedUrl ? 'noopener noreferrer' : undefined;
   return (
     <li
       className={selected ? 'selected' : undefined}
@@ -956,7 +973,8 @@ function Need({
         ) : (
           <a
             className="need-header"
-            href={need.url}
+            href={headerHref}
+            rel={externalRel}
             title={tooltip}
             onClick={(event) => {
               event.preventDefault();
@@ -984,9 +1002,10 @@ function Need({
       {body && need.url && (
         <a
           className="need-open"
-          href={need.url}
+          href={openHref}
+          rel={externalRel}
           aria-label={`Open: ${need.title}`}
-          title={need.url}
+          title={externalNeedUrl ?? internalNeedUrl}
           onClick={(event) => {
             event.preventDefault();
             void open();

@@ -11,12 +11,16 @@ export interface PrIndex {
 
 /** A linked host is asked for its PR index again at most this often, then once more after. */
 export const PEER_INDEX_FLOOR_MS = 10_000;
+/** Longest wait between retries after a linked host's PR index request fails or times out. */
+export const PEER_INDEX_BACKOFF_MAX_MS = 60_000;
 
 interface HostAsk {
   asked: number;
   inflight: boolean;
   again: boolean;
   forced: boolean;
+  failures: number;
+  retryAt: number;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -34,6 +38,8 @@ let stopHosts: (() => void) | undefined;
 
 const linkedIds = () =>
   new Set(hostsSnapshot().hosts.flatMap((link) => (link.id ? [link.id] : [])));
+const hostConnected = (id: string) =>
+  hostsSnapshot().hosts.some((link) => link.id === id && link.state === 'connected');
 const republish = () => followers.forEach((publish) => publish());
 
 function merged(own: PrIndex): PrIndex {
@@ -60,18 +66,25 @@ export function completeHosts(): string[] {
 
 /** Asks `id` for its index; one request per host at a time, shared by every view. */
 function askHost(id: string, name: string, force = false) {
-  const ask = asks.get(id) ?? { asked: 0, inflight: false, again: false, forced: false };
+  const ask = asks.get(id) ?? {
+    asked: 0,
+    inflight: false,
+    again: false,
+    forced: false,
+    failures: 0,
+    retryAt: 0,
+  };
   asks.set(id, ask);
   if (ask.inflight) {
     ask.again = true;
     ask.forced ||= force;
     return;
   }
-  const wait = ask.asked + PEER_INDEX_FLOOR_MS - Date.now();
+  const wait = Math.max(ask.asked + PEER_INDEX_FLOOR_MS, ask.retryAt) - Date.now();
   if (!force && wait > 0) {
     ask.timer ??= setTimeout(() => {
       ask.timer = undefined;
-      askHost(id, name, true);
+      if (followers.size && hostConnected(id) && asks.get(id) === ask) askHost(id, name, true);
     }, wait);
     return;
   }
@@ -80,24 +93,37 @@ function askHost(id: string, name: string, force = false) {
   ask.inflight = true;
   ask.asked = Date.now();
   const complete = closedFollowers > 0;
+  let failed = false;
   workflow<PrIndex>('', 'pr_index', { host: id, ...(complete ? {} : { openOnly: true }) })
     .then(
       (index) => {
+        ask.failures = 0;
+        ask.retryAt = 0;
         if (!linkedIds().has(id)) return;
         linkedIndexes.set(id, index);
         if (complete) completeIndexes.add(id);
         else completeIndexes.delete(id);
         republish();
       },
-      (error: unknown) =>
-        console.warn(`Reading pull requests from ${name}; showing its last list:`, error),
+      (error: unknown) => {
+        failed = true;
+        ask.failures += 1;
+        ask.retryAt =
+          Date.now() +
+          Math.min(
+            PEER_INDEX_BACKOFF_MAX_MS,
+            PEER_INDEX_FLOOR_MS * 2 ** Math.min(ask.failures - 1, 10),
+          );
+        console.warn(`Reading pull requests from ${name}; showing its last list:`, error);
+      },
     )
     .finally(() => {
       ask.inflight = false;
-      if (!ask.again || asks.get(id) !== ask) return;
+      const again = ask.again;
+      const forced = ask.forced && !failed;
       ask.again = false;
-      const forced = ask.forced;
       ask.forced = false;
+      if (!again || !followers.size || !hostConnected(id) || asks.get(id) !== ask) return;
       askHost(id, name, forced);
     });
 }

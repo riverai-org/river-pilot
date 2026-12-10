@@ -444,6 +444,20 @@ impl Stops {
                 None => std::future::pending().await,
             }
         };
+        let mut shutdown = tokio::signal::windows::ctrl_shutdown().ok();
+        let mut logoff = tokio::signal::windows::ctrl_logoff().ok();
+        let recv_shutdown = async {
+            match shutdown.as_mut() {
+                Some(sig) => sig.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        let recv_logoff = async {
+            match logoff.as_mut() {
+                Some(sig) => sig.recv().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             received = recv_event => received,
             ctrl_c = tokio::signal::ctrl_c() => {
@@ -458,6 +472,24 @@ impl Stops {
                     },
                 })
             }
+            Some(()) = recv_shutdown => Ok(Stop {
+                signal: Signal::SIGTERM,
+                sender: Sender {
+                    pid: 0,
+                    command: None,
+                    scope: None,
+                    origin: Origin::Kernel,
+                },
+            }),
+            Some(()) = recv_logoff => Ok(Stop {
+                signal: Signal::SIGTERM,
+                sender: Sender {
+                    pid: 0,
+                    command: None,
+                    scope: None,
+                    origin: Origin::Kernel,
+                },
+            }),
         }
     }
 }

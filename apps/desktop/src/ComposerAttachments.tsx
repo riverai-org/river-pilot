@@ -68,6 +68,12 @@ export function ComposerAttachments({
           ) : (
             card(attachment)
           )}
+          {/* What the message can call it: `@Image 1`. */}
+          {isPicture(attachment.mediaType) && /^Image \d+$/.test(attachment.name) && (
+            <span className="attachment-label" aria-hidden="true">
+              {attachment.name}
+            </span>
+          )}
           <button
             type="button"
             className="attachment-remove"

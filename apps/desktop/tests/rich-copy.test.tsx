@@ -530,7 +530,7 @@ describe('rich-text copy across chat, plans, files, and message buttons', () => 
     expect(html).not.toMatch(/\bclass=|\bstyle=|\bdata-/i);
   });
 
-  it('keeps Copy code pure text/plain while right-clicking chat text yields to native OS menu and Message Copy button writes text/html + text/plain', async () => {
+  it('keeps Copy code pure text/plain while custom ContentContextMenu Copy and Copy message write text/html + text/plain', async () => {
     await mountChat([
       { id: 'email-1', threadId: 'thread', kind: 'assistant', state: 'complete', text: emailDraft },
     ]);
@@ -545,8 +545,7 @@ describe('rich-text copy across chat, plans, files, and message buttons', () => 
     );
     expect(nativeClipboard.writeHtml).not.toHaveBeenCalled();
 
-    // Right-clicking selected formatted text yields to the native OS context menu
-    // (which invokes the DOM copy handler to write clean semantic HTML + plain text).
+    // Right-clicking selected formatted text opens ContentContextMenu and Copy writes clean semantic HTML + plain text.
     const bold = findText('bold');
     selectRange(bold, 0, bold, bold.data.length);
     let selectedMenuEvent!: MouseEvent;
@@ -559,14 +558,24 @@ describe('rich-text copy across chat, plans, files, and message buttons', () => 
       });
       bold.parentElement!.dispatchEvent(selectedMenuEvent);
     });
-    expect(selectedMenuEvent.defaultPrevented).toBe(false);
-    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(selectedMenuEvent.defaultPrevented).toBe(true);
+    const copySelButton = [
+      ...document.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitem"]'),
+    ].find((btn) => btn.textContent?.startsWith('Copy'))!;
+    expect(copySelButton).toBeTruthy();
+    await act(async () => {
+      copySelButton.click();
+    });
+    expect(nativeClipboard.writeHtml).toHaveBeenCalledTimes(1);
+    expect(nativeClipboard.writeHtml).toHaveBeenLastCalledWith('<strong>bold</strong>', 'bold');
+
+    // Keyboard Cmd+C / DOM copy handler also keeps writing clean semantic HTML + plain text.
     const nativeCopy = dispatchCopy(bold.parentElement!);
     expect(nativeCopy.prevented).toBe(true);
     expect(nativeCopy.data.get('text/html')).toBe('<strong>bold</strong>');
     expect(nativeCopy.data.get('text/plain')).toBe('bold');
 
-    // Right-clicking unselected prose also yields to the native OS context menu (no custom menu).
+    // Right-clicking unselected prose opens Copy message and writes both clean HTML and raw Markdown.
     document.getSelection()?.removeAllRanges();
     let unselectedMenuEvent!: MouseEvent;
     await act(async () => {
@@ -578,21 +587,35 @@ describe('rich-text copy across chat, plans, files, and message buttons', () => 
       });
       bold.parentElement!.dispatchEvent(unselectedMenuEvent);
     });
-    expect(unselectedMenuEvent.defaultPrevented).toBe(false);
-    expect(document.querySelector('[role="menu"]')).toBeNull();
-
-    // The message meta Copy button still writes both clean HTML and raw Markdown.
+    expect(unselectedMenuEvent.defaultPrevented).toBe(true);
+    const copyMessageButton = [
+      ...document.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitem"]'),
+    ].find((btn) => btn.textContent?.includes('Copy message'))!;
+    expect(copyMessageButton).toBeTruthy();
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('.copy-message')!.click();
+      copyMessageButton.click();
     });
-    expect(nativeClipboard.writeHtml).toHaveBeenCalledTimes(1);
-    const [msgHtml, msgPlain] = nativeClipboard.writeHtml.mock.calls[0] as unknown as [
+    expect(nativeClipboard.writeHtml).toHaveBeenCalledTimes(2);
+    const [msgHtml, msgPlain] = nativeClipboard.writeHtml.mock.calls[1] as unknown as [
       string,
       string,
     ];
     expect(msgPlain).toBe(emailDraft);
     expect(msgHtml).toContain('<h2>Q4 Launch Update</h2>');
     expect(msgHtml).toContain('<strong>bold</strong>');
+
+    // The message meta Copy button also writes both clean HTML and raw Markdown.
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('.copy-message')!.click();
+    });
+    expect(nativeClipboard.writeHtml).toHaveBeenCalledTimes(3);
+    const [btnHtml, btnPlain] = nativeClipboard.writeHtml.mock.calls[2] as unknown as [
+      string,
+      string,
+    ];
+    expect(btnPlain).toBe(emailDraft);
+    expect(btnHtml).toContain('<h2>Q4 Launch Update</h2>');
+    expect(btnHtml).toContain('<strong>bold</strong>');
   });
 
   it('handles standalone MessageMeta fallback and rejects unsafe tags, attributes, and schemes', async () => {

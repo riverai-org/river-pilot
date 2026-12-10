@@ -549,6 +549,7 @@ pub struct Turn {
     pub prompt: String,
     pub skills: Vec<Skill>,
     pub attachments: Vec<Attachment>,
+    pub fold_if_silent: bool,
 }
 
 impl Default for Agent {
@@ -626,6 +627,7 @@ impl Agent {
                     description: s.description,
                 })
                 .collect(),
+            fold_if_silent: turn.fold_if_silent,
         });
         sent.context("Handing the message to the agent")?;
         Ok(true)
@@ -2981,7 +2983,8 @@ impl Host for RiverPilotHost {
         let state = &self.core.state;
         let store = state.store.lock();
         Ok(store.answers_nobody(&store.thread(&self.thread_id)?)?
-            || store.user_notified(&self.thread_id)?)
+            || store.user_notified(&self.thread_id)?
+            || store.tick_only_turn(&self.thread_id)?)
     }
 
     fn awaits_answer(&self) -> Result<bool> {
@@ -3270,6 +3273,9 @@ struct Live {
     publish_at: Option<Instant>,
     /// The outage the next `Status::Failed` is due to.
     outage: Option<FailedOn>,
+    /// When each recorded tool call without recorded output started: a
+    /// picture its command names counts as made by it only if written since.
+    started: HashMap<String, SystemTime>,
 }
 
 #[derive(PartialEq)]
@@ -3408,6 +3414,7 @@ async fn forward_events(
         streamed: Vec::new(),
         publish_at: None,
         outage: None,
+        started: HashMap::new(),
     };
     loop {
         if live.publish_at.is_some_and(|at| at <= Instant::now()) {
@@ -3437,6 +3444,7 @@ async fn forward_events(
         if let Some(call) = record_call(&mut live.call, &event, crate::store::utc_now) {
             emit(&core, &thread_id, call);
         }
+        let mut pictures = None;
         match event {
             Event::Retry { retry, discard } => {
                 let discarded = if discard {
@@ -3543,12 +3551,14 @@ async fn forward_events(
                         live.streaming_calls
                             .remove(call.id.as_deref().unwrap_or(&call.call_id));
                         live.open_calls.push(call.call_id.clone());
+                        live.started.insert(call.call_id.clone(), SystemTime::now());
                     }
                     river_pilot_harness::Item::FunctionCallOutput(output) => {
                         live.open_calls.retain(|id| id != &output.call_id);
                     }
                     _ => {}
                 }
+                let made = shell_pictures(&mut live, &item);
                 if live.open_calls.len() != running {
                     emit_tools(&core, &thread_id, &live);
                 }
@@ -3565,6 +3575,8 @@ async fn forward_events(
                         })
                     });
                 let _ = receipt.send(result);
+                // Read after the receipt, so the session goes on meanwhile.
+                pictures = made;
             }
             Event::Item(_) => {}
             Event::Reply { input_id, item_id } => emit(
@@ -3656,6 +3668,30 @@ async fn forward_events(
                         .event(&json!({"kind": HELD_MOVED, "threadId": thread_id, "items": items}))
                         .map(|_| ())
                         .with_context(|| format!("Recording held items for thread {thread_id}"))
+                };
+                drop(store);
+                let _ = receipt.send(recorded);
+            }
+            Event::Folded {
+                count,
+                tick_id,
+                receipt,
+            } => {
+                let mut store = core.state.store.lock();
+                let recorded = if core.state.agent.kill_epoch(&thread_id) != epoch {
+                    Ok(())
+                } else {
+                    store
+                        .event(&json!({
+                            "kind": TICK_FOLDED,
+                            "threadId": thread_id,
+                            "count": count,
+                            "tickId": tick_id,
+                        }))
+                        .map(|_| ())
+                        .with_context(|| {
+                            format!("Recording folded silent tick for thread {thread_id}")
+                        })
                 };
                 drop(store);
                 let _ = receipt.send(recorded);
@@ -3837,6 +3873,11 @@ async fn forward_events(
                 );
             }
             Event::Answered(_) | Event::Raw(_) => {}
+        }
+        if let Some(pictures) = pictures {
+            // Off this loop: the thread's next events never wait on the disk.
+            let (core, thread_id) = (core.clone(), thread_id.clone());
+            tokio::spawn(async move { record_made_images(&core, &thread_id, pictures).await });
         }
     }
     publish_streamed(&core, &thread_id, &mut live);
@@ -4552,6 +4593,11 @@ pub const HOSTED_ITEM: &str = "hostedItem";
 /// recorded, which is how those readers ordered them.
 pub const HELD_MOVED: &str = "heldMoved";
 
+/// Event kind recording that a zero-effect silent tick was folded from the
+/// tail of model history. Readers that predate it skip the kind and replay
+/// the silent tick as an ordinary turn, keeping rollback safe.
+pub const TICK_FOLDED: &str = "tickFolded";
+
 /// The persisted compaction snapshot. `items` holds no hosted record, since
 /// readers that predate `HOSTED_ITEM` replay it as it is; `full` keeps the
 /// whole ordered snapshot for current readers when the two differ.
@@ -4923,16 +4969,166 @@ pub(crate) fn record_viewed_image(
         directory.display()
     );
     fs_err::write(&path, &viewed.bytes)?;
-    let attachment = viewed.attachment(&path);
+    attach(
+        core,
+        thread_id,
+        &viewed.call_id,
+        vec![viewed.attachment(&path)],
+    )
+}
+
+/// A shell call whose output was just recorded, when its command or output
+/// names pictures: its ID, when it started, and the names.
+struct ShellPictures {
+    call_id: String,
+    since: SystemTime,
+    named: Vec<String>,
+}
+
+/// The pictures to look for after `item`, when it is the output of a shell
+/// call this session started; forgets the call's start either way.
+fn shell_pictures(live: &mut Live, item: &river_pilot_harness::Item) -> Option<ShellPictures> {
+    let river_pilot_harness::Item::FunctionCallOutput(output) = item else {
+        return None;
+    };
+    let since = live.started.remove(&output.call_id)?;
+    // Only a command that ran and ended has an exit code: a declined, cut-off
+    // or untranslatable call, or one a signal or the timeout ended, has none,
+    // and the files it names are not read.
+    output.exit_code?;
+    let call = live.calls.get(&output.call_id)?;
+    if !crate::made_images::SHELL_TOOLS.contains(&call.name.as_str()) {
+        return None;
+    }
+    let arguments: Value = serde_json::from_str(&call.arguments).ok()?;
+    let command = arguments.get("command")?.as_str()?;
+    let named = crate::made_images::named_images(command, &output.output);
+    (!named.is_empty()).then(|| ShellPictures {
+        call_id: output.call_id.clone(),
+        since,
+        named,
+    })
+}
+
+/// What `shell_pictures` looks for after `output`, the result of a `name`
+/// call with `arguments` that started just now.
+#[cfg(test)]
+pub(crate) fn shell_pictures_for_test(
+    name: &str,
+    arguments: &str,
+    output: &river_pilot_harness::Item,
+) -> Option<Vec<String>> {
+    let river_pilot_harness::Item::FunctionCallOutput(result) = output else {
+        return None;
+    };
+    let mut live = Live::default();
+    live.started
+        .insert(result.call_id.clone(), SystemTime::now());
+    live.calls.insert(
+        result.call_id.clone(),
+        ToolCall {
+            name: name.to_owned(),
+            arguments: arguments.to_owned(),
+            awaiting_image: false,
+        },
+    );
+    shell_pictures(&mut live, output).map(|pictures| pictures.named)
+}
+
+/// Runs `record_made_images` for shell call `call_id`, started at `since`,
+/// that named `named`.
+#[cfg(test)]
+pub(crate) async fn record_made_images_for_test(
+    core: &Core,
+    thread_id: &str,
+    call_id: &str,
+    since: SystemTime,
+    named: Vec<String>,
+) {
+    let made = ShellPictures {
+        call_id: call_id.to_owned(),
+        since,
+        named,
+    };
+    record_made_images(core, thread_id, made).await;
+}
+
+/// Keeps the pictures a shell call made (`made_images`) beside the thread
+/// and records them on the call's transcript item. The files are read and
+/// copied off the session's task; a failure only leaves the call without them.
+async fn record_made_images(core: &Core, thread_id: &str, made: ShellPictures) {
+    let thread = core.state.store.lock().thread(thread_id);
+    let workspace = match thread {
+        Ok(thread) => PathBuf::from(thread.cwd),
+        Err(error) => {
+            debug!(%thread_id, error = format!("{error:#}"), "reading a thread's workspace for its pictures");
+            return;
+        }
+    };
+    let directory = core.state.root.join("captures").join(thread_id);
+    let home = crate::machine::home_dir().map(PathBuf::from);
+    let ShellPictures {
+        call_id,
+        since,
+        named,
+    } = made;
+    let id = call_id.clone();
+    let kept = tokio::task::spawn_blocking(move || {
+        let made = crate::made_images::made_since(&workspace, home.as_deref(), since, &named);
+        if made.is_empty() {
+            return Ok(Vec::new());
+        }
+        fs_err::create_dir_all(&directory)?;
+        crate::made_images::keep(&directory, &id, &made)
+    })
+    .await;
+    // A thread deleted while its pictures were copied may have been purged
+    // already: what the copy wrote goes with the rest of its captures. The
+    // purge removes them only once the thread reads as deleted, so this
+    // check, after the write, sees every deletion the purge could miss.
+    if matches!(kept, Ok(Ok(ref attachments)) if !attachments.is_empty()) {
+        let gone = !matches!(
+            core.state.store.lock().find_thread(thread_id),
+            Ok(Some(ref thread)) if !thread.deleted
+        );
+        if gone {
+            let (core, id) = (core.clone(), thread_id.to_owned());
+            let removed =
+                tokio::task::spawn_blocking(move || crate::purge::remove_captures(&core, &id))
+                    .await;
+            if let Ok(Err(error)) = removed {
+                debug!(%thread_id, error = format!("{error:#}"), "removing a deleted thread's pictures");
+            }
+            return;
+        }
+    }
+    let result = match kept {
+        Ok(Ok(attachments)) if attachments.is_empty() => return,
+        Ok(Ok(attachments)) => attach(core, thread_id, &call_id, attachments),
+        Ok(Err(error)) => Err(error),
+        Err(error) => Err(error.into()),
+    };
+    if let Err(error) = result {
+        warn!(%thread_id, %call_id, error = format!("{error:#}"), "keeping the pictures a command made");
+    }
+}
+
+/// Records `attachments` on tool call `call_id`'s transcript item.
+fn attach(
+    core: &Core,
+    thread_id: &str,
+    call_id: &str,
+    attachments: Vec<crate::model::Attachment>,
+) -> Result<()> {
     let item = {
         let store = core.state.store.lock();
-        store.item(thread_id, &viewed.call_id)?
+        store.item(thread_id, call_id)?
     };
     let Some(mut item) = item else {
-        debug!(%thread_id, call_id = %viewed.call_id, "viewed image arrived without a recorded call");
+        debug!(%thread_id, %call_id, "an image arrived without a recorded call");
         return Ok(());
     };
-    item["attachments"] = json!([attachment]);
+    item["attachments"] = json!(attachments);
     try_emit(
         core,
         thread_id,

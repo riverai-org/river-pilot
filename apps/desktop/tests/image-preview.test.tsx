@@ -431,6 +431,64 @@ it('follows its series while open, as images load, arrive and leave', async () =
   await act(async () => root.unmount());
 });
 
+it('keeps nested data-image-gallery strips separate from their enclosing gallery', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  HTMLDialogElement.prototype.showModal = function (this: HTMLDialogElement) {
+    this.setAttribute('open', '');
+  };
+  HTMLDialogElement.prototype.close = function (this: HTMLDialogElement) {
+    this.removeAttribute('open');
+  };
+  const readImage = vi.fn<FileAccess['readImage']>(async (path) => ({
+    url: `data:image/png;base64,${btoa(path)}`,
+  }));
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  await act(async () =>
+    root.render(
+      <Files.Provider value={{ local: true, readImage }}>
+        <div data-image-gallery="">
+          <ImagePreview src="/tmp/outer-1.png" alt="outer-1" host={null} />
+          <div data-image-gallery="">
+            <ImagePreview src="/tmp/inner-1.png" alt="inner-1" host={null} />
+            <ImagePreview src="/tmp/inner-2.png" alt="inner-2" host={null} />
+          </div>
+          <ImagePreview src="/tmp/outer-2.png" alt="outer-2" host={null} />
+        </div>
+      </Files.Provider>,
+    ),
+  );
+  const thumbnail = (alt: string) =>
+    container.querySelector<HTMLElement>(`.image-thumbnail:has(img[alt="${alt}"])`)!;
+  const dialog = () => document.querySelector<HTMLDialogElement>('dialog.image-lightbox[open]');
+  const shown = () => [
+    dialog()?.getAttribute('aria-label'),
+    dialog()?.querySelector('.lightbox-steps output')?.textContent,
+  ];
+  const press = (key: string) =>
+    act(async () => {
+      dialog()!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    });
+
+  // Opening an image in the outer gallery skips images owned by the nested gallery.
+  await act(async () => thumbnail('outer-1').click());
+  expect(shown()).toEqual(['outer-1', '1 of 2']);
+  await press('ArrowRight');
+  expect(shown()).toEqual(['outer-2', '2 of 2']);
+  await press('Escape');
+  expect(dialog()).toBeNull();
+
+  // Opening an image in the nested gallery steps only within that nested gallery.
+  await act(async () => thumbnail('inner-1').click());
+  expect(shown()).toEqual(['inner-1', '1 of 2']);
+  await press('ArrowRight');
+  expect(shown()).toEqual(['inner-2', '2 of 2']);
+  await press('Escape');
+  expect(dialog()).toBeNull();
+  await act(async () => root.unmount());
+});
+
 describe('enlarged image', () => {
   /** Each picture's own size, by the name of its file. */
   const sizes: Record<string, { width: number; height: number }> = {

@@ -317,6 +317,100 @@ final class RiverPilotUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Sending…"].firstMatch.waitForExistence(timeout: 2), "the host echoed the message")
     }
 
+    @MainActor
+    func testMidTurnSendClearsComposerDuringStreamingEvents() throws {
+        openShip()
+        let send = app.buttons["send"].firstMatch
+        XCTAssertTrue(app.buttons["stop"].firstMatch.waitForExistence(timeout: 5), "the fixture thread is running")
+
+        func emit(_ payload: [String: Any]) throws {
+            let body = try JSONSerialization.data(withJSONObject: ["event": "river-pilot-event", "payload": payload])
+            try post("event", body: body)
+        }
+
+        func focusComposer() -> XCUIElement {
+            let focused = NSPredicate(format: "hasKeyboardFocus == true")
+            for _ in 1...5 {
+                let field = app.textFields["composer"].firstMatch
+                if field.waitForExistence(timeout: 5) { field.tap() }
+                let wait = XCTNSPredicateExpectation(predicate: focused, object: field)
+                if XCTWaiter().wait(for: [wait], timeout: 3) == .completed { return field }
+            }
+            XCTFail("the composer never took keyboard focus")
+            return app.textFields["composer"].firstMatch
+        }
+
+        func assertComposerCleared(_ context: String) {
+            let disabled = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isEnabled == false"), object: send)
+            wait(for: [disabled], timeout: 5)
+            let field = app.textFields["composer"].firstMatch
+            XCTAssertTrue(field.waitForExistence(timeout: 5), "\(context): composer exists")
+            guard let value = field.value as? String else {
+                XCTFail("\(context): expected String accessibility value, got \(String(describing: field.value))")
+                return
+            }
+            XCTAssertTrue(
+                value.isEmpty || value == "Message…",
+                "\(context): expected empty/placeholder composer value, got \(value)")
+        }
+
+        let first = focusComposer()
+        first.typeText("first mid-turn steer")
+        try post("events/5")
+        send.tap()
+
+        _ = try waitForCall("act") {
+            let action = ($0["args"] as? [String: Any])?["action"] as? [String: Any]
+            return action?["action"] as? String == "send"
+                && action?["prompt"] as? String == "first mid-turn steer"
+                && action?["delivery"] as? String == "steer"
+        }
+        assertComposerCleared("immediately after first mid-turn send")
+
+        // Stream additional thinking + reply deltas after Send so ThreadView re-renders
+        // mid-turn and verify the composer stays empty across those updates.
+        try emit([
+            "kind": "item", "threadId": Self.ship,
+            "item": [
+                "id": "r-post-send-1", "threadId": Self.ship, "kind": "reasoning",
+                "text": "Continuing mid-turn work after steer.", "state": "running", "seq": 1050,
+            ],
+        ])
+        try emit([
+            "kind": "item", "threadId": Self.ship,
+            "item": [
+                "id": "a-post-send-1", "threadId": Self.ship, "kind": "assistant", "display": "reply",
+                "text": "Picked up the first steer.", "state": "running", "seq": 1051,
+            ],
+        ])
+        XCTAssertTrue(
+            app.descendants(matching: .any)["assistant-a-post-send-1"].firstMatch.waitForExistence(timeout: 5),
+            "post-send streaming delta rendered")
+        assertComposerCleared("after post-send streaming deltas")
+
+        let second = focusComposer()
+        second.typeText("second mid-turn steer")
+        send.tap()
+
+        _ = try waitForCall("act") {
+            let action = ($0["args"] as? [String: Any])?["action"] as? [String: Any]
+            return action?["action"] as? String == "send"
+                && action?["prompt"] as? String == "second mid-turn steer"
+                && action?["delivery"] as? String == "steer"
+        }
+        try emit([
+            "kind": "item", "threadId": Self.ship,
+            "item": [
+                "id": "a-post-send-2", "threadId": Self.ship, "kind": "assistant", "display": "reply",
+                "text": "Picked up the second steer.", "state": "running", "seq": 1052,
+            ],
+        ])
+        XCTAssertTrue(
+            app.descendants(matching: .any)["assistant-a-post-send-2"].firstMatch.waitForExistence(timeout: 5),
+            "second post-send streaming delta rendered")
+        assertComposerCleared("after second mid-turn send and streaming delta")
+    }
+
     /// The fixture host lists `commands`, so a send to it goes through the
     /// outbox: it shows at once with the host away, survives a relaunch,
     /// and reaches the host once it returns.

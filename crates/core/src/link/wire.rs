@@ -272,6 +272,10 @@ pub const NEXT_MESSAGE_PREFETCH: &str = "next_message_prefetch";
 /// show a thread's Changes tab.
 pub const THREAD_DIFF: &str = "thread_diff";
 
+/// A daemon capability: it runs the `thread_prs` workflow, so a window may
+/// show a thread's owned and recently mentioned pull requests in its PRs tab.
+pub const THREAD_PRS: &str = "thread_prs";
+
 /// A daemon capability: it runs the `resolved_decisions` workflow, returning a
 /// thread's resolved decision cards enriched with their recorded user answers.
 pub const RESOLVED_DECISIONS: &str = "resolved_decisions";

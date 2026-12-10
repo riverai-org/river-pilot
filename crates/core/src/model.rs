@@ -326,10 +326,33 @@ pub struct Persistence {
     /// drives the re-arm backoff.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub failures: u32,
+    /// Consecutive zero-tool, silent safety-net ticks (when `tick_secs >=
+    /// DEFAULT_TICK_SECS`); drives exponential quiet backoff up to
+    /// `MAX_QUIET_TICK_SECS`, resetting on any non-tick turn, tool call, or
+    /// text reply.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub quiet_ticks: u32,
+    /// Earliest UTC RFC3339 timestamp to attempt the next safety-net tick
+    /// after a quota-exhausted failure (from the service's `reset_at` or a
+    /// cooldown floor), preventing 1m/2m/4m retry storms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
     /// The latest turn that ended failed, disconnected, or killed; kept
     /// when `failures` resets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<TurnFailure>,
+}
+
+impl Persistence {
+    pub const fn new(tick_secs: u64) -> Self {
+        Self {
+            tick_secs,
+            failures: 0,
+            quiet_ticks: 0,
+            retry_after: None,
+            last_failure: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]

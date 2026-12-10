@@ -717,3 +717,355 @@ async fn plan_hinted_preserves_unlinked_host_error_when_sole_linked_hint_misses(
     assert!(message.contains("not linked to this daemon"), "{message}");
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_state_preserves_resolved_needs_for_unreplicated_answering_peer_threads()
+-> Result<()> {
+    struct AgentReadSession {
+        owner: Core,
+        hub: String,
+    }
+    impl crate::peers::Session for AgentReadSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            Box::pin(async move {
+                handle_in(&self.owner, Actor::Peer(self.hub.clone()), request, None).await
+            })
+        }
+
+        fn connected(&self) -> bool {
+            true
+        }
+
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {"capabilities": [crate::link::PEER_AGENT_READS]}
+            })
+        }
+    }
+
+    let hosts = hosts(Link::Unregistered)?;
+    let vm_host = hosts.vm.state.store.lock().host.clone();
+    let hub_host = hosts.hub.state.store.lock().host.clone();
+    hosts.hub.state.peers.register(Arc::new(Peer::new(
+        vm_host,
+        "vm-ada".into(),
+        Arc::new(AgentReadSession {
+            owner: hosts.vm.clone(),
+            hub: hub_host,
+        }),
+    )))?;
+
+    let chief = Uuid::new_v4().to_string();
+    {
+        let mut hub_store = hosts.hub.state.store.lock();
+        hub_store.create(
+            &chief,
+            "Chief",
+            Workspace {
+                cwd: hosts.cwd.clone(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        hub_store.set_delegate(&chief, true)?;
+        hub_store.event(&json!({
+            "kind": "status",
+            "threadId": chief,
+            "status": "running",
+            "turn": true
+        }))?;
+    }
+
+    // Create a brand-new thread on `hosts.vm` that is NOT replicated into `hosts.hub`'s store,
+    // and resolve a decision on it with a recorded user answer.
+    let peer_only = Uuid::new_v4().to_string();
+    let peer_need_id = {
+        let mut vm_store = hosts.vm.state.store.lock();
+        vm_store.create(
+            &peer_only,
+            "Brand-new peer worker",
+            Workspace {
+                cwd: hosts.cwd.clone(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        let need: crate::needs_human::DeclaredNeed = serde_json::from_value(json!({
+            "kind": "decision",
+            "url": format!("thread:{peer_only}"),
+            "title": "Peer rollout choice",
+            "question": "Ship to dev?",
+            "blocked_on": "Choose dev or hold.",
+            "context": "Peer thread not yet replicated to hub.",
+            "options": ["Ship", "Hold"],
+        }))?;
+        vm_store.declare_needs(&peer_only, Some("n"), &[need])?;
+        let open = vm_store.needs_human(Some(&peer_only))?.remove(0);
+        let q_item: crate::model::Item = serde_json::from_value(open.question.clone().unwrap())?;
+        let qid = q_item.request.unwrap().questions[0].id.clone();
+        vm_store.answer_question(
+            &peer_only,
+            &q_item.id,
+            std::collections::BTreeMap::from([(
+                qid,
+                serde_json::from_value(json!({"selected": ["Ship"], "text": "Go ahead"}))?,
+            )]),
+        )?;
+        open.id
+    };
+
+    // Confirm `peer_only` is absent from the hub's local DB.
+    assert!(hosts.hub.state.store.lock().thread(&peer_only).is_err());
+
+    let reply =
+        crate::workflow::execute(&hosts.hub, &chief, crate::tools::STATE, json!({}), true).await?;
+    assert!(
+        reply["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == peer_only),
+        "unreplicated answering peer thread must appear in merged state.threads"
+    );
+    let peer_resolved = reply["resolvedNeeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|need| need["id"] == peer_need_id)
+        .unwrap_or_else(|| {
+            panic!(
+                "resolved need for unreplicated peer thread {peer_only} was dropped: {}",
+                reply["resolvedNeeds"]
+            )
+        });
+    assert_eq!(peer_resolved["threadId"], peer_only);
+    assert_eq!(peer_resolved["question"], "Ship to dev?");
+    assert_eq!(peer_resolved["resolution"], "answered");
+    assert_eq!(
+        peer_resolved["answer"],
+        json!({"selected": ["Ship"], "text": "Go ahead"})
+    );
+    assert!(peer_resolved.get("declaration").is_none());
+    assert!(peer_resolved.get("context").is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_read_thread_records_caps_older_peer_journal_even_without_local_journal()
+-> Result<()> {
+    struct OlderPeerSession {
+        thread_id: String,
+        peer_host: String,
+    }
+    impl crate::peers::Session for OlderPeerSession {
+        fn request(
+            &self,
+            request: Request,
+        ) -> Pin<Box<dyn Future<Output = Result<Value>> + Send + '_>> {
+            let thread_id = self.thread_id.clone();
+            let peer_host = self.peer_host.clone();
+            Box::pin(async move {
+                let Request::Workflow {
+                    operation, input, ..
+                } = request
+                else {
+                    anyhow::bail!("unexpected request");
+                };
+                assert_eq!(operation, "details");
+                let view = input
+                    .as_ref()
+                    .and_then(|v| v["view"].as_str())
+                    .unwrap_or("records");
+                if view == "state" {
+                    return Ok(json!({
+                        "threadId": thread_id,
+                        "title": "Legacy peer thread",
+                        "status": "idle",
+                        "activeTurn": false,
+                        "placement": "active",
+                        "queued": [],
+                        "runningTools": [],
+                        "waitingOnTools": false,
+                        "unresolvedWork": false,
+                        "requests": [],
+                        "peerInbox": [],
+                        "pendingAnswers": [],
+                        "children": [],
+                        "outgoingRequests": [],
+                        "needsHuman": [],
+                        "resolvedNeeds": [],
+                    }));
+                }
+                // Simulate an older peer returning 150 journal entries (> 100), 60 raw
+                // resolvedNeeds (> 50) with declaration.question & context bloat, and a PR
+                // with passed + failed checkDetails.
+                let journal: Vec<Value> = (0..150)
+                    .map(|i| {
+                        json!({
+                            "id": i + 1,
+                            "at": format!("2026-12-09T{:02}:{:02}:00Z", 10 + i / 60, i % 60),
+                            "kind": "note",
+                            "text": format!("Legacy journal entry #{i:03}"),
+                            "data": {"i": i},
+                        })
+                    })
+                    .collect();
+                let resolved_needs: Vec<Value> = (0..60)
+                    .map(|i| {
+                        json!({
+                            "id": format!("dec-legacy-{i:02}"),
+                            "kind": "decision",
+                            "threadId": thread_id,
+                            "threadTitle": "Legacy peer thread",
+                            "title": format!("Legacy decision {i:02}"),
+                            "url": format!("thread:{thread_id}"),
+                            "resolution": "answered",
+                            "resolvedAt": format!("2026-12-09T12:{:02}:00Z", i),
+                            "resolved": true,
+                            "questionId": format!("q-{i:02}"),
+                            "context": "Large legacy context blob",
+                            "declaration": {
+                                "kind": "decision",
+                                "question": format!("Legacy question {i:02}?"),
+                                "context": "Large legacy context blob",
+                            },
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "thread": {
+                        "id": thread_id,
+                        "title": "Legacy peer thread",
+                        "host": peer_host,
+                        "status": "idle",
+                    },
+                    "journal": journal,
+                    "prs": [{
+                        "id": "https://github.com/acme/repo/pull/99",
+                        "url": "https://github.com/acme/repo/pull/99",
+                        "number": 99,
+                        "state": "OPEN",
+                        "checks": "failed",
+                        "checkDetails": [
+                            {"name": "pass-1", "state": "passed", "required": true},
+                            {"name": "pass-2", "state": "passed", "required": true},
+                            {"name": "fail-1", "state": "failed", "required": true},
+                        ],
+                    }],
+                    "needsHuman": [],
+                    "resolvedNeeds": resolved_needs,
+                }))
+            })
+        }
+
+        fn connected(&self) -> bool {
+            true
+        }
+
+        fn state(&self) -> Value {
+            json!({
+                "state": "connected",
+                "daemon": {"capabilities": [crate::link::PEER_AGENT_READS]}
+            })
+        }
+    }
+
+    let hosts = hosts(Link::Unregistered)?;
+    let vm_host = hosts.vm.state.store.lock().host.clone();
+    hosts.hub.state.peers.register(Arc::new(Peer::new(
+        vm_host.clone(),
+        "peer-legacy".into(),
+        Arc::new(OlderPeerSession {
+            thread_id: hosts.thread.clone(),
+            peer_host: vm_host,
+        }),
+    )))?;
+
+    let caller = Uuid::new_v4().to_string();
+    {
+        let mut hub_store = hosts.hub.state.store.lock();
+        hub_store.create(
+            &caller,
+            "Coordinator",
+            Workspace {
+                cwd: hosts.cwd.clone(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        hub_store.event(&json!({
+            "kind": "status",
+            "threadId": caller,
+            "status": "running",
+            "turn": true
+        }))?;
+        // Confirm hub has ZERO local journal entries for `hosts.thread`.
+        let local_journal_count: i64 = hub_store.conn.query_row(
+            "SELECT count(*) FROM journal WHERE thread_id=?1",
+            [&hosts.thread],
+            |row| row.get(0),
+        )?;
+        assert_eq!(local_journal_count, 0);
+    }
+
+    let reply = crate::workflow::execute(
+        &hosts.hub,
+        &caller,
+        "details",
+        json!({"id": hosts.thread, "view": "records"}),
+        true,
+    )
+    .await?;
+
+    // Journal from older peer MUST be truncated to newest 100 even when hub local_journal is empty.
+    let journal = reply["journal"].as_array().unwrap();
+    assert_eq!(journal.len(), crate::records::READ_THREAD_JOURNAL_LIMIT);
+    assert_eq!(journal.len(), 100);
+    assert_eq!(journal[0]["text"], "Legacy journal entry #149");
+    assert_eq!(journal[99]["text"], "Legacy journal entry #050");
+
+    // Resolved needs from older peer are leaned (preserving `question`) and capped to newest 50.
+    let resolved = reply["resolvedNeeds"].as_array().unwrap();
+    assert_eq!(resolved.len(), crate::needs_human::RESOLVED_NEEDS_LIMIT);
+    assert_eq!(resolved.len(), 50);
+    assert_eq!(resolved[0]["question"], "Legacy question 59?");
+    assert_eq!(resolved[49]["question"], "Legacy question 10?");
+    assert!(
+        resolved
+            .iter()
+            .all(|r| r.get("declaration").is_none() && r.get("context").is_none())
+    );
+
+    // PR checkDetails from older peer are leaned to failing/pending only.
+    let checks = reply["prs"][0]["checkDetails"].as_array().unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["name"], "fail-1");
+
+    // `view=state` does not inject an empty `journal` array when absent.
+    let state_reply = crate::workflow::execute(
+        &hosts.hub,
+        &caller,
+        "details",
+        json!({"id": hosts.thread, "view": "state"}),
+        true,
+    )
+    .await?;
+    assert!(state_reply.get("journal").is_none());
+    Ok(())
+}

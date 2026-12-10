@@ -591,6 +591,7 @@ impl Request {
                         | "pr_index"
                         | "import_candidates"
                         | "thread_diff"
+                        | "thread_prs"
                         | "resolved_decisions"
                 ) =>
             {
@@ -647,6 +648,9 @@ impl Request {
             }
             Request::Workflow { operation, .. } if operation == "thread_diff" => {
                 Some(crate::link::THREAD_DIFF)
+            }
+            Request::Workflow { operation, .. } if operation == "thread_prs" => {
+                Some(crate::link::THREAD_PRS)
             }
             Request::Workflow { operation, .. } if operation == "resolved_decisions" => {
                 Some(crate::link::RESOLVED_DECISIONS)
@@ -3660,6 +3664,19 @@ fn routed_to(core: &Core, request: Request) -> Result<Option<(String, Request)>>
                 return Ok(asks.then(|| (host, request.clone())));
             }
             if operation == "resolved_decisions" {
+                return Ok(None);
+            }
+            if matches!(operation.as_str(), "thread_prs" | "pr_preview") {
+                if !thread_id.is_empty()
+                    && let crate::peers::Owner::Peer(host) = crate::peers::owner(core, thread_id)
+                {
+                    let asks = peers.get(&host).is_some_and(|peer| {
+                        peer.session.connected()
+                            && peer.runs(crate::link::THREAD_PRS)
+                            && peer.runs(crate::link::PR_PREVIEW)
+                    });
+                    return Ok(asks.then(|| (host, request.clone())));
+                }
                 return Ok(None);
             }
             if matches!(operation.as_str(), "details" | "activity")

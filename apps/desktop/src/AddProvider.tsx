@@ -1,4 +1,4 @@
-import { openUrl } from '@tauri-apps/plugin-opener';
+import { openWebUrl, safeWebUrl } from './openLink';
 import {
   useCallback,
   useEffect,
@@ -660,7 +660,7 @@ function ConnectStep({
         />
       </>
     );
-  const keyUrl = preset.keyUrl;
+  const keyUrl = safeWebUrl(preset.keyUrl);
   return (
     <form className="add-provider-form" onSubmit={(event) => void connect(event)} noValidate>
       <Header
@@ -707,8 +707,8 @@ function ConnectStep({
       )}
       {keyed && useEnv && (
         <p className="muted">
-          Reads the key from <code>{variable.trim() || env}</code> in the environment River Pilot started
-          from.
+          Reads the key from <code>{variable.trim() || env}</code> in the environment River Pilot
+          started from.
         </p>
       )}
       {custom && (
@@ -754,9 +754,11 @@ function ConnectStep({
         <a
           className="add-provider-link"
           href={keyUrl}
+          rel="noopener noreferrer"
+          title={keyUrl}
           onClick={(event) => {
             event.preventDefault();
-            void openUrl(keyUrl).catch(fail);
+            void openWebUrl(keyUrl).catch(fail);
           }}
         >
           Where do I get a key?
@@ -1071,7 +1073,7 @@ function SignInProgress({
       if (givingUp.current || typeof page !== 'string') return;
       setCodePage(page);
       // The page may be opened on another device: one that does not open here is no error.
-      void openUrl(page).catch(() => {});
+      void openWebUrl(page).catch(() => {});
     });
   const finishCode = () =>
     void own(() => perform?.('code_finish', code.trim()) ?? Promise.resolve(undefined));

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { copyText } from './clipboard';
 import { DestinationHeader } from './DestinationHeader';
 import { historySummary } from './destinations';
-import { openUrl } from '@tauri-apps/plugin-opener';
+import { openWebUrl, safeWebUrl } from './openLink';
 import { workflow } from './api';
 import { watchRows } from './rows';
 import { Timestamp } from './Timestamp';
@@ -148,6 +148,7 @@ export function Activity({
           {workRanges.map(([value, label]) => (
             <button
               key={value}
+              type="button"
               aria-pressed={preset === value}
               onClick={() => {
                 setCustom(false);
@@ -158,6 +159,7 @@ export function Activity({
             </button>
           ))}
           <button
+            type="button"
             aria-pressed={preset === 'custom'}
             onClick={() => {
               setCustom(true);
@@ -167,6 +169,7 @@ export function Activity({
           </button>
         </div>
         <button
+          type="button"
           disabled={!report}
           onClick={() => {
             if (report)
@@ -233,6 +236,7 @@ export function Activity({
                 {kinds.length > 1 && (
                   <div className="segmented" role="group" aria-label="Kind of result">
                     <button
+                      type="button"
                       className={shownKind ? '' : 'active'}
                       aria-pressed={!shownKind}
                       onClick={() => {
@@ -244,6 +248,7 @@ export function Activity({
                     {kinds.map((value) => (
                       <button
                         key={value}
+                        type="button"
                         className={shownKind === value ? 'active' : ''}
                         aria-pressed={shownKind === value}
                         onClick={() => {
@@ -287,6 +292,7 @@ export function Activity({
                       {day.entries.map((entry) => {
                         const owner = threads.get(entry.threadId);
                         const warp = owner?.warp && warps.get(owner.warp);
+                        const prUrl = entry.pr ? safeWebUrl(entry.pr.url) : undefined;
                         return (
                           <details className="work-entry" key={entry.id}>
                             <summary>
@@ -302,8 +308,13 @@ export function Activity({
                                 {!filterThreadId && (
                                   <span className="work-entry-owner">
                                     <button
+                                      type="button"
                                       className="work-owner"
-                                      onClick={() => openOwner(select, entry.threadId)}
+                                      onClick={(event) => {
+                                        event.preventDefault();
+                                        event.stopPropagation();
+                                        openOwner(select, entry.threadId);
+                                      }}
                                     >
                                       {owner?.title ?? entry.threadId}
                                     </button>
@@ -311,34 +322,60 @@ export function Activity({
                                   </span>
                                 )}
                               </span>
-                              {entry.pr && (
-                                <span className="work-pr">#{entry.pr.number} merged</span>
-                              )}
+                              {entry.pr &&
+                                (prUrl ? (
+                                  <a
+                                    className="work-pr"
+                                    href={prUrl}
+                                    rel="noopener noreferrer"
+                                    title={`Open PR #${entry.pr.number} on GitHub (${prUrl})`}
+                                    onClick={(event) => {
+                                      event.preventDefault();
+                                      event.stopPropagation();
+                                      void openWebUrl(prUrl).catch((error) =>
+                                        setError(String(error)),
+                                      );
+                                    }}
+                                  >
+                                    #{entry.pr.number} merged
+                                  </a>
+                                ) : (
+                                  <span className="work-pr">#{entry.pr.number} merged</span>
+                                ))}
                             </summary>
                             <div className="work-evidence">
                               <ul>
-                                {entry.evidence.map((evidence) => (
-                                  <li key={evidence}>
-                                    {/^https:\/\//.test(evidence) ? (
-                                      <button
-                                        onClick={() => {
-                                          void openUrl(evidence).catch((error) =>
-                                            setError(String(error)),
-                                          );
-                                        }}
-                                      >
-                                        {evidence}
-                                      </button>
-                                    ) : (
-                                      evidence
-                                    )}
-                                  </li>
-                                ))}
+                                {entry.evidence.map((evidence) => {
+                                  const evidenceUrl = safeWebUrl(evidence);
+                                  return (
+                                    <li key={evidence}>
+                                      {evidenceUrl ? (
+                                        <a
+                                          className="work-evidence-link"
+                                          href={evidenceUrl}
+                                          rel="noopener noreferrer"
+                                          title={evidenceUrl}
+                                          onClick={(event) => {
+                                            event.preventDefault();
+                                            void openWebUrl(evidenceUrl).catch((error) =>
+                                              setError(String(error)),
+                                            );
+                                          }}
+                                        >
+                                          {evidence}
+                                        </a>
+                                      ) : (
+                                        evidence
+                                      )}
+                                    </li>
+                                  );
+                                })}
                               </ul>
                               {edit &&
                                 entry.threadId === threadId &&
                                 entry.kind !== 'merged PR' && (
                                   <button
+                                    type="button"
                                     onClick={() => {
                                       edit(entry.id);
                                     }}
@@ -412,7 +449,7 @@ function WorkSections<T>({
       {grouped && <h3 className="work-warp-heading">{warp.title}</h3>}
       {warp.threads.map((group) => (
         <section className="work-group" key={group.id}>
-          <button className="work-owner" onClick={() => openOwner(select, group.id)}>
+          <button type="button" className="work-owner" onClick={() => openOwner(select, group.id)}>
             {group.thread?.title ?? group.id}
           </button>
           {children(group.entries)}

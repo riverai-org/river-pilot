@@ -230,8 +230,13 @@ pub struct Peer {
     /// A task runs the passes notices ask for (`refresh`).
     tail_running: std::sync::atomic::AtomicBool,
     /// A `refresh` pass is queued on `syncing`; a whole transcript fetch
-    /// lets it go first between pages (`replica::complete_from`).
+    /// that has held `syncing` for `replica::FETCH_SLICE` lets it go first
+    /// between pages (`replica::complete_from`).
     tail_waiting: std::sync::atomic::AtomicBool,
+    /// When the whole transcript fetches holding `syncing` since the last
+    /// log pass must let a waiting pass go first (`replica::FETCH_SLICE`),
+    /// shared by every fetch of this peer's threads.
+    pub(crate) fetch_slice: Mutex<Option<tokio::time::Instant>>,
     /// Monotonic counter bumped on every selection change or control reconnect,
     /// so a `confirm_selection` barrier only confirms the latest selection.
     selection_seq: std::sync::atomic::AtomicU64,
@@ -486,6 +491,7 @@ impl Peer {
             tail_dirty: std::sync::atomic::AtomicBool::new(false),
             tail_running: std::sync::atomic::AtomicBool::new(false),
             tail_waiting: std::sync::atomic::AtomicBool::new(false),
+            fetch_slice: Mutex::new(None),
             selection_seq: std::sync::atomic::AtomicU64::new(0),
             confirmed_selection: Mutex::new(None),
             sent_capabilities: Mutex::new(dial_capabilities()),
@@ -628,9 +634,9 @@ pub struct Peers {
     dialing_ids: Mutex<HashMap<String, String>>,
     /// Rung when a row is queued for a peer (`outbox_changed`).
     pub outbox: tokio::sync::Notify,
-    /// Rung when a peer entry is removed from `by_host` (or shared mode turns on)
-    /// so an inbound `admit` waiting for an old link to finish closing wakes
-    /// immediately instead of sleeping the full `STALE_AFTER`.
+    /// Rung when a peer entry is removed or replaced in `by_host` (or shared
+    /// mode turns on) so an inbound `admit` waiting for an old link to finish
+    /// closing wakes immediately instead of sleeping the full `STALE_AFTER`.
     unlinked: tokio::sync::Notify,
     /// What `dial_all` was given, so a host added later is dialed the same way.
     dialer: Mutex<Option<(Arc<Broadcast>, String)>>,
@@ -941,7 +947,15 @@ impl Peers {
         }
         info!(host = %peer.host, name = %peer.name, "peer linked");
         *peer.listed.lock() = tokio::time::Instant::now();
-        by_host.insert(peer.host.clone(), peer.clone());
+        let replaced = by_host.insert(peer.host.clone(), peer.clone()).is_some();
+        drop(by_host);
+        if replaced {
+            // Wake any sibling connection of the newly linked peer that entered
+            // `admit` before the previous session disconnected: the old
+            // session's late `unregister` will see `!Arc::ptr_eq` and will not
+            // notify `unlinked`.
+            self.unlinked.notify_waiters();
+        }
         Ok(())
     }
 
@@ -1913,6 +1927,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::KEEP_AWAKE_STATE,
     link::CLOSE_IF_UNTITLED,
     link::THREAD_DIFF,
+    link::THREAD_PRS,
     link::RESOLVED_DECISIONS,
     link::APPROVE_FOR_THREAD,
     link::LINKED_SIGN_IN,
@@ -3243,7 +3258,12 @@ pub(crate) async fn receive_outbox_with_policy(
                         sender_flags.into_iter().collect();
                     policy.require_thread_flags(actor, &sender_set)?;
                 }
-                match store.insert_peer_event(recipient, &event.from.clone(), &event) {
+                // Commit durably under `FULL` before acknowledging: on `Ok`,
+                // the remote sender permanently deletes its outbox row, so a
+                // receiver power cut cannot drop an acknowledged peer event.
+                match store.with_durable_commit(|store| {
+                    store.insert_peer_event(recipient, &event.from.clone(), &event)
+                }) {
                     Err(error) if error.is::<crate::store::Deleted>() => {
                         return Ok(json!({"id": id, "deleted": true}));
                     }
@@ -3254,7 +3274,12 @@ pub(crate) async fn receive_outbox_with_policy(
             core.state.agent.wake_peer(core, recipient)?;
             Ok(json!({"id": id, "event": event.id}))
         }
-        "watch" => match core.state.store.lock().mirrored_watch(body) {
+        "watch" => match core
+            .state
+            .store
+            .lock()
+            .with_durable_commit(|store| store.mirrored_watch(body))
+        {
             Err(error) if error.is::<crate::store::Deleted>() => {
                 Ok(json!({"id": id, "deleted": true}))
             }
@@ -4159,6 +4184,7 @@ fn refresh(core: &Core, peer: &Arc<Peer>) {
                 peer.tail_waiting.store(true, Ordering::Release);
                 let _one_at_a_time = peer.syncing.lock().await;
                 peer.tail_waiting.store(false, Ordering::Release);
+                *peer.fetch_slice.lock() = None;
                 if !listed(&core, &peer) || !peer.synced() {
                     break;
                 }

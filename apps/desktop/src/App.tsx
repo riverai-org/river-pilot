@@ -383,6 +383,7 @@ import { modelWindow, Palette, windowChoices } from './Palette';
 import { CommandPalette } from './CommandPalette';
 import { modelEffort, modelEfforts, threadContextWindow } from './models';
 import { ContextMenu } from './ContextMenu';
+import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { movable, ThreadMenus } from './threadMenu';
 import {
   pendingToast,
@@ -887,6 +888,7 @@ export function App() {
     settleLayoutMotion();
   }, [layout]);
   const appRoot = useRef<HTMLDivElement>(null);
+  const appContentMenu = useRef<ContentContextMenuHandle>(null);
   const workspaceFindRef = useRef<WorkspaceFindHandle>(null);
   const lastSurface = useRef<'chat' | 'workspace'>('chat');
   const setSurface = useCallback((surface: 'chat' | 'workspace') => {
@@ -2049,6 +2051,7 @@ export function App() {
         plans: 'Plans',
         briefs: 'Briefs',
         prs: 'PRs',
+        'thread-prs': 'PRs',
         instructions: 'Instructions',
         scratchpad: 'Scratchpad',
         daily: 'Daily',
@@ -5203,6 +5206,7 @@ export function App() {
     <div
       className="app"
       ref={appRoot}
+      onContextMenu={(event) => appContentMenu.current?.handleContextMenu(event)}
       inert={devDebug && debugPanel}
       data-mirror={mirror ? 'true' : 'false'}
       data-layout={layout}
@@ -6184,6 +6188,7 @@ export function App() {
           </button>
         </ContextMenu>
       )}
+      <ContentContextMenu ref={appContentMenu} fail={fail} label="Text actions" />
       <WindowResizeEdges
         active={customHeader && !windowMaximized && fullScreen === 'none'}
         fail={fail}

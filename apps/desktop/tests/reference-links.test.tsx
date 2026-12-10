@@ -271,6 +271,7 @@ it('asks a short name GitHub lists for the owner, and at most four repositories 
     <Markdown
       text="hardware#3 merged as eee5555."
       repoUrl={appRepo}
+      prs={knownPrs([])}
       listed={[appRepo, 'https://github.com/acme/hardware']}
     />,
   );
@@ -445,7 +446,7 @@ it("resolves a thread's references in Needs you and its peer messages as its cha
   const expected = [['gitops #7', `${gitops}/pull/7`]];
   // The chat knows gitops from the thread's PR.
   await render(
-    <ThreadRepositories value={{ repoUrl: appRepo, repositories: [gitops] }}>
+    <ThreadRepositories value={{ repoUrl: appRepo, repositories: [gitops], prs: knownPrs([]) }}>
       <QuestionCard item={item} fail={fail} />
     </ThreadRepositories>,
   );

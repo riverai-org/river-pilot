@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { collectHeadings, DocumentReaderLayout } from '../src/DocumentOutline';
 import { DocumentReader } from '../src/DocumentReader';
+import { knownPrs, UNKNOWN_PRS } from '../src/githubRepositories';
 import { ThreadTitles } from '../src/hooks';
 import { createNavigation, savedThreadLocation } from '../src/navigation';
 import { PeerExchange } from '../src/PeerMessage';
@@ -418,6 +419,68 @@ it('renders an opened reply in the unified DocumentReader with recipient, outlin
   );
   act(() => chatButton!.click());
   expect(back).toHaveBeenCalledOnce();
+
+  act(() => root.unmount());
+});
+
+it('links short-name and bare PR references in DocumentReader when PR context is known, and leaves them plain when unknown', () => {
+  const repoUrl = 'https://github.com/acme/app';
+  const hardware = 'https://github.com/acme/hardware';
+  setReaderDocument({
+    threadId: 'worker-pr',
+    itemId: 'reply-known',
+    title: 'PR links',
+    host: null,
+    repoUrl,
+    repositories: [hardware],
+    prs: knownPrs([`${repoUrl}/pull/42`]),
+    listed: [repoUrl, hardware],
+    text: 'Ship #42 and hardware#14.',
+  });
+  const container = document.createElement('div');
+  const root = createRoot(container);
+  act(() =>
+    root.render(
+      <DocumentReader
+        threadId="worker-pr"
+        itemId="reply-known"
+        fallbackTitle="Reply"
+        openDocument={vi.fn()}
+      />,
+    ),
+  );
+  const hrefs = () =>
+    [...container.querySelectorAll('.reader-preview a')].map((a) => [
+      a.textContent,
+      a.getAttribute('href'),
+    ]);
+  expect(hrefs()).toEqual([
+    ['#42', `${repoUrl}/pull/42`],
+    ['hardware#14', `${hardware}/pull/14`],
+  ]);
+
+  setReaderDocument({
+    threadId: 'worker-pr',
+    itemId: 'reply-unknown',
+    title: 'PR links unknown',
+    host: null,
+    repoUrl,
+    repositories: [hardware],
+    prs: UNKNOWN_PRS,
+    listed: [repoUrl, hardware],
+    text: 'Ship #42, hardware#14, and acme/hardware#15.',
+  });
+  act(() =>
+    root.render(
+      <DocumentReader
+        threadId="worker-pr"
+        itemId="reply-unknown"
+        fallbackTitle="Reply"
+        openDocument={vi.fn()}
+      />,
+    ),
+  );
+  expect(hrefs()).toEqual([['acme/hardware#15', `${hardware}/pull/15`]]);
 
   act(() => root.unmount());
 });

@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { workflow } from './api';
 import { DestinationHeader } from './DestinationHeader';
 import { pullRequestSummary } from './destinations';
 import { formatGap } from './HostChip';
+import { shouldIgnoreLinkClick } from './linkActions';
+import { openWebUrl, safeWebUrl } from './openLink';
 import { PR_GROUPS, prGroup, prSegments, type PrGroup } from './prGroups';
 import { followPrIndex, type PrIndex } from './prIndex';
-import { prMergeTokens } from './prMergeTokens';
+import { gatingChecks, prMergeTokens } from './prMergeTokens';
 import { PrMergeState } from './PrMergeState';
-import { pullRequestVia } from './PullRequests';
 import { CopyValue, refreshDetailsNow } from './ThreadHeader';
 import { PrIcon, pullRequestStatus } from './ThreadPullRequests';
 import { Timestamp } from './Timestamp';
@@ -27,6 +27,22 @@ const checkDots: Record<NonNullable<PullRequest['checkDetails']>[number]['state'
   skipped: 'idle',
   cancelled: 'idle',
 };
+
+function checksSummary(pr: PullRequest): string {
+  const details = pr.checkDetails ?? [];
+  const gating = gatingChecks(pr);
+  if (gating.some((check) => check.state === 'failed')) return 'failed';
+  if (gating.some((check) => check.state === 'pending')) return 'pending';
+  if (
+    pr.checks === 'passed' &&
+    details.some(
+      (check) =>
+        check.required === false && (check.state === 'failed' || check.state === 'pending'),
+    )
+  )
+    return 'required passed';
+  return pr.checks;
+}
 
 /**
  * The Pull requests destination: every thread's pull requests, the open ones
@@ -105,11 +121,14 @@ export function PullRequestsPage({
       refreshDetailsNow(pr.threadId);
     });
 
+  const open = (url: string) => void openWebUrl(url).catch(fail);
+
   function key(event: KeyboardEvent<HTMLDivElement>) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const at = shown.findIndex(({ pr }) => pr === selected);
     if (at < 0) return;
     if (event.key === 'Enter') {
+      if (event.target instanceof Element && event.target.closest('a, button')) return;
       event.preventDefault();
       openThread(shown[at].pr.threadId);
       return;
@@ -128,6 +147,8 @@ export function PullRequestsPage({
     const status = pullRequestStatus(pr, now);
     const tokens = pr.state === 'OPEN' ? prMergeTokens(pr) : [];
     const checked = Date.parse(pr.lastCheckedAt);
+    const prUrl = safeWebUrl(pr.url);
+    const title = threadTitle(pr);
     return (
       <div
         key={keyOf(pr)}
@@ -138,16 +159,45 @@ export function PullRequestsPage({
         aria-selected={pr === selected}
         tabIndex={pr === selected ? 0 : -1}
         onClick={() => setChosen(keyOf(pr))}
-        onFocus={() => setChosen(keyOf(pr))}
+        onFocus={(event) => {
+          if (event.target === event.currentTarget) setChosen(keyOf(pr));
+        }}
         onDoubleClick={() => openThread(pr.threadId)}
       >
         <PrIcon tone={status.tone} stale={status.stale} />
-        <span className="prs-number">#{pr.number}</span>
-        <span className="prs-title">{pr.title}</span>
+        {prUrl ? (
+          <a
+            className="prs-number prs-number-link"
+            href={prUrl}
+            rel="noopener noreferrer"
+            tabIndex={pr === selected ? 0 : -1}
+            title={`Open PR #${pr.number} on GitHub (${prUrl})`}
+            aria-label={`Open PR #${pr.number} on GitHub`}
+            onMouseDown={(event) => {
+              if (pr !== selected) event.preventDefault();
+            }}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              if (event.detail > 1) return;
+              open(prUrl);
+            }}
+            onDoubleClick={(event) => event.stopPropagation()}
+          >
+            #{pr.number}
+          </a>
+        ) : (
+          <span className="prs-number">#{pr.number}</span>
+        )}
+        <span className="prs-title" title={pr.title}>
+          {pr.title}
+        </span>
         {Number.isFinite(checked) && (
           <span className="prs-checked">checked {formatGap(now - checked)} ago</span>
         )}
-        <span className="prs-thread">{threadTitle(pr)}</span>
+        <span className="prs-thread" title={title}>
+          {title}
+        </span>
         <span className="prs-state">
           {tokens.length ? tokens.map((token) => token.label).join(' · ') : status.label}
         </span>
@@ -233,7 +283,15 @@ export function PullRequestsPage({
             pr={selected}
             now={now}
             thread={threadTitle(selected)}
-            via={pullRequestVia(selected, index?.threads ?? [])}
+            via={
+              selected.via && selected.via !== selected.threadId
+                ? {
+                    id: selected.via,
+                    title: titles.get(selected.via) ?? selected.via,
+                    known: titles.has(selected.via),
+                  }
+                : undefined
+            }
             detaching={busy === 'detach'}
             busy={!!busy}
             openThread={openThread}
@@ -260,7 +318,7 @@ function PullRequestDetail({
   pr: PullRequest;
   now: number;
   thread: string;
-  via: string;
+  via?: { id: string; title: string; known: boolean };
   busy: boolean;
   detaching: boolean;
   openThread(id: string): void;
@@ -268,27 +326,63 @@ function PullRequestDetail({
   fail(error: unknown): void;
 }) {
   const status = pullRequestStatus(pr, now);
-  const open = (url: string) => void openUrl(url).catch(fail);
+  const prUrl = safeWebUrl(pr.url);
+  const open = (url: string) => void openWebUrl(url).catch(fail);
   /** The thread that owns the PR: its name above, or Open thread below. */
   const openOwner = () => {
     openThread(pr.threadId);
   };
   const checks = pr.checkDetails ?? [];
+  const summary = checksSummary(pr);
   return (
     <aside className="prs-detail" aria-label="Pull request" data-pr={keyOf(pr)}>
       <header>
         <PrIcon tone={status.tone} stale={status.stale} />
         <h2>
-          <span className="prs-number">#{pr.number}</span> {pr.title}
+          {prUrl ? (
+            <a
+              className="prs-header-link"
+              href={prUrl}
+              draggable={false}
+              rel="noopener noreferrer"
+              title={`Open PR #${pr.number} on GitHub (${prUrl})`}
+              onClick={(event) => {
+                event.preventDefault();
+                if (shouldIgnoreLinkClick(event.nativeEvent)) return;
+                open(prUrl);
+              }}
+            >
+              <span className="prs-number">#{pr.number}</span> {pr.title}
+            </a>
+          ) : (
+            <>
+              <span className="prs-number">#{pr.number}</span> {pr.title}
+            </>
+          )}
         </h2>
       </header>
       <dl>
         <dt>Thread</dt>
         <dd>
-          <button type="button" className="prs-link" onClick={openOwner}>
+          <button type="button" className="prs-link" title={thread} onClick={openOwner}>
             {thread}
           </button>
-          {via && <span className="muted"> · {via}</span>}
+          {via &&
+            (via.known ? (
+              <>
+                <span className="muted"> · via </span>
+                <button
+                  type="button"
+                  className="prs-link"
+                  title={via.title}
+                  onClick={() => openThread(via.id)}
+                >
+                  {via.title}
+                </button>
+              </>
+            ) : (
+              <span className="muted"> · via {via.title}</span>
+            ))}
         </dd>
         <dt>Branch</dt>
         <dd className="prs-branch">
@@ -311,29 +405,43 @@ function PullRequestDetail({
       <section className="prs-checks" aria-label="Checks">
         <h3>
           Checks
-          {pr.checks && <span>{pr.checks}</span>}
+          {summary && <span>{summary}</span>}
         </h3>
         {checks.length ? (
           <ul>
-            {checks.map((check, at) => (
-              <li key={`${check.name}:${at}`} data-check={check.state}>
-                <span className={`status-dot ${checkDots[check.state]}`} aria-hidden="true" />
-                {check.link ? (
-                  <button
-                    type="button"
-                    className="prs-link"
-                    onClick={() => {
-                      open(check.link);
-                    }}
-                  >
-                    {check.name}
-                  </button>
-                ) : (
-                  <span>{check.name}</span>
-                )}
-                <span className="prs-check-result">{check.state}</span>
-              </li>
-            ))}
+            {checks.map((check, at) => {
+              const checkUrl = safeWebUrl(check.link);
+              const requirementTitle =
+                typeof check.required === 'boolean'
+                  ? check.required
+                    ? 'Required check'
+                    : 'Optional check'
+                  : undefined;
+              return (
+                <li key={`${check.name}:${at}`} data-check={check.state}>
+                  <span className={`status-dot ${checkDots[check.state]}`} aria-hidden="true" />
+                  {checkUrl ? (
+                    <a
+                      className="prs-link"
+                      href={checkUrl}
+                      rel="noopener noreferrer"
+                      title={`${check.name}\n${checkUrl}`}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        open(checkUrl);
+                      }}
+                    >
+                      {check.name}
+                    </a>
+                  ) : (
+                    <span title={check.name}>{check.name}</span>
+                  )}
+                  <span className="prs-check-result" title={requirementTitle}>
+                    {check.state}
+                  </span>
+                </li>
+              );
+            })}
           </ul>
         ) : (
           <p className="muted">No checks are listed by name.</p>
@@ -342,8 +450,10 @@ function PullRequestDetail({
       <div className="prs-actions">
         <button
           type="button"
+          disabled={!prUrl}
+          title={prUrl}
           onClick={() => {
-            open(pr.url);
+            if (prUrl) open(prUrl);
           }}
         >
           Open on GitHub

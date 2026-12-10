@@ -77,8 +77,11 @@ pub(crate) fn exists(path: &Path) -> bool {
     fs_err::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
 }
 
-/// Replaces the file with `bytes` through a private staging file, then syncs
-/// its directory.
+/// Replaces the file with `bytes` through a private staging file, then flushes
+/// the replacement to stable storage (directory `sync_all` on Unix;
+/// POSIX-semantic `fs_err::rename` plus post-rename `open_disk_file_nofollow`
+/// and `sync_all` on Windows so replacements work even with concurrent open
+/// readers and commit the NTFS directory/MFT update to disk).
 pub(crate) fn write(path: &Path, bytes: &[u8], label: &str) -> Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
     let result = (|| {
@@ -109,6 +112,12 @@ pub(crate) fn write(path: &Path, bytes: &[u8], label: &str) -> Result<()> {
                 file.sync_all().with_context(|| format!("Sync {label}"))?;
             }
             fs_err::rename(&temporary, path).with_context(|| format!("Replace {label}"))?;
+            let synced =
+                river_pilot_installer::ipc::open_disk_file_nofollow(path, true, true, false)
+                    .with_context(|| format!("Reopen {label} after replace"))?;
+            synced
+                .sync_all()
+                .with_context(|| format!("Flush {label} after replace"))?;
             Ok(())
         }
     })();

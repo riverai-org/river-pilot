@@ -3095,14 +3095,7 @@ fn delivered(store: &mut Store, parent: &str, child: &str, text: &str) -> Result
 
 fn standing_family(store: &mut Store) -> Result<(String, String)> {
     let (parent, child) = family(store)?;
-    store.set_persistent(
-        &child,
-        Some(crate::model::Persistence {
-            tick_secs: 600,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    store.set_persistent(&child, Some(crate::model::Persistence::new(600)))?;
     Ok((parent, child))
 }
 
@@ -3338,14 +3331,7 @@ fn an_acknowledged_standing_child_keeps_ticking_after_a_peer_wake() -> Result<()
     assert!(!idle.awaiting_review(), "{idle:?}");
     assert!(idle.armed_tick(), "{idle:?}");
     // Changing the interval re-arms as well.
-    let changed = store.set_persistent(
-        &child,
-        Some(crate::model::Persistence {
-            tick_secs: 120,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    let changed = store.set_persistent(&child, Some(crate::model::Persistence::new(120)))?;
     assert!(changed.armed_tick(), "{changed:?}");
     // But a child that still holds an unreviewed result does not tick on
     // this path any differently than before.
@@ -3513,14 +3499,7 @@ fn a_never_delivered_standing_child_does_not_tick_but_an_acknowledged_one_does()
     let mut store = Store::open(root.path())?;
     let (parent, child) = family(&mut store)?;
     // Working, no delivery, no request: delegated but never delivered.
-    let armed = store.set_persistent(
-        &child,
-        Some(crate::model::Persistence {
-            tick_secs: 600,
-            failures: 0,
-            last_failure: None,
-        }),
-    )?;
+    let armed = store.set_persistent(&child, Some(crate::model::Persistence::new(600)))?;
     assert!(armed.sleep.is_none(), "{armed:?}");
     delivered(&mut store, &parent, &child, "Report.")?;
     let delivery = store.thread(&child)?.delivery.unwrap();

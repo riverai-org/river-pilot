@@ -103,6 +103,7 @@ pub(crate) const REPLAY: &[(&str, Replay)] = &[
     ("dismiss_question", Replay::Unsafe),
     ("commit", Replay::Unsafe),
     ("thread_diff", Replay::Safe),
+    ("thread_prs", Replay::Safe),
     ("ui", Replay::Unsafe),
     ("create_plan", Replay::Unsafe),
     ("create_brief", Replay::Unsafe),
@@ -733,14 +734,22 @@ pub async fn execute(
                                     crate::needs_human::reconcile(&merge_core)?;
                                     let reader = merge_core.state.reader.lock();
                                     let (prs, journal) = if is_records {
-                                        let prs = reader.prs(&merge_tid)?;
+                                        let prs = reader
+                                            .prs(&merge_tid)?
+                                            .into_iter()
+                                            .map(crate::pr::lean)
+                                            .collect();
                                         let mut stmt = reader.conn.prepare(
-                                            "SELECT json_object('id',id,'at',at,'kind',kind,'text',text,'data',json(data)) FROM journal WHERE thread_id=?1 ORDER BY id DESC LIMIT 200",
+                                            "SELECT json_object('id',id,'at',at,'kind',kind,'text',text,'data',json(data)) FROM journal WHERE thread_id=?1 ORDER BY id DESC LIMIT ?2",
                                         )?;
                                         let mut journal = Vec::new();
-                                        for row in stmt.query_map([&merge_tid], |row| {
-                                            row.get::<_, String>(0)
-                                        })? {
+                                        for row in stmt.query_map(
+                                            rusqlite::params![
+                                                &merge_tid,
+                                                crate::records::READ_THREAD_JOURNAL_LIMIT as i64
+                                            ],
+                                            |row| row.get::<_, String>(0),
+                                        )? {
                                             if let Ok(v) = serde_json::from_str::<Value>(&row?) {
                                                 journal.push(v);
                                             }
@@ -901,6 +910,13 @@ pub async fn execute(
                                         remote_reply["outgoingRequests"] = json!(outgoing);
                                         remote_reply["unresolvedWork"] = json!(unresolved);
                                     }
+                                    if is_records
+                                        && let Some(remote_prs) = remote_reply["prs"].as_array_mut()
+                                    {
+                                        for pr in remote_prs.iter_mut() {
+                                            *pr = crate::pr::lean(pr.take());
+                                        }
+                                    }
                                     if !local_prs.is_empty() {
                                         let mut prs = remote_reply["prs"]
                                             .as_array()
@@ -970,36 +986,41 @@ pub async fn execute(
                                         }
                                         remote_reply["prs"] = json!(prs);
                                     }
-                                    if !local_journal.is_empty() {
+                                    if is_records
+                                        && (remote_reply["journal"].is_array()
+                                            || !local_journal.is_empty())
+                                    {
                                         let mut journal = remote_reply["journal"]
                                             .as_array()
                                             .cloned()
                                             .unwrap_or_default();
-                                        let jkey = |entry: &Value| {
-                                            (
-                                                entry["kind"]
-                                                    .as_str()
-                                                    .unwrap_or_default()
-                                                    .to_owned(),
-                                                entry["at"]
-                                                    .as_str()
-                                                    .unwrap_or_default()
-                                                    .to_owned(),
-                                                entry["data"]["url"]
-                                                    .as_str()
-                                                    .or_else(|| entry["text"].as_str())
-                                                    .unwrap_or_default()
-                                                    .to_owned(),
-                                            )
-                                        };
-                                        let mut seen_journal: std::collections::HashSet<(
-                                            String,
-                                            String,
-                                            String,
-                                        )> = journal.iter().map(&jkey).collect();
-                                        for row in local_journal {
-                                            if seen_journal.insert(jkey(&row)) {
-                                                journal.push(row);
+                                        if !local_journal.is_empty() {
+                                            let jkey = |entry: &Value| {
+                                                (
+                                                    entry["kind"]
+                                                        .as_str()
+                                                        .unwrap_or_default()
+                                                        .to_owned(),
+                                                    entry["at"]
+                                                        .as_str()
+                                                        .unwrap_or_default()
+                                                        .to_owned(),
+                                                    entry["data"]["url"]
+                                                        .as_str()
+                                                        .or_else(|| entry["text"].as_str())
+                                                        .unwrap_or_default()
+                                                        .to_owned(),
+                                                )
+                                            };
+                                            let mut seen_journal: std::collections::HashSet<(
+                                                String,
+                                                String,
+                                                String,
+                                            )> = journal.iter().map(&jkey).collect();
+                                            for row in local_journal {
+                                                if seen_journal.insert(jkey(&row)) {
+                                                    journal.push(row);
+                                                }
                                             }
                                         }
                                         journal.sort_by(|a, b| {
@@ -1008,7 +1029,7 @@ pub async fn execute(
                                                 .unwrap_or_default()
                                                 .cmp(a["at"].as_str().unwrap_or_default())
                                         });
-                                        journal.truncate(200);
+                                        journal.truncate(crate::records::READ_THREAD_JOURNAL_LIMIT);
                                         remote_reply["journal"] = json!(journal);
                                     }
                                     if let Some(extra_needs) = local_needs.as_array()
@@ -1036,11 +1057,16 @@ pub async fn execute(
                                         remote_reply["needsHuman"] =
                                             json!(crate::peers::one_item_per_pr(needs));
                                     }
-                                    if !local_resolved.is_empty() {
-                                        let mut resolved = remote_reply["resolvedNeeds"]
+                                    if remote_reply["resolvedNeeds"].is_array()
+                                        || !local_resolved.is_empty()
+                                    {
+                                        let mut resolved: Vec<Value> = remote_reply["resolvedNeeds"]
                                             .as_array()
+                                            .into_iter()
+                                            .flatten()
                                             .cloned()
-                                            .unwrap_or_default();
+                                            .map(crate::needs_human::lean_resolved_need)
+                                            .collect();
                                         let rkey = |entry: &Value| {
                                             (
                                                 entry["id"]
@@ -1058,10 +1084,25 @@ pub async fn execute(
                                             String,
                                         )> = resolved.iter().map(&rkey).collect();
                                         for entry in local_resolved {
+                                            let entry =
+                                                crate::needs_human::lean_resolved_need(entry);
                                             if seen_res.insert(rkey(&entry)) {
                                                 resolved.push(entry);
                                             }
                                         }
+                                        resolved.sort_by(|a, b| {
+                                            b["resolvedAt"]
+                                                .as_str()
+                                                .unwrap_or_default()
+                                                .cmp(a["resolvedAt"].as_str().unwrap_or_default())
+                                                .then_with(|| {
+                                                    b["id"]
+                                                        .as_str()
+                                                        .unwrap_or_default()
+                                                        .cmp(a["id"].as_str().unwrap_or_default())
+                                                })
+                                        });
+                                        resolved.truncate(crate::needs_human::RESOLVED_NEEDS_LIMIT);
                                         remote_reply["resolvedNeeds"] = json!(resolved);
                                     }
                                 }
@@ -1230,12 +1271,12 @@ pub async fn execute(
         "persist" => {
             let persist: crate::tools::Persist =
                 serde_json::from_value(input.clone()).context("Invalid persist request")?;
-            let persistent = persist.enabled.then(|| crate::model::Persistence {
-                tick_secs: persist
-                    .tick_minutes
-                    .map_or(crate::sleep::DEFAULT_TICK_SECS, |minutes| minutes * 60),
-                failures: 0,
-                last_failure: None,
+            let persistent = persist.enabled.then(|| {
+                crate::model::Persistence::new(
+                    persist
+                        .tick_minutes
+                        .map_or(crate::sleep::DEFAULT_TICK_SECS, |minutes| minutes * 60),
+                )
             });
             Box::pin(crate::action::dispatch(
                 core,
@@ -1478,6 +1519,54 @@ pub async fn execute(
                 fallback_needs,
                 &filter_for_merge,
             );
+            // `local_query` cleared `needs_human` and included replicas of answered
+            // peers before its SQL `LIMIT 50` (`RESOLVED_NEEDS_LIMIT`), so non-matching
+            // or answered-peer rows could have crowded out surviving local/unanswered
+            // threads' resolutions.
+            // Re-query local resolutions against the exact final surviving local set
+            // before merging with answered peers' resolutions and applying the cap.
+            if filter_for_merge.needs_human.is_some() || !answered_hosts.is_empty() {
+                let surviving_local_ids: Vec<String> = merged["threads"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|thread| {
+                        !thread["host"]
+                            .as_str()
+                            .is_some_and(|host| answered_hosts.contains(host))
+                    })
+                    .filter_map(|thread| thread["id"].as_str().map(str::to_owned))
+                    .collect();
+                let local_id_set: std::collections::HashSet<&str> =
+                    surviving_local_ids.iter().map(String::as_str).collect();
+                // Every entry in `merged["resolvedNeeds"]` was already validated
+                // against `final_thread_ids` by `merge_remote_state`; anything
+                // outside `surviving_local_ids` came from an answered peer
+                // (including peer threads not yet replicated into `all_thread_hosts`).
+                let remote_resolved: Vec<Value> = merged["resolvedNeeds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|need| {
+                        need["threadId"]
+                            .as_str()
+                            .is_some_and(|tid| !local_id_set.contains(tid))
+                    })
+                    .cloned()
+                    .collect();
+                let res_state = state.clone();
+                let local_resolved = tokio::task::spawn_blocking(move || {
+                    let reader = res_state.reader.lock();
+                    let id_refs: std::collections::HashSet<&str> =
+                        surviving_local_ids.iter().map(String::as_str).collect();
+                    reader.listed_resolutions_for_threads(&id_refs)
+                })
+                .await
+                .context("Joining filtered resolvedNeeds read")??;
+                let mut combined = local_resolved;
+                combined.extend(remote_resolved);
+                merged["resolvedNeeds"] = json!(crate::state::finalize_resolved_needs(combined));
+            }
             merged["thread"] = json!(id);
             merged
         }
@@ -2031,6 +2120,27 @@ pub async fn execute(
         #[cfg(test)]
         "review_undeclared_workflow" => json!("dispatched"),
         "thread_diff" => crate::thread_diff::of_thread(core, id).await?,
+        "thread_prs" => {
+            let limit = input["limit"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(crate::pr_mentions::DEFAULT_LIMIT);
+            let listed: Option<Vec<String>> = input["listed"].as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            });
+            let run_core = core.clone();
+            let thread_id = id.to_owned();
+            let reply = tokio::task::spawn_blocking(move || {
+                let reader = run_core.state.reader.lock();
+                let repo_url = crate::repo_urls::for_thread(&run_core, &reader, &thread_id)?;
+                reader.thread_prs_with_context(&thread_id, limit, repo_url, listed.as_deref())
+            })
+            .await
+            .context("Reading thread pull requests")??;
+            serde_json::to_value(reply)?
+        }
         "ui" => {
             let action: crate::action::AgentAction =
                 serde_json::from_value(input.clone()).context("invalid ui action")?;
@@ -3029,14 +3139,13 @@ pub async fn execute(
             json!({"url": url, "detached": detached})
         }
         "pr_preview" => {
-            // What a PR link in the chat shows. It joins the shared poll, records nothing,
-            // and leaves the poll when it returns, so a preview never keeps a PR polling.
+            // What a PR link in the chat or the PRs pane shows. Reads the separate
+            // `pr_preview_cache` first so terminal/cached previews cost no GitHub API
+            // calls; on a miss it joins the shared poll and records nothing in `prs`.
             let url = required(&input, "url")?;
-            crate::pr::parse_url(url)?;
-            let current = crate::pr_poller::pollers()
-                .current(&state.root.to_string_lossy(), url, PR_REFRESH_MAX_AGE)
-                .await?;
-            json!({"pr": crate::pr::lean(current.snapshot.record()), "note": current.note})
+            let force = input["force"].as_bool().unwrap_or(false);
+            let classify_not_pr = input["classifyNotPr"].as_bool().unwrap_or(false);
+            crate::pr_mentions::preview_with_cache(core, url, force, classify_not_pr).await?
         }
         "github_repositories" => {
             let owner = crate::github_repositories::owner(required(&input, "owner")?)?;
@@ -3175,14 +3284,16 @@ pub async fn execute(
             let prs = state.reader.lock().prs(id)?;
             let now = crate::store::utc_now();
             let (_, cwd) = gh_place(core, id).await?;
-            let max_age = if input["automatic"].as_bool().unwrap_or(false) {
+            let automatic = input["automatic"].as_bool().unwrap_or(false);
+            let max_age = if automatic {
                 PR_REFRESH_MAX_AGE
             } else {
                 PR_STATUS_MAX_AGE
             };
+            let mut due = Vec::new();
             for pr in &prs {
                 let interval = crate::needs_human::refresh_interval(pr);
-                if input["automatic"].as_bool().unwrap_or(false) {
+                if automatic {
                     let recent = pr["lastCheckedAt"]
                         .as_str()
                         .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
@@ -3199,19 +3310,26 @@ pub async fn execute(
                 } else {
                     max_age
                 };
-                let url = required(pr, "url")?;
-                match read_pr(&cwd, url, max_age).await {
-                    Ok(value) => {
-                        record_pr(core, id, value)?;
+                due.push((required(pr, "id")?, required(pr, "url")?, max_age));
+            }
+            let results =
+                futures_util::future::join_all(due.into_iter().map(|(pr_id, url, max_age)| {
+                    let cwd = &cwd;
+                    async move {
+                        match read_pr(cwd, url, max_age).await {
+                            Ok(value) => record_pr(core, id, value),
+                            Err(error) => {
+                                state
+                                    .store
+                                    .lock()
+                                    .pr_error(id, pr_id, &format!("{error:#}"))
+                            }
+                        }
                     }
-                    Err(error) => {
-                        state.store.lock().pr_error(
-                            id,
-                            required(pr, "id")?,
-                            &format!("{error:#}"),
-                        )?;
-                    }
-                }
+                }))
+                .await;
+            for result in results {
+                result?;
             }
             state.reader.lock().details(id)?
         }
@@ -3241,6 +3359,7 @@ pub async fn execute(
         "worktrees",
         "worktree_defaults",
         "thread_diff",
+        "thread_prs",
         "resolved_decisions",
     ]
     .contains(&operation)

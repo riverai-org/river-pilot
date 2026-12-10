@@ -452,11 +452,7 @@ fn persistent_threads_compact_to_the_smaller_budget() -> Result<()> {
             harness.compaction_keep_messages
         )
     );
-    thread.persistent = Some(crate::model::Persistence {
-        tick_secs: 3600,
-        failures: 0,
-        last_failure: None,
-    });
+    thread.persistent = Some(crate::model::Persistence::new(3600));
     let (tokens, messages) = compaction_keep(&thread, &harness);
     assert_eq!(
         (tokens, messages),
@@ -497,11 +493,7 @@ fn a_persistent_thread_keeps_its_history_past_its_own_tick() -> Result<()> {
     let mut thread = store.thread(&id)?;
     assert_eq!(release_after(&thread), RELEASE_AFTER);
     let shape = crate::agent::TurnShape::of(&thread, &config);
-    thread.persistent = Some(crate::model::Persistence {
-        tick_secs: 3600,
-        failures: 0,
-        last_failure: None,
-    });
+    thread.persistent = Some(crate::model::Persistence::new(3600));
     assert_eq!(
         release_after(&thread),
         RELEASE_AFTER + Duration::from_secs(3600),

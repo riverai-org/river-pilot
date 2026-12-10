@@ -41,6 +41,7 @@ export function DestinationNav({
       {LISTED_DESTINATIONS.map(({ id, name }) => (
         <button
           key={id}
+          type="button"
           className="destination"
           data-destination={id}
           aria-current={current === id ? 'page' : undefined}

@@ -2411,6 +2411,7 @@ mod tests {
         .unwrap();
         assert_eq!(class, crate::policy::Class::Read);
         let outcome = execute(&context(dir.path()), "search", operation).await;
+        assert!(!outcome.is_error, "{}", outcome.output);
         let found: Value = serde_json::from_str(&outcome.output).unwrap();
         assert_eq!(found["results"][0]["path"], "sample.rs");
         assert!(outcome.effects.is_empty());
@@ -2843,7 +2844,10 @@ mod tests {
                 &later,
                 "c",
                 Operation::Shell {
-                    command: "true".into(),
+                    // On Windows `windows_shell()` runs PowerShell (`pwsh`), where `true`
+                    // is not a built-in and triggers PSModulePath discovery plus MSYS2
+                    // `true.exe`; `exit 0` is a built-in PowerShell keyword.
+                    command: if cfg!(windows) { "exit 0" } else { "true" }.into(),
                     max_output: 1000,
                     timeout_secs: 10,
                 },
@@ -2892,11 +2896,49 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    fn mark_windows_sparse(file: &fs_err::File) -> Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::ERROR_INVALID_FUNCTION,
+            System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_SPARSE},
+        };
+
+        let mut returned: u32 = 0;
+        // SAFETY: `file.as_raw_handle()` is an open file handle; `FSCTL_SET_SPARSE`
+        // takes no input/output buffers and writes the byte count to `returned`.
+        let ok = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &raw mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_INVALID_FUNCTION as i32) {
+                // Filesystem does not support sparse files (e.g. FAT32/exFAT); carry on.
+                return Ok(());
+            }
+            return Err(err).context("marking capture file sparse");
+        }
+        Ok(())
+    }
+
     #[test]
     fn sparse_capture_reads_only_bounded_head_and_tail() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("large.out");
         let mut file = fs_err::File::create(&path)?;
+        // On NTFS, `set_len` + writing near EOF physically zero-fills all 4 GiB
+        // unless the file handle is explicitly marked sparse.
+        #[cfg(windows)]
+        mark_windows_sparse(&file)?;
         let size = 4 * 1024 * 1024 * 1024u64;
         file.set_len(size)?;
         file.write_all(b"capture-start")?;

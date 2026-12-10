@@ -1,8 +1,9 @@
-import { memo, useRef } from 'react';
+import { memo, useLayoutEffect, useRef } from 'react';
 import { copyShownRichText, CopyIcon } from './contentActions';
+import { ContentContextMenu, type ContentContextMenuHandle } from './ContentContextMenu';
 import { DocumentReaderLayout } from './DocumentOutline';
 import { Markdown } from './Markdown';
-import { DocumentQuote, type QuoteTarget } from './QuoteSelection';
+import { DocumentQuote, quoteInMessage, type QuoteTarget } from './QuoteSelection';
 import { useReaderDocument } from './readerStore';
 import { copyRichSelection, elementRichHtml, markdownToRichHtml } from './richCopy';
 import { ThreadReference } from './ThreadReference';
@@ -34,7 +35,12 @@ export const DocumentReader = memo(function DocumentReader({
 }) {
   const doc = useReaderDocument(threadId, itemId);
   const scroller = useRef<HTMLDivElement>(null);
+  const contentMenu = useRef<ContentContextMenuHandle>(null);
   const copyButton = useRef<HTMLButtonElement>(null);
+  const docTextRef = useRef(doc?.text ?? '');
+  useLayoutEffect(() => {
+    docTextRef.current = doc?.text ?? '';
+  }, [doc?.text]);
 
   if (!doc) {
     return (
@@ -54,10 +60,12 @@ export const DocumentReader = memo(function DocumentReader({
   const shownRecipient = doc.recipientId ?? recipientId;
   const shownAt = doc.at ?? at;
 
-  const copyReply = () => {
+  const copyReply = (anchor: HTMLElement | null = copyButton.current) => {
+    const text = docTextRef.current;
+    if (!text.trim()) return;
     const body = scroller.current?.querySelector('.markdown');
-    const html = body ? elementRichHtml(body) : markdownToRichHtml(doc.text);
-    copyShownRichText(doc.text, html, copyButton.current);
+    const html = body ? elementRichHtml(body) : markdownToRichHtml(text);
+    copyShownRichText(text, html, anchor);
   };
 
   return (
@@ -86,7 +94,7 @@ export const DocumentReader = memo(function DocumentReader({
             className="reader-action"
             aria-label="Copy document"
             title="Copy Markdown"
-            onClick={copyReply}
+            onClick={() => copyReply()}
           >
             <CopyIcon size={13} />
             <span>Copy</span>
@@ -109,6 +117,7 @@ export const DocumentReader = memo(function DocumentReader({
           ref={scroller}
           tabIndex={0}
           onCopy={copyRichSelection}
+          onContextMenu={(event) => contentMenu.current?.handleContextMenu(event)}
         >
           <div className="markdown">
             <Markdown
@@ -119,6 +128,7 @@ export const DocumentReader = memo(function DocumentReader({
               threadId={doc.threadId}
               repoUrl={doc.repoUrl}
               repositories={doc.repositories}
+              prs={doc.prs}
               listed={doc.listed}
               openDocument={openDocument}
             />
@@ -126,6 +136,14 @@ export const DocumentReader = memo(function DocumentReader({
         </div>
       </DocumentReaderLayout>
       <DocumentQuote scroller={scroller} target={quoteTarget} />
+      <ContentContextMenu
+        ref={contentMenu}
+        scroller={scroller}
+        quote={quoteTarget ? (text) => quoteInMessage(quoteTarget.threadId, text) : undefined}
+        quoteDisabled={quoteTarget?.locked ?? true}
+        documentCopy={doc.text.trim() ? { label: 'Copy document', copy: copyReply } : undefined}
+        label="Document actions"
+      />
     </section>
   );
 });

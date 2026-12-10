@@ -3601,10 +3601,38 @@ pub(crate) async fn overflow_thread_to_wallet_in(
     }))
 }
 
-fn parse_limit_error(detail: &str) -> Option<(bool, String)> {
+pub(crate) struct LimitError {
+    pub(crate) is_quota: bool,
+    pub(crate) message: String,
+    pub(crate) reset_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub(crate) retry_after_seconds: Option<u64>,
+}
+
+fn parse_reset_timestamp(value: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    value
+        .as_str()
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .map(|at| at.with_timezone(&chrono::Utc))
+        .or_else(|| {
+            value
+                .as_i64()
+                .filter(|secs| *secs > 0)
+                .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        })
+        .or_else(|| {
+            value
+                .as_str()
+                .and_then(|raw| raw.parse::<i64>().ok())
+                .filter(|secs| *secs > 0)
+                .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        })
+}
+
+pub(crate) fn parse_limit_error_details(detail: &str) -> Option<LimitError> {
     // `service_error` leads with the unescaped `error.message` followed by
-    // `\n\n{path}: HTTP {status}: {json}`; split from the right so a
-    // multi-paragraph `error.message` containing `{` never shadows the JSON.
+    // `\n\n{path}: HTTP {status}: {json}` (and streamed quota errors use
+    // `\n\nstream error: {json}`); split from the right so a multi-paragraph
+    // `error.message` containing `{` never shadows the JSON.
     let raw = detail.rsplit_once("\n\n").map_or(detail, |(_, raw)| raw);
     let brace = raw.find('{')?;
     let body: Value = serde_json::from_str(&raw[brace..]).ok()?;
@@ -3618,10 +3646,23 @@ fn parse_limit_error(detail: &str) -> Option<(bool, String)> {
     if !is_quota && !is_capacity {
         return None;
     }
-    Some((
+    let reset_at = parse_reset_timestamp(&error["reset_at"])
+        .or_else(|| parse_reset_timestamp(&error["resets_at"]));
+    let retry_after_seconds = error["retry_after_seconds"]
+        .as_u64()
+        .or_else(|| error["resets_in_seconds"].as_u64())
+        .filter(|secs| *secs > 0);
+    Some(LimitError {
         is_quota,
-        sentence(error["message"].as_str().unwrap_or_default()),
-    ))
+        message: sentence(error["message"].as_str().unwrap_or_default()),
+        reset_at,
+        retry_after_seconds,
+    })
+}
+
+fn parse_limit_error(detail: &str) -> Option<(bool, String)> {
+    let parsed = parse_limit_error_details(detail)?;
+    Some((parsed.is_quota, parsed.message))
 }
 
 fn is_quota_exhausted(detail: &str) -> bool {

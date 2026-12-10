@@ -2176,7 +2176,23 @@ fn stream_failure(event: &Value, message: String) -> RequestError {
     } else if codes.contains(&"context_length_exceeded") {
         RequestError::ContextLimit(message)
     } else if codes.iter().chain(&types).any(|code| quota_code(code)) {
-        RequestError::Terminal(message)
+        let error = errors
+            .iter()
+            .copied()
+            .find(|error| {
+                error["code"].as_str().is_some_and(quota_code)
+                    || error["type"].as_str().is_some_and(quota_code)
+            })
+            .or_else(|| errors.iter().copied().find(|error| error.is_object()))
+            .cloned()
+            .unwrap_or_else(|| {
+                json!({
+                    "code": codes.first().copied().unwrap_or_default(),
+                    "message": message,
+                })
+            });
+        let body = json!({"error": error});
+        RequestError::Terminal(format!("{message}\n\nstream error: {body}"))
     } else if any(&["overloaded_error", "serving_overloaded"]) {
         RequestError::RateLimited {
             message,

@@ -379,6 +379,7 @@ export function FileList<T>(p: FileListProps<T>) {
                       aria-sort={sort === c.id ? direction : undefined}
                     >
                       <button
+                        type="button"
                         onClick={() => {
                           setSort(c.id);
                           setDesc(c.id === sort ? !desc : !!c.descending);
@@ -556,6 +557,7 @@ export function FileList<T>(p: FileListProps<T>) {
           />
           {query && (
             <button
+              type="button"
               aria-label="Clear search"
               onClick={() => {
                 setQuery('');
@@ -568,6 +570,7 @@ export function FileList<T>(p: FileListProps<T>) {
         {p.toolbar}
         <div className="file-list-picker" ref={picker}>
           <button
+            type="button"
             aria-label="Choose columns"
             title="Choose columns"
             aria-expanded={choosing}

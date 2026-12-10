@@ -8,9 +8,9 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { openUrl } from '@tauri-apps/plugin-opener';
 import { followPrIndex } from './prIndex';
 import { useEscape } from './hooks';
+import { openWebUrl, safeWebUrl } from './openLink';
 import type { PullRequest } from './types';
 
 const PrContext = createContext<{
@@ -92,28 +92,47 @@ export function ThreadPullRequests({ threadId }: { threadId: string }) {
   const trigger = stale ? `${summary} · status stale` : summary;
   const link = (pr: PullRequest) => {
     const status = pullRequestStatus(pr, context.now, context.unavailable);
-    const repository = new URL(pr.url).pathname.split('/').slice(1, 3).join('/');
-    const label = `${repository}#${pr.number}`;
+    const prUrl = safeWebUrl(pr.url);
+    const repository = prUrl ? new URL(prUrl).pathname.split('/').slice(1, 3).join('/') : '';
+    const label = repository ? `${repository}#${pr.number}` : `#${pr.number}`;
     const description = `${label} · ${pr.title} · ${status.label}`;
-    return (
-      <a
-        key={pr.url}
-        href={pr.url}
-        className={`thread-pr-link ${status.tone}`}
-        title={description}
-        aria-label={description}
-        onClick={(event) => {
-          event.preventDefault();
-          popover.current?.hidePopover();
-          void openUrl(pr.url).catch(context.fail);
-        }}
-      >
+    const content = (
+      <>
         <PrIcon tone={status.tone} stale={status.stale} />
         <span className="thread-pr-description">
           <strong>{label}</strong>
           <span>{pr.title}</span>
           <small>{status.label}</small>
         </span>
+      </>
+    );
+    if (!prUrl) {
+      return (
+        <div
+          key={pr.url}
+          className={`thread-pr-link ${status.tone}`}
+          title={description}
+          aria-label={description}
+        >
+          {content}
+        </div>
+      );
+    }
+    return (
+      <a
+        key={pr.url}
+        href={prUrl}
+        rel="noopener noreferrer"
+        className={`thread-pr-link ${status.tone}`}
+        title={description}
+        aria-label={description}
+        onClick={(event) => {
+          event.preventDefault();
+          popover.current?.hidePopover();
+          void openWebUrl(prUrl).catch(context.fail);
+        }}
+      >
+        {content}
       </a>
     );
   };

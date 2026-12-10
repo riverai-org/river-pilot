@@ -120,6 +120,9 @@ struct LiveSession {
     snapshot_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Runs as each replica read reaches the owner, before it answers.
     tail_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// How much longer than `simulated_rtt` each replica read takes, as a
+    /// busy owner's log reads do.
+    tail_delay: Mutex<Duration>,
     /// The replica read, counted from 1, that fails as a dropped link does.
     fail_replica: AtomicUsize,
     /// What the hub said it keeps of flagged threads, as its link's hello would.
@@ -173,6 +176,7 @@ impl LiveSession {
             ping_gate: Mutex::new(None),
             snapshot_hook: Mutex::new(None),
             tail_hook: Mutex::new(None),
+            tail_delay: Mutex::new(Duration::ZERO),
             fail_replica: AtomicUsize::new(0),
             policy: Mutex::new(crate::session::CallPolicy::default()),
             reply_hook: Mutex::new(None),
@@ -213,6 +217,10 @@ impl Session for LiveSession {
                     }
                     if let Some(hook) = self.tail_hook.lock().as_ref() {
                         hook();
+                    }
+                    let delay = *self.tail_delay.lock();
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
                     }
                     let gate = if args["bootTail"]
                         .as_str()
@@ -1414,19 +1422,27 @@ async fn scale_150_active_remote_threads_converge_without_stale_versions() -> Re
                     done,
                     rev,
                     emit_seq,
-                })) => {
-                    if let Ok(payload) = decoder.delta(crate::link::Delta {
-                        thread,
-                        item,
-                        from,
-                        append,
-                        done,
-                        rev,
-                        emit_seq,
-                    }) {
+                })) => match decoder.delta(crate::link::Delta {
+                    thread,
+                    item,
+                    from,
+                    append,
+                    done,
+                    rev,
+                    emit_seq,
+                }) {
+                    Ok(payload) => {
                         batch.push(("river-pilot-event".to_owned(), payload));
                     }
-                }
+                    Err(err) => {
+                        // Mirror `link/client.rs`: never silently drop a failed delta;
+                        // log it, clear the decoder, and trigger a peer resync.
+                        tracing::warn!(error = %format!("{err:#}"), "scale_150 reader delta rebuild failed; resyncing");
+                        flush_batch(&mut batch);
+                        decoder.clear();
+                        crate::peers::spawn_sync(&hub_for_reader, &host_for_reader);
+                    }
+                },
                 Ok(Line::Msg(DataMsg::Resync)) => {
                     flush_batch(&mut batch);
                     decoder.clear();
@@ -1545,6 +1561,31 @@ async fn scale_150_active_remote_threads_converge_without_stale_versions() -> Re
     producer.await?;
     cos_reader.await??;
 
+    // Record each worker's final item log sequence on the remote store. Gating
+    // the deferred branch on `item_seq` (rather than the final thread-row seq)
+    // rules out initial `boot` deferral (whose cursor is below every turn item)
+    // and mid-turn states (Running precedes any item, followed by one Idle),
+    // while still converging if `tail_sync` covers `DONE` (`cursor >= item_seq`)
+    // and the trailing `Tools([])`/`Idle` frames arrive live afterward.
+    let remote_item_seqs: Vec<i64> = {
+        let store = remote.state.store.lock();
+        worker_ids
+            .iter()
+            .map(|tid| {
+                let item_seq: i64 = store.conn.query_row(
+                    "SELECT coalesce((SELECT seq FROM log_items_latest WHERE thread_id=?1), 0)",
+                    [tid],
+                    |r| r.get(0),
+                )?;
+                anyhow::ensure!(
+                    item_seq > 0,
+                    "remote worker {tid} must record a post-turn item seq"
+                );
+                anyhow::Ok(item_seq)
+            })
+            .collect::<Result<_>>()?
+    };
+
     // Wait for hub sync and live frames to settle.
     wait_synced(&hub, &remote_host).await?;
     if let Ok(err) = server_err_rx.try_recv() {
@@ -1557,18 +1598,25 @@ async fn scale_150_active_remote_threads_converge_without_stale_versions() -> Re
         }
         let all_converged = {
             let store = hub.state.reader.lock();
+            let peer_cursor_seq = store
+                .peer_cursor(&remote_host)
+                .ok()
+                .flatten()
+                .map_or(0, |(_, seq, _)| seq);
             worker_ids.iter().enumerate().all(|(idx, tid)| {
                 let thread_ok = store
                     .thread(tid)
                     .is_ok_and(|t| t.status == Status::Idle && t.running_tools.is_empty());
-                let item_ok = store
+                let live_item_ok = store
                     .item(tid, "final-reply")
                     .ok()
                     .flatten()
                     .is_some_and(|i| {
                         i["state"] == "complete" && i["text"] == format!("DONE-{idx}")
                     });
-                thread_ok && item_ok
+                let deferred_post_turn = peer_cursor_seq >= remote_item_seqs[idx]
+                    && store.replica_deferred(tid).ok().flatten().is_some();
+                thread_ok && (live_item_ok || deferred_post_turn)
             })
         };
         if all_converged {
@@ -1577,21 +1625,28 @@ async fn scale_150_active_remote_threads_converge_without_stale_versions() -> Re
         if Instant::now() >= deadline {
             let mut stale = Vec::new();
             let store = hub.state.reader.lock();
+            let peer_cursor_seq = store
+                .peer_cursor(&remote_host)
+                .ok()
+                .flatten()
+                .map_or(0, |(_, seq, _)| seq);
             for (idx, tid) in worker_ids.iter().enumerate() {
                 let t = store.thread(tid).ok();
                 let i = store.item(tid, "final-reply").ok().flatten();
+                let deferred = store.replica_deferred(tid).ok().flatten().is_some();
                 let ok = t
                     .as_ref()
                     .is_some_and(|t| t.status == Status::Idle && t.running_tools.is_empty())
-                    && i.as_ref().is_some_and(|i| {
+                    && (i.as_ref().is_some_and(|i| {
                         i["state"] == "complete" && i["text"] == format!("DONE-{idx}")
-                    });
+                    }) || (peer_cursor_seq >= remote_item_seqs[idx] && deferred));
                 if !ok {
                     stale.push(format!(
-                        "worker {idx}: status={:?} tools={:?} item={:?}",
+                        "worker {idx}: status={:?} tools={:?} item={:?} deferred={deferred} cursor={peer_cursor_seq}/{}",
                         t.as_ref().map(|t| t.status),
                         t.as_ref().map(|t| &t.running_tools),
-                        i.as_ref().map(|i| (&i["state"], &i["text"]))
+                        i.as_ref().map(|i| (&i["state"], &i["text"])),
+                        remote_item_seqs[idx],
                     ));
                 }
             }
@@ -1602,6 +1657,92 @@ async fn scale_150_active_remote_threads_converge_without_stale_versions() -> Re
             );
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // All 150 workers have finished on remote and reached their post-turn Idle
+    // state (+ DONE or post-turn replica_deferred) on the hub. Stop the live
+    // feed before completing deferred replicas so no late resync can re-defer
+    // a thread mid-pass.
+    server_task.abort();
+    reader_task.abort();
+    if let Err(err) = server_task.await
+        && err.is_panic()
+    {
+        std::panic::resume_unwind(err.into_panic());
+    }
+    if let Err(err) = reader_task.await
+        && err.is_panic()
+    {
+        std::panic::resume_unwind(err.into_panic());
+    }
+    if let Ok(err) = server_err_rx.try_recv() {
+        anyhow::bail!(
+            "serve::data exited unexpectedly before completing deferred replicas: {err:#}"
+        );
+    }
+
+    // By design, every `tail_sync` or `refresh` pass (`defer_open`) defers
+    // unselected threads whose items changed since the cursor; live frames
+    // dropped during a resync's `!synced && !held.running()` window leave
+    // `item=None` locally until read on demand. Wait for any in-flight sync or
+    // tail pass to settle, complete every deferred worker through the real
+    // on-demand read path, and verify all 150 have their final reply and no
+    // remaining deferred cursor.
+    wait_synced(&hub, &remote_host).await?;
+    until("peer tail idle", || {
+        Ok(hub
+            .state
+            .peers
+            .get(&remote_host)
+            .is_some_and(|peer| peer.synced() && peer.tail_idle()))
+    })
+    .await?;
+    let deferred_ids: Vec<String> = {
+        let store = hub.state.store.lock();
+        let mut ids = Vec::new();
+        for tid in &worker_ids {
+            if store.replica_deferred(tid)?.is_some() {
+                ids.push(tid.clone());
+            }
+        }
+        ids
+    };
+    for tid in &deferred_ids {
+        crate::replica::complete_before_read(&hub, tid).await?;
+    }
+    {
+        let store = hub.state.reader.lock();
+        let mut unresolved = Vec::new();
+        for (idx, tid) in worker_ids.iter().enumerate() {
+            let t = store.thread(tid).ok();
+            let i = store.item(tid, "final-reply").ok().flatten();
+            let deferred = store.replica_deferred(tid)?.is_some();
+            let ok = t
+                .as_ref()
+                .is_some_and(|t| t.status == Status::Idle && t.running_tools.is_empty())
+                && i.as_ref().is_some_and(|i| {
+                    i["state"] == "complete" && i["text"] == format!("DONE-{idx}")
+                })
+                && !deferred;
+            if !ok {
+                unresolved.push(format!(
+                    "worker {idx}: status={:?} tools={:?} item={:?} deferred={deferred}",
+                    t.as_ref().map(|t| t.status),
+                    t.as_ref().map(|t| &t.running_tools),
+                    i.as_ref().map(|i| (&i["state"], &i["text"]))
+                ));
+            }
+        }
+        anyhow::ensure!(
+            unresolved.is_empty(),
+            "{} of 150 remote threads remained incomplete after completing deferred replicas:\n{}",
+            unresolved.len(),
+            unresolved
+                .into_iter()
+                .take(10)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
 
     // Verify local Chief of Staff `state` sees all 150 workers Idle with branches.
@@ -1624,8 +1765,6 @@ async fn scale_150_active_remote_threads_converge_without_stale_versions() -> Re
         "local Chief of Staff state must see all 150 remote workers Idle with branches"
     );
 
-    server_task.abort();
-    reader_task.abort();
     Ok(())
 }
 
@@ -1702,6 +1841,7 @@ async fn mixed_version_peer_without_agent_reads_marks_unsynced_stale_and_preserv
         ping_gate: Mutex::new(None),
         snapshot_hook: Mutex::new(None),
         tail_hook: Mutex::new(None),
+        tail_delay: Mutex::new(Duration::ZERO),
         fail_replica: AtomicUsize::new(0),
         policy: Mutex::new(crate::session::CallPolicy::default()),
         reply_hook: Mutex::new(None),
@@ -4742,6 +4882,176 @@ async fn peer_tail_notices_bring_each_change() -> Result<()> {
     Ok(())
 }
 
+/// A busy owner keeps a log pass waiting on `peer.syncing` all the time. A
+/// whole fetch still moves for `FETCH_SLICE` between passes and ends within
+/// a bound, and a thread the owner starts meanwhile reaches the hub within
+/// about one slice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_fetch_ends_while_a_busy_owner_keeps_a_log_pass_waiting() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let long = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&long, "Long", ws("/work", None, None))?;
+    let pages = 40;
+    for n in 0..pages {
+        crate::agent::emit(
+            &remote,
+            &long,
+            make_item(
+                &long,
+                &format!("i{n}"),
+                &"x".repeat(300 * 1024),
+                ItemState::Complete,
+            ),
+        );
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    link(&hub, &remote, session.clone()).await?;
+    hub.state.store.lock().replica_clear_complete(&long)?;
+    *session.simulated_rtt.lock() = Duration::from_millis(50);
+    *session.tail_delay.lock() = Duration::from_millis(300);
+
+    let busy = tokio::spawn({
+        let (hub, remote, host, long) = (hub.clone(), remote.clone(), host.clone(), long.clone());
+        async move {
+            for n in 0.. {
+                crate::agent::emit(
+                    &remote,
+                    &long,
+                    make_item(&long, &format!("busy{n}"), "busy", ItemState::Complete),
+                );
+                crate::peers::notice(&hub, &host);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    });
+    let started = Instant::now();
+    let read = tokio::spawn({
+        let (hub, long) = (hub.clone(), long.clone());
+        async move { crate::replica::complete_before_read(&hub, &long).await }
+    });
+    until("the fetch under way", || {
+        Ok(session.items_since_calls.load(Ordering::Relaxed) >= 2)
+    })
+    .await?;
+    let new = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&new, "New", ws("/work", None, None))?;
+    let made = Instant::now();
+    crate::peers::notice(&hub, &host);
+    until("the new thread on the hub", || {
+        Ok(hub.state.store.lock().find_thread(&new)?.is_some())
+    })
+    .await?;
+    let landed = made.elapsed();
+    let read = tokio::time::timeout(Duration::from_secs(60), read).await;
+    let took = started.elapsed();
+    busy.abort();
+    read.map_err(|_| anyhow::anyhow!("the fetch never ended"))???;
+
+    assert!(
+        landed <= crate::replica::FETCH_SLICE + Duration::from_secs(2),
+        "a log pass waited {landed:?} for the fetch"
+    );
+    assert!(
+        took <= Duration::from_secs(8),
+        "the fetch of {pages} pages took {took:?}"
+    );
+    let store = hub.state.store.lock();
+    assert!(store.replica_complete(&long)?);
+    for n in 0..pages {
+        assert!(store.item(&long, &format!("i{n}"))?.is_some(), "item i{n}");
+    }
+    Ok(())
+}
+
+/// Whole fetches of three threads queue on `peer.syncing` ahead of a log
+/// pass. They share one slice: a thread the owner starts reaches the hub
+/// within about one slice, not one per fetch.
+#[tokio::test(flavor = "multi_thread")]
+async fn whole_fetches_queued_ahead_of_a_log_pass_share_one_slice() -> Result<()> {
+    let hub_root = tempfile::tempdir()?;
+    let remote_root = tempfile::tempdir()?;
+    let hub = core_with(hub_root.path(), Arc::new(Capture::default()))?;
+    let remote = core_with(remote_root.path(), Arc::new(Capture::default()))?;
+    let host = remote.state.host.clone();
+    let longs: Vec<String> = (0..3).map(|_| Uuid::new_v4().to_string()).collect();
+    for long in &longs {
+        remote
+            .state
+            .store
+            .lock()
+            .create(long, "Long", ws("/work", None, None))?;
+        for n in 0..60 {
+            crate::agent::emit(
+                &remote,
+                long,
+                make_item(
+                    long,
+                    &format!("i{n}"),
+                    &"x".repeat(300 * 1024),
+                    ItemState::Complete,
+                ),
+            );
+        }
+    }
+    let session = LiveSession::tailing(remote.clone(), hub.state.host.clone());
+    link(&hub, &remote, session.clone()).await?;
+    for long in &longs {
+        hub.state.store.lock().replica_clear_complete(long)?;
+    }
+    *session.simulated_rtt.lock() = Duration::from_millis(50);
+
+    let reads: Vec<_> = longs
+        .iter()
+        .map(|long| {
+            let (hub, long) = (hub.clone(), long.clone());
+            tokio::spawn(async move { crate::replica::complete_before_read(&hub, &long).await })
+        })
+        .collect();
+    until("the first fetch under way", || {
+        Ok(session.items_since_calls.load(Ordering::Relaxed) >= 2)
+    })
+    .await?;
+    let new = Uuid::new_v4().to_string();
+    remote
+        .state
+        .store
+        .lock()
+        .create(&new, "New", ws("/work", None, None))?;
+    let made = Instant::now();
+    crate::peers::notice(&hub, &host);
+    until("the new thread on the hub", || {
+        Ok(hub.state.store.lock().find_thread(&new)?.is_some())
+    })
+    .await?;
+    let landed = made.elapsed();
+    for read in reads {
+        tokio::time::timeout(Duration::from_secs(60), read)
+            .await
+            .map_err(|_| anyhow::anyhow!("a fetch never ended"))???;
+    }
+
+    assert!(
+        landed <= crate::replica::FETCH_SLICE + Duration::from_secs(2),
+        "a log pass waited {landed:?} behind three fetches"
+    );
+    for long in &longs {
+        assert!(hub.state.store.lock().replica_complete(long)?);
+    }
+    Ok(())
+}
+
 /// A whole transcript fetch lets a log pass waiting on `peer.syncing` run
 /// between its pages: a thread the owner starts while a long transcript is
 /// read reaches the hub before that read ends.
@@ -4804,6 +5114,7 @@ async fn peer_tail_pass_runs_between_pages_of_a_whole_transcript_fetch() -> Resu
         .create(&new, "New", ws("/work", None, None))?;
     crate::peers::notice(&hub, &host);
     until("the log pass waiting", || Ok(peer.tail_waiting())).await?;
+    tokio::time::sleep(crate::replica::FETCH_SLICE).await;
     gate.send_replace(true);
     until("the new thread on the hub", || {
         Ok(hub.state.store.lock().find_thread(&new)?.is_some())

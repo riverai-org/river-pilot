@@ -266,8 +266,8 @@ shows the word names no repository, the number is read as a bare `#42`. A bare `
 one repository has it, and stays plain when several do, or while the thread's
 PRs are not known for certain. Only the host that runs the thread knows them:
 until its complete list of the thread's PRs (merged and closed ones included)
-arrives, while it does not answer, and while it is offline, a bare number stays
-plain. With no such PR, it
+arrives, while it does not answer, and while it is offline, bare numbers and
+short `name#N` references stay plain. With no such PR, it
 links to the thread's cached GitHub repository unless the message names another
 repository anywhere in its prose, since then the number could be either's. Code
 (fenced, indented, or inline), images, a link's words, and a link's target off

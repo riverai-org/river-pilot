@@ -623,11 +623,9 @@ async fn global_pause_pre_stream_never_retries_and_suppresses_hammering_until_co
     }
 
     // Shared pause cooldown suppresses 9 sibling agents completely (zero HTTP calls).
-    let shared = Arc::new(SharedBackoff::with_timings(
-        Duration::from_millis(350),
-        Duration::from_millis(50),
-    ));
-    let before = requests.load(Ordering::SeqCst);
+    // Pre-build every client before starting the cooldown so client/TLS construction
+    // under load cannot outrun the pause window.
+    let shared = Arc::new(SharedBackoff::new());
     let lead = build_client(
         "responses",
         base_url.clone(),
@@ -635,6 +633,25 @@ async fn global_pause_pre_stream_never_retries_and_suppresses_hammering_until_co
         Some(shared.clone()),
         Some("Example"),
     );
+    let sibling_clients: Vec<_> = (0..9)
+        .map(|_| {
+            build_client(
+                "responses",
+                base_url.clone(),
+                RetryPolicy::default(),
+                Some(shared.clone()),
+                Some("Example"),
+            )
+        })
+        .collect();
+    let recovered = build_client(
+        "responses",
+        base_url,
+        RetryPolicy::default(),
+        Some(shared.clone()),
+        Some("Example"),
+    );
+    let before = requests.load(Ordering::SeqCst);
     let (res, _) = run_stream(lead.as_ref()).await;
     assert!(matches!(
         res.unwrap_err().downcast_ref::<RequestError>(),
@@ -642,15 +659,8 @@ async fn global_pause_pre_stream_never_retries_and_suppresses_hammering_until_co
     ));
     assert_eq!(requests.load(Ordering::SeqCst), before + 1);
 
-    let mut siblings = Vec::new();
-    for _ in 0..9 {
-        let client = build_client(
-            "responses",
-            base_url.clone(),
-            RetryPolicy::default(),
-            Some(shared.clone()),
-            Some("Example"),
-        );
+    let mut siblings = Vec::with_capacity(sibling_clients.len());
+    for client in sibling_clients {
         siblings.push(tokio::spawn(
             async move { run_stream(client.as_ref()).await },
         ));
@@ -669,16 +679,15 @@ async fn global_pause_pre_stream_never_retries_and_suppresses_hammering_until_co
         "9 sibling agents during pause cooldown sent zero HTTP requests"
     );
 
-    // Once unpaused and cooldown elapses, the next request succeeds cleanly.
+    // Once unpaused and cooldown elapses, the same gate recovers cleanly.
+    assert!(shared.is_paused());
     paused.store(false, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let recovered = build_client(
-        "responses",
-        base_url,
-        RetryPolicy::default(),
-        Some(shared.clone()),
-        Some("Example"),
-    );
+    tokio::time::pause();
+    tokio::time::advance(
+        river_pilot_harness::backoff::DEFAULT_PAUSE_COOLDOWN + Duration::from_secs(1),
+    )
+    .await;
+    tokio::time::resume();
     let (res, _) = run_stream(recovered.as_ref()).await;
     res.unwrap();
     assert!(!shared.is_paused());
@@ -688,118 +697,182 @@ async fn global_pause_pre_stream_never_retries_and_suppresses_hammering_until_co
 /// closing open connections) followed by `503 service_paused`:
 /// - Partial streamed text and tool calls are discarded (`discard: true`) and
 ///   no `Completed` / `Usage` event is emitted;
-/// - Staggered retry hits `service_paused`, wakes sleeping siblings immediately
-///   via the shared pause gate, and avoids hammering the server.
+/// - When the first post-cut probe hits `service_paused`, sleeping siblings
+///   wake immediately out of backoff via the shared pause gate and fail fast
+///   without sending another HTTP request.
 #[tokio::test]
 async fn mid_stream_cut_into_service_paused_discards_partial_output_and_stops_without_hammering() {
     let paused = Arc::new(AtomicBool::new(false));
     let post_pause_requests = Arc::new(AtomicUsize::new(0));
-    let (cut_tx, cut_rx) = watch::channel(false);
-    let opened = Arc::new(Barrier::new(9));
+    let (siblings_cut_tx, siblings_cut_rx) = watch::channel(false);
+    let (probe_cut_tx, probe_cut_rx) = watch::channel(false);
 
-    let app = Router::new().route(
-        "/v1/responses",
-        post({
+    let make_handler = |cut_rx: watch::Receiver<bool>| {
+        let paused = paused.clone();
+        let post_pause_requests = post_pause_requests.clone();
+        move || {
             let paused = paused.clone();
             let post_pause_requests = post_pause_requests.clone();
             let cut_rx = cut_rx.clone();
-            let opened = opened.clone();
-            move || {
-                let paused = paused.clone();
-                let post_pause_requests = post_pause_requests.clone();
-                let cut_rx = cut_rx.clone();
-                let opened = opened.clone();
-                async move {
-                    if paused.load(Ordering::SeqCst) {
-                        post_pause_requests.fetch_add(1, Ordering::SeqCst);
-                        return Response::builder()
-                            .status(StatusCode::SERVICE_UNAVAILABLE)
-                            .header(header::CONTENT_TYPE, "application/json")
-                            .body(Body::from(
-                                json!({
-                                    "error": {
-                                        "code": "service_paused",
-                                        "message": "Inference is temporarily paused.",
-                                        "retryable": false,
-                                        "retry_after_seconds": null
-                                    }
-                                })
-                                .to_string(),
-                            ))
-                            .unwrap();
-                    }
-                    let stream = futures_util::stream::unfold(
-                        (0u8, Some((opened, cut_rx))),
-                        move |(step, ctx)| async move {
-                            match step {
-                                0 => Some((
-                                    Ok::<_, std::io::Error>(concat!(
-                                        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"partial-msg\",\"role\":\"assistant\",\"content\":[]}}\n\n",
-                                        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"partial-msg\",\"delta\":\"partial\"}\n\n"
-                                    ).to_owned()),
-                                    (1, ctx),
-                                )),
-                                1 => {
-                                    let (opened, mut cut_rx) = ctx.unwrap();
-                                    opened.wait().await;
-                                    let _ = cut_rx.wait_for(|cut| *cut).await;
-                                    Some((
-                                        Err(std::io::Error::new(
-                                            std::io::ErrorKind::ConnectionReset,
-                                            "stream cut",
-                                        )),
-                                        (2, None),
-                                    ))
+            async move {
+                if paused.load(Ordering::SeqCst) {
+                    post_pause_requests.fetch_add(1, Ordering::SeqCst);
+                    return Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "error": {
+                                    "code": "service_paused",
+                                    "message": "Inference is temporarily paused.",
+                                    "retryable": false,
+                                    "retry_after_seconds": null
                                 }
-                                _ => None,
-                            }
-                        },
-                    );
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header(header::CONTENT_TYPE, "text/event-stream")
-                        .body(Body::from_stream(stream))
-                        .unwrap()
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
                 }
+                let stream = futures_util::stream::unfold(
+                    (0u8, Some(cut_rx)),
+                    move |(step, ctx)| async move {
+                        match step {
+                            0 => Some((
+                                Ok::<_, std::io::Error>(concat!(
+                                    "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"partial-msg\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+                                    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"partial-msg\",\"delta\":\"partial\"}\n\n"
+                                ).to_owned()),
+                                (1, ctx),
+                            )),
+                            1 => {
+                                let mut cut_rx = ctx.unwrap();
+                                let _ = cut_rx.wait_for(|cut| *cut).await;
+                                Some((
+                                    Err(std::io::Error::new(
+                                        std::io::ErrorKind::ConnectionReset,
+                                        "stream cut",
+                                    )),
+                                    (2, None),
+                                ))
+                            }
+                            _ => None,
+                        }
+                    },
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
             }
-        }),
-    );
+        }
+    };
+
+    let app = Router::new()
+        .route("/probe/responses", post(make_handler(probe_cut_rx)))
+        .route("/sibling/responses", post(make_handler(siblings_cut_rx)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let addr = listener.local_addr().unwrap();
+    let probe_base_url = format!("http://{addr}/probe");
+    let sibling_base_url = format!("http://{addr}/sibling");
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let shared = Arc::new(SharedBackoff::with_timings(
         Duration::from_secs(30),
         Duration::from_millis(100),
     ));
-    let policy = RetryPolicy {
+    let probe_policy = RetryPolicy {
         attempts: 4,
-        base_delay: Duration::from_millis(200),
+        base_delay: Duration::ZERO,
+        ..RetryPolicy::default()
+    };
+    let sibling_policy = RetryPolicy {
+        attempts: 4,
+        base_delay: Duration::from_secs(30),
         ..RetryPolicy::default()
     };
 
-    let mut tasks = Vec::new();
-    for _ in 0..8 {
+    let (partial_tx, mut partial_rx) = mpsc::channel::<()>(8);
+    let (sibling_retrying_tx, mut sibling_retrying_rx) = mpsc::channel::<()>(7);
+
+    let mut tasks = Vec::with_capacity(8);
+    for idx in 0..8 {
+        let is_probe = idx == 0;
         let client = build_client(
             "responses",
-            base_url.clone(),
-            policy.clone(),
+            if is_probe {
+                probe_base_url.clone()
+            } else {
+                sibling_base_url.clone()
+            },
+            if is_probe {
+                probe_policy.clone()
+            } else {
+                sibling_policy.clone()
+            },
             Some(shared.clone()),
             Some("Example"),
         );
-        tasks.push(tokio::spawn(
-            async move { run_stream(client.as_ref()).await },
-        ));
+        let partial_tx = partial_tx.clone();
+        let retry_tx = (!is_probe).then(|| sibling_retrying_tx.clone());
+        tasks.push(tokio::spawn(async move {
+            let request = say();
+            let (sink, mut rx) = mpsc::channel(256);
+            let mut saw_partial = false;
+            let mut saw_retry = false;
+            let (result, events) = tokio::join!(client.stream(&request, sink), async move {
+                let mut collected = Vec::new();
+                while let Some(event) = rx.recv().await {
+                    if !saw_partial
+                        && matches!(&event, StreamEvent::TextDelta { delta, .. } if delta == "partial")
+                    {
+                        saw_partial = true;
+                        let _ = partial_tx.try_send(());
+                    }
+                    if !saw_retry
+                        && matches!(&event, StreamEvent::Retry { discard: true, retry: Some(_), .. })
+                    {
+                        saw_retry = true;
+                        if let Some(tx) = &retry_tx {
+                            let _ = tx.try_send(());
+                        }
+                    }
+                    collected.push(event);
+                }
+                collected
+            });
+            (result, events)
+        }));
     }
 
-    // All 8 streams are actively streaming partial output.
-    opened.wait().await;
-    // Flip pause and cut all 8 open streams simultaneously.
+    // Wait until every client has observed partial output before cutting streams,
+    // so a TCP RST cannot overtake unread partial frames.
+    for _ in 0..8 {
+        tokio::time::timeout(Duration::from_secs(5), partial_rx.recv())
+            .await
+            .expect("all 8 streams received partial output")
+            .expect("partial channel open");
+    }
+
+    // Flip pause and cut the 7 sibling streams so they enter their 30s backoff wait.
     paused.store(true, Ordering::SeqCst);
-    let _ = cut_tx.send(true);
+    let _ = siblings_cut_tx.send(true);
+    for _ in 0..7 {
+        tokio::time::timeout(Duration::from_secs(5), sibling_retrying_rx.recv())
+            .await
+            .expect("all 7 siblings observed cut and entered retry backoff")
+            .expect("retry channel open");
+    }
+
+    // Cut the probe stream: it hits `503 service_paused`, records the shared pause,
+    // and wakes all 7 sleeping siblings immediately without waiting out 30s.
+    let _ = probe_cut_tx.send(true);
 
     for (idx, task) in tasks.into_iter().enumerate() {
-        let (result, events) = task.await.unwrap();
+        let (result, events) = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("shared pause woke sleeping sibling before its 30s backoff")
+            .unwrap();
         assert!(
             matches!(
                 result.unwrap_err().downcast_ref::<RequestError>(),
@@ -827,12 +900,10 @@ async fn mid_stream_cut_into_service_paused_discards_partial_output_and_stops_wi
         );
     }
 
-    // Jittered retry + shared pause wake means far fewer than 8 post-cut probes
-    // hit the paused server.
-    let probes = post_pause_requests.load(Ordering::SeqCst);
-    assert!(
-        (1..=4).contains(&probes),
-        "expected shared pause cooldown to curb post-cut retries across 8 streams, saw {probes}"
+    assert_eq!(
+        post_pause_requests.load(Ordering::SeqCst),
+        1,
+        "only the single probe hit the paused server while all 7 sleeping siblings woke and exited without HTTP requests"
     );
 }
 

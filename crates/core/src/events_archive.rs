@@ -55,7 +55,7 @@ pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS events_archive_segments(thr
     CREATE TABLE IF NOT EXISTS events_archive_threads(thread_id TEXT PRIMARY KEY, through INTEGER NOT NULL, anchor INTEGER);";
 
 /// The event kinds that may move to the archive, as an SQL list.
-pub const KINDS: &str = "('modelItem','durableItem','workspaceItem','placeholderItem','hostedItem','heldMoved','toolOutputCapture','item','notification')";
+pub const KINDS: &str = "('modelItem','durableItem','workspaceItem','placeholderItem','hostedItem','heldMoved','tickFolded','toolOutputCapture','item','notification')";
 
 /// The zstd level segments are written at.
 const LEVEL: i32 = 9;
@@ -387,6 +387,62 @@ pub fn newest(
     Ok(newest)
 }
 
+/// The newest archived user `modelItem` of `thread` in `seqs` whose id is not
+/// in `hot_folded` or recorded by an archived `tickFolded` event. Reads
+/// segments newest-first and stops on the first matching segment (a tick's
+/// `tickFolded` event always has a higher seq than its tick `modelItem`, so
+/// accumulating `tickFolded` ids per segment newest-first is exact).
+pub fn newest_unfolded_user_input(
+    conn: &Connection,
+    thread: &str,
+    seqs: std::ops::RangeInclusive<i64>,
+    hot_folded: &std::collections::HashSet<String>,
+) -> Result<Option<ColdEvent>> {
+    if !has_schema(conn)? {
+        return Ok(None);
+    }
+    let mut segments: Vec<Segment> = segments(conn, thread, *seqs.end())?
+        .into_iter()
+        .filter(|segment| segment.last_seq >= *seqs.start())
+        .collect();
+    segments.sort_by_key(|segment| std::cmp::Reverse(segment.last_seq));
+    let mut folded = hot_folded.clone();
+    let mut newest: Option<ColdEvent> = None;
+    for segment in segments {
+        if newest
+            .as_ref()
+            .is_some_and(|newest| newest.seq > segment.last_seq)
+        {
+            break;
+        }
+        let rows = load(conn, &segment)?;
+        for row in &rows {
+            if seqs.contains(&row.seq)
+                && let Ok(body) = serde_json::from_str::<Value>(&row.body)
+                && body["kind"] == "tickFolded"
+                && let Some(id) = body["tickId"].as_str()
+            {
+                folded.insert(id.to_owned());
+            }
+        }
+        for row in rows {
+            if seqs.contains(&row.seq) && newest.as_ref().is_none_or(|newest| row.seq > newest.seq)
+            {
+                let body: Value = serde_json::from_str(&row.body)?;
+                if body["kind"] == "modelItem"
+                    && body["item"]["role"] == "user"
+                    && body["item"]["id"]
+                        .as_str()
+                        .is_some_and(|id| !folded.contains(id))
+                {
+                    newest = Some(row);
+                }
+            }
+        }
+    }
+    Ok(newest)
+}
+
 /// The newest archived event of `thread` that a fork at message `item`
 /// starts from: its `notification`, or its `modelItem` message.
 pub fn newest_message_seq(conn: &Connection, thread: &str, item: &str) -> Result<Option<i64>> {
@@ -480,6 +536,9 @@ impl Store {
                     AND seq<(SELECT coalesce(max(seq),0) FROM events INDEXED BY events_kind_thread
                         WHERE json_extract(body,'$.kind')='compaction' AND thread_id=?1)
                     AND json_extract(body,'$.item.role')='user' AND json_extract(body,'$.item.id') IS NOT NULL
+                    AND NOT EXISTS(SELECT 1 FROM events f INDEXED BY events_kind_thread
+                        WHERE f.thread_id=?1 AND json_extract(f.body,'$.kind')='tickFolded'
+                            AND json_extract(f.body,'$.tickId')=json_extract(events.body,'$.item.id'))
                  ORDER BY seq DESC LIMIT 1",
                 [thread],
                 |row| row.get(0),

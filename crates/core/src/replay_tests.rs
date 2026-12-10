@@ -80,6 +80,7 @@ fn replay_safe_before(request: &Request) -> bool {
                 | "github_commits"
                 | "projects"
                 | "thread_diff"
+                | "thread_prs"
                 | "answer_question"
                 | "resolved_decisions"
         ),

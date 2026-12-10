@@ -1,13 +1,14 @@
 use std::{
     collections::{BTreeMap, HashSet},
     sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ use crate::{
         Content, FunctionCall, FunctionCallTag, Item, Message, MessageTag, Reasoning,
         ReasoningSource, ReasoningTag, Role,
     },
+    messages::{IMAGE_LEFT_OUT, LeftOut, Upload, fingerprint, resize_image_base64},
     responses::{
         Authorizer, Completion, Endpoint, EventSink, ModelEntry, PREVIEW_OUTPUT_TOKENS,
         PREVIEW_STREAM_BYTES, Request, RequestError, ResponsesClient, RetryPolicy, Routing,
@@ -133,10 +135,14 @@ fn flush_calls(
 pub const COURSE_CORRECTION_NOTE: &str = "This message arrived while you were in the middle of a turn. It is a course correction and takes precedence over your current plan. Before any further tool calls, re-evaluate the plan against it: add, change, or drop steps, and keep unaffected work going. In the same response as your next tool calls, state briefly how you are changing course.";
 
 pub fn input(items: &[Item]) -> Result<Vec<Value>> {
-    input_steps(items, true)
+    input_steps(items, true, 0)
 }
 
-fn input_steps(items: &[Item], mark_course_corrections: bool) -> Result<Vec<Value>> {
+fn input_steps(
+    items: &[Item],
+    mark_course_corrections: bool,
+    omit_images_through: usize,
+) -> Result<Vec<Value>> {
     let mut steps = Vec::new();
     let mut after_tool_step = false;
     let mut pending: Vec<(String, String)> = Vec::new();
@@ -148,7 +154,7 @@ fn input_steps(items: &[Item], mark_course_corrections: bool) -> Result<Vec<Valu
     // a new step. Decided from the stored items before each call alone, so
     // a request stays a prefix of the next.
     let mut step_signed = false;
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         // A message with nothing to replay is left out: it neither ends a
         // response nor splits tool results. An assistant message still ends
         // the tool step, since the turn it closed is over.
@@ -196,7 +202,12 @@ fn input_steps(items: &[Item], mark_course_corrections: bool) -> Result<Vec<Valu
                 if user_text || message.role == Role::Assistant {
                     after_tool_step = false;
                 }
-                if let Some(step) = native_step(message) {
+                let omit_images = index < omit_images_through
+                    && message
+                        .content
+                        .iter()
+                        .any(|part| matches!(part, Content::InputImage { .. }));
+                if !omit_images && let Some(step) = native_step(message) {
                     steps.push(step.clone());
                     continue;
                 }
@@ -204,7 +215,13 @@ fn input_steps(items: &[Item], mark_course_corrections: bool) -> Result<Vec<Valu
                     .content
                     .iter()
                     .filter(replayed)
-                    .map(content)
+                    .map(|part| {
+                        if omit_images && matches!(part, Content::InputImage { .. }) {
+                            Ok(json!({"type":"text","text":IMAGE_LEFT_OUT}))
+                        } else {
+                            content(part)
+                        }
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 if course_correction {
                     content.push(json!({"type":"text","text":COURSE_CORRECTION_NOTE}));
@@ -276,11 +293,83 @@ fn input_steps(items: &[Item], mark_course_corrections: bool) -> Result<Vec<Valu
     Ok(steps)
 }
 
+/// Whether `bytes` is an ISO-BMFF file whose `ftyp` box names a HEIF brand.
+fn is_heif_container(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let end = if box_size >= 12 {
+        box_size.min(bytes.len())
+    } else {
+        bytes.len()
+    };
+    let brand_matches = |brand: &[u8]| {
+        matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1" | b"heif"
+        )
+    };
+    brand_matches(&bytes[8..12]) || bytes[16.min(end)..end].chunks_exact(4).any(brand_matches)
+}
+
 /// The Interactions API has no setting that offers tools without allowing
 /// calls, so a `tools_read_only` request sends none. Such a request, a
 /// compaction summary, has no turn for a message to correct.
 pub fn body(request: &Request) -> Result<Value> {
-    let mut steps = input_steps(&request.input, !request.tools_read_only)?;
+    body_omitting_images(request, 0)
+}
+
+/// [`body`], with each image in the first `omit_images_through` input items
+/// replaced by `IMAGE_LEFT_OUT`; course corrections are decided from the
+/// original content.
+pub(crate) fn body_omitting_images(request: &Request, omit_images_through: usize) -> Result<Value> {
+    let mut steps = input_steps(
+        &request.input,
+        !request.tools_read_only,
+        omit_images_through,
+    )?;
+    for (step_index, step) in steps.iter_mut().enumerate() {
+        let Some(parts) = step.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for (part_index, part) in parts.iter_mut().enumerate() {
+            if part["type"] == "image"
+                && let Some(data) = part["data"].as_str()
+            {
+                match resize_image_base64(data) {
+                    Ok((mime_type, resized)) => {
+                        part["mime_type"] = json!(mime_type);
+                        if let Some(data) = resized {
+                            part["data"] = json!(data);
+                        }
+                    }
+                    Err(error) => {
+                        // The `image` crate does not decode HEIC/HEIF, which Gemini
+                        // accepts natively. Preserve valid ISO-BMFF HEIC/HEIF containers
+                        // unchanged (the stalled-upload fallback still bounds oversized
+                        // requests).
+                        if matches!(
+                            part["mime_type"].as_str(),
+                            Some("image/heic" | "image/heif")
+                        ) && STANDARD
+                            .decode(data)
+                            .is_ok_and(|bytes| is_heif_container(&bytes))
+                        {
+                            continue;
+                        }
+                        warn!(
+                            step = step_index,
+                            part = part_index,
+                            error = format!("{error:#}"),
+                            "an image in the request cannot be sent; replacing it with a note"
+                        );
+                        *part = json!({"type":"text","text":format!("[An image was here, but it could not be sent: {error:#}]")});
+                    }
+                }
+            }
+        }
+    }
     if steps
         .last()
         .is_some_and(|step| matches!(step["type"].as_str(), Some("model_output" | "thought")))
@@ -317,12 +406,27 @@ pub fn body(request: &Request) -> Result<Value> {
     Ok(body)
 }
 
+fn image_parts(body: &Value) -> usize {
+    body["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|step| step["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "image" && part["data"].is_string())
+        .count()
+}
+
 pub struct InteractionsClient {
     authorizer: Authorizer,
     dialect: Dialect,
     http: reqwest::Client,
     retry: RetryPolicy,
     headers: reqwest::header::HeaderMap,
+    /// Set once a request was too large to send in time and went through
+    /// without its images: later requests of the same history leave the same
+    /// images out from the start, and send any image added since.
+    left_out: Mutex<Option<LeftOut>>,
     backoff: Option<Arc<SharedBackoff>>,
     provider_name: Option<String>,
 }
@@ -335,6 +439,7 @@ impl InteractionsClient {
             http: http_client_awaiting_headers()?,
             retry,
             headers: reqwest::header::HeaderMap::new(),
+            left_out: Mutex::new(None),
             backoff: None,
             provider_name: None,
         })
@@ -474,6 +579,7 @@ impl InteractionsClient {
                 &body,
                 &sink,
                 &Mutex::new(None),
+                &AtomicBool::new(false),
                 Some(PREVIEW_STREAM_BYTES),
                 None,
             )
@@ -486,16 +592,41 @@ impl InteractionsClient {
         body: &Value,
         sink: &EventSink,
         output_error: &Mutex<Option<String>>,
+        stalled: &AtomicBool,
         mut byte_budget: Option<usize>,
         resends: Option<&AtomicU32>,
     ) -> Result<Completion, RequestError> {
         let url = self.endpoint().url("interactions");
+        let upload = match image_parts(body) {
+            0 => None,
+            images => {
+                let bytes: Arc<[u8]> = serde_json::to_vec(body)
+                    .map_err(|error| {
+                        RequestError::Terminal(format!("encoding the request: {error}"))
+                    })?
+                    .into();
+                let upload = Upload {
+                    size: bytes.len(),
+                    images,
+                    handed_over: Arc::default(),
+                };
+                Some((upload, bytes))
+            }
+        };
+        let started = Instant::now();
         let build = || {
-            self.http
+            let request = self
+                .http
                 .post(&url)
                 .header("Api-Revision", API_REVISION)
-                .headers(self.headers.clone())
-                .json(body)
+                .headers(self.headers.clone());
+            match &upload {
+                Some((upload, bytes)) => request
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .header(reqwest::header::CONTENT_LENGTH, upload.size)
+                    .body(upload.body(Arc::clone(bytes))),
+                None => request.json(body),
+            }
         };
         // A preview (one with a byte budget) is sent once: a rejected
         // sign-in is not refreshed for it. Vertex sends no response headers
@@ -506,17 +637,42 @@ impl InteractionsClient {
             if byte_budget.is_some() {
                 self.authorizer.send_once("interactions", build).await
             } else {
-                self.authorizer.send("interactions", build, resends).await
+                self.authorizer
+                    .send_described(
+                        build,
+                        |error| match &upload {
+                            Some((upload, _)) if error.is_timeout() && !error.is_connect() => {
+                                stalled.store(upload.unfinished(), Ordering::Relaxed);
+                                format!(
+                                    "request to interactions failed: no reply began within {}s of sending {upload}",
+                                    started.elapsed().as_secs()
+                                )
+                            }
+                            _ => format!("request to interactions failed: {error}"),
+                        },
+                        resends,
+                    )
+                    .await
             }
         };
         let SentResponse { response, sent_at } =
             tokio::time::timeout(self.retry.first_byte_timeout, send)
                 .await
                 .map_err(|_| {
-                    retryable(format!(
-                        "Gemini sent no response headers within {:?}",
-                        self.retry.first_byte_timeout
-                    ))
+                    let message = match &upload {
+                        Some((upload, _)) => {
+                            stalled.store(upload.unfinished(), Ordering::Relaxed);
+                            format!(
+                                "Gemini sent no response headers within {:?} of sending {upload}",
+                                self.retry.first_byte_timeout
+                            )
+                        }
+                        None => format!(
+                            "Gemini sent no response headers within {:?}",
+                            self.retry.first_byte_timeout
+                        ),
+                    };
+                    retryable(message)
                 })??;
         let status = response.status();
         if !status.is_success() {
@@ -527,6 +683,15 @@ impl InteractionsClient {
                 );
                 return Err(terminal(format!("HTTP {status}")));
             }
+            let mut upload_stalled = false;
+            let late = match &upload {
+                Some((upload, _)) if status == reqwest::StatusCode::REQUEST_TIMEOUT => {
+                    upload_stalled = upload.unfinished();
+                    stalled.store(upload_stalled, Ordering::Relaxed);
+                    format!(" (sending {upload})")
+                }
+                _ => String::new(),
+            };
             let header_after = retry_after(response.headers());
             let quota = self.dialect.quota_exhausted(response.headers());
             let text = read_error_body(response, self.retry.idle_timeout).await;
@@ -536,15 +701,18 @@ impl InteractionsClient {
                     .and_then(|body| retry_delay(&body["error"]))
             });
             let message = match &text {
-                Some(text) => format!("Gemini interactions: HTTP {status}: {text}"),
+                Some(text) => format!("Gemini interactions: HTTP {status}: {text}{late}"),
                 None => format!(
-                    "Gemini interactions: HTTP {status} body not received within {:?}",
+                    "Gemini interactions: HTTP {status} body not received within {:?}{late}",
                     self.retry.idle_timeout
                 ),
             };
             let text = text.unwrap_or_default();
             if let Some(error) = crate::responses::usage_refusal(&self.dialect, &text) {
                 return Err(error);
+            }
+            if upload_stalled {
+                return Err(RequestError::Retryable { message, after });
             }
             if !quota
                 && let Some(error) =
@@ -631,30 +799,87 @@ impl ResponsesClient for InteractionsClient {
         sink: EventSink,
     ) -> BoxFuture<'a, Result<Completion>> {
         Box::pin(async move {
-            let body = &body(request)?;
-            let output_error = &Mutex::new(None);
-            let resends = &AtomicU32::new(0);
+            let known = *self.left_out.lock();
+            let (body, confirmed) = {
+                let request = request.clone();
+                tokio::task::spawn_blocking(move || {
+                    let confirmed = known.filter(|known| {
+                        known.through <= request.input.len()
+                            && known.fingerprint == fingerprint(&request.input[..known.through])
+                    });
+                    let prepared = match confirmed {
+                        Some(known) => body_omitting_images(&request, known.through),
+                        None => body(&request),
+                    };
+                    prepared.map(|body| (body, confirmed))
+                })
+                .await
+                .context("preparing Interactions API request")??
+            };
+            let (body, lean, stalled, output_error, resends) = (
+                &body,
+                &OnceLock::new(),
+                &AtomicBool::new(false),
+                &Mutex::new(None),
+                &AtomicU32::new(0),
+            );
             let sink = &sink;
-            with_retries_with(
+            let result = with_retries_with(
                 &self.retry,
                 Some(sink),
                 self.backoff.as_deref(),
                 self.provider_name.as_deref(),
                 |_| async move {
-                    let Some(error) = output_error.lock().clone() else {
-                        return self
-                            .stream_once(body, sink, output_error, None, Some(resends))
-                            .await;
+                    let sent = lean.get().unwrap_or(body);
+                    let prior_output_error = output_error.lock().clone();
+                    let result = match prior_output_error {
+                        None => {
+                            self.stream_once(sent, sink, output_error, stalled, None, Some(resends))
+                                .await
+                        }
+                        Some(error) => {
+                            let mut with_note = sent.clone();
+                            if let Some(input) = with_note["input"].as_array_mut() {
+                                input.push(json!({"type":"user_input","content":[{"type":"text","text":format!("Your previous attempt at this response failed with this error, so it was discarded: {error}")}]}));
+                            }
+                            self.stream_once(
+                                &with_note,
+                                sink,
+                                output_error,
+                                stalled,
+                                None,
+                                Some(resends),
+                            )
+                            .await
+                        }
                     };
-                    let mut body = body.clone();
-                    if let Some(input) = body["input"].as_array_mut() {
-                        input.push(json!({"type":"user_input","content":[{"type":"text","text":format!("Your previous attempt at this response failed with this error, so it was discarded: {error}")}]}));
-                    }
-                    self.stream_once(&body, sink, output_error, None, Some(resends))
+                    if result.is_err() && stalled.swap(false, Ordering::Relaxed) {
+                        let request_clone = request.clone();
+                        let stripped = tokio::task::spawn_blocking(move || {
+                            body_omitting_images(&request_clone, request_clone.input.len())
+                        })
                         .await
+                        .map_err(|error| RequestError::Terminal(format!("{error:#}")))?
+                        .map_err(|error| RequestError::Terminal(format!("{error:#}")))?;
+                        warn!(
+                            model = %request.model,
+                            images = image_parts(sent),
+                            "a request was too large to send in time; sending it again without its images"
+                        );
+                        let _ = lean.set(stripped);
+                    }
+                    result
                 },
             )
-            .await
+            .await;
+            *self.left_out.lock() = match (&result, lean.get()) {
+                (Ok(_), Some(_)) => Some(LeftOut {
+                    through: request.input.len(),
+                    fingerprint: fingerprint(&request.input),
+                }),
+                _ => confirmed,
+            };
+            result
         })
     }
 }
