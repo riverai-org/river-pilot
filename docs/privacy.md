@@ -102,7 +102,7 @@ files and its connection to the app.
 
 ## Phones
 
-Phones are off until you allow them in Settings → Connections → Phones.
+Phones are off until you allow them in Settings → Phones.
 While they are off, River Pilot runs nothing for them and contacts no relay or
 lookup service.
 
@@ -118,8 +118,8 @@ this computer also stays connected to its home relay, which sees that it is
 online and its address. With lookup on (n0's DNS by default), this computer
 publishes which relay it is on, never its IP addresses, and a phone's lookup
 shows the lookup server which computer it asks for, and from where. Router
-port mapping is off by default; if you turn it on (Settings → Connections →
-Phones → Advanced → Router port mapping, or `portMapping = true`) while
+port mapping is off by default; if you turn it on (Settings → Phones →
+Advanced → Router port mapping, or `portMapping = true`) while
 listening on every network, River Pilot asks your router to forward one UDP port to
 this computer so phones can reach it directly. River Pilot asks for a lease of at
 most 2 hours (1 hour over PCP); a router may grant a longer one. Once phones
@@ -146,7 +146,7 @@ phone deletes its row and everything about it.
 Host-to-host links over Iroh (`river-pilot/link/1`, and `river-pilot/ssh/1`
 to an older River Pilot) are off by default.
 Until you enable an outbound Iroh route (**Reach over Iroh** in Settings →
-Connections → Hosts, or `river-pilot daemon hosts reach <host>`) or allow an
+Hosts, or `river-pilot daemon hosts reach <host>`) or allow an
 inbound computer (`river-pilot daemon hosts allow <endpoint>`), River Pilot
 starts no Iroh endpoint for host links and contacts no relay or lookup service.
 
@@ -168,7 +168,7 @@ Host links share the daemon's Iroh endpoint and relay and lookup settings with
 [Phones](#phones) (`connections.toml`). Computers connect directly when they
 can; otherwise their traffic goes through a relay (n0.computer's public relays
 by default, your own `iroh-relay`, or none, as configured in `connections.toml`,
-or in Settings → Connections → Phones when phones are allowed). A relay and
+or in Settings → Phones when phones are allowed). A relay and
 anyone on the path see the same metadata as for phones — both computers' IP
 addresses and endpoint ids, connection timing, and packet sizes — never the
 link's or SSH stream's content. With lookup on, a computer with allowed inbound

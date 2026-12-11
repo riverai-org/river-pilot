@@ -2,7 +2,7 @@
 //! window (`~/.local/share/river-pilot-shared-clients/v1/<key>/endpoint.json`).
 //!
 //! Nothing here writes, modifies, or deletes user files: local drafts and
-//! history in those profiles stay intact, while Settings → Connections → Hosts
+//! history in those profiles stay intact, while Settings → Hosts
 //! can guide users who had saved SSH or Tailscale SSH shared-client profiles
 //! to add those hosts directly over SSH as one-way shared hosts.
 
@@ -22,7 +22,7 @@ const MARKER_FILE: &str = "shared-client.json";
 const PROFILE_ENV: &str = "RIVER_PILOT_SHARED_PROFILE";
 
 /// One saved shared-client endpoint left on disk from before shared daemons
-/// unified into Settings → Connections → Hosts.
+/// unified into Settings → Hosts.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct RetiredSharedProfile {
     pub destination: String,
@@ -176,7 +176,7 @@ fn format_retired_launch_notice(endpoint: Option<&RetiredSharedProfile>) -> Stri
         " If you previously used Tailscale SSH, connect over ordinary `ssh` (configured in `~/.ssh/config` or via Tailscale SSH on the host)."
     };
     format!(
-        "The separate River Pilot shared-client window has been retired. Open River Pilot and {target} in Settings → Connections → Hosts to connect one way over SSH.{tailscale_note} Existing profile files under ~/.local/share/river-pilot-shared-clients/v1 were left untouched."
+        "The separate River Pilot shared-client window has been retired. Open River Pilot and {target} in Settings → Hosts to connect one way over SSH.{tailscale_note} Existing profile files under ~/.local/share/river-pilot-shared-clients/v1 were left untouched."
     )
 }
 
@@ -356,10 +356,7 @@ mod tests {
         let from_env =
             retired_launch_notice_from(Some(&bundle), Some(profile_dir.as_os_str())).unwrap();
         assert!(from_env.contains("team@tailnet-box"), "{from_env}");
-        assert!(
-            from_env.contains("Settings → Connections → Hosts"),
-            "{from_env}"
-        );
+        assert!(from_env.contains("Settings → Hosts"), "{from_env}");
         assert!(from_env.contains("Tailscale SSH"), "{from_env}");
         assert!(from_env.contains("~/.ssh/config"), "{from_env}");
 
@@ -371,10 +368,7 @@ mod tests {
         .unwrap();
         let from_marker = retired_launch_notice_from(Some(&bundle), None).unwrap();
         assert!(from_marker.contains("team@shared-box"), "{from_marker}");
-        assert!(
-            from_marker.contains("Settings → Connections → Hosts"),
-            "{from_marker}"
-        );
+        assert!(from_marker.contains("Settings → Hosts"), "{from_marker}");
         assert!(
             from_marker.contains("~/.local/share/river-pilot-shared-clients/v1"),
             "{from_marker}"

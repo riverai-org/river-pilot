@@ -94,6 +94,12 @@ describe('Thread PRs side panel', () => {
       'https://github.com/acme/app/pull/700': {
         error: 'Could not resolve to a PullRequest with the number of 700.',
       },
+      'https://github.com/org/repo/pull/101': {
+        error: "Could not resolve to a Repository with the name 'org/repo'.",
+      },
+      'https://github.com/acme/flaky/pull/503': {
+        error: 'HTTP 503: Service Unavailable',
+      },
     });
 
     const id = randomUUID();
@@ -119,8 +125,8 @@ describe('Thread PRs side panel', () => {
     await composer.waitForDisplayed();
     await composer.setValue(
       [
-        'Tracking https://github.com/acme/app/pull/418, acme/infra#92, and https://github.com/acme/app/pull/405.',
-        'Also mentioned issue https://github.com/acme/app/pull/700, inline `#999`, and hex color #3fb950.',
+        'Tracking acme/infra#92, https://github.com/acme/app/pull/405, and https://github.com/acme/app/pull/418.',
+        'Also mentioned issue https://github.com/acme/app/pull/700, missing repo https://github.com/org/repo/pull/101, flaky https://github.com/acme/flaky/pull/503, inline `https://github.com/secret-org/private/pull/2`, and hex color #3fb950.',
       ].join('\n'),
     );
     await $('button[aria-label="Send"]').click();
@@ -134,17 +140,22 @@ describe('Thread PRs side panel', () => {
     // Verify no extra PR strip was added above chat.
     assert.equal(await $('.glance-strip').isExisting(), false);
 
-    // Wait for all 3 real PRs to hydrate and non-PR #700 to be filtered out.
+    // Wait for all 3 real PRs to hydrate, non-PR #700 and missing repo org/repo#101 to be
+    // dropped, and transient 503 #503 to collapse into the quiet unavailable footer.
     await browser.waitUntil(
       async () => {
         const text = await pane.getText();
         const count = (await $$('.thread-prs-row')).length;
+        const hasUnavailable = await $('.thread-prs-unavailable').isExisting();
         return (
           count === 3 &&
+          hasUnavailable &&
           text.includes('Set WAL synchronous=NORMAL on store init') &&
           text.includes('Update soak-test PVC mount options') &&
           text.includes('Superseded async checkpoint prototype') &&
-          !text.includes('#700')
+          !text.includes('#700') &&
+          !text.includes('org/repo') &&
+          !text.includes('secret-org')
         );
       },
       { timeout: 15_000, timeoutMsg: 'hydrated PR rows never settled in the PRs side panel' },
@@ -153,11 +164,26 @@ describe('Thread PRs side panel', () => {
     const urls = await browser.execute(() =>
       [...document.querySelectorAll('.thread-prs-row')].map((el) => el.getAttribute('data-pr-url')),
     );
-    assert.equal(
-      urls.some((u) => u?.includes('/700') || u?.includes('/999') || u?.includes('3fb950')),
-      false,
-      `unexpected false positive URL in ${JSON.stringify(urls)}`,
+    // OPEN PR #418 sorts FIRST ahead of MERGED #92 and CLOSED #405 even though #92 was written first.
+    assert.deepEqual(urls, [
+      'https://github.com/acme/app/pull/418',
+      'https://github.com/acme/infra/pull/92',
+      'https://github.com/acme/app/pull/405',
+    ]);
+    // Filter counts must be mathematically consistent (`All 3 === Open 1 + Merged 1 + Closed 1`)
+    // and exclude the transient unavailable row collapsed into the footer.
+    const segTexts = await browser.execute(() =>
+      [...document.querySelectorAll('.thread-prs-seg')].map((el) => el.textContent?.trim()),
     );
+    assert.deepEqual(segTexts, ['All 3', 'Open 1', 'Merged 1', 'Closed 1']);
+    assert.ok(
+      (await $('.thread-prs-unavailable').getText()).includes('1 unavailable right now'),
+      'transient 503 mention should collapse quietly into unavailable footer',
+    );
+    // Hero inspector auto-selects verified OPEN PR #418 (never the unavailable mention).
+    const initialInspector = await $('.thread-prs-inspector').getText();
+    assert.ok(initialInspector.includes('Set WAL synchronous=NORMAL on store init'));
+    assert.equal(initialInspector.includes('Status unavailable'), false);
 
     // Strict ownership rule: mentioned PRs are NEVER attached to details.prs.
     const details = await invoke('workflow', { threadId: id, operation: 'details', input: {} });

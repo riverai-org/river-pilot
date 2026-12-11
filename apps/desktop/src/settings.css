@@ -1340,7 +1340,7 @@
   gap: 8px;
 }
 
-/* Settings → Connections → Phones. */
+/* Settings → Phones. */
 .modal .settings-body label.phone-choice {
   display: flex;
   align-items: center;

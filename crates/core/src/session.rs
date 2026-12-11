@@ -643,6 +643,16 @@ impl Request {
             Request::Act {
                 action: crate::action::Action::ReportError { .. },
             } => Some(crate::link::REPORT_ERROR),
+            Request::Workflow {
+                operation,
+                input: Some(input),
+                ..
+            } if operation == "pr_index"
+                && (input.get("maxBytes").is_some_and(|v| !v.is_null())
+                    || input.get("cursor").is_some_and(|v| !v.is_null())) =>
+            {
+                Some(crate::link::PR_INDEX_PAGED)
+            }
             Request::Workflow { operation, .. } if operation == "pr_preview" => {
                 Some(crate::link::PR_PREVIEW)
             }
@@ -1929,6 +1939,35 @@ fn sanitize_peer_workflow_error(
             anyhow::anyhow!("Not available on this host")
         }
     }
+}
+
+/// Stateless cryptographic ETag for one paged peer `pr_index` reply, computed ONLY after every
+/// privacy filter, ownership check, UUID backstop, and final SQLite privacy epoch check has
+/// passed. Scoped to `(actor, policy, encoded_reply)` with zero shared cache and zero diff rows:
+/// an unchanged page returns `{"delta": true, "token": etag, "changes": {}}`; any change (or a
+/// different peer/flag set or stolen local `reply_delta` token) returns the full filtered page.
+fn peer_paged_pr_index_etag(actor: &Actor, policy: &CallPolicy, encoded_reply: &str) -> String {
+    use sha2::Digest;
+    use std::fmt::Write;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"river-pilot:peer-pr-index-page:v1\0");
+    if let Actor::Peer(host) = actor {
+        hasher.update(host.as_bytes());
+    }
+    hasher.update([0u8, u8::from(policy.peer_supports_thread_flags)]);
+    for flag in &policy.peer_supported_flags {
+        hasher.update([0u8]);
+        hasher.update(flag.as_bytes());
+    }
+    hasher.update([0xffu8]);
+    hasher.update(encoded_reply.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(3 + 32);
+    out.push_str("pg-");
+    for byte in &digest[..16] {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 /// Built-in workflow operations proven to carry no thread or PR records.
@@ -3295,6 +3334,13 @@ pub(crate) async fn handle_in_with_session_policy(
             if peer_agent_read && (shared_client || !matches!(actor, Actor::Peer(_))) {
                 bail!("peer agent reads require a trusted linked peer connection");
             }
+            let peer_paged_pr_index = matches!(actor, Actor::Peer(_))
+                && operation == "pr_index"
+                && (input.get("maxBytes").is_some_and(|v| !v.is_null())
+                    || input.get("cursor").is_some_and(|v| !v.is_null()));
+            let peer_paged_since = peer_paged_pr_index
+                .then(|| input["since"].as_str().map(str::to_owned))
+                .flatten();
             if matches!(actor, Actor::Peer(_)) {
                 if operation == "read_brief" {
                     bail!("Peers query local plans directly rather than relaying read_brief");
@@ -3626,6 +3672,44 @@ pub(crate) async fn handle_in_with_session_policy(
                         // threads, PRs, journal entries, nested Needs-you PRs, and scrubs
                         // `parent`/`reportsTo`/`forkedFrom` on root and nested thread objects.
                         filter_value_by_withheld_threads(&mut reply, &withheld);
+                        // Defense-in-depth for `pr_index`: filter any PR row whose URL/ID is
+                        // owned by a withheld thread, refuse if `nextCursor` points to a withheld
+                        // PR URL, and ensure `filtered: true` is set so peers never treat a
+                        // withheld index as complete for bare `#N` linking.
+                        if operation == "pr_index" {
+                            let reader = core.state.reader.lock();
+                            let mut pr_keys = reader.withheld_pr_url_keys(&withheld)?;
+                            if let Ok(ref pre) = pre_error_snapshot {
+                                pr_keys.extend(pre.pr_keys.iter().cloned());
+                            }
+                            if !pr_keys.is_empty() {
+                                if let Some(next_cursor) = reply["nextCursor"].as_str()
+                                    && crate::pr_mentions::pr_url_is_withheld_in_keys(
+                                        next_cursor,
+                                        &pr_keys,
+                                    )
+                                {
+                                    bail!("Peer does not support all flags on this pull request");
+                                }
+                                if let Some(prs) = reply.get_mut("prs").and_then(Value::as_array_mut)
+                                {
+                                    prs.retain(|entry| {
+                                        entry["url"].as_str().is_none_or(|u| {
+                                            !crate::pr_mentions::pr_url_is_withheld_in_keys(
+                                                u, &pr_keys,
+                                            )
+                                        }) && entry["id"].as_str().is_none_or(|u| {
+                                            !crate::pr_mentions::pr_url_is_withheld_in_keys(
+                                                u, &pr_keys,
+                                            )
+                                        })
+                                    });
+                                }
+                            }
+                            if let Some(obj) = reply.as_object_mut() {
+                                obj.insert("filtered".into(), Value::Bool(true));
+                            }
+                        }
                         // Fail-closed guard: any workflow reply carrying `referencePrs` that did
                         // not evaluate `has_withheld_pr_context` inside its own SQLite snapshot
                         // degrades to `Unknown` (`null`).
@@ -3645,15 +3729,20 @@ pub(crate) async fn handle_in_with_session_policy(
                     }
                     // Catch-all fail-closed backstop: scan the final serialized peer reply for any
                     // withheld thread UUID string. Logs only the operation name (never content).
-                    if !withheld.is_empty() {
-                        let encoded = serde_json::to_string(&reply)?;
-                        if withheld.iter().any(|tid| encoded.contains(tid.as_str())) {
-                            tracing::error!(
-                                operation = %operation,
-                                "withheld thread ID survived peer workflow privacy filter; refusing reply"
-                            );
-                            bail!("Peer workflow reply for {operation} contained withheld thread data");
-                        }
+                    let encoded_reply = if !withheld.is_empty() || peer_paged_pr_index {
+                        Some(serde_json::to_string(&reply)?)
+                    } else {
+                        None
+                    };
+                    if !withheld.is_empty()
+                        && let Some(ref encoded) = encoded_reply
+                        && withheld.iter().any(|tid| encoded.contains(tid.as_str()))
+                    {
+                        tracing::error!(
+                            operation = %operation,
+                            "withheld thread ID survived peer workflow privacy filter; refusing reply"
+                        );
+                        bail!("Peer workflow reply for {operation} contained withheld thread data");
                     }
                     // Final privacy epoch check right before returning `Ok(reply)`, after the last
                     // DB read and scan: for read operations, refuse on any epoch change; for
@@ -3693,6 +3782,25 @@ pub(crate) async fn handle_in_with_session_policy(
                                     "Peer workflow reply for {operation} contained withheld thread data"
                                 );
                             }
+                        }
+                    }
+                    // Stateless post-filter unchanged-page ETag for paged peer `pr_index`: runs
+                    // strictly AFTER every privacy filter, UUID backstop, and final SQLite epoch
+                    // check. Never shares cache state and never sends row diffs (`changes` is
+                    // always empty `{}` on a match; any change returns the full filtered page).
+                    if peer_paged_pr_index
+                        && let Some(ref encoded) = encoded_reply
+                    {
+                        let etag = peer_paged_pr_index_etag(&actor, &policy, encoded);
+                        if peer_paged_since.as_deref() == Some(etag.as_str()) {
+                            return Ok(json!({
+                                "delta": true,
+                                "token": etag,
+                                "changes": {},
+                            }));
+                        }
+                        if let Some(obj) = reply.as_object_mut() {
+                            obj.insert("token".into(), Value::String(etag));
                         }
                     }
                     Ok(reply)

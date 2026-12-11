@@ -6,11 +6,13 @@ import ai.river.pilot.R
 import ai.river.pilot.kit.ConnectionNotice
 import ai.river.pilot.kit.ConnectionState
 import ai.river.pilot.kit.DashboardSearch
+import ai.river.pilot.kit.DirectPairing
 import ai.river.pilot.kit.HostState
 import ai.river.pilot.kit.Placement
 import ai.river.pilot.kit.StopAllReport
 import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.ThreadTriage
+import ai.river.pilot.kit.isUnpairedHost
 import ai.river.pilot.kit.mark
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -140,6 +142,11 @@ private fun PairedShell(model: AppModel) {
         SettingsScreen(model, onDone = { model.showSettings = false })
         return
     }
+    if (model.showAddComputer) {
+        BackHandler { model.closeAddComputer() }
+        AddComputerScreen(model, onBack = model::closeAddComputer)
+        return
+    }
     if (route != null) {
         BackHandler(onBack = model::back)
         val page = "thread/${route.host}/${route.thread}"
@@ -147,7 +154,12 @@ private fun PairedShell(model: AppModel) {
             onDispose { if (!model.retains(route)) screens.removeState(page) }
         }
         screens.SaveableStateProvider(page) {
-            ThreadScreen(model, route, onBack = model::back, onSettings = { model.showSettings = true })
+            ThreadScreen(
+                model,
+                route,
+                onBack = model::back,
+                onSettings = { model.showSettings = true },
+            )
         }
         return
     }
@@ -194,10 +206,11 @@ private fun PairedShell(model: AppModel) {
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
+                val rootHostId = resolveRootHostId(model.orderingHost, hosts, model.pairings)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Box(Modifier.weight(1f)) {
                         ConnectionStatus(
-                            model, model.orderingHost.ifEmpty { null }, onSettings = { model.showSettings = true },
+                            model, rootHostId, onSettings = { model.showSettings = true },
                             showHost = true, compact = headerScrolled,
                         )
                     }
@@ -363,6 +376,22 @@ private fun Choice(
     )
 }
 
+/**
+ * Resolves which computer the home-screen header's ConnectionStatus tracks, ignoring a stale or
+ * unpaired `orderingHost` so the header never falls back to "River Pilot · Offline" while a
+ * paired computer is online or saved.
+ */
+internal fun resolveRootHostId(
+    orderingHost: String,
+    hosts: List<HostState>,
+    pairings: List<DirectPairing>,
+): String? =
+    orderingHost.takeIf { id ->
+        id.isNotEmpty() && (hosts.any { it.id == id } || pairings.any { it.hostId == id })
+    } ?: hosts.firstOrNull { it.online }?.id
+        ?: hosts.firstOrNull()?.id
+        ?: pairings.firstOrNull()?.hostId
+
 /** The settings button; after a sustained outage it says so instead. */
 @Composable
 fun ConnectionStatus(
@@ -371,26 +400,33 @@ fun ConnectionStatus(
     onSettings: () -> Unit,
     showHost: Boolean = false,
     compact: Boolean = false,
+    nowMillis: () -> Long = System::currentTimeMillis,
 ) {
     val connection by model.store.connection.collectAsStateWithLifecycle()
     val hosts by model.store.hosts.collectAsStateWithLifecycle()
+    val pairedHostIds = remember(model.pairings) { model.pairings.mapTo(HashSet()) { it.hostId } }
+    val unpaired = hostId != null && isUnpairedHost(hostId, hosts, pairedHostIds, connection)
     val available =
-        connection == ConnectionState.Open &&
+        !unpaired &&
+            connection == ConnectionState.Open &&
             hosts.any { (hostId == null || it.id == hostId) && it.online && it.snapshot != null && it.error == null }
     var notice by remember(hostId) { mutableStateOf(ConnectionNotice()) }
-    var now by remember(hostId) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(hostId, available) {
-        now = System.currentTimeMillis()
-        notice = notice.update(available, now)
-        while (!available) {
-            now = System.currentTimeMillis()
+    var now by remember(hostId) { mutableLongStateOf(nowMillis()) }
+    LaunchedEffect(hostId, available, unpaired) {
+        now = nowMillis()
+        notice = notice.update(available || unpaired, now)
+        while (!available && !unpaired) {
+            now = nowMillis()
             delay(1_000)
         }
     }
-    val offline = !available && notice.isVisible(now)
+    val offline = !unpaired && !available && notice.isVisible(now)
     val host = hosts.firstOrNull { it.id == hostId } ?: hosts.firstOrNull().takeIf { hostId == null }
     val pairedName = hostId?.let { model.pairingFor(it)?.hostName }
     var showingOffline by rememberSaveable(hostId) { mutableStateOf(false) }
+    LaunchedEffect(unpaired) {
+        if (unpaired) showingOffline = false
+    }
     val hostName = host?.name ?: pairedName ?: stringResource(R.string.app_name)
     if (showHost) {
         val state = stringResource(when {

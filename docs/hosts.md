@@ -6,7 +6,7 @@ and you can start a thread on whichever machine should do the work.
 
 ## Add a host
 
-1. In **Settings → Connections → Hosts**, enter the host's ssh destination
+1. In **Settings → Hosts**, enter the host's ssh destination
    and choose **Add host**. River Pilot checks the host over ssh first. If River Pilot
    is missing there, or the host runs another build, the sheet offers to
    install or update it ([below](#installing-river-pilot-from-settings)).
@@ -78,7 +78,7 @@ id. A link the other daemon opened and then left silent for six seconds is
 not live, even if its connection never closed: a daemon that restarts
 replaces the link its old process left behind.
 
-**Settings → Connections → Hosts** adds and removes hosts and picks the
+**Settings → Hosts** adds and removes hosts and picks the
 default.
 
 ### Shared daemons
@@ -86,7 +86,7 @@ default.
 A host whose daemon is shared (`shared-daemon.toml` there says
 `enabled = true`), a team's machine rather than one of yours, is added like
 any other host, and links one way. Its threads, and the warps of them, show
-here with a **shared** badge on its row in **Settings → Connections → Hosts**; you can read,
+here with a **shared** badge on its row in **Settings → Hosts**; you can read,
 steer and start threads on it, and make it the default host. Nothing of this
 machine goes to it: none of your threads, events or warps, no command
 (`river-pilot exec` there is refused: use `ssh`), no handoff, peer message, report,
@@ -94,14 +94,14 @@ watch or notification, and nothing it asks opens a page, a file or a menu
 action here. Its threads join no warp of yours, and yours none of its.
 
 Once a host has said it is shared, River Pilot holds it as shared until you remove
-it in **Settings → Connections → Hosts**, even if its daemon later says otherwise, and keeps it
+it in **Settings → Hosts**, even if its daemon later says otherwise, and keeps it
 in `shared-hosts.toml` beside `hosts.toml`, which an older River Pilot does not
 read. A shared daemon that claims this machine's host id, or another host's
 whose threads are copied here, is refused on its row. A shared daemon takes
 a daemon from before one-way links as a trusted host never, and says to
 update River Pilot on it. Any profiles left on disk by the retired separate
 shared-client window (`~/.local/share/river-pilot-shared-clients/v1`) are left
-untouched and noted in **Settings → Connections → Hosts** until those
+untouched and noted in **Settings → Hosts** until those
 destinations are added there over ordinary `ssh`.
 
 ### Reaching hosts over Iroh
@@ -136,7 +136,7 @@ standard SSH key authentication (such as `~/.ssh/authorized_keys`) and a
 trusted host key for the local `sshd` are required. **Reach over Iroh** checks
 that path before it switches a host, so fallback keeps working.
 
-- **Switch a host in Settings:** in **Settings → Connections → Hosts**, choose
+- **Switch a host in Settings:** in **Settings → Hosts**, choose
   **Reach over Iroh** on a dialed personal host. River Pilot allows this
   computer's Iroh endpoint on the remote host over SSH, probes `river-pilot/ssh/1`
   live, and verifies a full non-interactive SSH session (host-key check and SSH
@@ -160,7 +160,7 @@ that path before it switches a host, so fallback keeps working.
   `iroh-links.toml`, which older builds never read. A native grant is bound to
   the allowance it was given with: a computer disallowed and allowed again,
   even by an older River Pilot, holds none until it is granted one anew. Both
-  show under **Allowed computers** in **Settings → Connections → Hosts**,
+  show under **Allowed computers** in **Settings → Hosts**,
   computers with a native grant marked *Native link*. **Revoke** removes a
   computer from both and closes its live connections on both immediately.
   Shared daemons cannot dial outbound Iroh host links.
@@ -265,8 +265,8 @@ at the end of its row (the default host's fades in, any other host's is
 coloured), the host segment after model, effort, and context above the
 composer, and the status bar's first chip, which names the selected
 thread's host and its round trip. The chip opens the status board's host
-table: every host with its round trip and thread counts. Settings →
-Connections → Hosts, one click from there, reconnects a host or makes it the default.
+table: every host with its round trip and thread counts. Settings → Hosts,
+one click from there, reconnects a host or makes it the default.
 
 `⌘N` creates a thread on the default host at once; `⌘⇧N` opens the dialog,
 which has a host segment; `⌘;` opens the host menu.

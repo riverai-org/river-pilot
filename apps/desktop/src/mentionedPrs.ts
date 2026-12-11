@@ -40,9 +40,12 @@ export interface ThreadPrEntry {
 export interface ThreadPrsReply {
   repoUrl?: string;
   owned: ThreadPrEntry[];
+  totalOwned?: number;
+  hasMoreOwned?: boolean;
   mentioned: ThreadPrEntry[];
   totalMentioned: number;
   hasMore: boolean;
+  isPersistent?: boolean;
 }
 
 export interface ThreadPrsState {
@@ -51,10 +54,12 @@ export interface ThreadPrsState {
   refreshing: boolean;
   failed: boolean;
   limit: number;
+  showAllOwned: boolean;
 }
 
 interface PendingRead {
   limit: number;
+  showAllOwned: boolean;
   forceHydrate: boolean;
   hydrate: boolean;
   listed?: readonly string[];
@@ -73,13 +78,18 @@ const EMPTY_STATE: ThreadPrsState = {
   refreshing: false,
   failed: false,
   limit: INITIAL_PR_LIMIT,
+  showAllOwned: false,
 };
 
 const states = new Map<string, ThreadPrsState>();
 const inFlightReads = new Set<string>();
 const pendingReads = new Map<string, PendingRead>();
 const hydratingUrls = new Set<string>();
-/** Client-side mirror of confirmed non-PR URLs so transient host changes never re-surface them. */
+/**
+ * Per-thread mirror of confirmed non-PR / inaccessible-repo URLs. Keyed by `(threadId, url)`
+ * rather than globally so a host lacking permission for a private repo can never erase an
+ * already-verified PR on another host's thread.
+ */
 const knownNotPr = new Map<string, number>();
 /** Tracks the last `(limit, mentionedSignature)` auto-refilled to guarantee loop termination. */
 const lastAutoRefill = new Map<string, string>();
@@ -87,8 +97,12 @@ const lastAutoRefill = new Map<string, string>();
 const lastListed = new Map<string, readonly string[]>();
 const listeners = new Set<() => void>();
 
-function isKnownNotPr(url: string): boolean {
-  const key = url.toLowerCase();
+function threadUrlKey(threadId: string, url: string): string {
+  return `${threadId}\0${url.toLowerCase()}`;
+}
+
+function isKnownNotPr(threadId: string, url: string): boolean {
+  const key = threadUrlKey(threadId, url);
   const expiresAt = knownNotPr.get(key);
   if (expiresAt === undefined) return false;
   if (Date.now() > expiresAt) {
@@ -98,8 +112,15 @@ function isKnownNotPr(url: string): boolean {
   return true;
 }
 
-function recordNotPr(url: string) {
-  knownNotPr.set(url.toLowerCase(), Date.now() + NOT_PR_CLIENT_TTL_MS);
+function recordNotPr(threadId: string, url: string) {
+  knownNotPr.set(threadUrlKey(threadId, url), Date.now() + NOT_PR_CLIENT_TTL_MS);
+}
+
+function clearNotPrForThread(threadId: string) {
+  const prefix = `${threadId}\0`;
+  for (const key of [...knownNotPr.keys()]) {
+    if (key.startsWith(prefix)) knownNotPr.delete(key);
+  }
 }
 
 function notify() {
@@ -151,7 +172,50 @@ export function prVisualState(entry: ThreadPrEntry): PrVisualState {
   return 'unknown';
 }
 
-/** Counts entries across filter buckets (Owned + Mentioned combined). */
+/** Structural sort priority: OPEN ready -> OPEN draft -> hydrating -> MERGED -> CLOSED -> unavailable. */
+function entrySortRank(entry: ThreadPrEntry): number {
+  const pr = entry.pr;
+  if (pr) {
+    if (pr.state === 'OPEN') return pr.isDraft ? 1 : 0;
+    if (pr.state === 'MERGED') return 3;
+    if (pr.state === 'CLOSED') return 4;
+    return 4;
+  }
+  return entry.unavailable ? 5 : 2;
+}
+
+/** Sorts entries cleanly (OPEN ready -> OPEN draft -> hydrating -> MERGED -> CLOSED) preserving recency within tiers. */
+export function sortPrEntries(entries: readonly ThreadPrEntry[]): ThreadPrEntry[] {
+  return [...entries].sort((a, b) => entrySortRank(a) - entrySortRank(b));
+}
+
+/** Returns transient-error entries that could not be hydrated right now (shown quietly outside main counts). */
+export function unavailablePrEntries(data: ThreadPrsReply | undefined): ThreadPrEntry[] {
+  return [...(data?.owned ?? []), ...(data?.mentioned ?? [])].filter(
+    (entry) => !entry.pr && Boolean(entry.unavailable),
+  );
+}
+
+/**
+ * Picks the entry to show in the detail inspector: keeps the user's selected verified PR when still
+ * visible, else auto-selects the first verified PR. Never auto-selects an unavailable or unhydrated
+ * mention as a broken hero card.
+ */
+export function pickDefaultSelectedPr(
+  entries: readonly ThreadPrEntry[],
+  selectedUrl?: string,
+): ThreadPrEntry | undefined {
+  const verified = entries.filter((entry) => Boolean(entry.pr));
+  if (!verified.length) return undefined;
+  if (selectedUrl) {
+    const lower = selectedUrl.toLowerCase();
+    const match = verified.find((entry) => entry.url.toLowerCase() === lower);
+    if (match) return match;
+  }
+  return verified[0];
+}
+
+/** Counts verified PRs across filter buckets (Owned + Mentioned combined); `all` always equals `open + merged + closed`. */
 export function countPrFilters(data: ThreadPrsReply | undefined): Record<PrStateFilter, number> {
   const all = [...(data?.owned ?? []), ...(data?.mentioned ?? [])];
   let open = 0;
@@ -163,23 +227,22 @@ export function countPrFilters(data: ThreadPrsReply | undefined): Record<PrState
     else if (bucket === 'merged') merged += 1;
     else if (bucket === 'closed') closed += 1;
   }
-  return { all: all.length, open, merged, closed };
+  return { all: open + merged + closed, open, merged, closed };
 }
 
 /**
- * Filters entries by selected state bucket. Entries awaiting initial hydration
- * (`unknown` with `needsRefresh` or `hydrating`) stay visible so viewport observation
- * can still hydrate them rather than stranding genuinely matching PRs behind a filter.
+ * Filters entries by selected state bucket, excluding transient `unavailable` rows (which render
+ * in a quiet collapsed footer disclosure). Under `'all'`, hydrating rows stay in the list so
+ * viewport observation can hydrate them; under a specific state bucket, only matching verified PRs
+ * render so the list always matches the pill count.
  */
 export function filterPrEntries(
   entries: readonly ThreadPrEntry[],
   filter: PrStateFilter,
 ): ThreadPrEntry[] {
-  if (filter === 'all') return [...entries];
-  return entries.filter((entry) => {
-    const bucket = prFilterBucket(entry);
-    return bucket === filter || (bucket === 'unknown' && (entry.needsRefresh || entry.hydrating));
-  });
+  const active = entries.filter((entry) => Boolean(entry.pr) || !entry.unavailable);
+  if (filter === 'all') return sortPrEntries(active);
+  return sortPrEntries(active.filter((entry) => prFilterBucket(entry) === filter));
 }
 
 /** Short relative age label (e.g. `just now`, `2m ago`, `3h ago`, `2d ago`). */
@@ -195,8 +258,12 @@ export function formatShortAge(iso: string | undefined, nowMs: number): string {
 }
 
 /** Merges fresh local `thread_prs` reply with any already-hydrated client fields so UI never regresses. */
-function mergeReply(previous: ThreadPrsReply | undefined, next: ThreadPrsReply): ThreadPrsReply {
-  const filteredMentioned = next.mentioned.filter((entry) => !isKnownNotPr(entry.url));
+function mergeReply(
+  threadId: string,
+  previous: ThreadPrsReply | undefined,
+  next: ThreadPrsReply,
+): ThreadPrsReply {
+  const filteredMentioned = next.mentioned.filter((entry) => !isKnownNotPr(threadId, entry.url));
   const dropped = next.mentioned.length - filteredMentioned.length;
   const adjustedNext: ThreadPrsReply =
     dropped > 0
@@ -216,7 +283,7 @@ function mergeReply(previous: ThreadPrsReply | undefined, next: ThreadPrsReply):
     if (!prev) return entry;
     const pr = entry.pr ?? prev.pr;
     const cachedAt = entry.cachedAt ?? prev.cachedAt;
-    const hydrating = hydratingUrls.has(entry.url.toLowerCase());
+    const hydrating = hydratingUrls.has(threadUrlKey(threadId, entry.url));
     return {
       ...entry,
       pr,
@@ -233,7 +300,43 @@ function mergeReply(previous: ThreadPrsReply | undefined, next: ThreadPrsReply):
   };
 }
 
-/** Patches every cached thread mentioning `url`, so concurrent threads share hydration results. */
+/** Patches one thread's mention entry for `url` (used for host-specific negative/error outcomes). */
+function patchMentionedUrlInThread(
+  threadId: string,
+  url: string,
+  updater: (entry: ThreadPrEntry) => ThreadPrEntry | null,
+) {
+  const current = states.get(threadId);
+  if (!current?.data) return;
+  const key = url.toLowerCase();
+  let removed = false;
+  let changed = false;
+  const nextMentioned: ThreadPrEntry[] = [];
+  for (const entry of current.data.mentioned) {
+    if (entry.url.toLowerCase() !== key) {
+      nextMentioned.push(entry);
+      continue;
+    }
+    const updated = updater(entry);
+    changed = true;
+    if (updated === null) removed = true;
+    else nextMentioned.push(updated);
+  }
+  if (!changed) return;
+  states.set(threadId, {
+    ...current,
+    data: {
+      ...current.data,
+      mentioned: nextMentioned,
+      totalMentioned: removed
+        ? Math.max(nextMentioned.length, current.data.totalMentioned - 1)
+        : current.data.totalMentioned,
+    },
+  });
+  notify();
+}
+
+/** Patches every cached thread mentioning `url`, so concurrent threads share positive hydration results. */
 function patchMentionedUrlAcrossThreads(
   url: string,
   updater: (entry: ThreadPrEntry) => ThreadPrEntry | null,
@@ -295,7 +398,8 @@ export async function hydrateThreadPrUrls(
   const seen = new Set<string>();
   for (const url of urls) {
     const key = url.toLowerCase();
-    if (seen.has(key) || hydratingUrls.has(key)) continue;
+    const inFlightKey = threadUrlKey(threadId, url);
+    if (seen.has(key) || hydratingUrls.has(inFlightKey)) continue;
     const entry = byKey.get(key);
     if (!entry) continue;
     if (force && entry.pr?.state === 'MERGED') continue;
@@ -306,8 +410,8 @@ export async function hydrateThreadPrUrls(
   if (!queue.length) return;
 
   for (const url of queue) {
-    hydratingUrls.add(url.toLowerCase());
-    patchMentionedUrlAcrossThreads(url, (entry) => ({ ...entry, hydrating: true }));
+    hydratingUrls.add(threadUrlKey(threadId, url));
+    patchMentionedUrlInThread(threadId, url, (entry) => ({ ...entry, hydrating: true }));
   }
 
   let removedAny = false;
@@ -315,7 +419,7 @@ export async function hydrateThreadPrUrls(
   const worker = async () => {
     while (cursor < queue.length) {
       const url = queue[cursor++];
-      const key = url.toLowerCase();
+      const inFlightKey = threadUrlKey(threadId, url);
       try {
         // Route `pr_preview` with `threadId` so peer-owned threads cache `not_pr` on the same
         // host that serves `thread_prs`.
@@ -326,8 +430,10 @@ export async function hydrateThreadPrUrls(
         });
         if (res.notPr) {
           removedAny = true;
-          recordNotPr(url);
-          patchMentionedUrlAcrossThreads(url, () => null);
+          // Scope negative/permission-denied outcomes strictly to `threadId` so a host lacking
+          // repo access never erases an already-verified PR on another host's thread.
+          recordNotPr(threadId, url);
+          patchMentionedUrlInThread(threadId, url, () => null);
         } else if (res.pr) {
           const checkedAt = res.checkedAt ?? new Date().toISOString();
           const hydrated: MentionedPullRequest = {
@@ -346,7 +452,7 @@ export async function hydrateThreadPrUrls(
             hydrating: false,
           }));
         } else {
-          patchMentionedUrlAcrossThreads(url, (entry) => ({
+          patchMentionedUrlInThread(threadId, url, (entry) => ({
             ...entry,
             needsRefresh: false,
             hydrating: false,
@@ -354,14 +460,14 @@ export async function hydrateThreadPrUrls(
         }
       } catch (err) {
         if (isLinkError(err)) {
-          patchMentionedUrlAcrossThreads(url, (entry) => ({
+          patchMentionedUrlInThread(threadId, url, (entry) => ({
             ...entry,
             hydrating: false,
           }));
         } else {
           // Keep raw error text out of the UI; log to debug channel instead.
           console.debug('[thread-prs] pr_preview failed for', url, errorText(err));
-          patchMentionedUrlAcrossThreads(url, (entry) => ({
+          patchMentionedUrlInThread(threadId, url, (entry) => ({
             ...entry,
             needsRefresh: false,
             unavailable: true,
@@ -369,7 +475,7 @@ export async function hydrateThreadPrUrls(
           }));
         }
       } finally {
-        hydratingUrls.delete(key);
+        hydratingUrls.delete(inFlightKey);
       }
     }
   };
@@ -406,6 +512,7 @@ export function refreshThreadPrs(
   threadId: string,
   options: {
     limit?: number;
+    showAllOwned?: boolean;
     forceHydrate?: boolean;
     hydrate?: boolean;
     listed?: readonly string[];
@@ -413,12 +520,13 @@ export function refreshThreadPrs(
 ) {
   const prev = currentOf(threadId);
   const limit = Math.min(MAX_PR_LIMIT, options.limit ?? prev.limit);
+  const showAllOwned = options.showAllOwned ?? prev.showAllOwned;
   const hydrate = options.hydrate ?? false;
   const forceHydrate = options.forceHydrate ?? false;
   const listed = options.listed;
   if (listed !== undefined) lastListed.set(threadId, listed);
   if (forceHydrate) {
-    knownNotPr.clear();
+    clearNotPrForThread(threadId);
     lastAutoRefill.delete(threadId);
   }
 
@@ -426,6 +534,7 @@ export function refreshThreadPrs(
     const queued = pendingReads.get(threadId);
     pendingReads.set(threadId, {
       limit: Math.max(queued?.limit ?? prev.limit, limit),
+      showAllOwned: Boolean(queued?.showAllOwned || showAllOwned),
       forceHydrate: Boolean(queued?.forceHydrate || forceHydrate),
       hydrate: Boolean(queued?.hydrate || hydrate),
       listed: listed ?? queued?.listed,
@@ -436,16 +545,26 @@ export function refreshThreadPrs(
   setState(threadId, {
     ...prev,
     limit,
+    showAllOwned,
     loading: !prev.data,
     refreshing: forceHydrate || prev.refreshing,
   });
 
-  const input: { limit: number; listed?: readonly string[] } =
-    listed !== undefined ? { limit, listed } : { limit };
+  const input: {
+    limit: number;
+    boundOwned: boolean;
+    includeNotPr?: boolean;
+    listed?: readonly string[];
+  } = {
+    limit,
+    boundOwned: !showAllOwned,
+    ...(forceHydrate ? { includeNotPr: true } : {}),
+    ...(listed !== undefined ? { listed } : {}),
+  };
   workflow<ThreadPrsReply>(threadId, 'thread_prs', input)
     .then(
       (reply) => {
-        const merged = mergeReply(states.get(threadId)?.data, reply);
+        const merged = mergeReply(threadId, states.get(threadId)?.data, reply);
         // If every entry on the returned page was already known `notPr` locally (e.g. a peer
         // disconnected mid-hydration), advance `limit` once up to `MAX_PR_LIMIT` instead of
         // re-fetching the same slice.
@@ -462,6 +581,7 @@ export function refreshThreadPrs(
             const queued = pendingReads.get(threadId);
             pendingReads.set(threadId, {
               limit: Math.max(queued?.limit ?? 0, nextLimit),
+              showAllOwned: Boolean(queued?.showAllOwned || showAllOwned),
               forceHydrate: Boolean(queued?.forceHydrate),
               hydrate: Boolean(queued?.hydrate),
               listed: queued?.listed ?? listed,
@@ -474,6 +594,7 @@ export function refreshThreadPrs(
           refreshing: forceHydrate,
           failed: false,
           limit,
+          showAllOwned,
         });
         if (hydrate || forceHydrate) {
           const targets = merged.mentioned

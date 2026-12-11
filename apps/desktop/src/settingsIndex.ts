@@ -31,11 +31,8 @@ export const SETTINGS_INDEX = [
   },
   // Each provider set up is a group in the Providers list, named after it.
   { page: 'endpoints', label: 'Providers', groups: ['Providers'] },
-  {
-    page: 'connections',
-    label: 'Connections',
-    groups: ['Hosts', 'Phones'],
-  },
+  { page: 'hosts', label: 'Hosts', groups: [], also: 'connections' },
+  { page: 'phones', label: 'Phones', groups: [], also: 'connections' },
   {
     page: 'privacy',
     label: 'Privacy',
@@ -55,8 +52,12 @@ export const SETTINGS_INDEX = [
   },
 ] as const;
 
+export type SettingsPageId = (typeof SETTINGS_INDEX)[number]['page'];
+/** Legacy page ids kept for backwards-compatible deep links into Settings. */
+export type LegacySettingsPageId = 'connections';
+
 /** A page of Settings, or one group on it. */
 export interface SettingTarget {
-  page: (typeof SETTINGS_INDEX)[number]['page'];
+  page: SettingsPageId | LegacySettingsPageId;
   group?: string;
 }

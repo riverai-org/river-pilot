@@ -1,7 +1,7 @@
 import type { ConnectionsConfig, PhoneOfferState, PhoneStatus } from '../../types';
 
 /**
- * Settings → Connections → Phones on a computer the update moved to Iroh:
+ * Settings → Phones on a computer the update moved to Iroh:
  * public relays, the once-only notice still to show, and two phones, one
  * connected directly over Tailscale and one through a relay. Addresses are
  * from the documentation ranges, and the relay's name from the reserved

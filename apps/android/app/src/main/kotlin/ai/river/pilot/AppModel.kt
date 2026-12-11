@@ -32,6 +32,7 @@ import ai.river.pilot.kit.SocketFreshness
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadStore
 import ai.river.pilot.kit.TransportKeyFile
+import ai.river.pilot.kit.displayPairingName
 import ai.river.pilot.kit.endpointAfter
 import ai.river.pilot.kit.sameRiverPilotAs
 import ai.river.pilot.kit.unpairOnce
@@ -79,6 +80,12 @@ enum class AppTab(
 }
 
 enum class Appearance { System, Light, Dark }
+
+/** The unpaired computer an Add a computer flow was opened for. */
+data class PairingTarget(
+    val hostId: String,
+    val hostName: String?,
+)
 
 /**
  * The one object the screens share: the store, the multi-computer relay pool, and the lifecycle
@@ -294,6 +301,37 @@ class AppModel(
 
     /** Settings covers every other screen, so opening a thread closes it. */
     var showSettings by mutableStateOf(false)
+    /** Whether the Add a computer pairing screen is shown (from Settings or an unpaired thread). */
+    var showAddComputer by mutableStateOf(false)
+        private set
+    /** The unpaired computer an Add a computer flow was opened for, or null for a generic add. */
+    var pairingTarget by mutableStateOf<PairingTarget?>(null)
+        private set
+
+    /**
+     * Single entry point for pairing a specific unpaired host (e.g. from an unpaired thread).
+     * Opens the Add a computer flow today while carrying the owning host's ID and display name
+     * for future desktop-assisted pairing.
+     */
+    fun pairHost(
+        hostId: String,
+        hostName: String? = null,
+    ) {
+        val cleanName = hostName?.let(::displayPairingName)?.takeIf { it.isNotEmpty() }
+        pairingTarget = PairingTarget(hostId, cleanName)
+        showSettings = false
+        showAddComputer = true
+    }
+
+    fun openAddComputer() {
+        pairingTarget = null
+        showAddComputer = true
+    }
+
+    fun closeAddComputer() {
+        showAddComputer = false
+        pairingTarget = null
+    }
     var startupError by mutableStateOf<String?>(null)
         private set
     var orderingHost by mutableStateOf(preferences.getString(ORDERING_HOST, "").orEmpty())
@@ -515,7 +553,10 @@ class AppModel(
         val remaining = pairings.filterNot { it.hostId == hostId }
         pairingsStore.saveAll(remaining)
         pairings = remaining
-        if (remaining.isEmpty()) showSettings = false
+        if (remaining.isEmpty()) {
+            showSettings = false
+            closeAddComputer()
+        }
         scope.launch {
             multiRelay?.removePairing(hostId)
             stopUsing(target, remaining)
@@ -619,7 +660,10 @@ class AppModel(
                 val remaining = pairings.filterNot { it.hostId == hostId }
                 pairingsStore.saveAll(remaining)
                 pairings = remaining
-                if (remaining.isEmpty()) showSettings = false
+                if (remaining.isEmpty()) {
+                    showSettings = false
+                    closeAddComputer()
+                }
                 val endpoint = event.pairing.iroh?.endpointId
                 scope.launch {
                     multiRelay?.removePairing(hostId, expectedToken = slotToken)
@@ -834,6 +878,11 @@ class AppModel(
     internal fun saveNavigation() = Bundle().apply {
         putString("tab", selectedTab.name)
         putBoolean("settings", showSettings)
+        putBoolean("addComputer", showAddComputer)
+        pairingTarget?.let { target ->
+            putString("pairingTargetHostId", target.hostId)
+            target.hostName?.let { putString("pairingTargetHostName", it) }
+        }
         for ((tab, stack) in paths) {
             putStringArrayList(tab.name, ArrayList(stack.flatMap { listOf(it.host, it.thread) }))
         }
@@ -849,6 +898,15 @@ class AppModel(
         }
         selectedTab = AppTab.entries.firstOrNull { it.name == state.getString("tab") } ?: AppTab.Threads
         showSettings = state.getBoolean("settings")
+        showAddComputer = state.getBoolean("addComputer")
+        pairingTarget =
+            if (showAddComputer) {
+                state.getString("pairingTargetHostId")?.let { id ->
+                    PairingTarget(id, state.getString("pairingTargetHostName"))
+                }
+            } else {
+                null
+            }
     }
 
     internal fun retains(key: ThreadKey) = paths.values.any { key in it }
@@ -871,6 +929,7 @@ class AppModel(
     fun open(key: ThreadKey) {
         if (route != key) paths[selectedTab] = paths[selectedTab].orEmpty() + key
         showSettings = false
+        closeAddComputer()
     }
 
     fun back() {

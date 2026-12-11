@@ -1235,6 +1235,9 @@ impl Store {
             CREATE INDEX IF NOT EXISTS threads_position ON threads(json_extract(body,'$.position'));
             CREATE INDEX IF NOT EXISTS requests_thread ON requests(thread_id);
             CREATE INDEX IF NOT EXISTS prs_via ON prs(json_extract(body,'$.via')) WHERE json_extract(body,'$.via') IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS prs_open_id ON prs(id ASC) WHERE json_extract(body,'$.state')='OPEN';
+            CREATE INDEX IF NOT EXISTS prs_checked_id ON prs(COALESCE(json_extract(body,'$.lastCheckedAt'),'') DESC, id ASC);
+            CREATE INDEX IF NOT EXISTS prs_open_checked_id ON prs(COALESCE(json_extract(body,'$.lastCheckedAt'),'') DESC, id ASC) WHERE json_extract(body,'$.state')='OPEN';
             CREATE INDEX IF NOT EXISTS requests_pending_by_thread ON requests(thread_id) WHERE json_extract(body,'$.state')!='completed';
             CREATE INDEX IF NOT EXISTS requests_outstanding_peers ON requests(json_extract(body,'$.caller.thread')) WHERE json_extract(body,'$.caller.kind')='thread' AND json_extract(body,'$.state')!='completed';
             CREATE INDEX IF NOT EXISTS requests_caller_thread ON requests(json_extract(body,'$.caller.thread'));
@@ -1953,6 +1956,14 @@ impl Store {
             .checkpointer
             .as_ref()
             .map(WalCheckpointer::notifier)
+    }
+
+    /// Stops and joins this store's background WAL checkpointer thread so
+    /// WAL-size measurement tests can assert exact per-phase WAL growth
+    /// without concurrent background checkpoints resetting the WAL file.
+    #[cfg(test)]
+    pub(crate) fn stop_wal_checkpointer(&mut self) {
+        self.conn.checkpointer = None;
     }
 
     /// Whether this store has been fenced for clean shutdown (`ForkConnection::of`

@@ -98,6 +98,7 @@ export function HostsSettings({
   access,
   setAccess,
   sharedDaemon,
+  openPhones,
 }: {
   fail(error: unknown): void;
   /** Absent from a daemon from before `river-pilot exec`: no column is shown. */
@@ -105,6 +106,8 @@ export function HostsSettings({
   setAccess(host: string, access: HostAccess): void;
   /** Whether the attached daemon is in shared mode (`shared-daemon.toml`). */
   sharedDaemon?: boolean;
+  /** Opens Settings → Phones, where shared Iroh relay and network settings live. */
+  openPhones?(): void;
 }) {
   const hosts = useHosts();
   const isShared = sharedDaemon ?? hosts.self.shared ?? false;
@@ -687,6 +690,15 @@ export function HostsSettings({
           {hosts.self.name} as you with <code>river-pilot exec</code>; turning commands off does not
           change what else a linked host can do with {hosts.self.name}’s threads. A shared host
           cannot run commands on {hosts.self.name}.
+        </p>
+      )}
+      {openPhones && ((hosts.irohHosts?.dial.length ?? 0) > 0 || allowedComputers.length > 0) && (
+        <p className="muted">
+          Host links over Iroh share this computer’s relay and network settings with{' '}
+          <button type="button" className="link" onClick={openPhones}>
+            Phones
+          </button>
+          .
         </p>
       )}
     </>

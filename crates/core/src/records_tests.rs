@@ -1484,6 +1484,836 @@ fn an_open_pr_index_lists_open_prs_as_lean_rows_and_only_their_threads() -> Resu
 }
 
 #[test]
+fn pr_index_page_bounds_every_page_under_64kib_leans_closed_rows_and_uses_index() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let chief = create(&mut store, data.path())?;
+    let mut threads = vec![chief.clone()];
+    // Seed a link-budget-shaped store: 250 threads and 872 PRs (7 OPEN + 865 MERGED, 34 checks each).
+    store.conn.execute_batch("BEGIN IMMEDIATE")?;
+    let template: Value = serde_json::from_str(&store.conn.query_row(
+        "SELECT body FROM threads WHERE id=?1",
+        [&chief],
+        |r| r.get::<_, String>(0),
+    )?)?;
+    for n in 0..250 {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut body = template.clone();
+        body["id"] = json!(id);
+        body["title"] = json!(format!("Worker {n}"));
+        store.conn.execute(
+            "INSERT INTO threads(id, body) VALUES(?1, ?2)",
+            rusqlite::params![id, body.to_string()],
+        )?;
+        threads.push(id);
+    }
+    let checks: Vec<Value> = (0..34)
+        .map(|n| {
+            json!({
+                "name": format!("River Pilot / Linux desktop scenarios ({n}) and friends"),
+                "state": "passed",
+                "link": format!("https://github.com/acme/repo/actions/runs/41971720771/job/1270626350{n:02}"),
+                "required": n % 5 == 0,
+            })
+        })
+        .collect();
+    let open_indices = [0usize, 1, 2, 100, 200, 300, 400];
+    for n in 0..872usize {
+        let owner = if n < 8 {
+            &chief
+        } else {
+            &threads[1 + (n % 250)]
+        };
+        let state = if open_indices.contains(&n) {
+            "OPEN"
+        } else {
+            "MERGED"
+        };
+        let mut row_checks = checks.clone();
+        if state == "OPEN" && (14000 + n) % 2 == 1 {
+            row_checks[3]["state"] = json!("failed");
+            row_checks[9]["state"] = json!("pending");
+        }
+        let url = format!("https://github.com/acme/repo/pull/{}", 14000 + n);
+        let checked = format!("2026-12-10T{:02}:{:02}:00.000Z", (n / 60) % 24, n % 60);
+        let body = json!({
+            "id": url,
+            "url": url,
+            "number": 14000 + n,
+            "title": format!("Synthetic change {}", 14000 + n),
+            "state": state,
+            "isDraft": false,
+            "headRefOid": format!("{n:032x}"),
+            "checks": if state == "OPEN" && (14000 + n) % 2 == 1 { "failed" } else { "passed" },
+            "checkDetails": row_checks,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "REVIEW_REQUIRED",
+            "unresolvedReviews": 0,
+            "error": null,
+            "threadId": owner,
+            "lastCheckedAt": checked,
+            "mergedAt": if state == "OPEN" { Value::Null } else { json!("2026-12-09T00:00:00.000Z") },
+        });
+        store.conn.execute(
+            "INSERT INTO prs(id, thread_id, body) VALUES(?1, ?2, ?3)",
+            rusqlite::params![url, owner, body.to_string()],
+        )?;
+    }
+    store.conn.execute_batch("COMMIT")?;
+
+    // Verify SQLite uses the primary key / partial index with no temp B-tree sort.
+    for (label, sql, expected_plan) in [
+        (
+            "all first page",
+            "EXPLAIN QUERY PLAN SELECT id, thread_id, body FROM prs ORDER BY id ASC",
+            "sqlite_autoindex_prs_1",
+        ),
+        (
+            "all next page",
+            "EXPLAIN QUERY PLAN SELECT id, thread_id, body FROM prs WHERE id > 'https://github.com/acme/repo/pull/14100' ORDER BY id ASC",
+            "sqlite_autoindex_prs_1",
+        ),
+        (
+            "open first page",
+            "EXPLAIN QUERY PLAN SELECT id, thread_id, body FROM prs WHERE json_extract(body,'$.state')='OPEN' ORDER BY id ASC",
+            "prs_open_id",
+        ),
+        (
+            "open next page",
+            "EXPLAIN QUERY PLAN SELECT id, thread_id, body FROM prs WHERE json_extract(body,'$.state')='OPEN' AND id > 'https://github.com/acme/repo/pull/14100' ORDER BY id ASC",
+            "prs_open_id",
+        ),
+    ] {
+        let mut stmt = store.conn.prepare(sql)?;
+        let plan: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(3))?
+            .collect::<rusqlite::Result<_>>()?;
+        let joined = plan.join(" | ");
+        assert!(
+            joined.contains(expected_plan),
+            "{label} should use {expected_plan}: {joined}"
+        );
+        assert!(
+            !joined.contains("TEMP B-TREE"),
+            "{label} must not allocate a temp B-tree sort: {joined}"
+        );
+    }
+
+    // Walk every page of the full index, refreshing an unread PR on a later page mid-walk
+    // (`lastCheckedAt` jumps to newest) to prove immutable `id ASC` pagination never drops rows.
+    let empty = std::collections::HashSet::new();
+    let refreshed_url = "https://github.com/acme/repo/pull/14800";
+    let mut cursor: Option<String> = None;
+    let mut seen_ids = Vec::new();
+    let mut expected_refreshed_at = None;
+    let mut seen_refreshed_at = None;
+    let mut seen_refreshed_title = None;
+    let mut pages = 0usize;
+    let mut max_page_bytes = 0usize;
+    loop {
+        let page = store.pr_index_page(
+            false,
+            cursor.as_deref(),
+            crate::records::PR_INDEX_PAGE_DEFAULT_BYTES,
+            &empty,
+        )?;
+        let bytes = serde_json::to_vec(&page)?.len();
+        max_page_bytes = max_page_bytes.max(bytes);
+        assert!(
+            bytes <= 56 * 1024,
+            "page {pages} exceeded 56 KiB budget ({bytes} B)"
+        );
+        let prs = page["prs"].as_array().unwrap();
+        assert!(!prs.is_empty(), "never emit an empty trailing page");
+        for pr in prs {
+            let checks = pr["checkDetails"].as_array().unwrap();
+            if pr["state"] == "OPEN" {
+                assert!(
+                    checks
+                        .iter()
+                        .all(|c| matches!(c["state"].as_str(), Some("failed" | "pending"))),
+                    "open PR keeps only failing/pending checks"
+                );
+            } else {
+                assert!(
+                    checks.is_empty(),
+                    "closed/merged PRs drop checkDetails in lean index rows: {checks:?}"
+                );
+            }
+            if pr["id"] == refreshed_url {
+                seen_refreshed_at = pr["lastCheckedAt"].as_str().map(str::to_owned);
+                seen_refreshed_title = pr["title"].as_str().map(str::to_owned);
+            }
+            seen_ids.push(pr["id"].as_str().unwrap().to_owned());
+        }
+        if pages == 0 {
+            // Refresh PR #14800 (still unread on a later page) so its lastCheckedAt jumps ahead.
+            assert!(
+                !seen_ids.iter().any(|id| id == refreshed_url),
+                "refreshed PR should not be on page 0"
+            );
+            let owner = &threads[1 + (800 % 250)];
+            let saved = store.save_pr(
+                owner,
+                json!({
+                    "id": refreshed_url,
+                    "url": refreshed_url,
+                    "number": 14800,
+                    "title": "Refreshed mid-walk",
+                    "state": "MERGED",
+                    "checks": "passed",
+                    "checkDetails": checks,
+                    "mergedAt": "2026-12-09T00:00:00.000Z",
+                }),
+            )?;
+            expected_refreshed_at = saved["lastCheckedAt"].as_str().map(str::to_owned);
+        }
+        pages += 1;
+        match page["nextCursor"].as_str() {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert!(pages > 1, "872 lean PRs must split across multiple pages");
+    let mut expected_ids: Vec<String> = store.pr_index()?["prs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pr| pr["id"].as_str().unwrap().to_owned())
+        .collect();
+    expected_ids.sort();
+    assert_eq!(seen_ids.len(), 872);
+    assert_eq!(
+        seen_ids, expected_ids,
+        "paginated walk returns every PR in id ASC order"
+    );
+    assert_eq!(
+        seen_refreshed_at, expected_refreshed_at,
+        "PR refreshed mid-walk must not be skipped"
+    );
+    assert_eq!(seen_refreshed_title.as_deref(), Some("Refreshed mid-walk"));
+    assert!(max_page_bytes <= 56 * 1024);
+
+    // Open-only paged index returns all 7 open PRs on one small page.
+    let open_page = store.pr_index_page(
+        true,
+        None,
+        crate::records::PR_INDEX_PAGE_DEFAULT_BYTES,
+        &empty,
+    )?;
+    assert_eq!(open_page["prs"].as_array().unwrap().len(), 7);
+    assert!(open_page["nextCursor"].is_null());
+    Ok(())
+}
+
+#[test]
+fn pr_index_page_trims_oversized_single_pr_row_to_budget() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let mut store = Store::open(data.path())?;
+    let owner = create(&mut store, data.path())?;
+    let huge_checks: Vec<Value> = (0..400)
+        .map(|n| {
+            json!({
+                "name": format!("Check {n} with a long descriptive label for budget trimming"),
+                "state": "failed",
+                "link": format!("https://github.com/acme/repo/actions/runs/99999/job/{n:012}"),
+                "required": n < 5,
+            })
+        })
+        .collect();
+    let url = "https://github.com/acme/repo/pull/999";
+    store.save_pr(
+        &owner,
+        json!({
+            "id": url,
+            "url": url,
+            "number": 999,
+            "title": "Huge open PR",
+            "state": "OPEN",
+            "checks": "failed",
+            "checkDetails": huge_checks,
+            "lastCheckedAt": "2026-12-10T00:00:00.000Z",
+        }),
+    )?;
+    let page = store.pr_index_page(
+        false,
+        None,
+        crate::records::PR_INDEX_PAGE_DEFAULT_BYTES,
+        &std::collections::HashSet::new(),
+    )?;
+    let bytes = serde_json::to_vec(&page)?.len();
+    assert!(
+        bytes <= 56 * 1024,
+        "oversized single PR trimmed to fit ({bytes} B)"
+    );
+    assert_eq!(page["prs"].as_array().unwrap().len(), 1);
+    let kept = page["prs"][0]["checkDetails"].as_array().unwrap();
+    assert_eq!(kept.len(), 5, "required checks kept before optional ones");
+    assert!(kept.iter().all(|c| c["required"] == true));
+
+    // Also verify oversized non-check fields (70 KiB thread title, 70 KiB PR title, and
+    // a 70 KiB extra field) stay strictly inside the 56 KiB page ceiling.
+    let huge_owner = create(&mut store, data.path())?;
+    store.patch(json!({"id": huge_owner, "title": "T".repeat(70 * 1024)}))?;
+    let huge_title_url = "https://github.com/acme/repo/pull/9999";
+    store.save_pr(
+        &huge_owner,
+        json!({
+            "id": huge_title_url,
+            "url": huge_title_url,
+            "number": 9999,
+            "title": "P".repeat(70 * 1024),
+            "state": "MERGED",
+            "checks": "passed",
+            "extraBlob": "X".repeat(70 * 1024),
+            "lastCheckedAt": "2026-12-10T01:00:00.000Z",
+        }),
+    )?;
+    let huge_page = store.pr_index_page(
+        false,
+        Some(url),
+        crate::records::PR_INDEX_PAGE_DEFAULT_BYTES,
+        &std::collections::HashSet::new(),
+    )?;
+    let huge_bytes = serde_json::to_vec(&huge_page)?.len();
+    assert!(
+        huge_bytes <= 56 * 1024,
+        "oversized thread/PR titles and extra fields must fit in budget ({huge_bytes} B)"
+    );
+    assert_eq!(huge_page["prs"].as_array().unwrap().len(), 1);
+    assert_eq!(huge_page["prs"][0]["url"], huge_title_url);
+    assert!(
+        huge_page["threads"][0]["title"].as_str().unwrap().len() <= 256,
+        "thread title clipped in bounded pr_index page"
+    );
+
+    // An immutable PR identity (`id`/`url`) exceeding the page budget cannot be silently mutated
+    // or sent over 64 KiB: it is skipped so subsequent normal PRs still fit within budget.
+    let huge_id_url = format!(
+        "https://github.com/acme/repo/pull/99990/{}",
+        "z".repeat(70 * 1024)
+    );
+    let after_huge_url = "https://github.com/acme/repo/pull/99991";
+    store.save_pr(
+        &owner,
+        json!({
+            "id": huge_id_url,
+            "url": huge_id_url,
+            "number": 99990,
+            "title": "Oversized URL",
+            "state": "OPEN",
+        }),
+    )?;
+    store.save_pr(
+        &owner,
+        json!({
+            "id": after_huge_url,
+            "url": after_huge_url,
+            "number": 99991,
+            "title": "Normal PR after oversized URL",
+            "state": "OPEN",
+        }),
+    )?;
+    let skipped_page = store.pr_index_page(
+        false,
+        Some(huge_title_url),
+        crate::records::PR_INDEX_PAGE_DEFAULT_BYTES,
+        &std::collections::HashSet::new(),
+    )?;
+    let skipped_bytes = serde_json::to_vec(&skipped_page)?.len();
+    assert!(
+        skipped_bytes <= 56 * 1024,
+        "page after skipping >budget immutable PR id stays within budget ({skipped_bytes} B)"
+    );
+    let skipped_prs = skipped_page["prs"].as_array().unwrap();
+    assert_eq!(skipped_prs.len(), 1);
+    assert_eq!(skipped_prs[0]["url"], after_huge_url);
+    assert!(skipped_page["nextCursor"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pr_index_paged_supports_since_deltas_capability_gating_and_withheld_threads() -> Result<()>
+{
+    use crate::link::{Lane, PR_INDEX_PAGED};
+    use crate::session::Request;
+
+    // 1. Mixed-version capability gating: opt-in only when maxBytes or cursor is sent.
+    let legacy_all = Request::Workflow {
+        thread_id: String::new(),
+        operation: "pr_index".into(),
+        input: Some(json!({})),
+    };
+    let legacy_open = Request::Workflow {
+        thread_id: String::new(),
+        operation: "pr_index".into(),
+        input: Some(json!({"openOnly": true})),
+    };
+    let paged_req = Request::Workflow {
+        thread_id: String::new(),
+        operation: "pr_index".into(),
+        input: Some(json!({"maxBytes": 49152})),
+    };
+    let cursor_req = Request::Workflow {
+        thread_id: String::new(),
+        operation: "pr_index".into(),
+        input: Some(json!({"cursor": "2026-12-10T00:00:00Z\x1furl"})),
+    };
+    assert_eq!(legacy_all.requires(), None);
+    assert_eq!(legacy_open.requires(), None);
+    assert_eq!(paged_req.requires(), Some(PR_INDEX_PAGED));
+    assert_eq!(cursor_req.requires(), Some(PR_INDEX_PAGED));
+    assert_eq!(paged_req.lane(), Lane::Data);
+    assert!(crate::peers::DIAL_CAPABILITIES.contains(&PR_INDEX_PAGED));
+
+    // 2. Live `since` delta on paged pr_index returns a tiny unchanged delta.
+    let data = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(data.path())?;
+    let (visible, hidden) = {
+        let mut store = core.state.store.lock();
+        let visible = create(&mut store, data.path())?;
+        let hidden = create(&mut store, data.path())?;
+        store.save_pr(
+            &visible,
+            json!({
+                "id": "https://github.com/acme/repo/pull/10",
+                "url": "https://github.com/acme/repo/pull/10",
+                "number": 10,
+                "title": "Visible",
+                "state": "MERGED",
+                "lastCheckedAt": "2026-12-10T02:00:00.000Z",
+            }),
+        )?;
+        store.save_pr(
+            &hidden,
+            json!({
+                "id": "https://github.com/acme/repo/pull/11",
+                "url": "https://github.com/acme/repo/pull/11",
+                "number": 11,
+                "title": "Hidden",
+                "state": "OPEN",
+                "lastCheckedAt": "2026-12-10T03:00:00.000Z",
+            }),
+        )?;
+        (visible, hidden)
+    };
+    let first =
+        crate::workflow::execute(&core, "", "pr_index", json!({"maxBytes": 49152}), false).await?;
+    assert_eq!(first["prs"].as_array().unwrap().len(), 2);
+    assert!(first["nextCursor"].is_null());
+    let token = first["token"].as_str().expect("token on first reply");
+    let second = crate::workflow::execute(
+        &core,
+        "",
+        "pr_index",
+        json!({"maxBytes": 49152, "since": token}),
+        false,
+    )
+    .await?;
+    assert_eq!(second["delta"], json!(true));
+    assert_eq!(second["token"], json!(token));
+    assert_eq!(second["changes"], json!({}));
+    assert!(
+        serde_json::to_vec(&second)?.len() < 120,
+        "unchanged since delta should be tiny: {second}"
+    );
+
+    // 3. Old client without maxBytes/cursor receives unpaged reply without nextCursor.
+    let unpaged = crate::workflow::execute(&core, "", "pr_index", json!({}), false).await?;
+    assert!(unpaged.get("nextCursor").is_none());
+    assert_eq!(unpaged["prs"].as_array().unwrap().len(), 2);
+
+    // 4. Peer withheld-thread filtering routes through the central peer filter, omits
+    //    restricted threads, marks `filtered: true`, skips reply_delta reuse, and never leaks
+    //    a withheld PR URL in `token` or `nextCursor`.
+    {
+        let store = core.state.store.lock();
+        let mut h = store.thread(&hidden)?;
+        h.flags.insert("private".into());
+        store.save_thread(&h)?;
+    }
+    let oss_policy = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+    };
+    let filtered = crate::session::handle_in_with_policy(
+        &core,
+        crate::action::Actor::Peer("remote-peer".into()),
+        crate::session::Request::Workflow {
+            thread_id: String::new(),
+            operation: "pr_index".into(),
+            input: Some(json!({"maxBytes": 49152, "since": token})),
+        },
+        None,
+        oss_policy,
+    )
+    .await?;
+    assert!(
+        filtered.get("delta").is_none(),
+        "stolen local reply_delta token must never match peer paged ETag: {filtered}"
+    );
+    let peer_etag = filtered["token"]
+        .as_str()
+        .expect("paged peer pr_index returns stateless post-filter ETag");
+    assert!(
+        peer_etag.starts_with("pg-") && peer_etag != token,
+        "peer paged ETag must be distinct from global reply_delta token: {peer_etag}"
+    );
+    assert_eq!(filtered["filtered"], json!(true));
+    assert!(filtered["nextCursor"].is_null());
+    let filtered_prs = filtered["prs"].as_array().unwrap();
+    assert_eq!(filtered_prs.len(), 1);
+    assert_eq!(filtered_prs[0]["threadId"], visible);
+    assert!(
+        filtered["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["id"] != hidden)
+    );
+
+    // 5. Paged `since` delta falls back to the whole page when a full membership
+    //    churn makes the delta (changed rows + `order` array) larger than the whole page.
+    {
+        let mut store = core.state.store.lock();
+        store.conn.execute("DELETE FROM prs", [])?;
+        for n in 100..112 {
+            let url = format!("https://github.com/acme/repo/pull/{n}");
+            store.save_pr(
+                &visible,
+                json!({
+                    "id": url,
+                    "url": url,
+                    "number": n,
+                    "title": format!("Old {n}"),
+                    "state": "MERGED",
+                }),
+            )?;
+        }
+    }
+    let before =
+        crate::workflow::execute(&core, "", "pr_index", json!({"maxBytes": 4096}), false).await?;
+    let before_token = before["token"].as_str().expect("token").to_owned();
+    {
+        let mut store = core.state.store.lock();
+        store.conn.execute("DELETE FROM prs", [])?;
+        for n in 200..212 {
+            let url = format!("https://github.com/acme/repo/pull/{n}");
+            store.save_pr(
+                &visible,
+                json!({
+                    "id": url,
+                    "url": url,
+                    "number": n,
+                    "title": format!("New {n}"),
+                    "state": "MERGED",
+                }),
+            )?;
+        }
+    }
+    let churned = crate::workflow::execute(
+        &core,
+        "",
+        "pr_index",
+        json!({"maxBytes": 4096, "since": before_token}),
+        false,
+    )
+    .await?;
+    assert!(
+        churned.get("delta").is_none(),
+        "full-page membership churn should fall back to whole page instead of larger delta: {churned}"
+    );
+    assert!(churned["token"].is_string());
+    assert!(
+        serde_json::to_vec(&churned)?.len() <= 5 * 1024,
+        "fallback whole page stays bounded"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pr_index_for_peer_fails_closed_across_mid_read_privacy_transitions() -> Result<()> {
+    struct HookGuard(String);
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            crate::session::set_peer_workflow_post_hook(&self.0, None);
+        }
+    }
+
+    let data = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(data.path())?;
+    let (visible, priv_a, priv_b) = {
+        let mut store = core.state.store.lock();
+        let visible = create(&mut store, data.path())?;
+        let priv_a = create(&mut store, data.path())?;
+        let priv_b = create(&mut store, data.path())?;
+        for (tid, num) in [(&visible, 1), (&priv_a, 2), (&priv_b, 3)] {
+            let url = format!("https://github.com/acme/repo/pull/{num}");
+            store.save_pr(
+                tid,
+                json!({
+                    "id": url,
+                    "url": url,
+                    "number": num,
+                    "title": format!("PR {num}"),
+                    "state": "MERGED",
+                }),
+            )?;
+        }
+        (visible, priv_a, priv_b)
+    };
+
+    let _guard = HookGuard(core.state.host.clone());
+    let oss_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+    };
+    let req = || crate::session::Request::Workflow {
+        thread_id: String::new(),
+        operation: "pr_index".into(),
+        input: Some(json!({"maxBytes": 49152})),
+    };
+
+    // First mid-read privacy transition (`priv_a` flagged after snapshot): central epoch guard
+    // fails closed with a retryable error carrying zero thread/PR data.
+    for (label, target_tid) in [
+        ("first transition", &priv_a),
+        ("second transition", &priv_b),
+    ] {
+        let hook_core = core.clone();
+        let tid = target_tid.clone();
+        crate::session::set_peer_workflow_post_hook(
+            &core.state.host,
+            Some(Box::new(move || {
+                let store = hook_core.state.store.lock();
+                let mut thread = store.thread(&tid).expect("thread exists");
+                thread.flags.insert("private".into());
+                store.save_thread(&thread).expect("flag thread");
+            })),
+        );
+        let err = crate::session::handle_in_with_policy(
+            &core,
+            crate::action::Actor::Peer("remote-peer".into()),
+            req(),
+            None,
+            oss_peer.clone(),
+        )
+        .await
+        .expect_err("mid-read privacy transition must fail closed with retryable error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("privacy changed while reading pr_index; retry")
+                && !msg.contains(target_tid)
+                && !msg.contains("acme/repo"),
+            "{label} must fail closed generically: {msg}"
+        );
+    }
+
+    // Immediate retry after both transitions returns ONLY `visible`, marked `filtered: true`.
+    let reply = crate::session::handle_in_with_policy(
+        &core,
+        crate::action::Actor::Peer("remote-peer".into()),
+        req(),
+        None,
+        oss_peer,
+    )
+    .await?;
+    assert!(
+        reply.get("delta").is_none(),
+        "initial paged peer reply returns full page, not delta: {reply}"
+    );
+    assert!(
+        reply["token"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("pg-")),
+        "paged peer reply carries stateless post-filter ETag: {reply}"
+    );
+    assert_eq!(reply["filtered"], json!(true));
+    assert!(reply["nextCursor"].is_null());
+    let prs = reply["prs"].as_array().unwrap();
+    assert_eq!(prs.len(), 1, "only visible PR survives: {prs:?}");
+    assert_eq!(prs[0]["threadId"], visible);
+    let threads = reply["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0]["id"], visible);
+    Ok(())
+}
+
+/// Every peer `pr_index` path (unpaged full, unpaged `openOnly`, paged full, paged `openOnly`),
+/// for both old peers (`peer_supports_thread_flags: false`) and newer OSS peers
+/// (`peer_supports_thread_flags: true` without `"private"`), must never return a private
+/// thread, any PR owned by it, or any PR attached `via` it.
+#[tokio::test]
+async fn peer_pr_index_withholds_private_threads_and_via_prs_on_every_path() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(data.path())?;
+    let (visible, private_owner, private_child) = {
+        let mut store = core.state.store.lock();
+        let visible = create(&mut store, data.path())?;
+        let private_owner = create(&mut store, data.path())?;
+        let private_child = create(&mut store, data.path())?;
+        for private_id in [&private_owner, &private_child] {
+            let mut thread = store.thread(private_id)?;
+            thread.flags.insert("private".into());
+            store.save_thread(&thread)?;
+        }
+        // Public OPEN + MERGED PRs on `visible`.
+        store.save_pr(
+            &visible,
+            json!({
+                "id": "https://github.com/acme/repo/pull/101",
+                "url": "https://github.com/acme/repo/pull/101",
+                "number": 101,
+                "title": "Public open",
+                "state": "OPEN",
+            }),
+        )?;
+        store.save_pr(
+            &visible,
+            json!({
+                "id": "https://github.com/acme/repo/pull/102",
+                "url": "https://github.com/acme/repo/pull/102",
+                "number": 102,
+                "title": "Public merged",
+                "state": "MERGED",
+            }),
+        )?;
+        // Private OPEN + MERGED PRs owned directly by `private_owner`.
+        store.save_pr(
+            &private_owner,
+            json!({
+                "id": "https://github.com/acme/repo/pull/201",
+                "url": "https://github.com/acme/repo/pull/201",
+                "number": 201,
+                "title": "Private open",
+                "state": "OPEN",
+            }),
+        )?;
+        store.save_pr(
+            &private_owner,
+            json!({
+                "id": "https://github.com/acme/repo/pull/202",
+                "url": "https://github.com/acme/repo/pull/202",
+                "number": 202,
+                "title": "Private merged",
+                "state": "MERGED",
+            }),
+        )?;
+        // PR owned by `visible` but attached `via` `private_child` must also be withheld.
+        store.save_pr(
+            &visible,
+            json!({
+                "id": "https://github.com/acme/repo/pull/301",
+                "url": "https://github.com/acme/repo/pull/301",
+                "number": 301,
+                "title": "Attached via private child",
+                "state": "OPEN",
+                "via": private_child,
+            }),
+        )?;
+        (visible, private_owner, private_child)
+    };
+
+    let old_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: false,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+    };
+    let oss_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+    };
+    let private_urls = [
+        "https://github.com/acme/repo/pull/201",
+        "https://github.com/acme/repo/pull/202",
+        "https://github.com/acme/repo/pull/301",
+    ];
+    for (peer_label, policy) in [("old peer", &old_peer), ("oss peer", &oss_peer)] {
+        for (req_label, input, expected_urls) in [
+            (
+                "unpaged full",
+                json!({}),
+                vec![
+                    "https://github.com/acme/repo/pull/101",
+                    "https://github.com/acme/repo/pull/102",
+                ],
+            ),
+            (
+                "unpaged openOnly",
+                json!({"openOnly": true}),
+                vec!["https://github.com/acme/repo/pull/101"],
+            ),
+            (
+                "paged full",
+                json!({"maxBytes": 49152}),
+                vec![
+                    "https://github.com/acme/repo/pull/101",
+                    "https://github.com/acme/repo/pull/102",
+                ],
+            ),
+            (
+                "paged openOnly",
+                json!({"maxBytes": 49152, "openOnly": true}),
+                vec!["https://github.com/acme/repo/pull/101"],
+            ),
+        ] {
+            let reply = crate::session::handle_in_with_policy(
+                &core,
+                crate::action::Actor::Peer("remote-peer".into()),
+                crate::session::Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "pr_index".into(),
+                    input: Some(input),
+                },
+                None,
+                policy.clone(),
+            )
+            .await?;
+            let encoded = reply.to_string();
+            assert!(
+                !encoded.contains(&private_owner) && !encoded.contains(&private_child),
+                "{peer_label} / {req_label} leaked private thread id: {reply}"
+            );
+            for url in private_urls {
+                assert!(
+                    !encoded.contains(url),
+                    "{peer_label} / {req_label} leaked private PR {url}: {reply}"
+                );
+            }
+            let mut urls: Vec<&str> = reply["prs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|pr| pr["url"].as_str())
+                .collect();
+            urls.sort_unstable();
+            assert_eq!(urls, expected_urls, "{peer_label} / {req_label}");
+            let thread_ids: Vec<&str> = reply["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["id"].as_str())
+                .collect();
+            assert_eq!(
+                reply["filtered"],
+                json!(true),
+                "{peer_label} / {req_label} must mark filtered=true for Gap 2"
+            );
+            assert_eq!(
+                thread_ids,
+                vec![visible.as_str()],
+                "{peer_label} / {req_label}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_sweep_that_fails_on_one_thread_keeps_the_archives_it_already_wrote() -> Result<()> {
     let data = tempfile::tempdir()?;
     let workspace_dir = tempfile::tempdir()?;
@@ -4362,6 +5192,123 @@ fn read_thread_records_backfills_legacy_decision_answers_past_question_cap() -> 
             .find(|r| r["id"] == id)
             .unwrap_or_else(|| panic!("missing {id} in state.resolvedNeeds"));
         assert_eq!(state_entry, rec_entry);
+    }
+    Ok(())
+}
+
+/// Regression test for the second-batch privacy re-check in `pr_index_for_workflow`: when a
+/// page requires a second candidate batch and `withheld_pr_keys` grows between batch 1 and
+/// batch 2 (while `withheld` itself stays identical — an already-withheld thread attaches PR U
+/// and a public thread records a row for U past batch 1), `pr_index_for_workflow` must fail
+/// closed via BOTH the SQLite privacy watermark and the `k2.is_subset(&withheld_pr_keys)` check.
+#[tokio::test]
+async fn pr_index_second_batch_fails_closed_when_withheld_pr_keys_grow_between_batches()
+-> Result<()> {
+    struct HookGuard(String);
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            crate::records::set_pr_index_second_batch_hook(&self.0, None);
+        }
+    }
+
+    let oss_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+    };
+    let peer_actor = crate::action::Actor::Peer("remote-peer".into());
+
+    // Run both scenarios:
+    // 1) Normal PR attach by withheld thread (triggers SQLite privacy watermark + grows k2).
+    // 2) Watermark table cleared after attach so ONLY `k2.is_subset(&withheld_pr_keys)` can catch it.
+    for (label, clear_watermark) in [("watermark_and_keys", false), ("keys_subset_only", true)] {
+        let data = tempfile::tempdir()?;
+        let core = crate::projector_tests::core(data.path())?;
+        let (public_id, private_id) = {
+            let mut store = core.state.store.lock();
+            let public_id = create(&mut store, data.path())?;
+            let private_id = create(&mut store, data.path())?;
+            let mut p = store.thread(&private_id)?;
+            p.flags.insert("private".into());
+            store.save_thread(&p)?;
+            // Seed 84 oversized PR rows on `public_id` (candidate_cap at maxBytes=4096 is
+            // `4096 / 80 + 32 = 83`) so all 83 rows in batch 1 are skipped while row #84 sets
+            // `more_in_db = true`, forcing batch 2 cleanly.
+            let pad = "a".repeat(4200);
+            for i in 0..84u32 {
+                let id = format!("https://github.com/acme/oversized-{i:03}-{pad}/pull/{i}");
+                store.save_pr(
+                    &public_id,
+                    json!({
+                        "id": id,
+                        "url": id,
+                        "number": i,
+                        "title": "Oversized row",
+                        "state": "OPEN",
+                    }),
+                )?;
+            }
+            (public_id, private_id)
+        };
+
+        let _guard = HookGuard(core.state.host.clone());
+        let hook_core = core.clone();
+        let hook_public = public_id.clone();
+        let hook_private = private_id.clone();
+        crate::records::set_pr_index_second_batch_hook(
+            &core.state.host,
+            Some(Box::new(move || {
+                let mut store = hook_core.state.store.lock();
+                let secret_url = "https://github.com/zzz-secret-batch2/repo/pull/777";
+                // Existing withheld thread attaches `secret_url` (`withheld` set unchanged;
+                // `withheld_pr_keys` grows!).
+                store
+                    .save_pr(
+                        &hook_private,
+                        json!({
+                            "id": "https://github.com/zzz-secret-batch2/repo/pull/777#priv",
+                            "url": secret_url,
+                            "number": 777,
+                            "title": "SECRET_BATCH2_PRIVATE_PR",
+                            "state": "OPEN",
+                        }),
+                    )
+                    .unwrap();
+                // Public thread also holds a row pointing to `secret_url` past batch 1's id.
+                store
+                    .save_pr(
+                        &hook_public,
+                        json!({
+                            "id": "https://github.com/zzz-secret-batch2/repo/pull/777",
+                            "url": secret_url,
+                            "number": 777,
+                            "title": "PUBLIC_ROW_FOR_SECRET_BATCH2_PR",
+                            "state": "OPEN",
+                        }),
+                    )
+                    .unwrap();
+                if clear_watermark {
+                    store
+                        .conn
+                        .execute("DELETE FROM flagged_deletions", [])
+                        .unwrap();
+                }
+            })),
+        );
+
+        let err = crate::records::pr_index_for_workflow(
+            &core,
+            &json!({"maxBytes": 4096}),
+            Some((&peer_actor, &oss_peer)),
+        )
+        .await
+        .expect_err("second batch must fail closed when withheld_pr_keys grows between batches");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("privacy changed while reading pr_index; retry")
+                && !msg.contains("zzz-secret-batch2"),
+            "{label}: expected generic retryable privacy error, got: {msg}"
+        );
     }
     Ok(())
 }

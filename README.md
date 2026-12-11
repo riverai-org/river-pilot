@@ -130,7 +130,7 @@ GitHub CLI required); see [Updates](docs/updates.md).
 On a Linux x86_64 or aarch64 server or cloud VM without a desktop session,
 the same `install.sh` command installs `river-pilot-daemon` as a systemd user
 service. From your computer, add any Linux x86_64 or aarch64 machine you
-reach over SSH in **Settings → Connections → Hosts**: River Pilot checks it and
+reach over SSH in **Settings → Hosts**: River Pilot checks it and
 offers to install or update its daemon there. `river-pilot daemon install <host>`
 does the same from a terminal. See [Hosts](docs/hosts.md).
 

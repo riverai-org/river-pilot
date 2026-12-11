@@ -4,6 +4,8 @@ import SwiftUI
 struct ThreadView: View {
     let model: AppModel
     let key: ThreadKey
+    /// Single entry point for pairing an unpaired owning host; defaults to `model.pairHost`.
+    var onPairHost: ((String, String?) -> Void)?
     @State private var draft = ComposerDraft()
     @State private var stopAction = ActionSubmission()
     @State private var atBottom = true
@@ -20,6 +22,73 @@ struct ThreadView: View {
     private var store: ThreadStore { model.store }
     private var host: HostState? { store.host(key.host) }
     private var thread: RiverPilotThread? { host?.thread(key.thread) }
+    private var isUnpairedHost: Bool {
+        ThreadHostAvailability.isUnpairedHost(
+            hostId: key.host,
+            hosts: store.hosts,
+            pairedHostIds: Set(model.pairings.map(\.hostId)),
+            connection: store.connection)
+    }
+    private var ownerHostName: String? {
+        ThreadHostAvailability.ownerHostName(
+            hostId: key.host,
+            threadId: key.thread,
+            hosts: store.hosts,
+            pairedName: model.pairing(for: key.host)?.hostName)
+    }
+    private var fallbackTitle: String? {
+        ThreadHostAvailability.threadTitle(threadId: key.thread, hosts: store.hosts)
+    }
+    enum UnavailableState: Equatable {
+        case unavailable
+        case hostNotPaired(hostId: String, hostName: String?)
+        case waitingForHost
+        case loading
+        case gone
+
+        var title: String {
+            switch self {
+            case .unavailable: "Thread unavailable"
+            case .hostNotPaired: "Computer not paired"
+            case .waitingForHost: "Waiting for this thread's host…"
+            case .loading: "Loading…"
+            case .gone: "This thread no longer exists."
+            }
+        }
+
+        var description: String? {
+            switch self {
+            case .hostNotPaired(_, let hostName):
+                "This thread is on \(hostName ?? "another computer"), which isn’t paired with this phone."
+            case .unavailable, .waitingForHost, .loading, .gone:
+                nil
+            }
+        }
+
+        var actionTitle: String? {
+            switch self {
+            case .hostNotPaired: "Add this computer"
+            case .unavailable, .waitingForHost, .loading, .gone: nil
+            }
+        }
+    }
+
+    var unavailableState: UnavailableState {
+        if host?.error != nil { return .unavailable }
+        if isUnpairedHost { return .hostNotPaired(hostId: key.host, hostName: ownerHostName) }
+        if host == nil { return .waitingForHost }
+        if host?.snapshot == nil { return .loading }
+        return .gone
+    }
+
+    func triggerPairHost(hostId: String, hostName: String?) {
+        if let onPairHost {
+            onPairHost(hostId, hostName)
+        } else {
+            model.pairHost(hostId: hostId, hostName: hostName)
+        }
+    }
+
     /// The thread's open pull request: the one checked last, when it has several.
     private var pullRequest: DashboardPR? {
         model.dashboard.pullRequests(store: store).filter { $0.threadKey == key }
@@ -30,18 +99,35 @@ struct ThreadView: View {
         VStack(spacing: 0) {
             if let host, let snapshot = host.snapshot, let thread {
                 conversation(host: host, snapshot: snapshot, thread: thread)
-            } else if host?.error != nil {
-                ContentUnavailableView("Thread unavailable", systemImage: "arrow.clockwise")
             } else {
-                ContentUnavailableView(
-                    host == nil ? "Waiting for this thread's host…" : host?.snapshot == nil ? "Loading…" : "This thread no longer exists.",
-                    systemImage: "clock")
+                let state = unavailableState
+                switch state {
+                case .unavailable:
+                    ContentUnavailableView(state.title, systemImage: "arrow.clockwise")
+                case .hostNotPaired(let hostId, let hostName):
+                    ContentUnavailableView {
+                        Label(state.title, systemImage: "desktopcomputer")
+                    } description: {
+                        if let description = state.description {
+                            Text(description)
+                        }
+                    } actions: {
+                        if let actionTitle = state.actionTitle {
+                            Button(actionTitle) { triggerPairHost(hostId: hostId, hostName: hostName) }
+                                .buttonStyle(InkButtonStyle())
+                                .accessibilityIdentifier("add-thread-computer")
+                        }
+                    }
+                    .accessibilityIdentifier("thread-host-not-paired")
+                case .waitingForHost, .loading, .gone:
+                    ContentUnavailableView(state.title, systemImage: "clock")
+                }
             }
         }
         .background(Theme.Palette.page)
         .toolbarBackground(Theme.Palette.page, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
-        .navigationTitle(thread?.title ?? "Thread")
+        .navigationTitle(thread?.title ?? fallbackTitle ?? "Thread")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {

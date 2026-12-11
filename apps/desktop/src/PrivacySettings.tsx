@@ -111,9 +111,9 @@ export function PrivacySettings({
           <dd>
             When memory learns from conversations, it sends them to the memory thread’s model.
           </dd>
-          <dt>{link('Hosts', { page: 'connections', group: 'Hosts' })}</dt>
+          <dt>{link('Hosts', { page: 'hosts' })}</dt>
           <dd>Threads on your other hosts are copied between them, over SSH.</dd>
-          <dt>{link('Phones', { page: 'connections', group: 'Phones' })}</dt>
+          <dt>{link('Phones', { page: 'phones' })}</dt>
           <dd>{phonesFlow(phones, phonesMoving)}</dd>
           <dt>{link('Archive', { page: 'privacy', group: 'Data on this machine' })}</dt>
           <dd>
@@ -147,8 +147,8 @@ export function PrivacySettings({
             gave, whether it is an iPhone or Android, the model, system and app version it reports,
             how and from what address it last connected, the public address it reports for itself,
             and when it paired and was last active. This list stays on this computer: it is never
-            sent to linked hosts or anywhere else. Revoking a phone in Settings → Connections →
-            Phones deletes its entry.
+            sent to linked hosts or anywhere else. Revoking a phone in Settings → Phones deletes its
+            entry.
           </p>
           <p className="muted">The Analytics page keeps 32 days of model calls in memory.</p>
         </SettingsMore>

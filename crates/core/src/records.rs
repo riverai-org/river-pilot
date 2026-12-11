@@ -25,6 +25,424 @@ use crate::{
     store::{DELETED_IDS, Store, rows},
 };
 
+/// Default byte budget for one paged `pr_index` reply, well below the 64 KiB wire limit.
+pub(crate) const PR_INDEX_PAGE_DEFAULT_BYTES: usize = 48 * 1024;
+/// Hard ceiling on a single paged `pr_index` reply so envelope + cursor stay under 64 KiB.
+pub(crate) const PR_INDEX_PAGE_MAX_BYTES: usize = 52 * 1024;
+/// Floor on `maxBytes` so a single PR row plus thread title can fit without stalling.
+pub(crate) const PR_INDEX_PAGE_MIN_BYTES: usize = 4 * 1024;
+/// Maximum byte length of a thread or PR string field kept inside a byte-bounded `pr_index` page.
+const PR_INDEX_TITLE_MAX_BYTES: usize = 256;
+
+fn clip_utf8(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    value[..end].to_owned()
+}
+
+#[cfg(test)]
+type PrIndexSecondBatchHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static PR_INDEX_SECOND_BATCH_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, PrIndexSecondBatchHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Test-only hook invoked inside `pr_index_for_workflow` between batch 1 and batch 2 (after
+/// batch 1's reader lock drops and before batch 2 opens its snapshot).
+#[cfg(test)]
+pub(crate) fn set_pr_index_second_batch_hook(host: &str, hook: Option<PrIndexSecondBatchHook>) {
+    let mut map = PR_INDEX_SECOND_BATCH_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match hook {
+        Some(f) => {
+            map.insert(host.to_owned(), f);
+        }
+        None => {
+            map.remove(host);
+        }
+    }
+}
+
+#[cfg(test)]
+fn run_pr_index_second_batch_hook(host: &str) {
+    let hook = PR_INDEX_SECOND_BATCH_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(host);
+    if let Some(f) = hook {
+        f();
+    }
+}
+
+pub(crate) async fn pr_index_for_workflow(
+    core: &crate::app::Core,
+    input: &Value,
+    peer_policy: Option<(&crate::action::Actor, &crate::session::CallPolicy)>,
+) -> Result<(Value, Option<HashSet<String>>)> {
+    let open_only = input["openOnly"] == true;
+    let has_max_bytes = input.get("maxBytes").is_some_and(|value| !value.is_null());
+    let has_cursor = input.get("cursor").is_some_and(|value| !value.is_null());
+    let paged = has_max_bytes || has_cursor;
+    let max_bytes = match input.get("maxBytes") {
+        None | Some(Value::Null) => PR_INDEX_PAGE_DEFAULT_BYTES,
+        Some(value) => {
+            let bytes = value
+                .as_u64()
+                .context("pr_index maxBytes must be a non-negative integer")?;
+            usize::try_from(bytes).unwrap_or(usize::MAX)
+        }
+    };
+    let cursor = match input.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(raw.clone()),
+        Some(_) => bail!("pr_index cursor must be a string"),
+    };
+    let is_peer = peer_policy.is_some();
+    let since = if is_peer {
+        None
+    } else {
+        input["since"].as_str().map(str::to_owned)
+    };
+    let peer_ctx = peer_policy.map(|(a, p)| (a.clone(), p.clone()));
+    let core = core.clone();
+    tokio::task::spawn_blocking(move || {
+        let reader = core.state.reader.lock();
+        let _snapshot = reader
+            .conn
+            .is_autocommit()
+            .then(|| reader.conn.unchecked_transaction())
+            .transpose()?;
+        let (withheld, withheld_pr_keys, deletion_seq_before, peer_lacks_local_flags) =
+            match peer_ctx.as_ref() {
+                Some((pa, pp)) => {
+                    let deletion_seq = reader.max_flagged_deletion_seq()?;
+                    let (w, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
+                    let pr_keys = reader.withheld_pr_url_keys(&w)?;
+                    let local_flags: std::collections::BTreeSet<String> =
+                        crate::modules::supported_thread_flags()
+                            .into_iter()
+                            .collect();
+                    let lacks_flags = !pp.peer_supports_thread_flags
+                        || !local_flags.is_subset(&pp.peer_supported_flags);
+                    (w, pr_keys, deletion_seq, lacks_flags)
+                }
+                None => (HashSet::new(), HashSet::new(), 0, false),
+            };
+        let mut index = if paged {
+            let mut builder = PrIndexPageBuilder::new(max_bytes);
+            let mut batch = reader.fetch_pr_index_page_candidates(
+                open_only,
+                cursor.as_deref(),
+                builder.budget,
+                &withheld,
+                &withheld_pr_keys,
+            )?;
+            drop(_snapshot);
+            drop(reader);
+            loop {
+                let last_scanned = batch.last_scanned_id.clone();
+                let more_in_db = batch.more_in_db;
+                // All JSON parsing, `pr::lean`, trimming, and byte sizing run outside `reader.lock()`.
+                let page_full = builder.push_batch(batch)?;
+                if page_full || !more_in_db {
+                    break builder.finish(page_full || more_in_db);
+                }
+                #[cfg(test)]
+                run_pr_index_second_batch_hook(&core.state.host);
+                let reader = core.state.reader.lock();
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                if let Some((pa, pp)) = peer_ctx.as_ref() {
+                    if crate::store::privacy_epoch_moved_since(
+                        &core.state.host,
+                        deletion_seq_before,
+                        &reader,
+                        |flags| pp.require_thread_flags(pa, flags).is_err(),
+                    )? {
+                        bail!("Peer thread privacy changed while reading pr_index; retry");
+                    }
+                    let (w2, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
+                    if !w2.is_subset(&withheld) {
+                        bail!("Peer thread privacy changed while reading pr_index; retry");
+                    }
+                    let k2 = reader.withheld_pr_url_keys(&withheld)?;
+                    if !k2.is_subset(&withheld_pr_keys) {
+                        bail!("Peer thread privacy changed while reading pr_index; retry");
+                    }
+                }
+                batch = reader.fetch_pr_index_page_candidates(
+                    open_only,
+                    last_scanned.as_deref(),
+                    builder.budget,
+                    &withheld,
+                    &withheld_pr_keys,
+                )?;
+            }
+        } else {
+            let idx = if open_only {
+                reader.open_pr_index()?
+            } else {
+                reader.pr_index()?
+            };
+            drop(_snapshot);
+            drop(reader);
+            idx
+        };
+        if (!withheld.is_empty() || !withheld_pr_keys.is_empty()) && !paged {
+            filter_pr_index_withheld(&mut index, &withheld, &withheld_pr_keys);
+        }
+        // Gap 2: mark the index `filtered: true` whenever the peer cannot enforce every thread
+        // flag this daemon supports (independent of whether any private thread currently exists,
+        // avoiding an existence oracle), whenever any thread is withheld, or whenever a page
+        // skipped an oversized row. Clients never treat a filtered index as complete for bare `#N`.
+        if (peer_lacks_local_flags || !withheld.is_empty())
+            && let Some(obj) = index.as_object_mut()
+        {
+            obj.insert("filtered".into(), Value::Bool(true));
+        }
+        if is_peer {
+            return Ok((index, Some(withheld)));
+        }
+        let whole_len = if paged && since.is_some() {
+            serde_json::to_vec(&index)?.len()
+        } else {
+            0
+        };
+        let reply = crate::reply_delta::reply(
+            index.clone(),
+            since.as_deref(),
+            crate::workflow::INDEX_ROWS,
+            &[],
+        );
+        if paged && reply["delta"] == true && serde_json::to_vec(&reply)?.len() > whole_len + 32 {
+            let mut whole = index;
+            if let (Some(obj), Some(token)) = (whole.as_object_mut(), reply.get("token")) {
+                obj.insert("token".into(), token.clone());
+            }
+            return Ok((whole, None));
+        }
+        Ok((reply, None))
+    })
+    .await
+    .context("Joining pr_index read")?
+}
+
+fn filter_pr_index_withheld(
+    index: &mut Value,
+    withheld: &HashSet<String>,
+    withheld_pr_keys: &HashSet<String>,
+) {
+    if let Some(prs) = index.get_mut("prs").and_then(Value::as_array_mut) {
+        prs.retain(|entry| {
+            entry["threadId"]
+                .as_str()
+                .is_none_or(|id| !withheld.contains(id))
+                && entry["via"]
+                    .as_str()
+                    .is_none_or(|id| !withheld.contains(id))
+                && (withheld_pr_keys.is_empty()
+                    || (entry["url"].as_str().is_none_or(|u| {
+                        !crate::pr_mentions::pr_url_is_withheld_in_keys(u, withheld_pr_keys)
+                    }) && entry["id"].as_str().is_none_or(|u| {
+                        !crate::pr_mentions::pr_url_is_withheld_in_keys(u, withheld_pr_keys)
+                    })))
+        });
+    }
+    if let Some(threads) = index.get_mut("threads").and_then(Value::as_array_mut) {
+        threads.retain(|entry| entry["id"].as_str().is_none_or(|id| !withheld.contains(id)));
+    }
+}
+
+struct PrIndexCandidate {
+    id: String,
+    thread_id: String,
+    owner_title: String,
+    via_id: Option<String>,
+    via_title: Option<String>,
+    body_json: String,
+}
+
+struct PrIndexCandidateBatch {
+    rows: Vec<PrIndexCandidate>,
+    last_scanned_id: Option<String>,
+    more_in_db: bool,
+}
+
+/// Assembles one byte-bounded `pr_index` page from pre-filtered SQLite candidate rows without
+/// holding `reader.lock()` during `serde_json::from_str`, `pr::lean`, trimming, or serialization.
+struct PrIndexPageBuilder {
+    budget: usize,
+    used_bytes: usize,
+    prs: Vec<Value>,
+    threads: Vec<(String, Value)>,
+    included_threads: HashSet<String>,
+    last_id: Option<String>,
+    skipped_oversized: bool,
+}
+
+impl PrIndexPageBuilder {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            budget: max_bytes.clamp(PR_INDEX_PAGE_MIN_BYTES, PR_INDEX_PAGE_MAX_BYTES),
+            // Reserve envelope overhead for `{"prs":[],"threads":[],"nextCursor":...,"filtered":true,"token":...}`.
+            used_bytes: 512,
+            prs: Vec::new(),
+            threads: Vec::new(),
+            included_threads: HashSet::new(),
+            last_id: None,
+            skipped_oversized: false,
+        }
+    }
+
+    /// Consumes a batch of visible candidates. Returns `Ok(true)` once the page reached `budget`
+    /// with at least one unconsumed visible candidate remaining (`has_more = true`).
+    fn push_batch(&mut self, batch: PrIndexCandidateBatch) -> Result<bool> {
+        for cand in batch.rows {
+            let mut pr = crate::pr::lean(serde_json::from_str(&cand.body_json)?);
+            let mut new_threads: Vec<(String, Value)> = Vec::new();
+            let mut thread_bytes: usize = 0;
+            if !self.included_threads.contains(&cand.thread_id) {
+                let entry = json!({"id": cand.thread_id, "title": cand.owner_title});
+                thread_bytes += serde_json::to_vec(&entry)?.len() + 1;
+                new_threads.push((cand.thread_id.clone(), entry));
+            }
+            if let (Some(via), Some(via_title)) =
+                (cand.via_id.as_deref(), cand.via_title.as_deref())
+                && via != cand.thread_id
+                && !self.included_threads.contains(via)
+            {
+                let entry = json!({"id": via, "title": via_title});
+                thread_bytes += serde_json::to_vec(&entry)?.len() + 1;
+                new_threads.push((via.to_owned(), entry));
+            }
+            let mut pr_bytes = serde_json::to_vec(&pr)?.len() + 1;
+            let cursor_bytes = serde_json::to_vec(&cand.id)?.len() + 32;
+            if !self.prs.is_empty()
+                && self.used_bytes + pr_bytes + thread_bytes + cursor_bytes > self.budget
+            {
+                return Ok(true);
+            }
+            if self.prs.is_empty()
+                && self.used_bytes + pr_bytes + thread_bytes + cursor_bytes > self.budget
+            {
+                let row_budget = self
+                    .budget
+                    .saturating_sub(self.used_bytes + thread_bytes + cursor_bytes);
+                trim_pr_row_to_budget(&mut pr, row_budget)?;
+                pr_bytes = serde_json::to_vec(&pr)?.len() + 1;
+                if self.used_bytes + pr_bytes + thread_bytes + cursor_bytes > self.budget {
+                    tracing::warn!(
+                        thread = %cand.thread_id,
+                        id_bytes = cand.id.len(),
+                        row_bytes = pr_bytes,
+                        budget = self.budget,
+                        "skipping oversized pr_index row whose immutable identity exceeds the page budget"
+                    );
+                    self.skipped_oversized = true;
+                    continue;
+                }
+            }
+            self.used_bytes += pr_bytes + thread_bytes;
+            for (tid, entry) in new_threads {
+                self.included_threads.insert(tid.clone());
+                self.threads.push((tid, entry));
+            }
+            self.last_id = Some(cand.id);
+            self.prs.push(pr);
+        }
+        Ok(false)
+    }
+
+    fn finish(mut self, has_more: bool) -> Value {
+        self.threads.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let thread_values: Vec<Value> = self.threads.into_iter().map(|(_, entry)| entry).collect();
+        let next_cursor = has_more.then_some(self.last_id).flatten();
+        let mut page = json!({
+            "prs": self.prs,
+            "threads": thread_values,
+            "nextCursor": next_cursor,
+        });
+        if self.skipped_oversized
+            && let Some(obj) = page.as_object_mut()
+        {
+            obj.insert("filtered".into(), Value::Bool(true));
+        }
+        page
+    }
+}
+
+fn trim_pr_row_to_budget(pr: &mut Value, budget: usize) -> Result<()> {
+    if serde_json::to_vec(pr)?.len() < budget {
+        return Ok(());
+    }
+    if let Some(checks) = pr.get_mut("checkDetails").and_then(Value::as_array_mut) {
+        checks.retain(|check| check["required"] == true);
+    }
+    while serde_json::to_vec(pr)?.len() >= budget {
+        let Some(checks) = pr.get_mut("checkDetails").and_then(Value::as_array_mut) else {
+            break;
+        };
+        if checks.pop().is_none() {
+            break;
+        }
+    }
+    if serde_json::to_vec(pr)?.len() < budget {
+        return Ok(());
+    }
+    for field in ["title", "error", "headRefName", "baseRefName"] {
+        if let Some(text) = pr
+            .get(field)
+            .and_then(Value::as_str)
+            .map(|value| clip_utf8(value, PR_INDEX_TITLE_MAX_BYTES))
+            && let Some(object) = pr.as_object_mut()
+        {
+            object.insert(field.into(), Value::String(text));
+        }
+    }
+    if serde_json::to_vec(pr)?.len() < budget {
+        return Ok(());
+    }
+    if let Some(object) = pr.as_object_mut() {
+        object.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "id" | "url"
+                    | "number"
+                    | "title"
+                    | "state"
+                    | "threadId"
+                    | "via"
+                    | "checks"
+                    | "lastCheckedAt"
+                    | "mergedAt"
+                    | "closedAt"
+                    | "isDraft"
+                    | "readyToMerge"
+            )
+        });
+    }
+    if serde_json::to_vec(pr)?.len() >= budget
+        && let Some(text) = pr
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|value| clip_utf8(value, 128))
+        && let Some(object) = pr.as_object_mut()
+    {
+        object.insert("title".into(), Value::String(text));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct ReadThread {
     /// Any thread ID. Omit for this thread; no shared warp is required.
@@ -1791,10 +2209,66 @@ impl Store {
         Ok(())
     }
 
+    fn live_thread_titles(&self) -> Result<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, COALESCE(json_extract(body,'$.title'),'') \
+             FROM threads \
+             WHERE json_extract(body,'$.deleted') IS NOT 1 \
+             ORDER BY json_extract(body,'$.position'), id",
+        )?;
+        stmt.query_map([], |row| {
+            Ok(json!({
+                "id": row.get::<_, String>(0)?,
+                "title": row.get::<_, String>(1)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+    }
+
+    fn thread_titles_by_ids(&self, ids: &HashSet<String>) -> Result<Vec<Value>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut sorted: Vec<&str> = ids.iter().map(String::as_str).collect();
+        sorted.sort_unstable();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, COALESCE(json_extract(body,'$.title'),'') \
+             FROM threads \
+             WHERE id=?1 AND json_extract(body,'$.deleted') IS NOT 1",
+        )?;
+        let mut threads = Vec::with_capacity(sorted.len());
+        for id in sorted {
+            if let Some((tid, title)) = stmt
+                .query_row([id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .optional()?
+            {
+                threads.push(json!({"id": tid, "title": title}));
+            }
+        }
+        Ok(threads)
+    }
+
     pub fn pr_index(&self) -> Result<Value> {
+        let prs: Vec<Value> = rows(
+            &self.conn,
+            &format!(
+                "SELECT CASE WHEN json_valid(body) AND json_extract(body,'$.state')!='OPEN' \
+                              AND json_type(body,'$.checkDetails')='array' \
+                             THEN json_set(body,'$.checkDetails',json('[]')) ELSE body END \
+                 FROM prs WHERE thread_id NOT IN {DELETED_IDS} \
+                 ORDER BY COALESCE(json_extract(body,'$.lastCheckedAt'),'') DESC, id ASC"
+            ),
+            [],
+        )?
+        .into_iter()
+        .map(crate::pr::lean)
+        .collect();
         Ok(json!({
-            "prs": rows(&self.conn, &format!("SELECT body FROM prs WHERE thread_id NOT IN {DELETED_IDS} ORDER BY json_extract(body,'$.lastCheckedAt') DESC, id"), [])?,
-            "threads": self.live_threads()?.iter().map(|thread| json!({"id":thread.id,"title":thread.title})).collect::<Vec<_>>(),
+            "prs": prs,
+            "threads": self.live_thread_titles()?,
         }))
     }
 
@@ -1803,24 +2277,197 @@ impl Store {
     pub fn open_pr_index(&self) -> Result<Value> {
         let prs: Vec<Value> = rows(
             &self.conn,
-            &format!("SELECT body FROM prs WHERE json_extract(body,'$.state')='OPEN' AND thread_id NOT IN {DELETED_IDS} ORDER BY json_extract(body,'$.lastCheckedAt') DESC, id"),
+            &format!(
+                "SELECT body FROM prs \
+                 WHERE json_extract(body,'$.state')='OPEN' AND thread_id NOT IN {DELETED_IDS} \
+                 ORDER BY COALESCE(json_extract(body,'$.lastCheckedAt'),'') DESC, id ASC"
+            ),
             [],
         )?
         .into_iter()
         .map(crate::pr::lean)
         .collect();
-        let named: std::collections::HashSet<&str> = prs
+        let named: HashSet<String> = prs
             .iter()
             .flat_map(|pr| [pr["threadId"].as_str(), pr["via"].as_str()])
             .flatten()
+            .map(str::to_owned)
             .collect();
-        let threads: Vec<Value> = self
-            .threads()?
-            .iter()
-            .filter(|thread| named.contains(thread.id.as_str()))
-            .map(|thread| json!({"id":thread.id,"title":thread.title}))
-            .collect();
-        Ok(json!({"prs": prs, "threads": threads}))
+        Ok(json!({"prs": prs, "threads": self.thread_titles_by_ids(&named)?}))
+    }
+
+    /// One byte-bounded page of `pr_index`, ordered by immutable primary key `id ASC`
+    /// strictly after `cursor`, with lean PR rows and only the clipped thread titles
+    /// named by the rows on this page. Ordering by immutable `id` ensures concurrent
+    /// refreshes (`lastCheckedAt` updates) never skip rows across pages and keeps
+    /// unchanged pages stable for `since` deltas; callers sort combined rows by
+    /// `(lastCheckedAt DESC, id ASC)`.
+    pub fn pr_index_page(
+        &self,
+        open_only: bool,
+        cursor: Option<&str>,
+        max_bytes: usize,
+        withheld: &HashSet<String>,
+    ) -> Result<Value> {
+        let withheld_pr_keys = self.withheld_pr_url_keys(withheld)?;
+        let mut builder = PrIndexPageBuilder::new(max_bytes);
+        let mut scan_cursor = cursor.map(str::to_owned);
+        loop {
+            let batch = self.fetch_pr_index_page_candidates(
+                open_only,
+                scan_cursor.as_deref(),
+                builder.budget,
+                withheld,
+                &withheld_pr_keys,
+            )?;
+            let last_scanned = batch.last_scanned_id.clone();
+            let more_in_db = batch.more_in_db;
+            let page_full = builder.push_batch(batch)?;
+            if page_full || !more_in_db {
+                return Ok(builder.finish(page_full || more_in_db));
+            }
+            scan_cursor = last_scanned;
+        }
+    }
+
+    /// Reads one bounded batch of pre-filtered candidate PR rows directly from SQLite without
+    /// invoking `serde_json` under `reader.lock()`. Filters withheld `thread_id`, `via`, and
+    /// `withheld_pr_keys` using string lookups before counting toward the candidate cap so
+    /// withheld rows never affect page boundaries or `more_in_db`.
+    fn fetch_pr_index_page_candidates(
+        &self,
+        open_only: bool,
+        cursor: Option<&str>,
+        budget: usize,
+        withheld: &HashSet<String>,
+        withheld_pr_keys: &HashSet<String>,
+    ) -> Result<PrIndexCandidateBatch> {
+        // Every lean PR JSON row is well over 80 bytes; fetching `budget / 80 + 32` visible
+        // candidates (up to 512) fills the page in one short SQL read unless oversized rows skip.
+        let candidate_cap = (budget / 80 + 32).min(512);
+        let mut rows_out: Vec<PrIndexCandidate> = Vec::with_capacity(candidate_cap.min(128));
+        let mut thread_cache: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        let mut thread_stmt = self.conn.prepare(
+            "SELECT COALESCE(json_extract(body,'$.deleted'),0), COALESCE(json_extract(body,'$.title'),'') \
+             FROM threads WHERE id=?1",
+        )?;
+        let mut lookup_title = |tid: &str| -> Result<Option<String>> {
+            if withheld.contains(tid) {
+                return Ok(None);
+            }
+            if let Some(cached) = thread_cache.get(tid) {
+                return Ok(cached.clone());
+            }
+            let found = thread_stmt
+                .query_row([tid], |row| {
+                    let deleted: i64 = row.get(0)?;
+                    let title: String = row.get(1)?;
+                    Ok((deleted, title))
+                })
+                .optional()?
+                .and_then(|(deleted, title)| {
+                    (deleted != 1).then(|| clip_utf8(&title, PR_INDEX_TITLE_MAX_BYTES))
+                });
+            thread_cache.insert(tid.to_owned(), found.clone());
+            Ok(found)
+        };
+
+        let sql = match (open_only, cursor.is_some()) {
+            (true, false) => {
+                "SELECT id, thread_id, \
+                        COALESCE(json_extract(body,'$.via'),''), \
+                        COALESCE(json_extract(body,'$.url'),''), \
+                        body \
+                 FROM prs \
+                 WHERE json_extract(body,'$.state')='OPEN' \
+                 ORDER BY id ASC"
+            }
+            (true, true) => {
+                "SELECT id, thread_id, \
+                        COALESCE(json_extract(body,'$.via'),''), \
+                        COALESCE(json_extract(body,'$.url'),''), \
+                        body \
+                 FROM prs \
+                 WHERE json_extract(body,'$.state')='OPEN' AND id > ?1 \
+                 ORDER BY id ASC"
+            }
+            (false, false) => {
+                "SELECT id, thread_id, \
+                        COALESCE(json_extract(body,'$.via'),''), \
+                        COALESCE(json_extract(body,'$.url'),''), \
+                        CASE WHEN json_valid(body) AND json_extract(body,'$.state')!='OPEN' \
+                                  AND json_type(body,'$.checkDetails')='array' \
+                             THEN json_set(body,'$.checkDetails',json('[]')) ELSE body END \
+                 FROM prs \
+                 ORDER BY id ASC"
+            }
+            (false, true) => {
+                "SELECT id, thread_id, \
+                        COALESCE(json_extract(body,'$.via'),''), \
+                        COALESCE(json_extract(body,'$.url'),''), \
+                        CASE WHEN json_valid(body) AND json_extract(body,'$.state')!='OPEN' \
+                                  AND json_type(body,'$.checkDetails')='array' \
+                             THEN json_set(body,'$.checkDetails',json('[]')) ELSE body END \
+                 FROM prs \
+                 WHERE id > ?1 \
+                 ORDER BY id ASC"
+            }
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mut rows_iter = match cursor {
+            Some(cursor_id) => stmt.query(params![cursor_id])?,
+            None => stmt.query([])?,
+        };
+        let mut last_scanned_id: Option<String> = None;
+        let mut more_in_db = false;
+        while let Some(row) = rows_iter.next()? {
+            let id: String = row.get(0)?;
+            let thread_id: String = row.get(1)?;
+            let Some(owner_title) = lookup_title(&thread_id)? else {
+                continue;
+            };
+            if !withheld_pr_keys.is_empty()
+                && crate::pr_mentions::pr_url_is_withheld_in_keys(&id, withheld_pr_keys)
+            {
+                continue;
+            }
+            let via_raw: String = row.get(2)?;
+            let via_id = (!via_raw.is_empty()).then_some(via_raw);
+            if via_id.as_deref().is_some_and(|via| withheld.contains(via)) {
+                continue;
+            }
+            let url_raw: String = row.get(3)?;
+            if !withheld_pr_keys.is_empty()
+                && !url_raw.is_empty()
+                && crate::pr_mentions::pr_url_is_withheld_in_keys(&url_raw, withheld_pr_keys)
+            {
+                continue;
+            }
+            if rows_out.len() >= candidate_cap {
+                more_in_db = true;
+                break;
+            }
+            let via_title = match via_id.as_deref() {
+                Some(via) if via != thread_id => lookup_title(via)?,
+                _ => None,
+            };
+            let body_json: String = row.get(4)?;
+            last_scanned_id = Some(id.clone());
+            rows_out.push(PrIndexCandidate {
+                id,
+                thread_id,
+                owner_title,
+                via_id,
+                via_title,
+                body_json,
+            });
+        }
+        Ok(PrIndexCandidateBatch {
+            rows: rows_out,
+            last_scanned_id,
+            more_in_db,
+        })
     }
 
     pub fn plans(&self) -> Result<Value> {

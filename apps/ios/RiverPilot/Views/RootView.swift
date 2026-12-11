@@ -60,6 +60,16 @@ struct RootView: View {
         .animation(.snappy(duration: 0.25), value: model.path(model.selectedTab).isEmpty)
         .sheet(isPresented: $model.composing) { NewMessageView(model: model) }
         .sheet(isPresented: $model.showingSettings) { SettingsView(model: model) }
+        .sheet(isPresented: $model.showingAddComputer, onDismiss: { model.closeAddComputer() }) {
+            NavigationStack {
+                PairingView(model: model, adding: true, targetHostName: model.pairingTarget?.hostName)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Cancel") { model.closeAddComputer() }
+                        }
+                    }
+            }
+        }
         .sheet(isPresented: $model.showingOffline) {
             OfflineSheet(model: model).presentationDetents([.medium])
         }
@@ -251,11 +261,13 @@ struct HostButton: View {
 
     private var host: HostState? { model.selectedHost }
 
-    private var selectedId: String? {
-        host?.id ?? (!model.orderingHost.isEmpty ? model.orderingHost : model.pairings.first?.hostId)
+    var selectedId: String? {
+        host?.id
+            ?? (!model.orderingHost.isEmpty && model.isDirectlyPaired(model.orderingHost) ? model.orderingHost : nil)
+            ?? model.pairings.first?.hostId
     }
 
-    private var displayName: String {
+    var displayName: String {
         host?.name ?? selectedId.flatMap { model.pairing(for: $0)?.hostName } ?? "River Pilot"
     }
 

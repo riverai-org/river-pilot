@@ -1256,7 +1256,7 @@ where
 }
 
 /// Saved profiles left on disk by the retired separate shared-client window,
-/// so Settings → Connections → Hosts can guide users who had them.
+/// so Settings → Hosts can guide users who had them.
 #[tauri::command]
 async fn retired_shared_profiles() -> Vec<crate::retired_shared_profiles::RetiredSharedProfile> {
     tauri::async_runtime::spawn_blocking(crate::retired_shared_profiles::list)

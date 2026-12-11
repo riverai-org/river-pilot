@@ -645,7 +645,7 @@ sleep 600`;
         window.__TAURI__.event.emit('river-pilot-open-settings', null).then(done),
       );
       await $('.settings-window').waitForDisplayed();
-      await $('.settings-nav').$('button=Connections').click();
+      await $('.settings-nav').$('button=Hosts').click();
       await $(`.hosts-settings-table tr[data-host="${longHost}"]`).waitForExist({
         timeout: 10_000,
         timeoutMsg: `${longHost} never appeared in Settings → Hosts`,

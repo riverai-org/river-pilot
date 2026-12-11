@@ -2825,6 +2825,7 @@ mod tests {
     #[tokio::test]
     async fn a_later_sessions_command_waits_until_a_stopped_batch_ends() {
         let dir = tempfile::tempdir().unwrap();
+        fs_err::write(dir.path().join("probe.txt"), "fence-probe\n").unwrap();
         let files = MemoryFiles::new(&[("/w/a", "a"), ("/w/b", "b")], 100, Some(1));
         let first = Arc::new(executor());
         let mut writes = files.writes.subscribe();
@@ -2843,13 +2844,15 @@ mod tests {
             execute(
                 &later,
                 "c",
-                Operation::Shell {
-                    // On Windows `windows_shell()` runs PowerShell (`pwsh`), where `true`
-                    // is not a built-in and triggers PSModulePath discovery plus MSYS2
-                    // `true.exe`; `exit 0` is a built-in PowerShell keyword.
-                    command: if cfg!(windows) { "exit 0" } else { "true" }.into(),
+                // `execute()` runs `executor.fence().await` identically for
+                // every non-edit/write operation before dispatch; `ReadFile`
+                // exercises the exact same fence without spawning `pwsh.exe`.
+                Operation::ReadFile {
+                    path: "probe.txt".into(),
+                    offset: 1,
+                    byte_offset: None,
+                    limit: 10,
                     max_output: 1000,
-                    timeout_secs: 10,
                 },
             )
             .await
@@ -2862,6 +2865,7 @@ mod tests {
             .expect("the command runs once the batch ends")
             .unwrap();
         assert!(!outcome.is_error, "{}", outcome.output);
+        assert!(outcome.output.contains("fence-probe"), "{}", outcome.output);
         assert_eq!(files.contents(), ["A", "B"]);
     }
 

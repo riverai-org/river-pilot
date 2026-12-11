@@ -224,7 +224,7 @@ sessions it lists can be told apart. One that does not offer token
 exchange, or answers it `unsupported_grant_type` as a server from before it
 does, is asked again at the next link-up or sign-in change.
 
-**Settings → Connections → Hosts** shows, under each linked host, what happened both
+**Settings → Hosts** shows, under each linked host, what happened both
 ways: "Signed vm-1 in to Example" with **Sign out**, which signs that host
 out and revokes its session at the server; a failure, with why and
 **Try again**; and, on the host that was signed in, which host signed it in.

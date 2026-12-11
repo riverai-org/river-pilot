@@ -1391,6 +1391,7 @@ impl Steps {
                     code,
                     Some(
                         "malformed_function_call"
+                            | "malformed_response"
                             | "malformed_tool_call"
                             | "unexpected_tool_call"
                             | "too_many_tool_calls"

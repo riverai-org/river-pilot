@@ -38,7 +38,7 @@ const DETAILS_ROWS: &[(&str, &str)] = &[
 ];
 
 /// Keyed row lists in a `plans` or `pr_index` reply, for `reply_delta`.
-const INDEX_ROWS: &[(&str, &str)] = &[
+pub(crate) const INDEX_ROWS: &[(&str, &str)] = &[
     ("plans", "id"),
     ("prs", "id"),
     ("threads", "id"),
@@ -2327,6 +2327,8 @@ async fn execute_inner(
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect()
             });
+            let bound_owned = input["boundOwned"].as_bool().unwrap_or(false);
+            let include_not_pr = input["includeNotPr"].as_bool().unwrap_or(false);
             let run_core = core.clone();
             let thread_id = id.to_owned();
             let peer_ctx = peer_policy.map(|(a, p)| (a.clone(), p.clone()));
@@ -2355,6 +2357,8 @@ async fn execute_inner(
                     repo_url,
                     listed.as_deref(),
                     captured.as_ref().unwrap_or(&empty),
+                    bound_owned,
+                    include_not_pr,
                 )?;
                 Ok::<_, anyhow::Error>((reply, captured))
             })
@@ -2482,18 +2486,12 @@ async fn execute_inner(
             crate::reply_delta::reply(plans, input["since"].as_str(), INDEX_ROWS, &[])
         }
         "pr_index" => {
-            let reader = state.reader.lock();
-            let _snapshot = reader
-                .conn
-                .is_autocommit()
-                .then(|| reader.conn.unchecked_transaction())
-                .transpose()?;
-            let index = if input["openOnly"] == true {
-                reader.open_pr_index()?
-            } else {
-                reader.pr_index()?
-            };
-            crate::reply_delta::reply(index, input["since"].as_str(), INDEX_ROWS, &[])
+            let (reply, captured) =
+                crate::records::pr_index_for_workflow(core, &input, peer_policy).await?;
+            if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
+                *slot = Some(w);
+            }
+            reply
         }
         "update_plan" => plan_result(
             state

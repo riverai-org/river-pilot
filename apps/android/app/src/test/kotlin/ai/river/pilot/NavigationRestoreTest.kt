@@ -30,6 +30,7 @@ class NavigationRestoreTest {
                 original.select(AppTab.Search)
                 original.open(search)
                 original.showSettings = true
+                original.openAddComputer()
                 val parcel = Parcel.obtain()
                 try {
                     parcel.writeBundle(original.saveNavigation())
@@ -50,7 +51,11 @@ class NavigationRestoreTest {
             restored.restoreNavigation(saved)
             assertEquals(AppTab.Search, restored.selectedTab)
             assertTrue(restored.showSettings)
+            assertTrue(restored.showAddComputer)
+            assertEquals(null, restored.pairingTarget)
             assertEquals(search, restored.route)
+            restored.closeAddComputer()
+            assertFalse(restored.showAddComputer)
             restored.showSettings = false
             restored.back()
             assertFalse(restored.retains(search))
@@ -58,6 +63,21 @@ class NavigationRestoreTest {
             assertEquals(second, restored.route)
             restored.back()
             assertEquals(first, restored.route)
+
+            // pairHost clears Settings and preserves its target across process recreation.
+            restored.showSettings = true
+            restored.pairHost("vm-host", "Build VM")
+            assertFalse(restored.showSettings)
+            val pairingBundle = restored.saveNavigation()
+            val afterPairing = AppModel(application)
+            try {
+                afterPairing.restoreNavigation(pairingBundle)
+                assertFalse(afterPairing.showSettings)
+                assertTrue(afterPairing.showAddComputer)
+                assertEquals(PairingTarget("vm-host", "Build VM"), afterPairing.pairingTarget)
+            } finally {
+                runBlocking { afterPairing.close() }
+            }
         } finally {
             runBlocking { restored.close() }
         }

@@ -34,9 +34,19 @@ final class AppModel {
     var paths: [AppTab: [Route]] = [:]
     var composing = false
     var showingSettings = false
+    /// Whether the Add a computer pairing sheet is presented (e.g. from an unpaired thread).
+    var showingAddComputer = false
+    /// The unpaired computer an Add a computer flow was opened for, or `nil` for a generic add.
+    private(set) var pairingTarget: PairingTarget?
     var showingOffline = false
     var pendingReply: ThreadKey?
     var startupError: String?
+
+    /// The unpaired computer an Add a computer flow was opened for.
+    struct PairingTarget: Equatable, Sendable {
+        let hostId: String
+        let hostName: String?
+    }
 
     enum PairingState: Equatable {
         case idle
@@ -971,6 +981,22 @@ final class AppModel {
     /// tab had pushed: a notification or a link opens it where they are.
     func open(host: String, thread: String) {
         paths[selectedTab] = [.thread(ThreadKey(host: host, thread: thread))]
+        closeAddComputer()
+    }
+
+    /// Single entry point for pairing a specific unpaired host (e.g. from an unpaired thread).
+    /// Opens the Add a computer flow today while carrying the owning host's ID and display name
+    /// for future desktop-assisted pairing.
+    func pairHost(hostId: String, hostName: String? = nil) {
+        let clean = hostName.map(AnyPairingLink.sanitizedPromptName).flatMap { $0.isEmpty ? nil : $0 }
+        pairingTarget = PairingTarget(hostId: hostId, hostName: clean)
+        showingSettings = false
+        showingAddComputer = true
+    }
+
+    func closeAddComputer() {
+        showingAddComputer = false
+        pairingTarget = nil
     }
 
     /// Pushes a page on the current tab's stack.
@@ -1664,6 +1690,10 @@ final class AppModel {
         }
         pairings.removeAll { $0.hostId == hostId }
         try? pairingsStore.saveAll(pairings)
+        if pairings.isEmpty {
+            showingSettings = false
+            closeAddComputer()
+        }
 
         // Delete the per-endpoint transport key immediately if no remaining pairing, pending
         // pairing attempt, or in-flight promotion owns that endpoint; otherwise defer until it ends.

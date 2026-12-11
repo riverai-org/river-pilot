@@ -12953,3 +12953,498 @@ async fn every_peer_callable_workflow_op_withholds_private_data() -> Result<()> 
 
     Ok(())
 }
+
+/// Multi-page privacy test for bounded peer `pr_index`: walks EVERY page (`maxBytes: 4096`,
+/// producing 3+ pages) and EVERY `since`/cursor/`openOnly`/unpaged mode with interleaved private
+/// owned PRs, private `via` PRs, and private-owned URLs duplicated onto a public thread. Asserts
+/// zero private thread IDs, titles, PR URLs, `via` IDs, `nextCursor`s, or `delta`/`token`s
+/// escape on any page, and verifies Gap 2 (`filtered: true` for incompatible peers even with zero
+/// private threads; absent for compatible peers when no rows are withheld or skipped).
+#[tokio::test]
+async fn peer_paged_pr_index_never_leaks_private_rows_urls_or_cursors_across_all_modes()
+-> Result<()> {
+    let data = tempfile::tempdir()?;
+    let core = crate::projector_tests::core(data.path())?;
+    let ws = tempfile::tempdir()?;
+    let make_ws = || crate::model::Workspace {
+        cwd: ws.path().display().to_string(),
+        repository: None,
+        branch: None,
+        head: None,
+        dirty: false,
+        observed_at: String::new(),
+        remote: None,
+    };
+
+    let public_id = uuid::Uuid::new_v4().to_string();
+    let private_owner = uuid::Uuid::new_v4().to_string();
+    let private_child = uuid::Uuid::new_v4().to_string();
+    let private_owner_title = "SECRET_PAGED_OWNER_TITLE";
+    let private_child_title = "SECRET_PAGED_CHILD_TITLE";
+
+    {
+        let mut store = core.state.store.lock();
+        store.create(&public_id, "Public Paged Index Thread", make_ws())?;
+    }
+
+    let old_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: false,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+    };
+    let oss_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::new(),
+    };
+    let full_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: crate::modules::supported_thread_flags()
+            .into_iter()
+            .chain(std::iter::once("private".to_owned()))
+            .collect(),
+    };
+
+    let call_pr_index = |policy: &crate::session::CallPolicy, input: Value| {
+        let core = core.clone();
+        let policy = policy.clone();
+        async move {
+            crate::session::handle_in_with_policy(
+                &core,
+                Actor::Peer("linked-peer".into()),
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "pr_index".into(),
+                    input: Some(input),
+                },
+                None,
+                policy,
+            )
+            .await
+        }
+    };
+
+    // Gap 2 zero-oracle check BEFORE any private thread exists: incompatible peers still get
+    // `filtered: true` (old peer always lacks THREAD_FLAGS), while compatible peers omit it.
+    let zero_priv_old = call_pr_index(&old_peer, json!({"maxBytes": 4096})).await?;
+    assert_eq!(
+        zero_priv_old["filtered"],
+        json!(true),
+        "old peer lacking thread_flags must always receive filtered=true even with zero private threads"
+    );
+    let zero_priv_full = call_pr_index(&full_peer, json!({"maxBytes": 4096})).await?;
+    assert!(
+        zero_priv_full.get("filtered").is_none(),
+        "compatible peer with zero withheld/skipped rows must not be marked filtered: {zero_priv_full}"
+    );
+
+    // Now seed 24 public PRs (enough for 3+ pages at `maxBytes: 4096`) interleaved
+    // lexicographically with private-owned PRs, private-`via` PRs, and a trailing private PR
+    // after the last public PR ID (verifying `nextCursor` never leaks or emits trailing empty pages).
+    let mut expected_all_public: Vec<String> = Vec::new();
+    let mut expected_open_public: Vec<String> = Vec::new();
+    let mut private_urls: Vec<String> = Vec::new();
+    {
+        let mut store = core.state.store.lock();
+        store.create(&private_owner, private_owner_title, make_ws())?;
+        store.create(&private_child, private_child_title, make_ws())?;
+        store.set_flag(&private_owner, "private", true)?;
+        store.set_flag(&private_child, "private", true)?;
+
+        for i in 1..=24u32 {
+            let state = if i % 3 == 0 { "OPEN" } else { "MERGED" };
+            let url = format!("https://github.com/acme/public-repo/pull/{i:04}");
+            expected_all_public.push(url.clone());
+            if state == "OPEN" {
+                expected_open_public.push(url.clone());
+            }
+            store.save_pr(
+                &public_id,
+                json!({
+                    "id": url,
+                    "url": url,
+                    "number": i,
+                    "title": format!("Public PR {i:04} with enough description padding to span multiple 4 KiB pages cleanly"),
+                    "state": state,
+                    "draft": false,
+                    "mergeable": "MERGEABLE",
+                    "mergeState": "CLEAN",
+                    "reviewDecision": "APPROVED",
+                    "headRefName": format!("feat/public-{i:04}"),
+                    "baseRefName": "main",
+                    "lastCheckedAt": format!("2026-12-10T10:{:02}:00Z", i),
+                }),
+            )?;
+
+            // Interleave private-owned and private-`via` PRs right alongside every 4th public PR.
+            if i % 4 == 0 {
+                let priv_url = format!("https://github.com/secret-org/private-repo/pull/{i:04}");
+                private_urls.push(priv_url.clone());
+                store.save_pr(
+                    &private_owner,
+                    json!({
+                        "id": priv_url,
+                        "url": priv_url,
+                        "number": i,
+                        "title": format!("SECRET_OWNED_PR_{i:04}"),
+                        "state": state,
+                        "lastCheckedAt": format!("2026-12-10T11:{:02}:00Z", i),
+                    }),
+                )?;
+
+                let via_url = format!("https://github.com/secret-org/private-via-repo/pull/{i:04}");
+                private_urls.push(via_url.clone());
+                store.save_pr(
+                    &public_id,
+                    json!({
+                        "id": via_url,
+                        "url": via_url,
+                        "number": i + 1000,
+                        "title": format!("SECRET_VIA_PR_{i:04}"),
+                        "state": state,
+                        "via": private_child,
+                        "lastCheckedAt": format!("2026-12-10T12:{:02}:00Z", i),
+                    }),
+                )?;
+            }
+        }
+        // Trailing private PR strictly greater lexicographically than every public PR ID.
+        let trailing_priv = "https://github.com/zzz-secret-org/zzz-private/pull/9999".to_owned();
+        private_urls.push(trailing_priv.clone());
+        store.save_pr(
+            &private_owner,
+            json!({
+                "id": trailing_priv,
+                "url": trailing_priv,
+                "number": 9999,
+                "title": "SECRET_TRAILING_PRIVATE_PR",
+                "state": "OPEN",
+                "lastCheckedAt": "2026-12-10T23:59:59Z",
+            }),
+        )?;
+    }
+    expected_all_public.sort();
+    expected_open_public.sort();
+
+    // Seed a local `reply_delta` token so we can test peers passing a real local `since` token.
+    let local_page1 =
+        crate::workflow::execute(&core, "", "pr_index", json!({"maxBytes": 4096}), false).await?;
+    let local_token = local_page1["token"]
+        .as_str()
+        .expect("local user paged pr_index issues a reply_delta token")
+        .to_owned();
+
+    let assert_page_clean = |label: &str, reply: &Value, is_paged: bool| {
+        assert!(
+            reply.get("delta").is_none(),
+            "{label}: full peer page must not return delta=true: {reply}"
+        );
+        if is_paged {
+            assert!(
+                reply["token"]
+                    .as_str()
+                    .is_some_and(|t| t.starts_with("pg-") && t != local_token),
+                "{label}: paged peer reply must return stateless pg-* ETag distinct from local token: {reply}"
+            );
+        } else {
+            assert!(
+                reply.get("token").is_none(),
+                "{label}: unpaged peer reply must omit token: {reply}"
+            );
+        }
+        assert_eq!(
+            reply["filtered"],
+            json!(true),
+            "{label}: filtered peer reply must set filtered=true for Gap 2"
+        );
+        let encoded = reply.to_string();
+        for forbidden in [
+            private_owner.as_str(),
+            private_child.as_str(),
+            private_owner_title,
+            private_child_title,
+            "secret-org",
+            "zzz-secret-org",
+            "SECRET_OWNED_PR",
+            "SECRET_VIA_PR",
+            "SECRET_TRAILING_PRIVATE_PR",
+        ] {
+            assert!(
+                !encoded.contains(forbidden),
+                "{label}: leaked `{forbidden}` in reply: {encoded}"
+            );
+        }
+        for url in &private_urls {
+            assert!(
+                !encoded.contains(url),
+                "{label}: leaked private PR URL `{url}`"
+            );
+        }
+        if let Some(next_cursor) = reply["nextCursor"].as_str() {
+            assert!(
+                !private_urls.iter().any(|u| u == next_cursor),
+                "{label}: nextCursor leaked private PR URL `{next_cursor}`"
+            );
+        }
+    };
+
+    for (peer_label, policy) in [("old_peer", &old_peer), ("oss_peer", &oss_peer)] {
+        // Mode A & B: multi-page walk (full & openOnly), with and without a live local `since` token.
+        for (open_only, use_since, expected) in [
+            (false, false, &expected_all_public),
+            (false, true, &expected_all_public),
+            (true, false, &expected_open_public),
+            (true, true, &expected_open_public),
+        ] {
+            let mut cursor: Option<String> = None;
+            let mut seen_urls: Vec<String> = Vec::new();
+            let mut pages = 0usize;
+            loop {
+                let mut req = json!({"maxBytes": 4096});
+                if open_only {
+                    req["openOnly"] = json!(true);
+                }
+                if let Some(ref c) = cursor {
+                    req["cursor"] = json!(c);
+                }
+                if use_since {
+                    req["since"] = json!(local_token);
+                }
+                let page = call_pr_index(policy, req).await?;
+                pages += 1;
+                assert_page_clean(
+                    &format!("{peer_label}/paged(open={open_only},since={use_since},p={pages})"),
+                    &page,
+                    true,
+                );
+                // Re-requesting the exact same page with the peer's own post-filter ETag returns
+                // a tiny empty unchanged delta (`changes: {}`), while using another peer actor
+                // NEVER matches that ETag.
+                if pages == 1 && !use_since {
+                    let etag = page["token"].as_str().unwrap().to_owned();
+                    let unchanged = call_pr_index(
+                        policy,
+                        json!({"maxBytes": 4096, "openOnly": open_only, "since": etag}),
+                    )
+                    .await?;
+                    assert_eq!(
+                        unchanged,
+                        json!({"delta": true, "token": etag, "changes": {}}),
+                        "{peer_label}: unchanged paged peer pr_index must return tiny empty delta"
+                    );
+                    let other_actor_reply = crate::session::handle_in_with_policy(
+                        &core,
+                        Actor::Peer("different-peer".into()),
+                        Request::Workflow {
+                            thread_id: String::new(),
+                            operation: "pr_index".into(),
+                            input: Some(
+                                json!({"maxBytes": 4096, "openOnly": open_only, "since": etag}),
+                            ),
+                        },
+                        None,
+                        policy.clone(),
+                    )
+                    .await?;
+                    assert!(
+                        other_actor_reply.get("delta").is_none(),
+                        "ETag scoped to peer A must never match peer B"
+                    );
+                }
+                for pr in page["prs"].as_array().unwrap() {
+                    seen_urls.push(pr["url"].as_str().unwrap().to_owned());
+                }
+                match page["nextCursor"].as_str() {
+                    Some(next) => cursor = Some(next.to_owned()),
+                    None => break,
+                }
+                assert!(pages < 32, "pagination must terminate cleanly");
+            }
+            seen_urls.sort();
+            assert_eq!(
+                &seen_urls, expected,
+                "{peer_label}/paged(open={open_only},since={use_since}) public PR mismatch"
+            );
+            if !open_only {
+                assert!(
+                    pages >= 3,
+                    "test must span >= 3 pages to exercise multi-page cursors (got {pages})"
+                );
+            }
+        }
+
+        // Mode C: crafted `cursor` pointing directly at a private PR URL.
+        let probed = call_pr_index(
+            policy,
+            json!({"maxBytes": 4096, "cursor": private_urls[0], "since": local_token}),
+        )
+        .await?;
+        assert_page_clean(
+            &format!("{peer_label}/crafted_private_cursor"),
+            &probed,
+            true,
+        );
+
+        // Mode D: unpaged full & openOnly, with and without `since`.
+        for (open_only, use_since, expected) in [
+            (false, false, &expected_all_public),
+            (false, true, &expected_all_public),
+            (true, false, &expected_open_public),
+            (true, true, &expected_open_public),
+        ] {
+            let mut req = json!({});
+            if open_only {
+                req["openOnly"] = json!(true);
+            }
+            if use_since {
+                req["since"] = json!(local_token);
+            }
+            let reply = call_pr_index(policy, req).await?;
+            assert_page_clean(
+                &format!("{peer_label}/unpaged(open={open_only},since={use_since})"),
+                &reply,
+                false,
+            );
+            let mut urls: Vec<String> = reply["prs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pr| pr["url"].as_str().unwrap().to_owned())
+                .collect();
+            urls.sort();
+            assert_eq!(&urls, expected);
+        }
+    }
+
+    // Compatible peer (`thread_flag:private`) sees all PRs and is NOT marked `filtered: true`.
+    let mut compat_urls: Vec<String> = Vec::new();
+    let mut compat_cursor: Option<String> = None;
+    loop {
+        let mut req = json!({"maxBytes": 4096});
+        if let Some(ref c) = compat_cursor {
+            req["cursor"] = json!(c);
+        }
+        let page = call_pr_index(&full_peer, req).await?;
+        assert!(
+            page.get("filtered").is_none(),
+            "compatible full peer with zero skipped rows must not be marked filtered: {page}"
+        );
+        for pr in page["prs"].as_array().unwrap() {
+            compat_urls.push(pr["url"].as_str().unwrap().to_owned());
+        }
+        match page["nextCursor"].as_str() {
+            Some(next) => compat_cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    assert_eq!(
+        compat_urls.len(),
+        expected_all_public.len() + private_urls.len()
+    );
+
+    // Extra ETag + hard-delete invariants:
+    // 1) Same actor (`linked-peer`), DIFFERENT flag set (`full_peer` token passed by `oss_peer`)
+    //    must NEVER match the ETag -> returns full filtered page.
+    let full_page1 = call_pr_index(&full_peer, json!({"maxBytes": 4096})).await?;
+    let full_etag = full_page1["token"].as_str().unwrap().to_owned();
+    let cross_flag_reply =
+        call_pr_index(&oss_peer, json!({"maxBytes": 4096, "since": full_etag})).await?;
+    assert_page_clean(
+        "oss_peer/same_actor_different_flag_etag",
+        &cross_flag_reply,
+        true,
+    );
+
+    // 2) Mid-read hard-delete of a private thread on paged `pr_index` fails closed with retryable
+    //    epoch error carrying zero private data.
+    struct HookGuard(String);
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            crate::session::set_peer_workflow_post_hook(&self.0, None);
+        }
+    }
+    let ephemeral_priv = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = core.state.store.lock();
+        store.create(&ephemeral_priv, "SECRET_EPHEMERAL_DELETE_PAGED", make_ws())?;
+        store.set_flag(&ephemeral_priv, "private", true)?;
+    }
+    let _guard = HookGuard(core.state.host.clone());
+    let del_core = core.clone();
+    let del_tid = ephemeral_priv.clone();
+    crate::session::set_peer_workflow_post_hook(
+        &core.state.host,
+        Some(Box::new(move || {
+            let store = del_core.state.store.lock();
+            crate::records::delete_thread_rows(&store.conn, &del_tid).unwrap();
+        })),
+    );
+    let del_err = call_pr_index(&oss_peer, json!({"maxBytes": 4096}))
+        .await
+        .expect_err(
+            "mid-read hard delete of private thread during paged pr_index must fail closed",
+        );
+    assert!(
+        del_err
+            .to_string()
+            .contains("privacy changed while reading pr_index; retry")
+            && !del_err.to_string().contains(&ephemeral_priv),
+        "mid-read private hard-delete must return generic retryable error: {del_err}"
+    );
+    drop(_guard);
+
+    // 3) Unflagging a previously private thread invalidates the peer's unchanged-page ETag so the
+    //    next poll returns a full page including the newly public PR (never stale `{delta: true}`).
+    let before_unflag = call_pr_index(&oss_peer, json!({"maxBytes": 4096})).await?;
+    let before_unflag_etag = before_unflag["token"].as_str().unwrap().to_owned();
+    let newly_public = uuid::Uuid::new_v4().to_string();
+    let newly_public_url = "https://github.com/acme/public-repo/pull/0000-unflagged";
+    {
+        let mut store = core.state.store.lock();
+        store.create(&newly_public, "Soon To Be Public", make_ws())?;
+        store.set_flag(&newly_public, "private", true)?;
+        store.save_pr(
+            &newly_public,
+            json!({
+                "id": newly_public_url,
+                "url": newly_public_url,
+                "number": 9001,
+                "title": "Newly unflagged PR",
+                "state": "OPEN",
+            }),
+        )?;
+        // Still private -> old ETag still matches page 1 cleanly.
+        drop(store);
+        let still_private = call_pr_index(
+            &oss_peer,
+            json!({"maxBytes": 4096, "since": before_unflag_etag}),
+        )
+        .await?;
+        assert_eq!(still_private["delta"], json!(true));
+        // Now unflag -> PR becomes visible on page 1 -> ETag MUST invalidate and return full page!
+        core.state
+            .store
+            .lock()
+            .set_flag(&newly_public, "private", false)?;
+    }
+    let after_unflag = call_pr_index(
+        &oss_peer,
+        json!({"maxBytes": 4096, "since": before_unflag_etag}),
+    )
+    .await?;
+    assert!(
+        after_unflag.get("delta").is_none(),
+        "unflagging a private thread must invalidate paged ETag and return full page: {after_unflag}"
+    );
+    assert!(
+        after_unflag["prs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["url"] == newly_public_url),
+        "newly unflagged PR must appear in full page: {after_unflag}"
+    );
+
+    Ok(())
+}

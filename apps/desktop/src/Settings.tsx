@@ -136,7 +136,8 @@ const PAGES = [
   ['appearance', 'Appearance'],
   ['agent', 'Agent'],
   ['endpoints', 'Providers'],
-  ['connections', 'Connections'],
+  ['hosts', 'Hosts'],
+  ['phones', 'Phones'],
   ['privacy', 'Privacy'],
   ['keys', 'Keyboard'],
   ['about', 'About'],
@@ -146,6 +147,34 @@ export type SettingsPage = (typeof PAGES)[number][0];
 export const SETTINGS_PAGES: readonly SettingsPage[] = PAGES.map(([id]) => id);
 type Page = SettingsPage;
 const LABELS = Object.fromEntries(PAGES) as Record<Page, string>;
+
+export type SettingsSectionInput =
+  'general' | 'endpoints' | 'hosts' | 'phones' | 'connections' | SettingTarget;
+
+/**
+ * Resolves any Settings section prop or deep-link target — including legacy
+ * `'hosts'`, `'connections'`, and `{ page: 'connections', group? }` — to a
+ * current page and optional group anchor. Group matching is case-insensitive
+ * only for legacy `connections`, `hosts`, and `phones` targets; other pages
+ * preserve exact group names.
+ */
+export function resolveSettingTarget(target: SettingsSectionInput): {
+  page: Page;
+  group?: string;
+} {
+  if (typeof target === 'string') {
+    return target === 'connections' ? { page: 'hosts' } : { page: target };
+  }
+  const normalizedGroup = target.group?.trim().toLowerCase();
+  if (target.page === 'connections') {
+    return normalizedGroup === 'phones' ? { page: 'phones' } : { page: 'hosts' };
+  }
+  // Single-group pages (`Hosts`, `Phones`) use an untitled group, so a target
+  // naming the page's own title lands on its top group.
+  if (target.page === 'hosts' && normalizedGroup === 'hosts') return { page: 'hosts' };
+  if (target.page === 'phones' && normalizedGroup === 'phones') return { page: 'phones' };
+  return { page: target.page, ...(target.group ? { group: target.group } : {}) };
+}
 
 /**
  * `connections.toml` as Settings shows it: what the daemon read (its
@@ -191,7 +220,7 @@ export function Settings({
   updates: Updates;
   chatgpt: ChatgptAccount;
   /** The page to open on, or one group of a page to open on and scroll to. */
-  section: 'general' | 'endpoints' | 'hosts' | SettingTarget;
+  section: SettingsSectionInput;
   /** The threads there are: removing a provider says which use it. */
   threads?: readonly Thread[];
   /** Whether this window is an isolated shared-client window (`SHARED_CLIENT`), where host-admin config keys are refused. */
@@ -199,19 +228,20 @@ export function Settings({
   close(): void;
   fail(error: unknown): void;
 }) {
-  const target = typeof initial === 'object' ? initial : undefined;
-  const [section, setSection] = useState<Page>(
-    typeof initial === 'object' ? initial.page : initial === 'hosts' ? 'connections' : initial,
-  );
+  const resolvedInitial = resolveSettingTarget(initial);
+  const wantsReveal =
+    typeof initial === 'object' ||
+    initial === 'hosts' ||
+    initial === 'phones' ||
+    initial === 'connections';
+  const [section, setSection] = useState<Page>(resolvedInitial.page);
   const [query, setQuery] = useState('');
   // A target chosen while Settings is open ends any search and turns the page.
-  const [shownTarget, setShownTarget] = useState(target);
-  if (target !== shownTarget) {
-    setShownTarget(target);
-    if (target) {
-      setSection(target.page);
-      setQuery('');
-    }
+  const [shownInitial, setShownInitial] = useState(initial);
+  if (initial !== shownInitial) {
+    setShownInitial(initial);
+    setSection(resolvedInitial.page);
+    setQuery('');
   }
   // Typing stays on the next frame; the pages filter behind it.
   const filter = useDeferredValue(query);
@@ -220,9 +250,9 @@ export function Settings({
   const body = useRef<HTMLDivElement>(null);
   const results = useSettingsSearch(body, filter);
   // A group to scroll to once its page shows: one a search result's heading
-  // opens, or Hosts when Settings opens there.
+  // opens, or a deep-link target when Settings opens there.
   const revealing = useRef<{ page: Page; group?: string } | null>(
-    initial === 'hosts' ? { page: 'connections', group: 'Hosts' } : null,
+    wantsReveal ? resolvedInitial : null,
   );
   const endSearch = () => {
     setQuery('');
@@ -230,27 +260,28 @@ export function Settings({
   };
   // Asks for a reveal again: one on the page that shows changes nothing else.
   const [revealAsked, setRevealAsked] = useState(0);
-  const reveal = (id: Page, group: string | undefined) => {
-    revealing.current = { page: id, group };
-    setSection(id);
+  const reveal = (id: SettingTarget['page'], group?: string) => {
+    const resolved = resolveSettingTarget({ page: id, group });
+    revealing.current = resolved;
+    setSection(resolved.page);
     setRevealAsked((n) => n + 1);
     endSearch();
   };
   useLayoutEffect(() => {
-    if (target) revealing.current = target;
-  }, [target]);
+    if (wantsReveal) revealing.current = resolveSettingTarget(initial);
+  }, [initial, wantsReveal]);
   useLayoutEffect(() => {
-    const target = revealing.current;
-    if (!target || searching || section !== target.page) return;
+    const pendingTarget = revealing.current;
+    if (!pendingTarget || searching || section !== pendingTarget.page) return;
     revealing.current = null;
     const groups = body.current?.querySelectorAll<HTMLElement>(
-      `.settings-page[data-page="${target.page}"] .settings-group`,
+      `.settings-page[data-page="${pendingTarget.page}"] .settings-group`,
     );
     const group = [...(groups ?? [])].find(
-      (group) => (group.dataset.group || undefined) === target.group,
+      (group) => (group.dataset.group || undefined) === pendingTarget.group,
     );
-    group?.scrollIntoView({ block: 'start' });
-  }, [searching, section, target, revealAsked]);
+    group?.scrollIntoView?.({ block: 'start' });
+  }, [searching, section, initial, revealAsked]);
   useEffect(() => {
     const find = (event: KeyboardEvent) => {
       // As in the app: an unmodified chord types in a text field instead.
@@ -1080,9 +1111,9 @@ export function Settings({
                 />
               </SettingsPage>
             )}
-            {shown('connections') && (
-              <SettingsPage {...page('connections')} reveal={reveal}>
-                <SettingsGroup title="Hosts">
+            {shown('hosts') && (
+              <SettingsPage {...page('hosts')} reveal={reveal}>
+                <SettingsGroup data-search-also="connections">
                   <HostsSettings
                     fail={fail}
                     sharedDaemon={config.sharedDaemon?.enabled}
@@ -1100,9 +1131,14 @@ export function Settings({
                       }
                     }
                     setAccess={(host, access) => set(['hostAccess', 'hosts', host], access)}
+                    openPhones={() => reveal('phones')}
                   />
                 </SettingsGroup>
-                <SettingsGroup title="Phones">
+              </SettingsPage>
+            )}
+            {shown('phones') && (
+              <SettingsPage {...page('phones')} reveal={reveal}>
+                <SettingsGroup data-search-also="connections">
                   <PhoneSettings
                     connections={
                       config.connections === undefined

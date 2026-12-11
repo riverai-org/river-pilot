@@ -41,8 +41,8 @@ portMapping = false    # off by default; set true to ask the router to forward t
   as the machine's Tailscale address, keeps the UDP port off every other
   network. Relays work whatever this says.
 - **Port mapping.** Off by default on both fresh and migrated installs.
-  When explicitly turned on (`portMapping = true`, Settings → Connections →
-  Phones → Advanced → Router port mapping, or
+  When explicitly turned on (`portMapping = true`, Settings → Phones →
+  Advanced → Router port mapping, or
   `river-pilot-daemon phones enable --port-mapping on`) while listening on `all`,
   the endpoint asks the home router to forward its port (UPnP, NAT-PMP,
   PCP) so more phones can reach it directly. A list of addresses never asks

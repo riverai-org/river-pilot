@@ -7,7 +7,7 @@ import {
   type ReferenceRepositories,
 } from './githubRepositories';
 import { DaemonCapabilities, ThreadDirectory } from './hooks';
-import { fileHost } from './hosts';
+import { fileHost, hostsSnapshot, subscribeHosts } from './hosts';
 import { completeHosts, followPrIndex } from './prIndex';
 import { report } from './report';
 import type { ThreadDetails } from './types';
@@ -23,11 +23,15 @@ let loaded = false;
 let answered = new Set<string>();
 const listeners = new Set<() => void>();
 let stop: (() => void) | undefined;
+let stopHosts: (() => void) | undefined;
 /** What a snapshot holds for a thread whose PRs are not known, apart from one with none. */
 const UNKNOWN = '\n';
 
 function subscribe(notify: () => void) {
   listeners.add(notify);
+  stopHosts ??= subscribeHosts(() => {
+    listeners.forEach((listener) => listener());
+  });
   // One follower of the index serves every view that resolves another thread's references.
   stop ??= followPrIndex(
     ({ prs }) => {
@@ -57,23 +61,52 @@ function subscribe(notify: () => void) {
     if (listeners.size) return;
     stop?.();
     stop = undefined;
+    stopHosts?.();
+    stopHosts = undefined;
   };
 }
 
 const subscribeNothing = () => () => {};
 
 /**
+ * Mixed-version Gap 2 fallback for older linked hosts predating `pr_index.filtered`: if the remote
+ * host advertises any `thread_flag:*` capability that this daemon does not support, treat its PR
+ * index as filtered/incomplete so bare `#N` stays plain even without an explicit `filtered` flag.
+ */
+function hostHasUnsupportedThreadFlags(
+  host: string | null | undefined,
+  localCaps: readonly string[],
+): boolean {
+  if (!host) return false;
+  const link = hostsSnapshot().hosts.find((candidate) => candidate.id === host);
+  const remoteFlags = (link?.daemon?.capabilities ?? []).filter((cap) =>
+    cap.startsWith('thread_flag:'),
+  );
+  if (remoteFlags.length === 0) return false;
+  return !localCaps.includes('thread_flags') || remoteFlags.some((flag) => !localCaps.includes(flag));
+}
+
+/**
  * `threadId`'s PRs in the PR index (`byThread`), sorted and space-separated, once a complete
  * index from the host that owns it (`host`: `null` for this machine, `undefined` when not known)
- * has arrived; `undefined` until then, while that host does not answer, and for a thread whose
- * host is not known. Empty, and following nothing, without a thread.
+ * has arrived; `undefined` until then, while that host does not answer, when the host's index is
+ * filtered, and for a thread whose host is not known. Empty, and following nothing, without a thread.
  */
-function useIndexedPrs(threadId: string | undefined, host: string | null | undefined) {
+function useIndexedPrs(
+  threadId: string | undefined,
+  host: string | null | undefined,
+  localCaps: readonly string[],
+) {
   const key = useSyncExternalStore(
     threadId ? subscribe : subscribeNothing,
     () => {
       if (!threadId) return '';
-      if (!loaded || host === undefined || (host && !answered.has(host))) return UNKNOWN;
+      if (
+        !loaded ||
+        host === undefined ||
+        (host && (!answered.has(host) || hostHasUnsupportedThreadFlags(host, localCaps)))
+      )
+        return UNKNOWN;
       return byThread.get(threadId) ?? '';
     },
     () => (threadId ? UNKNOWN : ''),
@@ -102,9 +135,10 @@ export function attachedPrs(
  */
 export function useThreadReferences(threadId: string | undefined): ReferenceRepositories {
   const repoUrl = useContext(RepoUrls)[threadId ?? ''];
+  const localCaps = useContext(DaemonCapabilities);
   // The host that owns it: a thread the directory does not list has none known.
   const entry = useContext(ThreadDirectory).find((candidate) => candidate.id === threadId);
-  const key = useIndexedPrs(threadId, entry && (fileHost(entry) ?? null));
+  const key = useIndexedPrs(threadId, entry && (fileHost(entry) ?? null), localCaps);
   const prs = useMemo(
     () => (key === undefined ? UNKNOWN_PRS : knownPrs(key ? key.split(' ') : [])),
     [key],
@@ -117,7 +151,7 @@ export function useThreadReferences(threadId: string | undefined): ReferenceRepo
     [prs],
   );
   // A daemon from before `github_repositories` cannot list them, so only known names resolve.
-  const listing = useContext(DaemonCapabilities).includes('github_repositories');
+  const listing = localCaps.includes('github_repositories');
   const listed = useListedRepositories([repoUrl, ...(repositories ?? [])], listing && !!threadId);
   return useMemo(
     () => ({ repoUrl, repositories, prs, listed }),

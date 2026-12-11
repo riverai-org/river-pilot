@@ -50,7 +50,7 @@ async function openHosts() {
     window.__TAURI__.event.emit('river-pilot-open-settings', null).then(done),
   );
   await $('.settings-window').waitForDisplayed();
-  await $('.settings-nav').$('button=Connections').click();
+  await $('.settings-nav').$('button=Hosts').click();
   const table = await $('.hosts-settings-table');
   await table.waitForDisplayed();
   await table.scrollIntoView({ block: 'center' });

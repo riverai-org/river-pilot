@@ -12,7 +12,7 @@ import type {
 } from './types';
 
 /**
- * Settings → Connections → Phones on a daemon from before Iroh: phones that
+ * Settings → Phones on a daemon from before Iroh: phones that
  * connect straight to it over `wss://`, at an address and port the user
  * chooses (`phones.toml`), pairing with a version 1 code. Kept for an older
  * linked host until the cleanup that removes `wss://`.

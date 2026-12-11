@@ -53,8 +53,8 @@ async function openHosts() {
     window.__TAURI__.event.emit('river-pilot-open-settings', null).then(done),
   );
   await $('.settings-window').waitForDisplayed();
-  // Hosts are on Connections.
-  await $('.settings-nav').$('button=Connections').click();
+  // Hosts has its own top-level page.
+  await $('.settings-nav').$('button=Hosts').click();
   const table = await $('.hosts-settings-table');
   await table.waitForDisplayed();
   await table.scrollIntoView({ block: 'center' });

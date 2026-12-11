@@ -143,7 +143,7 @@ updated. It needs `curl`, `minisign`, and systemd (no GitHub CLI required). See
 [Daemon as a systemd service](daemon-and-cli.md#daemon-as-a-systemd-service).
 
 From your computer, add any Linux x86_64 or aarch64 machine (glibc 2.31 or
-newer) you reach over SSH in **Settings → Connections → Hosts** to see and
+newer) you reach over SSH in **Settings → Hosts** to see and
 start threads there. River Pilot checks the host and offers to install or update
 its daemon. `river-pilot daemon install <host>` does the same from a terminal. See [Hosts](hosts.md) and
 [The daemon and the CLI](daemon-and-cli.md).

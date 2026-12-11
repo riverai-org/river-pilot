@@ -225,9 +225,23 @@ function byKind(windows) {
     .join('\n');
 }
 
+/** Any `store lock was slow` warnings from `offset` bytes into the peer log. */
+function slowLocks(offset) {
+  return stripVTControlCharacters(readFileSync(peerLog, 'utf8').slice(offset))
+    .split('\n')
+    .filter((line) => line.includes('store lock was slow'))
+    .map((line) => ({
+      site: line.match(/site=(\S+)/)?.[1] ?? '',
+      waitMs: Number(line.match(/wait_ms=(\d+)/)?.[1] ?? 0),
+      holdMs: Number(line.match(/hold_ms=(\d+)/)?.[1] ?? 0),
+    }));
+}
+
 describe('Link budget', () => {
+  let chief;
+
   it('keeps an idle window on a busy thread under budget over a bad link', async () => {
-    const chief = randomUUID();
+    chief = randomUUID();
     await invoke('workflow', {
       threadId: chief,
       operation: 'create',
@@ -312,6 +326,64 @@ describe('Link budget', () => {
     assert.ok(
       mean < MEAN_BYTES_PER_SECOND && longest.longest <= LONGEST_REPLY_BYTES,
       `the owner's data lane is over budget (${MEAN_BYTES_PER_SECOND} B/s mean, ${LONGEST_REPLY_BYTES} B per reply):\n${report}`,
+    );
+  });
+
+  it('keeps the pull requests closed view under budget and free of slow pr_index locks over a bad link', async () => {
+    assert.ok(chief, 'expected baseline test to seed chief');
+    const openOffset = readFileSync(peerLog, 'utf8').length;
+    await $('.destinations [data-destination="prs"]').click();
+    await $('.prs-page').waitForDisplayed({ timeout: 30_000 });
+    const mergedTab = $('.prs-page').$('button=Merged');
+    await mergedTab.waitForDisplayed({
+      timeout: 60_000,
+      timeoutMsg: 'the Merged segment never appeared on the Pull requests page over the slow link',
+    });
+    await mergedTab.click();
+    await browser.waitUntil(async () => (await $('.prs-page .prs-row').isExisting()) === true, {
+      timeout: 30_000,
+      timeoutMsg: 'no merged pull request rows appeared in the closed view',
+    });
+    const steadyOffset = readFileSync(peerLog, 'utf8').length;
+    const repliesBefore = ownerReplies(chief);
+    for (let turn = 0, end = Date.now() + 50_000; Date.now() < end; turn++) {
+      await invoke('act', {
+        action: {
+          action: 'send',
+          id: chief,
+          request: randomUUID(),
+          prompt: `bad wifi fixture tclosed${turn}`,
+        },
+      });
+      await browser.pause(4_000);
+    }
+    const replies = ownerReplies(chief) - repliesBefore;
+    assert.ok(
+      replies >= 4,
+      `the owner finished ${replies} turns in 50 s with closed view open, so the thread was not busy`,
+    );
+    const loadWindows = laneWindows(openOffset);
+    assert.ok(loadWindows.length >= 1, 'expected data lane windows while closed view loaded');
+    const steadyWindows = laneWindows(steadyOffset).slice(1);
+    assert.ok(
+      steadyWindows.length >= 3,
+      `the owner logged ${steadyWindows.length} steady data lane windows with closed view open`,
+    );
+    const allLongest = loadWindows.reduce((top, window) =>
+      window.longest > top.longest ? window : top,
+    );
+    const mean = steadyWindows.reduce((sum, { rate }) => sum + rate, 0) / steadyWindows.length;
+    const prLocks = slowLocks(openOffset).filter(({ site }) => site.includes('records.rs'));
+    const report = `${replies} turns finished; steady mean ${Math.round(mean)} B/s over ${steadyWindows.length} windows; longest reply across load+steady ${allLongest.longest} B (${allLongest.longestKind}); slow pr_index locks=${prLocks.length}\n${byKind(loadWindows)}`;
+    process.stdout.write(`link budget (closed view): ${report}\n`);
+    assert.ok(
+      mean < MEAN_BYTES_PER_SECOND && allLongest.longest <= LONGEST_REPLY_BYTES,
+      `closed view exceeded link budget (${MEAN_BYTES_PER_SECOND} B/s mean, ${LONGEST_REPLY_BYTES} B per reply):\n${report}`,
+    );
+    assert.equal(
+      prLocks.length,
+      0,
+      `closed view triggered slow reader locks in peer-daemon.log: ${JSON.stringify(prLocks)}`,
     );
   });
 });

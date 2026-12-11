@@ -3,6 +3,8 @@ import Foundation
 public struct SidebarThread: Codable, Hashable, Sendable, Identifiable {
     public var id: String
     public var host: String
+    /// Optional display name of the owning host; omitted by current daemons until a future daemon release populates it.
+    public var hostName: String?
     public var title: String
     public var placement: Placement
     public var position: Int
@@ -12,9 +14,10 @@ public struct SidebarThread: Codable, Hashable, Sendable, Identifiable {
     public var unread: Bool
     public var compacting: Bool?
 
-    public init(thread: RiverPilotThread, host: String) {
+    public init(thread: RiverPilotThread, host: String, hostName: String? = nil) {
         id = thread.id
         self.host = host
+        self.hostName = hostName
         title = thread.title
         placement = thread.placement
         position = thread.position

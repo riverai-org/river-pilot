@@ -110,15 +110,25 @@ function threadRows(threads: Thread[], query: string, current: string | undefine
 }
 
 function settingRows(terms: string[]): Row[] {
-  const rows = SETTINGS_INDEX.flatMap(({ page, label, groups }): Row[] => [
-    ...row({ page }, label, 'Settings', terms),
-    ...groups.flatMap((group) => row({ page, group }, group, label, terms)),
-  ]);
+  const rows = SETTINGS_INDEX.flatMap((entry): Row[] => {
+    const { page, label, groups } = entry;
+    const also = 'also' in entry ? entry.also : '';
+    return [
+      ...row({ page }, label, 'Settings', terms, also),
+      ...groups.flatMap((group) => row({ page, group }, group, label, terms)),
+    ];
+  });
   return byRank(rows, (row) => (row.kind === 'setting' ? rank(row.title, terms[0]) : 0));
 }
 
-function row(target: SettingTarget, title: string, page: string, terms: string[]): Row[] {
-  const marks = matchTerms(title, page, terms);
+function row(
+  target: SettingTarget,
+  title: string,
+  page: string,
+  terms: string[],
+  also = '',
+): Row[] {
+  const marks = matchTerms(title, also ? `${page} ${also}` : page, terms);
   return marks
     ? [
         {

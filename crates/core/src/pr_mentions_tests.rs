@@ -8,8 +8,7 @@ use crate::{
     link::{self, Lane},
     model::Workspace,
     pr_mentions::{
-        CachedPreview, build_snippet, extract_explicit_pr_urls, extract_prose_prs,
-        is_not_a_pr_error,
+        CachedPreview, build_snippet, extract_peer_pr_status, extract_prose_prs, is_not_a_pr_error,
     },
     pr_report::{Known, PrContext},
     session::Request,
@@ -180,21 +179,21 @@ fn unknown_listed_state_suppresses_word_refs_while_empty_and_known_lists_resolve
         &tid,
         "m1",
         "assistant",
-        "hardware #13 is ready.",
+        "hardware #130 is ready.",
         "2026-12-09T20:00:00Z",
     )?;
 
     // Cold/failed listing (`listed = None`, owner not cached): `hardware` might be a repo,
-    // so `hardware #13` is suppressed rather than falling back to workspace `webapp#13`.
+    // so `hardware #130` is suppressed rather than falling back to workspace `webapp#130`.
     let cold = store.thread_prs_with_context(&tid, 15, Some(ws.into()), None)?;
     assert!(
         cold.mentioned.is_empty(),
-        "cold/failed repository list must suppress `hardware #13`: {:?}",
+        "cold/failed repository list must suppress `hardware #130`: {:?}",
         cold.mentioned
     );
 
     // Explicitly empty listing (`listed = Some(&[])`): confirms `hardware` is not a repo,
-    // so `hardware #13` resolves to the workspace.
+    // so `hardware #130` resolves to the workspace.
     let empty = store.thread_prs_with_context(&tid, 15, Some(ws.into()), Some(&[]))?;
     assert_eq!(
         empty
@@ -202,11 +201,11 @@ fn unknown_listed_state_suppresses_word_refs_while_empty_and_known_lists_resolve
             .iter()
             .map(|e| e.url.as_str())
             .collect::<Vec<_>>(),
-        vec!["https://github.com/unlisted-org-test/webapp/pull/13"]
+        vec!["https://github.com/unlisted-org-test/webapp/pull/130"]
     );
 
     // Populated listing (`listed = Some(["https://github.com/unlisted-org-test/hardware"])`):
-    // resolves `hardware #13` to the listed repository.
+    // resolves `hardware #130` to the listed repository.
     let populated = store.thread_prs_with_context(
         &tid,
         15,
@@ -219,7 +218,7 @@ fn unknown_listed_state_suppresses_word_refs_while_empty_and_known_lists_resolve
             .iter()
             .map(|e| e.url.as_str())
             .collect::<Vec<_>>(),
-        vec!["https://github.com/unlisted-org-test/hardware/pull/13"]
+        vec!["https://github.com/unlisted-org-test/hardware/pull/130"]
     );
     Ok(())
 }
@@ -264,7 +263,7 @@ fn cross_paragraph_foreign_repo_ambiguity_and_sentence_punctuation_match_chat() 
         vec!["https://github.com/acme/service./pull/12"]
     );
     assert_eq!(
-        extract_explicit_pr_urls("Check https://github.com/acme/service./pull/12")
+        extract_prose_prs("Check https://github.com/acme/service./pull/12", &dot_known)
             .into_iter()
             .map(|p| p.url)
             .collect::<Vec<_>>(),
@@ -344,28 +343,43 @@ fn long_urls_and_non_ascii_text_never_panic_during_extraction_or_snippet_buildin
 }
 
 #[test]
-fn explicit_tool_extractor_ignores_bare_numbers() {
-    let output =
-        "error #123 in src/lib.rs\nOpened https://github.com/acme/app/pull/501/files#diff-1\n#456";
-    let prs = extract_explicit_pr_urls(output);
-    let urls: Vec<&str> = prs.iter().map(|p| p.url.as_str()).collect();
-    assert_eq!(urls, vec!["https://github.com/acme/app/pull/501"]);
-
-    // Quoted PR URLs inside JSON-encoded tool arguments (`\"` closing quote or `\n`) must still
-    // be discovered while encoded/escaped numeric tails (`\0`, `&#48;`, `%30`) remain rejected.
-    let quoted_arg = r#"{"command":"gh pr diff \"https://github.com/org/repo/pull/101\""}"#;
-    let quoted = extract_explicit_pr_urls(quoted_arg);
-    assert_eq!(quoted.len(), 1);
-    assert_eq!(quoted[0].url, "https://github.com/org/repo/pull/101");
-    let encoded_tails = extract_explicit_pr_urls(
-        r#"https://github.com/org/repo/pull/2\01 https://github.com/org/repo/pull/2&#48;1 https://github.com/org/repo/pull/2%301"#,
+fn peer_pr_status_extractor_parses_verified_lines_and_skips_unavailable() {
+    let status = "\
+PR status from River Pilot, read from GitHub (not the sender's words):
+PR acme/app#501 · MERGED · head 1234567
+PR acme/infra#92 · draft · 4 passed · 0 failed · 0 pending · head 89abcde
+PR org/repo#101 · status unavailable: not found
++1 more PRs not checked";
+    let parsed = extract_peer_pr_status(status);
+    let urls: Vec<&str> = parsed.iter().map(|pr| pr.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://github.com/acme/app/pull/501",
+            "https://github.com/acme/infra/pull/92",
+        ]
     );
-    assert!(encoded_tails.is_empty());
+    assert!(!parsed[0].is_open && !parsed[0].is_closed);
+    assert!(parsed[1].is_open && !parsed[1].is_closed);
+
+    // Truncated URLs ending in Unicode or ASCII ellipsis must never fabricate shorter PR numbers.
+    let known = Known {
+        workspace: Some("https://github.com/acme/app".into()),
+        prs: PrContext::Known(vec![]),
+        listed: Some(vec![]),
+    };
+    assert!(
+        extract_prose_prs(
+            "Truncated https://github.com/acme/app/pull/30… and https://github.com/acme/app/pull/40...",
+            &known
+        )
+        .is_empty(),
+        "ellipsis-truncated PR URLs must not fabricate shorter PR numbers"
+    );
 }
 
 #[test]
-fn thread_prs_separates_owned_and_mentioned_filters_non_pr_tools_and_uses_lean_rows() -> Result<()>
-{
+fn thread_prs_separates_owned_and_mentioned_skips_tools_and_uses_lean_rows() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut store = Store::open(dir.path())?;
     let tid = setup_thread(
@@ -495,7 +509,7 @@ fn thread_prs_separates_owned_and_mentioned_filters_non_pr_tools_and_uses_lean_r
         "Also watching acme/infra#92.",
         "2026-12-09T20:10:00Z",
     )?;
-    // Unrelated `read_activity` tool output with PR URLs must NOT flood mentioned list.
+    // Tool outputs (both non-PR tools and bash/gh tools) must NOT pollute mentioned PRs.
     store.event(&json!({
         "threadId": tid,
         "kind": "item",
@@ -512,7 +526,6 @@ fn thread_prs_separates_owned_and_mentioned_filters_non_pr_tools_and_uses_lean_r
             }
         }
     }))?;
-    // PR-specific bash `gh pr` tool output IS captured, ignoring bare `#999`.
     store.event(&json!({
         "threadId": tid,
         "kind": "item",
@@ -529,6 +542,15 @@ fn thread_prs_separates_owned_and_mentioned_filters_non_pr_tools_and_uses_lean_r
             }
         }
     }))?;
+    // A prose mention of an uncached PR (#511) IS captured.
+    add_item(
+        &mut store,
+        &tid,
+        "m5",
+        "assistant",
+        "Also opened https://github.com/acme/app/pull/511.",
+        "2026-12-09T20:13:00Z",
+    )?;
 
     let reply = store.thread_prs_with_context(
         &tid,
@@ -550,25 +572,25 @@ fn thread_prs_separates_owned_and_mentioned_filters_non_pr_tools_and_uses_lean_r
         1
     );
 
-    // #700 (not_pr), #888 (read_activity noise), and #999 (bare in tool output) excluded; 4 unique mentioned PRs total.
+    // #700 (not_pr), #888 (read_activity), #510/#999 (bash tool output) excluded; 4 unique prose PRs total.
     assert_eq!(reply.total_mentioned, 4);
     assert!(reply.has_more);
     assert_eq!(reply.mentioned.len(), 3);
 
-    // Recency order: #510 (t1) -> infra#92 (m4) -> #412 (m2) -> (#405 truncated by limit=3)
-    assert_eq!(reply.mentioned[0].number, 510);
-    assert!(!reply.mentioned[0].owned);
-    assert!(reply.mentioned[0].pr.is_none());
-    assert!(reply.mentioned[0].needs_refresh);
-
-    assert_eq!(reply.mentioned[1].number, 92);
-    assert_eq!(reply.mentioned[1].owner, "acme");
-    assert_eq!(reply.mentioned[1].repo, "infra");
-    assert!(reply.mentioned[1].pr.is_some());
+    // Structural ranking: OPEN infra#92 (m4) -> uncached #511 (m5) -> MERGED #412 (m2) -> (CLOSED #405 truncated by limit=3)
+    assert_eq!(reply.mentioned[0].number, 92);
+    assert_eq!(reply.mentioned[0].owner, "acme");
+    assert_eq!(reply.mentioned[0].repo, "infra");
+    assert!(reply.mentioned[0].pr.is_some());
     assert!(
-        reply.mentioned[1].needs_refresh,
+        reply.mentioned[0].needs_refresh,
         "5m-old OPEN preview should need refresh"
     );
+
+    assert_eq!(reply.mentioned[1].number, 511);
+    assert!(!reply.mentioned[1].owned);
+    assert!(reply.mentioned[1].pr.is_none());
+    assert!(reply.mentioned[1].needs_refresh);
 
     assert_eq!(reply.mentioned[2].number, 412);
     assert!(
@@ -1158,6 +1180,78 @@ async fn mixed_version_wire_compatibility_covers_old_peer_old_hub_and_old_phone(
     )
     .await?;
     assert!(non_ascii_listed["mentioned"].is_array());
+
+    // 3. Old client vs new client owned-list pagination over the wire:
+    //    attaching 15 merged PRs on a local thread returns all 15 to a legacy caller that omits
+    //    `boundOwned`, and bounds to `DEFAULT_OWNED_TERMINAL_LIMIT` (10) with `hasMoreOwned: true`
+    //    when a new client opts in via `boundOwned: true`.
+    let local_tid = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = hub.state.store.lock();
+        store.create(
+            &local_tid,
+            "Wire owned pagination",
+            Workspace {
+                cwd: "/work/local".into(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        let now = Utc::now();
+        for i in 0..15i64 {
+            let n = 900 + i;
+            store.save_pr(
+                &local_tid,
+                json!({
+                    "id": format!("https://github.com/acme/app/pull/{n}"),
+                    "url": format!("https://github.com/acme/app/pull/{n}"),
+                    "number": n,
+                    "title": format!("Owned #{n}"),
+                    "state": "MERGED",
+                    "mergedAt": (now - Duration::hours(i + 1)).to_rfc3339(),
+                    "lastCheckedAt": now.to_rfc3339(),
+                }),
+            )?;
+        }
+    }
+    let legacy_wire = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: local_tid.clone(),
+            operation: "thread_prs".into(),
+            input: Some(json!({"limit": 15})),
+        },
+    )
+    .await?;
+    assert_eq!(
+        legacy_wire["owned"].as_array().unwrap().len(),
+        15,
+        "legacy client omitting boundOwned must receive all owned PRs"
+    );
+    assert_eq!(legacy_wire["hasMoreOwned"], json!(false));
+
+    let bounded_wire = handle(
+        &hub,
+        Actor::User,
+        Request::Workflow {
+            thread_id: local_tid.clone(),
+            operation: "thread_prs".into(),
+            input: Some(json!({"limit": 15, "boundOwned": true})),
+        },
+    )
+    .await?;
+    assert_eq!(
+        bounded_wire["owned"].as_array().unwrap().len(),
+        crate::pr_mentions::DEFAULT_OWNED_TERMINAL_LIMIT,
+        "new client sending boundOwned: true receives bounded owned list"
+    );
+    assert_eq!(bounded_wire["totalOwned"], json!(15));
+    assert_eq!(bounded_wire["hasMoreOwned"], json!(true));
     Ok(())
 }
 
@@ -1171,4 +1265,901 @@ fn thread_prs_wire_contract_requires_capability_and_uses_data_lane() {
     assert_eq!(request.requires(), Some(link::THREAD_PRS));
     assert_eq!(request.lane(), Lane::Data);
     assert!(crate::peers::DIAL_CAPABILITIES.contains(&link::THREAD_PRS));
+}
+
+#[test]
+fn tool_calls_and_outputs_never_scrape_bogus_pr_mentions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let tid = setup_thread(
+        &mut store,
+        "design-thread",
+        Some("https://github.com/acme/workspace"),
+    )?;
+
+    // `pr_status` and `watch_pr` outputs include GitHub review comments containing backticked
+    // test-fixture URLs like `org/repo#101` and `secret-org/private#2`.
+    for (item_id, tool_name, args, output) in [
+        (
+            "t-pr-status",
+            "pr_status",
+            r#"{"url":"https://github.com/acme/workspace/pull/30936"}"#,
+            r#"{"summary":"Pit Crew comment: With `secret-org/private#201` withheld, tool output containing `https://github.com/org/repo/pull/101 https://github.com/secret-org/private/pull/2&#0000048;1`..."}"#,
+        ),
+        (
+            "t-watch-pr",
+            "watch_pr",
+            r#"{"url":"https://github.com/acme/workspace/pull/30936"}"#,
+            r#"{"summary":"See https://github.com/org/repo/pull/101 and https://github.com/secret-org/private/pull/2"}"#,
+        ),
+        (
+            "t-bash",
+            "bash",
+            r#"{"command":"gh pr view https://github.com/org/repo/pull/101"}"#,
+            "Fixture https://github.com/fake-org/fake-repo/pull/999",
+        ),
+        (
+            "t-edit",
+            "edit_file",
+            r#"{"path":"tests/foo.rs","new_string":"let u = \"https://github.com/org/repo/pull/101\";"}"#,
+            "ok",
+        ),
+    ] {
+        store.event(&json!({
+            "threadId": tid,
+            "kind": "item",
+            "item": {
+                "id": item_id,
+                "threadId": tid,
+                "kind": "tool",
+                "state": "complete",
+                "at": "2026-12-10T21:40:00Z",
+                "tool": {
+                    "name": tool_name,
+                    "arguments": args,
+                    "output": output,
+                }
+            }
+        }))?;
+    }
+
+    // Prose mentions `org/repo#101` ONLY inside inline backticks and fenced code,
+    // while `peer.prStatus` carries the real verified PR #30936 alongside multi-repo prose.
+    add_item(
+        &mut store,
+        &tid,
+        "m-code-only",
+        "assistant",
+        "Fixed `https://github.com/org/repo/pull/101` and:\n```\nhttps://github.com/secret-org/private/pull/2\n```",
+        "2026-12-10T21:41:00Z",
+    )?;
+    store.event(&json!({
+        "threadId": tid,
+        "kind": "item",
+        "item": {
+            "id": "m-peer-prstatus",
+            "threadId": tid,
+            "kind": "peer",
+            "from": "captain-id",
+            "state": "complete",
+            "at": "2026-12-10T21:42:00Z",
+            "text": "PR #30936 merged; next export goes to acme/river-pilot. Also see P1 #5.",
+            "peer": {
+                "kind": "message",
+                "prStatus": "PR status from River Pilot, read from GitHub (not the sender's words):\nPR acme/workspace#30936 · MERGED · head 257f416\nPR acme/workspace#5 · MERGED · head 1111111\nPR acme/legacy#5 · MERGED · head 1111111\nPR acme/workspace#459 · CLOSED · head 2222222\nPR org/repo#101 · status unavailable: not found"
+            }
+        }
+    }))?;
+
+    let reply = store.thread_prs_with_context(
+        &tid,
+        15,
+        Some("https://github.com/acme/workspace".into()),
+        Some(&[]),
+    )?;
+    let urls: Vec<&str> = reply.mentioned.iter().map(|e| e.url.as_str()).collect();
+    assert_eq!(
+        urls,
+        vec!["https://github.com/acme/workspace/pull/30936"],
+        "must surface only real PR #30936 from prose/peer.prStatus and zero tool/code-span/bare-ordinal fixtures: {urls:?}"
+    );
+    assert!(
+        reply.mentioned[0].mentions[0].snippet.contains("#30936"),
+        "snippet must come from conversational prose, got: {:?}",
+        reply.mentioned[0].mentions
+    );
+    assert!(
+        !reply.mentioned[0].mentions[0]
+            .snippet
+            .contains("PR status from River Pilot"),
+        "snippet must not quote raw prStatus header"
+    );
+    Ok(())
+}
+
+#[test]
+fn not_a_pr_error_classifies_missing_repository_but_not_transient_or_auth_errors() {
+    assert!(is_not_a_pr_error(&anyhow::anyhow!(
+        "gh: Could not resolve to a Repository with the name 'org/repo'."
+    )));
+    assert!(is_not_a_pr_error(&anyhow::anyhow!(
+        "gh: Could not resolve to a Repository with the name 'secret-org/private'."
+    )));
+    assert!(!is_not_a_pr_error(&anyhow::anyhow!(
+        "HTTP 401: Bad credentials"
+    )));
+    assert!(!is_not_a_pr_error(&anyhow::anyhow!(
+        "Resource protected by organization SAML enforcement"
+    )));
+    assert!(!is_not_a_pr_error(&anyhow::anyhow!(
+        "HTTP 503: Service Unavailable"
+    )));
+}
+
+#[test]
+fn prose_snippet_anchors_outside_code_and_rejects_encoded_url_tails() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let tid = setup_thread(
+        &mut store,
+        "prose-anchor",
+        Some("https://github.com/acme/app"),
+    )?;
+    add_item(
+        &mut store,
+        &tid,
+        "m1",
+        "assistant",
+        "Earlier backtick `#418` was a code example.\n\nReal update: PR #418 is ready for merge.",
+        "2026-12-10T21:40:00Z",
+    )?;
+    add_item(
+        &mut store,
+        &tid,
+        "m2",
+        "assistant",
+        "Encoded examples https://github.com/org/repo/pull/2&#0000048;1 and https://github.com/org/repo/pull/2%301 must not fabricate #2.",
+        "2026-12-10T21:41:00Z",
+    )?;
+
+    let reply = store.thread_prs_with_context(
+        &tid,
+        15,
+        Some("https://github.com/acme/app".into()),
+        Some(&[]),
+    )?;
+    let urls: Vec<&str> = reply.mentioned.iter().map(|e| e.url.as_str()).collect();
+    assert_eq!(urls, vec!["https://github.com/acme/app/pull/418"]);
+    let snippet = &reply.mentioned[0].mentions[0].snippet;
+    assert!(
+        snippet.contains("Real update: PR #418"),
+        "snippet must anchor in prose rather than earlier inline code: {snippet}"
+    );
+    Ok(())
+}
+
+#[test]
+fn persistent_and_high_volume_threads_prioritize_open_bound_history_and_skip_watch_digests()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let now = Utc::now();
+
+    // 1. Ordinary worker thread: OPEN owned PR (older rowid) must rank ABOVE newer MERGED owned PRs.
+    let worker = setup_thread(&mut store, "worker", Some("https://github.com/acme/app"))?;
+    store.save_pr(
+        &worker,
+        json!({
+            "id": "https://github.com/acme/app/pull/100",
+            "url": "https://github.com/acme/app/pull/100",
+            "number": 100,
+            "title": "Still open draft",
+            "state": "OPEN",
+            "isDraft": true,
+            "lastCheckedAt": (now - Duration::hours(2)).to_rfc3339(),
+        }),
+    )?;
+    for n in 101..=105 {
+        store.save_pr(
+            &worker,
+            json!({
+                "id": format!("https://github.com/acme/app/pull/{n}"),
+                "url": format!("https://github.com/acme/app/pull/{n}"),
+                "number": n,
+                "title": format!("Merged #{n}"),
+                "state": "MERGED",
+                "isDraft": false,
+                "mergedAt": (now - Duration::minutes(106 - n)).to_rfc3339(),
+                "lastCheckedAt": now.to_rfc3339(),
+            }),
+        )?;
+    }
+    let worker_reply = store.thread_prs_with_context(
+        &worker,
+        15,
+        Some("https://github.com/acme/app".into()),
+        Some(&[]),
+    )?;
+    assert_eq!(
+        worker_reply.owned[0].number, 100,
+        "OPEN owned PR must appear first ahead of merged owned PRs"
+    );
+
+    // 2. Persistent coordinator thread with 61 owned PRs (1 OPEN, 10 merged <48h, 50 merged >7d),
+    //    watch digests, and 15 direct mentions (1 OPEN, 5 recent merged, 9 old merged >7d).
+    let captain = setup_thread(&mut store, "coord", Some("https://github.com/acme/app"))?;
+    let mut captain_thread = store.thread(&captain)?;
+    captain_thread.persistent = Some(crate::model::Persistence {
+        tick_secs: 3600,
+        failures: 0,
+        quiet_ticks: 0,
+        last_failure: None,
+        retry_after: None,
+    });
+    store.save_thread(&captain_thread)?;
+
+    store.save_pr(
+        &captain,
+        json!({
+            "id": "https://github.com/acme/app/pull/500",
+            "url": "https://github.com/acme/app/pull/500",
+            "number": 500,
+            "title": "Active open PR",
+            "state": "OPEN",
+            "isDraft": false,
+            "lastCheckedAt": now.to_rfc3339(),
+        }),
+    )?;
+    for i in 0..10i64 {
+        let n = 501 + i;
+        store.save_pr(
+            &captain,
+            json!({
+                "id": format!("https://github.com/acme/app/pull/{n}"),
+                "url": format!("https://github.com/acme/app/pull/{n}"),
+                "number": n,
+                "title": format!("Recent merged #{n}"),
+                "state": "MERGED",
+                "mergedAt": (now - Duration::hours(1 + i)).to_rfc3339(),
+                "lastCheckedAt": now.to_rfc3339(),
+            }),
+        )?;
+    }
+    for i in 0..50i64 {
+        let n = 600 + i;
+        store.save_pr(
+            &captain,
+            json!({
+                "id": format!("https://github.com/acme/app/pull/{n}"),
+                "url": format!("https://github.com/acme/app/pull/{n}"),
+                "number": n,
+                "title": format!("Ancient merged #{n}"),
+                "state": "MERGED",
+                "mergedAt": (now - Duration::days(10 + i)).to_rfc3339(),
+                "lastCheckedAt": (now - Duration::days(10 + i)).to_rfc3339(),
+            }),
+        )?;
+    }
+
+    // Watch digest item must NOT pollute mentioned list.
+    store.event(&json!({
+        "threadId": captain,
+        "kind": "item",
+        "item": {
+            "id": "watch-noise",
+            "threadId": captain,
+            "kind": "peer",
+            "from": "other-thread",
+            "state": "complete",
+            "at": now.to_rfc3339(),
+            "text": "Watched thread replied: merged https://github.com/acme/app/pull/9999",
+            "peer": {
+                "kind": "watch",
+                "prStatus": "PR status from River Pilot, read from GitHub (not the sender's words):\nPR acme/app#9999 · MERGED · head 1111111"
+            }
+        }
+    }))?;
+
+    // Old direct mentions (>7d ago)
+    for i in 0..9i64 {
+        let n = 700 + i;
+        let url = format!("https://github.com/acme/app/pull/{n}");
+        store.write_pr_preview_cache(
+            &url,
+            "pr",
+            &json!({"id": url, "url": url, "number": n, "title": format!("Old #{n}"), "state": "MERGED"}),
+            &now.to_rfc3339(),
+        )?;
+        add_item(
+            &mut store,
+            &captain,
+            &format!("old-{i}"),
+            "assistant",
+            &format!("Shipped #{n}"),
+            &(now - Duration::days(8 + i)).to_rfc3339(),
+        )?;
+    }
+    // Open mentioned PR (mentioned slightly earlier than recent merged)
+    let open_mention_url = "https://github.com/acme/app/pull/800";
+    store.write_pr_preview_cache(
+        open_mention_url,
+        "pr",
+        &json!({"id": open_mention_url, "url": open_mention_url, "number": 800, "title": "Open mention", "state": "OPEN", "isDraft": false}),
+        &now.to_rfc3339(),
+    )?;
+    add_item(
+        &mut store,
+        &captain,
+        "m-open",
+        "assistant",
+        "Reviewing #800 now.",
+        &(now - Duration::hours(6)).to_rfc3339(),
+    )?;
+    // 5 recent merged mentions (<48h)
+    for i in 0..5i64 {
+        let n = 801 + i;
+        let url = format!("https://github.com/acme/app/pull/{n}");
+        store.write_pr_preview_cache(
+            &url,
+            "pr",
+            &json!({"id": url, "url": url, "number": n, "title": format!("Recent #{n}"), "state": "MERGED"}),
+            &now.to_rfc3339(),
+        )?;
+        add_item(
+            &mut store,
+            &captain,
+            &format!("rec-{i}"),
+            "assistant",
+            &format!("Merged #{n}"),
+            &(now - Duration::hours(1 + i)).to_rfc3339(),
+        )?;
+    }
+
+    // Uncached mention from 3 days ago (>48h) AND an expired CLOSED preview (checked 30m ago,
+    // past the 10m CLOSED TTL) from 3 days ago must both remain eligible for hydration so a
+    // still-OPEN or reopened PR mentioned >48h ago is not hidden behind stale cache state.
+    add_item(
+        &mut store,
+        &captain,
+        "uncached-old",
+        "assistant",
+        "Waiting on #850…",
+        &(now - Duration::days(3)).to_rfc3339(),
+    )?;
+    let stale_closed_url = "https://github.com/acme/app/pull/851";
+    store.write_pr_preview_cache(
+        stale_closed_url,
+        "pr",
+        &json!({
+            "id": stale_closed_url,
+            "url": stale_closed_url,
+            "number": 851,
+            "title": "Previously closed PR that may have reopened",
+            "state": "CLOSED",
+            "closedAt": (now - Duration::days(3)).to_rfc3339(),
+        }),
+        &(now - Duration::minutes(30)).to_rfc3339(),
+    )?;
+    add_item(
+        &mut store,
+        &captain,
+        "stale-closed-old",
+        "assistant",
+        "Check #851 again.",
+        &(now - Duration::days(3)).to_rfc3339(),
+    )?;
+
+    // 2a. Legacy caller (`bound_owned = false`, no `boundOwned: true` input) receives all 61 owned
+    //     PRs (sorted OPEN-first) so older clients without `hasMoreOwned` support never lose history.
+    let legacy_reply = store.thread_prs_with_context(
+        &captain,
+        15,
+        Some("https://github.com/acme/app".into()),
+        Some(&[]),
+    )?;
+    assert_eq!(
+        legacy_reply.owned.len(),
+        61,
+        "legacy caller without boundOwned opt-in must receive full owned list"
+    );
+    assert!(!legacy_reply.has_more_owned);
+    assert_eq!(
+        legacy_reply.owned[0].number, 500,
+        "OPEN owned PR must be first"
+    );
+
+    // 2b. New caller (`bound_owned = true`) receives bounded owned PRs (1 OPEN + 5 recent = 6).
+    let reply = store.thread_prs_with_context_for_peer(
+        &captain,
+        15,
+        Some("https://github.com/acme/app".into()),
+        Some(&[]),
+        &std::collections::HashSet::new(),
+        true,
+        false,
+    )?;
+    // Owned: 1 OPEN + 5 recent terminal = 6 (NOT all 61!)
+    assert_eq!(reply.owned.len(), 6, "persistent owned PRs must be bounded");
+    assert_eq!(reply.total_owned, 61);
+    assert!(reply.has_more_owned);
+    assert_eq!(reply.owned[0].number, 500, "OPEN owned PR must be first");
+    // Mentioned: OPEN #800 first, then 5 recent merged + uncached #850 + expired CLOSED #851, zero watch #9999, zero cached >48h old #700..708!
+    let mentioned_nums: Vec<u64> = reply.mentioned.iter().map(|e| e.number).collect();
+    assert_eq!(
+        mentioned_nums[0], 800,
+        "OPEN mentioned PR must rank ahead of more recently mentioned merged PRs"
+    );
+    assert!(
+        mentioned_nums.contains(&850) && mentioned_nums.contains(&851),
+        "uncached and expired-CLOSED mentions >48h ago must stay eligible for refresh: {mentioned_nums:?}"
+    );
+    assert!(
+        !mentioned_nums.contains(&9999),
+        "watch digest mentions must not flood mentioned PRs"
+    );
+    assert!(
+        mentioned_nums.iter().all(|&n| n >= 800),
+        "persistent thread default view must exclude confirmed >48h merged mentions: {mentioned_nums:?}"
+    );
+    assert!(
+        reply.has_more,
+        "older mentions remain reachable via hasMore"
+    );
+    Ok(())
+}
+
+#[test]
+fn peer_pr_status_respects_withheld_threads_and_pr_ownership() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let public_tid = setup_thread(
+        &mut store,
+        "public-thread",
+        Some("https://github.com/acme/app"),
+    )?;
+    let private_tid = setup_thread(
+        &mut store,
+        "private-thread",
+        Some("https://github.com/acme/app"),
+    )?;
+    store.save_pr(
+        &private_tid,
+        json!({
+            "id": "https://github.com/secret-org/secret-repo/pull/201",
+            "url": "https://github.com/secret-org/secret-repo/pull/201",
+            "number": 201,
+            "title": "SECRET_PR",
+            "state": "OPEN",
+        }),
+    )?;
+
+    // 1. Peer message whose `peer.prStatus` mixes a public OPEN PR with a withheld PR must be skipped.
+    store.event(&json!({
+        "threadId": public_tid,
+        "kind": "item",
+        "item": {
+            "id": "peer-mixed-prstatus",
+            "threadId": public_tid,
+            "kind": "peer",
+            "from": "other-public-thread",
+            "state": "complete",
+            "at": "2026-12-10T22:00:00Z",
+            "text": "Status update for #500 and secret work.",
+            "peer": {
+                "kind": "message",
+                "prStatus": "PR status from River Pilot, read from GitHub (not the sender's words):\nPR acme/app#500 · 2 passed · 0 failed · 0 pending · head 1111111\nPR secret-org/secret-repo#201 · 1 passed · 0 failed · 0 pending · head 2222222"
+            }
+        }
+    }))?;
+    // 2. Peer message sent `from` a withheld thread must be skipped completely.
+    store.event(&json!({
+        "threadId": public_tid,
+        "kind": "item",
+        "item": {
+            "id": "peer-from-private",
+            "threadId": public_tid,
+            "kind": "peer",
+            "from": private_tid,
+            "state": "complete",
+            "at": "2026-12-10T22:01:00Z",
+            "text": "Private sender mentions #501.",
+            "peer": {
+                "kind": "message",
+                "prStatus": "PR status from River Pilot, read from GitHub (not the sender's words):\nPR acme/app#501 · MERGED · head 3333333"
+            }
+        }
+    }))?;
+    // 3. Clean public peer message with verified `peer.prStatus` still surfaces.
+    store.event(&json!({
+        "threadId": public_tid,
+        "kind": "item",
+        "item": {
+            "id": "peer-clean",
+            "threadId": public_tid,
+            "kind": "peer",
+            "from": "other-public-thread",
+            "state": "complete",
+            "at": "2026-12-10T22:02:00Z",
+            "text": "Tracking #502 alongside acme/other-repo.",
+            "peer": {
+                "kind": "message",
+                "prStatus": "PR status from River Pilot, read from GitHub (not the sender's words):\nPR acme/app#502 · MERGED · head 4444444"
+            }
+        }
+    }))?;
+
+    let withheld = std::collections::HashSet::from([private_tid]);
+    let reply = store.thread_prs_with_context_for_peer(
+        &public_tid,
+        15,
+        Some("https://github.com/acme/app".into()),
+        Some(&[]),
+        &withheld,
+        false,
+        false,
+    )?;
+    let rendered = serde_json::to_string(&reply)?;
+    assert!(
+        !rendered.contains("secret-org")
+            && !rendered.contains("secret-repo")
+            && !rendered.contains("SECRET_PR")
+            && !rendered.contains("/501"),
+        "withheld peer.prStatus leaked: {rendered}"
+    );
+    let urls: Vec<&str> = reply.mentioned.iter().map(|e| e.url.as_str()).collect();
+    assert_eq!(urls, vec!["https://github.com/acme/app/pull/502"]);
+    Ok(())
+}
+
+#[test]
+fn unowned_bare_mentions_require_at_least_100_while_explicit_and_owned_always_show() -> Result<()> {
+    let now = Utc::now();
+
+    // Table covering the side-panel rule:
+    // - unowned unqualified bare `#N` is shown only when `N >= 100`
+    // - explicit references (`owner/repo#N`, `repo#N`, full URL) and owned PRs of any number always show
+    // - prose ordinals (`P2 #8`, `Priority #1`) are hidden
+    // (label, message_text, attach_owned_number, expected_owned, expected_mentioned)
+    struct Case {
+        label: &'static str,
+        text: &'static str,
+        owned: Option<u64>,
+        expect_owned: &'static [u64],
+        expect_mentioned: &'static [u64],
+    }
+    let table: &[Case] = &[
+        Case {
+            label: "bare #8 unowned -> hidden",
+            text: "Check #8.",
+            owned: None,
+            expect_owned: &[],
+            expect_mentioned: &[],
+        },
+        Case {
+            label: "P2 #8 ordinal -> hidden",
+            text: "See P2 #8 for details.",
+            owned: None,
+            expect_owned: &[],
+            expect_mentioned: &[],
+        },
+        Case {
+            label: "Priority #1 ordinal -> hidden",
+            text: "Ship Priority #1 first.",
+            owned: None,
+            expect_owned: &[],
+            expect_mentioned: &[],
+        },
+        Case {
+            label: "bare #99 unowned -> hidden",
+            text: "Check #99.",
+            owned: None,
+            expect_owned: &[],
+            expect_mentioned: &[],
+        },
+        Case {
+            label: "bare #8 owned -> shown in owned",
+            text: "Check #8.",
+            owned: Some(8),
+            expect_owned: &[8],
+            expect_mentioned: &[],
+        },
+        Case {
+            label: "bare #100 unowned -> shown",
+            text: "Check #100.",
+            owned: None,
+            expect_owned: &[],
+            expect_mentioned: &[100],
+        },
+        Case {
+            label: "bare #30936 unowned (with ellipsis) -> shown",
+            text: "Waiting on #30936…",
+            owned: None,
+            expect_owned: &[],
+            expect_mentioned: &[30936],
+        },
+        Case {
+            label: "qualified acme/app#8 -> shown",
+            text: "Check acme/app#8.",
+            owned: None,
+            expect_owned: &[],
+            expect_mentioned: &[8],
+        },
+        Case {
+            label: "short repo app#8 -> shown",
+            text: "Check app#8.",
+            owned: None,
+            expect_owned: &[],
+            expect_mentioned: &[8],
+        },
+        Case {
+            label: "full URL /pull/8 -> shown",
+            text: "Check https://github.com/acme/app/pull/8.",
+            owned: None,
+            expect_owned: &[],
+            expect_mentioned: &[8],
+        },
+        Case {
+            label: "left-boundary barapp#8 + bare #8 -> hidden",
+            text: "Compare barapp#8 and #8.",
+            owned: None,
+            expect_owned: &[],
+            expect_mentioned: &[],
+        },
+    ];
+
+    for case in table {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path())?;
+        let tid = setup_thread(&mut store, "rule-case", Some("https://github.com/acme/app"))?;
+        if let Some(n) = case.owned {
+            let url = format!("https://github.com/acme/app/pull/{n}");
+            store.save_pr(
+                &tid,
+                json!({
+                    "id": url,
+                    "url": url,
+                    "number": n,
+                    "title": format!("Owned #{n}"),
+                    "state": "OPEN",
+                    "isDraft": false,
+                    "lastCheckedAt": now.to_rfc3339(),
+                }),
+            )?;
+        }
+        add_item(
+            &mut store,
+            &tid,
+            "m1",
+            "assistant",
+            case.text,
+            &now.to_rfc3339(),
+        )?;
+
+        // Check both routine read and manual Refresh (`include_not_pr = true`) obey the same rule.
+        for include_not_pr in [false, true] {
+            let reply = store.thread_prs_with_context_for_peer(
+                &tid,
+                15,
+                Some("https://github.com/acme/app".into()),
+                Some(&["acme/app".into()]),
+                &std::collections::HashSet::new(),
+                true,
+                include_not_pr,
+            )?;
+            let got_owned: Vec<u64> = reply.owned.iter().map(|e| e.number).collect();
+            let got_mentioned: Vec<u64> = reply.mentioned.iter().map(|e| e.number).collect();
+            assert_eq!(
+                got_owned.as_slice(),
+                case.expect_owned,
+                "{} (include_not_pr={include_not_pr}): owned mismatch",
+                case.label
+            );
+            assert_eq!(
+                got_mentioned.as_slice(),
+                case.expect_mentioned,
+                "{} (include_not_pr={include_not_pr}): mentioned mismatch",
+                case.label
+            );
+        }
+    }
+
+    // Message-established repositories (inline qualified ref, reference-style Markdown link,
+    // heading URL, and unused reference definition) allow short refs like `hardware#1175` while
+    // keeping snippet anchors in body prose outside headings and code.
+    let short_known = Known {
+        workspace: Some("https://github.com/acme/widgets".into()),
+        prs: PrContext::Known(vec![]),
+        listed: Some(vec![]),
+    };
+    let short_urls: Vec<String> = extract_prose_prs(
+        "Landed acme/hardware#1174, then hardware#1175; waiting on hardware#1176…",
+        &short_known,
+    )
+    .into_iter()
+    .map(|p| p.url)
+    .collect();
+    assert_eq!(
+        short_urls,
+        vec![
+            "https://github.com/acme/hardware/pull/1174",
+            "https://github.com/acme/hardware/pull/1175",
+            "https://github.com/acme/hardware/pull/1176",
+        ]
+    );
+    let ref_link_urls: Vec<String> = extract_prose_prs(
+        "Check [hardware][r] hardware#1175.\n\n[r]: https://github.com/other/hardware",
+        &short_known,
+    )
+    .into_iter()
+    .map(|p| p.url)
+    .collect();
+    assert_eq!(
+        ref_link_urls,
+        vec!["https://github.com/other/hardware/pull/1175"]
+    );
+    let heading_extracted = extract_prose_prs(
+        "## https://github.com/other/hardware\n\nShip hardware#1175 now.",
+        &short_known,
+    );
+    assert_eq!(
+        heading_extracted
+            .iter()
+            .map(|p| p.url.as_str())
+            .collect::<Vec<_>>(),
+        vec!["https://github.com/other/hardware/pull/1175"]
+    );
+    assert!(
+        heading_extracted[0].start > "## https://github.com/other/hardware".len(),
+        "snippet anchor must stay in body prose outside heading"
+    );
+    let unused_ref_urls: Vec<String> = extract_prose_prs(
+        "Ship hardware#1176 now.\n\n[unused]: https://github.com/other/hardware",
+        &short_known,
+    )
+    .into_iter()
+    .map(|p| p.url)
+    .collect();
+    assert_eq!(
+        unused_ref_urls,
+        vec!["https://github.com/other/hardware/pull/1176"]
+    );
+
+    // Manual Refresh (`include_not_pr = true`) bypasses fresh negative `not_pr` cache entries
+    // so a private repo inaccessible before credential/SSO fixes can recover immediately.
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let retry_tid = setup_thread(
+        &mut store,
+        "not-pr-retry",
+        Some("https://github.com/acme/private-repo"),
+    )?;
+    let priv_pr_url = "https://github.com/acme/private-repo/pull/420";
+    store.write_pr_preview_cache(priv_pr_url, "not_pr", &json!({}), &now.to_rfc3339())?;
+    add_item(
+        &mut store,
+        &retry_tid,
+        "r1",
+        "assistant",
+        "Check https://github.com/acme/private-repo/pull/420.",
+        &now.to_rfc3339(),
+    )?;
+    let normal = store.thread_prs_with_context_for_peer(
+        &retry_tid,
+        15,
+        Some("https://github.com/acme/private-repo".into()),
+        Some(&[]),
+        &std::collections::HashSet::new(),
+        true,
+        false,
+    )?;
+    assert!(normal.mentioned.is_empty());
+    let refreshed = store.thread_prs_with_context_for_peer(
+        &retry_tid,
+        15,
+        Some("https://github.com/acme/private-repo".into()),
+        Some(&[]),
+        &std::collections::HashSet::new(),
+        true,
+        true,
+    )?;
+    assert_eq!(refreshed.mentioned.len(), 1);
+    assert_eq!(refreshed.mentioned[0].url, priv_pr_url);
+    assert!(refreshed.mentioned[0].needs_refresh);
+    Ok(())
+}
+
+#[test]
+fn peer_never_reads_host_global_preview_cache_even_with_include_not_pr() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path())?;
+    let now = Utc::now();
+    let priv_tid = setup_thread(
+        &mut store,
+        "priv-holder",
+        Some("https://github.com/acme/shared"),
+    )?;
+    let pub_owner = setup_thread(
+        &mut store,
+        "pub-owner",
+        Some("https://github.com/acme/shared"),
+    )?;
+    let pub_reader = setup_thread(
+        &mut store,
+        "pub-reader",
+        Some("https://github.com/acme/shared"),
+    )?;
+
+    // Authorized public PR #500 owned by another public thread in `prs`.
+    store.save_pr(
+        &pub_owner,
+        json!({
+            "id": "https://github.com/acme/shared/pull/500",
+            "url": "https://github.com/acme/shared/pull/500",
+            "number": 500,
+            "title": "PUBLIC_OWNED_PR_500",
+            "state": "OPEN",
+            "isDraft": false,
+            "lastCheckedAt": now.to_rfc3339(),
+        }),
+    )?;
+    // PR #600 present ONLY in host-global `pr_preview_cache` (e.g. hydrated from a private thread).
+    store.write_pr_preview_cache(
+        "https://github.com/acme/shared/pull/600",
+        "pr",
+        &json!({
+            "id": "https://github.com/acme/shared/pull/600",
+            "url": "https://github.com/acme/shared/pull/600",
+            "number": 600,
+            "title": "HOST_GLOBAL_PREVIEW_ONLY",
+            "state": "OPEN",
+            "isDraft": false,
+        }),
+        &now.to_rfc3339(),
+    )?;
+    add_item(
+        &mut store,
+        &pub_reader,
+        "m1",
+        "assistant",
+        "Checking #500 and #600.",
+        &now.to_rfc3339(),
+    )?;
+
+    let withheld = std::collections::HashSet::from([priv_tid]);
+    for include_not_pr in [false, true] {
+        let reply = store.thread_prs_with_context_for_peer(
+            &pub_reader,
+            15,
+            Some("https://github.com/acme/shared".into()),
+            Some(&["acme/shared".into()]),
+            &withheld,
+            true,
+            include_not_pr,
+        )?;
+        let rendered = serde_json::to_string(&reply)?;
+        assert!(
+            !rendered.contains("HOST_GLOBAL_PREVIEW_ONLY"),
+            "peer (include_not_pr={include_not_pr}) must never read host-global pr_preview_cache: {rendered}"
+        );
+        let entry_500 = reply
+            .mentioned
+            .iter()
+            .find(|e| e.number == 500)
+            .expect("public #500 present");
+        assert_eq!(
+            entry_500.pr.as_ref().and_then(|p| p["title"].as_str()),
+            Some("PUBLIC_OWNED_PR_500"),
+            "authorized non-withheld prs row must still hydrate for peers"
+        );
+        let entry_600 = reply
+            .mentioned
+            .iter()
+            .find(|e| e.number == 600)
+            .expect("#600 remains eligible for fresh hydration");
+        assert!(
+            entry_600.pr.is_none(),
+            "host-global preview cache row must stay hidden from peers (pr=None)"
+        );
+    }
+    Ok(())
 }

@@ -24,7 +24,7 @@ yourself, see
 
 ## 1. Allow phones on your computer
 
-In River Pilot, open **Settings → Connections → Phones** and turn on **Allow phones
+In River Pilot, open **Settings → Phones** and turn on **Allow phones
 to connect**. It is off until you do; while it is off, River Pilot contacts nothing
 for phones.
 
@@ -155,7 +155,7 @@ click.
 
 ## Paired phones
 
-Settings → Connections → Phones lists every paired phone, most recently
+Settings → Phones lists every paired phone, most recently
 active first. Each shows:
 
 - its name;

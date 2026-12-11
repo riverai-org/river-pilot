@@ -300,7 +300,7 @@ it for ordinary local installation ownership. It requires
 ### Connecting to a shared daemon over SSH
 
 Add the shared daemon's SSH destination (such as `user@shared-host`) in
-**Settings → Connections → Hosts** like any other host. When the remote daemon
+**Settings → Hosts** like any other host. When the remote daemon
 has `shared-daemon.toml` with `enabled = true`, the handshake detects shared
 mode automatically and connects one-way in your main River Pilot window: the shared
 daemon's threads replicate into your window and can be steered there, while your

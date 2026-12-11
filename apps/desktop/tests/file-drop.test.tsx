@@ -1495,3 +1495,60 @@ it('names pasted pictures Image N, and offers them to @ by that name as a chip',
   // Let the caret move the completion asked for land here, not in a later test.
   await act(() => new Promise<void>((done) => requestAnimationFrame(() => done())));
 });
+
+it('a sent message with pasted file and picture chips never contains chip padding (\\u202f / \\u2007)', async () => {
+  const pdfPath = `/home/u/.local/share/river-pilot/attachments/${'a1'.repeat(32)}.pdf`;
+  const picPath = `/home/u/.local/share/river-pilot/attachments/${'b2'.repeat(32)}.png`;
+  vi.mocked(saveAttachment)
+    .mockResolvedValueOnce({
+      path: pdfPath,
+      name: 'image.pdf',
+      mediaType: 'application/pdf',
+    })
+    .mockResolvedValueOnce({
+      path: picPath,
+      name: 'shot.png',
+      mediaType: 'image/png',
+    });
+
+  const input = message();
+  input.focus();
+  await act(async () => insertText(input, 'Compare with'));
+  input.setSelectionRange('Compare'.length, 'Compare'.length);
+  await act(async () => {
+    paste(input, [new File(['pdf'], 'image.pdf', { type: 'application/pdf' })]);
+  });
+  await until(() => container.querySelectorAll('.tray > li:not([aria-busy])').length === 1);
+
+  await act(async () => {
+    paste(input, [new File(['png'], 'shot.png', { type: 'image/png' })]);
+  });
+  await until(() => container.querySelectorAll('.tray > li:not([aria-busy])').length === 2);
+
+  // Mention the attached picture via @ so both a file chip (\u202f) and a picture chip
+  // (\u202f + \u2007\u2007) appear in the composer textarea.
+  input.setSelectionRange(input.value.length, input.value.length);
+  await act(async () => insertText(input, ' @image1'));
+  const option = [...container.querySelectorAll('[role="option"]')].find(
+    (item) => item.querySelector('strong')?.textContent === 'Image 1',
+  )!;
+  await act(async () =>
+    option.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })),
+  );
+
+  // The shown textarea text carries chip padding (\u202f and \u2007\u2007), while the written
+  // draft and sent prompt never contain either padding character.
+  expect(input.value).toBe(
+    `Compare ${chipText('image.pdf', false)} with ${chipText('Image 1', true)} `,
+  );
+  expect(input.value).toContain('\u202f');
+  expect(input.value).toContain('\u2007');
+  expect(written()).not.toContain('\u202f');
+  expect(written()).not.toContain('\u2007');
+
+  const delivered = await sent();
+  expect(delivered.prompt).toBe(`Compare [image.pdf](<${pdfPath}>) with [Image 1](<${picPath}>) `);
+  expect(delivered.prompt).not.toContain('\u202f');
+  expect(delivered.prompt).not.toContain('\u2007');
+  await act(() => new Promise<void>((done) => requestAnimationFrame(() => done())));
+});

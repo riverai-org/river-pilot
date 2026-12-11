@@ -38,7 +38,7 @@ export type SetConnection = <K extends keyof ConnectionsConfig>(
 ) => void;
 
 /**
- * Settings → Connections → Phones: phones that reach this host over Iroh,
+ * Settings → Phones: phones that reach this host over Iroh,
  * encrypted end to end, directly or through a relay. A daemon from before
  * Iroh keeps its own controls (`PhoneSettingsV1`).
  */

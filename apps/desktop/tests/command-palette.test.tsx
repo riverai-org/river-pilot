@@ -316,8 +316,10 @@ it('lists no files without an open thread', async () => {
 it('finds moved settings by the names they had before', async () => {
   await show();
   for (const [query, name, page] of [
-    ['hosts', 'Hosts', 'Connections'],
-    ['phones', 'Phones', 'Connections'],
+    ['hosts', 'Hosts', 'Settings'],
+    ['phones', 'Phones', 'Settings'],
+    ['connections', 'Hosts', 'Settings'],
+    ['connections', 'Phones', 'Settings'],
     ['providers', 'Providers', 'Providers'],
     ['web search', 'Web search', 'Agent'],
   ]) {
@@ -334,8 +336,7 @@ it('opens Settings on the chosen group', async () => {
   expect(options().map(title)).toEqual(['Phones']);
   await press('Enter');
   expect(handlers.openSettings).toHaveBeenCalledExactlyOnceWith({
-    page: 'connections',
-    group: 'Phones',
+    page: 'phones',
   });
 });
 

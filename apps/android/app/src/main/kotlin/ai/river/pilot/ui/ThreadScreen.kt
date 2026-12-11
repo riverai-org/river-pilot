@@ -22,8 +22,12 @@ import ai.river.pilot.kit.Sought
 import ai.river.pilot.kit.ThreadKey
 import ai.river.pilot.kit.ThreadMark
 import ai.river.pilot.kit.ThreadStatus
+import ai.river.pilot.kit.isUnpairedHost
 import ai.river.pilot.kit.mark
 import ai.river.pilot.kit.owner
+import ai.river.pilot.kit.ownerHostName
+import ai.river.pilot.kit.threadTitle
+import androidx.core.text.BidiFormatter
 import ai.river.pilot.kit.ThreadSyncStatus
 import ai.river.pilot.kit.TranscriptEntry
 import ai.river.pilot.kit.TurnReading
@@ -51,6 +55,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -111,6 +116,8 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 private const val BOTTOM = "bottom"
@@ -131,6 +138,46 @@ private val workSelection = listSaver<TranscriptEntry.Work?, String>(
 /** An index past the end is clamped to the last row when the list is next measured. */
 private suspend fun LazyListState.scrollToEnd() = scrollToItem(Int.MAX_VALUE)
 
+/**
+ * Narrow derived slice for a thread whose owner host is not yet loaded. Returning `null` whenever
+ * the thread itself is present lets `distinctUntilChanged()` ignore every background event from
+ * other computers so an open thread never recomposes when another host streams.
+ */
+internal data class FallbackHostInfo(
+    val unpaired: Boolean,
+    val ownerHostName: String?,
+    val fallbackTitle: String?,
+)
+
+internal fun computeFallbackHostInfo(
+    key: ThreadKey,
+    hosts: List<HostState>,
+    pairedHostIds: Set<String>,
+    connection: ConnectionState,
+    pairedName: String?,
+): FallbackHostInfo? {
+    if (hosts.firstOrNull { it.id == key.host }?.thread(key.thread) != null) return null
+    return FallbackHostInfo(
+        unpaired = isUnpairedHost(key.host, hosts, pairedHostIds, connection),
+        ownerHostName = hosts.ownerHostName(key.host, key.thread, pairedName),
+        fallbackTitle = hosts.threadTitle(key.thread)?.takeIf { it.isNotBlank() },
+    )
+}
+
+internal fun initialFallbackHostInfo(
+    store: ai.river.pilot.kit.ThreadStore,
+    key: ThreadKey,
+    pairedHostIds: Set<String>,
+    pairedName: String?,
+): FallbackHostInfo? =
+    computeFallbackHostInfo(
+        key,
+        store.hosts.value,
+        pairedHostIds,
+        store.connection.value,
+        pairedName,
+    )
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ThreadScreen(
@@ -138,12 +185,28 @@ fun ThreadScreen(
     key: ThreadKey,
     onBack: () -> Unit,
     onSettings: () -> Unit,
+    onPairHost: (hostId: String, hostName: String?) -> Unit = model::pairHost,
 ) {
     val store = model.store
     val hostState by remember(store, key.host) { store.observeHost(key.host) }.collectAsStateWithLifecycle(store.host(key.host))
     val host = hostState
     val scope = rememberCoroutineScope()
     val connection by store.connection.collectAsStateWithLifecycle()
+    val pairedHostIds = remember(model.pairings) { model.pairings.mapTo(HashSet()) { it.hostId } }
+    val pairedName = remember(model.pairings, key.host) { model.pairingFor(key.host)?.hostName }
+    val fallbackInfo by
+        remember(store, key, pairedHostIds, pairedName) {
+            combine(store.hosts, store.connection) { hosts, conn ->
+                computeFallbackHostInfo(key, hosts, pairedHostIds, conn, pairedName)
+            }.distinctUntilChanged()
+        }.collectAsStateWithLifecycle(
+            remember(store, key, pairedHostIds, pairedName) {
+                initialFallbackHostInfo(store, key, pairedHostIds, pairedName)
+            }
+        )
+    val unpairedHost = fallbackInfo?.unpaired == true
+    val ownerHostName = fallbackInfo?.ownerHostName
+    val fallbackTitle = fallbackInfo?.fallbackTitle
     val thread = host?.thread(key.thread)
     var stop by remember(key) { mutableStateOf(ActionSubmission()) }
     var work by rememberSaveable(key.host, key.thread, stateSaver = workSelection) { mutableStateOf<TranscriptEntry.Work?>(null) }
@@ -203,8 +266,16 @@ fun ThreadScreen(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = ConversationColors.page),
                 expandedHeight = RiverPilotMetrics.topBarHeight,
                 title = {
-                    if (thread == null) Text(stringResource(R.string.conversation_title), style = MaterialTheme.typography.titleMedium)
-                    else ThreadHeading(thread, host)
+                    if (thread == null) {
+                        Text(
+                            fallbackTitle ?: stringResource(R.string.conversation_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    } else {
+                        ThreadHeading(thread, host)
+                    }
                 },
                 navigationIcon = {
                     IconButton(onClick = onBack, modifier = Modifier.testTag("back")) {
@@ -285,12 +356,29 @@ fun ThreadScreen(
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     when {
                         host?.error != null -> Unavailable(stringResource(R.string.conversation_unavailable))
+                        unpairedHost -> {
+                            val displayOwner =
+                                ownerHostName?.let { BidiFormatter.getInstance().unicodeWrap(it) }
+                                    ?: stringResource(R.string.conversation_another_computer)
+                            Unavailable(
+                                title = stringResource(R.string.conversation_host_not_paired_title),
+                                modifier = Modifier.testTag("thread-host-not-paired"),
+                                description = stringResource(R.string.conversation_host_not_paired, displayOwner),
+                            ) {
+                                Button(
+                                    onClick = { onPairHost(key.host, ownerHostName) },
+                                    modifier = Modifier.padding(top = 8.dp).testTag("add-thread-computer"),
+                                ) {
+                                    Text(stringResource(R.string.conversation_add_computer))
+                                }
+                            }
+                        }
                         host == null -> Unavailable(stringResource(R.string.conversation_waiting_host))
                         host.snapshot == null -> Unavailable(stringResource(R.string.work_loading))
                         else -> Unavailable(stringResource(R.string.conversation_gone))
                     }
                 }
-                SyncStrip(model, key)
+                if (!unpairedHost) SyncStrip(model, key)
             }
         }
     }

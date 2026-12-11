@@ -621,25 +621,25 @@ export const scenes = {
     opens: 'river-pilot-open-settings',
   }),
   phones: phonesScene(
-    'Settings → Connections → Phones on a computer the update moved to Iroh: the once-only notice, public relays, and two phones, one direct and one relayed. Connections is the fifth page.',
+    'Settings → Phones on a computer the update moved to Iroh: the once-only notice, public relays, and two phones, one direct and one relayed. Phones is the sixth page.',
     { state: 'open', expiresAt: Date.now() + 10 * 60_000, remaining: 600 },
   ),
   'phones-allow': phonesScene(
-    'Phones, with a phone waiting for Allow once Pair a phone is clicked: its name, its model and its six digits. Connections is the fifth page.',
+    'Phones, with a phone waiting for Allow once Pair a phone is clicked: its name, its model and its six digits. Phones is the sixth page.',
     waitingPhone,
   ),
   'phones-moving': phonesScene(
-    'Phones while the move from wss:// waits for its name to resolve: only the switch, where older apps connect, and the paired phone. Connections is the fifth page.',
+    'Phones while the move from wss:// waits for its name to resolve: only the switch, where older apps connect, and the paired phone. Phones is the sixth page.',
     { state: 'closed' },
     movingStatus,
   ),
   'phones-move-now': phonesScene(
-    'Phones while the move from wss:// waits for a name that is gone: where phones connect now, chosen on the click. Connections is the fifth page.',
+    'Phones while the move from wss:// waits for a name that is gone: where phones connect now, chosen on the click. Phones is the sixth page.',
     { state: 'closed' },
     goneStatus,
   ),
   'phones-leaked': phonesScene(
-    'Phones, with a code two phones presented, once Pair a phone is clicked: both refused, and the code may have been seen. Connections is the fifth page.',
+    'Phones, with a code two phones presented, once Pair a phone is clicked: both refused, and the code may have been seen. Phones is the sixth page.',
     { state: 'leaked' },
   ),
   question: scene(
@@ -785,7 +785,7 @@ export const scenes = {
   ),
   changes: changesScene(),
   'linked-hosts': scene(
-    'Settings with two linked hosts: this computer signed one in to its Example sign-in, and could not sign the other in. Hosts is on the first page; scroll to it.',
+    'Settings with two linked hosts: this computer signed one in to its Example sign-in, and could not sign the other in. Hosts is the fifth page.',
     {
       rows,
       snapshot,

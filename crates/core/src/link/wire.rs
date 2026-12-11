@@ -255,6 +255,11 @@ pub const MEMORY: &str = "memory";
 /// since one from before would drop the unknown operation unanswered.
 pub const MEMORY_CONFIRM: &str = "memory_confirm";
 
+/// A daemon capability: `pr_index` accepts `maxBytes` and `cursor` for
+/// byte-bounded keyset pagination with lean PR rows, keeping every wire
+/// reply under the link budget.
+pub const PR_INDEX_PAGED: &str = "pr_index_paged";
+
 /// A daemon capability: it runs the `pr_preview` workflow, so a window may
 /// show a PR's status and preview on a chat link to it.
 pub const PR_PREVIEW: &str = "pr_preview";

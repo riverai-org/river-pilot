@@ -634,6 +634,8 @@ data class SidebarThread(
     val status: ThreadStatus,
     val unread: Boolean,
     val compacting: Boolean? = null,
+    /** Optional display name of the owning host; omitted by current daemons until a future daemon release populates it. */
+    val hostName: String? = null,
 ) {
     val thread: RiverPilotThread
         get() =

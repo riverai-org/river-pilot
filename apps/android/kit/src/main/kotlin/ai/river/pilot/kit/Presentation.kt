@@ -84,10 +84,11 @@ object ThreadGrouping {
                 val key = "${host.id}/${thread.placement.name.lowercase()}/$group"
                 val ownerId = sidebar[thread.id]?.host ?: host.id
                 val owner = owners[ownerId]
+                val sidebarHostName = sidebar[thread.id]?.hostName?.let(::displayPairingName)?.takeIf { it.isNotEmpty() }
                 val row =
                     ThreadRow(
                         hostId = ownerId,
-                        hostName = owner?.name ?: ownerId,
+                        hostName = owner?.name ?: sidebarHostName ?: ownerId,
                         hostOnline = owner?.online == true,
                         thread = thread,
                         attention = attention(thread, thread.id in waitingByOwner[ownerId].orEmpty()),
@@ -146,6 +147,53 @@ object ThreadGrouping {
         if (minutes < 60) return "${minutes}m ago"
         val hours = minutes / 60
         return if (hours < 24) "${hours}h ago" else "${hours / 24}d ago"
+    }
+}
+
+/**
+ * Whether `hostId` belongs to a computer not paired with (and not advertised to) this phone.
+ *
+ * A host currently in `hosts` (online, syncing, or cached) or in `pairedHostIds` is known/paired,
+ * never unpaired: while a paired host is temporarily unreachable or reconnecting, callers keep the
+ * waiting/offline state instead of claiming it is not paired. When `pairedHostIds` is empty
+ * (single-relay test harnesses), a missing host is treated as unpaired only once the relay is open
+ * and another host has delivered its snapshot.
+ */
+fun isUnpairedHost(
+    hostId: String,
+    hosts: List<HostState>,
+    pairedHostIds: Set<String>,
+    connection: ConnectionState,
+): Boolean {
+    if (hosts.any { it.id == hostId }) return false
+    if (hostId in pairedHostIds) return false
+    if (pairedHostIds.isNotEmpty()) return true
+    return connection == ConnectionState.Open && hosts.any { it.online && it.snapshot != null }
+}
+
+/**
+ * Display name for `hostId` from live host state, a saved pairing, or optional sidebar host
+ * metadata (`SidebarThread.hostName`, which current daemons do not yet emit), sanitized for
+ * display. Returns null when only a raw host ID is known so callers fall back to "another
+ * computer" rather than exposing a UUID.
+ */
+fun List<HostState>.ownerHostName(
+    hostId: String,
+    threadId: String? = null,
+    pairedName: String? = null,
+): String? {
+    fun clean(raw: String?): String? = raw?.let(::displayPairingName)?.takeIf { it.isNotEmpty() }
+    clean(firstOrNull { it.id == hostId }?.name)?.let { return it }
+    clean(pairedName)?.let { return it }
+    if (threadId != null) {
+        firstNotNullOfOrNull { host ->
+            host.snapshot?.sidebarById(threadId)?.takeIf { it.host == hostId }?.hostName?.let(::clean)
+        }?.let { return it }
+    }
+    return firstNotNullOfOrNull { host ->
+        host.snapshot?.sidebarThreads?.firstNotNullOfOrNull { row ->
+            row.takeIf { it.host == hostId }?.hostName?.let(::clean)
+        }
     }
 }
 

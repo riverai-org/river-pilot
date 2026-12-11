@@ -19,9 +19,11 @@ import {
   hydrateThreadPrUrls,
   isSafeHttpUrl,
   MAX_PR_LIMIT,
+  pickDefaultSelectedPr,
   PR_LIMIT_STEP,
   prVisualState,
   refreshThreadPrs,
+  unavailablePrEntries,
   useThreadPrs,
   type MentionedPullRequest,
   type PrStateFilter,
@@ -189,11 +191,9 @@ function repoSlug(url: string | undefined): string {
 function rowPill(entry: ThreadPrEntry, nowMs: number): { tone: string; label: string } {
   const pr = entry.pr;
   if (!pr) {
-    return entry.hydrating
-      ? { tone: 'unknown', label: 'Loading…' }
-      : entry.unavailable
-        ? { tone: 'unknown', label: 'Status unavailable' }
-        : { tone: 'unknown', label: 'Mentioned' };
+    return entry.hydrating || entry.needsRefresh
+      ? { tone: 'unknown', label: 'Checking…' }
+      : { tone: 'unknown', label: 'Mentioned' };
   }
   if (pr.state === 'MERGED') {
     const ago = formatShortAge(pr.mergedAt ?? undefined, nowMs);
@@ -256,11 +256,13 @@ export function ThreadPrsPane({
   const [nowMs, setNowMs] = useState(Date.now);
   const [filter, setFilter] = useState<PrStateFilter>('all');
   const [selectedUrl, setSelectedUrl] = useState<string>();
+  const [focusedUrl, setFocusedUrl] = useState<string>();
   const [mentionState, setMentionState] = useState<{ url: string; index: number }>({
     url: '',
     index: 0,
   });
   const [detachingUrl, setDetachingUrl] = useState<string>();
+  const [showUnavailable, setShowUnavailable] = useState(false);
   const paneRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -289,28 +291,48 @@ export function ThreadPrsPane({
   const owned = useMemo(() => filterPrEntries(data?.owned ?? [], filter), [data, filter]);
   const mentioned = useMemo(() => filterPrEntries(data?.mentioned ?? [], filter), [data, filter]);
   const allVisible = useMemo(() => [...owned, ...mentioned], [owned, mentioned]);
-
-  const selected = useMemo(
+  const unavailable = useMemo(() => unavailablePrEntries(data), [data]);
+  const hydratingCount = useMemo(
     () =>
-      allVisible.find((entry) => entry.url.toLowerCase() === selectedUrl?.toLowerCase()) ??
-      allVisible[0],
-    [allVisible, selectedUrl],
+      [...(data?.owned ?? []), ...(data?.mentioned ?? [])].filter(
+        (entry) => !entry.pr && !entry.unavailable && (entry.hydrating || entry.needsRefresh),
+      ).length,
+    [data],
   );
 
-  // Viewport-bounded lazy hydration: hydrate only rows currently intersecting the scroll pane.
+  const selected = useMemo(
+    () => pickDefaultSelectedPr(allVisible, selectedUrl),
+    [allVisible, selectedUrl],
+  );
+  // Active keyboard row in the listbox: tracks focused row across both verified and pending
+  // entries so Arrow/Enter/j always act on the focused row and the listbox stays reachable
+  // even while every row is still hydrating.
+  const activeRow = useMemo(() => {
+    if (!allVisible.length) return undefined;
+    const candidate = focusedUrl ?? selected?.url;
+    if (candidate) {
+      const lower = candidate.toLowerCase();
+      const match = allVisible.find((item) => item.url.toLowerCase() === lower);
+      if (match) return match;
+    }
+    return allVisible[0];
+  }, [allVisible, focusedUrl, selected?.url]);
+
+  // Viewport-bounded lazy hydration: hydrate rows intersecting the scroll pane under `all`,
+  // and keep pending mentions hydrating even when a state filter hides un-hydrated rows.
   const pendingHydrationKey = useMemo(
     () =>
-      mentioned
-        .filter((e) => !e.pr || e.needsRefresh)
+      (data?.mentioned ?? [])
+        .filter((e) => !e.unavailable && (!e.pr || e.needsRefresh))
         .map((e) => e.url)
         .join('\n'),
-    [mentioned],
+    [data?.mentioned],
   );
 
   useEffect(() => {
     if (!active || !canHydrate || !pendingHydrationKey) return;
     const pendingUrls = pendingHydrationKey.split('\n');
-    if (typeof IntersectionObserver === 'undefined') {
+    if (typeof IntersectionObserver === 'undefined' || filter !== 'all') {
       void hydrateThreadPrUrls(thread.id, pendingUrls, false);
       return;
     }
@@ -366,7 +388,7 @@ export function ThreadPrsPane({
   };
 
   const handleRefresh = () => {
-    if (data?.owned.length) {
+    if ((data?.totalOwned ?? data?.owned.length ?? 0) > 0) {
       void workflow(thread.id, 'refresh_prs', {})
         .then(() => refreshDetailsNow(thread.id))
         .catch(fail);
@@ -397,8 +419,12 @@ export function ThreadPrsPane({
     if (event.altKey || event.ctrlKey || event.metaKey) return;
     // Never hijack Enter/j when focus is on a sibling action button.
     if ((event.target as Element | null)?.closest('button')) return;
-    const idx = selected
-      ? allVisible.findIndex((item) => item.url.toLowerCase() === selected.url.toLowerCase())
+    const focusedOptionUrl = (event.target as Element | null)
+      ?.closest<HTMLElement>('[role="option"][data-pr-url]')
+      ?.getAttribute('data-pr-url');
+    const anchorUrl = focusedOptionUrl ?? activeRow?.url;
+    const idx = anchorUrl
+      ? allVisible.findIndex((item) => item.url.toLowerCase() === anchorUrl.toLowerCase())
       : -1;
     if (idx < 0) return;
 
@@ -425,7 +451,8 @@ export function ThreadPrsPane({
     event.preventDefault();
     const clamped = Math.max(0, Math.min(allVisible.length - 1, nextIdx));
     const next = allVisible[clamped];
-    setSelectedUrl(next.url);
+    setFocusedUrl(next.url);
+    if (next.pr) setSelectedUrl(next.url);
     const el = listRef.current?.querySelector<HTMLElement>(
       `[role="option"][data-pr-url="${CSS.escape(next.url)}"]`,
     );
@@ -456,21 +483,39 @@ export function ThreadPrsPane({
   }
 
   const totalCount = (data?.owned.length ?? 0) + (data?.mentioned.length ?? 0);
-  if (totalCount === 0 && !data?.hasMore) {
+  const hasMoreAny = Boolean(data?.hasMore || data?.hasMoreOwned);
+  if (totalCount === 0 && !hasMoreAny) {
     return (
       <div className="thread-prs-pane">
-        <p className="muted" role="status">
-          No pull requests owned or mentioned in this thread yet.
-        </p>
+        <div className="thread-prs-toolbar">
+          <span className="thread-prs-toolbar-status" role="status">
+            No pull requests owned or mentioned in this thread yet.
+          </span>
+          <button
+            type="button"
+            className="thread-prs-refresh"
+            aria-label="Refresh pull request statuses"
+            title="Refresh pull request statuses"
+            disabled={state.refreshing}
+            onClick={handleRefresh}
+          >
+            <RefreshIcon />
+          </button>
+        </div>
       </div>
     );
   }
 
+  const totalOwned = data?.totalOwned ?? data?.owned.length ?? 0;
+  const hasMoreOwned = Boolean(data?.hasMoreOwned && totalOwned > (data?.owned.length ?? 0));
   const activeMention = selected?.mentions[mentionIdx] ?? selected?.mentions[0];
   const selectedRepoSlug = selected ? `${selected.owner}/${selected.repo}`.toLowerCase() : '';
   const selectedCrossRepo = Boolean(selectedRepoSlug && selectedRepoSlug !== workspaceSlug);
   const selectedPr = selected?.pr;
   const selectedChecks = selectedPr?.checkDetails ?? [];
+  const showSelectedChecks = Boolean(
+    selectedPr && (selectedPr.state === 'OPEN' || selectedChecks.length > 0),
+  );
 
   const renderRow = (entry: ThreadPrEntry) => {
     const visual = prVisualState(entry);
@@ -478,19 +523,21 @@ export function ThreadPrsPane({
     const entrySlug = `${entry.owner}/${entry.repo}`.toLowerCase();
     const crossRepo = Boolean(entrySlug && entrySlug !== workspaceSlug);
     const isSelected = selected?.url.toLowerCase() === entry.url.toLowerCase();
+    const isTabStop = activeRow?.url.toLowerCase() === entry.url.toLowerCase();
     const latestMention = entry.mentions[0];
     const mentionedAgo = formatShortAge(entry.lastMentionedAt, nowMs);
+    const titleText = entry.pr?.title ?? 'Checking status…';
 
     return (
       <div
         key={entry.url}
         data-pr-url={entry.url}
-        className={`thread-prs-row-wrap${isSelected ? ' selected' : ''}`}
+        className={`thread-prs-row-wrap${isSelected ? ' selected' : ''}${entry.pr ? '' : ' pending'}`}
       >
         <div
           role="option"
           aria-selected={isSelected}
-          tabIndex={isSelected ? 0 : -1}
+          tabIndex={isTabStop ? 0 : -1}
           data-pr-url={entry.url}
           className="thread-prs-row"
           onClick={(event) => {
@@ -498,29 +545,41 @@ export function ThreadPrsPane({
               openExternal(entry.url, event);
               return;
             }
-            setSelectedUrl(entry.url);
+            setFocusedUrl(entry.url);
+            if (entry.pr) setSelectedUrl(entry.url);
           }}
-          onFocus={() => setSelectedUrl(entry.url)}
+          onFocus={() => {
+            setFocusedUrl(entry.url);
+            if (entry.pr) setSelectedUrl(entry.url);
+          }}
         >
           <PrStateGlyph state={visual} />
           <div className="thread-prs-row-main">
             <div className="thread-prs-row-top">
-              {crossRepo && (
-                <span className="thread-prs-repo">
-                  {entry.owner}/{entry.repo}
-                </span>
-              )}
               <span className="thread-prs-num">#{entry.number}</span>
-              <span className={`thread-prs-title${entry.pr?.title ? '' : ' muted'}`}>
-                {entry.pr?.title ?? (entry.hydrating ? 'Loading title…' : entry.url)}
+              <span
+                className={`thread-prs-title${entry.pr?.title ? '' : ' muted'}`}
+                title={entry.pr?.title}
+              >
+                {titleText}
               </span>
             </div>
             <div className="thread-prs-row-meta">
               <span className={`thread-prs-pill ${pill.tone}`}>{pill.label}</span>
-              {entry.owned && entry.pr?.reviewDecision === 'REVIEW_REQUIRED' && (
+              {entry.pr?.state === 'OPEN' && entry.pr.reviewDecision === 'REVIEW_REQUIRED' && (
                 <span>Awaiting review</span>
               )}
-              {entry.owned && entry.pr?.reviewDecision === 'APPROVED' && <span>Approved</span>}
+              {entry.pr?.state === 'OPEN' && entry.pr.reviewDecision === 'CHANGES_REQUESTED' && (
+                <span className="thread-prs-meta-warn">Changes requested</span>
+              )}
+              {entry.pr?.state === 'OPEN' && entry.pr.reviewDecision === 'APPROVED' && (
+                <span className="thread-prs-meta-ok">Approved</span>
+              )}
+              {crossRepo && (
+                <span className="thread-prs-repo" title={`${entry.owner}/${entry.repo}`}>
+                  {entry.owner}/{entry.repo}
+                </span>
+              )}
               {!entry.owned && mentionedAgo && <span>mentioned {mentionedAgo}</span>}
             </div>
           </div>
@@ -555,7 +614,7 @@ export function ThreadPrsPane({
 
   return (
     <div ref={paneRef} className="thread-prs-pane" aria-label="Thread pull requests">
-      {selected && (
+      {selected && selectedPr && (
         <section className="thread-prs-inspector" aria-label="Selected pull request">
           <div className="thread-prs-eyebrow">
             {selected.owned ? (
@@ -582,35 +641,32 @@ export function ThreadPrsPane({
                       ? `${selected.owner}/${selected.repo}#${selected.number}`
                       : `#${selected.number}`}
                   </span>
-                  {selectedPr?.title ??
-                    (selected.hydrating ? 'Loading pull request…' : 'Pull request')}
+                  {selectedPr.title || 'Pull request'}
                 </a>
               ) : (
                 <>
                   <span className="thread-prs-insp-num">#{selected.number}</span>
-                  {selectedPr?.title ?? 'Pull request'}
+                  {selectedPr.title || 'Pull request'}
                 </>
               )}
             </h2>
           </div>
 
-          {selectedPr && (
-            <dl className="thread-prs-dl">
-              {selectedPr.headRefName && (
-                <>
-                  <dt>Branch</dt>
-                  <dd className="thread-prs-branch">
-                    <CopyValue label="PR branch" value={selectedPr.headRefName} fail={fail} />
-                    <span>→ {selectedPr.baseRefName}</span>
-                  </dd>
-                </>
-              )}
-              <dt>State</dt>
-              <dd>{stateSummary(selectedPr, nowMs)}</dd>
-            </dl>
-          )}
+          <dl className="thread-prs-dl">
+            {selectedPr.headRefName && (
+              <>
+                <dt>Branch</dt>
+                <dd className="thread-prs-branch">
+                  <CopyValue label="PR branch" value={selectedPr.headRefName} fail={fail} />
+                  <span>→ {selectedPr.baseRefName}</span>
+                </dd>
+              </>
+            )}
+            <dt>State</dt>
+            <dd>{stateSummary(selectedPr, nowMs)}</dd>
+          </dl>
 
-          {selectedPr && (
+          {showSelectedChecks && (
             <div className="thread-prs-checks" aria-label="Checks">
               <div className="thread-prs-checks-head">
                 <span>Checks</span>
@@ -659,9 +715,6 @@ export function ThreadPrsPane({
           )}
 
           {selected.note && <p className="thread-prs-note">{selected.note}</p>}
-          {selected.unavailable && !selectedPr && (
-            <p className="thread-prs-note">Status unavailable right now.</p>
-          )}
 
           {activeMention && (
             <div className="thread-prs-mention-box">
@@ -750,36 +803,53 @@ export function ThreadPrsPane({
       )}
 
       <div className="thread-prs-toolbar">
-        <div className="thread-prs-segs" role="group" aria-label="Filter pull requests by state">
-          {(
-            [
-              ['all', 'All'],
-              ['open', 'Open'],
-              ['merged', 'Merged'],
-              ['closed', 'Closed'],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={`thread-prs-seg${filter === id ? ' active' : ''}`}
-              aria-pressed={filter === id}
-              onClick={() => setFilter(id)}
-            >
-              {label} {counts[id]}
-            </button>
-          ))}
+        {counts.all > 0 ? (
+          <div className="thread-prs-segs" role="group" aria-label="Filter pull requests by state">
+            {(
+              [
+                ['all', 'All'],
+                ['open', 'Open'],
+                ['merged', 'Merged'],
+                ['closed', 'Closed'],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`thread-prs-seg${filter === id ? ' active' : ''}`}
+                aria-pressed={filter === id}
+                onClick={() => setFilter(id)}
+              >
+                {label} {counts[id]}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <span className="thread-prs-toolbar-status" role="status">
+            {hydratingCount > 0
+              ? `Checking ${hydratingCount} pull ${hydratingCount === 1 ? 'request' : 'requests'}…`
+              : data?.isPersistent && hasMoreAny
+                ? 'No open or recent pull requests'
+                : 'Pull requests'}
+          </span>
+        )}
+        <div className="thread-prs-toolbar-right">
+          {counts.all > 0 && hydratingCount > 0 && (
+            <span className="thread-prs-checking" aria-live="polite">
+              Checking {hydratingCount}…
+            </span>
+          )}
+          <button
+            type="button"
+            className="thread-prs-refresh"
+            aria-label="Refresh pull request statuses"
+            title="Refresh pull request statuses"
+            disabled={state.refreshing}
+            onClick={handleRefresh}
+          >
+            <RefreshIcon />
+          </button>
         </div>
-        <button
-          type="button"
-          className="thread-prs-refresh"
-          aria-label="Refresh pull request statuses"
-          title="Refresh pull request statuses"
-          disabled={state.refreshing}
-          onClick={handleRefresh}
-        >
-          <RefreshIcon />
-        </button>
       </div>
 
       {allVisible.length > 0 ? (
@@ -794,7 +864,11 @@ export function ThreadPrsPane({
             <div className="thread-prs-group" role="group" aria-label="Owned by this thread">
               <h3 className="thread-prs-group-head">
                 <span>Owned by this thread</span>
-                <span>{owned.length}</span>
+                <span>
+                  {hasMoreOwned && filter === 'all'
+                    ? `${owned.length} recent of ${totalOwned}`
+                    : owned.length}
+                </span>
               </h3>
               {owned.map(renderRow)}
             </div>
@@ -814,15 +888,17 @@ export function ThreadPrsPane({
             </div>
           )}
         </div>
-      ) : (
+      ) : unavailable.length === 0 ? (
         <p className="muted" role="status">
           {filter === 'all'
-            ? data?.hasMore
-              ? 'Older mentions are available below.'
+            ? hasMoreAny
+              ? data?.isPersistent
+                ? 'No open or recent pull requests.'
+                : 'Older mentions are available below.'
               : 'No pull requests in this thread.'
             : `No ${filter} pull requests in this thread.`}
         </p>
-      )}
+      ) : null}
 
       {data?.hasMore && state.limit < MAX_PR_LIMIT && (
         <button
@@ -839,6 +915,97 @@ export function ThreadPrsPane({
           Show {Math.min(PR_LIMIT_STEP, Math.max(1, data.totalMentioned - data.mentioned.length))}{' '}
           older…
         </button>
+      )}
+
+      {hasMoreOwned && (
+        <button
+          type="button"
+          className="thread-prs-more"
+          onClick={() =>
+            refreshThreadPrs(thread.id, {
+              showAllOwned: true,
+              hydrate: false,
+              listed: listedRepos,
+            })
+          }
+        >
+          Show all {totalOwned} owned PRs…
+        </button>
+      )}
+
+      {unavailable.length > 0 && (
+        <div className="thread-prs-unavailable">
+          <div className="thread-prs-unavailable-bar">
+            <button
+              type="button"
+              className="thread-prs-unavailable-toggle"
+              aria-expanded={showUnavailable}
+              onClick={() => setShowUnavailable((open) => !open)}
+            >
+              <span aria-hidden="true">{showUnavailable ? '▾' : '▸'}</span>
+              <span>{unavailable.length} unavailable right now</span>
+            </button>
+            {canHydrate && (
+              <button
+                type="button"
+                className="thread-prs-unavailable-retry"
+                onClick={() =>
+                  void hydrateThreadPrUrls(
+                    thread.id,
+                    unavailable.map((e) => e.url),
+                    true,
+                  )
+                }
+              >
+                Retry
+              </button>
+            )}
+          </div>
+          {showUnavailable && (
+            <ul className="thread-prs-unavailable-list">
+              {unavailable.map((entry) => {
+                const entrySlug = `${entry.owner}/${entry.repo}`.toLowerCase();
+                const crossRepo = Boolean(entrySlug && entrySlug !== workspaceSlug);
+                const latestMention = entry.mentions[0];
+                const mentionedAgo = formatShortAge(entry.lastMentionedAt, nowMs);
+                return (
+                  <li key={entry.url} className="thread-prs-unavailable-row">
+                    <span className="thread-prs-unavailable-ref">
+                      {crossRepo ? `${entry.owner}/${entry.repo}#${entry.number}` : `#${entry.number}`}
+                    </span>
+                    {mentionedAgo && (
+                      <span className="thread-prs-unavailable-age">{mentionedAgo}</span>
+                    )}
+                    <span className="thread-prs-unavailable-acts">
+                      {latestMention && onJumpToMention && (
+                        <button
+                          type="button"
+                          className="thread-prs-mini"
+                          aria-label={`Jump to mention of PR #${entry.number}`}
+                          title="Jump to mention in transcript"
+                          onClick={() => onJumpToMention(thread.id, latestMention.itemId)}
+                        >
+                          <JumpIcon />
+                        </button>
+                      )}
+                      {isSafeHttpUrl(entry.url) && (
+                        <button
+                          type="button"
+                          className="thread-prs-mini"
+                          aria-label={`Open PR #${entry.number} on GitHub`}
+                          title="Open on GitHub"
+                          onClick={(event) => openExternal(entry.url, event)}
+                        >
+                          <ExternalIcon />
+                        </button>
+                      )}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
       )}
     </div>
   );

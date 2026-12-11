@@ -281,7 +281,6 @@ fun SettingsScreen(
     onDone: () -> Unit,
 ) {
     var advanced by rememberSaveable { mutableStateOf(false) }
-    var addingComputer by rememberSaveable { mutableStateOf(false) }
     val formScroll = rememberScrollState()
     var showLicenses by remember { mutableStateOf(false) }
     if (showLicenses) {
@@ -289,9 +288,9 @@ fun SettingsScreen(
         ThirdPartyLicensesScreen(onBack = { showLicenses = false })
         return
     }
-    if (addingComputer) {
-        BackHandler { addingComputer = false }
-        AddComputerScreen(model, onBack = { addingComputer = false })
+    if (model.showAddComputer) {
+        BackHandler { model.closeAddComputer() }
+        AddComputerScreen(model, onBack = model::closeAddComputer)
         return
     }
     BackHandler(enabled = advanced) { advanced = false }
@@ -312,7 +311,7 @@ fun SettingsScreen(
                 model,
                 Modifier.padding(padding),
                 formScroll,
-                onAddComputer = { addingComputer = true },
+                onAddComputer = model::openAddComputer,
                 onAdvanced = { advanced = true },
                 onLicenses = { showLicenses = true },
             )
@@ -814,7 +813,8 @@ internal fun AddComputerScreen(
             if (state !is AppModel.PairingState.Idle) {
                 item(key = "pairing-status") { PairingStatus(model, state) }
             }
-            item(key = "on-your-computer") { Heading("On your computer") }
+            val computerHeading = model.pairingTarget?.hostName?.let { "On $it" } ?: "On your computer"
+            item(key = "on-your-computer") { Heading(computerHeading) }
             item(key = "step-1") { Text("1. In River Pilot, open Settings → Phones.") }
             item(key = "step-2") {
                 Text(

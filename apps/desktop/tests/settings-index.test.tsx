@@ -101,6 +101,20 @@ const providerGroups = new Set(
 
 it('the index names every page and group Settings shows', async () => {
   await show('general');
+  const navLabels = [...container.querySelectorAll('.settings-nav button')].map((b) =>
+    b.textContent?.trim(),
+  );
+  expect(navLabels).toEqual([
+    'General',
+    'Appearance',
+    'Agent',
+    'Providers',
+    'Hosts',
+    'Phones',
+    'Privacy',
+    'Keyboard',
+    'About',
+  ]);
   for (const { page, label, groups: indexed } of SETTINGS_INDEX) {
     const tab = [...container.querySelectorAll('button')].find(
       (button) => button.textContent === label,

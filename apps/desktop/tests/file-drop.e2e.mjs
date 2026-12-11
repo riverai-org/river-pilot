@@ -110,6 +110,10 @@ describe('Dropping files into a thread', () => {
       : sent.attachments[0].path;
     // Sent, the message links the picture by its name, so any daemon reads which file it is.
     assert.equal(sent.text, `needs a caption\n\n[Image 1](<${linkTarget}>)`);
+    assert.ok(
+      !sent.text.includes('\u202f') && !sent.text.includes('\u2007'),
+      `sent picture message must not contain chip padding: ${JSON.stringify(sent.text)}`,
+    );
     // The sent message shows the link as a file chip.
     await browser.waitUntil(
       () =>
@@ -148,28 +152,28 @@ describe('Dropping files into a thread', () => {
         bytes,
         caret,
       );
+    /** An attachment chip as the composer textarea shows it (`chipText(label, false)`). */
+    const chip = (label) => `\u202f${label}\u202f`;
     const shows = (value) =>
       browser.waitUntil(async () => (await message.getValue()) === value, {
         timeoutMsg: `the message box never read ${JSON.stringify(value)}`,
       });
     assert.equal(await paste([...Buffer.from(png, 'base64')], 'Compare'.length), true);
-    await shows('Compare image.pdf with');
+    await shows(`Compare ${chip('image.pdf')} with`);
     assert.equal(await paste([1, 2, 3]), true);
-    await shows('Compare image.pdf with image 2.pdf ');
+    await shows(`Compare ${chip('image.pdf')} with ${chip('image 2.pdf')} `);
     // The first file again is the same file, so the same link once it lands.
     assert.equal(await paste([...Buffer.from(png, 'base64')]), true);
-    await shows('Compare image.pdf with image 2.pdf image.pdf ');
+    await shows(`Compare ${chip('image.pdf')} with ${chip('image 2.pdf')} ${chip('image.pdf')} `);
     // Both land, with their chips in place.
     await browser.waitUntil(
       async () => (await $$('.composer .tray > li:not([aria-busy])')).length === 2,
     );
     await browser.saveScreenshot('test-results/composer-pasted-links.png');
     const draft = await browser.execute(() =>
-      [...document.querySelectorAll('.composer .composer-attachment')].map(
-        (chip) => chip.textContent,
-      ),
+      [...document.querySelectorAll('.composer .composer-attachment')].map((el) => el.textContent),
     );
-    assert.deepEqual(draft, ['image.pdf', 'image 2.pdf', 'image.pdf']);
+    assert.deepEqual(draft, [chip('image.pdf'), chip('image 2.pdf'), chip('image.pdf')]);
     // Deleting a chip keeps a file another chip still links, and takes out
     // the file it was the last link to; undo brings both back.
     const tiles = async () => (await $$('.composer .tray > li')).length;
@@ -179,22 +183,22 @@ describe('Dropping files into a thread', () => {
       input.setSelectionRange(input.value.length, input.value.length);
     });
     await browser.keys(['Backspace', 'Backspace']);
-    await shows('Compare image.pdf with image 2.pdf ');
+    await shows(`Compare ${chip('image.pdf')} with ${chip('image 2.pdf')} `);
     assert.equal(await tiles(), 2);
     await browser.keys(['Backspace', 'Backspace']);
-    await shows('Compare image.pdf with ');
+    await shows(`Compare ${chip('image.pdf')} with `);
     await browser.waitUntil(async () => (await tiles()) === 1, {
       timeoutMsg: 'the file whose last chip was deleted stayed in the tray',
     });
     await browser.keys(['Control', 'z', 'Control']);
-    await shows('Compare image.pdf with image 2.pdf image.pdf ');
+    await shows(`Compare ${chip('image.pdf')} with ${chip('image 2.pdf')} ${chip('image.pdf')} `);
     await browser.waitUntil(async () => (await tiles()) === 2, {
       timeoutMsg: 'undo did not bring the file back',
     });
     await $('[aria-label="Remove attachment image.pdf"]').click();
-    await browser.waitUntil(async () => (await message.getValue()) === 'Compare with image 2.pdf ');
+    await shows(`Compare with ${chip('image 2.pdf')} `);
     await $('[aria-label="Remove attachment image.pdf"]').click();
-    await browser.waitUntil(async () => (await message.getValue()) === 'Compare with ');
+    await shows('Compare with ');
     await message.setValue('');
   });
 
@@ -274,6 +278,10 @@ describe('Dropping files into a thread', () => {
       (match) => match[1],
     );
     assert.equal(paths.length, 2, text);
+    assert.ok(
+      !text.includes('\u202f') && !text.includes('\u2007'),
+      `cut message must not contain chip padding: ${JSON.stringify(text)}`,
+    );
     assert.equal(await message.getValue(), '');
     await browser.waitUntil(async () => (await tiles()) === 0, {
       timeoutMsg: 'the cut message left its files in the tray',
@@ -309,6 +317,10 @@ describe('Dropping files into a thread', () => {
     const normalize = (value) =>
       /^[a-zA-Z]:[\\/]/.test(value) ? value.replace(/\\/g, '/') : value;
     assert.equal(sent.text, text);
+    assert.ok(
+      !sent.text.includes('\u202f') && !sent.text.includes('\u2007'),
+      `sent message must not contain chip padding: ${JSON.stringify(sent.text)}`,
+    );
     assert.deepEqual(
       sent.attachments.map((file) => [normalize(file.path), file.name, file.mediaType]),
       [

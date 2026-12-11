@@ -83,7 +83,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function show(config: Config, page: 'connections' | 'privacy' = 'connections') {
+async function show(config: Config, page: 'phones' | 'privacy' = 'phones') {
   await act(async () =>
     root.render(
       <Settings

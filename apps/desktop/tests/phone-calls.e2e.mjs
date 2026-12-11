@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { browser, $ } from '@wdio/globals';
 import { after, before, describe, it } from 'mocha';
 import { pairFakePhone, readPairingLink } from './fake-phone.mjs';
+import { setTheme } from './theme.mjs';
 import { readTranscript } from './transcript.mjs';
 
 async function invoke(command, args = {}) {
@@ -256,5 +258,32 @@ describe('a phone connected straight to River Pilot', () => {
       transcript.some((item) => item.kind === 'user' && item.text.includes('phone call fixture')),
       'the message lands in the desktop transcript',
     );
+  });
+
+  it('lists the paired phone directly under top-level Settings → Phones', async () => {
+    await browser.executeAsync((done) =>
+      window.__TAURI__.event.emit('river-pilot-open-settings', null).then(done),
+    );
+    await $('.settings-window').waitForDisplayed();
+    assert.equal(await $('.settings-nav').$('button=Connections').isExisting(), false);
+    const phonesNav = $('.settings-nav').$('button=Phones');
+    await phonesNav.waitForDisplayed();
+    await phonesNav.click();
+    assert.equal(await phonesNav.getAttribute('aria-pressed'), 'true');
+    assert.equal(await $('.settings-head h3').getText(), 'Phones');
+    const pairedRow = $('.phone-list li');
+    await pairedRow.waitForDisplayed({ timeout: 10_000 });
+    assert.ok((await pairedRow.getText()).includes('E2E phone'));
+    if (process.env.RIVER_PILOT_TEST_RESULTS) {
+      for (const theme of ['light', 'dark']) {
+        await setTheme(theme);
+        await browser.saveScreenshot(
+          join(process.env.RIVER_PILOT_TEST_RESULTS, `phones-settings-${theme}.png`),
+        );
+      }
+      await setTheme('light');
+    }
+    await browser.keys('Escape');
+    await $('.settings-window').waitForExist({ reverse: true });
   });
 });

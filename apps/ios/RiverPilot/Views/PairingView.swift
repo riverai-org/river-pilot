@@ -8,6 +8,8 @@ struct PairingView: View {
     let model: AppModel
     /// Shown inside Settings to add another computer; the first-run screen otherwise.
     var adding = false
+    /// Optional name of the specific unpaired computer being added, for the setup heading.
+    var targetHostName: String?
     @Environment(\.dismiss) private var dismiss
     @State private var link = ""
 
@@ -27,7 +29,7 @@ struct PairingView: View {
                     }
                 }
                 statusSection
-                Section("On your computer") {
+                Section(targetHostName.map { "On \($0)" } ?? "On your computer") {
                     Label("In River Pilot, open Settings → Phones.", systemImage: "1.circle")
                     Label("Turn on Allow phones to connect. An older River Pilot also asks for an address this phone can reach: the same Wi-Fi, Tailscale or WireGuard.", systemImage: "2.circle")
                     Label("Choose Pair a phone.", systemImage: "3.circle")

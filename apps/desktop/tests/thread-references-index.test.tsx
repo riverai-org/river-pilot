@@ -356,3 +356,83 @@ it("resolves a chat against the PRs its owner's details carry, and none from a r
   expect(attachedPrs({ referencePrs: null, ownerOffline: true })).toBeUndefined();
   expect(attachedPrs({})).toBeUndefined();
 });
+
+it('Gap 2: a filtered peer pr_index is never treated as complete, keeping bare #N plain even with closed view open', async () => {
+  vm = async () => ({
+    ...index([pr(openPr, 'vm-chief', 'OPEN', 'vm-worker')], ['vm-chief']),
+    filtered: true,
+  });
+  const fullView = modules.followPrIndex(() => {}, vi.fn(), true);
+  await render(['vm-chief', 'mac-thread']);
+  expect(shown['mac-thread'].prs).toEqual(knownPrs([]));
+  expect(shown['vm-chief'].prs).toEqual(UNKNOWN_PRS);
+
+  const [peerRow] = modules.groupPeers([
+    {
+      id: 'peer-filtered',
+      threadId: 'mac-thread',
+      kind: 'peer',
+      state: 'complete',
+      from: 'vm-chief',
+      text: 'Bare #1137 stays plain, explicit acme/hardware#1137 links.',
+      peer: { kind: 'message' },
+    },
+  ]);
+  await act(async () =>
+    root.render(
+      <modules.DaemonCapabilities value={['github_repositories']}>
+        <modules.ThreadDirectory value={directory}>
+          <modules.RepoUrls value={{ 'vm-chief': app }}>
+            <modules.ThreadRepositories value={{ repoUrl: app }}>
+              <modules.PeerMessage
+                row={peerRow as Extract<typeof peerRow, { kind: 'peers' }>}
+                fail={vi.fn()}
+              />
+            </modules.ThreadRepositories>
+          </modules.RepoUrls>
+        </modules.ThreadDirectory>
+      </modules.DaemonCapabilities>,
+    ),
+  );
+  await act(async () => {
+    const details = container.querySelector('details')!;
+    details.open = true;
+    details.dispatchEvent(new Event('toggle'));
+  });
+  for (let turn = 0; turn < 5; turn++) await act(async () => {});
+  const hrefs = [...container.querySelectorAll('.user-text a')].map((a) => a.getAttribute('href'));
+  // Only the explicit `acme/hardware#1137` links; bare `#1137` remains plain text.
+  expect(hrefs).toEqual([openPr]);
+  fullView();
+});
+
+it('Gap 2 mixed-version: an older host advertising thread_flag:private without filtered=true still keeps bare #N plain for an OSS daemon', async () => {
+  modules.setHostsForTest({
+    self: { id: 'mac', name: 'mac' },
+    hosts: [
+      {
+        id: 'vm',
+        name: 'vm',
+        state: 'connected',
+        synced: true,
+        daemon: { capabilities: ['thread_flags', 'thread_flag:private'] },
+      },
+    ],
+  });
+  // Older remote daemon omits `filtered` even though it withholds private threads.
+  vm = async () => index([pr(openPr, 'vm-chief', 'OPEN', 'vm-worker')], ['vm-chief']);
+  const fullView = modules.followPrIndex(() => {}, vi.fn(), true);
+  // OSS local daemon lacks `thread_flag:private`.
+  await act(async () =>
+    root.render(
+      <modules.DaemonCapabilities value={['github_repositories', 'thread_flags']}>
+        <modules.ThreadDirectory value={directory}>
+          <Probe thread="vm-chief" />
+        </modules.ThreadDirectory>
+      </modules.DaemonCapabilities>,
+    ),
+  );
+  for (let turn = 0; turn < 5; turn++) await act(async () => {});
+  expect(shown['vm-chief'].prs).toEqual(UNKNOWN_PRS);
+  fullView();
+});

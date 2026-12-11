@@ -2051,6 +2051,33 @@ async fn mid_stream_malformed_function_call_is_retried_with_the_error_in_the_pro
 }
 
 #[tokio::test]
+async fn mid_stream_malformed_response_is_retried_with_the_error_in_the_prompt() {
+    const UNPARSED: &str =
+        "Model generated a malformed response that could not be parsed. Please retry the request.";
+    let server = Server::start(vec![
+        failing_stream(json!({"message":UNPARSED,"code":"malformed_response"})),
+        (StatusCode::OK, sse(events(true))),
+    ])
+    .await;
+    let client = InteractionsClient::new(server.endpoint.clone(), retries(4)).unwrap();
+    let (completion, retries) = run_retries(&client, &request()).await;
+    assert_eq!(completion.unwrap().items.len(), 3);
+    let [retry] = &retries[..] else {
+        panic!("one retry: {retries:?}");
+    };
+    assert_eq!((retry.attempt, retry.max_attempts), (2, 4));
+    let requests = server.requests.lock();
+    let first = requests[0].1["input"].as_array().unwrap();
+    let retried = requests[1].1["input"].as_array().unwrap();
+    assert_eq!(retried[..first.len()], first[..]);
+    let [note] = &retried[first.len()..] else {
+        panic!("the retry adds one step: {retried:?}");
+    };
+    assert_eq!(note["type"], "user_input");
+    assert!(note.to_string().contains(UNPARSED), "{note}");
+}
+
+#[tokio::test]
 async fn mid_stream_unavailable_and_deadline_exceeded_are_retried_as_transient() {
     let server = Server::start(vec![
         failing_stream(

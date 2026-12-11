@@ -875,10 +875,16 @@ pub fn from_responses(
 }
 
 /// A PR row as a window shows it: `checkDetails` keeps only failing and
-/// pending checks, the ones a window lists; `checks` summarizes the rest.
+/// pending checks on open PRs (and none on closed or merged PRs), the ones
+/// a window lists; `checks` summarizes the rest.
 pub fn lean(mut pr: Value) -> Value {
-    if let Some(checks) = pr["checkDetails"].as_array_mut() {
-        checks.retain(|check| matches!(check["state"].as_str(), Some("failed" | "pending")));
+    let open = pr.get("state").and_then(Value::as_str) == Some("OPEN");
+    if let Some(checks) = pr.get_mut("checkDetails").and_then(Value::as_array_mut) {
+        if open {
+            checks.retain(|check| matches!(check["state"].as_str(), Some("failed" | "pending")));
+        } else {
+            checks.clear();
+        }
     }
     pr
 }

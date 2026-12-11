@@ -41,8 +41,8 @@ Installed river-pilot-daemon on vm-ada in 7.1s
 One ssh round trip probes the host: its
 platform, whether `~/.local/share/river-pilot/daemon/<sha256[..16]>/river-pilot-daemon`
 exists, the hash of the `river-pilot-daemon` that `daemon/current` holds, whether
-it has a `config.toml`, and its identity files. Settings → Connections →
-Hosts runs the same probe before it adds a host, and the same install when asked
+it has a `config.toml`, and its identity files. Settings → Hosts
+runs the same probe before it adds a host, and the same install when asked
 ([Installing River Pilot from Settings](hosts.md#installing-river-pilot-from-settings)). The binary is
 uploaded only when its hash is absent, into `.upload.$$` and renamed into
 place after the size and SHA-256 check out, so an interrupted upload leaves

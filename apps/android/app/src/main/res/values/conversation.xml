@@ -6,6 +6,10 @@
     <string name="conversation_turn_stopped">This thread stopped before it finished</string>
     <string name="conversation_sync_failed">Couldn’t refresh messages. Try again.</string>
     <string name="conversation_waiting_host">Waiting for this thread\'s host…</string>
+    <string name="conversation_host_not_paired_title">Computer not paired</string>
+    <string name="conversation_host_not_paired">This thread is on %1$s, which isn’t paired with this phone.</string>
+    <string name="conversation_another_computer">another computer</string>
+    <string name="conversation_add_computer">Add this computer</string>
     <string name="conversation_turn_disconnected">This thread lost its connection</string>
     <string name="conversation_gone">This thread no longer exists.</string>
     <string name="conversation_relay_connecting">Connecting to River Pilot…</string>

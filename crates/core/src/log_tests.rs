@@ -1702,6 +1702,7 @@ fn index_costs(indexed: bool, manifest: &serde_json::Value) -> Result<Vec<Cost>>
     let thread = "33333333-3333-4333-8333-333333333333";
     {
         let mut store = core.state.store.lock();
+        store.stop_wal_checkpointer();
         if !indexed {
             store.conn.execute("DROP INDEX log_thread", [])?;
         }

@@ -120,7 +120,7 @@ describe('a hub linked to a shared daemon', () => {
       window.__TAURI__.event.emit('river-pilot-open-settings', null).then(done),
     );
     await $('.settings-window').waitForDisplayed();
-    await $('.settings-nav').$('button=Connections').click();
+    await $('.settings-nav').$('button=Hosts').click();
     const row = $('.hosts-settings-table tr[data-host="peer"]');
     await row.waitForExist({ timeout: 10_000 });
     assert.equal(await row.$('.hosts-badge').getText(), 'shared');
@@ -155,7 +155,7 @@ describe('a hub linked to a shared daemon', () => {
         window.__TAURI__.event.emit('river-pilot-open-settings', null).then(done),
       );
       await $('.settings-window').waitForDisplayed();
-      await $('.settings-nav').$('button=Connections').click();
+      await $('.settings-nav').$('button=Hosts').click();
       const notice = $('[data-retired-shared-profiles]');
       await notice.waitForDisplayed({ timeout: 10_000 });
       const text = await notice.getText();

@@ -100,12 +100,15 @@ public enum ThreadGrouping {
                 }
                 let ownerId = sidebar[thread.id]?.host ?? host.id
                 let owner = owners[ownerId]
+                let sidebarHostName = sidebar[thread.id]?.hostName
+                    .map(AnyPairingLink.sanitizedPromptName)
+                    .flatMap { $0.isEmpty ? nil : $0 }
                 var thread = thread
                 if thread.lastUsedAt == nil {
                     thread.lastUsedAt = lastUsedAt(thread.id, owner: ownerId) ?? lastUsedAt(thread.id, owner: host.id)
                 }
                 let row = ThreadRow(
-                    hostId: ownerId, hostName: owner?.name ?? ownerId, hostOnline: owner?.online == true, thread: thread,
+                    hostId: ownerId, hostName: owner?.name ?? sidebarHostName ?? ownerId, hostOnline: owner?.online == true, thread: thread,
                     attention: attention(thread, items: owner?.snapshot?.items ?? [], alerts: owner?.snapshot?.alerts[thread.id] ?? 0),
                     warpName: warp?.name)
                 if rowsBySection[key] == nil {
@@ -152,6 +155,75 @@ public enum ThreadGrouping {
         if minutes < 60 { return "\(minutes)m ago" }
         let hours = minutes / 60
         return hours < 24 ? "\(hours)h ago" : "\(hours / 24)d ago"
+    }
+}
+
+/// Resolves whether a thread's owning host is unpaired and extracts a safe display name for it.
+public enum ThreadHostAvailability {
+    /// Whether `hostId` belongs to a computer not paired with (and not advertised to) this phone.
+    ///
+    /// A host present in `hosts` (online, syncing, or cached) or in `pairedHostIds` is known/paired,
+    /// never unpaired: while a paired host is temporarily offline or reconnecting, callers keep the
+    /// waiting/offline state instead of claiming it is not paired. When `pairedHostIds` is empty
+    /// (single-relay test harnesses), a missing host is treated as unpaired only once the relay is
+    /// open and another host has delivered its snapshot.
+    public static func isUnpairedHost(
+        hostId: String,
+        hosts: [HostState],
+        pairedHostIds: Set<String>,
+        connection: ConnectionState
+    ) -> Bool {
+        if hosts.contains(where: { $0.id == hostId }) { return false }
+        if pairedHostIds.contains(hostId) { return false }
+        if !pairedHostIds.isEmpty { return true }
+        return connection == .open && hosts.contains { $0.online && $0.snapshot != nil }
+    }
+
+    /// Display name for `hostId` from live host state, a saved pairing, or optional sidebar host
+    /// metadata (`SidebarThread.hostName`, which current daemons do not yet emit), sanitized for
+    /// display. Returns `nil` when only a raw host ID is known so callers fall back to "another
+    /// computer" rather than exposing a UUID.
+    public static func ownerHostName(
+        hostId: String,
+        threadId: String? = nil,
+        hosts: [HostState],
+        pairedName: String? = nil
+    ) -> String? {
+        func clean(_ raw: String?) -> String? {
+            guard let raw else { return nil }
+            let sanitized = AnyPairingLink.sanitizedPromptName(raw)
+            return sanitized.isEmpty ? nil : sanitized
+        }
+        if let name = clean(hosts.first(where: { $0.id == hostId })?.name) { return name }
+        if let name = clean(pairedName) { return name }
+        if let threadId {
+            for host in hosts {
+                if let row = host.snapshot?.sidebarThreads?.first(where: { $0.id == threadId && $0.host == hostId }),
+                    let name = clean(row.hostName)
+                {
+                    return name
+                }
+            }
+        }
+        for host in hosts {
+            if let rows = host.snapshot?.sidebarThreads {
+                for row in rows where row.host == hostId {
+                    if let name = clean(row.hostName) { return name }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Title for `threadId` from any known host's snapshot or sidebar rows.
+    public static func threadTitle(threadId: String, hosts: [HostState]) -> String? {
+        for host in hosts {
+            if let title = host.snapshot?.titles[threadId], !title.isEmpty { return title }
+            if let title = host.snapshot?.sidebarThreads?.first(where: { $0.id == threadId })?.title, !title.isEmpty {
+                return title
+            }
+        }
+        return nil
     }
 }
 

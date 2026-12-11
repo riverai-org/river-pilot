@@ -1901,6 +1901,7 @@ pub const DIAL_CAPABILITIES: &[&str] = &[
     link::CHECK_PROVIDER,
     link::MEMORY_AGENT,
     link::COMPLETE_NEED,
+    link::PR_INDEX_PAGED,
     link::PR_PREVIEW,
     link::GITHUB_REPOSITORIES,
     link::GITHUB_COMMITS,

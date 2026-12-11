@@ -212,12 +212,12 @@ describe('mentionedPrs helpers', () => {
   it('counts and filters PR entries across states', () => {
     const reply = sampleReply();
     const counts = countPrFilters(reply);
-    expect(counts).toEqual({ all: 4, open: 1, merged: 1, closed: 0 });
-    // Un-hydrated entries (`needsRefresh: true`) stay visible so viewport observation can hydrate
-    // them; settled entries whose state contradicts the filter are excluded.
-    expect(filterPrEntries(reply.mentioned, 'merged').map((e) => e.number)).toEqual([92, 412, 700]);
+    // Counts verified PRs only so `all === open + merged + closed` always holds.
+    expect(counts).toEqual({ all: 2, open: 1, merged: 1, closed: 0 });
+    // Specific state filters return only matching verified PRs (no unhydrated or unavailable noise).
+    expect(filterPrEntries(reply.mentioned, 'merged').map((e) => e.number)).toEqual([412]);
     expect(filterPrEntries(reply.owned, 'merged')).toEqual([]);
-    expect(filterPrEntries([{ ...reply.mentioned[0], needsRefresh: false }], 'merged')).toEqual([]);
+    expect(filterPrEntries([{ ...reply.mentioned[0], unavailable: true }], 'all')).toEqual([]);
     expect(prVisualState(reply.owned[0])).toBe('open');
     expect(prVisualState(reply.mentioned[1])).toBe('merged');
     expect(prVisualState(reply.mentioned[0])).toBe('unknown');
@@ -475,9 +475,10 @@ describe('ThreadPrsPane', () => {
       .map(([, , input]) => (input as { limit?: number })?.limit);
     expect(limits).toContain(30);
 
-    // Raw stderr/stack string must NEVER render in the UI
+    // Raw stderr/stack string must NEVER render in the UI, and transient failure collapses quietly.
     expect(container.textContent).not.toContain('SECRET_INTERNAL_STDERR_STACK');
-    expect(container.textContent).toContain('Status unavailable');
+    expect(container.textContent).toContain('1 unavailable right now');
+    expect(container.querySelector('.thread-prs-inspector')).toBeNull();
   });
 
   it('refills the page when notPr hydration empties the first page and keeps pagination/refresh visible while hasMore is true', async () => {
@@ -726,5 +727,741 @@ describe('ThreadPrsPane', () => {
       (el) => el.textContent?.includes('PRs'),
     );
     expect(prsItem).toBeDefined();
+  });
+
+  it('keeps filter counts consistent, never auto-selects unavailable mentions as hero card, and collapses unavailable rows quietly', async () => {
+    const now = new Date().toISOString();
+    const reply: ThreadPrsReply = {
+      repoUrl: 'https://github.com/acme/workspace',
+      owned: [],
+      mentioned: [
+        {
+          url: 'https://github.com/org/repo/pull/101',
+          owner: 'org',
+          repo: 'repo',
+          number: 101,
+          owned: false,
+          lastMentionedAt: now,
+          mentionCount: 2,
+          mentions: [{ itemId: 'm1', at: now, kind: 'assistant', snippet: 'Transient error #101' }],
+          needsRefresh: true,
+        },
+        {
+          url: 'https://github.com/acme/workspace/pull/30936',
+          owner: 'acme',
+          repo: 'workspace',
+          number: 30936,
+          owned: false,
+          lastMentionedAt: now,
+          mentionCount: 1,
+          mentions: [{ itemId: 'm2', at: now, kind: 'peer', snippet: 'PR #30936 merged.' }],
+          pr: {
+            id: 'https://github.com/acme/workspace/pull/30936',
+            threadId: '',
+            url: 'https://github.com/acme/workspace/pull/30936',
+            number: 30936,
+            title: 'river-pilot: harden peer workflow privacy',
+            state: 'MERGED',
+            isDraft: false,
+            headRefName: 'fix/privacy',
+            headRefOid: '257f416',
+            baseRefName: 'main',
+            checks: 'passed',
+            reviewDecision: 'APPROVED',
+            mergeable: 'UNKNOWN',
+            mergedAt: now,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+        {
+          url: 'https://github.com/secret-org/private/pull/2',
+          owner: 'secret-org',
+          repo: 'private',
+          number: 2,
+          owned: false,
+          lastMentionedAt: now,
+          mentionCount: 1,
+          mentions: [{ itemId: 'm3', at: now, kind: 'assistant', snippet: 'Transient error #2' }],
+          needsRefresh: true,
+        },
+      ],
+      totalMentioned: 3,
+      hasMore: false,
+    };
+
+    mockedWorkflow.mockImplementation(async (_tid, operation, input) => {
+      if (operation === 'thread_prs') return reply;
+      if (operation === 'pr_preview') {
+        const url = (input as { url?: string })?.url;
+        if (url?.includes('org/repo') || url?.includes('secret-org')) {
+          throw new Error('HTTP 503 Service Unavailable');
+        }
+      }
+      return {};
+    });
+
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={baseThread} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    // Filter counts MUST add up: All 1 === Open 0 + Merged 1 + Closed 0 (NOT All 3!).
+    const segTexts = [...container.querySelectorAll('.thread-prs-seg')].map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(segTexts).toEqual(['All 1', 'Open 0', 'Merged 1', 'Closed 0']);
+
+    // Hero inspector MUST select verified #30936 and NEVER render a broken unavailable hero card.
+    const inspector = container.querySelector('.thread-prs-inspector')!;
+    expect(inspector.textContent).toContain('#30936');
+    expect(inspector.textContent).toContain('river-pilot: harden peer workflow privacy');
+    expect(inspector.textContent).not.toContain('Status unavailable right now');
+
+    // Main list contains only the verified PR, never raw URL text as title.
+    const rows = [...container.querySelectorAll('[role="option"]')];
+    expect(rows.length).toBe(1);
+    expect(rows[0].getAttribute('data-pr-url')).toBe(
+      'https://github.com/acme/workspace/pull/30936',
+    );
+    expect(container.textContent).not.toContain('https://github.com/org/repo/pull/101');
+
+    // Transient unavailable mentions collapse quietly into a disclosure bar at the bottom.
+    const unavailableBar = container.querySelector('.thread-prs-unavailable');
+    expect(unavailableBar).not.toBeNull();
+    expect(unavailableBar?.textContent).toContain('2 unavailable');
+  });
+
+  it('sorts OPEN PRs above MERGED PRs after hydration and displays bounded owned counts cleanly', async () => {
+    const now = new Date().toISOString();
+    const reply: ThreadPrsReply = {
+      repoUrl: 'https://github.com/acme/app',
+      owned: [
+        {
+          url: 'https://github.com/acme/app/pull/501',
+          owner: 'acme',
+          repo: 'app',
+          number: 501,
+          owned: true,
+          mentionCount: 0,
+          mentions: [],
+          pr: {
+            id: 'https://github.com/acme/app/pull/501',
+            threadId: baseThread.id,
+            url: 'https://github.com/acme/app/pull/501',
+            number: 501,
+            title: 'Recent merged owned PR',
+            state: 'MERGED',
+            isDraft: false,
+            headRefName: 'feat/merged',
+            headRefOid: '1111111',
+            baseRefName: 'main',
+            checks: 'passed',
+            reviewDecision: 'APPROVED',
+            mergeable: 'UNKNOWN',
+            mergedAt: now,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+        {
+          url: 'https://github.com/acme/app/pull/500',
+          owner: 'acme',
+          repo: 'app',
+          number: 500,
+          owned: true,
+          mentionCount: 0,
+          mentions: [],
+          pr: {
+            id: 'https://github.com/acme/app/pull/500',
+            threadId: baseThread.id,
+            url: 'https://github.com/acme/app/pull/500',
+            number: 500,
+            title: 'Active open owned PR',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/open',
+            headRefOid: '2222222',
+            baseRefName: 'main',
+            checks: 'pending',
+            reviewDecision: 'REVIEW_REQUIRED',
+            mergeable: 'MERGEABLE',
+            mergedAt: null,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+      ],
+      totalOwned: 700,
+      hasMoreOwned: true,
+      mentioned: [],
+      totalMentioned: 0,
+      hasMore: false,
+      isPersistent: true,
+    };
+
+    mockedWorkflow.mockResolvedValue(reply);
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={baseThread} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+
+    const rowUrls = [...container.querySelectorAll('[role="option"]')].map((el) =>
+      el.getAttribute('data-pr-url'),
+    );
+    expect(rowUrls).toEqual([
+      'https://github.com/acme/app/pull/500',
+      'https://github.com/acme/app/pull/501',
+    ]);
+    // Bounded owned count shows "2 recent of 700" and keeps "Show older" available.
+    expect(container.textContent).toContain('2 recent of 700');
+    expect(container.querySelector('.thread-prs-more')).not.toBeNull();
+  });
+
+  it('sends includeNotPr=true on manual Refresh so negative-cached private repos can recover', async () => {
+    const nowIso = new Date().toISOString();
+    mockedWorkflow.mockImplementation(async (_tid, operation) => {
+      if (operation === 'thread_prs') {
+        return {
+          repoUrl: 'https://github.com/acme/app',
+          owned: [],
+          mentioned: [
+            {
+              url: 'https://github.com/acme/app/pull/420',
+              owner: 'acme',
+              repo: 'app',
+              number: 420,
+              owned: false,
+              lastMentionedAt: nowIso,
+              mentionCount: 1,
+              mentions: [{ itemId: 'm1', at: nowIso, kind: 'assistant', snippet: 'Check #420' }],
+              pr: {
+                id: 'https://github.com/acme/app/pull/420',
+                threadId: '',
+                url: 'https://github.com/acme/app/pull/420',
+                number: 420,
+                title: 'Active PR #420',
+                state: 'OPEN',
+                isDraft: false,
+                headRefName: 'feat/420',
+                headRefOid: '1111111',
+                baseRefName: 'main',
+                checks: 'passed',
+                reviewDecision: 'APPROVED',
+                mergeable: 'MERGEABLE',
+                mergedAt: null,
+                lastCheckedAt: nowIso,
+                error: null,
+              },
+              cachedAt: nowIso,
+              needsRefresh: false,
+            },
+          ],
+          totalMentioned: 1,
+          hasMore: false,
+        } satisfies ThreadPrsReply;
+      }
+      return {};
+    });
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={baseThread} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+
+    mockedWorkflow.mockClear();
+    const refreshBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh pull request statuses"]',
+    )!;
+    await act(async () => {
+      refreshBtn.click();
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    expect(
+      mockedWorkflow.mock.calls.some(
+        ([, op, input]) =>
+          op === 'thread_prs' && (input as { includeNotPr?: boolean })?.includeNotPr === true,
+      ),
+    ).toBe(true);
+  });
+
+  it('keeps keyboard navigation (ArrowDown, Enter, j, tabIndex) working across pending rows', async () => {
+    const now = new Date().toISOString();
+    const onJump = vi.fn();
+    const reply: ThreadPrsReply = {
+      repoUrl: 'https://github.com/acme/app',
+      owned: [],
+      mentioned: [
+        {
+          url: 'https://github.com/acme/app/pull/501',
+          owner: 'acme',
+          repo: 'app',
+          number: 501,
+          owned: false,
+          lastMentionedAt: now,
+          mentionCount: 1,
+          mentions: [{ itemId: 'm-501', at: now, kind: 'assistant', snippet: 'Open #501' }],
+          pr: {
+            id: 'https://github.com/acme/app/pull/501',
+            threadId: '',
+            url: 'https://github.com/acme/app/pull/501',
+            number: 501,
+            title: 'Verified open PR',
+            state: 'OPEN',
+            isDraft: false,
+            headRefName: 'feat/open',
+            headRefOid: '1111111',
+            baseRefName: 'main',
+            checks: 'passed',
+            reviewDecision: 'APPROVED',
+            mergeable: 'MERGEABLE',
+            mergedAt: null,
+            lastCheckedAt: now,
+            error: null,
+          },
+          cachedAt: now,
+          needsRefresh: false,
+        },
+        {
+          url: 'https://github.com/acme/app/pull/502',
+          owner: 'acme',
+          repo: 'app',
+          number: 502,
+          owned: false,
+          lastMentionedAt: now,
+          mentionCount: 1,
+          mentions: [{ itemId: 'm-502', at: now, kind: 'assistant', snippet: 'Pending #502' }],
+          needsRefresh: true,
+          hydrating: true,
+        },
+      ],
+      totalMentioned: 2,
+      hasMore: false,
+    };
+
+    mockedWorkflow.mockResolvedValue(reply);
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs']}>
+          <ThreadPrsPane thread={baseThread} active onJumpToMention={onJump} fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+
+    const listbox = container.querySelector<HTMLElement>('[role="listbox"]')!;
+    const options = [...container.querySelectorAll<HTMLElement>('[role="option"]')];
+    expect(options.length).toBe(2);
+    expect(options[0].getAttribute('tabindex')).toBe('0');
+
+    // ArrowDown onto pending #502 focuses it and keeps Enter/j targeting #502, while hero stays on verified #501.
+    await act(async () => {
+      listbox.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'ArrowDown' }));
+    });
+    expect(options[1].getAttribute('tabindex')).toBe('0');
+    expect(container.querySelector('.thread-prs-inspector')?.textContent).toContain('#501');
+
+    mockedOpenLink.mockClear();
+    await act(async () => {
+      options[1].dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Enter' }));
+    });
+    expect(mockedOpenLink).toHaveBeenCalledWith(
+      'https://github.com/acme/app/pull/502',
+      expect.anything(),
+    );
+
+    await act(async () => {
+      options[1].dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'j' }));
+    });
+    expect(onJump).toHaveBeenCalledWith(baseThread.id, 'm-502');
+
+    // When every row is pending, row 0 still has tabIndex=0 so the listbox is keyboard-reachable.
+    clearThreadPrsForTest();
+    mockedWorkflow.mockResolvedValue({
+      ...reply,
+      mentioned: [reply.mentioned[1]],
+      totalMentioned: 1,
+    } satisfies ThreadPrsReply);
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs']}>
+          <ThreadPrsPane thread={{ ...baseThread, id: 't-all-pending' }} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    const pendingOnly = container.querySelector<HTMLElement>('[role="option"]')!;
+    expect(pendingOnly.getAttribute('tabindex')).toBe('0');
+  });
+
+  it('scopes notPr failures to the failing thread, keeps Refresh in the empty state for recovery, and expands all owned PRs via boundOwned=false', async () => {
+    const nowIso = new Date().toISOString();
+    const sharedUrl = 'https://github.com/acme/private/pull/42';
+    let hostBAccessFixed = false;
+
+    mockedWorkflow.mockImplementation(async (tid, operation, input) => {
+      if (operation === 'thread_prs') {
+        const inc = (input as { includeNotPr?: boolean })?.includeNotPr;
+        if (tid === 't-host-a') {
+          return {
+            repoUrl: 'https://github.com/acme/private',
+            owned: [],
+            mentioned: [
+              {
+                url: sharedUrl,
+                owner: 'acme',
+                repo: 'private',
+                number: 42,
+                owned: false,
+                lastMentionedAt: nowIso,
+                mentionCount: 1,
+                mentions: [{ itemId: 'a1', at: nowIso, kind: 'assistant', snippet: 'See #42' }],
+                pr: {
+                  id: sharedUrl,
+                  threadId: '',
+                  url: sharedUrl,
+                  number: 42,
+                  title: 'Verified on Host A',
+                  state: 'OPEN',
+                  isDraft: false,
+                  headRefName: 'feat/a',
+                  headRefOid: '1111111',
+                  baseRefName: 'main',
+                  checks: 'passed',
+                  reviewDecision: 'APPROVED',
+                  mergeable: 'MERGEABLE',
+                  mergedAt: null,
+                  lastCheckedAt: nowIso,
+                  error: null,
+                },
+                cachedAt: nowIso,
+                needsRefresh: false,
+              },
+            ],
+            totalMentioned: 1,
+            hasMore: false,
+          } satisfies ThreadPrsReply;
+        }
+        if (tid === 't-host-b') {
+          if (!hostBAccessFixed || !inc) {
+            return {
+              repoUrl: 'https://github.com/acme/private',
+              owned: [],
+              mentioned: [
+                {
+                  url: sharedUrl,
+                  owner: 'acme',
+                  repo: 'private',
+                  number: 42,
+                  owned: false,
+                  lastMentionedAt: nowIso,
+                  mentionCount: 1,
+                  mentions: [{ itemId: 'b1', at: nowIso, kind: 'assistant', snippet: 'See #42' }],
+                  needsRefresh: true,
+                },
+              ],
+              totalMentioned: 1,
+              hasMore: false,
+            } satisfies ThreadPrsReply;
+          }
+          return {
+            repoUrl: 'https://github.com/acme/private',
+            owned: [],
+            mentioned: [
+              {
+                url: sharedUrl,
+                owner: 'acme',
+                repo: 'private',
+                number: 42,
+                owned: false,
+                lastMentionedAt: nowIso,
+                mentionCount: 1,
+                mentions: [{ itemId: 'b1', at: nowIso, kind: 'assistant', snippet: 'See #42' }],
+                needsRefresh: true,
+              },
+            ],
+            totalMentioned: 1,
+            hasMore: false,
+          } satisfies ThreadPrsReply;
+        }
+        if (tid === 't-many-owned') {
+          const boundOwned = (input as { boundOwned?: boolean })?.boundOwned;
+          return {
+            repoUrl: 'https://github.com/acme/app',
+            owned: [
+              {
+                url: 'https://github.com/acme/app/pull/1',
+                owner: 'acme',
+                repo: 'app',
+                number: 1,
+                owned: true,
+                mentionCount: 0,
+                mentions: [],
+                pr: {
+                  id: 'https://github.com/acme/app/pull/1',
+                  threadId: tid,
+                  url: 'https://github.com/acme/app/pull/1',
+                  number: 1,
+                  title: 'Owned PR #1',
+                  state: 'OPEN',
+                  isDraft: false,
+                  headRefName: 'feat/1',
+                  headRefOid: '1111111',
+                  baseRefName: 'main',
+                  checks: 'passed',
+                  reviewDecision: 'APPROVED',
+                  mergeable: 'MERGEABLE',
+                  mergedAt: null,
+                  lastCheckedAt: nowIso,
+                  error: null,
+                },
+                cachedAt: nowIso,
+                needsRefresh: false,
+              },
+            ],
+            totalOwned: 700,
+            hasMoreOwned: boundOwned !== false,
+            mentioned: [],
+            totalMentioned: 0,
+            hasMore: false,
+          } satisfies ThreadPrsReply;
+        }
+      }
+      if (operation === 'pr_preview') {
+        if (tid === 't-host-b' && !hostBAccessFixed) {
+          return { notPr: true };
+        }
+        return {
+          pr: {
+            id: sharedUrl,
+            url: sharedUrl,
+            number: 42,
+            title: 'Recovered on Host B',
+            state: 'OPEN',
+            isDraft: false,
+          },
+          checkedAt: nowIso,
+        };
+      }
+      return {};
+    });
+
+    // 1. Hydrate Thread A (Host A has access -> verified).
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={{ ...baseThread, id: 't-host-a' }} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(container.textContent).toContain('Verified on Host A');
+
+    // 2. Switch to Thread B (Host B lacks access -> returns notPr, emptying panel).
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={{ ...baseThread, id: 't-host-b' }} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(container.textContent).toContain('No pull requests owned or mentioned');
+    expect(
+      container.querySelector('button[aria-label="Refresh pull request statuses"]'),
+    ).not.toBeNull();
+
+    // 3. Switch back to Thread A BEFORE refreshing Host B -> Host B's notPr MUST NOT erase
+    //    Thread A's already-verified PR or filter subsequent replies for Thread A!
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={{ ...baseThread, id: 't-host-a' }} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    expect(container.textContent).toContain('Verified on Host A');
+
+    // 4. Switch back to Thread B, fix Host B credentials, and click Refresh right from the
+    //    empty state -> recovers PR #42 via `includeNotPr: true` + `force: true`!
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={{ ...baseThread, id: 't-host-b' }} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    const emptyRefresh = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh pull request statuses"]',
+    )!;
+    hostBAccessFixed = true;
+    await act(async () => {
+      emptyRefresh.click();
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    });
+    expect(container.textContent).toContain('Recovered on Host B');
+
+    // 5. Clicking "Show all 700 owned PRs…" sends `boundOwned: false` so all owned PRs are reachable.
+    mockedWorkflow.mockClear();
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={{ ...baseThread, id: 't-many-owned' }} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    const showAllOwned = [...container.querySelectorAll<HTMLButtonElement>('.thread-prs-more')].find(
+      (b) => b.textContent?.includes('Show all 700 owned PRs'),
+    );
+    expect(showAllOwned).toBeDefined();
+    await act(async () => {
+      showAllOwned!.click();
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    expect(
+      mockedWorkflow.mock.calls.some(
+        ([tid, op, input]) =>
+          tid === 't-many-owned' &&
+          op === 'thread_prs' &&
+          (input as { boundOwned?: boolean })?.boundOwned === false,
+      ),
+    ).toBe(true);
+
+    // 6. Concurrent deferred hydration across two threads/hosts: Host A's in-flight `pr_preview`
+    //    returning `notPr` must NOT block Host B from running its own independent `pr_preview`
+    //    and hydrating the same PR cleanly.
+    clearThreadPrsForTest();
+    let resolveHostAPreview: ((v: unknown) => void) | undefined;
+    mockedWorkflow.mockImplementation((tid, operation) => {
+      if (operation === 'thread_prs') {
+        return Promise.resolve({
+          repoUrl: 'https://github.com/acme/private',
+          owned: [],
+          mentioned: [
+            {
+              url: sharedUrl,
+              owner: 'acme',
+              repo: 'private',
+              number: 42,
+              owned: false,
+              lastMentionedAt: nowIso,
+              mentionCount: 1,
+              mentions: [{ itemId: 'c1', at: nowIso, kind: 'assistant', snippet: 'See #42' }],
+              needsRefresh: true,
+            },
+          ],
+          totalMentioned: 1,
+          hasMore: false,
+        } satisfies ThreadPrsReply);
+      }
+      if (operation === 'pr_preview') {
+        if (tid === 't-concurrent-a') {
+          return new Promise((resolve) => {
+            resolveHostAPreview = resolve;
+          });
+        }
+        return Promise.resolve({
+          pr: {
+            id: sharedUrl,
+            url: sharedUrl,
+            number: 42,
+            title: 'Hydrated independently on Host B',
+            state: 'OPEN',
+            isDraft: false,
+          },
+          checkedAt: nowIso,
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    // Start hydrating on Thread A (stays pending/in-flight), then switch to Thread B while A is pending.
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={{ ...baseThread, id: 't-concurrent-a' }} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    expect(resolveHostAPreview).toBeDefined();
+
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane thread={{ ...baseThread, id: 't-concurrent-b' }} active fail={vi.fn()} />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+    // Now finish Host A with `notPr`: Thread B must already show its own hydrated PR and stay intact.
+    await act(async () => {
+      resolveHostAPreview!({ notPr: true });
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    expect(container.textContent).toContain('Hydrated independently on Host B');
+
+    // 7. Clicking Refresh when `owned` is empty on the default persistent page (`totalOwned > 0`)
+    //    must still invoke `refresh_prs` so reopened owned PRs can be rediscovered.
+    clearThreadPrsForTest();
+    mockedWorkflow.mockReset();
+    mockedWorkflow.mockImplementation(async (_tid, operation) => {
+      if (operation === 'thread_prs') {
+        return {
+          repoUrl: 'https://github.com/acme/app',
+          owned: [],
+          totalOwned: 12,
+          hasMoreOwned: true,
+          mentioned: [],
+          totalMentioned: 0,
+          hasMore: false,
+          isPersistent: true,
+        } satisfies ThreadPrsReply;
+      }
+      return {};
+    });
+    await act(async () => {
+      root.render(
+        <DaemonCapabilities value={['thread_prs', 'pr_preview']}>
+          <ThreadPrsPane
+            thread={{ ...baseThread, id: 't-hidden-owned' }}
+            active
+            fail={vi.fn()}
+          />
+        </DaemonCapabilities>,
+      );
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    mockedWorkflow.mockClear();
+    const hiddenOwnedRefresh = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh pull request statuses"]',
+    )!;
+    await act(async () => {
+      hiddenOwnedRefresh.click();
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    expect(
+      mockedWorkflow.mock.calls.some(([tid, op]) => tid === 't-hidden-owned' && op === 'refresh_prs'),
+    ).toBe(true);
   });
 });

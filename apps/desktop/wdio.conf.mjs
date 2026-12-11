@@ -135,6 +135,7 @@ export const config = {
         './tests/header-lines.e2e.mjs',
         './tests/stop-kill.e2e.mjs',
         './tests/thread-mentions.e2e.mjs',
+        './tests/thread-prs.e2e.mjs',
         './tests/new-thread-slash.e2e.mjs',
         './tests/debug-thread.e2e.mjs',
         './tests/legacy-move.e2e.mjs',
