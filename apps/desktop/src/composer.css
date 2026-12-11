@@ -76,7 +76,7 @@
   margin: 0 auto 6px;
   padding: 6px 0;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 12px;
   background: var(--surface);
 }
 .plan-strip-heading {

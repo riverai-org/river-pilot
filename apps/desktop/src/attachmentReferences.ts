@@ -60,6 +60,11 @@ export function attachmentLink(label: string, target: string): string {
   return `[${shown}](<${markdownAttachmentTarget(target)}>)`;
 }
 
+/** Whether `target` is an upload's, which the host does not have yet. */
+export function isUploading(target: string): boolean {
+  return target.startsWith(UPLOAD);
+}
+
 /** Where an upload's reference points until the host has the file. */
 export function uploadTarget(id: string): string {
   return `${UPLOAD}${id}`;
@@ -393,18 +398,28 @@ export function shelved(files: Shelf, path: string): Attachment | undefined {
  * touch stays, linked or not, as in a draft from before links. Returns
  * `attachments` itself when nothing changed.
  */
+/** A picture the composer named `Image N` (`pictureNames.ts`). */
+function namedPicture(file: Attachment): boolean {
+  return file.mediaType.startsWith('image/') && /^Image \d+$/.test(file.name);
+}
+
 export function relinkFiles(
   attachments: Attachment[],
   before: string,
   after: string,
   shelf?: Shelf,
+  /** Keep pictures named `Image N` whose links go: only where a tile can take them out. */
+  keepPictures = false,
 ): Attachment[] {
   if (before === after) return attachments;
   const was = linkedContent(before);
   const is = linkedContent(after);
+  // In the message box a picture named `Image N` stays until its tile takes it
+  // out: a link to it is only a mention, so deleting or cutting one leaves the
+  // picture. Elsewhere (a queued message's editor) its link is all there is.
   const kept = attachments.filter((file) => {
     const content = contentOf(file.path);
-    return is.has(content) || !was.has(content);
+    return (keepPictures && namedPicture(file)) || is.has(content) || !was.has(content);
   });
   if (shelf) for (const file of attachments) if (!kept.includes(file)) shelve(shelf, file);
   const back: Attachment[] = [];

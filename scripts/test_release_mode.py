@@ -2,10 +2,10 @@
 """Every trigger, input and ref against what scripts/release-mode.sh decides.
 
 A dispatch is decided by the input it was given alone, whatever ref it runs
-on. Without one, a push of a release-* tag publishes the release channel, and
-a River Pilot push to main the main channel; Android publishes from a tag or a
-dispatch only. Before this rule, a Build only or Validate only dispatch of
-River Pilot, or an Android dispatch without release, on a release-* tag published.
+on. Without one, a push of a release-* tag or a push to main publishes (the
+release or main channel for River Pilot, and the signed APK for Android).
+Before this rule, a Build only or Validate only dispatch of River Pilot, or an
+Android dispatch without release, on a release-* tag published.
 """
 
 import itertools
@@ -53,7 +53,7 @@ def expected_river_pilot(event, ref, action):
 def expected_android(event, ref, release):
     if event == "workflow_dispatch":
         return "release" if release == "true" and ref == "refs/heads/main" else "none"
-    if event == "push" and ref.startswith("refs/tags/release-"):
+    if event == "push" and (ref.startswith("refs/tags/release-") or ref == "refs/heads/main"):
         return "release"
     return "none"
 
@@ -87,11 +87,14 @@ class ReleaseModeTests(unittest.TestCase):
         self.assertEqual(mode("river-pilot", "push", tag, "")[1], "publish")
         self.assertEqual(mode("android", "push", tag, "")[1], "release")
 
-    def test_a_push_to_main_publishes_river_pilot_main_and_no_android_release(self):
+    def test_a_push_to_main_publishes_river_pilot_and_android_releases(self):
         self.assertEqual(mode("river-pilot", "push", "refs/heads/main", "")[1], "publish")
         self.assertEqual(mode("river-pilot", "push", "refs/heads/topic", "")[1], "unsigned")
         self.assertEqual(mode("river-pilot", "pull_request", "refs/heads/main", "")[1], "unsigned")
-        self.assertEqual(mode("android", "push", "refs/heads/main", "")[1], "none")
+        self.assertEqual(mode("android", "push", "refs/heads/main", "")[1], "release")
+        self.assertEqual(mode("android", "push", "refs/heads/main", "false")[1], "release")
+        self.assertEqual(mode("android", "push", "refs/heads/topic", "")[1], "none")
+        self.assertEqual(mode("android", "pull_request", "refs/heads/main", "")[1], "none")
 
     def test_a_merge_group_builds_unsigned_whatever_ref_it_names(self):
         # The merge queue's check of pull requests on top of main: never
@@ -165,12 +168,17 @@ class ReleaseModeTests(unittest.TestCase):
         workflow = yaml.safe_load((WORKFLOWS / "river-pilot.yml").read_text())
         self.assertIn(workflow["env"]["AUTO_RELEASE_MAIN"], ("true", "false"))
 
-        # Mobile workflows stay on release-* tags and dispatches only.
-        for mobile in ("river-pilot-ios.yml", "river-pilot-android.yml"):
-            with self.subTest(workflow=mobile):
-                data = yaml.safe_load((WORKFLOWS / mobile).read_text())
-                push = data[True]["push"]
-                self.assertEqual(push, {"tags": ["release-*"]})
+        # iOS stays on release-* tags and dispatches only (paid macOS runners);
+        # Android publishes automatically on main pushes as well as release-* tags.
+        ios = yaml.safe_load((WORKFLOWS / "river-pilot-ios.yml").read_text())
+        self.assertEqual(ios[True]["push"], {"tags": ["release-*"]})
+        android_wf = yaml.safe_load((WORKFLOWS / "river-pilot-android.yml").read_text())
+        self.assertEqual(
+            android_wf[True]["push"],
+            {"branches": ["main"], "tags": ["release-*"]},
+        )
+        self.assertNotIn("pull_request", android_wf[True])
+        self.assertNotIn("merge_group", android_wf[True])
 
         # macos-release serializes every release-channel publication on a
         # distinct job-level concurrency slot without cancelling pending jobs.
@@ -364,6 +372,242 @@ class ReleaseModeTests(unittest.TestCase):
             android_names.index("Publish"),
             android_names.index("Attest build provenance"),
         )
+
+    def test_android_release_job_fails_closed_and_reuses_prebuilt_rust(self):
+        android = yaml.safe_load((WORKFLOWS / "river-pilot-android.yml").read_text())
+        release_job = android["jobs"]["release"]
+        self.assertEqual(release_job["environment"], "mobile-release")
+        self.assertEqual(release_job["if"], "needs.test.outputs.release == 'release'")
+        self.assertEqual(release_job["needs"], ["test", "native", "apk"])
+        self.assertEqual(
+            release_job["concurrency"],
+            {"group": "river-pilot-android-release", "cancel-in-progress": False},
+        )
+        steps = release_job["steps"]
+        by_name = {step["name"]: step for step in steps if "name" in step}
+        names = [step["name"] for step in steps if "name" in step]
+        self.assertEqual(steps[0].get("name"), "Check the signing secrets")
+        self.assertLess(names.index("Check the signing secrets"), names.index("Decode the signing keystore"))
+        self.assertLess(names.index("Decode the signing keystore"), names.index("Build and sign"))
+        self.assertLess(names.index("Build and sign"), names.index("Publish"))
+        self.assertEqual(by_name["Remove the signing keystore"]["if"], "always()")
+        self.assertEqual(
+            by_name["Build and sign"]["env"]["RIVER_PILOT_RUST_LIBRARIES"],
+            "${{ runner.temp }}/rust-libraries",
+        )
+        self.assertEqual(
+            by_name["Build and sign"]["env"]["RIVER_PILOT_KOTLIN_BINDING"],
+            "${{ runner.temp }}/kotlin-binding",
+        )
+        # Never skip signing silently or fall back to an unsigned/debug APK.
+        secret_names = (
+            "RIVER_PILOT_ANDROID_KEYSTORE_BASE64",
+            "RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD",
+            "RIVER_PILOT_ANDROID_KEY_ALIAS",
+            "RIVER_PILOT_ANDROID_KEY_PASSWORD",
+        )
+        check_script = by_name["Check the signing secrets"]["run"]
+        full_secrets = {name: f"secret-value-{idx}" for idx, name in enumerate(secret_names)}
+        ok = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c", check_script],
+            env={**os.environ, **full_secrets},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        for missing_name in secret_names:
+            with self.subTest(missing=missing_name):
+                env = {**os.environ, **full_secrets, missing_name: ""}
+                res = subprocess.run(
+                    ["bash", "--noprofile", "--norc", "-c", check_script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                combined = res.stdout + res.stderr
+                self.assertIn(missing_name, combined)
+                for secret_val in full_secrets.values():
+                    self.assertNotIn(secret_val, combined)
+
+        # Decode fails closed on empty payload and writes keystore with 0600 mode.
+        decode_script = by_name["Decode the signing keystore"]["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            runner_temp = Path(tmp)
+            gh_env = runner_temp / "gh-env"
+            gh_env.write_text("")
+            res_ok = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-c", decode_script],
+                env={
+                    **os.environ,
+                    "RUNNER_TEMP": str(runner_temp),
+                    "GITHUB_ENV": str(gh_env),
+                    "RIVER_PILOT_ANDROID_KEYSTORE_BASE64": "a2V5c3RvcmU=",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            ks = runner_temp / "river-pilot-android-release.jks"
+            self.assertEqual(ks.read_bytes(), b"keystore")
+            self.assertEqual(ks.stat().st_mode & 0o777, 0o600)
+
+            ks.unlink()
+            res_empty = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-c", decode_script],
+                env={
+                    **os.environ,
+                    "RUNNER_TEMP": str(runner_temp),
+                    "GITHUB_ENV": str(gh_env),
+                    "RIVER_PILOT_ANDROID_KEYSTORE_BASE64": "",
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_empty.returncode, 0)
+
+    def test_android_release_script_prebuilt_inputs_and_apksigner_fail_closed(self):
+        release_script = ROOT / "apps" / "android" / "scripts" / "android-release.sh"
+        env_script = ROOT / "apps" / "android" / "scripts" / "env.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            android_dir = Path(tmp) / "android"
+            scripts_dir = android_dir / "scripts"
+            scripts_dir.mkdir(parents=True)
+            shutil.copy2(release_script, scripts_dir / "android-release.sh")
+            shutil.copy2(env_script, scripts_dir / "env.sh")
+
+            # Stub check scripts so only android-release.sh logic is exercised.
+            check_notices = scripts_dir / "check-notices.sh"
+            check_notices.write_text("#!/usr/bin/env bash\nexit 0\n")
+            check_notices.chmod(0o755)
+            for helper in ("check-native-libs.py", "check-r8-keeps.py"):
+                stub = scripts_dir / helper
+                stub.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n")
+                stub.chmod(0o755)
+
+            gradle_log = Path(tmp) / "gradle-args.txt"
+            gradlew = android_dir / "gradlew"
+            gradlew.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'printf "%s\\n" "$@" > "{gradle_log}"\n'
+                "mkdir -p app/build/outputs/apk/release app/build/outputs/mapping/release\n"
+                'printf "signed-apk-bytes" > app/build/outputs/apk/release/app-release.apk\n'
+                ": > app/build/outputs/mapping/release/mapping.txt\n"
+                ": > app/build/outputs/mapping/release/usage.txt\n"
+            )
+            gradlew.chmod(0o755)
+
+            sdk = Path(tmp) / "sdk"
+            apksigner = sdk / "build-tools" / "36.0.0" / "apksigner"
+            apksigner.parent.mkdir(parents=True)
+            cert_hex = "a" * 64
+            apksigner.write_text(
+                "#!/usr/bin/env bash\n"
+                'case "${STUB_APKSIGNER_MODE:-ok}" in\n'
+                f'  ok) echo "Signer #1 certificate SHA-256 digest: {cert_hex}" ;;\n'
+                '  fail) echo "DOES NOT VERIFY" >&2; exit 1 ;;\n'
+                '  none) echo "Verified without digest" ;;\n'
+                '  two) echo "Signer #1 certificate SHA-256 digest: ' + "a" * 64 + '"; '
+                'echo "Signer #2 certificate SHA-256 digest: ' + "b" * 64 + '" ;;\n'
+                "esac\n"
+            )
+            apksigner.chmod(0o755)
+
+            keystore = Path(tmp) / "release.jks"
+            keystore.write_bytes(b"jks")
+            rust_libs = Path(tmp) / "rust-libs"
+            rust_libs.mkdir()
+            kotlin_binding = Path(tmp) / "kotlin-binding"
+            kotlin_binding.mkdir()
+
+            base_env = {
+                **os.environ,
+                "ANDROID_HOME": str(sdk),
+                "RIVER_PILOT_ANDROID_KEYSTORE_PATH": str(keystore),
+                "RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD": "kspw",
+                "RIVER_PILOT_ANDROID_KEY_ALIAS": "river-pilot",
+                "RIVER_PILOT_ANDROID_KEY_PASSWORD": "kpw",
+            }
+
+            # Local mode (no prebuilt dirs): passes only version code.
+            res = subprocess.run(
+                [str(scripts_dir / "android-release.sh"), "42"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                gradle_log.read_text().splitlines(),
+                ["--console=plain", "-PriverPilot.android.version.code=42", ":app:assembleRelease"],
+            )
+            self.assertIn("version_code=42", res.stdout)
+            self.assertIn(f"certificate_sha256={cert_hex}", res.stdout)
+
+            # CI mode (prebuilt dirs): passes both Gradle properties.
+            ci_env = {
+                **base_env,
+                "RIVER_PILOT_RUST_LIBRARIES": str(rust_libs),
+                "RIVER_PILOT_KOTLIN_BINDING": str(kotlin_binding),
+            }
+            res_ci = subprocess.run(
+                [str(scripts_dir / "android-release.sh"), "43"],
+                env=ci_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_ci.returncode, 0, res_ci.stderr)
+            self.assertEqual(
+                gradle_log.read_text().splitlines(),
+                [
+                    "--console=plain",
+                    "-PriverPilot.android.version.code=43",
+                    f"-PriverPilot.rustLibrariesDir={rust_libs}",
+                    f"-PriverPilot.kotlinBindingDir={kotlin_binding}",
+                    ":app:assembleRelease",
+                ],
+            )
+
+            # Invalid or relative prebuilt paths fail closed before Gradle runs.
+            for var, bad in (
+                ("RIVER_PILOT_RUST_LIBRARIES", str(Path(tmp) / "missing-libs")),
+                ("RIVER_PILOT_RUST_LIBRARIES", "relative/libs"),
+                ("RIVER_PILOT_KOTLIN_BINDING", str(Path(tmp) / "missing-binding")),
+                ("RIVER_PILOT_KOTLIN_BINDING", "relative/binding"),
+            ):
+                with self.subTest(var=var, bad=bad):
+                    gradle_log.unlink(missing_ok=True)
+                    bad_env = {**base_env, var: bad}
+                    if bad.startswith("relative/"):
+                        (android_dir / bad).mkdir(parents=True, exist_ok=True)
+                    failed = subprocess.run(
+                        [str(scripts_dir / "android-release.sh"), "44"],
+                        env=bad_env,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertFalse(gradle_log.exists())
+
+            # Unsigned/bad/ambiguous apksigner verification fails closed.
+            for signer_mode in ("fail", "none", "two"):
+                with self.subTest(apksigner_mode=signer_mode):
+                    failed = subprocess.run(
+                        [str(scripts_dir / "android-release.sh"), "45"],
+                        env={**ci_env, "STUB_APKSIGNER_MODE": signer_mode},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertNotEqual(failed.returncode, 0)
 
 
 class ScriptModeTests(unittest.TestCase):

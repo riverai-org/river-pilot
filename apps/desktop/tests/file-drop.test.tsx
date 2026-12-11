@@ -14,6 +14,7 @@ import { guardFileDrops } from '../src/dropGuard';
 import { useFileDropZone, type FileDropTarget } from '../src/fileDrop';
 import { createTranscriptCache, type TranscriptCache } from '../src/transcripts';
 import { clearWorkspaceFilesCache } from '../src/workspaceFiles';
+import { chipText } from '../src/threadMentions';
 import { defaultConfig, type Attachment, type Thread } from '../src/types';
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async () => true) }));
@@ -405,8 +406,10 @@ function press(input: HTMLTextAreaElement, key: string, init: KeyboardEventInit 
 const message = () =>
   container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
 const chips = () =>
-  [...container.querySelectorAll('.composer-attachment')].map((chip) => chip.textContent);
+  [...container.querySelectorAll('.composer-attachment')].map((chip) => chip.textContent?.trim());
 const written = () => composerDraft(thread).text;
+/** A file chip as the message box shows it. */
+const c = (label: string) => chipText(label, false);
 
 it('links a pasted file at the caret, then to the copy the host saved', async () => {
   const lands: ((attachment: Attachment) => void)[] = [];
@@ -421,8 +424,8 @@ it('links a pasted file at the caret, then to the copy the host saved', async ()
   });
   expect(pasted.defaultPrevented).toBe(true);
   // The chip is there before the host has the file, with the caret after it.
-  expect(input.value).toBe('Why is image.pdf cut off?');
-  expect(input.selectionStart).toBe('Why is image.pdf'.length);
+  expect(input.value).toBe(`Why is ${c('image.pdf')} cut off?`);
+  expect(input.selectionStart).toBe(`Why is ${c('image.pdf')}`.length);
   expect(chips()).toEqual(['image.pdf']);
   expect(written()).toMatch(/^Why is \[image\.pdf\]\(<upload:[\w-]+>\) cut off\?$/);
 
@@ -431,7 +434,7 @@ it('links a pasted file at the caret, then to the copy the host saved', async ()
   await act(async () => {
     paste(input, [new File(['two'], 'image.pdf', { type: 'application/pdf' })]);
   });
-  expect(input.value).toBe('Why is image.pdf cut off? image 2.pdf ');
+  expect(input.value).toBe(`Why is ${c('image.pdf')} cut off? ${c('image 2.pdf')} `);
   await until(() => lands.length === 2);
 
   await act(async () =>
@@ -444,7 +447,7 @@ it('links a pasted file at the caret, then to the copy the host saved', async ()
   expect(written()).toBe(
     `Why is [image.pdf](<${savedPath('1')}>) cut off? [image 2.pdf](<${savedPath('2')}>) `,
   );
-  expect(input.value).toBe('Why is image.pdf cut off? image 2.pdf ');
+  expect(input.value).toBe(`Why is ${c('image.pdf')} cut off? ${c('image 2.pdf')} `);
   expect(chips()).toEqual(['image.pdf', 'image 2.pdf']);
 
   // Undo still steps back through the text from before the uploads landed.
@@ -595,7 +598,7 @@ it('settles a chip cut while its file uploaded and pasted back after it landed',
   await until(() => land !== undefined);
   // Cutting the chip puts its written link, still to the upload, on the clipboard.
   let clipboard = '';
-  input.setSelectionRange('See '.length, 'See cut.pdf'.length);
+  input.setSelectionRange('See '.length, `See ${c('cut.pdf')}`.length);
   await act(async () => {
     const event = new Event('cut', { bubbles: true, cancelable: true });
     Object.defineProperty(event, 'clipboardData', {
@@ -710,14 +713,14 @@ it('keeps the selection in place when a landing renames chips around it', async 
     paste(input, [new File(['same'], 'image.pdf', { type: 'application/pdf' })]);
   });
   await until(() => lands.length === 2);
-  expect(input.value).toBe('image 2.pdf Look image.pdf ');
-  await select(input, 'image 2.pdf L'.length, 'image 2.pdf Loo'.length, 'backward');
+  expect(input.value).toBe(`${c('image 2.pdf')} Look ${c('image.pdf')} `);
+  await select(input, `${c('image 2.pdf')} L`.length, `${c('image 2.pdf')} Loo`.length, 'backward');
   await act(async () => lands[1](shot));
   await until(() => !container.querySelector('.tray li[aria-busy]'));
-  expect(input.value).toBe('image.pdf Look image.pdf ');
+  expect(input.value).toBe(`${c('image.pdf')} Look ${c('image.pdf')} `);
   expect([input.selectionStart, input.selectionEnd, input.selectionDirection]).toEqual([
-    'image.pdf L'.length,
-    'image.pdf Loo'.length,
+    `${c('image.pdf')} L`.length,
+    `${c('image.pdf')} Loo`.length,
     'backward',
   ]);
   expect(fail).not.toHaveBeenCalled();
@@ -880,7 +883,7 @@ it('moves a file with its chip when the chip is cut and pasted back', async () =
   await until(() => !container.querySelector('.tray li[aria-busy]'));
   await act(async () => insertText(input, 'is broken'));
   let clipboard = '';
-  input.setSelectionRange(0, 'shot.pdf'.length);
+  input.setSelectionRange(0, `${c('shot.pdf')}`.length);
   await act(async () => {
     const event = new Event('cut', { bubbles: true, cancelable: true });
     Object.defineProperty(event, 'clipboardData', {
@@ -1432,7 +1435,16 @@ it('keeps the drop outline when a descendant dragleave bubbles with null related
   }
 });
 
-it('names pasted pictures Image N, and offers them to @ by that name', async () => {
+it('names pasted pictures Image N, and offers them to @ by that name as a chip', async () => {
+  // Paths no other test saves under, as the composer remembers what each holds.
+  const own = (pair: string) =>
+    `/home/u/.local/share/river-pilot/attachments/${pair.repeat(32)}.png`;
+  const saved = [own('7e'), own('8e')];
+  vi.mocked(saveAttachment).mockImplementation(async (file: File) => ({
+    path: saved.shift() ?? own('9e'),
+    name: file.name,
+    mediaType: file.type,
+  }));
   const input = message();
   input.focus();
   await act(async () => {
@@ -1459,10 +1471,27 @@ it('names pasted pictures Image N, and offers them to @ by that name', async () 
   const image2 = options.find(
     (option) => option.querySelector('strong')?.textContent === 'Image 2',
   )!;
+  // Each picture shows beside its name.
+  await vi.waitFor(() => expect(image2.querySelector('img.completer-thumbnail')).not.toBeNull());
   await act(async () =>
     image2.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })),
   );
-  expect(input.value).toBe('Look at Image 2 ');
+  expect(input.value).toBe(`Look at ${chipText('Image 2', true)} `);
+  expect(written()).toBe(`Look at [Image 2](<${own('8e')}>) `);
+  expect(chips()).toEqual(['Image 2']);
+  // The picture's chip shows its thumbnail, in the room its text leaves for it.
+  await vi.waitFor(() =>
+    expect(
+      container.querySelector('.composer-attachment img.composer-chip-thumbnail'),
+    ).not.toBeNull(),
+  );
+  // Taking the mention back out leaves the picture in the message.
+  await act(async () => press(input, 'z', { metaKey: true }));
+  expect(written()).not.toContain('[Image 2]');
+  expect(composerDraft(thread).attachments.map((file) => file.name)).toEqual([
+    'Image 1',
+    'Image 2',
+  ]);
   // Let the caret move the completion asked for land here, not in a later test.
   await act(() => new Promise<void>((done) => requestAnimationFrame(() => done())));
 });

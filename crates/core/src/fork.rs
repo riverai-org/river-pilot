@@ -849,6 +849,8 @@ impl ForkConnection {
             conn.attach_auxiliary_writer(guard);
             crate::log::watch_commits_with(&mut conn, notifier.into_hook())?;
         }
+        let store_id = crate::store::next_store_id();
+        crate::store::install_privacy_epoch_triggers(&conn, &self.host, store_id)?;
         Ok(Store {
             threads: ThreadCache::watch(&mut conn)?,
             conn,
@@ -865,6 +867,7 @@ impl ForkConnection {
             replicas: self.replicas,
             shared_pin_epochs: self.shared_pin_epochs,
             boot_tail_key: std::sync::Arc::new(crate::sync::BootTailKey::random()),
+            store_id,
         })
     }
 }

@@ -203,6 +203,39 @@ pub fn extract_explicit_pr_urls(text: &str) -> Vec<ExtractedPr> {
         let Some(number) = parse_pr_number(num_m.as_str()) else {
             continue;
         };
+        // Reject partial or encoded PR numbers immediately followed by non-delimiter bytes
+        // (e.g. `2&#48;1`, `2%301`, `2\01`) so entity/percent-encoded URLs never fabricate
+        // a shorter PR number like `/pull/2`. Allow JSON-escaped closing delimiters (`\"`,
+        // `\'`, `\n`, `\r`, `\t`) used in serialized tool arguments such as
+        // `{"command":"gh pr diff \"https://github.com/org/repo/pull/101\""}`.
+        if let Some(&next) = text.as_bytes().get(num_m.end()) {
+            let json_escaped_delim = next == b'\\'
+                && matches!(
+                    text.as_bytes().get(num_m.end() + 1),
+                    Some(b'"' | b'\'' | b'n' | b'r' | b't')
+                );
+            if !json_escaped_delim
+                && !next.is_ascii_whitespace()
+                && !matches!(
+                    next,
+                    b'/' | b'?'
+                        | b'#'
+                        | b'"'
+                        | b'\''
+                        | b')'
+                        | b']'
+                        | b'}'
+                        | b'>'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'.'
+                        | b'|'
+                )
+            {
+                continue;
+            }
+        }
         let url = format!("https://github.com/{owner}/{repo}/pull/{number}");
         if seen.insert(url.to_ascii_lowercase()) {
             found.push(ExtractedPr {
@@ -423,6 +456,314 @@ fn should_scan_tool_output(tool_name: &str, args: &str) -> bool {
     tool_name == "bash" && (args.contains("gh pr") || args.contains("/pull/"))
 }
 
+/// Canonicalizes a GitHub PR URL to lowercase `https://github.com/<owner>/<repo>/pull/<n>`.
+pub(crate) fn canonical_pr_url(url: &str) -> Option<String> {
+    crate::pr::parse_url(url).ok().map(|parsed| {
+        format!(
+            "https://github.com/{}/{}/pull/{}",
+            parsed.owner, parsed.name, parsed.number
+        )
+        .to_ascii_lowercase()
+    })
+}
+
+/// Returns `true` when `url` matches any raw or canonical key in `keys`.
+pub(crate) fn pr_url_is_withheld_in_keys(url: &str, keys: &HashSet<String>) -> bool {
+    if keys.is_empty() {
+        return false;
+    }
+    if keys.contains(&url.to_ascii_lowercase()) {
+        return true;
+    }
+    canonical_pr_url(url).is_some_and(|c| keys.contains(&c))
+}
+
+/// Raw Markdown-independent scanner extracting every explicit GitHub PR reference from `text`
+/// (including inside inline code, fenced code blocks, link labels, HTML, headings, and
+/// `pulldown_cmark`-decoded Markdown link destinations such as HTML-entity-encoded PR numbers):
+/// - `github.com/<owner>/<repo>/pull/<number>` (with or without `https://`)
+/// - `api.github.com/repos/<owner>/<repo>/pulls/<number>`
+/// - `<owner>/<repo>#<number>` and spaced `<owner>/<repo> #<number>`
+///
+/// Uses exact numeric boundaries so `/pull/10` never collides with `/pull/101`.
+pub(crate) fn extract_pr_urls_for_privacy_scan(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    scan_pr_urls_raw(text, &mut out);
+    // Also scan obfuscation-decoded raw text (HTML decimal/hex entities like `&#48;` / `&#x30;`,
+    // ASCII percent-encoding `%30` / `%2f`, backslash escapes, HTML comments `<!--...-->`, and
+    // zero-width chars, up to 2 passes for double-encoding like `%2530`), plus `pulldown_cmark`
+    // decoded Markdown link destinations so bare and linked encoded URLs are handled uniformly.
+    if text.contains('&')
+        || text.contains('%')
+        || text.contains('\\')
+        || text.contains("<!--")
+        || text.chars().any(is_ignorable_format_char)
+    {
+        let pass1 = decode_for_privacy_scan_once(text);
+        scan_pr_urls_raw(&pass1, &mut out);
+        if pass1.contains('&') || pass1.contains('%') || pass1.contains('\\') {
+            let pass2 = decode_for_privacy_scan_once(&pass1);
+            if pass2 != pass1 {
+                scan_pr_urls_raw(&pass2, &mut out);
+            }
+        }
+    }
+    if text.contains('&') || text.contains('\\') || text.contains("](") || text.contains("]:") {
+        for event in pulldown_cmark::Parser::new(text) {
+            if let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) = event
+            {
+                let dest = dest_url.as_ref();
+                scan_pr_urls_raw(dest, &mut out);
+                if dest.contains('&') || dest.contains('%') || dest.contains('\\') {
+                    let decoded = decode_for_privacy_scan_once(dest);
+                    scan_pr_urls_raw(&decoded, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn is_ignorable_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{00ad}'
+    )
+}
+
+fn decode_for_privacy_scan_once(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // Strip HTML comments (`<!--...-->`).
+        if text[i..].starts_with("<!--")
+            && let Some(end_rel) = text[i + 4..].find("-->")
+        {
+            i += 4 + end_rel + 3;
+            continue;
+        }
+        // Decode ASCII percent-encoding (`%HH`).
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            let val = ((hi << 4) | lo) as u8;
+            if val.is_ascii() && !val.is_ascii_control() {
+                out.push(val as char);
+                i += 3;
+                continue;
+            }
+        }
+        // Decode ASCII HTML numeric character references (`&#48;` / `&#x30;`).
+        if bytes[i] == b'&'
+            && i + 3 < bytes.len()
+            && bytes[i + 1] == b'#'
+            && let Some((ch, consumed)) = parse_ascii_html_entity(&text[i..])
+        {
+            out.push(ch);
+            i += consumed;
+            continue;
+        }
+        // Unescape ASCII punctuation/alphanumeric backslash escapes (`\/`, `\0`, `\#`).
+        if bytes[i] == b'\\'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii()
+            && !bytes[i + 1].is_ascii_control()
+        {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        if !is_ignorable_format_char(ch) {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn parse_ascii_html_entity(s: &str) -> Option<(char, usize)> {
+    let rest = s.strip_prefix("&#")?;
+    let (radix, digits_str, prefix_len) =
+        if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X')) {
+            (16u32, hex, 3usize)
+        } else {
+            (10u32, rest, 2usize)
+        };
+    // Accept arbitrary leading zeros (e.g. `&#0000048;` or `&#x00000030;`) without truncating
+    // significant digits.
+    let digit_len = digits_str
+        .bytes()
+        .take_while(|b| (*b as char).is_digit(radix))
+        .count();
+    if digit_len == 0 {
+        return None;
+    }
+    let trimmed = digits_str[..digit_len].trim_start_matches('0');
+    if trimmed.is_empty() || trimmed.len() > 6 {
+        return None;
+    }
+    let val = u32::from_str_radix(trimmed, radix).ok()?;
+    if !(0x20..=0x7e).contains(&val) {
+        return None;
+    }
+    let after = prefix_len + digit_len;
+    let consumed = if s.as_bytes().get(after) == Some(&b';') {
+        after + 1
+    } else {
+        after
+    };
+    Some((val as u8 as char, consumed))
+}
+
+/// Returns `true` if `source` contains any unresolved encoded or obfuscated GitHub PR candidate
+/// (e.g. `github.com/.../pull/...` or `api.github.com/repos/.../pulls/...` accompanied by HTML
+/// entities, percent-encoding, HTML comments, or backslash escapes). Used to fail closed by
+/// omitting snippets when withheld threads/PRs exist.
+fn has_obfuscated_pr_candidate(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    let has_pr_shape = lower.contains("github.com/") || lower.contains("api.github.com/repos/");
+    if !has_pr_shape {
+        return false;
+    }
+    if source.contains("&#") || source.contains("<!--") {
+        return true;
+    }
+    // Check for percent-encoded bytes (`%HH`) or named HTML entities (`&...;`) glued to a PR URL.
+    let bytes = source.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && (bytes[i + 1] as char).is_ascii_hexdigit()
+            && (bytes[i + 2] as char).is_ascii_hexdigit()
+        {
+            return true;
+        }
+        if bytes[i] == b'&' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
+            let tail = &source[i + 1..];
+            let name_len = tail
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric())
+                .count();
+            if name_len >= 2 && tail.as_bytes().get(name_len) == Some(&b';') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn scan_pr_urls_raw(text: &str, out: &mut Vec<String>) {
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+
+    // 1. Scan `github.com/<owner>/<repo>/pull/<number>` (with or without scheme).
+    let needle = "github.com/";
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find(needle) {
+        let start = offset + pos + needle.len();
+        let rest = &text[start..];
+        let mut parts = rest.splitn(4, '/');
+        if let (Some(owner), Some(repo), Some(seg), Some(tail)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && seg.eq_ignore_ascii_case("pull")
+            && !owner.is_empty()
+            && !repo.is_empty()
+            && owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && repo
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            let digits_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 {
+                let num = &tail[..digits_len];
+                out.push(format!("https://github.com/{owner}/{repo}/pull/{num}"));
+            }
+        }
+        offset = start;
+    }
+
+    // 1b. Scan REST API URLs `api.github.com/repos/<owner>/<repo>/pulls/<number>`.
+    let api_needle = "api.github.com/repos/";
+    let mut api_offset = 0;
+    while let Some(pos) = lower[api_offset..].find(api_needle) {
+        let start = api_offset + pos + api_needle.len();
+        let rest = &text[start..];
+        let mut parts = rest.splitn(4, '/');
+        if let (Some(owner), Some(repo), Some(seg), Some(tail)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+            && seg.eq_ignore_ascii_case("pulls")
+            && !owner.is_empty()
+            && !repo.is_empty()
+            && owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            && repo
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            let digits_len = tail.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0 {
+                let num = &tail[..digits_len];
+                out.push(format!("https://github.com/{owner}/{repo}/pull/{num}"));
+            }
+        }
+        api_offset = start;
+    }
+
+    // 2. Scan raw `<owner>/<repo>#<number>` and `<owner>/<repo> #<number>` independent of Markdown.
+    let is_owner = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    let is_repo = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    for (hash_idx, &b) in bytes.iter().enumerate() {
+        if b != b'#' {
+            continue;
+        }
+        let digit_start = hash_idx + 1;
+        let mut digit_end = digit_start;
+        while digit_end < bytes.len() && bytes[digit_end].is_ascii_digit() {
+            digit_end += 1;
+        }
+        if digit_end == digit_start {
+            continue;
+        }
+        // Skip optional single whitespace immediately before `#`.
+        let mut repo_end = hash_idx;
+        if repo_end > 0 && bytes[repo_end - 1].is_ascii_whitespace() {
+            repo_end -= 1;
+        }
+        let mut repo_start = repo_end;
+        while repo_start > 0 && is_repo(bytes[repo_start - 1]) {
+            repo_start -= 1;
+        }
+        if repo_start == repo_end || repo_start == 0 || bytes[repo_start - 1] != b'/' {
+            continue;
+        }
+        let owner_end = repo_start - 1;
+        let mut owner_start = owner_end;
+        while owner_start > 0 && is_owner(bytes[owner_start - 1]) {
+            owner_start -= 1;
+        }
+        if owner_start == owner_end {
+            continue;
+        }
+        // Reject when immediately preceded by another identifier or `/` (e.g. URL path).
+        if owner_start > 0 && (is_repo(bytes[owner_start - 1]) || bytes[owner_start - 1] == b'/') {
+            continue;
+        }
+        let owner = &text[owner_start..owner_end];
+        let repo = &text[repo_start..repo_end];
+        let num = &text[digit_start..digit_end];
+        out.push(format!("https://github.com/{owner}/{repo}/pull/{num}"));
+    }
+}
+
 impl Store {
     /// Reads one cached preview from `pr_preview_cache` (separate from `prs`).
     pub fn read_pr_preview_cache(&self, url: &str) -> Result<Option<CachedPreview>> {
@@ -561,6 +902,79 @@ impl Store {
         self.thread_prs_with_context(id, limit, repo_url, None)
     }
 
+    /// Precomputes the lowercase raw and canonical `/pull/<n>` key set for all PRs currently
+    /// owned by or historically attached/merged under ownership of a thread in `withheld`
+    /// (`thread_id`, `$.threadId`, `$.via` — ownership only, not `actorThread`/`by`).
+    pub(crate) fn withheld_pr_url_keys(
+        &self,
+        withheld: &HashSet<String>,
+    ) -> Result<HashSet<String>> {
+        if withheld.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let ids_json = serde_json::to_string(&withheld.iter().collect::<Vec<_>>())?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM prs
+             WHERE thread_id IN (SELECT value FROM json_each(?1))
+                OR json_extract(body, '$.via') IN (SELECT value FROM json_each(?1))
+             UNION
+             SELECT json_extract(body, '$.url') FROM prs
+             WHERE thread_id IN (SELECT value FROM json_each(?1))
+                OR json_extract(body, '$.via') IN (SELECT value FROM json_each(?1))
+             UNION
+             SELECT json_extract(data, '$.url') FROM journal
+             WHERE kind IN ('pr', 'merged')
+               AND (
+                   thread_id IN (SELECT value FROM json_each(?1))
+                   OR json_extract(data, '$.threadId') IN (SELECT value FROM json_each(?1))
+                   OR json_extract(data, '$.via') IN (SELECT value FROM json_each(?1))
+               )",
+        )?;
+        let mut rows = stmt.query([&ids_json])?;
+        let mut keys = HashSet::new();
+        while let Some(row) = rows.next()? {
+            if let rusqlite::types::Value::Text(stored) = row.get::<_, rusqlite::types::Value>(0)? {
+                keys.insert(stored.to_ascii_lowercase());
+                if let Some(canon) = canonical_pr_url(&stored) {
+                    keys.insert(canon);
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Returns `true` when any current or historical PR row owned by or attached `via` a thread
+    /// in `withheld` matches `url` (comparing raw and canonical `/pull/<n>` spellings).
+    pub(crate) fn pr_url_is_withheld(&self, url: &str, withheld: &HashSet<String>) -> Result<bool> {
+        let keys = self.withheld_pr_url_keys(withheld)?;
+        Ok(pr_url_is_withheld_in_keys(url, &keys))
+    }
+
+    /// Returns `true` when `id` has any attached PR or `via` attachment involving a withheld thread.
+    pub(crate) fn has_withheld_pr_context(
+        &self,
+        id: &str,
+        withheld: &HashSet<String>,
+    ) -> Result<bool> {
+        if withheld.is_empty() {
+            return Ok(false);
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT thread_id, json_extract(body, '$.via') FROM prs \
+             WHERE thread_id=?1 OR json_extract(body, '$.via')=?1",
+        )?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let owner: String = row.get(0)?;
+            let via: Option<String> = row.get(1)?;
+            if withheld.contains(&owner) || via.as_deref().is_some_and(|tid| withheld.contains(tid))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Lists owned and recently mentioned PRs for thread `id` using an already-scoped
     /// workspace repository URL and optional GitHub-listed repositories (`listed`).
     ///
@@ -573,10 +987,41 @@ impl Store {
         repo_url: Option<String>,
         listed: Option<&[String]>,
     ) -> Result<ThreadPrsReply> {
+        self.thread_prs_with_context_for_peer(id, limit, repo_url, listed, &HashSet::new())
+    }
+
+    /// Peer-safe variant of [`Self::thread_prs_with_context`]: when `id` has any withheld PR or
+    /// `via` attachment, degrades prose extraction to [`PrContext::Unknown`] (suppressing bare
+    /// `#N` and short `name#N` resolution while preserving explicit `owner/repo#N` and URLs), and
+    /// excludes withheld owned/mentioned PRs before preview lookup and pagination.
+    pub(crate) fn thread_prs_with_context_for_peer(
+        &self,
+        id: &str,
+        limit: usize,
+        repo_url: Option<String>,
+        listed: Option<&[String]>,
+        withheld: &HashSet<String>,
+    ) -> Result<ThreadPrsReply> {
         let limit = limit.clamp(1, MAX_LIMIT);
         let now = Utc::now();
-        let owned_rows: Vec<Value> = self.prs(id)?.into_iter().map(crate::pr::lean).collect();
-        let pr_ctx = self.pr_context(id).unwrap_or(PrContext::Unknown);
+        let is_withheld_pr = |pr: &Value| {
+            !withheld.is_empty()
+                && (pr["threadId"]
+                    .as_str()
+                    .is_some_and(|tid| withheld.contains(tid))
+                    || pr["via"].as_str().is_some_and(|tid| withheld.contains(tid)))
+        };
+        let owned_rows: Vec<Value> = self
+            .prs(id)?
+            .into_iter()
+            .filter(|row| !is_withheld_pr(row))
+            .map(crate::pr::lean)
+            .collect();
+        let pr_ctx = if self.has_withheld_pr_context(id, withheld)? {
+            PrContext::Unknown
+        } else {
+            self.pr_context(id).unwrap_or(PrContext::Unknown)
+        };
 
         // Preserve `None` (unknown/unread/failed list) vs `Some(paths)` (every owner's list read).
         let known_listed: Option<Vec<String>> = match listed {
@@ -642,7 +1087,14 @@ impl Store {
                          ELSE substr(coalesce(json_extract(body,'$.text'),''), 1, ?4) END,
                     CASE WHEN json_extract(body,'$.kind')='tool'
                          THEN substr(coalesce(json_extract(body,'$.tool.output'),''), 1, ?5)
-                         ELSE '' END
+                         ELSE '' END,
+                    coalesce(json_extract(body,'$.from'), ''),
+                    CASE WHEN json_extract(body,'$.kind')='tool'
+                         THEN length(coalesce(json_extract(body,'$.tool.arguments'),'')) > ?3
+                         ELSE length(coalesce(json_extract(body,'$.text'),'')) > ?4 END,
+                    CASE WHEN json_extract(body,'$.kind')='tool'
+                         THEN length(coalesce(json_extract(body,'$.tool.output'),'')) > ?5
+                         ELSE 0 END
              FROM (
                  SELECT id, seq, body FROM items WHERE thread_id=?1 ORDER BY seq DESC LIMIT ?2
              )
@@ -650,6 +1102,46 @@ impl Store {
                AND json_extract(body,'$.kind') IN ('assistant','user','peer','tool')
              ORDER BY seq DESC",
         )?;
+        let withheld_pr_keys = self.withheld_pr_url_keys(withheld)?;
+        let source_has_withheld_match = |source: &str| -> bool {
+            if withheld.is_empty() && withheld_pr_keys.is_empty() {
+                return false;
+            }
+            if withheld.iter().any(|tid| source.contains(tid.as_str())) {
+                return true;
+            }
+            if !withheld_pr_keys.is_empty() {
+                return extract_pr_urls_for_privacy_scan(source)
+                    .iter()
+                    .any(|u| pr_url_is_withheld_in_keys(u, &withheld_pr_keys));
+            }
+            false
+        };
+        let source_contains_withheld = |source: &str, truncated: bool| -> bool {
+            if withheld.is_empty() && withheld_pr_keys.is_empty() {
+                return false;
+            }
+            // Fail closed when SQL `substr` truncated this field before the privacy scan could
+            // observe its tail, when the source contains an unresolved obfuscated PR candidate,
+            // or when a withheld thread ID / PR URL is matched.
+            truncated || has_obfuscated_pr_candidate(source) || source_has_withheld_match(source)
+        };
+
+        fn safe_truncated_prefix(source: &str, truncated: bool) -> &str {
+            if !truncated {
+                return source;
+            }
+            // Drop any potentially split trailing token touching the SQL `substr` boundary so a
+            // private PR URL cut mid-number (e.g. `/pull/666` -> `/pull/6`) can never be
+            // extracted as a forged PR number that bypasses ownership filtering.
+            let end = source
+                .rfind(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | '}' | ']' | '"' | '\'' | ')' | '>' | ';')
+                })
+                .unwrap_or(0);
+            &source[..end]
+        }
+
         let mut rows = stmt.query(params![
             id,
             MAX_ITEMS_SCANNED,
@@ -665,33 +1157,74 @@ impl Store {
             let tool_name: String = row.get(4)?;
             let primary_text: String = row.get(5)?;
             let tool_output: String = row.get(6)?;
+            let from_thread: String = row.get(7)?;
+            let primary_truncated: bool = row.get(8)?;
+            let output_truncated: bool = row.get(9)?;
+            if !from_thread.is_empty() && withheld.contains(&from_thread) {
+                continue;
+            }
 
-            let extracted: Vec<(ExtractedPr, String)> = match kind.as_str() {
+            let extracted: Vec<(ExtractedPr, Option<String>)> = match kind.as_str() {
                 "assistant" | "user" | "peer" => {
-                    if !primary_text.contains("github.com/") && !primary_text.contains('#') {
+                    let scan_text = safe_truncated_prefix(&primary_text, primary_truncated);
+                    if (!scan_text.contains("github.com/") && !scan_text.contains('#'))
+                        || source_has_withheld_match(scan_text)
+                    {
                         continue;
                     }
-                    extract_prose_prs(&primary_text, &known)
+                    // Scan the resolved `prose_prs` (covering bare/short refs resolved via `known`)
+                    // before building snippets, and suppress snippets if SQL `substr` truncated
+                    // the prose field while withheld threads/PRs are present.
+                    let prose_prs: Vec<ExtractedPr> = extract_prose_prs(scan_text, &known)
+                        .into_iter()
+                        .filter(|pr| {
+                            // Belt-and-suspenders for peers: reject any prose match immediately
+                            // followed by an encoding/escape/HTML boundary (`&`, `%`, `\`, `<`).
+                            if withheld.is_empty() && withheld_pr_keys.is_empty() {
+                                return true;
+                            }
+                            !matches!(
+                                scan_text.as_bytes().get(pr.end),
+                                Some(b'&' | b'%' | b'\\' | b'<')
+                            )
+                        })
+                        .collect();
+                    let suppress_snippet = source_contains_withheld(scan_text, primary_truncated)
+                        || (!withheld_pr_keys.is_empty()
+                            && prose_prs
+                                .iter()
+                                .any(|pr| pr_url_is_withheld_in_keys(&pr.url, &withheld_pr_keys)));
+                    prose_prs
                         .into_iter()
                         .map(|pr| {
-                            let snippet = build_snippet(&primary_text, pr.start, pr.end);
+                            let snippet = (!suppress_snippet)
+                                .then(|| build_snippet(scan_text, pr.start, pr.end));
                             (pr, snippet)
                         })
                         .collect()
                 }
                 "tool" => {
                     let mut tool_prs = Vec::new();
-                    if primary_text.contains("/pull/") {
-                        for pr in extract_explicit_pr_urls(&primary_text) {
-                            let snippet = build_snippet(&primary_text, pr.start, pr.end);
+                    let scan_args = safe_truncated_prefix(&primary_text, primary_truncated);
+                    if scan_args.contains("/pull/") && !source_has_withheld_match(scan_args) {
+                        let suppress_snippet =
+                            source_contains_withheld(scan_args, primary_truncated);
+                        for pr in extract_explicit_pr_urls(scan_args) {
+                            let snippet = (!suppress_snippet)
+                                .then(|| build_snippet(scan_args, pr.start, pr.end));
                             tool_prs.push((pr, snippet));
                         }
                     }
+                    let scan_output = safe_truncated_prefix(&tool_output, output_truncated);
                     if should_scan_tool_output(&tool_name, &primary_text)
-                        && tool_output.contains("/pull/")
+                        && scan_output.contains("/pull/")
+                        && !source_has_withheld_match(scan_output)
                     {
-                        for pr in extract_explicit_pr_urls(&tool_output) {
-                            let snippet = build_snippet(&tool_output, pr.start, pr.end);
+                        let suppress_snippet =
+                            source_contains_withheld(scan_output, output_truncated);
+                        for pr in extract_explicit_pr_urls(scan_output) {
+                            let snippet = (!suppress_snippet)
+                                .then(|| build_snippet(scan_output, pr.start, pr.end));
                             tool_prs.push((pr, snippet));
                         }
                     }
@@ -718,7 +1251,9 @@ impl Store {
                     mentions: Vec::new(),
                 });
                 entry.count += 1;
-                if entry.mentions.len() < MAX_MENTIONS_PER_PR {
+                if let Some(snippet) = snippet
+                    && entry.mentions.len() < MAX_MENTIONS_PER_PR
+                {
                     entry.mentions.push(MentionRef {
                         item_id: item_id.clone(),
                         at: at.clone(),
@@ -728,6 +1263,27 @@ impl Store {
                 }
             }
         }
+
+        let sanitize_mentions = |mentions: &mut Vec<MentionRef>| {
+            if withheld_pr_keys.is_empty() && withheld.is_empty() {
+                return;
+            }
+            mentions.retain(|m| {
+                if withheld.iter().any(|tid| m.snippet.contains(tid.as_str())) {
+                    return false;
+                }
+                if !withheld_pr_keys.is_empty() {
+                    let parsed_urls = extract_pr_urls_for_privacy_scan(&m.snippet);
+                    if parsed_urls
+                        .iter()
+                        .any(|u| pr_url_is_withheld_in_keys(u, &withheld_pr_keys))
+                    {
+                        return false;
+                    }
+                }
+                true
+            });
+        };
 
         // Build Owned entries (strictly from `prs` table for this thread).
         let mut owned = Vec::with_capacity(owned_order.len());
@@ -745,7 +1301,10 @@ impl Store {
                     pr_val["number"].as_u64().unwrap_or_default(),
                 ),
             };
-            let acc = mentions_map.remove(key);
+            let mut acc = mentions_map.remove(key);
+            if let Some(ref mut a) = acc {
+                sanitize_mentions(&mut a.mentions);
+            }
             let checked_at = pr_val["lastCheckedAt"].as_str().map(str::to_owned);
             let needs_refresh = checked_at
                 .as_deref()
@@ -769,28 +1328,38 @@ impl Store {
         let mut mentioned_accs: Vec<Acc> = mentions_map.into_values().collect();
         mentioned_accs.sort_by(|a, b| b.last_seq.cmp(&a.last_seq).then_with(|| a.url.cmp(&b.url)));
 
-        // Filter out confirmed `not_pr` entries and attach cached metadata.
+        // Filter out withheld-thread PRs (using authoritative `prs` ownership before
+        // preview-cache lookup) and confirmed `not_pr` entries before pagination.
         let mut all_mentioned = Vec::new();
-        for acc in mentioned_accs {
+        for mut acc in mentioned_accs {
+            if pr_url_is_withheld_in_keys(&acc.url, &withheld_pr_keys) {
+                continue;
+            }
+            sanitize_mentions(&mut acc.mentions);
             match self.best_cached_preview(&acc.url, now)? {
                 CacheLookup::NotPr => continue,
                 CacheLookup::Pr {
                     pr,
                     checked_at,
                     needs_refresh,
-                } => all_mentioned.push(ThreadPrEntry {
-                    url: acc.url,
-                    owner: acc.owner,
-                    repo: acc.repo,
-                    number: acc.number,
-                    owned: false,
-                    last_mentioned_at: acc.last_at,
-                    mention_count: acc.count,
-                    mentions: acc.mentions,
-                    pr: Some(pr),
-                    cached_at: Some(checked_at),
-                    needs_refresh,
-                }),
+                } => {
+                    if is_withheld_pr(&pr) {
+                        continue;
+                    }
+                    all_mentioned.push(ThreadPrEntry {
+                        url: acc.url,
+                        owner: acc.owner,
+                        repo: acc.repo,
+                        number: acc.number,
+                        owned: false,
+                        last_mentioned_at: acc.last_at,
+                        mention_count: acc.count,
+                        mentions: acc.mentions,
+                        pr: Some(pr),
+                        cached_at: Some(checked_at),
+                        needs_refresh,
+                    });
+                }
                 CacheLookup::Miss => all_mentioned.push(ThreadPrEntry {
                     url: acc.url,
                     owner: acc.owner,

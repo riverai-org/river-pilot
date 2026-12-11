@@ -16,7 +16,7 @@
   margin: 0 auto;
   padding: 5px 6px 5px 12px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
   background: var(--panel);
   box-shadow: 0 4px 14px color-mix(in srgb, var(--text) 10%, transparent);
   font-size: 12px;
@@ -104,7 +104,7 @@
 .thread-notice-migration-track,
 .hosts-migration-track {
   height: 5px;
-  border-radius: 99px;
+  border-radius: 999px;
   background: color-mix(in srgb, var(--border) 80%, transparent);
   overflow: hidden;
 }
@@ -112,7 +112,7 @@
 .thread-notice-migration-fill,
 .hosts-migration-fill {
   height: 100%;
-  border-radius: 99px;
+  border-radius: 999px;
   background: var(--accent);
   transition: width 250ms ease;
 }

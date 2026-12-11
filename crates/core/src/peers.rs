@@ -1063,15 +1063,19 @@ pub enum Owner {
     Unknown,
 }
 
-/// Read on a read-only connection: a request for a thread must not wait
-/// behind a long write to learn where to go.
-pub fn owner(core: &Core, thread_id: &str) -> Owner {
-    let store = core.state.reader.lock();
+/// Who answers for a thread, read from an already-locked store connection.
+pub(crate) fn owner_in(store: &crate::store::Store, thread_id: &str) -> Owner {
     match store.thread(thread_id) {
         Ok(thread) if store.owns(&thread) => Owner::Here,
         Ok(thread) => Owner::Peer(thread.host),
         Err(_) => Owner::Unknown,
     }
+}
+
+/// Read on a read-only connection: a request for a thread must not wait
+/// behind a long write to learn where to go.
+pub fn owner(core: &Core, thread_id: &str) -> Owner {
+    owner_in(&core.state.reader.lock(), thread_id)
 }
 
 /// Set on a `create` reply that made the thread, which then has no items

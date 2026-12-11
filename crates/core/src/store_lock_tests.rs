@@ -523,3 +523,44 @@ fn no_program_starts_while_the_store_is_locked() -> Result<()> {
     start()?;
     Ok(())
 }
+
+/// Locking the same `Readers` pool twice on one thread would deadlock once
+/// `count` threads do it concurrently (e.g. `briefs::read_one` calling
+/// `peers::owner` while holding a reader). A test/debug build panics naming
+/// both sites, while distinct pools on the same thread stay independent.
+#[test]
+fn nested_reader_lock_panics_and_distinct_pools_are_allowed() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let store_a = Store::open(&root.path().join("a"))?;
+    let store_b = Store::open(&root.path().join("b"))?;
+    let pool_a = store_lock::Readers::open(&store_a, 4)?;
+    let pool_b = store_lock::Readers::open(&store_b, 2)?;
+
+    let message = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _outer = pool_a.lock();
+        let _inner = pool_a.lock();
+    }))
+    .expect_err("nested lock on the same reader pool must panic in test builds")
+    .downcast::<String>()
+    .map(|text| *text)
+    .unwrap_or_default();
+    assert!(
+        message.contains("store_lock_tests.rs"),
+        "panic should name the call sites: {message}"
+    );
+
+    // Unwinding cleaned up HELD_READERS, so the pool can be locked again,
+    // and locking a second distinct pool on the same thread is allowed.
+    let guard_a = pool_a.lock();
+    let guard_b = pool_b.lock();
+    drop(guard_a);
+    drop(guard_b);
+    let _again = pool_a.lock();
+
+    // Release-mode warning path deduplicates per (outer, inner) pair.
+    let outer = std::panic::Location::caller();
+    let inner = std::panic::Location::caller();
+    assert!(store_lock::nested_reader_lock(outer, inner, false));
+    assert!(!store_lock::nested_reader_lock(outer, inner, false));
+    Ok(())
+}

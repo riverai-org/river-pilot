@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { act } from './api';
 import { imeKey } from './keys';
 import { MentionTextarea } from './MentionTextarea';
-import { composerText } from './threadMentions';
+import { plainText } from './threadMentions';
 import {
   canonicalLinks,
   landingOf,
@@ -236,7 +236,7 @@ export function AfterTurnRow({
       ) : (
         <>
           <span className="after-turn-text">
-            {composerText(text).shown || files.map((file) => file.name).join(', ')}
+            {plainText(text) || files.map((file) => file.name).join(', ')}
           </span>
           {actionable && (
             <>

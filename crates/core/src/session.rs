@@ -1484,7 +1484,7 @@ impl CallPolicy {
     }
 }
 
-fn peer_withheld_threads(
+pub(crate) fn peer_withheld_threads(
     store: &crate::store::Store,
     actor: &Actor,
     policy: &CallPolicy,
@@ -1521,6 +1521,488 @@ fn require_peer_thread_allowed(
     Ok(())
 }
 
+#[cfg(test)]
+type PeerWorkflowHook = Box<dyn FnOnce() + Send + 'static>;
+
+#[cfg(test)]
+static PEER_WORKFLOW_POST_HOOKS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, PeerWorkflowHook>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn set_peer_workflow_post_hook(host: &str, hook: Option<PeerWorkflowHook>) {
+    let mut hooks = PEER_WORKFLOW_POST_HOOKS.lock();
+    match hook {
+        Some(hook) => {
+            hooks.insert(host.to_owned(), hook);
+        }
+        None => {
+            hooks.remove(host);
+        }
+    }
+}
+
+#[cfg(test)]
+type PeerWorkflowReplyMutator = Box<dyn FnOnce(&mut Value) + Send + 'static>;
+
+#[cfg(test)]
+static PEER_WORKFLOW_REPLY_MUTATORS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, PeerWorkflowReplyMutator>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn set_peer_workflow_reply_mutator(
+    host: &str,
+    mutator: Option<PeerWorkflowReplyMutator>,
+) {
+    let mut map = PEER_WORKFLOW_REPLY_MUTATORS.lock();
+    match mutator {
+        Some(m) => {
+            map.insert(host.to_owned(), m);
+        }
+        None => {
+            map.remove(host);
+        }
+    }
+}
+
+#[cfg(test)]
+type PeerWorkflowExecuteStub =
+    Box<dyn FnOnce(&mut crate::workflow::PeerExecOut) -> Result<Value> + Send + 'static>;
+
+#[cfg(test)]
+static PEER_WORKFLOW_EXECUTE_STUBS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, PeerWorkflowExecuteStub>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn set_peer_workflow_execute_stub(host: &str, stub: Option<PeerWorkflowExecuteStub>) {
+    let mut map = PEER_WORKFLOW_EXECUTE_STUBS.lock();
+    match stub {
+        Some(f) => {
+            map.insert(host.to_owned(), f);
+        }
+        None => {
+            map.remove(host);
+        }
+    }
+}
+
+#[cfg(test)]
+type PeerWorkflowErrorInjector = Box<dyn FnOnce() -> anyhow::Error + Send + 'static>;
+
+#[cfg(test)]
+static PEER_WORKFLOW_ERROR_INJECTORS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, PeerWorkflowErrorInjector>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+pub(crate) fn set_peer_workflow_error_injector(
+    host: &str,
+    injector: Option<PeerWorkflowErrorInjector>,
+) {
+    let mut map = PEER_WORKFLOW_ERROR_INJECTORS.lock();
+    match injector {
+        Some(f) => {
+            map.insert(host.to_owned(), f);
+        }
+        None => {
+            map.remove(host);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PeerPrivacyWatermark {
+    flag_seq: u64,
+    deletion_seq: i64,
+}
+
+struct PeerErrorSnapshot {
+    ids: std::collections::HashSet<String>,
+    titles: std::collections::HashSet<String>,
+    pr_keys: std::collections::HashSet<String>,
+}
+
+fn contains_whole_word_min4(haystack: &str, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.chars().count() < 4 {
+        return false;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut offset = 0;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word(c));
+        let after_ok = haystack[end..].chars().next().is_none_or(|c| !is_word(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        offset = start + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn capture_peer_error_snapshot(
+    core: &Core,
+    actor: &Actor,
+    policy: &CallPolicy,
+    watermark: PeerPrivacyWatermark,
+) -> Result<PeerErrorSnapshot> {
+    let reader = core.state.reader.lock();
+    let (mut ids, _) = peer_withheld_threads(&reader, actor, policy)?;
+    ids.extend(crate::store::threads_flagged_since(
+        &core.state.host,
+        watermark.flag_seq,
+        |flags| policy.require_thread_flags(actor, flags).is_err(),
+    ));
+    ids.extend(reader.flagged_deletions_since(
+        &core.state.host,
+        watermark.deletion_seq,
+        |flags| policy.require_thread_flags(actor, flags).is_err(),
+    )?);
+    let mut titles = std::collections::HashSet::new();
+    let pr_keys = if ids.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        let ids_json = serde_json::to_string(&ids)?;
+        let mut tstmt = reader.conn.prepare(
+            "SELECT json_extract(body,'$.title') FROM threads
+             WHERE id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut trows = tstmt.query([&ids_json])?;
+        while let Some(row) = trows.next()? {
+            if let rusqlite::types::Value::Text(title) = row.get::<_, rusqlite::types::Value>(0)?
+                && title.trim().chars().count() >= 4
+            {
+                titles.insert(title);
+            }
+        }
+        reader.withheld_pr_url_keys(&ids)?
+    };
+    Ok(PeerErrorSnapshot {
+        ids,
+        titles,
+        pr_keys,
+    })
+}
+
+struct PeerErrorContext<'a> {
+    operation: &'a str,
+    is_mutation: bool,
+    watermark: PeerPrivacyWatermark,
+    target_threads: [&'a str; 3],
+    target_url: Option<&'a str>,
+    pre: Result<PeerErrorSnapshot>,
+}
+
+/// Returns `true` for peer workflow operations that commit non-idempotent side effects
+/// (creating threads/plans/briefs/worktrees/commits, saving scratchpad/instructions, merging PRs,
+/// mutating state). These check the privacy epoch BEFORE running, and once committed preserve
+/// their full wire contract on unrelated privacy churn while still running all target, PR
+/// ownership, central filter, root, and UUID backstop checks.
+fn is_mutating_workflow_op(operation: &str, input: &Value) -> bool {
+    match operation {
+        "board" | "watch" => input["op"].as_str() != Some("list"),
+        "warp" => !matches!(input["op"].as_str(), Some("list" | "wait")),
+        "answer_question" => input["action"].as_str() != Some("read"),
+        "merge_pr"
+        | "create_plan"
+        | "update_plan"
+        | "create_brief"
+        | "update_brief"
+        | "set_brief_state"
+        | "set_brief_states"
+        | "update_note"
+        | "trash_plan"
+        | "restore_plan"
+        | "build_plan"
+        | "milestone"
+        | "commit"
+        | "create_worktree"
+        | "recreate_worktree"
+        | "dismiss_setup"
+        | "retry_setup"
+        | "import"
+        | "resolve_need"
+        | "ask_question"
+        | "dismiss_question"
+        | "ui"
+        | "switch_workspace"
+        | "workspace"
+        | "bind"
+        | "create"
+        | "attach_pr"
+        | "detach_pr"
+        | "delegate"
+        | "sleep_thread"
+        | "wake_thread"
+        | "persist"
+        | "chatgpt"
+        | "remember"
+        | "forget"
+        | "file_memory"
+        | "propose_memory"
+        | "revise_memory"
+        | "accept_memory"
+        | "simulator"
+        | "style_warp"
+        | "style_thread"
+        | "scratchpad"
+        | "set_thread_instructions"
+        | "restore" => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+type PeerErrorSanitizerHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+static PEER_ERROR_SANITIZER_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, PeerErrorSanitizerHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Test-only hook invoked inside `sanitize_peer_workflow_error` immediately after the post-error
+/// withheld snapshot is captured and before the final epoch recheck.
+#[cfg(test)]
+pub(crate) fn set_peer_error_sanitizer_post_snapshot_hook(
+    host: &str,
+    hook: Option<PeerErrorSanitizerHook>,
+) {
+    let mut map = PEER_ERROR_SANITIZER_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match hook {
+        Some(f) => {
+            map.insert(host.to_owned(), f);
+        }
+        None => {
+            map.remove(host);
+        }
+    }
+}
+
+#[cfg(test)]
+fn run_peer_error_sanitizer_post_snapshot_hook(host: &str) {
+    let hook = PEER_ERROR_SANITIZER_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(host);
+    if let Some(f) = hook {
+        f();
+    }
+}
+
+/// Central fail-closed error sanitizer for every error returned to a linked peer from a workflow
+/// operation. Checks the global privacy epoch before AND after inspecting the pre-request and
+/// post-error withheld snapshots (IDs, whole-word titles with min length 4, and PR URLs/refs),
+/// replacing any error after an epoch move with a generic epoch message and any content/target
+/// match with a generic refusal.
+fn sanitize_peer_workflow_error(
+    core: &Core,
+    actor: &Actor,
+    policy: &CallPolicy,
+    ctx: PeerErrorContext<'_>,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    let operation = ctx.operation;
+    let check_epoch = || -> Option<anyhow::Error> {
+        let epoch_check = {
+            let reader = core.state.reader.lock();
+            crate::store::privacy_epoch_moved_since(
+                &core.state.host,
+                ctx.watermark.deletion_seq,
+                &reader,
+                |flags| policy.require_thread_flags(actor, flags).is_err(),
+            )
+        };
+        match epoch_check {
+            Ok(true) => {
+                warn!(
+                    operation,
+                    "replaced peer workflow error after mid-request privacy epoch change"
+                );
+                // Never recommend blindly retrying a mutating operation that may already have
+                // committed side effects before failing.
+                if ctx.is_mutation {
+                    Some(anyhow::anyhow!(
+                        "Peer thread privacy changed while running {operation}"
+                    ))
+                } else {
+                    Some(anyhow::anyhow!(
+                        "Peer thread privacy changed while reading {operation}; retry"
+                    ))
+                }
+            }
+            Err(_) => {
+                warn!(
+                    operation,
+                    "failed to check privacy epoch for peer workflow error; returning generic refusal"
+                );
+                Some(anyhow::anyhow!("Not available on this host"))
+            }
+            Ok(false) => None,
+        }
+    };
+    if let Some(replaced) = check_epoch() {
+        return replaced;
+    }
+    let check = (|| -> Result<bool> {
+        let mut snap = ctx.pre?;
+        let post = capture_peer_error_snapshot(core, actor, policy, ctx.watermark)?;
+        #[cfg(test)]
+        run_peer_error_sanitizer_post_snapshot_hook(&core.state.host);
+        // Fail closed immediately if any request target thread or target PR URL is withheld
+        // or deleted (even if the error text mentions no ID, title, or URL — e.g.
+        // `No check named ...; checks: ...`).
+        if ctx
+            .target_threads
+            .iter()
+            .any(|tid| !tid.is_empty() && post.ids.contains(*tid))
+        {
+            return Ok(true);
+        }
+        if let Some(url) = ctx.target_url
+            && crate::pr_mentions::pr_url_is_withheld_in_keys(url, &post.pr_keys)
+        {
+            return Ok(true);
+        }
+        snap.ids.extend(post.ids);
+        snap.titles.extend(post.titles);
+        snap.pr_keys.extend(post.pr_keys);
+        if snap.ids.is_empty() && snap.titles.is_empty() && snap.pr_keys.is_empty() {
+            return Ok(false);
+        }
+        let msg = format!("{err:#}");
+        if snap.ids.iter().any(|tid| msg.contains(tid.as_str()))
+            || snap
+                .titles
+                .iter()
+                .any(|t| contains_whole_word_min4(&msg, t))
+        {
+            return Ok(true);
+        }
+        if !snap.pr_keys.is_empty() {
+            for parsed_url in crate::pr_mentions::extract_pr_urls_for_privacy_scan(&msg) {
+                if crate::pr_mentions::pr_url_is_withheld_in_keys(&parsed_url, &snap.pr_keys) {
+                    return Ok(true);
+                }
+            }
+            // Only fall back to raw substring matching for non-GitHub-PR keys (canonical
+            // GitHub PR URLs are matched with exact digit boundaries above so `/pull/10`
+            // never collides with public `/pull/101`).
+            let msg_lower = msg.to_ascii_lowercase();
+            if snap.pr_keys.iter().any(|key| {
+                crate::pr_mentions::canonical_pr_url(key).is_none() && msg_lower.contains(key)
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })();
+    match check {
+        Ok(false) => {
+            // Final epoch check immediately before returning the original error, closing any
+            // race where a child/PR flipped private after the initial check and before return.
+            if let Some(replaced) = check_epoch() {
+                return replaced;
+            }
+            err
+        }
+        Ok(true) => {
+            tracing::error!(
+                operation = %operation,
+                "withheld data appeared in peer workflow error; replacing with generic refusal"
+            );
+            anyhow::anyhow!("Not available on this host")
+        }
+        Err(_) => {
+            tracing::error!(
+                operation = %operation,
+                "failed to verify peer workflow error against withheld data; replacing with generic refusal"
+            );
+            anyhow::anyhow!("Not available on this host")
+        }
+    }
+}
+
+/// Built-in workflow operations proven to carry no thread or PR records.
+/// Every other peer-callable workflow reply goes through the central
+/// withheld-thread filter unconditionally (no per-endpoint opt-in).
+/// Allowlisted ops still run through the post-read `is_subset` guard and
+/// final serialized withheld-ID backstop.
+const PEER_NO_THREAD_DATA_OPS: &[&str] = &[
+    "project_root",
+    "worktree_defaults",
+    "github_repositories",
+    "github_commits",
+    "import_candidates",
+];
+
+fn value_contains_withheld_id(val: &Value, withheld: &std::collections::HashSet<String>) -> bool {
+    match val {
+        Value::String(s) => {
+            withheld.contains(s.as_str())
+                || s.strip_prefix("thread:")
+                    .is_some_and(|id| withheld.contains(id))
+        }
+        Value::Array(items) => items
+            .iter()
+            .any(|v| value_contains_withheld_id(v, withheld)),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| withheld.contains(k.as_str()) || value_contains_withheld_id(v, withheld)),
+        _ => false,
+    }
+}
+
+fn scrub_thread_links(entry: &mut Value, withheld: &std::collections::HashSet<String>) {
+    let Some(obj) = entry.as_object_mut() else {
+        return;
+    };
+    for field in ["parent", "reportsTo"] {
+        if obj
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|id| withheld.contains(id))
+        {
+            obj.insert(field.into(), Value::Null);
+        }
+    }
+    if obj
+        .get("forkedFrom")
+        .and_then(|v| v.get("threadId"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| withheld.contains(id))
+    {
+        obj.insert("forkedFrom".into(), Value::Null);
+    }
+}
+
+fn entry_references_withheld(entry: &Value, withheld: &std::collections::HashSet<String>) -> bool {
+    let id_hidden = |val: &Value| val.as_str().is_some_and(|id| withheld.contains(id));
+    let url_hidden = |val: &Value| {
+        val.as_str()
+            .and_then(|url| url.strip_prefix("thread:"))
+            .is_some_and(|id| withheld.contains(id))
+    };
+    id_hidden(&entry["threadId"])
+        || id_hidden(&entry["via"])
+        || url_hidden(&entry["url"])
+        || id_hidden(&entry["pr"]["threadId"])
+        || id_hidden(&entry["pr"]["via"])
+        || id_hidden(&entry["declaration"]["threadId"])
+        || id_hidden(&entry["declaration"]["via"])
+        || url_hidden(&entry["declaration"]["url"])
+        || id_hidden(&entry["declaration"]["pr"]["threadId"])
+        || id_hidden(&entry["declaration"]["pr"]["via"])
+}
+
 fn filter_value_by_withheld_threads(
     value: &mut Value,
     withheld: &std::collections::HashSet<String>,
@@ -1528,12 +2010,17 @@ fn filter_value_by_withheld_threads(
     if withheld.is_empty() {
         return;
     }
-    let thread_url_ok = |entry: &Value| {
-        entry["url"]
-            .as_str()
-            .and_then(|url| url.strip_prefix("thread:"))
-            .is_none_or(|id| !withheld.contains(id))
-    };
+    if let Some(items) = value.as_array_mut() {
+        items.retain(|entry| !entry_references_withheld(entry, withheld));
+        for entry in items.iter_mut() {
+            scrub_thread_links(entry, withheld);
+        }
+        return;
+    }
+    if !value.is_object() {
+        return;
+    }
+    let mut removed_pr_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
     for key in [
         "plans",
         "delegatedPlans",
@@ -1545,57 +2032,92 @@ fn filter_value_by_withheld_threads(
         "humanDecisions",
         "pendingQuestions",
     ] {
-        if let Some(array) = value[key].as_array_mut() {
+        if let Some(array) = value.get_mut(key).and_then(Value::as_array_mut) {
             array.retain(|entry| {
-                entry["threadId"]
-                    .as_str()
-                    .is_none_or(|id| !withheld.contains(id))
-                    && entry["via"]
-                        .as_str()
-                        .is_none_or(|id| !withheld.contains(id))
-                    && thread_url_ok(entry)
+                let keep = !entry_references_withheld(entry, withheld);
+                if !keep
+                    && key == "prs"
+                    && let Some(url) = entry["url"].as_str()
+                {
+                    removed_pr_urls.insert(url.to_ascii_lowercase());
+                }
+                keep
             });
         }
     }
-    if let Some(completed) = value["completedNeeds"].as_array_mut() {
-        completed.retain(|entry| {
-            let decl = &entry["declaration"];
-            decl["threadId"]
-                .as_str()
-                .is_none_or(|id| !withheld.contains(id))
-                && thread_url_ok(decl)
+    for key in ["briefs", "owned"] {
+        if let Some(array) = value.get_mut(key).and_then(Value::as_array_mut) {
+            array.retain(|entry| !entry_references_withheld(entry, withheld));
+        }
+    }
+    if let Some(mentioned) = value.get_mut("mentioned").and_then(Value::as_array_mut) {
+        let before = mentioned.len();
+        mentioned.retain(|entry| !entry_references_withheld(entry, withheld));
+        let removed = before - mentioned.len();
+        if removed > 0
+            && let Some(total) = value.get("totalMentioned").and_then(Value::as_u64)
+        {
+            value["totalMentioned"] = json!(total.saturating_sub(removed as u64));
+        }
+    }
+    if let Some(journal) = value.get_mut("journal").and_then(Value::as_array_mut) {
+        journal.retain(|entry| {
+            !entry_references_withheld(entry, withheld)
+                && !value_contains_withheld_id(&entry["data"], withheld)
         });
     }
-    if let Some(merges) = value["merges"].as_array_mut() {
-        merges.retain(|entry| {
-            entry["threadId"]
-                .as_str()
-                .is_none_or(|id| !withheld.contains(id))
-                && entry["via"]
-                    .as_str()
-                    .is_none_or(|id| !withheld.contains(id))
-        });
+    if !removed_pr_urls.is_empty() && value.get("referencePrs").is_some_and(Value::is_array) {
+        // Returning a shortened `referencePrs` array would be treated by chat linkers as a
+        // complete `Known` list, redirecting bare `#N` to the workspace repository or
+        // disambiguating duplicates. Fall back to `Unknown` (`null`) whenever any PR is
+        // withheld from this thread.
+        value["referencePrs"] = Value::Null;
+    }
+    // Scrub withheld links on root thread-state objects (e.g. `details(view="state")`)
+    // as well as nested `value["thread"]`.
+    scrub_thread_links(value, withheld);
+    if let Some(thread) = value.get_mut("thread") {
+        scrub_thread_links(thread, withheld);
+    }
+    if let Some(completed) = value
+        .get_mut("completedNeeds")
+        .and_then(Value::as_array_mut)
+    {
+        completed.retain(|entry| !entry_references_withheld(entry, withheld));
+    }
+    if let Some(merges) = value.get_mut("merges").and_then(Value::as_array_mut) {
+        merges.retain(|entry| !entry_references_withheld(entry, withheld));
     }
     for key in ["threads", "unwarped", "children"] {
-        if let Some(array) = value[key].as_array_mut() {
+        if let Some(array) = value.get_mut(key).and_then(Value::as_array_mut) {
             array.retain(|entry| {
                 entry["id"]
                     .as_str()
                     .or_else(|| entry["threadId"].as_str())
                     .is_none_or(|id| !withheld.contains(id))
             });
-            if key == "children" {
-                for child in array.iter_mut() {
-                    filter_value_by_withheld_threads(child, withheld);
+            for entry in array.iter_mut() {
+                scrub_thread_links(entry, withheld);
+                if key == "children" {
+                    filter_value_by_withheld_threads(entry, withheld);
                 }
             }
         }
     }
-    if let Some(alerts) = value["alerts"].as_object_mut() {
+    if let Some(warps) = value.get_mut("warps").and_then(Value::as_array_mut) {
+        for warp in warps.iter_mut() {
+            if warp.get("threads").is_some() {
+                filter_value_by_withheld_threads(warp, withheld);
+            }
+        }
+    }
+    if let Some(alerts) = value.get_mut("alerts").and_then(Value::as_object_mut) {
         alerts.retain(|tid, _| !withheld.contains(tid));
     }
-    let warp_counts: Option<std::collections::HashMap<String, [u64; 4]>> =
-        value["threads"].as_array().map(|threads| {
+    let warp_counts: Option<std::collections::HashMap<String, [u64; 4]>> = value
+        .get("threads")
+        .and_then(Value::as_array)
+        .map(|threads| {
             let mut counts: std::collections::HashMap<String, [u64; 4]> =
                 std::collections::HashMap::new();
             for thread in threads {
@@ -1618,7 +2140,10 @@ fn filter_value_by_withheld_threads(
             }
             counts
         });
-    if let (Some(counts), Some(warps)) = (warp_counts, value["warps"].as_array_mut()) {
+    if let (Some(counts), Some(warps)) = (
+        warp_counts,
+        value.get_mut("warps").and_then(Value::as_array_mut),
+    ) {
         for warp in warps.iter_mut() {
             if let Some(wid) = warp["id"].as_str() {
                 let [running, waiting, idle, failed] = counts.get(wid).copied().unwrap_or_default();
@@ -1632,7 +2157,7 @@ fn filter_value_by_withheld_threads(
         }
     }
     for key in ["requests", "outgoingRequests", "outstandingRequests"] {
-        if let Some(array) = value[key].as_array_mut() {
+        if let Some(array) = value.get_mut(key).and_then(Value::as_array_mut) {
             array.retain(|entry| {
                 entry["threadId"]
                     .as_str()
@@ -1647,7 +2172,7 @@ fn filter_value_by_withheld_threads(
         }
     }
     for key in ["queued", "pendingAnswers"] {
-        if let Some(array) = value[key].as_array_mut() {
+        if let Some(array) = value.get_mut(key).and_then(Value::as_array_mut) {
             array.retain(|entry| {
                 entry["from"]
                     .as_str()
@@ -1655,7 +2180,7 @@ fn filter_value_by_withheld_threads(
             });
         }
     }
-    if let Some(inbox) = value["peerInbox"].as_array_mut() {
+    if let Some(inbox) = value.get_mut("peerInbox").and_then(Value::as_array_mut) {
         inbox.retain(|entry| {
             entry["from"]
                 .as_str()
@@ -1676,7 +2201,8 @@ fn filter_status_activity_by_withheld_threads(
         return Ok(());
     }
     let (
-        withheld_pr_urls,
+        withheld_pr_keys,
+        withheld_journal_ids,
         withheld_idle,
         withheld_failed,
         withheld_questions,
@@ -1685,23 +2211,35 @@ fn filter_status_activity_by_withheld_threads(
     ) = {
         let reader = core.state.reader.lock();
         let ids_json = serde_json::to_string(withheld)?;
-        let mut stmt = reader.conn.prepare(
-            "SELECT json_extract(body,'$.url') FROM prs
-             WHERE thread_id IN (SELECT value FROM json_each(?1))
-                OR json_extract(body,'$.via') IN (SELECT value FROM json_each(?1))
-             UNION
-             SELECT coalesce(json_extract(data,'$.url'), 'journal:' || id) FROM journal
-             WHERE kind='merged'
-               AND (
-                   thread_id IN (SELECT value FROM json_each(?1))
-                   OR json_extract(data,'$.threadId') IN (SELECT value FROM json_each(?1))
-                   OR json_extract(data,'$.via') IN (SELECT value FROM json_each(?1))
-               )",
-        )?;
-        let urls: std::collections::HashSet<String> = stmt
-            .query_map([&ids_json], |row| row.get::<_, Option<String>>(0))?
-            .filter_map(|row| row.ok().flatten())
+        let withheld_pr_keys = reader.withheld_pr_url_keys(withheld)?;
+        let resolved_jids: Vec<i64> = reply["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| e["kind"] == "resolved")
+            .filter_map(|e| e["journalId"].as_i64())
             .collect();
+        let mut withheld_journal_ids = std::collections::HashSet::new();
+        if !withheld_pr_keys.is_empty() && !resolved_jids.is_empty() {
+            let jids_json = serde_json::to_string(&resolved_jids)?;
+            let mut jstmt = reader.conn.prepare(
+                "SELECT id, coalesce(json_extract(data,'$.url'), json_extract(data,'$.prUrl'), json_extract(data,'$.declaration.url'))
+                 FROM journal WHERE id IN (SELECT value FROM json_each(?1))",
+            )?;
+            let mut jrows = jstmt.query([&jids_json])?;
+            while let Some(row) = jrows.next()? {
+                let jid: i64 = row.get(0)?;
+                let url = match row.get::<_, rusqlite::types::Value>(1)? {
+                    rusqlite::types::Value::Text(s) => Some(s),
+                    _ => None,
+                };
+                if let Some(u) = url.as_deref()
+                    && crate::pr_mentions::pr_url_is_withheld_in_keys(u, &withheld_pr_keys)
+                {
+                    withheld_journal_ids.insert(jid);
+                }
+            }
+        }
         let withheld_questions: u64 = reader.conn.query_row(
             "SELECT count(*) FROM items INDEXED BY items_pending_questions
              JOIN threads ON threads.id = items.thread_id
@@ -1776,7 +2314,8 @@ fn filter_status_activity_by_withheld_threads(
                 .collect()
         };
         (
-            urls,
+            withheld_pr_keys,
+            withheld_journal_ids,
             idle,
             failed,
             withheld_questions,
@@ -1786,22 +2325,36 @@ fn filter_status_activity_by_withheld_threads(
     };
     if let Some(events) = reply["events"].as_array_mut() {
         events.retain(|event| {
+            if event["journalId"]
+                .as_i64()
+                .is_some_and(|jid| withheld_journal_ids.contains(&jid))
+            {
+                return false;
+            }
             if event["recordThreadId"]
                 .as_str()
                 .is_some_and(|id| withheld.contains(id))
                 || event["actorThread"]
                     .as_str()
+                    .or_else(|| event["actorThread"]["id"].as_str())
+                    .or_else(|| event["actorThread"]["threadId"].as_str())
                     .is_some_and(|id| withheld.contains(id))
             {
                 return false;
             }
             if let Some(parts) = event["parts"].as_array()
                 && parts.iter().any(|part| {
-                    part["kind"] == "thread"
+                    (part["kind"] == "thread"
                         && (part["threadId"]
                             .as_str()
                             .is_some_and(|id| withheld.contains(id))
-                            || part["id"].as_str().is_some_and(|id| withheld.contains(id)))
+                            || part["id"].as_str().is_some_and(|id| withheld.contains(id))))
+                        || (part["kind"] == "pr"
+                            && (part["url"].as_str().is_some_and(|u| {
+                                crate::pr_mentions::pr_url_is_withheld_in_keys(u, &withheld_pr_keys)
+                            }) || part["id"].as_str().is_some_and(|u| {
+                                crate::pr_mentions::pr_url_is_withheld_in_keys(u, &withheld_pr_keys)
+                            })))
                 })
             {
                 return false;
@@ -1846,19 +2399,19 @@ fn filter_status_activity_by_withheld_threads(
                         && pr["via"].as_str().is_none_or(|id| !withheld.contains(id))
                 });
             }
-            if !withheld_pr_urls.is_empty() {
+            if !withheld_pr_keys.is_empty() {
                 if let Some(merged_today) = details["mergedToday"].as_array_mut() {
                     merged_today.retain(|entry| {
-                        entry
-                            .as_str()
-                            .is_none_or(|url| !withheld_pr_urls.contains(url))
+                        entry.as_str().is_none_or(|url| {
+                            !crate::pr_mentions::pr_url_is_withheld_in_keys(url, &withheld_pr_keys)
+                        })
                     });
                 }
                 if let Some(settled) = details["settled"].as_array_mut() {
                     settled.retain(|entry| {
-                        entry[0]
-                            .as_str()
-                            .is_none_or(|url| !withheld_pr_urls.contains(url))
+                        entry[0].as_str().is_none_or(|url| {
+                            !crate::pr_mentions::pr_url_is_withheld_in_keys(url, &withheld_pr_keys)
+                        })
                     });
                 }
             }
@@ -2746,18 +3299,24 @@ pub(crate) async fn handle_in_with_session_policy(
                 if operation == "read_brief" {
                     bail!("Peers query local plans directly rather than relaying read_brief");
                 }
-                if matches!(
-                    operation.as_str(),
-                    "details"
-                        | "read_thread"
-                        | "plan"
-                        | "plans"
-                        | "state"
-                        | "activity"
-                        | "set_brief_states"
-                ) && let Some(obj) = input.as_object_mut()
-                {
-                    obj.insert("local".into(), json!(true));
+                if let Some(obj) = input.as_object_mut() {
+                    // `reply_delta` keeps process-wide bases and sends diffs under
+                    // `changes`, which bypass `filter_value_by_withheld_threads`.
+                    // Strip `since` from peer workflows so every peer reply is full
+                    // and passes through withheld-thread filtering intact.
+                    obj.remove("since");
+                    if matches!(
+                        operation.as_str(),
+                        "details"
+                            | "read_thread"
+                            | "plan"
+                            | "plans"
+                            | "state"
+                            | "activity"
+                            | "set_brief_states"
+                    ) {
+                        obj.insert("local".into(), json!(true));
+                    }
                 }
             }
             if operation == "set_brief_states"
@@ -2767,13 +3326,51 @@ pub(crate) async fn handle_in_with_session_policy(
                 obj.insert("local".into(), json!(true));
             }
             let flag_seq_before = crate::store::current_flag_enable_seq();
+            if !matches!(actor, Actor::Peer(_)) {
+                return Box::pin(crate::workflow::execute(
+                    core, &thread_id, &operation, input, false,
+                ))
+                .await;
+            }
+            let deletion_seq_before = core.state.reader.lock().max_flagged_deletion_seq()?;
+            let watermark = PeerPrivacyWatermark {
+                flag_seq: flag_seq_before,
+                deletion_seq: deletion_seq_before,
+            };
+            let pre_error_snapshot = capture_peer_error_snapshot(core, &actor, &policy, watermark);
             let input_id = input["id"].as_str().map(str::to_owned);
             let input_thread = input["thread"].as_str().map(str::to_owned);
-            let mut batch_threads: Vec<String> = Vec::new();
-            if matches!(actor, Actor::Peer(_)) {
+            let input_url = input["url"].as_str().map(str::to_owned);
+            let is_mutation = is_mutating_workflow_op(&operation, &input);
+            let peer_result: Result<Value> = async {
+                let mut batch_threads: Vec<String> = Vec::new();
+                #[cfg(test)]
+                if let Some(injector) = PEER_WORKFLOW_ERROR_INJECTORS
+                    .lock()
+                    .remove(&core.state.host)
+                {
+                    return Err(injector());
+                }
                 require_peer_thread_allowed(core, &actor, &policy, &thread_id)?;
                 if let Some(ref tid) = input_thread {
                     require_peer_thread_allowed(core, &actor, &policy, tid)?;
+                }
+                if matches!(
+                    operation.as_str(),
+                    "pr_preview"
+                        | "pr_status"
+                        | "watch_pr"
+                        | "pr_check_log"
+                        | "merge_pr"
+                        | "attach_pr"
+                        | "detach_pr"
+                ) && let Some(ref url) = input_url
+                {
+                    let reader = core.state.reader.lock();
+                    let (pre_withheld, _) = peer_withheld_threads(&reader, &actor, &policy)?;
+                    if reader.pr_url_is_withheld(url, &pre_withheld)? {
+                        bail!("Peer does not support all flags on this pull request");
+                    }
                 }
                 if let Some(ref id_arg) = input_id {
                     if matches!(
@@ -2813,129 +3410,324 @@ pub(crate) async fn handle_in_with_session_policy(
                         }
                     }
                 }
-            }
-            let mut reply = Box::pin(crate::workflow::execute(
-                core, &thread_id, &operation, input, false,
-            ))
-            .await?;
-            if matches!(actor, Actor::Peer(_)) {
-                let flags_unsupported = |val: &Value| -> bool {
-                    let Some(arr) = val.as_array() else {
-                        return false;
+                let allowlist_pre_withheld =
+                    if PEER_NO_THREAD_DATA_OPS.contains(&operation.as_str()) {
+                        let reader = core.state.reader.lock();
+                        Some(peer_withheld_threads(&reader, &actor, &policy)?.0)
+                    } else {
+                        None
                     };
-                    let flags: std::collections::BTreeSet<String> = arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect();
-                    !flags.is_empty() && policy.require_thread_flags(&actor, &flags).is_err()
-                };
-                if flags_unsupported(&reply["thread"]["flags"])
-                    || flags_unsupported(&reply["threadFlags"])
-                    || flags_unsupported(&reply["flags"])
-                {
-                    bail!("Peer does not support all flags on target thread");
-                }
-                let (mut withheld, _) = {
+                // For mutating operations (including `merge_pr`), check the global privacy epoch
+                // BEFORE committing side effects so a stale call fails cleanly before mutating.
+                if is_mutation {
                     let reader = core.state.reader.lock();
-                    peer_withheld_threads(&reader, &actor, &policy)?
+                    if crate::store::privacy_epoch_moved_since(
+                        &core.state.host,
+                        watermark.deletion_seq,
+                        &reader,
+                        |flags| policy.require_thread_flags(&actor, flags).is_err(),
+                    )? {
+                        bail!("Peer thread privacy changed before executing {operation}; retry");
+                    }
+                }
+                let mut peer_out = crate::workflow::PeerExecOut {
+                    watermark_deletion_seq: watermark.deletion_seq,
+                    ..Default::default()
                 };
-                withheld.extend(crate::store::threads_flagged_since(
-                    &core.state.host,
-                    flag_seq_before,
-                    |flags| policy.require_thread_flags(&actor, flags).is_err(),
-                ));
-                if !withheld.is_empty() {
-                    if !thread_id.is_empty() && withheld.contains(&thread_id) {
-                        bail!("Peer does not support all flags on thread {thread_id}");
+                let exec_res = {
+                    #[cfg(test)]
+                    let stub = PEER_WORKFLOW_EXECUTE_STUBS
+                        .lock()
+                        .remove(&core.state.host);
+                    #[cfg(not(test))]
+                    let stub: Option<fn(&mut crate::workflow::PeerExecOut) -> Result<Value>> = None;
+                    if let Some(f) = stub {
+                        f(&mut peer_out)
+                    } else {
+                        Box::pin(crate::workflow::execute_for_peer(
+                            core,
+                            &thread_id,
+                            &operation,
+                            input,
+                            &actor,
+                            &policy,
+                            &mut peer_out,
+                        ))
+                        .await
                     }
-                    if let Some(ref tid) = input_thread
-                        && withheld.contains(tid)
+                };
+                let mut reply = match exec_res {
+                    Ok(reply) => reply,
+                    Err(_) if operation == "merge_pr" && peer_out.committed_mutation.is_some() => {
+                        return Ok(peer_out.committed_mutation.unwrap_or(Value::Null));
+                    }
+                    Err(err) => return Err(err),
+                };
+                let snapshot_withheld = peer_out.snapshot_withheld.or(allowlist_pre_withheld);
+                let resolved_pr_url = peer_out.resolved_pr_url;
+                #[cfg(test)]
+                if let Some(mutator) = PEER_WORKFLOW_REPLY_MUTATORS.lock().remove(&core.state.host)
+                {
+                    mutator(&mut reply);
+                }
+                #[cfg(test)]
+                if let Some(hook) = PEER_WORKFLOW_POST_HOOKS.lock().remove(&core.state.host) {
+                    hook();
+                }
+                let merge_outcome = (operation == "merge_pr").then(|| reply["outcome"].clone());
+                let checked: Result<Value> = (|| -> Result<Value> {
+                    if reply["delta"] == true {
+                        bail!("Peer workflow replies do not support reply deltas");
+                    }
+                    if matches!(operation.as_str(), "details" | "plans" | "pr_index")
+                        && let Some(obj) = reply.as_object_mut()
                     {
-                        bail!("Peer does not support all flags on thread {tid}");
+                        obj.remove("token");
                     }
-                    let check_root = |reply: &Value| -> Result<()> {
+                    let flags_unsupported = |val: &Value| -> bool {
+                        let Some(arr) = val.as_array() else {
+                            return false;
+                        };
+                        let flags: std::collections::BTreeSet<String> = arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect();
+                        !flags.is_empty() && policy.require_thread_flags(&actor, &flags).is_err()
+                    };
+                    if flags_unsupported(&reply["thread"]["flags"])
+                        || flags_unsupported(&reply["threadFlags"])
+                        || flags_unsupported(&reply["flags"])
+                    {
+                        bail!("Peer does not support all flags on target thread");
+                    }
+                    let (mut withheld, epoch_changed) = {
+                        let reader = core.state.reader.lock();
+                        let (w, _) = peer_withheld_threads(&reader, &actor, &policy)?;
+                        let changed = reader.flagged_deletions_since(
+                            &core.state.host,
+                            watermark.deletion_seq,
+                            |flags| policy.require_thread_flags(&actor, flags).is_err(),
+                        )?;
+                        (w, changed)
+                    };
+                    // Global privacy epoch guard: for read operations, any unsupported-flag
+                    // create/flag/unflag/delete/PR-ownership change fails closed with a retryable
+                    // error. Committed mutations do NOT fail or strip their wire contract on
+                    // unrelated churn; instead fold `epoch_changed` into `withheld` so target,
+                    // PR ownership, central filter, root, and UUID backstop checks guard every
+                    // returned field.
+                    if !epoch_changed.is_empty() {
+                        if !is_mutation || matches!(operation.as_str(), "merge_pr" | "attach_pr") {
+                            bail!("Peer thread privacy changed while reading {operation}; retry");
+                        }
+                        withheld.extend(epoch_changed);
+                    }
+                    if let Some(ref snap) = snapshot_withheld {
+                        if !is_mutation && !withheld.is_subset(snap) {
+                            bail!("Peer thread privacy changed while reading {operation}; retry");
+                        }
+                        withheld.extend(snap.iter().cloned());
+                    }
+                    if !withheld.is_empty() && !PEER_NO_THREAD_DATA_OPS.contains(&operation.as_str())
+                    {
+                        if !thread_id.is_empty() && withheld.contains(&thread_id) {
+                            bail!("Peer does not support all flags on target thread");
+                        }
+                        if let Some(ref tid) = input_thread
+                            && withheld.contains(tid)
+                        {
+                            bail!("Peer does not support all flags on target thread");
+                        }
+                        if let Some(ref id_arg) = input_id {
+                            if withheld.contains(id_arg) {
+                                bail!("Peer does not support all flags on target thread");
+                            }
+                            if operation == "plan"
+                                && let Ok(plan) = core.state.reader.lock().plan(id_arg)
+                                && let Some(owner_tid) = plan["threadId"].as_str()
+                                && withheld.contains(owner_tid)
+                            {
+                                bail!("Peer does not support all flags on target thread");
+                            }
+                        }
+                        // Post-read PR URL ownership check across PR operations. Only fall back
+                        // to `has_withheld_pr_context` when neither `input_url` nor
+                        // `resolved_pr_url` is known, so a visible parent with an unrelated
+                        // private `via` child can still query its own visible PR implicitly.
+                        if matches!(
+                            operation.as_str(),
+                            "pr_preview"
+                                | "pr_status"
+                                | "watch_pr"
+                                | "pr_check_log"
+                                | "merge_pr"
+                                | "attach_pr"
+                                | "detach_pr"
+                        ) {
+                            let reader = core.state.reader.lock();
+                            let mut pr_keys = reader.withheld_pr_url_keys(&withheld)?;
+                            if let Ok(ref pre) = pre_error_snapshot {
+                                pr_keys.extend(pre.pr_keys.iter().cloned());
+                            }
+                            let url_withheld = [
+                                input_url.as_deref(),
+                                resolved_pr_url.as_deref(),
+                                reply["pr"]["url"].as_str(),
+                                reply["url"].as_str(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .any(|candidate_url| {
+                                crate::pr_mentions::pr_url_is_withheld_in_keys(
+                                    candidate_url,
+                                    &pr_keys,
+                                )
+                            });
+                            if url_withheld
+                                || (input_url.is_none()
+                                    && resolved_pr_url.is_none()
+                                    && !thread_id.is_empty()
+                                    && reader.has_withheld_pr_context(&thread_id, &withheld)?)
+                            {
+                                bail!("Peer does not support all flags on this pull request");
+                            }
+                        }
+                        for tid in &batch_threads {
+                            if withheld.contains(tid) {
+                                bail!("Peer does not support all flags on target thread");
+                            }
+                        }
+                        if let Some(updated) = reply.get("updated").and_then(Value::as_array) {
+                            for entry in updated {
+                                if let Some(tid) = entry["threadId"].as_str()
+                                    && withheld.contains(tid)
+                                {
+                                    bail!("Peer does not support all flags on target thread");
+                                }
+                            }
+                        }
+                        // Central root check for every peer reply (no per-endpoint opt-in).
                         for candidate in [
                             reply["thread"]["id"].as_str(),
                             reply["threadId"].as_str(),
                             reply["thread"].as_str(),
+                            reply["id"].as_str(),
+                            reply["pr"]["threadId"].as_str(),
+                            reply["pr"]["via"].as_str(),
                         ]
                         .into_iter()
                         .flatten()
                         {
                             if withheld.contains(candidate) {
-                                bail!("Peer does not support all flags on thread {candidate}");
+                                bail!("Peer does not support all flags on target thread");
                             }
                         }
-                        Ok(())
-                    };
-                    match operation.as_str() {
-                        "plan" => {
-                            check_root(&reply)?;
-                            if let Some(ref id_arg) = input_id
-                                && let Ok(plan) = core.state.reader.lock().plan(id_arg)
-                                && let Some(owner_tid) = plan["threadId"].as_str()
-                                && withheld.contains(owner_tid)
-                            {
-                                bail!("Peer does not support all flags on thread {owner_tid}");
-                            }
+                        // Central withheld-thread filter for every peer reply: strips private
+                        // threads, PRs, journal entries, nested Needs-you PRs, and scrubs
+                        // `parent`/`reportsTo`/`forkedFrom` on root and nested thread objects.
+                        filter_value_by_withheld_threads(&mut reply, &withheld);
+                        // Fail-closed guard: any workflow reply carrying `referencePrs` that did
+                        // not evaluate `has_withheld_pr_context` inside its own SQLite snapshot
+                        // degrades to `Unknown` (`null`).
+                        if snapshot_withheld.is_none()
+                            && reply.get("referencePrs").is_some_and(Value::is_array)
+                        {
+                            reply["referencePrs"] = Value::Null;
                         }
-                        "read_brief" => {
-                            check_root(&reply)?;
-                            if let Some(briefs) = reply["briefs"].as_array_mut() {
-                                briefs.retain(|brief| {
-                                    brief["threadId"]
-                                        .as_str()
-                                        .is_none_or(|id| !withheld.contains(id))
-                                });
-                            }
-                        }
-                        "set_brief_states" => {
-                            for tid in &batch_threads {
-                                if withheld.contains(tid) {
-                                    bail!("Peer does not support all flags on thread {tid}");
-                                }
-                            }
-                            if let Some(updated) = reply["updated"].as_array() {
-                                for entry in updated {
-                                    if let Some(tid) = entry["threadId"].as_str()
-                                        && withheld.contains(tid)
-                                    {
-                                        bail!("Peer does not support all flags on thread {tid}");
-                                    }
-                                }
-                            }
-                        }
-                        "details" | "read_thread" => {
-                            check_root(&reply)?;
-                            if let Some(ref id_arg) = input_id
-                                && withheld.contains(id_arg)
-                            {
-                                bail!("Peer does not support all flags on thread {id_arg}");
-                            }
-                            filter_value_by_withheld_threads(&mut reply, &withheld);
-                        }
-                        "state" => {
-                            filter_value_by_withheld_threads(&mut reply, &withheld);
-                            filter_status_activity_by_withheld_threads(
-                                core, &mut reply, &withheld,
-                            )?;
-                        }
-                        "plans" | "activity" | "pr_index" => {
-                            filter_value_by_withheld_threads(&mut reply, &withheld);
-                        }
-                        "status_activity" => {
-                            filter_status_activity_by_withheld_threads(
-                                core, &mut reply, &withheld,
-                            )?;
-                        }
-                        _ => {
-                            check_root(&reply)?;
-                            filter_value_by_withheld_threads(&mut reply, &withheld);
+                        if matches!(operation.as_str(), "state" | "status_activity")
+                            || reply
+                                .get("stats")
+                                .and_then(|stats| stats.get("details"))
+                                .is_some()
+                        {
+                            filter_status_activity_by_withheld_threads(core, &mut reply, &withheld)?;
                         }
                     }
+                    // Catch-all fail-closed backstop: scan the final serialized peer reply for any
+                    // withheld thread UUID string. Logs only the operation name (never content).
+                    if !withheld.is_empty() {
+                        let encoded = serde_json::to_string(&reply)?;
+                        if withheld.iter().any(|tid| encoded.contains(tid.as_str())) {
+                            tracing::error!(
+                                operation = %operation,
+                                "withheld thread ID survived peer workflow privacy filter; refusing reply"
+                            );
+                            bail!("Peer workflow reply for {operation} contained withheld thread data");
+                        }
+                    }
+                    // Final privacy epoch check right before returning `Ok(reply)`, after the last
+                    // DB read and scan: for read operations, refuse on any epoch change; for
+                    // completed mutations, refuse only if the mutation's own target thread or any
+                    // returned UUID became withheld/deleted during filtering.
+                    {
+                        let reader = core.state.reader.lock();
+                        let final_changed = reader.flagged_deletions_since(
+                            &core.state.host,
+                            watermark.deletion_seq,
+                            |flags| policy.require_thread_flags(&actor, flags).is_err(),
+                        )?;
+                        if !final_changed.is_empty() {
+                            if !is_mutation
+                                || matches!(operation.as_str(), "merge_pr" | "attach_pr")
+                            {
+                                bail!(
+                                    "Peer thread privacy changed while reading {operation}; retry"
+                                );
+                            }
+                            if (!thread_id.is_empty() && final_changed.contains(&thread_id))
+                                || input_thread
+                                    .as_deref()
+                                    .is_some_and(|tid| final_changed.contains(tid))
+                                || input_id
+                                    .as_deref()
+                                    .is_some_and(|tid| final_changed.contains(tid))
+                            {
+                                bail!("Peer does not support all flags on target thread");
+                            }
+                            let encoded = serde_json::to_string(&reply)?;
+                            if final_changed
+                                .iter()
+                                .any(|tid| encoded.contains(tid.as_str()))
+                            {
+                                bail!(
+                                    "Peer workflow reply for {operation} contained withheld thread data"
+                                );
+                            }
+                        }
+                    }
+                    Ok(reply)
+                })();
+                match checked {
+                    Ok(val) => Ok(val),
+                    // Once GitHub's merge call has returned, any later privacy check failure or
+                    // DB error turns into `{"outcome": ...}` only; never fail a completed merge.
+                    Err(_) if operation == "merge_pr" => {
+                        Ok(json!({ "outcome": merge_outcome.unwrap_or(Value::Null) }))
+                    }
+                    Err(err) => Err(err),
                 }
             }
-            Ok(reply)
+            .await;
+            peer_result.map_err(|err| {
+                sanitize_peer_workflow_error(
+                    core,
+                    &actor,
+                    &policy,
+                    PeerErrorContext {
+                        operation: &operation,
+                        is_mutation,
+                        watermark,
+                        target_threads: [
+                            thread_id.as_str(),
+                            input_thread.as_deref().unwrap_or(""),
+                            input_id.as_deref().unwrap_or(""),
+                        ],
+                        target_url: input_url.as_deref(),
+                        pre: pre_error_snapshot,
+                    },
+                    err,
+                )
+            })
         }
         Request::LinkedSignIn { op } => {
             let Actor::Peer(host) = &actor else {

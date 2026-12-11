@@ -141,7 +141,7 @@
   margin: 0;
   padding: 0;
   border: 0;
-  border-radius: 9px;
+  border-radius: 12px;
   background: var(--control) radial-gradient(circle closest-side, var(--surface) 94%, transparent)
     2px 50% / 14px 14px no-repeat;
   cursor: pointer;

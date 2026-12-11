@@ -18,7 +18,7 @@ import { fitTextHeight, lastSentText, planProgress } from '../src/composerAssist
 import { fileSearch } from '../src/fileSearch';
 import { ThreadDirectory } from '../src/hooks';
 import { setHostsForTest } from '../src/hosts';
-import type { MentionCandidate } from '../src/threadMentions';
+import { chipText, type MentionCandidate } from '../src/threadMentions';
 import { createTranscriptCache } from '../src/transcripts';
 import {
   defaultConfig,
@@ -822,6 +822,8 @@ it.each([
   const name = 'File';
   const path = '/test/attachments/' + 'a'.repeat(64);
   const link = `[${name}](<${path}>)`;
+  // The chip as the message box shows it.
+  const chip = chipText(name, false);
   const text = `${link} ${caption}`;
   const attachments = [{ name, path, mediaType }];
   loadDrafts([{ threadId: thread.id, rev: 1, text, attachments }]);
@@ -831,14 +833,14 @@ it.each([
   if (offered) {
     expect(await press('Tab')).toBe(true);
     const beforePrompt = caption ? text : link + '\n';
-    expect(input().value).toBe(beforePrompt.replace(link, name) + followUp);
+    expect(input().value).toBe(beforePrompt.replace(link, chip) + followUp);
     expect(composerDraft(thread)).toMatchObject({ text: beforePrompt + followUp, attachments });
     expect(await press('z', { metaKey: true })).toBe(true);
     expect(insertButton()).not.toBeNull();
     // Typing a caption hides the suggestion; clearing the caption back to the image chip restores it.
-    await type(`${name} my caption`);
+    await type(`${chip} my caption`);
     expect(insertButton()).toBeNull();
-    await type(`${name} ${caption}`);
+    await type(`${chip} ${caption}`);
     expect(insertButton()).not.toBeNull();
     expect(requests()).toHaveLength(1);
   }

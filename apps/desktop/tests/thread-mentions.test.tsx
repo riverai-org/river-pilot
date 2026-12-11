@@ -145,6 +145,7 @@ describe('composer chips', () => {
       {
         id: 'af83e517-0737',
         label: '@Chief of Staff',
+        text: '@Chief of Staff',
         start: 4,
         end: 4 + link.length,
         shownStart: chipStart,

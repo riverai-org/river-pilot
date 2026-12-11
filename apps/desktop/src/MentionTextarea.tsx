@@ -17,7 +17,8 @@ import {
   writtenOffset,
   type WrittenEdit,
 } from './threadMentions';
-import { withSettledUploads } from './attachmentReferences';
+import { isUploading, withSettledUploads } from './attachmentReferences';
+import { PictureThumbnail } from './PictureThumbnail';
 
 import { ChatFontSize } from './chatTypography';
 
@@ -320,12 +321,20 @@ export function MentionTextarea({
 
   const parts = [];
   let last = 0;
+  // A file's chip is keyed by the file and which link to it it is, not where it stands, so
+  // typing ahead of it keeps it, and its picture's thumbnail, as they are.
+  const links = new Map<string, number>();
   for (const mention of view.mentions) {
     parts.push(view.shown.slice(last, mention.shownStart));
+    const nth = mention.attachment ? (links.get(mention.id) ?? 0) : 0;
+    if (mention.attachment) links.set(mention.id, nth + 1);
     parts.push(
       mention.attachment ? (
-        <mark key={mention.start} className="composer-mention composer-attachment">
-          {mention.label}
+        <mark key={`${mention.id}#${nth}`} className="composer-mention composer-attachment">
+          {mention.picture && !isUploading(mention.id) && (
+            <PictureThumbnail path={mention.id} className="composer-chip-thumbnail" />
+          )}
+          {mention.text}
         </mark>
       ) : mention.brief ? (
         <mark

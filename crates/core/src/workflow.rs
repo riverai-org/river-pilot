@@ -616,7 +616,88 @@ pub async fn execute(
     input: Value,
     agent: bool,
 ) -> Result<Value> {
+    Box::pin(execute_inner(core, id, operation, input, agent, None, None)).await
+}
+
+#[derive(Default)]
+pub(crate) struct PeerExecOut {
+    pub(crate) watermark_deletion_seq: i64,
+    pub(crate) snapshot_withheld: Option<std::collections::HashSet<String>>,
+    pub(crate) resolved_pr_url: Option<String>,
+    pub(crate) committed_mutation: Option<Value>,
+}
+
+pub(crate) async fn execute_for_peer(
+    core: &Core,
+    id: &str,
+    operation: &str,
+    input: Value,
+    peer_actor: &crate::action::Actor,
+    peer_policy: &crate::session::CallPolicy,
+    out: &mut PeerExecOut,
+) -> Result<Value> {
+    Box::pin(execute_inner(
+        core,
+        id,
+        operation,
+        input,
+        false,
+        Some((peer_actor, peer_policy)),
+        Some(out),
+    ))
+    .await
+}
+
+fn details_for_workflow(
+    reader: &crate::store_lock::Readers,
+    id: &str,
+    peer_policy: Option<(&crate::action::Actor, &crate::session::CallPolicy)>,
+    snapshot_withheld: Option<&mut Option<std::collections::HashSet<String>>>,
+) -> Result<Value> {
+    let reader = reader.lock();
+    let _snapshot = reader
+        .conn
+        .is_autocommit()
+        .then(|| reader.conn.unchecked_transaction())
+        .transpose()?;
+    let captured = match peer_policy {
+        Some((pa, pp)) => {
+            let (w, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
+            if w.contains(id) {
+                bail!("Peer does not support all flags on thread {id}");
+            }
+            Some(w)
+        }
+        None => None,
+    };
+    let empty = std::collections::HashSet::new();
+    let reply = reader.details_filtered(id, captured.as_ref().unwrap_or(&empty))?;
+    if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
+        *slot = Some(w);
+    }
+    Ok(reply)
+}
+
+async fn execute_inner(
+    core: &Core,
+    id: &str,
+    operation: &str,
+    input: Value,
+    agent: bool,
+    peer_policy: Option<(&crate::action::Actor, &crate::session::CallPolicy)>,
+    peer_out: Option<&mut PeerExecOut>,
+) -> Result<Value> {
     declared(operation)?;
+    let (snapshot_withheld, resolved_pr_url, mut committed_mutation, watermark_deletion_seq) =
+        match peer_out {
+            Some(out) => (
+                Some(&mut out.snapshot_withheld),
+                Some(&mut out.resolved_pr_url),
+                Some(&mut out.committed_mutation),
+                out.watermark_deletion_seq,
+            ),
+            None => (None, None, None, 0),
+        };
     let state = &core.state;
     crate::legacy::reject_remote_input(&input, &format!("The {operation} workflow request"))?;
     if agent {
@@ -1172,7 +1253,8 @@ pub async fn execute(
                 let restricted_remote = !agent && input["restrictedRead"] == true;
                 let check_target = target.clone();
                 let run_core = core.clone();
-                tokio::task::spawn_blocking(move || {
+                let peer_ctx = peer_policy.map(|(a, p)| (a.clone(), p.clone()));
+                let (reply, captured) = tokio::task::spawn_blocking(move || {
                     crate::needs_human::reconcile(&run_core)?;
                     let reader = run_core.state.reader.lock();
                     let _snapshot = reader
@@ -1186,22 +1268,72 @@ pub async fn execute(
                             bail!("thread {check_target} is not owned by this daemon");
                         }
                     }
-                    reader.read_thread_with_scope(&caller, restricted_remote, request)
+                    let captured = match &peer_ctx {
+                        Some((pa, pp)) => {
+                            let (w, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
+                            if w.contains(&check_target) {
+                                bail!("Peer does not support all flags on thread {check_target}");
+                            }
+                            Some(w)
+                        }
+                        None => None,
+                    };
+                    let empty = std::collections::HashSet::new();
+                    let reply = reader.read_thread_with_scope_filtered(
+                        &caller,
+                        restricted_remote,
+                        request,
+                        captured.as_ref().unwrap_or(&empty),
+                    )?;
+                    Ok::<_, anyhow::Error>((reply, captured))
                 })
                 .await
-                .context("Joining read_thread")??
+                .context("Joining read_thread")??;
+                if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
+                    *slot = Some(w);
+                }
+                reply
             }
         }
         "details" if input["view"] == "full" => {
-            let details = state.store.lock().details(id)?;
+            let (details, captured) = {
+                let store = state.store.lock();
+                let captured = match peer_policy {
+                    Some((pa, pp)) => {
+                        Some(crate::session::peer_withheld_threads(&store, pa, pp)?.0)
+                    }
+                    None => None,
+                };
+                let empty = std::collections::HashSet::new();
+                let details = store.details_filtered(id, captured.as_ref().unwrap_or(&empty))?;
+                (details, captured)
+            };
+            if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
+                *slot = Some(w);
+            }
             from_replica(core, id, details)
         }
         "details" => {
-            let details = state.store.lock().header_details(
-                id,
-                input["milestones"] == "newest",
-                input["milestone"].as_str(),
-            )?;
+            let (details, captured) = {
+                let store = state.store.lock();
+                let captured = match peer_policy {
+                    Some((pa, pp)) => {
+                        Some(crate::session::peer_withheld_threads(&store, pa, pp)?.0)
+                    }
+                    None => None,
+                };
+                let empty = std::collections::HashSet::new();
+                let details = store.header_details_filtered(
+                    id,
+                    input["milestones"] == "newest",
+                    input["milestone"].as_str(),
+                    captured.as_ref().unwrap_or(&empty),
+                )?;
+                (details, captured)
+            };
+            if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
+                *slot = Some(w);
+            }
             let details = from_replica(core, id, details);
             crate::reply_delta::reply(
                 details,
@@ -1360,7 +1492,8 @@ pub async fn execute(
                 serde_json::from_value(input.clone()).context("Invalid state request")?;
             if !agent && input["local"] == true {
                 let run_core = core.clone();
-                return tokio::task::spawn_blocking(move || {
+                let peer_ctx = peer_policy.map(|(a, p)| (a.clone(), p.clone()));
+                let (sidebar, captured) = tokio::task::spawn_blocking(move || {
                     crate::needs_human::reconcile(&run_core)?;
                     let reader = run_core.state.reader.lock();
                     let _snapshot = reader
@@ -1368,10 +1501,26 @@ pub async fn execute(
                         .is_autocommit()
                         .then(|| reader.conn.unchecked_transaction())
                         .transpose()?;
-                    reader.sidebar_scoped(query, true)
+                    let captured = match &peer_ctx {
+                        Some((pa, pp)) => {
+                            Some(crate::session::peer_withheld_threads(&reader, pa, pp)?.0)
+                        }
+                        None => None,
+                    };
+                    let empty = std::collections::HashSet::new();
+                    let sidebar = reader.sidebar_scoped_filtered(
+                        query,
+                        true,
+                        captured.as_ref().unwrap_or(&empty),
+                    )?;
+                    Ok::<_, anyhow::Error>((sidebar, captured))
                 })
                 .await
-                .context("Joining local state read")?;
+                .context("Joining local state read")??;
+                if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
+                    *slot = Some(w);
+                }
+                return Ok(sidebar);
             }
             let caller_id = id.to_owned();
             let wanted_warp = query.filter.as_ref().and_then(|f| f.warp.clone());
@@ -1708,7 +1857,10 @@ pub async fn execute(
             json!(warp)
         }
         "projects" => {
-            let mut projects = crate::project::known(core)?;
+            let (mut projects, captured) = crate::project::known_for_peer(core, peer_policy)?;
+            if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
+                *slot = Some(w);
+            }
             if let Some(launch) = state.launch_project.lock().clone()
                 && !projects.iter().any(|p| p.root == launch.root)
             {
@@ -1728,7 +1880,12 @@ pub async fn execute(
                     crate::project::root(&Machine, &thread.cwd).await?.root
                 }
             };
-            json!(crate::project::worktrees(core, &Machine, &project).await?)
+            let (list, captured) =
+                crate::project::worktrees_for_peer(core, &Machine, &project, peer_policy).await?;
+            if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
+                *slot = Some(w);
+            }
+            json!(list)
         }
         "worktree_defaults" => {
             let settings = state.config.lock().worktrees.clone();
@@ -2033,7 +2190,47 @@ pub async fn execute(
         "resolved_decisions" => {
             crate::needs_human::reconcile(core)?;
             let reader = state.reader.lock();
-            json!(reader.resolved_decisions(id)?)
+            let _snapshot = reader
+                .conn
+                .is_autocommit()
+                .then(|| reader.conn.unchecked_transaction())
+                .transpose()?;
+            let captured = match peer_policy {
+                Some((pa, pp)) => {
+                    let (w, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
+                    if !id.is_empty() && w.contains(id) {
+                        bail!("Peer does not support all flags on thread {id}");
+                    }
+                    Some(w)
+                }
+                None => None,
+            };
+            let mut decisions = reader.resolved_decisions(id)?;
+            if let Some(ref w) = captured
+                && !w.is_empty()
+            {
+                let withheld_pr_keys = reader.withheld_pr_url_keys(w)?;
+                decisions.retain(|entry| {
+                    !(entry["threadId"]
+                        .as_str()
+                        .is_some_and(|tid| w.contains(tid))
+                        || entry["url"]
+                            .as_str()
+                            .and_then(|u| u.strip_prefix("thread:"))
+                            .is_some_and(|tid| w.contains(tid))
+                        || entry["url"]
+                            .as_str()
+                            .or_else(|| entry["prUrl"].as_str())
+                            .or_else(|| entry["declaration"]["url"].as_str())
+                            .is_some_and(|u| {
+                                crate::pr_mentions::pr_url_is_withheld_in_keys(u, &withheld_pr_keys)
+                            }))
+                });
+            }
+            if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
+                *slot = Some(w);
+            }
+            json!(decisions)
         }
         "ask_question" => {
             let needs = state.store.lock().ask(id, input)?;
@@ -2132,13 +2329,40 @@ pub async fn execute(
             });
             let run_core = core.clone();
             let thread_id = id.to_owned();
-            let reply = tokio::task::spawn_blocking(move || {
+            let peer_ctx = peer_policy.map(|(a, p)| (a.clone(), p.clone()));
+            let (reply, captured) = tokio::task::spawn_blocking(move || {
                 let reader = run_core.state.reader.lock();
+                let _snapshot = reader
+                    .conn
+                    .is_autocommit()
+                    .then(|| reader.conn.unchecked_transaction())
+                    .transpose()?;
+                let captured = match &peer_ctx {
+                    Some((pa, pp)) => {
+                        let (w, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
+                        if !thread_id.is_empty() && w.contains(&thread_id) {
+                            bail!("Peer does not support all flags on thread {thread_id}");
+                        }
+                        Some(w)
+                    }
+                    None => None,
+                };
                 let repo_url = crate::repo_urls::for_thread(&run_core, &reader, &thread_id)?;
-                reader.thread_prs_with_context(&thread_id, limit, repo_url, listed.as_deref())
+                let empty = std::collections::HashSet::new();
+                let reply = reader.thread_prs_with_context_for_peer(
+                    &thread_id,
+                    limit,
+                    repo_url,
+                    listed.as_deref(),
+                    captured.as_ref().unwrap_or(&empty),
+                )?;
+                Ok::<_, anyhow::Error>((reply, captured))
             })
             .await
             .context("Reading thread pull requests")??;
+            if let (Some(slot), Some(w)) = (snapshot_withheld, captured) {
+                *slot = Some(w);
+            }
             serde_json::to_value(reply)?
         }
         "ui" => {
@@ -3119,7 +3343,25 @@ pub async fn execute(
             let (_, cwd) = gh_place(core, id).await?;
             let url = required(&input, "url")?;
             let pr = read_pr(&cwd, url, PR_STATUS_MAX_AGE).await?;
-            let saved = state.store.lock().save_pr(id, pr)?;
+            let saved = {
+                let mut store = state.store.lock();
+                if let Some((peer_actor, policy)) = peer_policy {
+                    let changed = store.flagged_deletions_since(
+                        &state.host,
+                        watermark_deletion_seq,
+                        |flags| policy.require_thread_flags(peer_actor, flags).is_err(),
+                    )?;
+                    if !changed.is_empty() {
+                        bail!("Peer thread privacy changed while attaching pull request");
+                    }
+                    let (withheld, _) =
+                        crate::session::peer_withheld_threads(&store, peer_actor, policy)?;
+                    if store.pr_url_is_withheld(url, &withheld)? {
+                        bail!("Peer does not support all flags on this pull request");
+                    }
+                }
+                store.save_pr(id, pr)?
+            };
             if let Some(owner) = saved["threadId"].as_str().filter(|owner| *owner != id) {
                 core.emit("river-pilot-changed", owner)?;
             }
@@ -3160,7 +3402,10 @@ pub async fn execute(
             json!({"commits": crate::github_commits::resolve(&cwd, repository, &shas).await?})
         }
         "pr_status" => {
-            let url = resolve_pr(core, id, &input).await?;
+            let url = resolve_pr(core, id, &input, peer_policy).await?;
+            if let Some(slot) = resolved_pr_url {
+                *slot = Some(url.clone());
+            }
             let (_, cwd) = gh_place(core, id).await?;
             let current = crate::pr_poller::pollers()
                 .current(&cwd, &url, PR_STATUS_MAX_AGE)
@@ -3171,7 +3416,10 @@ pub async fn execute(
             json!({"summary": current.summary(), "pr": current.snapshot.as_ref()})
         }
         "watch_pr" => {
-            let url = resolve_pr(core, id, &input).await?;
+            let url = resolve_pr(core, id, &input, peer_policy).await?;
+            if let Some(slot) = resolved_pr_url {
+                *slot = Some(url.clone());
+            }
             let (_, cwd) = gh_place(core, id).await?;
             let until: Vec<crate::pr::Event> = match input.get("until") {
                 Some(Value::Array(items)) if !items.is_empty() => {
@@ -3204,7 +3452,10 @@ pub async fn execute(
                 .await?
         }
         "pr_check_log" => {
-            let url = resolve_pr(core, id, &input).await?;
+            let url = resolve_pr(core, id, &input, peer_policy).await?;
+            if let Some(slot) = resolved_pr_url {
+                *slot = Some(url.clone());
+            }
             let name = required(&input, "check")?;
             let (machine, cwd) = gh_place(core, id).await?;
             let snapshot = crate::pr_poller::pollers()
@@ -3213,7 +3464,10 @@ pub async fn execute(
             json!({"check": name, "head": snapshot.head, "log": crate::pr::check_log(&machine, &cwd, &snapshot, name).await?})
         }
         "merge_pr" => {
-            let url = resolve_pr(core, id, &input).await?;
+            let url = resolve_pr(core, id, &input, peer_policy).await?;
+            if let Some(slot) = resolved_pr_url {
+                *slot = Some(url.clone());
+            }
             let (machine, cwd) = gh_place(core, id).await?;
             let method = match input["method"].as_str().unwrap_or("squash") {
                 "squash" => "--squash",
@@ -3227,7 +3481,7 @@ pub async fn execute(
                 MergeStep::Report(_) => false,
                 MergeStep::Merge | MergeStep::Arm => {
                     let (machine_ref, cwd_ref) = (&machine, cwd.as_str());
-                    merge_with(
+                    let queued = merge_with(
                         |args| async move {
                             let args: Vec<&str> = args.iter().map(String::as_str).collect();
                             gh_on(machine_ref, &Operation::new(), cwd_ref, &args).await
@@ -3236,14 +3490,21 @@ pub async fn execute(
                         method,
                         step,
                     )
-                    .await?
+                    .await?;
+                    // Record the provisional GitHub outcome only when a merge/arm step actually
+                    // ran (never `MergeStep::Report`), so a transient fetch error afterward never
+                    // masks a completed merge as failed.
+                    if let Some(slot) = committed_mutation.as_deref_mut() {
+                        *slot = Some(json!({ "outcome": provisional_merge_outcome(step, queued) }));
+                    }
+                    queued
                 }
             };
             let read_at = tokio::time::Instant::now();
             let merged = crate::pr::fetch(&machine, &cwd, &url).await?.snapshot;
             crate::pr_poller::pollers().publish(&url, merged.clone(), read_at);
+            let outcome = confirm_merge_outcome(&snapshot, &merged, queued, committed_mutation)?;
             record_pr(core, id, merged.record())?;
-            let outcome = merge_outcome(&snapshot, &merged, queued)?;
             let (journal, note) = match outcome {
                 MergeOutcome::Merged => (format!("Merged {url}"), None),
                 MergeOutcome::Queued => (
@@ -3275,13 +3536,48 @@ pub async fn execute(
             };
             json!({"outcome": outcome, "summary": summary, "pr": merged})
         }
-        "discover_prs" => discover_prs(core, id).await?,
+        "discover_prs" => {
+            let mut discovered = discover_prs(core, id).await?;
+            if let Some((pa, pp)) = peer_policy {
+                let reader = state.reader.lock();
+                let (withheld, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
+                let withheld_pr_keys = reader.withheld_pr_url_keys(&withheld)?;
+                if let Some(items) = discovered.as_array_mut() {
+                    items.retain(|entry| {
+                        !entry["url"].as_str().is_some_and(|u| {
+                            crate::pr_mentions::pr_url_is_withheld_in_keys(u, &withheld_pr_keys)
+                        })
+                    });
+                }
+                if let Some(slot) = snapshot_withheld {
+                    *slot = Some(withheld);
+                }
+            }
+            discovered
+        }
         "refresh_prs" => {
             if !state.refreshing_prs.lock().insert(id.to_owned()) {
-                return state.reader.lock().details(id);
+                return details_for_workflow(&state.reader, id, peer_policy, snapshot_withheld);
             }
             let _refresh = PrRefresh { state, id };
-            let prs = state.reader.lock().prs(id)?;
+            let prs = {
+                let reader = state.reader.lock();
+                let withheld = match peer_policy {
+                    Some((pa, pp)) => crate::session::peer_withheld_threads(&reader, pa, pp)?.0,
+                    None => std::collections::HashSet::new(),
+                };
+                reader
+                    .prs(id)?
+                    .into_iter()
+                    .filter(|pr| {
+                        withheld.is_empty()
+                            || (pr["threadId"]
+                                .as_str()
+                                .is_none_or(|tid| !withheld.contains(tid))
+                                && pr["via"].as_str().is_none_or(|tid| !withheld.contains(tid)))
+                    })
+                    .collect::<Vec<_>>()
+            };
             let now = crate::store::utc_now();
             let (_, cwd) = gh_place(core, id).await?;
             let automatic = input["automatic"].as_bool().unwrap_or(false);
@@ -3331,7 +3627,7 @@ pub async fn execute(
             for result in results {
                 result?;
             }
-            state.reader.lock().details(id)?
+            details_for_workflow(&state.reader, id, peer_policy, snapshot_withheld)?
         }
         _ => bail!("Unknown River Pilot operation: {operation}"),
     };
@@ -4901,6 +5197,43 @@ fn waiting_on(snapshot: &crate::pr::Snapshot) -> Vec<String> {
 /// `before` it as read first. `queued` is whether the PR took the
 /// merge-queue path, for a queue entry GitHub has not reported yet; a PR
 /// closed since, or removed from the queue since, is no queued one.
+/// Computes the provisional outcome after `merge_with` succeeds. Honors `queued == true` for
+/// both `MergeStep::Merge` and `MergeStep::Arm` (when auto-merge is disabled and
+/// `enqueuePullRequest` succeeds).
+pub(crate) fn provisional_merge_outcome(step: MergeStep, queued: bool) -> MergeOutcome {
+    match step {
+        MergeStep::Merge | MergeStep::Arm if queued => MergeOutcome::Queued,
+        MergeStep::Merge => MergeOutcome::Merged,
+        MergeStep::Arm => MergeOutcome::Armed,
+        MergeStep::Report(outcome) => outcome,
+    }
+}
+
+/// Validates the post-merge PR snapshot and synchronizes `committed_mutation`: updates it to
+/// the GitHub-confirmed outcome on success, and clears any provisional receipt on verified
+/// failure (closed without merging or ejected from the merge queue) so the error surfaces.
+pub(crate) fn confirm_merge_outcome(
+    before: &crate::pr::Snapshot,
+    after: &crate::pr::Snapshot,
+    queued: bool,
+    committed_mutation: Option<&mut Option<Value>>,
+) -> Result<MergeOutcome> {
+    match merge_outcome(before, after, queued) {
+        Ok(outcome) => {
+            if let Some(slot) = committed_mutation {
+                *slot = Some(json!({ "outcome": outcome }));
+            }
+            Ok(outcome)
+        }
+        Err(err) => {
+            if let Some(slot) = committed_mutation {
+                *slot = None;
+            }
+            Err(err)
+        }
+    }
+}
+
 pub(crate) fn merge_outcome(
     before: &crate::pr::Snapshot,
     after: &crate::pr::Snapshot,
@@ -5179,13 +5512,43 @@ async fn read_pr(cwd: &str, url: &str, max_age: Duration) -> Result<Value> {
         .record())
 }
 
-async fn resolve_pr(core: &Core, id: &str, input: &Value) -> Result<String> {
+async fn resolve_pr(
+    core: &Core,
+    id: &str,
+    input: &Value,
+    peer_policy: Option<(&crate::action::Actor, &crate::session::CallPolicy)>,
+) -> Result<String> {
     let state = &core.state;
     if let Some(url) = input["url"].as_str().filter(|url| !url.trim().is_empty()) {
         crate::pr::parse_url(url)?;
+        if let Some((pa, pp)) = peer_policy {
+            let reader = state.reader.lock();
+            let (withheld, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
+            if reader.pr_url_is_withheld(url, &withheld)? {
+                bail!("Peer does not support all flags on this pull request");
+            }
+        }
         return Ok(url.to_owned());
     }
-    if let Some(url) = state.store.lock().attached_pr(id)? {
+    // Resolve implicit attachment and check ownership inside one SQLite snapshot so a concurrent
+    // `detach_pr` cannot bypass peer authorization.
+    if let Some((pa, pp)) = peer_policy {
+        let reader = state.reader.lock();
+        let snapshot = reader
+            .conn
+            .is_autocommit()
+            .then(|| reader.conn.unchecked_transaction())
+            .transpose()?;
+        let (withheld, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
+        if let Some(url) = reader.attached_pr(id)? {
+            if reader.pr_url_is_withheld(&url, &withheld)? {
+                bail!("Peer does not support all flags on this pull request");
+            }
+            return Ok(url);
+        }
+        drop(snapshot);
+        drop(reader);
+    } else if let Some(url) = state.store.lock().attached_pr(id)? {
         return Ok(url);
     }
     let discovered = discover_prs(core, id).await?;
@@ -5195,6 +5558,13 @@ async fn resolve_pr(core: &Core, id: &str, input: &Value) -> Result<String> {
             "No PR is attached to this thread and none is open for its branch; pass the PR URL",
         )?
         .to_owned();
+    if let Some((pa, pp)) = peer_policy {
+        let reader = state.reader.lock();
+        let (withheld, _) = crate::session::peer_withheld_threads(&reader, pa, pp)?;
+        if reader.pr_url_is_withheld(&url, &withheld)? {
+            bail!("Peer does not support all flags on this pull request");
+        }
+    }
     Ok(url)
 }
 

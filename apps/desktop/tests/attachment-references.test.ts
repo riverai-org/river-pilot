@@ -23,7 +23,7 @@ import {
 import { fileReference } from '../src/fileReference';
 import { classifyLink } from '../src/linkClassifier';
 import { parseMarkdownTree } from '../src/markdownTree';
-import { applyShownEdit, composerText } from '../src/threadMentions';
+import { applyShownEdit, chipText, composerText } from '../src/threadMentions';
 import { isWindowsAbsolutePath } from '../src/workspace';
 
 const saved = (hash: string, extension = '.png') =>
@@ -165,7 +165,7 @@ describe('attachment chips', () => {
 
   it('shows each attachment link as its label, beside thread chips', () => {
     const view = composerText(text);
-    expect(view.shown).toBe('Is screen.png like @Chief?');
+    expect(view.shown).toBe(`Is ${chipText('screen.png', true)} like @Chief?`);
     expect(view.mentions.map(({ id, attachment, label }) => ({ id, attachment, label }))).toEqual([
       { id: screen, attachment: true, label: 'screen.png' },
       { id: 'af83e517', attachment: undefined, label: '@Chief' },
@@ -173,7 +173,8 @@ describe('attachment chips', () => {
   });
 
   it('removes the whole link when part of its chip is deleted', () => {
-    const edit = applyShownEdit(text, 'Is screen.pn like @Chief?', 'Is screen.pn'.length);
+    const cut = `Is ${chipText('screen.png', true).slice(0, -1)}`;
+    const edit = applyShownEdit(text, `${cut} like @Chief?`, cut.length);
     expect(edit.text).toBe(`Is  like ${thread}?`);
   });
 });
@@ -350,7 +351,7 @@ describe('files a pasted message links', () => {
 
     // Composer renders Windows links as chips, settle deduplicates, and unlink/relink/canonicalLinks work.
     const view = composerText(`Check ${attachmentLink('shot.png', winNative)} please`);
-    expect(view.shown).toBe('Check shot.png please');
+    expect(view.shown).toBe(`Check ${chipText('shot.png', true)} please`);
     expect(view.mentions).toHaveLength(1);
     expect(view.mentions[0]).toMatchObject({ attachment: true, label: 'shot.png', id: winSlash });
 

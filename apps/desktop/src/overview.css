@@ -6,7 +6,7 @@
 .overview-stat,
 .overview .status-history-pane {
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
   background: var(--surface);
 }
 
@@ -369,7 +369,7 @@ button.overview-stat:hover {
 }
 .prs-number-link {
   color: var(--subtle);
-  border-radius: 3px;
+  border-radius: 4px;
 }
 .prs-number-link:hover,
 .prs-number-link:focus-visible {

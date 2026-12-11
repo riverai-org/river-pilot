@@ -154,7 +154,7 @@ select,
 textarea {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 6px;
   padding: 8px;
   min-width: 0;
 }
@@ -400,7 +400,7 @@ nav {
   max-width: 320px;
   padding: 10px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--panel);
   color: var(--muted);
   box-shadow: 0 8px 28px var(--overlay);
@@ -467,7 +467,7 @@ nav {
   height: 26px;
   padding: 4px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
   text-decoration: none;
@@ -529,7 +529,7 @@ nav {
   top: -5px;
   right: -5px;
   padding: 0 2px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--sidebar);
   color: var(--text);
   font-size: 8px;
@@ -546,7 +546,7 @@ nav {
   overflow-y: auto;
   padding: 5px;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 12px;
   background: var(--panel);
   color: var(--text);
   box-shadow: 0 8px 28px var(--overlay);
@@ -684,7 +684,7 @@ nav {
   height: 28px;
   padding: 0 10px 0 6px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: none;
   color: var(--text);
   font-size: 12px;
@@ -1061,7 +1061,7 @@ nav {
   height: 24px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: inherit;
 }
@@ -1365,7 +1365,7 @@ nav {
   overflow: auto;
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 6px;
   background: var(--panel);
   font-family: var(--mono);
   font-size: 11px;
@@ -1389,7 +1389,7 @@ nav {
   margin-bottom: 24px;
   padding: 9px 14px 9px var(--assistant-indent);
   border: 1px solid color-mix(in srgb, var(--unread) 28%, var(--border));
-  border-radius: 8px;
+  border-radius: 12px;
   background: color-mix(in srgb, var(--unread) 6%, var(--canvas));
 }
 .answer-label {
@@ -1550,7 +1550,7 @@ nav {
   flex: none;
   padding: 2px 6px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: none;
   color: var(--muted);
   font-size: 11px;
@@ -1739,7 +1739,7 @@ nav {
   height: 22px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: none;
   color: var(--muted);
   opacity: 0;
@@ -1987,7 +1987,7 @@ nav {
   background: var(--panel);
   padding: 14px;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 6px;
   overflow: auto;
   font-size: 11px;
 }
@@ -2147,7 +2147,7 @@ code.markdown-math-block {
   gap: 5px;
   padding: 2.5px 7px;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 6px;
   background: var(--panel);
   color: var(--muted);
   font-size: 11px;
@@ -2908,7 +2908,7 @@ code.markdown-math-block {
   height: 20px;
   padding: 2px 5px;
   border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--panel);
   color: var(--text);
   font-size: 11px;
@@ -3612,7 +3612,7 @@ a.pr-status-token:hover {
   margin: 0 auto 6px;
   padding: 6px 10px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--surface);
   color: var(--muted);
   font-size: 12px;
@@ -3626,7 +3626,7 @@ a.pr-status-token:hover {
   flex-shrink: 0;
   padding: 2px 8px;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--text);
   font-size: 12px;
@@ -3654,11 +3654,11 @@ a.pr-status-token:hover {
 .question-heading:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
-  border-radius: 3px;
+  border-radius: 4px;
 }
 .composer {
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 12px;
   margin: 0 auto 10px;
   background: var(--surface);
   flex-shrink: 0;
@@ -3698,7 +3698,7 @@ a.pr-status-token:hover {
   border: 0;
   background: transparent;
   padding: 3px 6px;
-  border-radius: 5px;
+  border-radius: 6px;
   cursor: pointer;
 }
 .composer-controls select:hover,
@@ -3725,18 +3725,34 @@ a.pr-status-token:hover {
   max-width: 480px;
   background: var(--canvas);
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 8px;
   box-shadow: 0 8px 24px #00000033;
 }
 .slash-completer li {
   display: grid;
   gap: 1px;
   padding: 5px 8px;
-  border-radius: 5px;
+  border-radius: 6px;
   cursor: pointer;
 }
 .slash-completer li.active {
   background: var(--selected);
+}
+/* A picture, its thumbnail beside its name and what it is. */
+.slash-completer li[data-kind='image'] {
+  grid-template-columns: auto 1fr;
+  column-gap: 10px;
+  align-items: center;
+}
+.slash-completer li[data-kind='image'] > :not(.completer-thumbnail) {
+  grid-column: 2;
+}
+.completer-thumbnail {
+  grid-row: 1 / span 2;
+  width: 36px;
+  height: 36px;
+  border-radius: 6px;
+  object-fit: cover;
 }
 .slash-completer strong {
   font-size: 11px;
@@ -3788,7 +3804,7 @@ a.pr-status-token:hover {
   font-size: 18px;
   line-height: 1;
   padding: 2px 6px;
-  border-radius: 5px;
+  border-radius: 6px;
 }
 .skills-dialog header button:hover {
   color: var(--text);
@@ -3964,7 +3980,7 @@ a.pr-status-token:hover {
   max-height: 50%;
   margin: 0 auto 8px;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 12px;
   background: var(--panel);
   overflow: hidden;
 }
@@ -4053,7 +4069,7 @@ a.pr-status-token:hover {
   max-width: var(--column-width);
   margin: 0 auto 8px;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 12px;
   background: var(--panel);
   overflow: hidden;
 }
@@ -4097,7 +4113,7 @@ a.pr-status-token:hover {
   font-size: 12px;
   line-height: 1.5;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
   background: var(--panel);
 }
 .needs-group-heading {
@@ -4272,7 +4288,7 @@ a.pr-status-token:hover {
   margin: 0.2em 0 0;
   padding: 0 0.35em;
   border: 1px solid var(--border);
-  border-radius: 3px;
+  border-radius: 4px;
   color: var(--subtle);
   font: inherit;
   font-size: 0.8em;
@@ -4390,7 +4406,7 @@ a.pr-status-token:hover {
   color: var(--muted);
   font-size: 13px;
   padding: 0 6px;
-  border-radius: 5px;
+  border-radius: 6px;
   line-height: 1.2;
 }
 .pane-menu-toggle:hover,
@@ -4408,7 +4424,7 @@ a.pr-status-token:hover {
   padding: 4px;
   background: var(--canvas);
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 8px;
   box-shadow: 0 8px 24px #00000033;
 }
 .pane-menu [role='menu'] button {
@@ -4418,7 +4434,7 @@ a.pr-status-token:hover {
   color: var(--text);
   font-size: 12px;
   padding: 5px 8px;
-  border-radius: 5px;
+  border-radius: 6px;
 }
 .pane-menu [role='menu'] button:hover {
   background: var(--hover);
@@ -4601,7 +4617,7 @@ a.pr-status-token:hover {
   padding: 4px 8px;
   border: 0;
   border-left: 2px solid transparent;
-  border-radius: 0 5px 5px 0;
+  border-radius: 0 6px 6px 0;
   background: transparent;
   color: var(--muted);
   font-size: 11.5px;
@@ -5112,7 +5128,7 @@ a.pr-status-token:hover {
   width: 450px;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 25px;
 }
 .modal h2 {
@@ -5450,7 +5466,7 @@ body.sorting .thread-row .thread-actions {
   inset: 2px 0;
   visibility: visible;
   border: 1px dashed color-mix(in srgb, var(--muted) 35%, transparent);
-  border-radius: 7px;
+  border-radius: 8px;
   background: color-mix(in srgb, var(--selected) 40%, transparent);
 }
 body.sorting .warp-header {
@@ -5730,7 +5746,7 @@ body,
   font-size: 12px;
   line-height: 1;
   padding: 5px 7px;
-  border-radius: 5px;
+  border-radius: 6px;
   cursor: default;
 }
 .custom-menu-trigger:hover,
@@ -5963,7 +5979,7 @@ body,
   left: -1px;
   min-width: 10px;
   padding: 0 2px;
-  border-radius: 5px;
+  border-radius: 999px;
   background: var(--subtle);
   box-shadow: 0 0 0 1px var(--sidebar);
   color: var(--canvas);
@@ -6932,7 +6948,7 @@ body,
   margin: 0 auto 6px;
   padding: 6px 10px;
   border: 1px solid var(--warning);
-  border-radius: 7px;
+  border-radius: 12px;
   background: var(--warning-bg);
   font-size: 12px;
 }
@@ -6970,7 +6986,7 @@ body,
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   padding: 3px 6px;
-  border-radius: 5px;
+  border-radius: 6px;
   cursor: pointer;
 }
 .context-ring svg {
@@ -7028,7 +7044,7 @@ body,
   position: relative;
   display: flex;
   height: 6px;
-  border-radius: 3px;
+  border-radius: 4px;
   background: var(--surface);
   overflow: visible;
   margin-bottom: 10px;
@@ -7037,7 +7053,7 @@ body,
   height: 100%;
 }
 .context-bar .part:first-child {
-  border-radius: 3px 0 0 3px;
+  border-radius: 4px 0 0 4px;
 }
 .context-bar .trigger {
   position: absolute;
@@ -7146,7 +7162,7 @@ body,
   width: min(560px, calc(100vw - 32px));
   background: var(--canvas);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   box-shadow: 0 18px 50px #00000033;
   overflow: hidden;
 }
@@ -7742,7 +7758,7 @@ body,
   border: none;
   background: none;
   padding: 7px 10px;
-  border-radius: 5px;
+  border-radius: 6px;
 }
 .context-menu button:hover:not(:disabled):not([aria-disabled='true']),
 .context-menu button[data-active='true']:not(:disabled):not([aria-disabled='true']) {
@@ -7814,7 +7830,7 @@ body,
   border: 0;
   background: transparent;
   padding: 5px 6px;
-  border-radius: 5px;
+  border-radius: 6px;
 }
 .import-sessions li button:hover:not(:disabled) {
   background: var(--hover);
@@ -7901,7 +7917,7 @@ body,
 .created-plan {
   padding: 14px;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 12px;
   overflow-wrap: anywhere;
 }
 .created-plan.brief {
@@ -8567,7 +8583,7 @@ body,
   background: var(--panel);
   color: var(--text);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   box-shadow: 0 12px 32px var(--overlay);
   overflow: hidden;
 }
@@ -8708,7 +8724,7 @@ body,
   height: 20px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
   opacity: 0.7;
@@ -8786,7 +8802,7 @@ body,
   margin-left: 4px;
   padding: 0 10px;
   border: 1px solid var(--border);
-  border-radius: 13px;
+  border-radius: 999px;
   background: var(--canvas);
   color: var(--text);
   font-size: 12px;
@@ -8821,7 +8837,7 @@ body,
   padding: 0;
   margin-right: 6px;
   line-height: 1;
-  border-radius: 3px;
+  border-radius: 4px;
 }
 .editor-tab .close-tab svg {
   width: 8px;
@@ -9327,7 +9343,7 @@ body,
   height: 24px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
   opacity: 0.72;
@@ -9360,7 +9376,7 @@ body,
   gap: 2px;
   padding: 2px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--surface);
 }
 .brief-filters button {
@@ -9368,7 +9384,7 @@ body,
   align-items: center;
   gap: 5px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   padding: 3px 8px;
   background: transparent;
   color: var(--muted);
@@ -9396,7 +9412,7 @@ body,
   white-space: nowrap;
   gap: 5px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 8px;
   padding: 5px 10px;
   background: var(--surface);
   color: var(--muted);
@@ -9535,7 +9551,7 @@ body,
   max-width: 260px;
   padding: 2px 6px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--text);
   font-weight: 500;
@@ -9567,7 +9583,7 @@ body,
   height: 26px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
 }
@@ -9803,7 +9819,7 @@ body,
   max-width: min(420px, calc(100vw - 24px));
   padding: 3px 5px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--surface);
   color: var(--text);
   box-shadow: var(--shadow);
@@ -9855,7 +9871,7 @@ body,
   height: 22px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
@@ -9879,7 +9895,7 @@ body,
   max-width: min(360px, calc(100vw - 24px));
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 12px;
   background: var(--surface);
   color: var(--text);
   box-shadow: var(--shadow);
@@ -9932,7 +9948,7 @@ body,
   padding: 2px 7px;
   margin-right: 6px;
   border: 1px solid var(--border);
-  border-radius: 5px;
+  border-radius: 6px;
   background: var(--panel);
   color: var(--muted);
   font-size: 11px;
@@ -10272,7 +10288,7 @@ time.local-time {
   background: var(--panel);
   color: var(--text);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   box-shadow: 0 16px 64px #0006;
   overflow: hidden;
 }
@@ -10444,7 +10460,7 @@ time.local-time {
 }
 .daily-menu-items button {
   padding: 6px 10px;
-  border-radius: 5px;
+  border-radius: 6px;
   text-align: left;
 }
 .daily-menu-items button:hover {
@@ -11399,10 +11415,26 @@ button.attachment-file:hover {
   border-radius: 4px;
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent);
 }
-/* A pasted or dropped file's link, drawn like the file chip the sent message shows. */
+/* A pasted or dropped file's link, drawn like the file chip the sent message shows.
+   The box draws the text and the chip lies behind it: its sideways padding is
+   room in that text (chipText); its height may grow, which moves no text. */
 .composer-mention.composer-attachment {
+  position: relative;
+  padding: 2px 0;
+  border-radius: 6px;
   background: color-mix(in srgb, var(--text) 7%, transparent);
   box-shadow: 0 0 0 1px var(--border);
+}
+/* A picture's thumbnail, over the room its chip's text leaves ahead of its name. */
+.composer-chip-thumbnail {
+  position: absolute;
+  top: 50%;
+  left: 0.3em;
+  width: 1.05em;
+  height: 1.05em;
+  transform: translateY(-50%);
+  border-radius: 3px;
+  object-fit: cover;
 }
 /* A referenced brief link (`[Title](brief:<id>)`), styled in the brief accent. */
 .composer-mention.composer-brief {
@@ -11668,7 +11700,7 @@ button.attachment-file:hover {
   gap: 4px;
   margin: 10px 12px;
   padding: 14px 16px;
-  border-radius: 10px;
+  border-radius: 12px;
 }
 .palette .model-sharing > :not(.how-promo-tiles) {
   position: relative;
@@ -12361,7 +12393,7 @@ button.attachment-file:hover {
   height: 22px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: inherit;
   opacity: 0.7;
@@ -12451,7 +12483,7 @@ button.attachment-file:hover {
   height: 22px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
   opacity: 0;
@@ -12467,7 +12499,7 @@ button.attachment-file:hover {
 /* Dropping a dragged thread on the middle of a row opens them side by side. */
 .sidebar-preview .thread-row.split-target {
   position: relative;
-  border-radius: 7px;
+  border-radius: 8px;
   background: color-mix(in srgb, var(--unread) 14%, var(--canvas));
   box-shadow: inset 0 0 0 1.5px var(--unread);
 }
@@ -12478,7 +12510,7 @@ button.attachment-file:hover {
   right: 6px;
   transform: translateY(-50%);
   padding: 2px 6px;
-  border-radius: 5px;
+  border-radius: 6px;
   background: var(--unread);
   color: #fff;
   font-size: 11px;
@@ -12806,7 +12838,7 @@ button.attachment-file:hover {
 .messages-content > .message.question.decision {
   padding: 16px 18px;
   border-color: color-mix(in srgb, var(--text) 9%, transparent);
-  border-radius: 14px;
+  border-radius: 12px;
 }
 /* The time and copy button sit in the card's top corner, clear of its border. */
 .message.question.decision > .message-meta {
@@ -12998,7 +13030,7 @@ button.attachment-file:hover {
 }
 .debug-card {
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--surface);
 }

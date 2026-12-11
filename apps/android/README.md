@@ -170,10 +170,11 @@ builds faster, unless `-PriverPilot.debugRustProfile=mobile-release`.
 (`<dir>/<abi>/libriver_pilot_mobile_ffi.so`) in both variants, building none. CI
 builds each ABI in a job of its own; beside them, a job runs
 `scripts/android-test.sh checks`, which needs no Android native library, and
-keeps the Kotlin binding it generated. Once both are done another hands the
-three libraries and that binding to `scripts/android-test.sh apks`
+keeps the Kotlin binding it generated. Once both are done the APK check and
+release jobs hand the three libraries and that binding to
+`scripts/android-test.sh apks` and `scripts/android-release.sh`
 (`RIVER_PILOT_RUST_LIBRARIES`, and `RIVER_PILOT_KOTLIN_BINDING` for the kit's
-`-PriverPilot.kotlinBindingDir`), which then builds no Rust.
+`-PriverPilot.kotlinBindingDir`), which then build no Rust.
 `-PriverPilot.rustCrate=<crate>` packages another crate in its place.
 
 The `:app` module contains Android entry points and the Compose UI. The JVM
@@ -190,16 +191,19 @@ differences across the entire project.
 
 ## Release
 
-Run the **River Pilot Android** workflow on `main` with **release** checked:
+Every push to `main` and every `release-*` tag runs the **River Pilot Android**
+workflow and publishes a signed APK automatically. To trigger a release
+manually, run the workflow on `main` with **release** checked:
 
 ```sh
 gh workflow run river-pilot-android.yml --ref main -f release=true
 ```
 
-It runs the tests, builds and signs the APK, and publishes it as the GitHub
-release `river-pilot-android/<version code>`. It then points `river-pilot-android/latest`,
-the page the install link opens, at that release. That page holds no APK of its
-own; it links to the numbered release's.
+It runs the tests, builds and signs the APK (verifying the signature with
+`apksigner` and failing closed if any signing secret is missing), and publishes
+it as the GitHub release `river-pilot-android/<version code>`. It then points
+`river-pilot-android/latest`, the page the install link opens, at that release.
+That page holds no APK of its own; it links to the numbered release's.
 
 The version code is the workflow's run number, so each release installs over the
 one before. It is also the version the app shows in **Settings → Advanced → Build** and

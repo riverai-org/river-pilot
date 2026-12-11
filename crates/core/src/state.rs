@@ -75,6 +75,17 @@ impl Store {
         Ok(self.sidebar_scoped_with_ids(query, owned_only)?.sidebar)
     }
 
+    pub(crate) fn sidebar_scoped_filtered(
+        &self,
+        query: StateQuery,
+        owned_only: bool,
+        withheld: &HashSet<String>,
+    ) -> Result<Value> {
+        Ok(self
+            .sidebar_scoped_with_ids_filtered(query, owned_only, withheld)?
+            .sidebar)
+    }
+
     /// Read-only projection returning the sidebar JSON, every live thread ID
     /// matching `query.filter` prior to excluding `Placement::Retired` (so
     /// callers merging Needs-you cards preserve open decisions on retired hub
@@ -84,6 +95,15 @@ impl Store {
         &self,
         query: StateQuery,
         owned_only: bool,
+    ) -> Result<ScopedSidebar> {
+        self.sidebar_scoped_with_ids_filtered(query, owned_only, &HashSet::new())
+    }
+
+    fn sidebar_scoped_with_ids_filtered(
+        &self,
+        query: StateQuery,
+        owned_only: bool,
+        withheld: &HashSet<String>,
     ) -> Result<ScopedSidebar> {
         let filter = query.filter.unwrap_or_default();
         let warps = match filter.warp.as_deref() {
@@ -152,6 +172,12 @@ impl Store {
         let mut prs: HashMap<String, Vec<Value>> = HashMap::new();
         for (thread, pr) in values_by_thread(self, "SELECT thread_id,body FROM prs ORDER BY rowid")?
         {
+            if !withheld.is_empty()
+                && (withheld.contains(&thread)
+                    || pr["via"].as_str().is_some_and(|v| withheld.contains(v)))
+            {
+                continue;
+            }
             let mut summary = json!({
                 "number": pr["number"],
                 "url": pr["url"],
@@ -172,11 +198,32 @@ impl Store {
         .into_iter()
         .collect();
 
-        let needs_human: Vec<_> = self
+        let mut needs_human: Vec<_> = self
             .listed_needs(None)?
             .into_iter()
             .filter(|need| scoped_ids.contains(need.thread_id.as_str()))
             .collect();
+        let withheld_pr_keys = if withheld.is_empty() {
+            HashSet::new()
+        } else {
+            self.withheld_pr_url_keys(withheld)?
+        };
+        if !withheld.is_empty() {
+            needs_human.retain(|need| {
+                !(withheld.contains(&need.thread_id)
+                    || (!need.url.is_empty()
+                        && crate::pr_mentions::pr_url_is_withheld_in_keys(
+                            &need.url,
+                            &withheld_pr_keys,
+                        ))
+                    || need.pr.as_ref().is_some_and(|pr| {
+                        pr["threadId"]
+                            .as_str()
+                            .is_some_and(|tid| withheld.contains(tid))
+                            || pr["via"].as_str().is_some_and(|tid| withheld.contains(tid))
+                    }))
+            });
+        }
         let owned_scoped_ids: HashSet<String> =
             scoped_ids.iter().map(|tid| (*tid).to_owned()).collect();
         let threads_with_needs: HashSet<&str> = needs_human
@@ -295,7 +342,18 @@ impl Store {
             .iter()
             .filter_map(|thread| thread["id"].as_str())
             .collect();
-        let resolved_needs = self.listed_resolutions_for_threads(&listed_ids)?;
+        let mut resolved_needs = self.listed_resolutions_for_threads(&listed_ids)?;
+        if !withheld_pr_keys.is_empty() {
+            resolved_needs.retain(|entry| {
+                !entry["url"]
+                    .as_str()
+                    .or_else(|| entry["prUrl"].as_str())
+                    .or_else(|| entry["declaration"]["url"].as_str())
+                    .is_some_and(|u| {
+                        crate::pr_mentions::pr_url_is_withheld_in_keys(u, &withheld_pr_keys)
+                    })
+            });
+        }
 
         let mut warp_counts: HashMap<&str, [u64; 4]> = HashMap::new();
         let mut live_ids: HashSet<&str> = HashSet::with_capacity(threads.len());

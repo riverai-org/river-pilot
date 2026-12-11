@@ -1758,7 +1758,12 @@ fn write_runtime_run_mode(
             .map_err(anyhow::Error::from)
     };
     match committed {
-        Ok(()) => written,
+        Ok(()) => {
+            if store.take_deferred_flag_clear() {
+                let _ = store.reload_flagged_threads_cache();
+            }
+            written
+        }
         // Writing a payload again is safe: the thread it carries already
         // holds this hub's own fields, which are taken from the row anew.
         Err(error) => {
@@ -1766,6 +1771,7 @@ fn write_runtime_run_mode(
             if !store.conn.is_autocommit() {
                 let _ = store.conn.execute_batch("ROLLBACK");
             }
+            let _ = store.reload_flagged_threads_cache();
             if let Err(error) = store.reload_replica_owners() {
                 return payloads.iter().map(|_| Err(anyhow!("{error:#}"))).collect();
             }
@@ -2203,6 +2209,9 @@ pub(crate) fn apply_snapshot_to_mode(
             Ok(applied)
         });
     let Err(error) = applied else {
+        if store.conn.is_autocommit() && store.take_deferred_flag_clear() {
+            let _ = store.reload_flagged_threads_cache();
+        }
         if let Ok(Applied {
             confirmed: Some((refreshed, differed)),
             ..
@@ -2213,14 +2222,20 @@ pub(crate) fn apply_snapshot_to_mode(
         return applied;
     };
     *store.replicas.lock() = owners;
-    if !store.conn.is_autocommit() {
+    let rollback_res = if !store.conn.is_autocommit() {
         store
             .conn
             .execute_batch("ROLLBACK TO apply_snapshot; RELEASE apply_snapshot")
-            .with_context(|| {
-                format!("rolling back a snapshot from {peer} that failed: {error:#}")
-            })?;
+            .with_context(|| format!("rolling back a snapshot from {peer} that failed: {error:#}"))
+    } else {
+        Ok(())
+    };
+    if store.conn.is_autocommit() {
+        let _ = store.reload_flagged_threads_cache();
+    } else {
+        let _ = store.merge_flagged_threads_cache();
     }
+    rollback_res?;
     Err(error)
 }
 

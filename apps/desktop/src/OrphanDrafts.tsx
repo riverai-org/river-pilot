@@ -19,7 +19,7 @@ import {
   useOrphanSubmissions,
   useRefusedAnswers,
 } from './outbox';
-import { composerText } from './threadMentions';
+import { plainText } from './threadMentions';
 import type { Attachment } from './types';
 
 const NO_THREADS: ReadonlySet<string> = new Set();
@@ -221,7 +221,7 @@ function Card({
                   : 'Unsent message'
       }
     >
-      {text.trim() && <p className="orphan-draft-text">{composerText(text).shown}</p>}
+      {text.trim() && <p className="orphan-draft-text">{plainText(text)}</p>}
       {attachments.length > 0 && (
         <p className="muted">📎 {attachments.map((attachment) => attachment.name).join(', ')}</p>
       )}

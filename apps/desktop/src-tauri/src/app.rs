@@ -712,8 +712,6 @@ where
             app.manage(Quitting::default());
             app.manage(crate::update::record_launch());
             crate::window_events::start(app.handle());
-            #[cfg(target_os = "macos")]
-            crate::screenshots::start(app.handle());
             if cfg!(unix) || instance_for_setup.is_some() {
                 let signal_app = app.handle().clone();
                 let is_renamed = instance_for_setup.is_some();
@@ -993,8 +991,6 @@ where
             open_external_file,
             open_image_file,
             crate::dev_server::dev_server_here,
-            #[cfg(target_os = "macos")]
-            crate::screenshots::read_screenshot,
             write_document,
             rename_document,
             watch_document,

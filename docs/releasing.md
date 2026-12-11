@@ -233,8 +233,9 @@ before, including a `.env.local` beside an existing `.env`, run
   Without a **Publish** dispatch, only a pushed `release-*` tag (the release
   channel) or a push to `main` (the main channel) publishes
   (`scripts/release-mode.sh`).
-- Android: dispatch **River Pilot Android** on `main` with **release**, or push the
-  tag; it publishes `river-pilot-android/<version code>` and moves
+- Android: every push to `main`, a pushed `release-*` tag, or a dispatch of
+  **River Pilot Android** on `main` with **release** builds, signs, verifies,
+  and publishes `river-pilot-android/<version code>` and moves
   `river-pilot-android/latest`. A dispatch without **release** never publishes.
 - iOS: dispatch **River Pilot iOS**, or push the tag; it uploads to TestFlight.
 
@@ -264,9 +265,11 @@ macOS and builds `River Pilot.app` and the Linux assets with
 artifact, and signs, notarizes and validates or publishes it with
 `scripts/release.sh`. A release job whose signing secrets are missing keeps
 the unsigned app as a workflow artifact and says which secrets are missing in
-a notice. The iOS, iOS end-to-end and Android workflows run for a `release-*`
-tag or a dispatch, not for a push to `main`; TestFlight uploads and the signed
-APK skip with a notice when their secrets are missing.
+a notice. The **River Pilot Android** workflow runs on every push to `main`, a `release-*`
+tag, or a dispatch, and fails closed if any Android signing secret is missing;
+the iOS and iOS end-to-end workflows run for a `release-*` tag or a dispatch,
+not for a push to `main`, and TestFlight uploads skip with a notice when their
+secrets are missing.
 
 A push to `main` that builds, a `release-*` tag, or a **Publish** or
 **Validate only** dispatch, also builds the Linux desktop's window and installer natively, one **Linux desktop release

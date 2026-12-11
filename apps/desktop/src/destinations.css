@@ -41,7 +41,7 @@
   min-width: 14px;
   height: 14px;
   padding: 0 4px;
-  border-radius: 7px;
+  border-radius: 999px;
   background: var(--needs-you);
   color: #3a2600;
   font-size: 10px;
@@ -58,7 +58,7 @@
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
-  border-radius: 9px;
+  border-radius: 999px;
   background: var(--warning-bg);
   color: var(--warning);
   font-size: 11px;

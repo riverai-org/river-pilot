@@ -350,6 +350,17 @@ fn explicit_tool_extractor_ignores_bare_numbers() {
     let prs = extract_explicit_pr_urls(output);
     let urls: Vec<&str> = prs.iter().map(|p| p.url.as_str()).collect();
     assert_eq!(urls, vec!["https://github.com/acme/app/pull/501"]);
+
+    // Quoted PR URLs inside JSON-encoded tool arguments (`\"` closing quote or `\n`) must still
+    // be discovered while encoded/escaped numeric tails (`\0`, `&#48;`, `%30`) remain rejected.
+    let quoted_arg = r#"{"command":"gh pr diff \"https://github.com/org/repo/pull/101\""}"#;
+    let quoted = extract_explicit_pr_urls(quoted_arg);
+    assert_eq!(quoted.len(), 1);
+    assert_eq!(quoted[0].url, "https://github.com/org/repo/pull/101");
+    let encoded_tails = extract_explicit_pr_urls(
+        r#"https://github.com/org/repo/pull/2\01 https://github.com/org/repo/pull/2&#48;1 https://github.com/org/repo/pull/2%301"#,
+    );
+    assert!(encoded_tails.is_empty());
 }
 
 #[test]

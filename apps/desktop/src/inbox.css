@@ -193,7 +193,7 @@
   margin: 0 0 0 8px;
   padding: 0 4px;
   border: 1px solid var(--border);
-  border-radius: 3px;
+  border-radius: 4px;
   line-height: 16px;
 }
 .inbox-keys kbd:first-child,
@@ -207,7 +207,7 @@
   gap: 4px;
   padding: 14px 16px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
   background: var(--surface);
 }
 .inbox-empty span {

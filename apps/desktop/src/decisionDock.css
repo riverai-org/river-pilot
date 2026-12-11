@@ -161,7 +161,7 @@ button.dock-question:focus-visible::after {
   margin-left: 10px;
   padding: 0;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: none;
   color: var(--muted);
   place-items: center;

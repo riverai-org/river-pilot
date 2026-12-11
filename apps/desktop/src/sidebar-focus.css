@@ -14,7 +14,8 @@
   /* 8px above, and a little room below, so rows scrolling up stop short of it. */
   margin: 8px 8px 4px;
   padding: 2px;
-  border-radius: 8px;
+  /* As round as the projects below it; its tabs 2px less, so they sit evenly inside. */
+  border-radius: 12px;
   background: color-mix(in srgb, var(--text) 6%, transparent);
 }
 /* The first row keeps its distance from the switch at rest. */
@@ -35,7 +36,7 @@
   height: 22px;
   padding: 0 6px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 10px;
   color: var(--muted);
   background: transparent;
   font-size: 11px;
@@ -334,7 +335,8 @@
 .sidebar-top .thread-search {
   height: 30px;
   padding: 0 9px;
-  border-radius: 8px;
+  /* As round as the projects below it. */
+  border-radius: 12px;
 }
 
 /* The pages' buttons sit straight in the row, each an equal share of it. */

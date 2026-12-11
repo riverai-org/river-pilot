@@ -106,6 +106,15 @@ pub fn primary_checkout(git_common_dir: &str) -> Option<String> {
 }
 
 pub async fn worktrees(core: &Core, machine: &Machine, project: &str) -> Result<Vec<Worktree>> {
+    Ok(worktrees_for_peer(core, machine, project, None).await?.0)
+}
+
+pub(crate) async fn worktrees_for_peer(
+    core: &Core,
+    machine: &Machine,
+    project: &str,
+    peer_policy: Option<(&crate::action::Actor, &crate::session::CallPolicy)>,
+) -> Result<(Vec<Worktree>, Option<std::collections::HashSet<String>>)> {
     let listing = crate::git::run_inspect(
         machine,
         &Operation::new(),
@@ -113,15 +122,27 @@ pub async fn worktrees(core: &Core, machine: &Machine, project: &str) -> Result<
         &["worktree", "list", "--porcelain"],
     )
     .await?;
-    let owners: Vec<(String, String)> = core
-        .state
-        .store
-        .lock()
-        .threads()?
-        .into_iter()
-        .filter(|t| t.placement != Placement::Retired && t.remote.is_none())
-        .map(|t| (t.cwd, t.title))
-        .collect();
+    let (owners, captured): (
+        Vec<(String, String)>,
+        Option<std::collections::HashSet<String>>,
+    ) = {
+        let store = core.state.store.lock();
+        let captured = match peer_policy {
+            Some((pa, pp)) => Some(crate::session::peer_withheld_threads(&store, pa, pp)?.0),
+            None => None,
+        };
+        let owners = store
+            .threads()?
+            .into_iter()
+            .filter(|t| {
+                t.placement != Placement::Retired
+                    && t.remote.is_none()
+                    && captured.as_ref().is_none_or(|w| !w.contains(&t.id))
+            })
+            .map(|t| (t.cwd, t.title))
+            .collect();
+        (owners, captured)
+    };
     let mut result = Vec::new();
     for block in listing.split("\n\n").filter(|b| !b.trim().is_empty()) {
         let mut path = None;
@@ -158,19 +179,38 @@ pub async fn worktrees(core: &Core, machine: &Machine, project: &str) -> Result<
     if result.is_empty() {
         bail!("git worktree list returned nothing for {project}");
     }
-    Ok(result)
+    Ok((result, captured))
 }
 
 pub fn known(core: &Core) -> Result<Vec<Project>> {
+    Ok(known_for_peer(core, None)?.0)
+}
+
+pub(crate) fn known_for_peer(
+    core: &Core,
+    peer_policy: Option<(&crate::action::Actor, &crate::session::CallPolicy)>,
+) -> Result<(Vec<Project>, Option<std::collections::HashSet<String>>)> {
     let state = &core.state;
     let store = state.store.lock();
-    let rows = crate::store::rows(
-        &store.conn,
-        "SELECT body FROM workspaces ORDER BY id DESC",
-        [],
-    )?;
+    let captured = match peer_policy {
+        Some((pa, pp)) => Some(crate::session::peer_withheld_threads(&store, pa, pp)?.0),
+        None => None,
+    };
+    let mut stmt = store
+        .conn
+        .prepare("SELECT thread_id, body FROM workspaces ORDER BY id DESC")?;
+    let rows: Vec<(String, serde_json::Value)> = stmt
+        .query_map([], |row| {
+            let tid: String = row.get(0)?;
+            let body: String = row.get(1)?;
+            Ok((tid, body))
+        })?
+        .filter_map(Result::ok)
+        .filter(|(tid, _)| captured.as_ref().is_none_or(|w| !w.contains(tid)))
+        .filter_map(|(tid, body)| serde_json::from_str(&body).ok().map(|v| (tid, v)))
+        .collect();
     let mut projects: Vec<Project> = Vec::new();
-    for row in rows.into_iter().filter(|row| row["remote"].is_null()) {
+    for (_, row) in rows.into_iter().filter(|(_, row)| row["remote"].is_null()) {
         let root = match row["repository"].as_str() {
             Some(common) => match primary_checkout(common) {
                 Some(root) => root,
@@ -192,7 +232,7 @@ pub fn known(core: &Core) -> Result<Vec<Project>> {
             root,
         });
     }
-    Ok(projects)
+    Ok((projects, captured))
 }
 
 #[derive(Clone, Debug, Serialize)]

@@ -55,11 +55,12 @@
   background: color-mix(in srgb, var(--surface) 78%, transparent);
 }
 
-/* The message box is the dock's anchor: a rounder capsule than the panels. */
+/* The message box is the dock's anchor, as round as the decisions above it
+   (decisionDock.css), so the two read as one stack. */
 .conversation-dock .composer {
   position: relative;
   z-index: 1;
-  border-radius: 18px;
+  border-radius: 12px;
   background: color-mix(in srgb, var(--surface) 92%, var(--canvas));
 }
 .conversation-dock .thread-grants {

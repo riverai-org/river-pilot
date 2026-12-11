@@ -1,6 +1,6 @@
 use std::{future::Future, path::Path, pin::Pin, sync::Arc, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -2225,6 +2225,85 @@ async fn peer_set_brief_states_enforces_thread_flags_and_never_mutates_replicas(
                 .unwrap()
                 .contains("belongs to host")
         );
+    }
+
+    core.state.agent.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_read_brief_does_not_deadlock_the_reader_pool() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let core = core(root.path())?;
+    let brief_id = {
+        let mut store = core.state.store.lock();
+        let tid = thread(&mut store, "Brief owner")?;
+        let brief = store.create_brief(
+            &tid,
+            json!({"title": "Concurrent brief", "summary": "No deadlock", "text": "# Body"}),
+        )?;
+        brief["id"].as_str().unwrap().to_owned()
+    };
+
+    // Hold 3 of the 4 reader connections on background OS threads so only 1
+    // connection remains free. Any nested `reader.lock()` inside `briefs::read`
+    // would either panic under the debug/test guard or deadlock deterministically.
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let mut releases = Vec::new();
+    let mut holders = Vec::new();
+    for _ in 0..3 {
+        let core = core.clone();
+        let locked_tx = locked_tx.clone();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        releases.push(release_tx);
+        holders.push(std::thread::spawn(move || {
+            let _guard = core.state.reader.lock();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        }));
+    }
+    for _ in 0..3 {
+        locked_rx.recv()?;
+    }
+
+    let exact = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::briefs::read(&core, json!({"id": brief_id})),
+    )
+    .await
+    .context("exact brief read timed out with 3/4 reader connections held")??;
+    assert_eq!(exact["id"], brief_id);
+    assert_eq!(exact["text"], "# Body");
+
+    let prefix = &brief_id[..8];
+    let by_prefix = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::briefs::read(&core, json!({"id": prefix})),
+    )
+    .await
+    .context("prefix brief read timed out with 3/4 reader connections held")??;
+    assert_eq!(by_prefix["id"], brief_id);
+
+    for tx in releases {
+        let _ = tx.send(());
+    }
+    for holder in holders {
+        holder.join().expect("reader holder thread panicked");
+    }
+
+    // Also fan out 8 concurrent exact brief reads (> pool size 4) simultaneously.
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let core = core.clone();
+        let id = brief_id.clone();
+        tasks.spawn(async move { crate::briefs::read(&core, json!({"id": id})).await });
+    }
+    while let Some(res) = tokio::time::timeout(Duration::from_secs(5), tasks.join_next())
+        .await
+        .context("concurrent brief reads timed out")?
+    {
+        let reply = res??;
+        assert_eq!(reply["id"], brief_id);
     }
 
     core.state.agent.shutdown();

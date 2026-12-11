@@ -77,9 +77,18 @@ const previews = new Map<string, string>();
 const MAX_CHARS = 64 * 1024 * 1024;
 let held = 0;
 
+/**
+ * A path as previews are kept under: a Windows drive-letter or UNC path with
+ * `/` for `\`, the form a message's link to it takes, so either finds it.
+ */
+function previewKey(path: string): string {
+  return /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith('\\\\') ? path.replace(/\\/g, '/') : path;
+}
+
 /** Keeps `url` as the preview of the attachment saved at `path`, letting go of the oldest past the bound. */
 export function keepPreview(path: string, url: string) {
   dropPreview(path);
+  path = previewKey(path);
   previews.set(path, url);
   held += url.length;
   for (const [oldest, kept] of previews) {
@@ -90,11 +99,12 @@ export function keepPreview(path: string, url: string) {
 }
 
 export function localPreview(path: string): string | undefined {
-  return previews.get(path);
+  return previews.get(previewKey(path));
 }
 
 /** Lets go of the preview of the attachment at `path`; a composer still showing it reads it from the host. */
 export function dropPreview(path: string) {
+  path = previewKey(path);
   const url = previews.get(path);
   if (url === undefined) return;
   previews.delete(path);

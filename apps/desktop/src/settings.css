@@ -198,7 +198,7 @@
   min-height: 0;
   padding: 0;
   border: 0;
-  border-radius: 3px;
+  border-radius: 4px;
   background: transparent;
   font: inherit;
   text-align: left;
@@ -368,7 +368,7 @@
   display: flex;
   height: 10px;
   overflow: hidden;
-  border-radius: 5px;
+  border-radius: 6px;
   background: color-mix(in srgb, var(--text) 10%, transparent);
 }
 .memory-legend {
@@ -514,7 +514,7 @@
   gap: 10px;
   padding: 16px;
   border: 1px dashed var(--border);
-  border-radius: 8px;
+  border-radius: 12px;
 }
 .provider-list {
   display: grid;
@@ -673,7 +673,7 @@
   gap: 10px;
   padding: 12px 14px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 12px;
   background: var(--panel);
 }
 .provider-limits-card[data-tone='warn'] {
@@ -774,7 +774,7 @@
 .wallet-topup-panel[data-compact] {
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 12px;
   background: var(--panel);
 }
 .wallet-presets {
@@ -877,7 +877,7 @@
   width: 30px;
   height: 30px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 8px;
   background: var(--canvas);
   color: var(--text);
   font-size: 13px;
@@ -1016,7 +1016,7 @@
   align-items: center;
   gap: 10px;
   padding: 7px 10px;
-  border-radius: 7px;
+  border-radius: 8px;
   cursor: default;
 }
 .add-provider-option[aria-selected='true'] {

@@ -42,7 +42,6 @@ import { MemoryUsageSettings } from './MemoryUsageSettings';
 import { EditorFontSetting } from './EditorFontSetting';
 import { FullScreenSetting } from './FullScreenSetting';
 import { setOpenDevServers, useOpenDevServers } from './devServer';
-import { setAttachScreenshots, useAttachScreenshots } from './screenshots';
 import { setReportOverComposer, useReportOverComposer } from './reportPlacement';
 import { WebSearchSettings } from './WebSearchSettings';
 import { AppearanceSettings } from './AppearanceSettings';
@@ -423,7 +422,6 @@ export function Settings({
   const isSharedClient = sharedClient ?? Boolean(updates.status?.clientOnly);
   const reportOverComposer = useReportOverComposer();
   const openDevServers = useOpenDevServers();
-  const attachScreenshots = useAttachScreenshots();
   const suggestNext = suggestMyNextMessage.use();
   const check = (path: string[], current: boolean, label: string, badge?: string) => (
     <label className="check" data-search={path.join('.')}>
@@ -754,23 +752,6 @@ export function Settings({
                           the conversation.
                         </p>
                       </SettingsMore>
-                      {mac && (
-                        <>
-                          <label className="check">
-                            <input
-                              type="checkbox"
-                              checked={attachScreenshots}
-                              onChange={(event) => setAttachScreenshots(event.target.checked)}
-                            />
-                            <span>Put screenshots you take into the message box</span>
-                          </label>
-                          <p className="muted">
-                            A screenshot taken while River Pilot is in front joins the message you
-                            are writing, as Image 1, Image 2 and so on; type @ to mention one.
-                            Saved on this device.
-                          </p>
-                        </>
-                      )}
                       {mac && <FullScreenSetting fail={fail} />}
                     </SettingsGroup>
                   }

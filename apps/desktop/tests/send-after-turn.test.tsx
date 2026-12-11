@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { chipText } from '../src/threadMentions';
 import { act, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -245,12 +246,12 @@ it('shows a waiting message’s file links by name, and edits them as chips', as
   const { thread } = await mount(true, [message]);
   expect(container.querySelector('.after-turn-text')?.textContent).toBe('Look at image.png');
   await act(async () => editButton()!.click());
-  expect(editor()?.value).toBe('Look at image.png');
-  expect(container.querySelector('.after-turn .composer-attachment')?.textContent).toBe(
+  expect(editor()?.value).toBe(`Look at ${chipText('image.png', true)}`);
+  expect(container.querySelector('.after-turn .composer-attachment')?.textContent?.trim()).toBe(
     'image.png',
   );
   // An edit around the chip keeps the path it links.
-  await typeInto(editor()!, 'Look at image.png again');
+  await typeInto(editor()!, `Look at ${chipText('image.png', true)} again`);
   await key(editor()!, 'Enter');
   expect(appAction).toHaveBeenLastCalledWith({
     action: 'edit_queued',
@@ -271,7 +272,7 @@ it('takes a file out of a waiting message when an edit removes its last link', a
   const { thread } = await mount(true, [message]);
   // An edit that leaves the link keeps every file.
   await act(async () => editButton()!.click());
-  await typeInto(editor()!, 'Look at image.png now');
+  await typeInto(editor()!, `Look at ${chipText('image.png', true)} now`);
   await key(editor()!, 'Enter');
   expect(appAction).toHaveBeenLastCalledWith({
     action: 'edit_queued',
@@ -293,6 +294,61 @@ it('takes a file out of a waiting message when an edit removes its last link', a
     attachments: [notes],
     editing: false,
   });
+});
+
+it('takes a pasted picture out of a waiting message when an edit removes its chip', async () => {
+  // In the message box a picture named Image N outlives its chip; here no tile is left to take
+  // it out, so its link is all there is, on Save and on Send now alike.
+  const path = `/home/u/.local/share/river-pilot/attachments/${'9'.repeat(64)}.png`;
+  const picture = { path, name: 'Image 1', mediaType: 'image/png' };
+  const message = held(`Look at [Image 1](<${path}>)`);
+  message.attachments = [picture];
+  const { thread } = await mount(true, [message]);
+  await act(async () => editButton()!.click());
+  expect(editor()?.value).toBe(`Look at ${chipText('Image 1', true)}`);
+  await typeInto(editor()!, 'Look at ');
+  await key(editor()!, 'Enter');
+  expect(appAction).toHaveBeenLastCalledWith({
+    action: 'edit_queued',
+    id: thread.id,
+    request: message.id,
+    prompt: 'Look at ',
+    attachments: [],
+    editing: false,
+  });
+  await act(async () => editButton()!.click());
+  await typeInto(editor()!, 'Look again');
+  await act(async () => button('Send message now')!.click());
+  await vi.waitFor(() =>
+    expect(appAction).toHaveBeenLastCalledWith(
+      expect.objectContaining({ action: 'send_queued', prompt: 'Look again', attachments: [] }),
+    ),
+  );
+});
+
+it("reads a chip's picture once, however much is typed ahead of it", async () => {
+  const path = `/home/u/.local/share/river-pilot/attachments/${'8'.repeat(64)}.png`;
+  vi.mocked(invoke).mockImplementation(async (command) =>
+    command === 'read_image' ? { url: 'data:image/png;base64,AQID' } : null,
+  );
+  const reads = () =>
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(
+        ([command, args]) => command === 'read_image' && (args as { path: string }).path === path,
+      ).length;
+  const message = held(`Look at [image.png](<${path}>)`);
+  message.attachments = [{ path, name: 'image.png', mediaType: 'image/png' }];
+  await mount(true, [message]);
+  await act(async () => editButton()!.click());
+  await vi.waitFor(() =>
+    expect(container.querySelector('.after-turn img.composer-chip-thumbnail')).not.toBeNull(),
+  );
+  expect(reads()).toBe(1);
+  const chip = chipText('image.png', true);
+  for (const typed of ['N', 'No', 'Now l']) await typeInto(editor()!, `${typed}Look at ${chip}`, 1);
+  expect(container.querySelector('.after-turn img.composer-chip-thumbnail')).not.toBeNull();
+  expect(reads()).toBe(1);
 });
 
 it('sends the files a pending save left, even when the host refuses that save', async () => {
@@ -421,7 +477,14 @@ it('sends a link to a file the message holds pointing at its copy, with no looku
       attachments: message.attachments,
     }),
   );
-  expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'read_image')).toBe(false);
+  // A chip's thumbnail reads its picture in the thread's folder; a lookup asks of the path alone.
+  expect(
+    vi
+      .mocked(invoke)
+      .mock.calls.some(
+        ([command, args]) => command === 'read_image' && !('cwd' in (args as object)),
+      ),
+  ).toBe(false);
 });
 
 it('keeps out a file a later edit removed while an earlier save was still finding it', async () => {
@@ -474,7 +537,7 @@ it('edits on top of the files a pending save left', async () => {
   // The host takes each call, but its copy has not caught up with the first save.
   const { thread } = await mount(true, [message]);
   await act(async () => editButton()!.click());
-  await typeInto(editor()!, ' and b.png', 0);
+  await typeInto(editor()!, ` and ${chipText('b.png', true)}`, 0);
   await key(editor()!, 'Enter');
   expect(appAction).toHaveBeenLastCalledWith({
     action: 'edit_queued',

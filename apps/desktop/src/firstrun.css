@@ -248,7 +248,7 @@
   width: 18px;
   height: 18px;
   overflow: hidden;
-  border-radius: 5px;
+  border-radius: 6px;
   background: #2b2b2b;
 }
 .tool-mark svg {
@@ -450,7 +450,7 @@
   padding: 0;
   overflow: hidden;
   border: 0;
-  border-radius: 3px;
+  border-radius: 4px;
   background: color-mix(in oklch, var(--muted) 40%, transparent);
   transition: width 220ms ease;
 }
@@ -651,7 +651,7 @@
   gap: 6px;
   padding: 20px 22px 22px;
   border: 1px solid color-mix(in srgb, var(--promo) 45%, var(--border));
-  border-radius: 14px;
+  border-radius: 12px;
   background:
     radial-gradient(
       120% 140% at 0% 0%,
@@ -1045,7 +1045,7 @@
   grid-row: 1 / span 2;
   width: 18px;
   height: 18px;
-  border-radius: 5px;
+  border-radius: 6px;
   background: var(--hover);
 }
 .import-skeleton span {

@@ -89,6 +89,15 @@ pub struct Store {
     /// paged boot-tail cursors (`BootTailKey`). Fresh on every daemon open so
     /// a continuation cursor from before a restart triggers a clean `rebase`.
     pub(crate) boot_tail_key: Arc<crate::sync::BootTailKey>,
+    /// Process-unique ID for this `Store` instance, used to scope deferred
+    /// `FLAGGED_THREADS` cache clears to the exact store that deferred them.
+    pub(crate) store_id: u64,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        clear_deferred_flag_clear_store(self.store_id);
+    }
 }
 
 /// The store's lock as a handle every connection to the store's database
@@ -1249,6 +1258,8 @@ impl Store {
             CREATE INDEX IF NOT EXISTS threads_deleted ON threads(id) WHERE json_extract(body,'$.deleted')=1;
             CREATE INDEX IF NOT EXISTS threads_unread ON threads(id) WHERE json_extract(body,'$.unread')=1 AND json_extract(body,'$.placement')!='retired';
             CREATE INDEX IF NOT EXISTS threads_flagged ON threads(id) WHERE json_type(body,'$.flags')='array' AND json_array_length(body,'$.flags')>0;
+            CREATE TABLE IF NOT EXISTS flagged_deletions(seq INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT NOT NULL, thread_id TEXT NOT NULL, flags TEXT NOT NULL DEFAULT '[]', at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS flagged_deletions_host_seq ON flagged_deletions(host, seq);
             CREATE TABLE IF NOT EXISTS purged_threads(thread_id TEXT PRIMARY KEY);
             CREATE INDEX IF NOT EXISTS workspaces_thread ON workspaces(thread_id);
             CREATE INDEX IF NOT EXISTS artifacts_thread ON artifacts(thread_id);
@@ -1322,6 +1333,8 @@ impl Store {
         let host = host_id(root, &conn)?;
         conn.execute("DELETE FROM local_host", [])?;
         conn.execute("INSERT INTO local_host VALUES(?1)", [&host])?;
+        let store_id = next_store_id();
+        install_privacy_epoch_triggers(&conn, &host, store_id)?;
         let mut store = Self {
             threads,
             conn,
@@ -1338,6 +1351,7 @@ impl Store {
             replicas: Arc::default(),
             shared_pin_epochs: Arc::default(),
             boot_tail_key: Arc::new(crate::sync::BootTailKey::random()),
+            store_id,
         };
         watch.lap("daily, watch, welcome schema");
         let last_activity: Option<String> =
@@ -1379,6 +1393,10 @@ impl Store {
             tx.execute_batch(&crate::replica::unconfirmed_schema())?;
             tx.execute_batch(crate::replica::GONE_UNCONFIRMED_SCHEMA)?;
             tx.execute_batch(crate::replica::FETCH_SCHEMA)?;
+            tx.execute(
+                "DELETE FROM flagged_deletions WHERE at < ?1",
+                [chrono::Utc::now().timestamp() - 86_400],
+            )?;
             tx.execute_batch(crate::replica::REFRESH_SCHEMA)?;
             tx.commit()?;
         }
@@ -1817,26 +1835,55 @@ impl Store {
         }
     }
 
-    pub(crate) fn reload_flagged_threads_cache(&self) -> Result<()> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, body FROM threads
+    fn read_flagged_threads_for_cache(
+        &self,
+    ) -> Result<Vec<(String, std::collections::BTreeSet<String>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, json_extract(body,'$.flags') FROM threads
              WHERE json_type(body,'$.flags')='array'
                AND json_array_length(body,'$.flags')>0",
         )?;
-        let flagged: Vec<(String, std::collections::BTreeSet<String>)> = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })?
-            .filter_map(|row| match row {
-                Ok((id, body)) => match serde_json::from_str::<Thread>(&body) {
-                    Ok(thread) if !thread.flags.is_empty() => Some(Ok((id, thread.flags))),
-                    Ok(_) => None,
-                    Err(error) => Some(Err(anyhow::Error::from(error))),
-                },
-                Err(error) => Some(Err(anyhow::Error::from(error))),
-            })
-            .collect::<Result<_>>()?;
+        stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let raw = match row.get::<_, rusqlite::types::Value>(1)? {
+                rusqlite::types::Value::Text(s) => Some(s),
+                _ => None,
+            };
+            Ok((id, raw))
+        })?
+        .map(|row| {
+            let (id, raw) = row?;
+            let parsed: std::collections::BTreeSet<String> = raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .map(|v| v.into_iter().collect())
+                .unwrap_or_default();
+            if parsed.is_empty() {
+                Ok((
+                    id,
+                    std::collections::BTreeSet::from(["__unreadable_flag__".to_owned()]),
+                ))
+            } else {
+                Ok((id, parsed))
+            }
+        })
+        .collect::<Result<_>>()
+    }
+
+    pub(crate) fn reload_flagged_threads_cache(&self) -> Result<()> {
+        let flagged = self.read_flagged_threads_for_cache()?;
         replace_host_flagged_threads(&self.host, flagged);
+        Ok(())
+    }
+
+    /// Union-only reload for nested savepoint rollbacks: re-adds any flagged rows visible in the
+    /// enclosing transaction without removing flags retained for an uncommitted outer deletion.
+    /// Fail-closed residue: if the rolled-back nested savepoint had newly flagged a thread, those
+    /// flags may stay cached until the next full reload (outer rollback or outer commit with a
+    /// deferred clear), over-withholding rather than leaking.
+    pub(crate) fn merge_flagged_threads_cache(&self) -> Result<()> {
+        let flagged = self.read_flagged_threads_for_cache()?;
+        merge_host_flagged_threads(&self.host, flagged);
         Ok(())
     }
 
@@ -1888,6 +1935,7 @@ impl Store {
             replicas: self.replicas.clone(),
             shared_pin_epochs: self.shared_pin_epochs.clone(),
             boot_tail_key: self.boot_tail_key.clone(),
+            store_id: 0,
         })
     }
 
@@ -2455,12 +2503,16 @@ impl Store {
             return Ok(false);
         }
         let tx = self.conn.transaction()?;
-        let was_flagged = row_has_flags(&tx, id)?;
+        let flags = row_flags_for_delete(&tx, id)?;
+        let was_flagged = !flags.is_empty();
         for table in ["items", "events", "journal", "workspaces"] {
             tx.execute(&format!("DELETE FROM {table} WHERE thread_id=?1"), [id])?;
         }
         tx.execute("DELETE FROM threads WHERE id=?1", [id])?;
         sync_flag_schema_version_for_change(&tx, was_flagged, false)?;
+        if was_flagged {
+            record_flagged_deletion_conn(&tx, &self.host, id, &flags)?;
+        }
         tx.commit()?;
         clear_flagged_thread(&self.host, id);
         if self.viewing.as_deref() == Some(id) {
@@ -3333,14 +3385,23 @@ impl Store {
             if let Some(outbox) = &mut this.settled_outbox {
                 outbox.truncate(settled);
             }
-            if this.conn.is_autocommit() {
+            let res = if this.conn.is_autocommit() {
                 Ok(())
             } else if outer {
                 this.conn.execute_batch("ROLLBACK")
             } else {
                 this.conn
                     .execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"))
+            };
+            // On outer rollback, restore the cache from committed SQLite state. On nested
+            // savepoint rollback, merge only (re-add, never remove) so flags retained for an
+            // uncommitted outer deletion stay protected in `FLAGGED_THREADS`.
+            if outer {
+                let _ = this.reload_flagged_threads_cache();
+            } else {
+                let _ = this.merge_flagged_threads_cache();
             }
+            res
         };
         let ended = match &outcome {
             Ok(Ok(_)) => {
@@ -3350,7 +3411,12 @@ impl Store {
                     format!("RELEASE {name}")
                 };
                 match self.conn.execute_batch(&commit_sql) {
-                    Ok(()) => Ok(()),
+                    Ok(()) => {
+                        if outer && self.take_deferred_flag_clear() {
+                            let _ = self.reload_flagged_threads_cache();
+                        }
+                        Ok(())
+                    }
                     Err(error) => {
                         let _ = rollback(self);
                         Err(error).with_context(|| format!("committing transaction {name}"))
@@ -4024,12 +4090,16 @@ impl Store {
             recipients.dedup();
             recipients
         };
-        let was_flagged = row_has_flags(&tx, id)?;
+        let flags = row_flags_for_delete(&tx, id)?;
+        let was_flagged = !flags.is_empty();
         for table in ["events", "journal", "workspaces"] {
             tx.execute(&format!("DELETE FROM {table} WHERE thread_id=?1"), [id])?;
         }
         tx.execute("DELETE FROM threads WHERE id=?1", [id])?;
         sync_flag_schema_version_for_change(&tx, was_flagged, false)?;
+        if was_flagged {
+            record_flagged_deletion_conn(&tx, &self.host, id, &flags)?;
+        }
         tx.commit()?;
         clear_flagged_thread(&self.host, id);
         if self.viewing.as_deref() == Some(id) {
@@ -5070,6 +5140,23 @@ pub(crate) fn replace_host_flagged_threads(
     }
 }
 
+pub(crate) fn merge_host_flagged_threads(
+    host: &str,
+    entries: Vec<(String, std::collections::BTreeSet<String>)>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut map = FLAGGED_THREADS.write();
+    for (id, flags) in entries {
+        if !flags.is_empty() {
+            map.entry((host.to_owned(), id))
+                .and_modify(|existing| existing.extend(flags.iter().cloned()))
+                .or_insert(flags);
+        }
+    }
+}
+
 static FLAG_ENABLE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 type FlagEnableEntry = (u64, String, String, std::collections::BTreeSet<String>);
 static FLAG_ENABLE_LOG: std::sync::LazyLock<
@@ -5078,6 +5165,21 @@ static FLAG_ENABLE_LOG: std::sync::LazyLock<
 
 pub(crate) fn current_flag_enable_seq() -> u64 {
     FLAG_ENABLE_SEQ.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Separate SQLite-native privacy epoch check (independent of `FLAG_ENABLE_LOG` /
+/// `threads_flagged_since` so peer sync on unflagged threads keeps `main` semantics). Returns
+/// `true` if any thread whose flags this peer does not support experienced a real flag-set change
+/// (create-with-flags, flag, unflag), a hard delete, or a PR ownership attach/detach/re-point
+/// since `since_epoch_seq`.
+pub(crate) fn privacy_epoch_moved_since(
+    host: &str,
+    since_epoch_seq: i64,
+    reader: &Store,
+    is_unsupported: impl FnMut(&std::collections::BTreeSet<String>) -> bool,
+) -> Result<bool> {
+    let changed = reader.flagged_deletions_since(host, since_epoch_seq, is_unsupported)?;
+    Ok(!changed.is_empty())
 }
 
 pub(crate) fn threads_flagged_since(
@@ -5099,17 +5201,333 @@ pub(crate) fn record_flagged_thread(
     thread_id: &str,
     flags: &std::collections::BTreeSet<String>,
 ) {
-    let mut map = FLAGGED_THREADS.write();
-    if flags.is_empty() {
-        map.remove(&(host.to_owned(), thread_id.to_owned()));
-    } else {
-        map.insert((host.to_owned(), thread_id.to_owned()), flags.clone());
+    let prev = {
+        let mut map = FLAGGED_THREADS.write();
+        if flags.is_empty() {
+            map.remove(&(host.to_owned(), thread_id.to_owned()))
+        } else {
+            map.insert((host.to_owned(), thread_id.to_owned()), flags.clone())
+        }
+    };
+    // Preserve `threads_flagged_since` semantics (flag enables only, never unflags) and skip
+    // unchanged-flag re-saves so routine edits on private threads never churn the log.
+    if !flags.is_empty() && prev.as_ref() != Some(flags) {
         let seq = FLAG_ENABLE_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         let mut log = FLAG_ENABLE_LOG.write();
         if log.len() >= 4096 {
             log.pop_front();
         }
         log.push_back((seq, host.to_owned(), thread_id.to_owned(), flags.clone()));
+    }
+}
+
+static NEXT_STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static DEFERRED_FLAG_CLEAR_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DEFERRED_FLAG_CLEAR_STORES: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashSet<u64>>,
+> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn next_store_id() -> u64 {
+    NEXT_STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn mark_deferred_flag_clear_conn(conn: &rusqlite::Connection) {
+    let store_id: Option<i64> = conn
+        .query_row("SELECT store_id FROM privacy_epoch_meta LIMIT 1", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .ok()
+        .flatten();
+    if let Some(id) = store_id
+        && id > 0
+        && DEFERRED_FLAG_CLEAR_STORES.lock().insert(id as u64)
+    {
+        DEFERRED_FLAG_CLEAR_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn clear_deferred_flag_clear_store(store_id: u64) {
+    if store_id == 0 || DEFERRED_FLAG_CLEAR_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
+    if DEFERRED_FLAG_CLEAR_STORES.lock().remove(&store_id) {
+        DEFERRED_FLAG_CLEAR_COUNT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Installs connection-scoped `TEMP TRIGGER`s that advance the SQLite-native privacy epoch
+/// (`main.flagged_deletions`) atomically in the same transaction or savepoint on:
+/// - real flag-set changes on `main.threads` (create-with-flags, flag, unflag — never unchanged saves),
+/// - PR attach, detach, or `thread_id`/`via` re-point on `main.prs` touching any flagged thread, and
+/// - `pr`/`merged` ownership entries (`thread_id`, `$.threadId`, `$.via`) on `main.journal` touching
+///   any flagged thread.
+pub(crate) fn install_privacy_epoch_triggers(
+    conn: &rusqlite::Connection,
+    host: &str,
+    store_id: u64,
+) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS privacy_epoch_meta(host TEXT NOT NULL, store_id INTEGER NOT NULL);
+         DELETE FROM privacy_epoch_meta;",
+    )?;
+    conn.execute(
+        "INSERT INTO privacy_epoch_meta(host, store_id) VALUES(?1, ?2)",
+        rusqlite::params![host, store_id as i64],
+    )?;
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER IF NOT EXISTS privacy_epoch_threads_insert AFTER INSERT ON main.threads
+         WHEN NOT json_valid(new.body)
+           OR (json_extract(new.body,'$.flags') IS NOT NULL AND json_extract(new.body,'$.flags') != '[]')
+         BEGIN
+             INSERT INTO flagged_deletions(host, thread_id, flags, at)
+             VALUES(
+                 (SELECT host FROM privacy_epoch_meta LIMIT 1),
+                 new.id,
+                 CASE WHEN json_valid(new.body) AND json_type(new.body,'$.flags')='array' AND json_array_length(new.body,'$.flags')>0
+                      THEN json_extract(new.body,'$.flags')
+                      ELSE '[\"__unreadable_flag__\"]' END,
+                 CAST(strftime('%s','now') AS INTEGER)
+             );
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS privacy_epoch_threads_update_new AFTER UPDATE OF body ON main.threads
+         WHEN (CASE WHEN json_valid(old.body) THEN coalesce(json_extract(old.body,'$.flags'),'[]') ELSE '[\"__unreadable_flag__\"]' END)
+           != (CASE WHEN json_valid(new.body) THEN coalesce(json_extract(new.body,'$.flags'),'[]') ELSE '[\"__unreadable_flag__\"]' END)
+           AND (NOT json_valid(new.body) OR (json_extract(new.body,'$.flags') IS NOT NULL AND json_extract(new.body,'$.flags') != '[]'))
+         BEGIN
+             INSERT INTO flagged_deletions(host, thread_id, flags, at)
+             VALUES(
+                 (SELECT host FROM privacy_epoch_meta LIMIT 1),
+                 new.id,
+                 CASE WHEN json_valid(new.body) AND json_type(new.body,'$.flags')='array' AND json_array_length(new.body,'$.flags')>0
+                      THEN json_extract(new.body,'$.flags')
+                      ELSE '[\"__unreadable_flag__\"]' END,
+                 CAST(strftime('%s','now') AS INTEGER)
+             );
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS privacy_epoch_threads_update_old AFTER UPDATE OF body ON main.threads
+         WHEN (CASE WHEN json_valid(old.body) THEN coalesce(json_extract(old.body,'$.flags'),'[]') ELSE '[\"__unreadable_flag__\"]' END)
+           != (CASE WHEN json_valid(new.body) THEN coalesce(json_extract(new.body,'$.flags'),'[]') ELSE '[\"__unreadable_flag__\"]' END)
+           AND (NOT json_valid(old.body) OR (json_extract(old.body,'$.flags') IS NOT NULL AND json_extract(old.body,'$.flags') != '[]'))
+         BEGIN
+             INSERT INTO flagged_deletions(host, thread_id, flags, at)
+             VALUES(
+                 (SELECT host FROM privacy_epoch_meta LIMIT 1),
+                 old.id,
+                 CASE WHEN json_valid(old.body) AND json_type(old.body,'$.flags')='array' AND json_array_length(old.body,'$.flags')>0
+                      THEN json_extract(old.body,'$.flags')
+                      ELSE '[\"__unreadable_flag__\"]' END,
+                 CAST(strftime('%s','now') AS INTEGER)
+             );
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS privacy_epoch_prs_insert AFTER INSERT ON main.prs
+         BEGIN
+             INSERT INTO flagged_deletions(host, thread_id, flags, at)
+             SELECT
+                 (SELECT host FROM privacy_epoch_meta LIMIT 1),
+                 t.id,
+                 CASE WHEN json_valid(t.body) AND json_type(t.body,'$.flags')='array' AND json_array_length(t.body,'$.flags')>0
+                      THEN json_extract(t.body,'$.flags')
+                      ELSE '[\"__unreadable_flag__\"]' END,
+                 CAST(strftime('%s','now') AS INTEGER)
+             FROM main.threads t
+             WHERE t.id IN (new.thread_id, CASE WHEN json_valid(new.body) THEN json_extract(new.body,'$.via') END)
+               AND (NOT json_valid(t.body) OR (json_extract(t.body,'$.flags') IS NOT NULL AND json_extract(t.body,'$.flags') != '[]'));
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS privacy_epoch_prs_update AFTER UPDATE ON main.prs
+         WHEN old.id IS NOT new.id
+           OR old.thread_id IS NOT new.thread_id
+           OR coalesce(CASE WHEN json_valid(old.body) THEN json_extract(old.body,'$.via') END, '')
+           != coalesce(CASE WHEN json_valid(new.body) THEN json_extract(new.body,'$.via') END, '')
+         BEGIN
+             INSERT INTO flagged_deletions(host, thread_id, flags, at)
+             SELECT
+                 (SELECT host FROM privacy_epoch_meta LIMIT 1),
+                 t.id,
+                 CASE WHEN json_valid(t.body) AND json_type(t.body,'$.flags')='array' AND json_array_length(t.body,'$.flags')>0
+                      THEN json_extract(t.body,'$.flags')
+                      ELSE '[\"__unreadable_flag__\"]' END,
+                 CAST(strftime('%s','now') AS INTEGER)
+             FROM main.threads t
+             WHERE t.id IN (
+                 old.thread_id,
+                 new.thread_id,
+                 CASE WHEN json_valid(old.body) THEN json_extract(old.body,'$.via') END,
+                 CASE WHEN json_valid(new.body) THEN json_extract(new.body,'$.via') END
+             )
+               AND (NOT json_valid(t.body) OR (json_extract(t.body,'$.flags') IS NOT NULL AND json_extract(t.body,'$.flags') != '[]'));
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS privacy_epoch_prs_delete AFTER DELETE ON main.prs
+         BEGIN
+             INSERT INTO flagged_deletions(host, thread_id, flags, at)
+             SELECT
+                 (SELECT host FROM privacy_epoch_meta LIMIT 1),
+                 t.id,
+                 CASE WHEN json_valid(t.body) AND json_type(t.body,'$.flags')='array' AND json_array_length(t.body,'$.flags')>0
+                      THEN json_extract(t.body,'$.flags')
+                      ELSE '[\"__unreadable_flag__\"]' END,
+                 CAST(strftime('%s','now') AS INTEGER)
+             FROM main.threads t
+             WHERE t.id IN (old.thread_id, CASE WHEN json_valid(old.body) THEN json_extract(old.body,'$.via') END)
+               AND (NOT json_valid(t.body) OR (json_extract(t.body,'$.flags') IS NOT NULL AND json_extract(t.body,'$.flags') != '[]'));
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS privacy_epoch_journal_pr_insert AFTER INSERT ON main.journal
+         WHEN new.kind IN ('pr','merged')
+         BEGIN
+             INSERT INTO flagged_deletions(host, thread_id, flags, at)
+             SELECT
+                 (SELECT host FROM privacy_epoch_meta LIMIT 1),
+                 t.id,
+                 CASE WHEN json_valid(t.body) AND json_type(t.body,'$.flags')='array' AND json_array_length(t.body,'$.flags')>0
+                      THEN json_extract(t.body,'$.flags')
+                      ELSE '[\"__unreadable_flag__\"]' END,
+                 CAST(strftime('%s','now') AS INTEGER)
+             FROM main.threads t
+             WHERE t.id IN (
+                 new.thread_id,
+                 CASE WHEN json_valid(new.data) THEN json_extract(new.data,'$.threadId') END,
+                 CASE WHEN json_valid(new.data) THEN json_extract(new.data,'$.via') END
+             )
+               AND (NOT json_valid(t.body) OR (json_extract(t.body,'$.flags') IS NOT NULL AND json_extract(t.body,'$.flags') != '[]'));
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS privacy_epoch_journal_pr_delete AFTER DELETE ON main.journal
+         WHEN old.kind IN ('pr','merged')
+         BEGIN
+             INSERT INTO flagged_deletions(host, thread_id, flags, at)
+             SELECT
+                 (SELECT host FROM privacy_epoch_meta LIMIT 1),
+                 t.id,
+                 CASE WHEN json_valid(t.body) AND json_type(t.body,'$.flags')='array' AND json_array_length(t.body,'$.flags')>0
+                      THEN json_extract(t.body,'$.flags')
+                      ELSE '[\"__unreadable_flag__\"]' END,
+                 CAST(strftime('%s','now') AS INTEGER)
+             FROM main.threads t
+             WHERE t.id IN (
+                 old.thread_id,
+                 CASE WHEN json_valid(old.data) THEN json_extract(old.data,'$.threadId') END,
+                 CASE WHEN json_valid(old.data) THEN json_extract(old.data,'$.via') END
+             )
+               AND (NOT json_valid(t.body) OR (json_extract(t.body,'$.flags') IS NOT NULL AND json_extract(t.body,'$.flags') != '[]'));
+         END;",
+    )?;
+    Ok(())
+}
+
+/// Inserts a SQLite-native tombstone row inside the same transaction or savepoint as a hard
+/// thread deletion so it commits or rolls back atomically with the delete (no in-memory tokens,
+/// thread-locals, or extra locks).
+pub(crate) fn record_flagged_deletion_conn(
+    conn: &rusqlite::Connection,
+    host: &str,
+    thread_id: &str,
+    flags: &std::collections::BTreeSet<String>,
+) -> Result<()> {
+    if flags.is_empty() {
+        return Ok(());
+    }
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='flagged_deletions')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(());
+    }
+    let flags_json = serde_json::to_string(flags)?;
+    let now = chrono::Utc::now().timestamp();
+    conn.execute(
+        "INSERT INTO flagged_deletions(host, thread_id, flags, at) VALUES(?1, ?2, ?3, ?4)",
+        rusqlite::params![host, thread_id, flags_json, now],
+    )?;
+    Ok(())
+}
+
+/// Reads a thread's flags inside a delete transaction using `rusqlite::types::Value` so non-text
+/// JSON never fails a delete. If `row_has_flags` is true and the JSON cannot be parsed cleanly,
+/// returns a fail-closed sentinel flag.
+pub(crate) fn row_flags_for_delete(
+    conn: &rusqlite::Connection,
+    id: &str,
+) -> Result<std::collections::BTreeSet<String>> {
+    let has_flags = row_has_flags(conn, id)?;
+    let raw: Option<String> = conn
+        .prepare_cached("SELECT json_extract(body,'$.flags') FROM threads WHERE id=?1")?
+        .query_row([id], |row| {
+            Ok(match row.get::<_, rusqlite::types::Value>(0)? {
+                rusqlite::types::Value::Text(s) => Some(s),
+                _ => None,
+            })
+        })
+        .optional()?
+        .flatten();
+    let parsed: std::collections::BTreeSet<String> = raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default();
+    if has_flags && parsed.is_empty() {
+        return Ok(std::collections::BTreeSet::from([
+            "__unreadable_flag__".to_owned()
+        ]));
+    }
+    Ok(parsed)
+}
+
+impl Store {
+    pub(crate) fn take_deferred_flag_clear(&self) -> bool {
+        if self.store_id == 0
+            || DEFERRED_FLAG_CLEAR_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0
+        {
+            return false;
+        }
+        if DEFERRED_FLAG_CLEAR_STORES.lock().remove(&self.store_id) {
+            DEFERRED_FLAG_CLEAR_COUNT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn max_flagged_deletion_seq(&self) -> Result<i64> {
+        let seq: i64 = self.conn.query_row(
+            "SELECT coalesce(MAX(seq), 0) FROM flagged_deletions",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(seq)
+    }
+
+    pub(crate) fn flagged_deletions_since(
+        &self,
+        host: &str,
+        since_seq: i64,
+        mut is_unsupported: impl FnMut(&std::collections::BTreeSet<String>) -> bool,
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT thread_id, flags FROM flagged_deletions WHERE host = ?1 AND seq > ?2",
+        )?;
+        let mut rows = stmt.query(rusqlite::params![host, since_seq])?;
+        let mut out = std::collections::HashSet::new();
+        while let Some(row) = rows.next()? {
+            let tid: String = row.get(0)?;
+            let raw = match row.get::<_, rusqlite::types::Value>(1)? {
+                rusqlite::types::Value::Text(s) => Some(s),
+                _ => None,
+            };
+            let mut flags: std::collections::BTreeSet<String> = raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .map(|v| v.into_iter().collect())
+                .unwrap_or_default();
+            if flags.is_empty() {
+                flags.insert("__unreadable_flag__".to_owned());
+            }
+            if is_unsupported(&flags) {
+                out.insert(tid);
+            }
+        }
+        Ok(out)
     }
 }
 

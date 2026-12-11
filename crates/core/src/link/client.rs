@@ -364,6 +364,80 @@ impl Answering {
 /// forwarder holds beyond this is coalesced.
 const FRAME_LANE: usize = 8;
 
+/// A restart request for one connection role (`Control` or `Data`).
+///
+/// `Any` (used by explicit user `reconnect_now`, `stop`, and
+/// `heal_iroh_if_fallback`) restarts whatever connection is in flight or
+/// connected and always wins over a session-scoped request. `Session(gen)`
+/// (used by coordinated peer-lane restarts) only restarts the exact connection
+/// generation observed by the caller, so a delayed restart can never kill a
+/// replacement session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Restart {
+    Any,
+    Session(u64),
+}
+
+/// Coalescing restart signal for one `Half`: `Restart::Any` always overrides
+/// `Restart::Session(_)`, so a stale peer-lane restart can never crowd out an
+/// explicit user reconnect or stop.
+#[derive(Default)]
+struct RestartSlot {
+    pending: Mutex<Option<Restart>>,
+    notify: tokio::sync::Notify,
+}
+
+impl RestartSlot {
+    fn request(&self, req: Restart) {
+        let mut pending = self.pending.lock();
+        match (*pending, req) {
+            (Some(Restart::Any), Restart::Session(_)) => return,
+            _ => *pending = Some(req),
+        }
+        drop(pending);
+        self.notify.notify_one();
+    }
+
+    fn clear(&self) {
+        *self.pending.lock() = None;
+    }
+
+    #[cfg(test)]
+    fn take(&self) -> Option<Restart> {
+        self.pending.lock().take()
+    }
+
+    /// Waits until a restart matching `session` arrives (`Any` always matches;
+    /// `Session(s)` matches only when `session == Some(s)` and is discarded
+    /// otherwise so a stale session tag never interrupts a newer connection or
+    /// backoff sleep).
+    async fn recv_for(&self, session: Option<u64>) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let matched = {
+                let mut pending = self.pending.lock();
+                match *pending {
+                    Some(Restart::Any) => {
+                        *pending = None;
+                        true
+                    }
+                    Some(Restart::Session(target)) => {
+                        *pending = None;
+                        session == Some(target)
+                    }
+                    None => false,
+                }
+            };
+            if matched {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// One connection role's current state.
 struct Half {
     /// The current connection's line writer; `None` while it is down.
@@ -384,7 +458,7 @@ struct Half {
     /// The current connection's excuse for silence while its lines are
     /// written; each connection starts with none.
     excused: Mutex<Arc<Mutex<Excuse>>>,
-    restart: Mutex<Option<mpsc::Sender<()>>>,
+    restart: RestartSlot,
     handshake: Mutex<Option<oneshot::Sender<std::result::Result<Hello, HandshakeError>>>>,
     /// Per-attempt stderr buffer swapped fresh at the start of each
     /// `connect_with` so a cancelled attempt's draining task can never leak
@@ -420,7 +494,7 @@ impl Half {
             session: AtomicU64::new(0),
             live: Mutex::default(),
             excused: Mutex::new(Arc::new(Mutex::new(Excuse::none()))),
-            restart: Mutex::new(None),
+            restart: RestartSlot::default(),
             handshake: Mutex::new(None),
             stderr: Mutex::new(Arc::default()),
             stderr_auth_or_host_key: Mutex::new(Arc::new(Mutex::new(None))),
@@ -719,6 +793,9 @@ enum HandshakeError {
     /// The far end grants this computer no native links: connect again at
     /// once, through `river-pilot/ssh/1`.
     RetryOverSsh,
+    /// `fallback.use_direct` flipped while this handshake was in flight:
+    /// redial immediately on the selected transport without backoff.
+    TransportChanged,
     Failed(anyhow::Error),
 }
 
@@ -731,6 +808,7 @@ impl std::fmt::Display for HandshakeError {
             Self::RetryAsSharedClient => f.write_str("reconnecting to a shared daemon as a client"),
             Self::IrohFailedBeforeReady(reason) => f.write_str(reason),
             Self::RetryOverSsh => f.write_str(NOT_LINKED_RETRY),
+            Self::TransportChanged => f.write_str("transport changed during handshake"),
             Self::Failed(error) if f.alternate() => write!(f, "{error:#}"),
             Self::Failed(error) => write!(f, "{error}"),
         }
@@ -771,6 +849,7 @@ impl HandshakeError {
             Self::RetryAsSharedClient => "reconnecting to a shared daemon as a client".to_owned(),
             Self::IrohFailedBeforeReady(reason) => reason,
             Self::RetryOverSsh => NOT_LINKED_RETRY.to_owned(),
+            Self::TransportChanged => "transport changed during handshake".to_owned(),
             Self::Failed(error) => format!("{error:#}"),
         }
     }
@@ -1638,9 +1717,20 @@ impl Link {
 
     /// Ends `role`'s current connection, if any; it reopens at once.
     pub fn restart(&self, role: Role) {
-        if let Some(restart) = self.half(role).restart.lock().clone() {
-            let _ = restart.try_send(());
-        }
+        self.half(role).restart.request(Restart::Any);
+    }
+
+    /// Ends `role`'s connection only if it is still on generation `session`.
+    pub(crate) fn restart_session(&self, role: Role, session: u64) {
+        self.half(role).restart.request(Restart::Session(session));
+    }
+
+    /// Generation of `role`'s currently published connection, if up.
+    fn active_session(&self, role: Role) -> Option<u64> {
+        let half = self.half(role);
+        let writer = half.writer.lock();
+        writer.as_ref()?;
+        Some(half.session.load(Ordering::Acquire))
     }
 
     fn ping(&self, role: Role, limit: Duration) {
@@ -1679,8 +1769,6 @@ impl Link {
         let mut delay = Duration::ZERO;
         let mut attempts = 0u64;
         let mut down_since: Option<std::time::SystemTime> = None;
-        let (restart, mut restarts) = mpsc::channel::<()>(1);
-        *half.restart.lock() = Some(restart);
         // Every way a stopped link leaves ends here once: the connection
         // closes, and a pending call fails rather than waiting forever.
         let stopped = |attempts: u64| {
@@ -1701,7 +1789,7 @@ impl Link {
                 return;
             }
             attempts += 1;
-            while restarts.try_recv().is_ok() {}
+            half.restart.clear();
             let iroh_proxy = self.transport.iroh_proxy();
             let use_iroh = iroh_proxy.is_some() && !self.fallback.lock().use_direct;
             // Enforce `StrictHostKeyChecking=yes` on every dial (both Iroh and
@@ -1722,18 +1810,22 @@ impl Link {
                     stopped(attempts);
                     return;
                 }
-                Some(()) = restarts.recv(), if self.transport.readies() => {
+                () = half.restart.recv_for(None), if self.transport.readies() => {
                     info!(host = %self.label, ?role, "a reconnect request replaced a connection still being set up");
                     delay = Duration::ZERO;
                     continue;
                 }
             };
             let (error, refused, was_connected, iroh_before_ready) = match connected {
-                Ok((mut child, connected_as_unpinned_peer)) => {
+                Ok((mut child, connected_as_unpinned_peer, session)) => {
                     let native = child.is_native();
-                    // Drained before `stopped` is read: a stop after this
-                    // still wakes `stopping` below.
-                    while restarts.try_recv().is_ok() {}
+                    // Drained before `stopped` is read: a stop after this still
+                    // wakes `stopping` below, and a synchronous `restart()`
+                    // from `control_up`'s event callback (e.g., `peers::Sink`
+                    // flagging an outdated peer) must not spin-reconnect with
+                    // zero backoff. Any `iroh <-> ssh_fallback` flip is caught
+                    // explicitly by `transport_stale` below.
+                    half.restart.clear();
                     if self.is_stopped() {
                         let _ = child.start_kill();
                         let _ = child.wait().await;
@@ -1763,24 +1855,27 @@ impl Link {
                         Role::Control => Role::Data,
                         Role::Data => Role::Control,
                     };
-                    if use_iroh && self.fallback.lock().use_direct {
-                        // The other half entered direct-SSH fallback while this
-                        // Iroh connect was finishing: tear down published
-                        // writer/bulk state cleanly before reconnecting on fallback.
+                    let transport_stale = iroh_proxy.is_some_and(|proxy| {
+                        let fb_direct = self.fallback.lock().use_direct;
+                        (use_iroh && fb_direct) || (!use_iroh && !fb_direct && proxy.fallback_ssh)
+                    });
+                    if transport_stale {
+                        // The desired transport flipped (`iroh <-> ssh_fallback`)
+                        // while this connect was finishing: tear down published
+                        // writer/bulk state cleanly before redialing.
+                        let reason = if use_iroh {
+                            "switching to direct-SSH fallback"
+                        } else {
+                            "switching back to Iroh"
+                        };
                         let _ = child.start_kill();
                         let _ = child.wait().await;
                         half.abort_stderr();
-                        let _ = self.disconnected(
-                            role,
-                            "switching to direct-SSH fallback".to_owned(),
-                            attempts,
-                            false,
-                        );
+                        let _ = self.disconnected(role, reason.to_owned(), attempts, false);
                         delay = Duration::ZERO;
                         continue;
                     }
-                    half.connected_on_fallback
-                        .store(!use_iroh && iroh_proxy.is_some(), Ordering::Release);
+                    let other_session = self.active_session(other);
                     let restart_other = {
                         let mut fb = self.fallback.lock();
                         fb.fast_used = false;
@@ -1792,27 +1887,28 @@ impl Link {
                             if !other_on_fallback {
                                 fb.iroh_error = None;
                             }
-                            self.up(other) && other_on_fallback
+                            other_session.filter(|_| other_on_fallback)
                         } else {
-                            false
+                            None
                         }
                     };
                     // A native connection while the other is a
                     // `river-pilot/ssh/1` one (the far end was updated
                     // since): move it onto the native link too.
-                    let restart_other = restart_other
-                        || (native
-                            && self.up(other)
-                            && !self.half(other).native.load(Ordering::Acquire)
-                            && !self
-                                .half(other)
-                                .connected_on_fallback
-                                .load(Ordering::Acquire));
-                    if restart_other {
-                        // This half healed back onto Iroh while `other` is
-                        // still connected on direct-SSH fallback: restart
-                        // `other` so both lanes heal onto Iroh together.
-                        self.restart(other);
+                    let restart_other = restart_other.or_else(|| {
+                        if !native {
+                            return None;
+                        }
+                        let other_session = other_session?;
+                        let other_half = self.half(other);
+                        (!other_half.native.load(Ordering::Acquire)
+                            && !other_half.connected_on_fallback.load(Ordering::Acquire))
+                        .then_some(other_session)
+                    });
+                    if let Some(other_session) = restart_other {
+                        // Coordinate `other` off its stale fallback / non-native
+                        // session without risking killing a newer replacement.
+                        self.restart_session(other, other_session);
                     }
                     let down_ms = down_since
                         .take()
@@ -1827,7 +1923,7 @@ impl Link {
                     let error = loop {
                         tokio::select! {
                             ended = child.wait() => break ended,
-                            _ = restarts.recv() => {
+                            () = half.restart.recv_for(Some(session)) => {
                                 let _ = child.start_kill();
                                 let _ = child.wait().await;
                                 break "reconnecting on request".to_owned();
@@ -1854,15 +1950,18 @@ impl Link {
                     };
                     let _ = child.wait().await;
                     half.drain_stderr().await;
-                    half.connected_on_fallback.store(false, Ordering::Release);
-                    half.native.store(false, Ordering::Release);
                     (error, false, true, false)
                 }
                 // A shared daemon takes this end as its client only: it is
                 // asked again at once, as one, and the attempt not counted.
                 // So is one the far end grants no native links, through
-                // `river-pilot/ssh/1` (`HandshakeError::RetryOverSsh`).
-                Err(HandshakeError::RetryAsSharedClient | HandshakeError::RetryOverSsh) => {
+                // `river-pilot/ssh/1` (`HandshakeError::RetryOverSsh`), or one
+                // whose desired transport flipped mid-handshake.
+                Err(
+                    HandshakeError::RetryAsSharedClient
+                    | HandshakeError::RetryOverSsh
+                    | HandshakeError::TransportChanged,
+                ) => {
                     attempts = attempts.saturating_sub(1);
                     delay = Duration::ZERO;
                     continue;
@@ -1884,7 +1983,7 @@ impl Link {
                     delay = MIGRATING_POLL;
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
-                        _ = restarts.recv() => delay = Duration::ZERO,
+                        () = half.restart.recv_for(None) => delay = Duration::ZERO,
                         () = &mut stopping => {
                             stopped(attempts);
                             return;
@@ -1909,7 +2008,7 @@ impl Link {
                     delay = MISSING_POLL;
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
-                        _ = restarts.recv() => delay = Duration::ZERO,
+                        () = half.restart.recv_for(None) => delay = Duration::ZERO,
                         () = &mut stopping => {
                             stopped(attempts);
                             return;
@@ -1991,13 +2090,13 @@ impl Link {
                         Role::Control => Role::Data,
                         Role::Data => Role::Control,
                     };
-                    if self.up(other)
+                    if let Some(other_session) = self.active_session(other)
                         && !self
                             .half(other)
                             .connected_on_fallback
                             .load(Ordering::Acquire)
                     {
-                        self.restart(other);
+                        self.restart_session(other, other_session);
                     }
                 }
                 // Use the fast 500 ms switchover ONLY on the first entry into
@@ -2042,7 +2141,7 @@ impl Link {
             if !delay.is_zero() {
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
-                    _ = restarts.recv() => delay = Duration::ZERO,
+                    () = half.restart.recv_for(None) => delay = Duration::ZERO,
                     () = &mut stopping => {
                         stopped(attempts);
                         return;
@@ -2117,7 +2216,7 @@ impl Link {
         let use_iroh = has_iroh && !self.fallback.lock().use_direct;
         self.connect_with(role, use_iroh, has_iroh)
             .await
-            .map(|(child, _)| child)
+            .map(|(child, _, _)| child)
     }
 
     async fn connect_with(
@@ -2125,7 +2224,7 @@ impl Link {
         role: Role,
         use_iroh: bool,
         strict_host_key: bool,
-    ) -> std::result::Result<(Running, bool), HandshakeError> {
+    ) -> std::result::Result<(Running, bool, u64), HandshakeError> {
         if self.is_stopped() {
             return Err(HandshakeError::Failed(anyhow!("link stopped")));
         }
@@ -2144,7 +2243,6 @@ impl Link {
         *half.stderr_auth_or_host_key.lock() = auth_line.clone();
         let (opened, mut open) = oneshot::channel();
         *half.handshake.lock() = Some(opened);
-        half.native.store(false, Ordering::Release);
         let Opened {
             running: mut child,
             stdin,
@@ -2153,7 +2251,6 @@ impl Link {
         } = self.open(role, legacy, use_iroh, strict_host_key).await?;
         // A native stream has no `ssh::READY`: its far end runs once it opens.
         let readies = !child.is_native() && self.transport.readies();
-        half.native.store(child.is_native(), Ordering::Release);
         // Rung by the remote's `ssh::READY`, which no decoder sees, or
         // dropped when the connection ends without one.
         let (ready, mut running) = oneshot::channel::<()>();
@@ -2655,39 +2752,58 @@ impl Link {
                 self.label
             )));
         }
-        // If the other half entered direct-SSH fallback while this Iroh
-        // handshake was in flight, avoid publishing a split Iroh writer/state.
-        if use_iroh && self.fallback.lock().use_direct {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err(HandshakeError::Failed(anyhow!(
-                "switching to direct-SSH fallback"
-            )));
+        // If the desired transport flipped (`iroh <-> ssh_fallback`) while this
+        // handshake was in flight, avoid publishing a stale writer/state.
+        if let Some(proxy) = self.transport.iroh_proxy() {
+            let fb_direct = self.fallback.lock().use_direct;
+            if (use_iroh && fb_direct) || (!use_iroh && !fb_direct && proxy.fallback_ssh) {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(HandshakeError::TransportChanged);
+            }
         }
         if let Err(err) = self.validate_peer_hello(&hello) {
             let _ = child.start_kill();
             let _ = child.wait().await;
             return Err(HandshakeError::Failed(err));
         }
+        let on_fallback = !use_iroh && self.transport.iroh_proxy().is_some();
+        let is_native = child.is_native();
+        // Publish transport metadata before publishing `writer` so the peer
+        // lane calling `active_session()` can never observe a newly connected
+        // native or fallback session with stale `false` flags. `role` is down
+        // here (`Reconnecting` / `data == Down`), so `state_json` cannot report
+        // `connected` + `iroh` until `control_up` / `data_up` runs.
         if legacy || role == Role::Control {
+            self.control
+                .connected_on_fallback
+                .store(on_fallback, Ordering::Release);
+            self.control.native.store(is_native, Ordering::Release);
             if legacy {
+                self.data
+                    .connected_on_fallback
+                    .store(on_fallback, Ordering::Release);
+                self.data.native.store(is_native, Ordering::Release);
                 let _bulk = self.bulk.lock();
                 *self.data.capabilities.lock() = hello.capabilities.clone();
                 *self.data.writer.lock() = Some(writer.clone());
             }
             self.control_opened(writer, &hello);
-            self.control_up(&hello);
+            self.control_up(&hello, on_fallback, is_native);
             if legacy {
-                self.data_up();
+                self.data_up(on_fallback, is_native);
             }
         } else {
+            half.connected_on_fallback
+                .store(on_fallback, Ordering::Release);
+            half.native.store(is_native, Ordering::Release);
             {
                 let _bulk = self.bulk.lock();
                 *half.capabilities.lock() =
                     self.effective_capabilities(&hello.capabilities, hello.shared);
                 *half.writer.lock() = Some(writer.clone());
             }
-            self.data_up();
+            self.data_up(on_fallback, is_native);
             // Nothing of this end goes up to a shared daemon.
             if let Some(frames) = frames
                 && !hello.shared
@@ -2696,7 +2812,7 @@ impl Link {
                 self.send_frames_up(frames, writer, session);
             }
         }
-        Ok((child, sent_as_peer && !hello.shared))
+        Ok((child, sent_as_peer && !hello.shared, session))
     }
 
     /// Opens one connection of `role`: over Iroh, first natively as a
@@ -2987,7 +3103,7 @@ impl Link {
         }
     }
 
-    fn control_up(&self, hello: &Hello) {
+    fn control_up(&self, hello: &Hello, on_fallback: bool, native: bool) {
         let mut daemon = json!({
             "host": hello.host,
             "name": hello.name,
@@ -3004,6 +3120,16 @@ impl Link {
         }
         let (snapshot, was_upgrade_wait) = {
             let mut state = self.state.lock();
+            self.control
+                .connected_on_fallback
+                .store(on_fallback, Ordering::Release);
+            self.control.native.store(native, Ordering::Release);
+            if self.legacy.load(Ordering::Relaxed) {
+                self.data
+                    .connected_on_fallback
+                    .store(on_fallback, Ordering::Release);
+                self.data.native.store(native, Ordering::Release);
+            }
             let (gap_since, was_upgrade_wait) = match &*state {
                 State::Reconnecting {
                     since, migration, ..
@@ -3037,18 +3163,23 @@ impl Link {
         }
     }
 
-    fn data_up(&self) {
+    fn data_up(&self, on_fallback: bool, native: bool) {
         let tailing = self.tailing();
         let catching_up = (!tailing).then(|| json!({"phase": "catching_up"}));
         self.syncing.lock().clone_from(&catching_up);
-        {
+        let snapshot = {
             let mut state = self.state.lock();
+            self.data
+                .connected_on_fallback
+                .store(on_fallback, Ordering::Release);
+            self.data.native.store(native, Ordering::Release);
             if let State::Connected { data, syncing, .. } = &mut *state {
                 *data = Updown::Up;
                 *syncing = catching_up;
             }
-        }
-        let _ = self.events.emit("river-pilot-attach", self.state());
+            self.state_json(&state)
+        };
+        let _ = self.events.emit("river-pilot-attach", snapshot);
         if tailing && let Some(cursor) = self.tail.lock().clone() {
             self.data.send_normal(encode(&Line::Msg(DataMsg::Tail {
                 after: cursor.after,
@@ -3244,22 +3375,37 @@ impl Link {
                         )))));
                     }
                 }
-                let since = match &*self.state.lock() {
-                    State::Reconnecting { since, .. }
-                    | State::Connected {
-                        quiet_since: Some(since),
-                        ..
-                    } => since.clone(),
-                    _ => chrono::Utc::now().to_rfc3339(),
+                let snapshot = {
+                    let mut state = self.state.lock();
+                    let since = match &*state {
+                        State::Reconnecting { since, .. }
+                        | State::Connected {
+                            quiet_since: Some(since),
+                            ..
+                        } => since.clone(),
+                        _ => chrono::Utc::now().to_rfc3339(),
+                    };
+                    self.control
+                        .connected_on_fallback
+                        .store(false, Ordering::Release);
+                    self.control.native.store(false, Ordering::Release);
+                    if self.legacy.load(Ordering::Relaxed) {
+                        self.data
+                            .connected_on_fallback
+                            .store(false, Ordering::Release);
+                        self.data.native.store(false, Ordering::Release);
+                    }
+                    *state = State::Reconnecting {
+                        host: self.label.clone(),
+                        since,
+                        attempts,
+                        error: error.clone(),
+                        refused,
+                        migration: None,
+                    };
+                    self.state_json(&state)
                 };
-                self.set_state(State::Reconnecting {
-                    host: self.label.clone(),
-                    since,
-                    attempts,
-                    error: error.clone(),
-                    refused,
-                    migration: None,
-                });
+                let _ = self.events.emit("river-pilot-attach", snapshot);
             }
             Role::Data => {
                 // The daemon tells a new data connection whether its agents
@@ -3280,11 +3426,20 @@ impl Link {
                         self.label
                     )))));
                 }
-                let mut state = self.state.lock();
-                if let State::Connected { data, .. } = &mut *state {
-                    *data = Updown::Down;
-                    let snapshot = self.state_json(&state);
-                    drop(state);
+                let snapshot = {
+                    let mut state = self.state.lock();
+                    self.data
+                        .connected_on_fallback
+                        .store(false, Ordering::Release);
+                    self.data.native.store(false, Ordering::Release);
+                    if let State::Connected { data, .. } = &mut *state {
+                        *data = Updown::Down;
+                        Some(self.state_json(&state))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(snapshot) = snapshot {
                     let _ = self.events.emit("river-pilot-attach", snapshot);
                 }
             }
@@ -3343,8 +3498,12 @@ impl Link {
     }
 
     fn set_state(&self, state: State) {
-        *self.state.lock() = state;
-        let _ = self.events.emit("river-pilot-attach", self.state());
+        let snapshot = {
+            let mut guard = self.state.lock();
+            *guard = state;
+            self.state_json(&guard)
+        };
+        let _ = self.events.emit("river-pilot-attach", snapshot);
     }
 
     fn handshake(&self, role: Role, hello: std::result::Result<Hello, HandshakeError>) {
@@ -8023,7 +8182,7 @@ sleep 30
         assert_eq!(link.capability(crate::link::REFRESH_MODELS), None);
 
         // Once `control_up` publishes `State::Connected`, capability is known.
-        link.control_up(&current);
+        link.control_up(&current, false, false);
         assert_eq!(link.capability(crate::link::REFRESH_MODELS), Some(true));
 
         // On disconnect, capability returns to unknown (`None`), never `Some(false)`.
@@ -8040,7 +8199,7 @@ sleep 30
         let (control2, _sent2) = writer();
         let older = hello(&[crate::session::HOSTS_CAPABILITY]);
         link.control_opened(control2, &older);
-        link.control_up(&older);
+        link.control_up(&older, false, false);
         assert_eq!(link.capability(crate::link::REFRESH_MODELS), Some(false));
     }
 
@@ -8167,16 +8326,8 @@ sleep 30
                 broadcast: None,
             },
         );
-        let mut restarts = [Role::Control, Role::Data].map(|role| {
-            let (restart, restarts) = mpsc::channel(1);
-            *link.half(role).restart.lock() = Some(restart);
-            restarts
-        });
-        let mut restarted = || {
-            restarts
-                .each_mut()
-                .map(|restarts| restarts.try_recv().is_ok())
-        };
+        let restarted =
+            || [Role::Control, Role::Data].map(|role| link.half(role).restart.take().is_some());
 
         let mut ticked = slept();
         let dead = link.tick(Role::Data, &mut ticked, DATA_SILENCE);
@@ -8201,8 +8352,6 @@ sleep 30
     #[tokio::test]
     async fn control_timeout_restarts_data_only_when_sustainedly_quiet_and_unexcused() {
         let link = link();
-        let (restart_tx, mut data_restarts) = mpsc::channel(1);
-        *link.data.restart.lock() = Some(restart_tx);
         let mut ticked = (std::time::SystemTime::now(), std::time::Instant::now());
 
         // 1. Fresh ping (< QUIET_AFTER): healthy data connection must not be restarted.
@@ -8213,7 +8362,7 @@ sleep 30
                 .is_some()
         );
         assert!(
-            data_restarts.try_recv().is_err(),
+            link.data.restart.take().is_none(),
             "healthy data connection that just sent a ping must not be restarted"
         );
 
@@ -8229,7 +8378,7 @@ sleep 30
                 .is_some()
         );
         assert!(
-            data_restarts.try_recv().is_err(),
+            link.data.restart.take().is_none(),
             "actively receiving data connection must not be restarted"
         );
 
@@ -8242,7 +8391,7 @@ sleep 30
                 .is_some()
         );
         assert!(
-            data_restarts.try_recv().is_err(),
+            link.data.restart.take().is_none(),
             "data connection within its upload grace period must not be restarted"
         );
 
@@ -8253,8 +8402,9 @@ sleep 30
             link.tick(Role::Control, &mut ticked, CONTROL_SILENCE)
                 .is_some()
         );
-        assert!(
-            data_restarts.try_recv().is_ok(),
+        assert_eq!(
+            link.data.restart.take(),
+            Some(Restart::Any),
             "genuinely silent unexcused data connection must be restarted on control timeout"
         );
     }
@@ -8510,6 +8660,356 @@ while IFS= read -r _; do :; done
                 .lines()
                 .any(|l| l.starts_with("data|") && l.contains(r#""host":"""#)),
             "data lane must reconnect with empty Hello.host: {data_hellos}"
+        );
+
+        link.stop();
+        tokio::time::timeout(Duration::from_secs(5), link.ended())
+            .await
+            .expect("link never ended");
+    }
+
+    fn iroh_ssh_link(script: &std::path::Path) -> Arc<Link> {
+        Link::new(
+            "peer-iroh".into(),
+            Transport::Ssh {
+                program: script.as_os_str().to_owned(),
+                destination: "peer-iroh".into(),
+                link: "river-pilot-daemon link".into(),
+                attach: "river-pilot-daemon attach".into(),
+                iroh_proxy: Some(crate::link::conn::IrohProxy {
+                    endpoint: "fake-endpoint".into(),
+                    command: "fake-iroh-proxy".into(),
+                    fallback_ssh: true,
+                }),
+                native: false,
+            },
+            Side {
+                host: "my-host".into(),
+                name: "my-host".into(),
+                capabilities: vec![crate::session::HOSTS_CAPABILITY.to_owned()],
+                events: Arc::new(Silent),
+                platform: Arc::new(NoopPlatform),
+                handler: None,
+                broadcast: None,
+            },
+        )
+    }
+
+    fn write_iroh_fake_ssh(dir: &std::path::Path) -> std::path::PathBuf {
+        let script = dir.join("fake-ssh.sh");
+        let iroh_ok = dir.join("iroh-ok");
+        let body = format!(
+            r#"#!/bin/sh
+is_iroh=0
+for arg in "$@"; do
+  case "$arg" in
+    ProxyCommand=*) is_iroh=1 ;;
+  esac
+done
+if [ "$is_iroh" -eq 1 ] && [ ! -f '{iroh_ok}' ]; then
+  printf 'fake iroh unavailable\n' >&2
+  exit 255
+fi
+printf '{ready}\n'
+IFS= read -r line || exit 0
+role=$(printf '%s' "$line" | sed -n 's/.*"role":"\([^"]*\)".*/\1/p')
+client=$(printf '%s' "$line" | sed -n 's/.*"client":"\([^"]*\)".*/\1/p')
+printf '{{"hello":{{"role":"%s","client":"%s","protocol":1,"host":"peer-id","name":"peer-iroh","version":"","instance":"i-peer","capabilities":["hosts","data_calls","host_run"],"link_level":2,"shared":false}}}}\n' "$role" "$client"
+while IFS= read -r _; do :; done
+"#,
+            iroh_ok = iroh_ok.display(),
+            ready = crate::ssh::READY,
+        );
+        fs_err::write(&script, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs_err::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        script
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dying_ssh_fallback_control_never_reports_connected_on_iroh_during_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_iroh_fake_ssh(dir.path());
+        let link = iroh_ssh_link(&script);
+        link.supervise_on(&tokio::runtime::Handle::current());
+
+        // Wait until both Control and Data are connected on ssh_fallback.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let st = link.state();
+            if st["state"] == "connected"
+                && st["data"] == "up"
+                && st["transport"] == "ssh_fallback"
+                && link.control.connected_on_fallback.load(Ordering::Acquire)
+                && link.data.connected_on_fallback.load(Ordering::Acquire)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(link.state()["transport"], "ssh_fallback");
+
+        // Allow Iroh on the next dial, then hold `link.calls.lock()` on an OS
+        // thread to freeze Control inside `disconnected(Role::Control)` right
+        // after taking `control.writer` and before transitioning `state` to
+        // Reconnecting (without blocking any Tokio worker thread).
+        fs_err::write(dir.path().join("iroh-ok"), b"1").unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let link_for_lock = link.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = link_for_lock.calls.lock();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        link.reconnect_now();
+
+        // Wait until Control has dropped its writer (`!up(Control)`) while Data
+        // has already reconnected onto Iroh (`up(Data)` & `!data.connected_on_fallback`).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if !link.up(Role::Control)
+                && link.up(Role::Data)
+                && !link.data.connected_on_fallback.load(Ordering::Acquire)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let ctl_down = !link.up(Role::Control);
+        let data_up = link.up(Role::Data);
+        let mid = link.state();
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+
+        assert!(ctl_down, "control should be frozen mid-disconnect");
+        assert!(data_up, "data should already be up on Iroh");
+
+        // CRITICAL INVARIANT: while Control's writer is None, `state()` must
+        // NEVER report `state == "connected"` AND `transport == "iroh"`.
+        assert!(
+            !(mid["state"] == "connected" && mid["transport"] == "iroh"),
+            "falsely reported connected+iroh while Control writer is None: {mid}"
+        );
+
+        // Once released, Control finishes transitioning and heals cleanly onto Iroh.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let st = link.state();
+            if st["state"] == "connected"
+                && st["data"] == "up"
+                && st["transport"] == "iroh"
+                && link.up(Role::Control)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let healed = link.state();
+        assert_eq!(healed["state"], "connected");
+        assert_eq!(healed["data"], "up");
+        assert_eq!(healed["transport"], "iroh");
+        assert!(link.up(Role::Control));
+
+        link.stop();
+        tokio::time::timeout(Duration::from_secs(5), link.ended())
+            .await
+            .expect("link never ended");
+    }
+
+    #[tokio::test]
+    async fn fallback_connect_finishing_after_reconnect_now_switches_to_iroh() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_iroh_fake_ssh(dir.path());
+        let link = iroh_ssh_link(&script);
+
+        // Simulate `reconnect_now()` having cleared `fb.use_direct = false` while
+        // an in-flight fallback connect (`use_iroh = false`) is completing its
+        // Hello handshake: `connect_with` must abort instead of publishing a
+        // stale fallback connection with `transport == "iroh"`.
+        link.fallback.lock().use_direct = false;
+        let res = link.connect_with(Role::Control, false, true).await;
+        assert!(
+            matches!(res, Err(HandshakeError::TransportChanged)),
+            "fallback connect finishing after fb.use_direct cleared must abort with TransportChanged, got: {res:?}"
+        );
+        assert!(
+            !link.up(Role::Control),
+            "aborted stale fallback connect must not publish Control writer"
+        );
+        assert_ne!(
+            link.state()["state"],
+            "connected",
+            "aborted stale fallback connect must not publish Connected state"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_session_restart_never_kills_replacement_iroh_connection() {
+        // 1. Coalescing contract on RestartSlot: `Any` always overrides `Session(_)`
+        //    and `Session(_)` never downgrades an already-pending `Any`.
+        let slot = RestartSlot::default();
+        slot.request(Restart::Session(1));
+        slot.request(Restart::Any);
+        assert_eq!(slot.take(), Some(Restart::Any));
+        slot.request(Restart::Any);
+        slot.request(Restart::Session(2));
+        assert_eq!(slot.take(), Some(Restart::Any));
+
+        // 2. Live supervisor contract: a delayed `restart_session(Control, s1)`
+        //    must NOT kill replacement Iroh session `s2`, while
+        //    `restart_session(Control, s2)` MUST restart `s2` -> `s3`.
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::write(dir.path().join("iroh-ok"), b"1").unwrap();
+        let script = write_iroh_fake_ssh(dir.path());
+        let link = iroh_ssh_link(&script);
+        link.supervise_on(&tokio::runtime::Handle::current());
+
+        let wait_up = |min_session: u64| {
+            let link = link.clone();
+            async move {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while tokio::time::Instant::now() < deadline {
+                    if let Some(s) = link.active_session(Role::Control)
+                        && s >= min_session
+                        && link.state()["state"] == "connected"
+                        && link.state()["transport"] == "iroh"
+                    {
+                        return s;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                panic!(
+                    "control never reached session >= {min_session}; state={}",
+                    link.state()
+                );
+            }
+        };
+
+        let s1 = wait_up(1).await;
+        link.restart(Role::Control);
+        let s2 = wait_up(s1 + 1).await;
+        assert!(s2 > s1);
+
+        // Fire a stale session-tagged restart for `s1` while `s2` is active.
+        link.restart_session(Role::Control, s1);
+        // Wait until `supervise` has consumed and discarded the stale slot.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while link.control.restart.pending.lock().is_some()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            link.control.restart.pending.lock().is_none(),
+            "stale session restart should be consumed and discarded"
+        );
+        assert_eq!(
+            link.active_session(Role::Control),
+            Some(s2),
+            "stale restart_session(s1) must never kill replacement session s2"
+        );
+
+        // Now fire a matching session-tagged restart for `s2`: it MUST restart `s2 -> s3`.
+        link.restart_session(Role::Control, s2);
+        let s3 = wait_up(s2 + 1).await;
+        assert!(s3 > s2);
+
+        link.stop();
+        tokio::time::timeout(Duration::from_secs(5), link.ended())
+            .await
+            .expect("link never ended");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn synchronous_restart_inside_control_up_does_not_spin_reconnect_ssh_link() {
+        // Mirrors `peers::Sink::link_changed` (`peers.rs:2633`) calling
+        // `client.restart(Role::Control)` synchronously inside `control_up`'s
+        // `river-pilot-attach` callback when an outdated peer connects over SSH.
+        struct RestartOnConnect {
+            link: Mutex<Option<std::sync::Weak<Link>>>,
+            last_ctl_session: AtomicU64,
+            connects: AtomicU64,
+        }
+        impl Events for RestartOnConnect {
+            fn emit(&self, name: &str, payload: Value) -> Result<()> {
+                if name == "river-pilot-attach"
+                    && payload["state"] == "connected"
+                    && let Some(link) = self.link.lock().as_ref().and_then(std::sync::Weak::upgrade)
+                {
+                    let s = link.control.session.load(Ordering::Acquire);
+                    if self.last_ctl_session.swap(s, Ordering::AcqRel) != s {
+                        self.connects.fetch_add(1, Ordering::SeqCst);
+                        link.restart(Role::Control);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        fs_err::write(dir.path().join("iroh-ok"), b"1").unwrap();
+        let script = write_iroh_fake_ssh(dir.path());
+        let events = Arc::new(RestartOnConnect {
+            link: Mutex::new(None),
+            last_ctl_session: AtomicU64::new(0),
+            connects: AtomicU64::new(0),
+        });
+        let link = Link::new(
+            "peer-outdated".into(),
+            Transport::Ssh {
+                program: script.as_os_str().to_owned(),
+                destination: "peer-outdated".into(),
+                link: "river-pilot-daemon link".into(),
+                attach: "river-pilot-daemon attach".into(),
+                iroh_proxy: Some(crate::link::conn::IrohProxy {
+                    endpoint: "fake-endpoint".into(),
+                    command: "fake-iroh-proxy".into(),
+                    fallback_ssh: true,
+                }),
+                native: false,
+            },
+            Side {
+                host: "my-host".into(),
+                name: "my-host".into(),
+                capabilities: vec![crate::session::HOSTS_CAPABILITY.to_owned()],
+                events: events.clone(),
+                platform: Arc::new(NoopPlatform),
+                handler: None,
+                broadcast: None,
+            },
+        );
+        *events.link.lock() = Some(Arc::downgrade(&link));
+        link.supervise_on(&tokio::runtime::Handle::current());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if link.active_session(Role::Control).is_some()
+                && link.active_session(Role::Data).is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let s_ctl = link
+            .active_session(Role::Control)
+            .expect("control should connect");
+        // Give the supervisor loop a brief window to ensure the drained
+        // synchronous restart does NOT spin-reconnect Control.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            link.active_session(Role::Control),
+            Some(s_ctl),
+            "synchronous restart from control_up callback must not spin-reconnect an SSH link"
+        );
+        assert_eq!(
+            events.connects.load(Ordering::SeqCst),
+            1,
+            "synchronous restart from control_up must be drained cleanly without spinning"
         );
 
         link.stop();

@@ -2,6 +2,7 @@
  * links they insert. The backend attaches each mentioned thread's context to
  * the prompt it hands the agent (`src-tauri/src/mentions.rs`). */
 
+import { isPicture, mediaTypeOf } from './attachmentPreviews';
 import { attachmentLinks } from './attachmentReferences';
 import type { PlanSummary, Thread } from './types';
 
@@ -139,7 +140,11 @@ export interface ShownMention {
   attachment?: true;
   /** Set for a `[Title](brief:<id>)` reference. */
   brief?: true;
+  /** Set for an attachment reference to a picture: its chip shows a thumbnail. */
+  picture?: true;
   label: string;
+  /** What the composer shows for it: the label, with an attachment's padding (`chipText`). */
+  text: string;
   start: number;
   end: number;
   shownStart: number;
@@ -152,6 +157,30 @@ export interface ShownMention {
 export interface ComposerText {
   shown: string;
   mentions: ShownMention[];
+}
+
+/** An attachment chip's padding at each end: a narrow space that does not break. */
+const CHIP_PAD = '\u202F';
+/** Room for a picture's thumbnail ahead of its name: two figure spaces, which do not break. */
+const THUMBNAIL_ROOM = '\u2007\u2007';
+
+/** Whether an attachment reference is to a picture: by its label's extension, which names
+ * the file the user gave, else by the saved file's, or as a pasted picture's `Image N`. */
+function pictureLink(target: string, label: string): boolean {
+  const named = mediaTypeOf(label);
+  if (named !== 'application/octet-stream') return isPicture(named);
+  return /^Image \d+$/.test(label) || isPicture(mediaTypeOf(target));
+}
+
+/**
+ * What the composer shows for an attachment chip. The box draws its own
+ * text, and the chip is painted behind it, so its padding and a picture's
+ * thumbnail need room in the shown text: spaces that never break, which the
+ * written text never holds. Drawn padding would reach past the text, and the
+ * caret beside the chip would show inside it.
+ */
+export function chipText(label: string, picture: boolean): string {
+  return `${CHIP_PAD}${picture ? THUMBNAIL_ROOM : ''}${label}${CHIP_PAD}`;
 }
 
 const MENTION_LINK = /\[(@[^\]\n]*)\]\(thread:([\w-]+)\)/g;
@@ -188,20 +217,36 @@ export function composerText(text: string): ComposerText {
   for (const { id, attachment, brief, label, start, end } of links) {
     if (start < last) continue;
     shown += text.slice(last, start);
+    const picture = attachment && pictureLink(id, label);
+    const chip = attachment ? chipText(label, picture) : label;
     mentions.push({
       id,
       ...(attachment && { attachment }),
       ...(brief && { brief }),
+      ...(picture && { picture }),
       label,
+      text: chip,
       start,
       end,
       shownStart: shown.length,
-      shownEnd: shown.length + label.length,
+      shownEnd: shown.length + chip.length,
     });
-    shown += label;
+    shown += chip;
     last = end;
   }
   return { shown: shown + text.slice(last), mentions };
+}
+
+/** A written message as plain text: each link as its label, with no chip's room. */
+export function plainText(text: string): string {
+  const view = composerText(text);
+  let plain = '';
+  let last = 0;
+  for (const mention of view.mentions) {
+    plain += view.shown.slice(last, mention.shownStart) + mention.label;
+    last = mention.shownEnd;
+  }
+  return plain + view.shown.slice(last);
 }
 
 /** The written offset of a shown offset. An offset inside a chip resolves to

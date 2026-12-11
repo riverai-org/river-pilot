@@ -1,5 +1,7 @@
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
+    marker::PhantomData,
     ops::{Deref, DerefMut},
     panic::Location,
     sync::{
@@ -34,6 +36,42 @@ pub struct Readers {
     freed: Condvar,
 }
 
+thread_local! {
+    /// Each `Readers` pool this thread currently holds a connection from,
+    /// paired with the call site that took it. Locking the same pool again on
+    /// one thread deadlocks once `count` threads do it concurrently.
+    static HELD_READERS: RefCell<Vec<(usize, &'static Location<'static>)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Locking a `Readers` pool at `inner` while this thread already holds one of
+/// its connections from `outer`: a panic when `panic`, else a warning once per
+/// pair of call sites. Returns whether it warned.
+pub(crate) fn nested_reader_lock(
+    outer: &'static Location<'static>,
+    inner: &'static Location<'static>,
+    panic: bool,
+) -> bool {
+    if panic {
+        panic!(
+            "reader pool locked again at {inner} while this thread already holds a reader from {outer}; concurrent nested reader locks deadlock the pool"
+        );
+    }
+    type Sites = (&'static Location<'static>, &'static Location<'static>);
+    static WARNED: Mutex<Vec<Sites>> = Mutex::new(Vec::new());
+    let mut warned = WARNED.lock();
+    if warned.contains(&(outer, inner)) {
+        return false;
+    }
+    warned.push((outer, inner));
+    warn!(
+        %outer,
+        %inner,
+        "reader pool locked while this thread already holds a reader connection; concurrent nested reader locks deadlock the pool"
+    );
+    true
+}
+
 impl Readers {
     pub fn open(store: &Store, count: usize) -> Result<Self> {
         Ok(Self {
@@ -48,6 +86,21 @@ impl Readers {
     #[track_caller]
     pub fn lock(&self) -> StoreGuard<'_> {
         let site = Location::caller();
+        let key = std::ptr::from_ref(self) as usize;
+        let held = HELD_READERS
+            .try_with(|entries| {
+                entries
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|(id, _)| *id == key)
+                    .map(|(_, outer)| *outer)
+            })
+            .ok()
+            .flatten();
+        if let Some(outer) = held {
+            nested_reader_lock(outer, site, cfg!(any(test, debug_assertions)));
+        }
         let asked = Instant::now();
         for connection in &self.connections {
             if let Some(guard) = connection.store.try_lock() {
@@ -93,12 +146,39 @@ impl Readers {
     }
 }
 
-struct ReaderNotify<'a>(&'a Readers);
+struct ReaderNotify<'a> {
+    readers: &'a Readers,
+    site: &'static Location<'static>,
+    /// The `HELD_READERS` mark is this thread's: the guard stays on it.
+    _thread: PhantomData<*const ()>,
+}
+
+impl<'a> ReaderNotify<'a> {
+    fn new(readers: &'a Readers, site: &'static Location<'static>) -> Self {
+        let key = std::ptr::from_ref(readers) as usize;
+        let _ = HELD_READERS.try_with(|entries| entries.borrow_mut().push((key, site)));
+        Self {
+            readers,
+            site,
+            _thread: PhantomData,
+        }
+    }
+}
 
 impl Drop for ReaderNotify<'_> {
     fn drop(&mut self) {
-        let _guard = self.0.wait.lock();
-        self.0.freed.notify_one();
+        let key = std::ptr::from_ref(self.readers) as usize;
+        let _ = HELD_READERS.try_with(|entries| {
+            let mut entries = entries.borrow_mut();
+            if let Some(at) = entries
+                .iter()
+                .rposition(|&(id, site)| id == key && site == self.site)
+            {
+                entries.remove(at);
+            }
+        });
+        let _guard = self.readers.wait.lock();
+        self.readers.freed.notify_one();
     }
 }
 
@@ -197,7 +277,7 @@ impl StoreLock {
             waited: locked - asked,
             locked,
             committed: self.commits.load(Ordering::Relaxed),
-            _notify: readers.map(ReaderNotify),
+            _notify: readers.map(|readers| ReaderNotify::new(readers, site)),
         }
     }
 

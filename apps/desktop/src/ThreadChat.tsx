@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { PictureThumbnail } from './PictureThumbnail';
 import { flushSync } from 'react-dom';
 import { launchCommitted, useLaunchCommitted } from './compose';
 import { DailyGutter } from './DailyGutter';
@@ -75,6 +76,7 @@ import {
 import { saveAttachment } from './attachments';
 import { findLinkedFile, mediaTypeOf } from './linkedFiles';
 import {
+  attachmentLink,
   type LinkedContent,
   uploadOf,
   attachmentLinks,
@@ -100,7 +102,6 @@ import {
   withSettledUploads,
 } from './attachmentReferences';
 import { matchImages, nextImageName, withPictureLinks } from './pictureNames';
-import { useScreenshots } from './screenshots';
 import { ComposerAttachments, type Upload } from './ComposerAttachments';
 import { formatGap, useOwnerSupports, useSelfHost } from './HostChip';
 import {
@@ -444,7 +445,13 @@ export function ThreadChat({
     let wanted: LinkedContent[] = [];
     let before = '';
     updateDraft((current) => {
-      const attachments = relinkFiles(current.attachments, current.text, text, shelf(thread.id));
+      const attachments = relinkFiles(
+        current.attachments,
+        current.text,
+        text,
+        shelf(thread.id),
+        true,
+      );
       for (const file of current.attachments)
         if (!attachments.includes(file)) dropPreview(file.path);
       wanted = newlyLinked(attachments, current.text, text);
@@ -684,7 +691,9 @@ export function ThreadChat({
             kind: 'image',
             label: image.name,
             detail: 'Attached picture',
-            text: `${image.name} `,
+            picture: image.path,
+            // A chip naming the picture, as a pasted file's link is.
+            text: `${attachmentLink(image.name, image.path)} `,
           })),
           ...matchThreads(
             directory,
@@ -1021,8 +1030,7 @@ export function ThreadChat({
   useLayoutEffect(() => {
     attachLatest.current = attach;
   });
-  // A screenshot taken while this message box has the focus goes into the message.
-  useScreenshots(focused, composer, (files) => void attachLatest.current(files).catch(fail));
+
   function insertDroppedUris(uris: string[]) {
     if (!uris.length) return;
     const text = uris.join('\n');
@@ -2073,13 +2081,18 @@ export function ThreadChat({
                       aria-selected={index === completion.cursor}
                       className={index === completion.cursor ? 'active' : ''}
                       data-kind={
-                        option.kind === 'file' || option.kind === 'brief' ? option.kind : undefined
+                        option.kind === 'file' || option.kind === 'brief' || option.kind === 'image'
+                          ? option.kind
+                          : undefined
                       }
                       onMouseDown={(e) => {
                         e.preventDefault();
                         complete(option);
                       }}
                     >
+                      {option.picture && (
+                        <PictureThumbnail path={option.picture} className="completer-thumbnail" />
+                      )}
                       <strong>{option.label}</strong>
                       {option.detail && <small>{option.detail}</small>}
                     </li>
@@ -3487,6 +3500,8 @@ interface CompletionOption {
   kind: 'skill' | 'file' | 'thread' | 'brief' | 'image';
   label: string;
   detail: string;
+  /** For a picture: where it is attached, for its thumbnail. */
+  picture?: string;
   /** Replaces the trigger and query in the draft. */
   text: string;
 }

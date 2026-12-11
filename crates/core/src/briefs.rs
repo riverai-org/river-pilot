@@ -2277,7 +2277,7 @@ async fn read_one(core: &Core, caller: Option<&str>, raw: &str, bound: Duration)
                 .as_str()
                 .is_some_and(|candidate| candidate.eq_ignore_ascii_case(id));
             let is_brief = item["kind"] == "brief";
-            match crate::peers::owner(core, thread) {
+            match crate::peers::owner_in(&reader, thread) {
                 crate::peers::Owner::Here => {
                     if is_brief {
                         if allowed

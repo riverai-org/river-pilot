@@ -8850,3 +8850,4106 @@ async fn incompatible_peers_never_receive_flagged_threads_via_snapshot_events_pu
 
     Ok(())
 }
+
+struct PrivacyDeltaFixture {
+    _root: tempfile::TempDir,
+    _workspace: tempfile::TempDir,
+    core: Core,
+    public_id: String,
+    private_owner: String,
+    private_child: String,
+    public_open_url: &'static str,
+    public_merged_url: &'static str,
+    private_open_url: &'static str,
+    private_merged_url: &'static str,
+    private_via_url: &'static str,
+    pr_all_token: String,
+    pr_open_token: String,
+    plans_full_token: String,
+    plans_summary_token: String,
+    details_token: String,
+}
+
+impl PrivacyDeltaFixture {
+    async fn setup() -> Result<Self> {
+        let (_root, core) = self::core()?;
+        let _workspace = tempfile::tempdir()?;
+        let ws = |path: &std::path::Path| crate::model::Workspace {
+            cwd: path.display().to_string(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        };
+        let public_id = uuid::Uuid::new_v4().to_string();
+        let public_open_url = "https://github.com/org/repo/pull/101";
+        let public_merged_url = "https://github.com/org/repo/pull/102";
+        {
+            let mut store = core.state.store.lock();
+            store.create(&public_id, "Public Parent", ws(_workspace.path()))?;
+            store.save_pr(
+                &public_id,
+                json!({
+                    "id": public_open_url,
+                    "url": public_open_url,
+                    "number": 101,
+                    "title": "Public Open PR",
+                    "state": "OPEN",
+                }),
+            )?;
+            store.save_pr(
+                &public_id,
+                json!({
+                    "id": public_merged_url,
+                    "url": public_merged_url,
+                    "number": 102,
+                    "title": "Public Merged PR",
+                    "state": "MERGED",
+                }),
+            )?;
+            store.create_plan(
+                &public_id,
+                json!({
+                    "name": "Public Plan",
+                    "overview": "Visible overview",
+                    "plan": "# Public Plan Body",
+                }),
+            )?;
+        }
+
+        let token_for = |tid: &str, op: &str, input: Value| {
+            let core = core.clone();
+            let tid = tid.to_owned();
+            let op = op.to_owned();
+            async move {
+                Ok::<String, anyhow::Error>(
+                    handle(
+                        &core,
+                        Actor::User,
+                        Request::Workflow {
+                            thread_id: tid,
+                            operation: op,
+                            input: Some(input),
+                        },
+                    )
+                    .await?["token"]
+                        .as_str()
+                        .expect("reply_delta token")
+                        .to_owned(),
+                )
+            }
+        };
+        let pr_all_token = token_for("", "pr_index", json!({})).await?;
+        let pr_open_token = token_for("", "pr_index", json!({"openOnly": true})).await?;
+        let plans_full_token = token_for("", "plans", json!({})).await?;
+        let plans_summary_token = token_for("", "plans", json!({"summaries": true})).await?;
+        let details_token = token_for(&public_id, "details", json!({})).await?;
+
+        let private_owner = uuid::Uuid::new_v4().to_string();
+        let private_child = uuid::Uuid::new_v4().to_string();
+        let private_open_url = "https://github.com/org/repo/pull/201";
+        let private_merged_url = "https://github.com/org/repo/pull/202";
+        let private_via_url = "https://github.com/org/repo/pull/301";
+        {
+            let mut store = core.state.store.lock();
+            store.create(
+                &private_owner,
+                "SECRET_PRIVATE_OWNER",
+                ws(_workspace.path()),
+            )?;
+            let mut owner_row = store.thread(&private_owner)?;
+            owner_row.flags.insert("private".into());
+            store.save_thread(&owner_row)?;
+
+            store.create(
+                &private_child,
+                "SECRET_PRIVATE_CHILD",
+                ws(_workspace.path()),
+            )?;
+            let mut child_row = store.thread(&private_child)?;
+            child_row.parent = Some(public_id.clone());
+            child_row.flags.insert("private".into());
+            store.save_thread(&child_row)?;
+
+            store.save_pr(
+                &private_owner,
+                json!({
+                    "id": private_open_url,
+                    "url": private_open_url,
+                    "number": 201,
+                    "title": "SECRET_PR_OPEN",
+                    "state": "OPEN",
+                }),
+            )?;
+            store.save_pr(
+                &private_owner,
+                json!({
+                    "id": private_merged_url,
+                    "url": private_merged_url,
+                    "number": 202,
+                    "title": "SECRET_PR_MERGED",
+                    "state": "MERGED",
+                }),
+            )?;
+            store.save_pr(
+                &public_id,
+                json!({
+                    "id": private_via_url,
+                    "url": private_via_url,
+                    "number": 301,
+                    "title": "SECRET_PR_VIA_CHILD",
+                    "state": "OPEN",
+                    "via": private_child,
+                }),
+            )?;
+            store.create_plan(
+                &private_owner,
+                json!({
+                    "name": "SECRET_PLAN_NAME",
+                    "overview": "SECRET_PLAN_OVERVIEW",
+                    "plan": "# SECRET_PLAN_BODY",
+                }),
+            )?;
+            store.create_plan(
+                &private_child,
+                json!({
+                    "name": "SECRET_DELEGATED_PLAN",
+                    "overview": "SECRET_DELEGATED_OVERVIEW",
+                    "plan": "# SECRET_DELEGATED_BODY",
+                }),
+            )?;
+        }
+
+        Ok(Self {
+            _root,
+            _workspace,
+            core,
+            public_id,
+            private_owner,
+            private_child,
+            public_open_url,
+            public_merged_url,
+            private_open_url,
+            private_merged_url,
+            private_via_url,
+            pr_all_token,
+            pr_open_token,
+            plans_full_token,
+            plans_summary_token,
+            details_token,
+        })
+    }
+
+    fn assert_no_leaks(&self, label: &str, reply: &Value) {
+        let rendered = reply.to_string();
+        for secret in [
+            self.private_owner.as_str(),
+            self.private_child.as_str(),
+            "SECRET_PRIVATE_OWNER",
+            "SECRET_PRIVATE_CHILD",
+            self.private_open_url,
+            self.private_merged_url,
+            self.private_via_url,
+            "SECRET_PR_OPEN",
+            "SECRET_PR_MERGED",
+            "SECRET_PR_VIA_CHILD",
+            "SECRET_PLAN_NAME",
+            "SECRET_PLAN_OVERVIEW",
+            "SECRET_PLAN_BODY",
+            "SECRET_DELEGATED_PLAN",
+            "SECRET_DELEGATED_OVERVIEW",
+            "SECRET_DELEGATED_BODY",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "{label} leaked `{secret}`: {rendered}"
+            );
+        }
+    }
+}
+
+fn incompatible_peer_policies() -> [(&'static str, crate::session::CallPolicy); 2] {
+    [
+        (
+            "old peer",
+            crate::session::CallPolicy {
+                require_simulator_probe: false,
+                peer_supports_thread_flags: false,
+                peer_supported_flags: std::collections::BTreeSet::new(),
+            },
+        ),
+        (
+            "oss peer",
+            crate::session::CallPolicy {
+                require_simulator_probe: false,
+                peer_supports_thread_flags: true,
+                peer_supported_flags: std::collections::BTreeSet::new(),
+            },
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn peer_pr_index_with_since_does_not_leak_private_rows() -> Result<()> {
+    let fx = PrivacyDeltaFixture::setup().await?;
+    for (peer_label, policy) in incompatible_peer_policies() {
+        for (mode, input, expected_urls) in [
+            (
+                "pr_index(all, since)",
+                json!({"since": fx.pr_all_token}),
+                vec![fx.public_open_url, fx.public_merged_url],
+            ),
+            (
+                "pr_index(openOnly, since)",
+                json!({"openOnly": true, "since": fx.pr_open_token}),
+                vec![fx.public_open_url],
+            ),
+        ] {
+            let reply = crate::session::handle_in_with_policy(
+                &fx.core,
+                Actor::Peer("remote-peer".into()),
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "pr_index".into(),
+                    input: Some(input),
+                },
+                None,
+                policy.clone(),
+            )
+            .await?;
+            assert!(reply.get("delta").is_none(), "{peer_label} {mode}: {reply}");
+            assert!(
+                reply.get("changes").is_none(),
+                "{peer_label} {mode}: {reply}"
+            );
+            assert!(reply.get("token").is_none(), "{peer_label} {mode}: {reply}");
+            fx.assert_no_leaks(&format!("{peer_label} {mode}"), &reply);
+            let mut urls: Vec<&str> = reply["prs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|p| p["url"].as_str())
+                .collect();
+            urls.sort_unstable();
+            assert_eq!(urls, expected_urls, "{peer_label} {mode}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_plans_with_since_does_not_leak_private_rows() -> Result<()> {
+    let fx = PrivacyDeltaFixture::setup().await?;
+    for (peer_label, policy) in incompatible_peer_policies() {
+        for (mode, input) in [
+            ("plans(full, since)", json!({"since": fx.plans_full_token})),
+            (
+                "plans(summaries, since)",
+                json!({"summaries": true, "since": fx.plans_summary_token}),
+            ),
+        ] {
+            let reply = crate::session::handle_in_with_policy(
+                &fx.core,
+                Actor::Peer("remote-peer".into()),
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: "plans".into(),
+                    input: Some(input),
+                },
+                None,
+                policy.clone(),
+            )
+            .await?;
+            assert!(reply.get("delta").is_none(), "{peer_label} {mode}: {reply}");
+            assert!(
+                reply.get("changes").is_none(),
+                "{peer_label} {mode}: {reply}"
+            );
+            assert!(reply.get("token").is_none(), "{peer_label} {mode}: {reply}");
+            fx.assert_no_leaks(&format!("{peer_label} {mode}"), &reply);
+            let plans = reply["plans"].as_array().unwrap();
+            assert_eq!(plans.len(), 1, "{peer_label} {mode}: {plans:?}");
+            assert_eq!(plans[0]["title"], json!("Public Plan"));
+        }
+    }
+
+    // Gap 1: thread list entries (`threads` in `plans`, `unwarped` in `state`) must scrub
+    // `parent`, `reportsTo`, and `forkedFrom.threadId` on a public thread linked to a private one.
+    let linked_public = uuid::Uuid::new_v4().to_string();
+    {
+        let mut store = fx.core.state.store.lock();
+        store.create(
+            &linked_public,
+            "Public Thread Linked To Private",
+            crate::model::Workspace {
+                cwd: fx._workspace.path().display().to_string(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        let mut row = store.thread(&linked_public)?;
+        row.parent = Some(fx.private_owner.clone());
+        row.reports_to = Some(fx.private_owner.clone());
+        row.forked_from = Some(crate::model::ForkSource {
+            thread_id: fx.private_owner.clone(),
+            event_seq: 1,
+        });
+        store.save_thread(&row)?;
+    }
+    for (peer_label, policy) in incompatible_peer_policies() {
+        for op in ["plans", "state"] {
+            let list_reply = crate::session::handle_in_with_policy(
+                &fx.core,
+                Actor::Peer("remote-peer".into()),
+                Request::Workflow {
+                    thread_id: String::new(),
+                    operation: op.into(),
+                    input: Some(json!({})),
+                },
+                None,
+                policy.clone(),
+            )
+            .await?;
+            fx.assert_no_leaks(&format!("{peer_label} {op} list scrub"), &list_reply);
+            let entry = list_reply["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == json!(linked_public))
+                .expect("linked public thread stays visible in threads list");
+            assert!(entry["parent"].is_null(), "{peer_label} {op}: {entry}");
+            assert!(entry["reportsTo"].is_null(), "{peer_label} {op}: {entry}");
+            assert!(entry["forkedFrom"].is_null(), "{peer_label} {op}: {entry}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_details_with_since_does_not_leak_private_child_rows() -> Result<()> {
+    let fx = PrivacyDeltaFixture::setup().await?;
+    for (peer_label, policy) in incompatible_peer_policies() {
+        let details = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: fx.public_id.clone(),
+                operation: "details".into(),
+                input: Some(json!({"since": fx.details_token})),
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        assert!(
+            details.get("delta").is_none(),
+            "{peer_label} details: {details}"
+        );
+        assert!(
+            details.get("changes").is_none(),
+            "{peer_label} details: {details}"
+        );
+        assert!(
+            details.get("token").is_none(),
+            "{peer_label} details: {details}"
+        );
+        fx.assert_no_leaks(&format!("{peer_label} details"), &details);
+        let mut details_prs: Vec<&str> = details["prs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["url"].as_str())
+            .collect();
+        details_prs.sort_unstable();
+        assert_eq!(details_prs, vec![fx.public_open_url, fx.public_merged_url]);
+        // Because `public_id` has a withheld `via` attachment (`private_via_url`),
+        // `referencePrs` degrades to `null` (`PrContext::Unknown`) rather than a shortened
+        // array that chat linkers would treat as complete and use to mis-link `#N`.
+        assert_eq!(details["referencePrs"], json!(null));
+        let unknown_known = crate::pr_report::Known {
+            workspace: Some("https://github.com/acme/widgets".into()),
+            prs: crate::pr_report::PrContext::Unknown,
+            listed: Some(vec![]),
+        };
+        assert!(
+            crate::pr_report::mentions("See #301 and widgets#301.", &unknown_known).is_empty(),
+            "Unknown referencePrs must suppress bare #N and short name#N chat links"
+        );
+    }
+
+    // A public thread with NO withheld attachments keeps its complete `referencePrs` array.
+    let clean_public = uuid::Uuid::new_v4().to_string();
+    let clean_pr_url = "https://github.com/org/repo/pull/150";
+    {
+        let mut store = fx.core.state.store.lock();
+        store.create(
+            &clean_public,
+            "Clean Public Thread",
+            crate::model::Workspace {
+                cwd: fx._workspace.path().display().to_string(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        store.save_pr(
+            &clean_public,
+            json!({
+                "id": clean_pr_url,
+                "url": clean_pr_url,
+                "number": 150,
+                "title": "Clean PR",
+                "state": "OPEN",
+            }),
+        )?;
+    }
+    for (peer_label, policy) in incompatible_peer_policies() {
+        let clean_details = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: clean_public.clone(),
+                operation: "details".into(),
+                input: Some(json!({})),
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        assert_eq!(
+            clean_details["referencePrs"],
+            json!([clean_pr_url]),
+            "{peer_label} thread with no withheld attachments should retain complete referencePrs"
+        );
+    }
+
+    // Reverse delegation direction: a private ancestor owns a PR with `via = public_child`,
+    // so `header_details(public_child)` has an empty `prs` list while `pr_context` would include
+    // the private ancestor's PR URL in `referencePrs`. Incompatible peers must receive `null`
+    // (`PrContext::Unknown`), never the private URL and never a shortened `[]`.
+    let public_child = uuid::Uuid::new_v4().to_string();
+    let private_ancestor_via_url = "https://github.com/org/repo/pull/401";
+    {
+        let mut store = fx.core.state.store.lock();
+        store.create(
+            &public_child,
+            "Public Child of Private Ancestor",
+            crate::model::Workspace {
+                cwd: fx._workspace.path().display().to_string(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        let mut child_row = store.thread(&public_child)?;
+        child_row.parent = Some(fx.private_owner.clone());
+        store.save_thread(&child_row)?;
+        store.save_pr(
+            &fx.private_owner,
+            json!({
+                "id": private_ancestor_via_url,
+                "url": private_ancestor_via_url,
+                "number": 401,
+                "title": "SECRET_PRIVATE_ANCESTOR_PR",
+                "state": "OPEN",
+                "via": public_child,
+            }),
+        )?;
+    }
+    for (peer_label, policy) in incompatible_peer_policies() {
+        let child_details = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: public_child.clone(),
+                operation: "details".into(),
+                input: Some(json!({})),
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        let rendered = child_details.to_string();
+        assert!(
+            !rendered.contains(private_ancestor_via_url)
+                && !rendered.contains(&fx.private_owner)
+                && !rendered.contains("SECRET_PRIVATE_ANCESTOR_PR"),
+            "{peer_label} public child details leaked private ancestor PR in referencePrs: {rendered}"
+        );
+        assert_eq!(child_details["referencePrs"], json!(null));
+    }
+
+    // Interleaved `detach_pr` right after the snapshot (before post-filtering): ownership was
+    // evaluated inside the same SQLite snapshot, so detaching the private PR row cannot expose
+    // the private URL in either `details.referencePrs` or `state.threads[].prs`.
+    {
+        struct PostHookGuard(String);
+        impl Drop for PostHookGuard {
+            fn drop(&mut self) {
+                crate::session::set_peer_workflow_post_hook(&self.0, None);
+            }
+        }
+        let _guard = PostHookGuard(fx.core.state.host.clone());
+        let hook_core = fx.core.clone();
+        let owner_tid = fx.private_owner.clone();
+        crate::session::set_peer_workflow_post_hook(
+            &fx.core.state.host,
+            Some(Box::new(move || {
+                hook_core
+                    .state
+                    .store
+                    .lock()
+                    .detach_pr(&owner_tid, private_ancestor_via_url)
+                    .unwrap();
+            })),
+        );
+        let detached_details_err = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: public_child.clone(),
+                operation: "details".into(),
+                input: Some(json!({})),
+            },
+            None,
+            incompatible_peer_policies()[1].1.clone(),
+        )
+        .await
+        .expect_err("interleaved detach_pr on private owner must advance privacy epoch");
+        assert!(
+            detached_details_err
+                .to_string()
+                .contains("privacy changed while reading details; retry"),
+            "expected retryable privacy epoch refusal, got: {detached_details_err}"
+        );
+        // Retrying after detachment succeeds with zero leaked URLs.
+        let retry_details = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: public_child.clone(),
+                operation: "details".into(),
+                input: Some(json!({})),
+            },
+            None,
+            incompatible_peer_policies()[1].1.clone(),
+        )
+        .await?;
+        let rendered = retry_details.to_string();
+        assert!(
+            !rendered.contains(private_ancestor_via_url),
+            "retry details after detach_pr exposed private ancestor PR: {rendered}"
+        );
+
+        // Same interleaved `detach_pr` test for `state.threads[].prs` (`via = private_child`).
+        let hook_core2 = fx.core.clone();
+        let pub_tid = fx.public_id.clone();
+        let via_url = fx.private_via_url;
+        crate::session::set_peer_workflow_post_hook(
+            &fx.core.state.host,
+            Some(Box::new(move || {
+                hook_core2
+                    .state
+                    .store
+                    .lock()
+                    .detach_pr(&pub_tid, via_url)
+                    .unwrap();
+            })),
+        );
+        let detached_state_err = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "state".into(),
+                input: Some(json!({})),
+            },
+            None,
+            incompatible_peer_policies()[1].1.clone(),
+        )
+        .await
+        .expect_err("interleaved detach_pr on private via row must advance privacy epoch");
+        assert!(
+            detached_state_err
+                .to_string()
+                .contains("privacy changed while reading state; retry"),
+            "expected retryable privacy epoch refusal, got: {detached_state_err}"
+        );
+        let retry_state = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: String::new(),
+                operation: "state".into(),
+                input: Some(json!({})),
+            },
+            None,
+            incompatible_peer_policies()[1].1.clone(),
+        )
+        .await?;
+        let state_rendered = retry_state.to_string();
+        assert!(
+            !state_rendered.contains(fx.private_via_url),
+            "retry state after detach_pr exposed private via PR: {state_rendered}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_thread_prs_withholds_owned_prs_attached_via_private_child() -> Result<()> {
+    let fx = PrivacyDeltaFixture::setup().await?;
+    for (peer_label, policy) in incompatible_peer_policies() {
+        let thread_prs = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: fx.public_id.clone(),
+                operation: "thread_prs".into(),
+                input: Some(json!({})),
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        fx.assert_no_leaks(&format!("{peer_label} thread_prs"), &thread_prs);
+        let mut owned_urls: Vec<&str> = thread_prs["owned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["url"].as_str())
+            .collect();
+        owned_urls.sort_unstable();
+        assert_eq!(owned_urls, vec![fx.public_open_url, fx.public_merged_url]);
+
+        let private_thread_prs = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: fx.private_child.clone(),
+                operation: "thread_prs".into(),
+                input: Some(json!({})),
+            },
+            None,
+            policy.clone(),
+        )
+        .await;
+        assert!(
+            private_thread_prs.is_err(),
+            "{peer_label} thread_prs directly on private child must be refused"
+        );
+    }
+
+    let capable_peer = crate::session::CallPolicy {
+        require_simulator_probe: false,
+        peer_supports_thread_flags: true,
+        peer_supported_flags: std::collections::BTreeSet::from(["private".into()]),
+    };
+    let cap_thread_prs = crate::session::handle_in_with_policy(
+        &fx.core,
+        Actor::Peer("remote-peer".into()),
+        Request::Workflow {
+            thread_id: fx.public_id.clone(),
+            operation: "thread_prs".into(),
+            input: Some(json!({})),
+        },
+        None,
+        capable_peer,
+    )
+    .await?;
+    assert!(
+        cap_thread_prs["owned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["url"] == fx.private_via_url),
+        "capable peer should still see PR attached via private child"
+    );
+
+    // Verify:
+    // 1. A newer `pr_preview_cache` entry (which carries no `threadId`/`via`) cannot expose a
+    //    private-owned PR mentioned in `public_id`.
+    // 2. Real workspace `repo_urls` (`acme/widgets`) + hidden foreign attachment
+    //    `secret-org/hardware#1137` via `private_child`: `PrContext::Unknown` suppresses BOTH
+    //    bare `#1137` (never redirecting to `acme/widgets#1137`) AND short-name `hardware#1138`
+    //    (never resolving to `secret-org/hardware#1138` or revealing `secret-org`), while
+    //    explicit `org/repo#502` and `https://github.com/org/repo/pull/501` still list as written.
+    // 3. Filtering before pagination keeps `totalMentioned` and `hasMore` exact under `limit = 1`.
+    // 4. Concurrent mid-request private toggle on `public_id` refuses the whole `thread_prs` reply.
+    let public_mentioned_url = "https://github.com/org/repo/pull/501";
+    let public_qualified_url = "https://github.com/org/repo/pull/502";
+    let foreign_via_url = "https://github.com/secret-org/hardware/pull/1137";
+    let leaked_short_name_url = "https://github.com/secret-org/hardware/pull/1138";
+    let wrong_workspace_redirect_url = "https://github.com/acme/widgets/pull/1137";
+    {
+        let mut store = fx.core.state.store.lock();
+        store.write_pr_preview_cache(
+            fx.private_open_url,
+            "pr",
+            &json!({
+                "id": fx.private_open_url,
+                "url": fx.private_open_url,
+                "number": 201,
+                "title": "SECRET_CACHED_PREVIEW_TITLE",
+                "state": "OPEN",
+            }),
+            "2099-01-01T00:00:00Z",
+        )?;
+        let widgets_cwd = fx._workspace.path().display().to_string();
+        store.claim_stale_repos(Some(&widgets_cwd))?;
+        store
+            .record_repo_lookups(&[(widgets_cwd, Ok("https://github.com/acme/widgets".into()))])?;
+        store.save_pr(
+            &fx.public_id,
+            json!({
+                "id": foreign_via_url,
+                "url": foreign_via_url,
+                "number": 1137,
+                "title": "SECRET_FOREIGN_HARDWARE_PR",
+                "state": "OPEN",
+                "via": fx.private_child,
+            }),
+        )?;
+        store.event(&json!({
+            "threadId": fx.public_id,
+            "kind": "item",
+            "item": {
+                "id": "mention-public-older",
+                "threadId": fx.public_id,
+                "kind": "assistant",
+                "state": "complete",
+                "text": format!("Older public mention: {public_mentioned_url}")
+            }
+        }))?;
+        store.event(&json!({
+            "threadId": fx.public_id,
+            "kind": "item",
+            "item": {
+                "id": "mention-foreign-bare-and-short",
+                "threadId": fx.public_id,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "See #1137 and hardware#1138, plus org/repo#502."
+            }
+        }))?;
+        store.event(&json!({
+            "threadId": fx.public_id,
+            "kind": "item",
+            "item": {
+                "id": "mention-private-newer",
+                "threadId": fx.public_id,
+                "kind": "assistant",
+                "state": "complete",
+                "text": format!("Newer mention of private-owned PR: {}", fx.private_open_url)
+            }
+        }))?;
+    }
+    for (peer_label, policy) in incompatible_peer_policies() {
+        let reply = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: fx.public_id.clone(),
+                operation: "thread_prs".into(),
+                input: Some(json!({"listed": []})),
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        assert_eq!(
+            reply["repoUrl"],
+            json!("https://github.com/acme/widgets"),
+            "{peer_label} fixture must resolve git workspace repoUrl"
+        );
+        fx.assert_no_leaks(&format!("{peer_label} mentions thread_prs"), &reply);
+        let rendered = reply.to_string();
+        assert!(
+            !rendered.contains("SECRET_CACHED_PREVIEW_TITLE")
+                && !rendered.contains("secret-org")
+                && !rendered.contains(foreign_via_url)
+                && !rendered.contains(leaked_short_name_url)
+                && !rendered.contains("SECRET_FOREIGN_HARDWARE_PR")
+                && !rendered.contains(wrong_workspace_redirect_url),
+            "{peer_label} leaked hidden repo, cached preview, or redirected bare #1137: {rendered}"
+        );
+        let mentioned_urls: Vec<&str> = reply["mentioned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["url"].as_str())
+            .collect();
+        assert_eq!(
+            mentioned_urls,
+            vec![public_qualified_url, public_mentioned_url],
+            "{peer_label}: explicit owner/repo#N and explicit URLs must still list"
+        );
+        assert_eq!(reply["totalMentioned"], json!(2), "{peer_label}: {reply}");
+        assert_eq!(reply["hasMore"], json!(false), "{peer_label}: {reply}");
+
+        // Paginated (`limit = 1`): withheld newer mention does not consume page 1 or skew totals.
+        let page1 = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: fx.public_id.clone(),
+                operation: "thread_prs".into(),
+                input: Some(json!({"limit": 1, "listed": []})),
+            },
+            None,
+            policy.clone(),
+        )
+        .await?;
+        assert_eq!(page1["mentioned"].as_array().unwrap().len(), 1);
+        assert_eq!(page1["mentioned"][0]["url"], json!(public_qualified_url));
+        assert_eq!(page1["totalMentioned"], json!(2));
+        assert_eq!(page1["hasMore"], json!(true));
+    }
+
+    // Post-snapshot privacy toggles (after `execute_for_peer`'s snapshot has already captured
+    // `snapshot_withheld`, before `session.rs`'s post-read subset guard):
+    // 1. A non-target thread turning private after the snapshot must be caught by the subset
+    //    guard (`!withheld.is_subset(snap)`), even though the target thread itself stayed public.
+    // 2. The target thread turning private after the snapshot must likewise fail closed.
+    {
+        struct HookGuard(String);
+        impl Drop for HookGuard {
+            fn drop(&mut self) {
+                crate::session::set_peer_workflow_post_hook(&self.0, None);
+            }
+        }
+        let _guard = HookGuard(fx.core.state.host.clone());
+        let other_public = uuid::Uuid::new_v4().to_string();
+        fx.core.state.store.lock().create(
+            &other_public,
+            "Other Public Thread",
+            crate::model::Workspace {
+                cwd: fx._workspace.path().display().to_string(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        let hook_core_other = fx.core.clone();
+        let hook_other = other_public.clone();
+        crate::session::set_peer_workflow_post_hook(
+            &fx.core.state.host,
+            Some(Box::new(move || {
+                let mut store = hook_core_other.state.store.lock();
+                store.set_flag(&hook_other, "private", true).unwrap();
+            })),
+        );
+        let raced_other = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: fx.public_id.clone(),
+                operation: "thread_prs".into(),
+                input: Some(json!({})),
+            },
+            None,
+            incompatible_peer_policies()[1].1.clone(),
+        )
+        .await;
+        assert!(
+            raced_other.is_err(),
+            "thread_prs subset guard must fail closed when another thread turns private after snapshot, got {raced_other:?}"
+        );
+
+        let hook_core = fx.core.clone();
+        let hook_tid = fx.public_id.clone();
+        crate::session::set_peer_workflow_post_hook(
+            &fx.core.state.host,
+            Some(Box::new(move || {
+                let mut store = hook_core.state.store.lock();
+                store.set_flag(&hook_tid, "private", true).unwrap();
+            })),
+        );
+        let raced = crate::session::handle_in_with_policy(
+            &fx.core,
+            Actor::Peer("remote-peer".into()),
+            Request::Workflow {
+                thread_id: fx.public_id.clone(),
+                operation: "thread_prs".into(),
+                input: Some(json!({})),
+            },
+            None,
+            incompatible_peer_policies()[1].1.clone(),
+        )
+        .await;
+        assert!(
+            raced.is_err(),
+            "thread_prs must fail closed when target thread turns private after snapshot, got {raced:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_user_requests_still_receive_reply_deltas_for_pr_index_plans_and_details()
+-> Result<()> {
+    let fx = PrivacyDeltaFixture::setup().await?;
+    for (label, thread_id, operation, since_token) in [
+        ("local pr_index", "", "pr_index", fx.pr_all_token.as_str()),
+        ("local plans", "", "plans", fx.plans_full_token.as_str()),
+        (
+            "local details",
+            fx.public_id.as_str(),
+            "details",
+            fx.details_token.as_str(),
+        ),
+    ] {
+        let local_delta = handle(
+            &fx.core,
+            Actor::User,
+            Request::Workflow {
+                thread_id: thread_id.into(),
+                operation: operation.into(),
+                input: Some(json!({"since": since_token})),
+            },
+        )
+        .await?;
+        assert_eq!(
+            local_delta["delta"],
+            json!(true),
+            "{label} must still receive reply_delta: {local_delta}"
+        );
+        assert!(
+            local_delta["changes"].is_object(),
+            "{label} must carry changes object: {local_delta}"
+        );
+        assert!(
+            local_delta["token"].is_string(),
+            "{label} must carry updated token: {local_delta}"
+        );
+    }
+    Ok(())
+}
+
+/// Exhaustive enumeration over every built-in operation in `crate::workflow::REPLAY`:
+/// exercises every peer-reachable read/query op against a fixture with a private owner,
+/// private child, public child of private ancestor, private `via` journal entry, public
+/// `pr_approval` need hydrated from a private-owned PR, and hidden `secret-org` repos,
+/// asserting zero private IDs, titles, PR URLs, or hidden repo names ever reach an
+/// incompatible peer — and verifying every thread-scoped op refuses the private owner.
+#[tokio::test]
+async fn every_peer_callable_workflow_op_withholds_private_data() -> Result<()> {
+    let fx = PrivacyDeltaFixture::setup().await?;
+    let public_child = uuid::Uuid::new_v4().to_string();
+    let private_ancestor_via_url = "https://github.com/secret-org/ancestor-repo/pull/401";
+    let foreign_via_url = "https://github.com/secret-org/hardware/pull/1137";
+    let leaked_short_name_url = "https://github.com/secret-org/hardware/pull/1138";
+    let private_plan_id: String;
+    {
+        let mut store = fx.core.state.store.lock();
+        let ws = || crate::model::Workspace {
+            cwd: fx._workspace.path().display().to_string(),
+            repository: None,
+            branch: None,
+            head: None,
+            dirty: false,
+            observed_at: String::new(),
+            remote: None,
+        };
+        let widgets_cwd = fx._workspace.path().display().to_string();
+        store.claim_stale_repos(Some(&widgets_cwd))?;
+        store
+            .record_repo_lookups(&[(widgets_cwd, Ok("https://github.com/acme/widgets".into()))])?;
+
+        // Public child of private ancestor (with parent/reportsTo/forkedFrom -> private_owner)
+        // plus ancestor PR with `via = public_child` in `secret-org/ancestor-repo`.
+        store.create(&public_child, "Public Child of Private Ancestor", ws())?;
+        let mut child_row = store.thread(&public_child)?;
+        child_row.parent = Some(fx.private_owner.clone());
+        child_row.reports_to = Some(fx.private_owner.clone());
+        child_row.forked_from = Some(crate::model::ForkSource {
+            thread_id: fx.private_owner.clone(),
+            event_seq: 1,
+        });
+        store.save_thread(&child_row)?;
+        store.save_pr(
+            &fx.private_owner,
+            json!({
+                "id": private_ancestor_via_url,
+                "url": private_ancestor_via_url,
+                "number": 401,
+                "title": "SECRET_PRIVATE_ANCESTOR_PR",
+                "state": "OPEN",
+                "via": public_child,
+            }),
+        )?;
+
+        // Hidden foreign repo PR attached to `public_id` via `private_child` (writes journal row
+        // `"Attached ... via SECRET_PRIVATE_CHILD"` with `data.via = private_child`), plus prose
+        // referencing `hardware#1138`.
+        store.save_pr(
+            &fx.public_id,
+            json!({
+                "id": foreign_via_url,
+                "url": foreign_via_url,
+                "number": 1137,
+                "title": "SECRET_FOREIGN_HARDWARE_PR",
+                "state": "OPEN",
+                "via": fx.private_child,
+            }),
+        )?;
+        store.event(&json!({
+            "threadId": fx.public_id,
+            "kind": "item",
+            "item": {
+                "id": "enum-mention-foreign",
+                "threadId": fx.public_id,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "See #1137 and hardware#1138."
+            }
+        }))?;
+
+        // Single messages containing both a public PR URL and withheld PR references in inline
+        // code, fenced code, link text, headings, spaced `owner/repo #N`, and scheme-less URLs
+        // to verify retained snippets never leak withheld PRs. Also verify withheld `/pull/10`
+        // never prefix-collides with clean `/pull/101`, and a `peer` item with `from: private_owner`
+        // is excluded before accumulating snippets/counts.
+        store.save_pr(
+            &fx.private_owner,
+            json!({
+                "id": "https://github.com/org/repo/pull/10",
+                "url": "https://github.com/org/repo/pull/10",
+                "number": 10,
+                "title": "SECRET_PREFIX_PR_10",
+                "state": "OPEN",
+                "draft": false,
+                "mergeable": "MERGEABLE",
+                "mergeState": "CLEAN",
+                "reviewDecision": "",
+                "checks": [],
+                "unresolvedThreads": 0,
+            }),
+        )?;
+        for (item_id, text) in [
+            (
+                "enum-mention-mixed",
+                format!(
+                    "Compare https://github.com/org/repo/pull/101 with {}.",
+                    fx.private_open_url
+                ),
+            ),
+            (
+                "enum-mention-spaced",
+                "Compare org/repo#101 with secret-org/hardware #1137.".to_owned(),
+            ),
+            (
+                "enum-mention-inline-code",
+                "Compare org/repo#101 with `secret-org/hardware#1137`.".to_owned(),
+            ),
+            (
+                "enum-mention-fenced-code",
+                "Compare org/repo#101:\n```\nsecret-org/hardware#1137\n```".to_owned(),
+            ),
+            (
+                "enum-mention-link-label",
+                "Compare org/repo#101 and [secret-org/hardware#1137](https://example.com)."
+                    .to_owned(),
+            ),
+            (
+                "enum-mention-heading",
+                "# secret-org/hardware#1137\nSee org/repo#101.".to_owned(),
+            ),
+            (
+                "enum-mention-schemeless",
+                "Compare https://github.com/org/repo/pull/101 with github.com/org/repo/pull/201."
+                    .to_owned(),
+            ),
+            (
+                "enum-mention-clean-101",
+                "Clean reference to https://github.com/org/repo/pull/101 only.".to_owned(),
+            ),
+        ] {
+            store.event(&json!({
+                "threadId": fx.public_id,
+                "kind": "item",
+                "item": {
+                    "id": item_id,
+                    "threadId": fx.public_id,
+                    "kind": "assistant",
+                    "state": "complete",
+                    "text": text
+                }
+            }))?;
+        }
+        store.event(&json!({
+            "threadId": fx.public_id,
+            "kind": "item",
+            "item": {
+                "id": "enum-mention-private-peer-sender",
+                "threadId": fx.public_id,
+                "kind": "peer",
+                "from": fx.private_owner,
+                "state": "complete",
+                "text": "SECRET_FROM_PRIVATE_PEER_SENDER mentions https://github.com/org/repo/pull/101"
+            }
+        }))?;
+        store.event(&json!({
+            "threadId": fx.public_id,
+            "kind": "item",
+            "item": {
+                "id": "enum-mention-clean-tail",
+                "threadId": fx.public_id,
+                "kind": "assistant",
+                "state": "complete",
+                "text": "All public checks passed."
+            }
+        }))?;
+
+        // Non-canonical stored PR URL (`/pull/202/files`) owned by `private_owner`, with a fresh
+        // preview cache entry under canonical `/pull/202`.
+        let noncanon_stored_url = "https://github.com/org/repo/pull/202/files";
+        let canon_query_url = "https://github.com/org/repo/pull/202";
+        store.save_pr(
+            &fx.private_owner,
+            json!({
+                "id": noncanon_stored_url,
+                "url": noncanon_stored_url,
+                "number": 202,
+                "title": "SECRET_NONCANON_STORED_PR",
+                "state": "OPEN",
+                "draft": false,
+                "mergeable": "MERGEABLE",
+                "mergeState": "CLEAN",
+                "reviewDecision": "",
+                "checks": [],
+                "unresolvedThreads": 0,
+            }),
+        )?;
+        store.write_pr_preview_cache(
+            canon_query_url,
+            "pr",
+            &json!({
+                "id": canon_query_url,
+                "url": canon_query_url,
+                "number": 202,
+                "title": "SECRET_NONCANON_CACHED_PREVIEW",
+                "state": "OPEN",
+            }),
+            "2099-01-01T00:00:00Z",
+        )?;
+
+        // Malformed non-text `url` in a resolved journal row must be skipped without breaking
+        // peer `status_activity` reads.
+        store.conn.execute(
+            "INSERT INTO journal(thread_id, kind, text, data) VALUES(?1, 'resolved', 'Malformed url row', ?2)",
+            rusqlite::params![&fx.public_id, json!({"url": 12345, "title": "Non-text URL"}).to_string()],
+        )?;
+
+        // Public `pr_approval` needs on `public_id` referencing `private_open_url`:
+        // one stays open (hydrated by `listed_needs`), and a second is resolved (writing both a
+        // `resolvedNeeds` row and a `kind='resolved'` journal entry carrying `private_open_url`).
+        let open_pr_need: crate::needs_human::DeclaredNeed = serde_json::from_value(json!({
+            "kind": "pr_approval",
+            "title": "Approve PR 201",
+            "url": fx.private_open_url,
+        }))?;
+        let resolved_pr_need: crate::needs_human::DeclaredNeed = serde_json::from_value(json!({
+            "kind": "pr_approval",
+            "title": "Resolved PR 201 Card",
+            "url": fx.private_open_url,
+        }))?;
+        store.declare_needs(&fx.public_id, None, &[open_pr_need, resolved_pr_need])?;
+        store.resolve_need(
+            &fx.public_id,
+            crate::needs_human::ResolveNeed {
+                need: "Resolved PR 201 Card".into(),
+            },
+        )?;
+
+        // `on_behalf` (`data.actor`) and `acknowledged` (`data.parent`) journal entries on
+        // `public_id` whose `text` embeds the private thread's title.
+        store.conn.execute(
+            "INSERT INTO journal(thread_id, kind, text, data) VALUES(?1, 'on_behalf', ?2, ?3)",
+            rusqlite::params![
+                &fx.public_id,
+                "stop by SECRET_PRIVATE_OWNER (captain)",
+                json!({"actor": fx.private_owner, "action": "stop"}).to_string(),
+            ],
+        )?;
+        store.conn.execute(
+            "INSERT INTO journal(thread_id, kind, text, data) VALUES(?1, 'acknowledged', ?2, ?3)",
+            rusqlite::params![
+                &fx.public_id,
+                "Acknowledged by SECRET_PRIVATE_OWNER",
+                json!({"parent": fx.private_owner}).to_string(),
+            ],
+        )?;
+
+        // Real git repository with a linked git worktree owned ONLY by `private_owner`, plus a
+        // separate `secret-private-project` workspace owned only by `private_owner`.
+        let git_repo = fx._workspace.path().join("public-git-repo");
+        let private_wt = fx._workspace.path().join("private-wt");
+        let private_only_proj = fx._workspace.path().join("secret-private-project");
+        std::fs::create_dir_all(&git_repo)?;
+        std::fs::create_dir_all(&private_only_proj)?;
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+            vec!["commit", "--allow-empty", "-q", "-m", "init"],
+            vec![
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "private-branch",
+                private_wt.to_str().unwrap(),
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&git_repo)
+                .status()?;
+            assert!(status.success(), "git {args:?} failed");
+        }
+        // Bind `private_owner` to `private_only_proj` first (leaving a workspace row) and then
+        // to `private_wt` (so `worktrees` sees `private_owner` as owner of `private_wt`).
+        for path in [&private_only_proj, &private_wt] {
+            store.bind(
+                &fx.private_owner,
+                crate::model::Workspace {
+                    cwd: path.display().to_string(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+        }
+
+        // Newer `pr_preview_cache` entry for `private_open_url`.
+        store.write_pr_preview_cache(
+            fx.private_open_url,
+            "pr",
+            &json!({
+                "id": fx.private_open_url,
+                "url": fx.private_open_url,
+                "number": 201,
+                "title": "SECRET_CACHED_PREVIEW_TITLE",
+                "state": "OPEN",
+            }),
+            "2099-01-01T00:00:00Z",
+        )?;
+
+        // Warp containing both `public_id` and `private_owner`.
+        let warp = store.create_warp("Shared Warp")?;
+        store.assign_warp(&fx.public_id, Some(&warp.id))?;
+        store.assign_warp(&fx.private_owner, Some(&warp.id))?;
+
+        private_plan_id = store
+            .plans()?
+            .get("plans")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .find(|p| p["threadId"] == json!(fx.private_owner))
+            .and_then(|p| p["id"].as_str())
+            .expect("private plan id")
+            .to_owned();
+    }
+
+    let git_repo = fx._workspace.path().join("public-git-repo");
+    let extra_forbidden = [
+        private_ancestor_via_url,
+        foreign_via_url,
+        leaked_short_name_url,
+        "secret-org",
+        "secret-private-project",
+        "SECRET_PRIVATE_ANCESTOR_PR",
+        "SECRET_FOREIGN_HARDWARE_PR",
+        "SECRET_CACHED_PREVIEW_TITLE",
+        "SECRET_NONCANON_STORED_PR",
+        "SECRET_NONCANON_CACHED_PREVIEW",
+        "SECRET_FROM_PRIVATE_PEER_SENDER",
+        "Resolved PR 201 Card",
+        private_plan_id.as_str(),
+    ];
+    let check_clean = |label: &str, reply: &Value| {
+        fx.assert_no_leaks(label, reply);
+        let rendered = reply.to_string();
+        for secret in extra_forbidden {
+            assert!(
+                !rendered.contains(secret),
+                "{label} leaked `{secret}`: {rendered}"
+            );
+        }
+    };
+    let check_err_clean = |label: &str, err: &anyhow::Error| {
+        let rendered = json!(format!("{err:#}"));
+        check_clean(label, &rendered);
+    };
+
+    let policy = incompatible_peer_policies()[1].1.clone();
+    let call_peer = |tid: &str, op: &str, input: Value| {
+        let core = fx.core.clone();
+        let policy = policy.clone();
+        let tid = tid.to_owned();
+        let op = op.to_owned();
+        async move {
+            crate::session::handle_in_with_policy(
+                &core,
+                Actor::Peer("remote-peer".into()),
+                Request::Workflow {
+                    thread_id: tid,
+                    operation: op,
+                    input: Some(input),
+                },
+                None,
+                policy,
+            )
+            .await
+        }
+    };
+
+    // Every single built-in op in `crate::workflow::REPLAY` must be classified and checked.
+    let mut covered: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (op, _) in crate::workflow::REPLAY {
+        covered.insert(*op);
+        match *op {
+            "details" => {
+                // Header, full, agent records, and agent state views on public parent + public child.
+                for (tid, label, input) in [
+                    (
+                        fx.public_id.as_str(),
+                        "details(header, public_id)",
+                        json!({"since": fx.details_token}),
+                    ),
+                    (
+                        fx.public_id.as_str(),
+                        "details(full, public_id)",
+                        json!({"view": "full"}),
+                    ),
+                    (
+                        fx.public_id.as_str(),
+                        "details(records, public_id)",
+                        json!({"id": fx.public_id, "view": "records", "agentRead": true}),
+                    ),
+                    (
+                        public_child.as_str(),
+                        "details(header, public_child)",
+                        json!({}),
+                    ),
+                    (
+                        public_child.as_str(),
+                        "details(full, public_child)",
+                        json!({"view": "full"}),
+                    ),
+                    (
+                        public_child.as_str(),
+                        "details(records, public_child)",
+                        json!({"id": public_child, "view": "records", "agentRead": true}),
+                    ),
+                    (
+                        public_child.as_str(),
+                        "details(state, public_child)",
+                        json!({"id": public_child, "view": "state", "agentRead": true}),
+                    ),
+                ] {
+                    let reply = call_peer(tid, "details", input).await?;
+                    check_clean(label, &reply);
+                    if label.contains("state") {
+                        assert!(
+                            reply["parent"].is_null(),
+                            "{label} root parent not scrubbed: {reply}"
+                        );
+                    } else {
+                        assert_eq!(reply["referencePrs"], json!(null), "{label}: {reply}");
+                    }
+                }
+                assert!(
+                    call_peer(&fx.private_owner, "details", json!({}))
+                        .await
+                        .is_err()
+                );
+            }
+            "refresh_prs" => {
+                // Public child of private ancestor: `refresh_prs` must NOT expose private ancestor PR
+                // in `referencePrs` (must degrade to `null`).
+                let reply =
+                    call_peer(&public_child, "refresh_prs", json!({"automatic": true})).await?;
+                check_clean("refresh_prs(public_child)", &reply);
+                assert_eq!(
+                    reply["referencePrs"],
+                    json!(null),
+                    "refresh_prs on public child of private ancestor must return referencePrs: null: {reply}"
+                );
+                assert!(
+                    call_peer(&fx.private_owner, "refresh_prs", json!({"automatic": true}))
+                        .await
+                        .is_err()
+                );
+            }
+            "thread_prs" => {
+                for tid in [fx.public_id.as_str(), public_child.as_str()] {
+                    let reply = call_peer(tid, "thread_prs", json!({"listed": []})).await?;
+                    check_clean(&format!("thread_prs({tid})"), &reply);
+                }
+                assert!(
+                    call_peer(&fx.private_owner, "thread_prs", json!({}))
+                        .await
+                        .is_err()
+                );
+            }
+            "plans" => {
+                for input in [
+                    json!({"since": fx.plans_full_token}),
+                    json!({"summaries": true, "since": fx.plans_summary_token}),
+                ] {
+                    let reply = call_peer("", "plans", input).await?;
+                    check_clean("plans", &reply);
+                }
+            }
+            "pr_index" => {
+                for input in [
+                    json!({"since": fx.pr_all_token}),
+                    json!({"openOnly": true, "since": fx.pr_open_token}),
+                ] {
+                    let reply = call_peer("", "pr_index", input).await?;
+                    check_clean("pr_index", &reply);
+                }
+            }
+            "state" => {
+                let reply = call_peer("", "state", json!({})).await?;
+                check_clean("state", &reply);
+            }
+            "status_activity" => {
+                let reply = call_peer("", "status_activity", json!({"local": true})).await?;
+                check_clean("status_activity", &reply);
+            }
+            "activity" => {
+                let reply = call_peer(
+                    "",
+                    "activity",
+                    json!({"from": "2020-01-01T00:00:00Z", "to": "2099-01-01T00:00:00Z"}),
+                )
+                .await?;
+                check_clean("activity", &reply);
+            }
+            "resolved_decisions" => {
+                let reply = call_peer(&fx.public_id, "resolved_decisions", json!({})).await?;
+                check_clean("resolved_decisions(public_id)", &reply);
+                assert!(
+                    call_peer(&fx.private_owner, "resolved_decisions", json!({}))
+                        .await
+                        .is_err()
+                );
+            }
+            "warp" => {
+                let reply = call_peer(&fx.public_id, "warp", json!({"op": "list"})).await?;
+                check_clean("warp(list)", &reply);
+                assert!(
+                    call_peer(&fx.private_owner, "warp", json!({"op": "list"}))
+                        .await
+                        .is_err()
+                );
+            }
+            "watch" => {
+                let reply = call_peer(&fx.public_id, "watch", json!({"op": "list"})).await?;
+                check_clean("watch(list)", &reply);
+                assert!(
+                    call_peer(&fx.private_owner, "watch", json!({"op": "list"}))
+                        .await
+                        .is_err()
+                );
+            }
+            "pr_preview" => {
+                // Requesting preview of a PR owned by `private_owner` (including alternate URL
+                // variants and canonical queries against non-canonical stored rows) must be
+                // refused even when `pr_preview_cache` has a fresh entry, and the error itself
+                // must never echo the withheld URL or any private metadata.
+                for url in [
+                    fx.private_open_url.to_owned(),
+                    format!("{}/", fx.private_open_url),
+                    format!("{}/files", fx.private_open_url),
+                    "https://github.com/org/repo/pull/202".to_owned(),
+                ] {
+                    let err =
+                        call_peer("", "pr_preview", json!({"url": url, "classifyNotPr": true}))
+                            .await
+                            .expect_err("pr_preview must refuse withheld PR URL variant");
+                    check_err_clean("pr_preview(err)", &err);
+                }
+            }
+            "plan" => {
+                let err = call_peer("", "plan", json!({"id": private_plan_id}))
+                    .await
+                    .expect_err("plan must refuse private plan id");
+                check_err_clean("plan(err)", &err);
+            }
+            "read_brief" => {
+                let err = call_peer("", "read_brief", json!({}))
+                    .await
+                    .expect_err("read_brief must be refused for peers");
+                check_err_clean("read_brief(err)", &err);
+            }
+            "analytics" => {
+                let reply = call_peer(
+                    "",
+                    "analytics",
+                    json!({
+                        "from": "2026-12-09T00:00:00Z",
+                        "to": "2026-12-11T00:00:00Z",
+                        "bucket": 86400,
+                        "hosts": false
+                    }),
+                )
+                .await?;
+                check_clean("analytics", &reply);
+            }
+            "projects" => {
+                let reply = call_peer("", op, json!({})).await?;
+                check_clean(op, &reply);
+                let roots: Vec<&str> = reply
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|p| p["root"].as_str())
+                    .collect();
+                assert!(
+                    roots.iter().all(|r| !r.contains("secret-private-project")),
+                    "projects leaked private-only workspace root: {reply}"
+                );
+            }
+            "worktrees" => {
+                let reply =
+                    call_peer("", op, json!({"project": git_repo.display().to_string()})).await?;
+                check_clean(op, &reply);
+                let wt = reply
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|w| {
+                        w["path"]
+                            .as_str()
+                            .is_some_and(|p| p.ends_with("private-wt"))
+                    })
+                    .expect("private worktree entry should still be listed");
+                assert!(
+                    wt["owner"].is_null(),
+                    "worktree owned only by private thread must have owner: null: {wt}"
+                );
+                assert!(
+                    call_peer(&fx.private_owner, op, json!({})).await.is_err(),
+                    "worktrees targeting private thread must be refused"
+                );
+            }
+            "worktree_defaults" => {
+                let reply =
+                    call_peer("", op, json!({"project": git_repo.display().to_string()})).await?;
+                check_clean(op, &reply);
+            }
+            "project_root" => {
+                let reply =
+                    call_peer("", op, json!({"path": git_repo.display().to_string()})).await?;
+                check_clean(op, &reply);
+            }
+            "github_commits" => {
+                let reply =
+                    call_peer("", op, json!({"repository": "acme/widgets", "shas": []})).await?;
+                check_clean(op, &reply);
+            }
+            "github_repositories" => {
+                // Invalid owner rejects cleanly without hitting GitHub; verify allowlist check runs.
+                assert!(
+                    call_peer("", op, json!({"owner": "invalid/owner"}))
+                        .await
+                        .is_err()
+                );
+            }
+            "import_candidates" => {
+                // Pure local filesystem/Cursor-DB scan carrying no River Pilot thread records.
+                if let Ok(reply) = call_peer(
+                    "",
+                    op,
+                    json!({"cwd": fx._workspace.path().display().to_string()}),
+                )
+                .await
+                {
+                    check_clean(op, &reply);
+                }
+            }
+            "pr_status" | "watch_pr" | "pr_check_log" | "merge_pr" => {
+                // Targeting a private thread directly, passing a withheld PR URL (or variant),
+                // or resolving an implicit attachment on a public thread attached `via` a private
+                // child must all be refused before contacting the forge — and the error text
+                // itself must contain NO withheld URL, repo name, or thread ID.
+                let priv_err = call_peer(&fx.private_owner, op, json!({}))
+                    .await
+                    .expect_err("peer workflow targeting private thread must be refused");
+                check_err_clean(&format!("{op}(private_owner err)"), &priv_err);
+                let implicit_err = call_peer(&fx.public_id, op, json!({}))
+                    .await
+                    .expect_err("implicit withheld PR attachment on public thread must be refused");
+                check_err_clean(&format!("{op}(implicit err)"), &implicit_err);
+                assert!(
+                    implicit_err
+                        .to_string()
+                        .contains("does not support all flags on this pull request")
+                        || implicit_err
+                            .to_string()
+                            .contains("Not available on this host"),
+                    "{op} implicit withheld PR should fail on privacy guard, got: {implicit_err}"
+                );
+                for url in [
+                    fx.private_open_url.to_owned(),
+                    format!("{}/files", fx.private_open_url),
+                    "https://github.com/org/repo/pull/202".to_owned(),
+                ] {
+                    let explicit_err = call_peer(&fx.public_id, op, json!({"url": url}))
+                        .await
+                        .expect_err("explicit withheld PR URL must be refused");
+                    check_err_clean(&format!("{op}(explicit err)"), &explicit_err);
+                }
+            }
+            // Thread-scoped mutations, external-forge ops, and agent-only tools: calling with
+            // `private_owner` as target thread must always be refused before execution.
+            "sleep_thread"
+            | "thread_instructions"
+            | "set_thread_instructions"
+            | "scratchpad"
+            | "wake_thread"
+            | "persist"
+            | "delegate"
+            | "board"
+            | "resolve_need"
+            | "ask_question"
+            | "answer_question"
+            | "dismiss_question"
+            | "commit"
+            | "thread_diff"
+            | "ui"
+            | "create_plan"
+            | "create_brief"
+            | "update_brief"
+            | "set_brief_state"
+            | "set_brief_states"
+            | "export_artifact"
+            | "update_plan"
+            | "update_note"
+            | "trash_plan"
+            | "restore_plan"
+            | "build_plan"
+            | "milestone"
+            | "revisions"
+            | "export"
+            | "switch_workspace"
+            | "workspace"
+            | "bind"
+            | "create"
+            | "attach_pr"
+            | "detach_pr"
+            | "discover_prs"
+            | "create_worktree"
+            | "recreate_worktree"
+            | "dismiss_setup"
+            | "retry_setup"
+            | "restore"
+            | "import"
+            | "chatgpt"
+            | "daily"
+            | "recall"
+            | "memory_tree"
+            | "memory_read"
+            | "file_memory"
+            | "propose_memory"
+            | "revise_memory"
+            | "accept_memory"
+            | "memory_usage"
+            | "memory_transcript"
+            | "dream_findings"
+            | "dream_report"
+            | "remember"
+            | "forget"
+            | "web_search"
+            | "simulator"
+            | "style_warp"
+            | "style_thread" => {
+                let err = call_peer(&fx.private_owner, op, json!({}))
+                    .await
+                    .expect_err("peer workflow targeting private thread must be refused");
+                check_err_clean(&format!("{op}(private_owner err)"), &err);
+            }
+            other => {
+                panic!(
+                    "Unclassified workflow op `{other}` in workflow::REPLAY — add peer privacy coverage!"
+                );
+            }
+        }
+    }
+    assert_eq!(covered.len(), crate::workflow::REPLAY.len());
+
+    // Verify the catch-all serialized UUID backstop refuses any peer reply that carries a
+    // withheld thread ID in an unrecognized field.
+    {
+        struct MutatorGuard(String);
+        impl Drop for MutatorGuard {
+            fn drop(&mut self) {
+                crate::session::set_peer_workflow_reply_mutator(&self.0, None);
+            }
+        }
+        let _guard = MutatorGuard(fx.core.state.host.clone());
+        let leaked_id = fx.private_owner.clone();
+        crate::session::set_peer_workflow_reply_mutator(
+            &fx.core.state.host,
+            Some(Box::new(move |reply: &mut Value| {
+                reply["unexpectedCustomField"] = json!(format!("leak:{leaked_id}"));
+            })),
+        );
+        let refused = call_peer(&fx.public_id, "details", json!({})).await;
+        assert!(
+            refused.is_err(),
+            "catch-all serialized UUID backstop must refuse injected withheld thread ID, got {refused:?}"
+        );
+    }
+
+    // Verify allowlisted ops (`worktree_defaults`) still enforce the post-read `is_subset` guard
+    // if a thread turns private while the op runs.
+    {
+        struct PostGuard(String);
+        impl Drop for PostGuard {
+            fn drop(&mut self) {
+                crate::session::set_peer_workflow_post_hook(&self.0, None);
+            }
+        }
+        let _guard = PostGuard(fx.core.state.host.clone());
+        let flip_tid = uuid::Uuid::new_v4().to_string();
+        fx.core.state.store.lock().create(
+            &flip_tid,
+            "Allowlist Flip Thread",
+            crate::model::Workspace {
+                cwd: fx._workspace.path().display().to_string(),
+                repository: None,
+                branch: None,
+                head: None,
+                dirty: false,
+                observed_at: String::new(),
+                remote: None,
+            },
+        )?;
+        let hook_core = fx.core.clone();
+        let hook_tid = flip_tid.clone();
+        crate::session::set_peer_workflow_post_hook(
+            &fx.core.state.host,
+            Some(Box::new(move || {
+                let mut store = hook_core.state.store.lock();
+                store.set_flag(&hook_tid, "private", true).unwrap();
+            })),
+        );
+        let refused = call_peer(
+            "",
+            "worktree_defaults",
+            json!({"project": git_repo.display().to_string()}),
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "allowlisted op must enforce post-read is_subset privacy guard, got {refused:?}"
+        );
+    }
+
+    // Scalar `null` reply (missing `plan`) must stay `null` when `withheld` is non-empty, not
+    // mutate into an object through field indexing.
+    {
+        let missing = call_peer("", "plan", json!({"id": "nonexistent-plan-id"})).await?;
+        assert!(
+            missing.is_null(),
+            "missing plan reply must remain null for peers with withheld threads, got {missing}"
+        );
+    }
+
+    // Verify clean mentions of `/pull/101` survive even while `/pull/10` is withheld (no prefix
+    // collision), whereas inline code, fenced code, link text, heading, spaced `o/r #N`,
+    // scheme-less URLs, and withheld-sender `PeerEvent` items are all stripped.
+    {
+        let prs_reply = call_peer(&fx.public_id, "thread_prs", json!({})).await?;
+        check_clean("thread_prs(snippet sanitization)", &prs_reply);
+        let pr101 = prs_reply["owned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["number"] == 101)
+            .expect("public PR #101 should be retained");
+        let snippets: Vec<&str> = pr101["mentions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["snippet"].as_str())
+            .collect();
+        assert!(
+            snippets
+                .iter()
+                .any(|s| s.contains("Clean reference to https://github.com/org/repo/pull/101")),
+            "withheld /pull/10 must not prefix-collide with clean /pull/101 snippet: {snippets:?}"
+        );
+        assert!(
+            snippets.iter().all(|s| {
+                !s.contains("secret-org")
+                    && !s.contains("pull/201")
+                    && !s.contains("#1137")
+                    && !s.contains("SECRET_FROM_PRIVATE_PEER_SENDER")
+            }),
+            "sanitized snippets leaked withheld PR reference or sender text: {snippets:?}"
+        );
+    }
+
+    // Verify central peer workflow error sanitizer replaces ANY error message containing a
+    // withheld thread ID, title, PR URL, inline code, fenced code, link label, heading, spaced
+    // reference, or scheme-less URL with a generic refusal — even if the private thread is
+    // hard-deleted mid-request before the error returns.
+    {
+        struct ErrGuard(String);
+        impl Drop for ErrGuard {
+            fn drop(&mut self) {
+                crate::session::set_peer_workflow_error_injector(&self.0, None);
+            }
+        }
+        let _guard = ErrGuard(fx.core.state.host.clone());
+        for leaked_err in [
+            format!("failed reading thread {}", fx.private_owner),
+            "cannot open SECRET_PRIVATE_OWNER".to_owned(),
+            format!("gh failed on {}", fx.private_open_url),
+            "rate limit for secret-org/hardware #1137".to_owned(),
+            "failed parsing `secret-org/hardware#1137`".to_owned(),
+            "see [secret-org/hardware#1137](https://example.com)".to_owned(),
+            "# secret-org/hardware#1137".to_owned(),
+            "unexpected status at github.com/org/repo/pull/201".to_owned(),
+            "gh api error: https://api.github.com/repos/org/repo/pulls/201 returned 404".to_owned(),
+        ] {
+            let msg = leaked_err.clone();
+            crate::session::set_peer_workflow_error_injector(
+                &fx.core.state.host,
+                Some(Box::new(move || anyhow::anyhow!("{msg}"))),
+            );
+            let sanitized = call_peer(&fx.public_id, "details", json!({}))
+                .await
+                .expect_err("injected error must return Err");
+            check_err_clean("central error sanitizer", &sanitized);
+            assert_eq!(
+                sanitized.to_string(),
+                "Not available on this host",
+                "withheld leak in error `{leaked_err}` must be replaced with generic refusal"
+            );
+        }
+
+        // Precision checks:
+        // - Withheld `/pull/10` must NOT scrub an unrelated error about public `/pull/101`.
+        // - Private thread titles shorter than 4 chars (`"Fix"`) or non-whole-word substrings
+        //   (`"Plan"` inside `"Planning"`) must NOT scrub unrelated errors, while whole-word
+        //   4-char title `"Plan"` MUST scrub.
+        {
+            let short_tid = uuid::Uuid::new_v4().to_string();
+            let word_tid = uuid::Uuid::new_v4().to_string();
+            let mut store = fx.core.state.store.lock();
+            for (tid, title) in [(&short_tid, "Fix"), (&word_tid, "Plan")] {
+                store.create(
+                    tid,
+                    title,
+                    crate::model::Workspace {
+                        cwd: fx._workspace.path().display().to_string(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        observed_at: String::new(),
+                        remote: None,
+                    },
+                )?;
+                store.set_flag(tid, "private", true)?;
+            }
+        }
+        for safe_err in [
+            "Error fetching https://github.com/org/repo/pull/101",
+            "Fix failed on public worktree",
+            "Planning timed out",
+        ] {
+            let msg = safe_err.to_owned();
+            crate::session::set_peer_workflow_error_injector(
+                &fx.core.state.host,
+                Some(Box::new(move || anyhow::anyhow!("{msg}"))),
+            );
+            let err = call_peer(&fx.public_id, "details", json!({}))
+                .await
+                .expect_err("injected error must return Err");
+            assert_eq!(
+                err.to_string(),
+                safe_err,
+                "unrelated error `{safe_err}` must not be falsely scrubbed"
+            );
+        }
+        crate::session::set_peer_workflow_error_injector(
+            &fx.core.state.host,
+            Some(Box::new(|| anyhow::anyhow!("Failed to open Plan."))),
+        );
+        let scrubbed_word = call_peer(&fx.public_id, "details", json!({}))
+            .await
+            .expect_err("injected whole-word 4-char title error must return Err");
+        assert_eq!(scrubbed_word.to_string(), "Not available on this host");
+    }
+
+    // Interleaved `CloseThread` (`delete_empty_thread`) mid-read must fail closed ("privacy
+    // changed while reading") on EVERY peer workflow op — including ops without a read snapshot
+    // (`activity`, `status_activity`, `plans`, `pr_index`, `analytics`) as well as `state`.
+    {
+        struct PostGuard(String);
+        impl Drop for PostGuard {
+            fn drop(&mut self) {
+                crate::session::set_peer_workflow_post_hook(&self.0, None);
+            }
+        }
+        let _guard = PostGuard(fx.core.state.host.clone());
+        for (op, input) in [
+            ("state", json!({})),
+            (
+                "activity",
+                json!({"from": "2020-01-01T00:00:00Z", "to": "2099-01-01T00:00:00Z"}),
+            ),
+            ("status_activity", json!({"local": true})),
+            ("plans", json!({})),
+            ("pr_index", json!({})),
+            (
+                "analytics",
+                json!({
+                    "from": "2026-12-09T00:00:00Z",
+                    "to": "2026-12-11T00:00:00Z",
+                    "bucket": 86400,
+                    "hosts": false
+                }),
+            ),
+        ] {
+            let closed_private_id = uuid::Uuid::new_v4().to_string();
+            {
+                let mut store = fx.core.state.store.lock();
+                store.create(
+                    &closed_private_id,
+                    "SECRET_CLOSED_PRIVATE_THREAD",
+                    crate::model::Workspace {
+                        cwd: fx._workspace.path().display().to_string(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        observed_at: String::new(),
+                        remote: None,
+                    },
+                )?;
+                store.set_flag(&closed_private_id, "private", true)?;
+            }
+            let hook_core = fx.core.clone();
+            let hook_tid = closed_private_id.clone();
+            crate::session::set_peer_workflow_post_hook(
+                &fx.core.state.host,
+                Some(Box::new(move || {
+                    let mut store = hook_core.state.store.lock();
+                    assert!(
+                        store.delete_empty_thread(&hook_tid).unwrap().is_some(),
+                        "empty private thread should hard-delete cleanly"
+                    );
+                })),
+            );
+            let err = call_peer("", op, input)
+                .await
+                .expect_err("mid-read CloseThread of private thread must fail closed");
+            check_err_clean(&format!("{op}(CloseThread err)"), &err);
+            assert!(
+                err.to_string().contains("privacy changed while reading"),
+                "{op} mid-read CloseThread should fail closed on privacy guard, got: {err}"
+            );
+        }
+    }
+
+    // Interleaved `records::delete_thread_rows` (both standalone and nested inside
+    // `Store::atomically` savepoint) commits a SQLite tombstone atomically with the delete and
+    // fails closed on in-flight peer reads; rolling back leaves NO tombstone and subsequent peer
+    // reads succeed.
+    {
+        struct PostGuard(String);
+        impl Drop for PostGuard {
+            fn drop(&mut self) {
+                crate::session::set_peer_workflow_post_hook(&self.0, None);
+            }
+        }
+        let _guard = PostGuard(fx.core.state.host.clone());
+        for (nested_savepoint, op, input) in [
+            (
+                false,
+                "activity",
+                json!({"from": "2020-01-01T00:00:00Z", "to": "2099-01-01T00:00:00Z"}),
+            ),
+            (true, "plans", json!({})),
+        ] {
+            let abandoned_fork_id = uuid::Uuid::new_v4().to_string();
+            {
+                let mut store = fx.core.state.store.lock();
+                store.create(
+                    &abandoned_fork_id,
+                    "SECRET_ABANDONED_PRIVATE_FORK",
+                    crate::model::Workspace {
+                        cwd: fx._workspace.path().display().to_string(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        observed_at: String::new(),
+                        remote: None,
+                    },
+                )?;
+                store.set_flag(&abandoned_fork_id, "private", true)?;
+            }
+            let hook_core = fx.core.clone();
+            let hook_tid = abandoned_fork_id.clone();
+            crate::session::set_peer_workflow_post_hook(
+                &fx.core.state.host,
+                Some(Box::new(move || {
+                    let mut store = hook_core.state.store.lock();
+                    if nested_savepoint {
+                        store
+                            .atomically("nested_delete_test", |s| {
+                                crate::records::delete_thread_rows(&s.conn, &hook_tid)
+                            })
+                            .unwrap();
+                    } else {
+                        crate::records::delete_thread_rows(&store.conn, &hook_tid).unwrap();
+                    }
+                })),
+            );
+            let err = call_peer("", op, input)
+                .await
+                .expect_err("mid-read delete_thread_rows of private thread must fail closed");
+            check_err_clean(&format!("{op}(delete_thread_rows err)"), &err);
+            assert!(
+                err.to_string().contains("privacy changed while reading"),
+                "{op} mid-read delete_thread_rows should fail closed on privacy guard, got: {err}"
+            );
+        }
+
+        // Rollback test: a rolled-back delete must leave NO tombstone in `flagged_deletions`
+        // and must not affect subsequent peer reads.
+        let rollback_tid = uuid::Uuid::new_v4().to_string();
+        let host_for_rb = fx.core.state.host.clone();
+        let seq_before_rb: i64 = {
+            let mut store = fx.core.state.store.lock();
+            store.create(
+                &rollback_tid,
+                "SECRET_ROLLBACK_PRIVATE",
+                crate::model::Workspace {
+                    cwd: fx._workspace.path().display().to_string(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+            store.set_flag(&rollback_tid, "private", true)?;
+            let before = store.max_flagged_deletion_seq()?;
+            let rb: Result<()> = store.atomically("rollback_delete_test", |s| {
+                crate::records::delete_thread_rows(&s.conn, &rollback_tid)?;
+                // Even inside the uncommitted transaction, the in-memory flag cache must still
+                // hold the private thread's flags so live events stay withheld from peers.
+                assert!(
+                    crate::store::cached_thread_flags(&host_for_rb, &rollback_tid)
+                        .is_some_and(|f| f.contains("private")),
+                    "FLAGGED_THREADS cache must not clear before outer transaction commits"
+                );
+                anyhow::bail!("forced rollback");
+            });
+            assert!(rb.is_err());
+            assert!(
+                store.thread(&rollback_tid).is_ok(),
+                "rolled-back delete must preserve thread row"
+            );
+            assert!(
+                crate::store::cached_thread_flags(&host_for_rb, &rollback_tid)
+                    .is_some_and(|f| f.contains("private")),
+                "rolled-back delete must leave private thread flags in FLAGGED_THREADS cache"
+            );
+            before
+        };
+        let seq_after_rb = fx.core.state.reader.lock().max_flagged_deletion_seq()?;
+        assert_eq!(
+            seq_after_rb, seq_before_rb,
+            "rolled-back delete must not leave a tombstone in flagged_deletions"
+        );
+        let plans_after_rb = call_peer("", "plans", json!({})).await?;
+        check_clean("plans(after rolled-back delete)", &plans_after_rb);
+
+        // Non-text `flags` JSON (`flags: 42`) must not cause `delete_thread_rows` to fail.
+        {
+            let bad_flags_tid = uuid::Uuid::new_v4().to_string();
+            let mut store = fx.core.state.store.lock();
+            store.create(
+                &bad_flags_tid,
+                "Bad Flags Thread",
+                crate::model::Workspace {
+                    cwd: fx._workspace.path().display().to_string(),
+                    repository: None,
+                    branch: None,
+                    head: None,
+                    dirty: false,
+                    observed_at: String::new(),
+                    remote: None,
+                },
+            )?;
+            store.conn.execute(
+                "UPDATE threads SET body = json_set(body, '$.flags', 42) WHERE id = ?1",
+                [&bad_flags_tid],
+            )?;
+            crate::records::delete_thread_rows(&store.conn, &bad_flags_tid)?;
+        }
+
+        // B1 regression: both raw SAVEPOINT paths in `replica.rs` (`write_runtime_run` with a
+        // 2-event batch containing `threadDeleted`, and `apply_snapshot_to` dropping a flagged
+        // replica via `replica_retain`) commit tombstones atomically without stranding any state,
+        // so subsequent peer `plans` reads succeed cleanly.
+        {
+            let peer_host = "peer-host-b1";
+            let rep_event_id = uuid::Uuid::new_v4().to_string();
+            let rep_snap_id = uuid::Uuid::new_v4().to_string();
+            let template = fx.core.state.store.lock().thread(&fx.public_id)?;
+            let make_replica = |tid: &str, title: &str| {
+                let mut t = template.clone();
+                t.id = tid.to_owned();
+                t.host = peer_host.to_owned();
+                t.title = title.to_owned();
+                t.parent = None;
+                t.warp = None;
+                t.flags = std::collections::BTreeSet::from(["private".to_owned()]);
+                t
+            };
+            {
+                let mut store = fx.core.state.store.lock();
+                store.replica_put_thread(&make_replica(&rep_event_id, "SECRET_REP_EVENT"))?;
+                store.replica_put_thread(&make_replica(&rep_snap_id, "SECRET_REP_SNAP"))?;
+
+                let seq_before_events = store.max_flagged_deletion_seq()?;
+                let mut events = vec![
+                    json!({"kind": "threadDeleted", "threadId": "nonexistent-peer-thread"}),
+                    json!({"kind": "threadDeleted", "threadId": rep_event_id}),
+                ];
+                let written = crate::replica::write_runtime_run(&mut store, peer_host, &mut events);
+                assert!(
+                    written.iter().all(Result::is_ok),
+                    "2-event batch with threadDeleted should succeed: {written:?}"
+                );
+                assert!(store.thread(&rep_event_id).is_err());
+                assert!(
+                    store.max_flagged_deletion_seq()? > seq_before_events,
+                    "write_runtime_run threadDeleted must commit tombstone row"
+                );
+            }
+            let plans_after_events = call_peer("", "plans", json!({})).await?;
+            check_clean(
+                "plans(after 2-event replica threadDeleted)",
+                &plans_after_events,
+            );
+
+            {
+                let mut store = fx.core.state.store.lock();
+                let seq_before_snap = store.max_flagged_deletion_seq()?;
+                let applied = crate::replica::apply_snapshot_to(
+                    &mut store,
+                    peer_host,
+                    &json!({"threads": [], "warps": []}),
+                )?;
+                assert!(
+                    applied.dropped.contains(&rep_snap_id),
+                    "apply_snapshot_to replica_retain must drop flagged replica"
+                );
+                assert!(
+                    store.max_flagged_deletion_seq()? > seq_before_snap,
+                    "apply_snapshot_to replica_retain must commit tombstone row"
+                );
+            }
+            let plans_after_snap = call_peer("", "plans", json!({})).await?;
+            check_clean("plans(after snapshot replica_retain)", &plans_after_snap);
+
+            // Rolled-back `apply_snapshot_to` (drops a flagged replica via `replica_retain`, then
+            // fails on a malformed `queued` entry without an `id`) must retain the replica's
+            // flags in `FLAGGED_THREADS` so live events stay withheld.
+            let rb_snap_rep_id = uuid::Uuid::new_v4().to_string();
+            let kept_rep_id = uuid::Uuid::new_v4().to_string();
+            {
+                let mut store = fx.core.state.store.lock();
+                store.replica_put_thread(&make_replica(&rb_snap_rep_id, "SECRET_RB_SNAP_REP"))?;
+                let mut kept_rep = make_replica(&kept_rep_id, "Kept Replica");
+                kept_rep.flags.clear();
+                let failed_snap = json!({
+                    "threads": [kept_rep],
+                    "warps": [],
+                    "queued": [{"threadId": kept_rep_id, "prompt": "missing id triggers rollback"}],
+                });
+                assert!(
+                    crate::replica::apply_snapshot_to(&mut store, peer_host, &failed_snap).is_err()
+                );
+                assert!(store.thread(&rb_snap_rep_id).is_ok());
+                assert!(
+                    crate::store::cached_thread_flags(&fx.core.state.host, &rb_snap_rep_id)
+                        .is_some_and(|f| f.contains("private")),
+                    "rolled-back apply_snapshot_to must preserve flagged replica in FLAGGED_THREADS cache"
+                );
+            }
+        }
+
+        // Global privacy epoch & single-PR / mutation operations (`watch_pr`, `pr_status`,
+        // `pr_check_log`, `merge_pr`, `create_plan`, `commit`):
+        // 1. Real privacy changes during `watch_pr` return a retryable refusal, while repeated
+        //    unchanged-flag saves on private threads do NOT bump the epoch.
+        // 2. Attaching a previously unattached PR to a private thread during `pr_status` MUST be
+        //    caught by the post-read PR URL ownership recheck.
+        // 3. A successful `merge_pr` must NEVER be reported as failed when an unrelated private
+        //    thread is created or deleted during the merge.
+        // 4. An error on a target thread that turns private mid-request (with no ID/title/URL in
+        //    the error text, e.g. `No check named ...; checks: ...`) must still be replaced with
+        //    the generic refusal.
+        {
+            struct PrHookGuard(String);
+            impl Drop for PrHookGuard {
+                fn drop(&mut self) {
+                    crate::session::set_peer_workflow_post_hook(&self.0, None);
+                    crate::session::set_peer_workflow_execute_stub(&self.0, None);
+                }
+            }
+            let _guard = PrHookGuard(fx.core.state.host.clone());
+
+            // 1. Global privacy epoch: creating/flagging/deleting ANY private thread during
+            //    `watch_pr` returns a retryable generic error with no leaked content.
+            let public_merged_url = "https://github.com/org/repo/pull/102";
+            let watch_core = fx.core.clone();
+            let watch_cwd = fx._workspace.path().display().to_string();
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |_| {
+                    Ok(json!({
+                        "events": ["closed"],
+                        "timedOut": false,
+                        "pr": {"url": public_merged_url, "state": "MERGED"}
+                    }))
+                })),
+            );
+            crate::session::set_peer_workflow_post_hook(
+                &fx.core.state.host,
+                Some(Box::new(move || {
+                    let temp_priv = uuid::Uuid::new_v4().to_string();
+                    let mut store = watch_core.state.store.lock();
+                    store
+                        .create(
+                            &temp_priv,
+                            "Unrelated Private During Watch",
+                            crate::model::Workspace {
+                                cwd: watch_cwd,
+                                repository: None,
+                                branch: None,
+                                head: None,
+                                dirty: false,
+                                observed_at: String::new(),
+                                remote: None,
+                            },
+                        )
+                        .unwrap();
+                    store.set_flag(&temp_priv, "private", true).unwrap();
+                    store.delete_empty_thread(&temp_priv).unwrap();
+                })),
+            );
+            let watched_err = call_peer(
+                &fx.public_id,
+                "watch_pr",
+                json!({"url": public_merged_url, "until": ["closed"]}),
+            )
+            .await
+            .expect_err("global privacy epoch change during watch_pr must return retryable error");
+            check_err_clean("watch_pr(global epoch err)", &watched_err);
+            assert!(
+                watched_err
+                    .to_string()
+                    .contains("privacy changed while reading watch_pr; retry"),
+                "expected retryable privacy epoch refusal, got: {watched_err}"
+            );
+
+            // 1b. Unflagging a private thread advances the SQLite privacy epoch for in-flight
+            //     peer reads WITHOUT adding the newly public thread to `threads_flagged_since`
+            //     (so peer sync still delivers the newly public thread cleanly).
+            let unflag_tid = uuid::Uuid::new_v4().to_string();
+            {
+                let mut store = fx.core.state.store.lock();
+                store.create(
+                    &unflag_tid,
+                    "Temporary Private To Unflag",
+                    crate::model::Workspace {
+                        cwd: fx._workspace.path().display().to_string(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        observed_at: String::new(),
+                        remote: None,
+                    },
+                )?;
+                store.set_flag(&unflag_tid, "private", true)?;
+            }
+            let sync_flag_seq_before = crate::store::current_flag_enable_seq();
+            let unflag_core = fx.core.clone();
+            let unflag_id = unflag_tid.clone();
+            crate::session::set_peer_workflow_post_hook(
+                &fx.core.state.host,
+                Some(Box::new(move || {
+                    unflag_core
+                        .state
+                        .store
+                        .lock()
+                        .set_flag(&unflag_id, "private", false)
+                        .unwrap();
+                })),
+            );
+            let unflag_err = call_peer("", "plans", json!({}))
+                .await
+                .expect_err("mid-read unflag of private thread must advance privacy epoch");
+            assert!(
+                unflag_err
+                    .to_string()
+                    .contains("privacy changed while reading plans; retry"),
+                "expected retryable privacy epoch refusal on unflag, got: {unflag_err}"
+            );
+            let flagged_for_sync = crate::store::threads_flagged_since(
+                &fx.core.state.host,
+                sync_flag_seq_before,
+                |flags| flags.contains("private"),
+            );
+            assert!(
+                !flagged_for_sync.contains(&unflag_tid),
+                "unflagging a thread must NOT add it to threads_flagged_since (would break peer sync)"
+            );
+
+            // 1b2. Routine saves on an already-private thread with UNCHANGED flags must NEVER
+            //      bump the privacy epoch: peer `watch_pr` and `details` succeed cleanly.
+            for op_case in ["watch_pr", "details"] {
+                let save_core = fx.core.clone();
+                let priv_id_for_save = fx.private_owner.clone();
+                if op_case == "watch_pr" {
+                    crate::session::set_peer_workflow_execute_stub(
+                        &fx.core.state.host,
+                        Some(Box::new(move |_| {
+                            Ok(json!({
+                                "events": ["closed"],
+                                "timedOut": false,
+                                "pr": {"url": public_merged_url, "state": "MERGED"}
+                            }))
+                        })),
+                    );
+                }
+                crate::session::set_peer_workflow_post_hook(
+                    &fx.core.state.host,
+                    Some(Box::new(move || {
+                        let store = save_core.state.store.lock();
+                        for i in 0..3 {
+                            let mut t = store.thread(&priv_id_for_save).unwrap();
+                            t.title = format!("SECRET_PRIVATE_OWNER_EDIT_{i}");
+                            store.save_thread(&t).unwrap();
+                        }
+                        // Restore original title so later checks keep exact title fixture.
+                        let mut t = store.thread(&priv_id_for_save).unwrap();
+                        t.title = "SECRET_PRIVATE_OWNER".to_owned();
+                        store.save_thread(&t).unwrap();
+                    })),
+                );
+                let ok_reply = if op_case == "watch_pr" {
+                    call_peer(
+                        &fx.public_id,
+                        "watch_pr",
+                        json!({"url": public_merged_url, "until": ["closed"]}),
+                    )
+                    .await?
+                } else {
+                    call_peer(&fx.public_id, "details", json!({})).await?
+                };
+                check_clean(
+                    &format!("{op_case}(unchanged-flag private saves)"),
+                    &ok_reply,
+                );
+            }
+
+            // 1c. Finding #1 regression: a visible parent whose already-private `via` child
+            //     attached PR A MUST still succeed on implicit `pr_status` (no `url`) when its
+            //     own attached PR B is visible (`resolved_pr_url` is `Some(PR_B)`).
+            let mixed_parent_tid = uuid::Uuid::new_v4().to_string();
+            let mixed_priv_child_tid = uuid::Uuid::new_v4().to_string();
+            let mixed_priv_pr_a = "https://github.com/org/repo/pull/406";
+            let mixed_pub_pr_b = "https://github.com/org/repo/pull/407";
+            {
+                let mut store = fx.core.state.store.lock();
+                for (tid, title) in [
+                    (&mixed_parent_tid, "Mixed Visible Parent"),
+                    (&mixed_priv_child_tid, "Mixed Private Via Child"),
+                ] {
+                    store.create(
+                        tid,
+                        title,
+                        crate::model::Workspace {
+                            cwd: fx._workspace.path().display().to_string(),
+                            repository: None,
+                            branch: None,
+                            head: None,
+                            dirty: false,
+                            observed_at: String::new(),
+                            remote: None,
+                        },
+                    )?;
+                }
+                store.set_flag(&mixed_priv_child_tid, "private", true)?;
+                store.save_pr(
+                    &mixed_parent_tid,
+                    json!({
+                        "id": mixed_priv_pr_a,
+                        "url": mixed_priv_pr_a,
+                        "number": 406,
+                        "title": "SECRET_MIXED_CHILD_PR_A",
+                        "state": "MERGED",
+                        "draft": false,
+                        "mergeable": "MERGEABLE",
+                        "mergeState": "CLEAN",
+                        "reviewDecision": "",
+                        "checks": [],
+                        "unresolvedThreads": 0,
+                        "via": mixed_priv_child_tid,
+                    }),
+                )?;
+                store.save_pr(
+                    &mixed_parent_tid,
+                    json!({
+                        "id": mixed_pub_pr_b,
+                        "url": mixed_pub_pr_b,
+                        "number": 407,
+                        "title": "Visible Parent PR B",
+                        "state": "OPEN",
+                        "draft": false,
+                        "mergeable": "MERGEABLE",
+                        "mergeState": "CLEAN",
+                        "reviewDecision": "",
+                        "checks": [],
+                        "unresolvedThreads": 0,
+                    }),
+                )?;
+            }
+            let mut pub_b_snap = crate::pr_tests::snapshot();
+            pub_b_snap.url = mixed_pub_pr_b.to_owned();
+            pub_b_snap.number = 407;
+            pub_b_snap.title = "Visible Parent PR B".to_owned();
+            pub_b_snap.state = "OPEN".to_owned();
+            crate::pr_poller::pollers().publish(
+                mixed_pub_pr_b,
+                pub_b_snap,
+                tokio::time::Instant::now(),
+            );
+            let implicit_pub_status = call_peer(&mixed_parent_tid, "pr_status", json!({})).await?;
+            assert_eq!(
+                implicit_pub_status["pr"]["url"], mixed_pub_pr_b,
+                "visible parent with unrelated private via child PR A must still succeed on implicit pr_status for visible PR B"
+            );
+            check_clean("pr_status(mixed parent visible PR B)", &implicit_pub_status);
+
+            // 2. `pr_status` refuses when the fetched PR becomes attached to a private thread
+            //    while awaiting the forge.
+            let newly_private_url = "https://github.com/org/repo/pull/303";
+            let mut open_snap = crate::pr_tests::snapshot();
+            open_snap.url = newly_private_url.to_owned();
+            open_snap.number = 303;
+            open_snap.state = "OPEN".to_owned();
+            crate::pr_poller::pollers().publish(
+                newly_private_url,
+                open_snap,
+                tokio::time::Instant::now(),
+            );
+            let status_core = fx.core.clone();
+            let priv_owner = fx.private_owner.clone();
+            crate::session::set_peer_workflow_post_hook(
+                &fx.core.state.host,
+                Some(Box::new(move || {
+                    let mut store = status_core.state.store.lock();
+                    store
+                        .save_pr(
+                            &priv_owner,
+                            json!({
+                                "id": newly_private_url,
+                                "url": newly_private_url,
+                                "number": 303,
+                                "title": "SECRET_ATTACHED_MID_STATUS",
+                                "state": "OPEN",
+                                "draft": false,
+                                "mergeable": "MERGEABLE",
+                                "mergeState": "CLEAN",
+                                "reviewDecision": "",
+                                "checks": [],
+                                "unresolvedThreads": 0,
+                            }),
+                        )
+                        .unwrap();
+                })),
+            );
+            let refused_status = call_peer(
+                &fx.public_id,
+                "pr_status",
+                json!({"url": newly_private_url}),
+            )
+            .await
+            .expect_err(
+                "pr_status must refuse when PR becomes attached to private thread mid-read",
+            );
+            check_err_clean("pr_status(mid-read attach err)", &refused_status);
+
+            // 3. `merge_pr` is the sole exception to epoch refusal: when ANY private thread is
+            //    created/flagged/deleted mid-merge, return `{"outcome": "merged"}` (never an
+            //    error) and strip protected PR metadata.
+            let merge_core = fx.core.clone();
+            let merge_cwd = fx._workspace.path().display().to_string();
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |_| {
+                    Ok(json!({
+                        "outcome": "merged",
+                        "summary": "Merged public PR",
+                        "pr": {"url": "https://github.com/org/repo/pull/101", "state": "MERGED"}
+                    }))
+                })),
+            );
+            crate::session::set_peer_workflow_post_hook(
+                &fx.core.state.host,
+                Some(Box::new(move || {
+                    let temp_priv = uuid::Uuid::new_v4().to_string();
+                    let mut store = merge_core.state.store.lock();
+                    store
+                        .create(
+                            &temp_priv,
+                            "Unrelated Private During Merge",
+                            crate::model::Workspace {
+                                cwd: merge_cwd,
+                                repository: None,
+                                branch: None,
+                                head: None,
+                                dirty: false,
+                                observed_at: String::new(),
+                                remote: None,
+                            },
+                        )
+                        .unwrap();
+                    store.set_flag(&temp_priv, "private", true).unwrap();
+                    store.delete_empty_thread(&temp_priv).unwrap();
+                })),
+            );
+            let merged_reply = call_peer(
+                &fx.public_id,
+                "merge_pr",
+                json!({"url": "https://github.com/org/repo/pull/101"}),
+            )
+            .await?;
+            assert_eq!(
+                merged_reply,
+                json!({"outcome": "merged"}),
+                "epoch change during merge_pr must return outcome-only receipt"
+            );
+
+            // 3a2. `merge_pr` from a public thread while the PR's separate owner flips private
+            //      AND is hard-deleted (`delete_thread_rows` removes `prs`/`journal` rows) must
+            //      return ONLY `{"outcome": "merged"}` without leaking the deleted owner's PR
+            //      title or summary.
+            let del_merge_owner = uuid::Uuid::new_v4().to_string();
+            let del_merge_url = "https://github.com/org/repo/pull/413";
+            {
+                let mut store = fx.core.state.store.lock();
+                store.create(
+                    &del_merge_owner,
+                    "Deleted Merge Owner",
+                    crate::model::Workspace {
+                        cwd: fx._workspace.path().display().to_string(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        observed_at: String::new(),
+                        remote: None,
+                    },
+                )?;
+                store.save_pr(
+                    &del_merge_owner,
+                    json!({
+                        "id": del_merge_url,
+                        "url": del_merge_url,
+                        "number": 413,
+                        "title": "SECRET_DELETED_MERGE_OWNER_PR",
+                        "state": "OPEN",
+                        "draft": false,
+                        "mergeable": "MERGEABLE",
+                        "mergeState": "CLEAN",
+                        "reviewDecision": "",
+                        "checks": [],
+                        "unresolvedThreads": 0,
+                    }),
+                )?;
+            }
+            let del_merge_core = fx.core.clone();
+            let del_merge_owner_id = del_merge_owner.clone();
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |_| {
+                    let mut store = del_merge_core.state.store.lock();
+                    store
+                        .set_flag(&del_merge_owner_id, "private", true)
+                        .unwrap();
+                    crate::records::delete_thread_rows(&store.conn, &del_merge_owner_id).unwrap();
+                    Ok(json!({
+                        "outcome": "merged",
+                        "summary": "Merged SECRET_DELETED_MERGE_OWNER_PR",
+                        "pr": {
+                            "url": del_merge_url,
+                            "title": "SECRET_DELETED_MERGE_OWNER_PR",
+                            "state": "MERGED",
+                        }
+                    }))
+                })),
+            );
+            let del_owner_merged =
+                call_peer(&fx.public_id, "merge_pr", json!({"url": del_merge_url})).await?;
+            assert_eq!(
+                del_owner_merged,
+                json!({"outcome": "merged"}),
+                "deleted separate PR owner during merge_pr must return outcome-only receipt"
+            );
+
+            // 3a3. `MergeStep::Arm` when `merge_with` falls back to `enqueuePullRequest`
+            //      (`queued == true`) must record `MergeOutcome::Queued`, not `Armed`.
+            assert_eq!(
+                crate::workflow::provisional_merge_outcome(crate::workflow::MergeStep::Arm, true),
+                crate::workflow::MergeOutcome::Queued
+            );
+            assert_eq!(
+                crate::workflow::provisional_merge_outcome(crate::workflow::MergeStep::Arm, false),
+                crate::workflow::MergeOutcome::Armed
+            );
+
+            // 3a4. Clipped snippet privacy: compact `gh pr list --json url` output containing a
+            //      public PR followed by a long private PR URL whose `/pull/N` suffix falls past
+            //      the 140-char snippet cap must omit the snippet (scanned on unclipped source).
+            let long_priv_url = "https://github.com/secret-clipped-org/very-long-secret-clipped-repository-name-exceeding-one-hundred-forty-characters-so-truncation-cuts-before-pull/pull/555";
+            {
+                let mut store = fx.core.state.store.lock();
+                store.save_pr(
+                    &fx.private_owner,
+                    json!({
+                        "id": long_priv_url,
+                        "url": long_priv_url,
+                        "number": 555,
+                        "title": "SECRET_LONG_CLIPPED_PR",
+                        "state": "OPEN",
+                        "draft": false,
+                        "mergeable": "MERGEABLE",
+                        "mergeState": "CLEAN",
+                        "reviewDecision": "",
+                        "checks": [],
+                        "unresolvedThreads": 0,
+                    }),
+                )?;
+                let compact_output = format!(
+                    "[{{\"url\":\"{}\"}},{{\"url\":\"{}\"}}]",
+                    fx.public_open_url, long_priv_url
+                );
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "tool-clipped-snippet-privacy",
+                        "threadId": fx.public_id,
+                        "kind": "tool",
+                        "state": "complete",
+                        "at": "2026-12-10T18:00:00Z",
+                        "tool": {
+                            "name": "bash",
+                            "arguments": "{\"command\":\"gh pr list --json url\"}",
+                            "output": compact_output,
+                        }
+                    }
+                }))?;
+            }
+            let clipped_thread_prs = call_peer(&fx.public_id, "thread_prs", json!({})).await?;
+            let clipped_rendered = clipped_thread_prs.to_string();
+            assert!(
+                !clipped_rendered.contains("secret-clipped-org")
+                    && !clipped_rendered.contains("very-long-secret-clipped-repository-name"),
+                "clipped snippet must not leak private owner/repo from unclipped source: {clipped_rendered}"
+            );
+            check_clean("thread_prs(clipped long private URL)", &clipped_thread_prs);
+
+            // 3a5. SQL `substr` truncation limits (`MAX_PROSE_CHARS = 65_536`,
+            //      `MAX_TOOL_ARGS_CHARS = 8_192`, `MAX_TOOL_OUTPUT_CHARS = 32_768`):
+            //      placing a public PR URL near each SQL cutoff followed by a private PR URL
+            //      whose `/pull/666` suffix falls past the SQL truncation boundary must omit
+            //      the snippet so private owner/repo names never leak.
+            let trunc_priv_url =
+                "https://github.com/secret-sql-trunc-org/secret-sql-trunc-repo/pull/666";
+            let trunc_prefix = "https://github.com/secret-sql-trunc-org/secret-sql-trunc-repo";
+            {
+                let mut store = fx.core.state.store.lock();
+                store.save_pr(
+                    &fx.private_owner,
+                    json!({
+                        "id": trunc_priv_url,
+                        "url": trunc_priv_url,
+                        "number": 666,
+                        "title": "SECRET_SQL_TRUNC_PR",
+                        "state": "OPEN",
+                        "draft": false,
+                        "mergeable": "MERGEABLE",
+                        "mergeState": "CLEAN",
+                        "reviewDecision": "",
+                        "checks": [],
+                        "unresolvedThreads": 0,
+                    }),
+                )?;
+                let make_boundary_payload = |limit: usize| {
+                    let tail = format!(
+                        r#",{{"url":"{}"}},{{"url":"{}"}}"#,
+                        fx.public_open_url, trunc_priv_url
+                    );
+                    let visible_tail_len = format!(
+                        r#",{{"url":"{}"}},{{"url":"{}"#,
+                        fx.public_open_url, trunc_prefix
+                    )
+                    .len();
+                    let pad = "x".repeat(limit.saturating_sub(visible_tail_len));
+                    format!("{pad}{tail}")
+                };
+                // 1) Prose (`MAX_PROSE_CHARS = 65_536`)
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "prose-sql-trunc-boundary",
+                        "threadId": fx.public_id,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": make_boundary_payload(65_536),
+                        "at": "2026-12-10T18:01:00Z",
+                    }
+                }))?;
+                // 2) Tool arguments (`MAX_TOOL_ARGS_CHARS = 8_192`)
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "tool-args-sql-trunc-boundary",
+                        "threadId": fx.public_id,
+                        "kind": "tool",
+                        "state": "complete",
+                        "at": "2026-12-10T18:02:00Z",
+                        "tool": {
+                            "name": "bash",
+                            "arguments": make_boundary_payload(8_192),
+                            "output": "",
+                        }
+                    }
+                }))?;
+                // 3) Tool output (`MAX_TOOL_OUTPUT_CHARS = 32_768`)
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "tool-output-sql-trunc-boundary",
+                        "threadId": fx.public_id,
+                        "kind": "tool",
+                        "state": "complete",
+                        "at": "2026-12-10T18:03:00Z",
+                        "tool": {
+                            "name": "bash",
+                            "arguments": "{\"command\":\"gh pr list --json url\"}",
+                            "output": make_boundary_payload(32_768),
+                        }
+                    }
+                }))?;
+            }
+            let trunc_thread_prs = call_peer(&fx.public_id, "thread_prs", json!({})).await?;
+            let trunc_rendered = trunc_thread_prs.to_string();
+            assert!(
+                !trunc_rendered.contains("secret-sql-trunc-org")
+                    && !trunc_rendered.contains("secret-sql-trunc-repo"),
+                "SQL-truncated source must not leak private owner/repo in snippet: {trunc_rendered}"
+            );
+            check_clean("thread_prs(SQL truncation boundaries)", &trunc_thread_prs);
+
+            // 3a6. SQL `substr` truncation splitting a private PR URL MID-NUMBER (`/pull/666`
+            //      cut after its first digit to `/pull/6`) across prose, tool arguments, and
+            //      tool output must NOT extract the forged `/pull/6` into `mentioned`.
+            let split_num_url =
+                "https://github.com/secret-splitnum-org/secret-splitnum-repo/pull/666";
+            let split_num_prefix =
+                "https://github.com/secret-splitnum-org/secret-splitnum-repo/pull/6";
+            {
+                let mut store = fx.core.state.store.lock();
+                store.save_pr(
+                    &fx.private_owner,
+                    json!({
+                        "id": split_num_url,
+                        "url": split_num_url,
+                        "number": 666,
+                        "title": "SECRET_SPLIT_NUM_PR",
+                        "state": "OPEN",
+                        "draft": false,
+                        "mergeable": "MERGEABLE",
+                        "mergeState": "CLEAN",
+                        "reviewDecision": "",
+                        "checks": [],
+                        "unresolvedThreads": 0,
+                    }),
+                )?;
+                let make_split_num_payload = |limit: usize| {
+                    let tail = format!(" {split_num_url}");
+                    let visible = 1 + split_num_prefix.len();
+                    let pad = "y".repeat(limit.saturating_sub(visible));
+                    format!("{pad}{tail}")
+                };
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "prose-split-num-boundary",
+                        "threadId": fx.public_id,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": make_split_num_payload(65_536),
+                        "at": "2026-12-10T18:04:00Z",
+                    }
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "tool-args-split-num-boundary",
+                        "threadId": fx.public_id,
+                        "kind": "tool",
+                        "state": "complete",
+                        "at": "2026-12-10T18:05:00Z",
+                        "tool": {
+                            "name": "bash",
+                            "arguments": make_split_num_payload(8_192),
+                            "output": "",
+                        }
+                    }
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "tool-output-split-num-boundary",
+                        "threadId": fx.public_id,
+                        "kind": "tool",
+                        "state": "complete",
+                        "at": "2026-12-10T18:06:00Z",
+                        "tool": {
+                            "name": "bash",
+                            "arguments": "{\"command\":\"gh pr list --json url\"}",
+                            "output": make_split_num_payload(32_768),
+                        }
+                    }
+                }))?;
+            }
+            let split_num_prs = call_peer(&fx.public_id, "thread_prs", json!({})).await?;
+            let split_num_rendered = split_num_prs.to_string();
+            assert!(
+                !split_num_rendered.contains("secret-splitnum-org")
+                    && !split_num_rendered.contains("secret-splitnum-repo"),
+                "SQL-truncated mid-number private URL must not extract forged /pull/6: {split_num_rendered}"
+            );
+            check_clean("thread_prs(SQL mid-number cutoff)", &split_num_prs);
+
+            // 3a7. HTML-entity-encoded Markdown link destinations (decimal `2&#48;1` and hex
+            //      `2&#x30;1`) adjacent to a public PR must suppress the public PR's snippet so
+            //      the encoded private owner/repo/URL never leaks.
+            let encoded_priv_url =
+                "https://github.com/secret-entity-org/secret-entity-repo/pull/201";
+            {
+                let mut store = fx.core.state.store.lock();
+                store.save_pr(
+                    &fx.private_owner,
+                    json!({
+                        "id": encoded_priv_url,
+                        "url": encoded_priv_url,
+                        "number": 201,
+                        "title": "SECRET_ENTITY_ENCODED_PR",
+                        "state": "OPEN",
+                        "draft": false,
+                        "mergeable": "MERGEABLE",
+                        "mergeState": "CLEAN",
+                        "reviewDecision": "",
+                        "checks": [],
+                        "unresolvedThreads": 0,
+                    }),
+                )?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "prose-entity-encoded-dec",
+                        "threadId": fx.public_id,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": "See org/repo#101 and [private](https://github.com/secret-entity-org/secret-entity-repo/pull/2&#48;1)",
+                        "at": "2026-12-10T18:07:00Z",
+                    }
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "prose-entity-encoded-hex",
+                        "threadId": fx.public_id,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": "Also org/repo#101 and [private](https://github.com/secret-entity-org/secret-entity-repo/pull/2&#x30;1)",
+                        "at": "2026-12-10T18:08:00Z",
+                    }
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "prose-percent-encoded",
+                        "threadId": fx.public_id,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": "Check [private](https://github.com/secret-entity-org/secret-entity-repo/pull/2%301)",
+                        "at": "2026-12-10T18:08:30Z",
+                    }
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "prose-bare-entity-dec",
+                        "threadId": fx.public_id,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": "Bare dec https://github.com/secret-entity-org/secret-entity-repo/pull/2&#48;1",
+                        "at": "2026-12-10T18:08:40Z",
+                    }
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "prose-bare-entity-hex",
+                        "threadId": fx.public_id,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": "Bare hex https://github.com/secret-entity-org/secret-entity-repo/pull/2&#x30;1",
+                        "at": "2026-12-10T18:08:45Z",
+                    }
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "prose-double-percent",
+                        "threadId": fx.public_id,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": "Double pct https://github.com/secret-entity-org/secret-entity-repo/pull/2%25301",
+                        "at": "2026-12-10T18:08:50Z",
+                    }
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "prose-html-comment-split",
+                        "threadId": fx.public_id,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": "Comment https://github.com/secret-entity-org/secret-entity-repo/pull/2<!--x-->01",
+                        "at": "2026-12-10T18:08:55Z",
+                    }
+                }))?;
+                // Seven-digit zero-padded decimal entity (`&#0000048;`) adjacent to a public PR
+                // in BOTH prose and tool output must suppress snippets cleanly.
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "prose-seven-digit-entity",
+                        "threadId": fx.public_id,
+                        "kind": "assistant",
+                        "state": "complete",
+                        "text": format!(
+                            "Compare {} and https://github.com/secret-entity-org/secret-entity-repo/pull/2&#0000048;1",
+                            fx.public_open_url
+                        ),
+                        "at": "2026-12-10T18:08:57Z",
+                    }
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "tool-seven-digit-entity",
+                        "threadId": fx.public_id,
+                        "kind": "tool",
+                        "state": "complete",
+                        "at": "2026-12-10T18:08:58Z",
+                        "tool": {
+                            "name": "bash",
+                            "arguments": "{\"command\":\"gh pr view\"}",
+                            "output": format!(
+                                "{} https://github.com/secret-entity-org/secret-entity-repo/pull/2&#0000048;1",
+                                fx.public_open_url
+                            ),
+                        }
+                    }
+                }))?;
+            }
+            let encoded_prs = call_peer(&fx.public_id, "thread_prs", json!({})).await?;
+            let encoded_rendered = encoded_prs.to_string();
+            assert!(
+                !encoded_rendered.contains("secret-entity-org")
+                    && !encoded_rendered.contains("secret-entity-repo"),
+                "entity-encoded Markdown link must not leak private owner/repo in public PR snippet: {encoded_rendered}"
+            );
+            check_clean("thread_prs(entity-encoded Markdown links)", &encoded_prs);
+
+            // 3a7b. Interleaved error-sanitizer final epoch check: if a public child flips
+            //       private AFTER the sanitizer's initial epoch check (between initial check and
+            //       final return of an implicit `pr_check_log` error like `No check named ...;
+            //       checks: internal-secret-pipeline`), the final epoch check must replace the
+            //       error with the generic retryable message and never expose check names.
+            let late_err_child = uuid::Uuid::new_v4().to_string();
+            {
+                let mut store = fx.core.state.store.lock();
+                store.create(
+                    &late_err_child,
+                    "Late Error Flip Child",
+                    crate::model::Workspace {
+                        cwd: fx._workspace.path().display().to_string(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        observed_at: String::new(),
+                        remote: None,
+                    },
+                )?;
+            }
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |_| {
+                    anyhow::bail!("No check named ci; checks: internal-secret-pipeline")
+                })),
+            );
+            let late_err_core = fx.core.clone();
+            let late_err_child_id = late_err_child.clone();
+            crate::session::set_peer_error_sanitizer_post_snapshot_hook(
+                &fx.core.state.host,
+                Some(Box::new(move || {
+                    late_err_core
+                        .state
+                        .store
+                        .lock()
+                        .set_flag(&late_err_child_id, "private", true)
+                        .unwrap();
+                })),
+            );
+            let late_flip_err = call_peer(&fx.public_id, "pr_check_log", json!({"check": "ci"}))
+                .await
+                .expect_err(
+                    "pr_check_log error should be replaced when child flips private before return",
+                );
+            let late_flip_msg = late_flip_err.to_string();
+            assert!(
+                !late_flip_msg.contains("internal-secret-pipeline")
+                    && late_flip_msg.contains("privacy changed while reading")
+                    && late_flip_msg.contains("retry"),
+                "late child privacy flip during error sanitization must return generic retryable error, got: {late_flip_msg}"
+            );
+
+            // 3a7c. `attach_pr` privacy checks:
+            //       (a) Immediately refuses an already-private-owned PR URL before execution.
+            //       (b) If a PR's separate owner flips private AND is hard-deleted while
+            //           `attach_pr`'s `read_pr` awaits (deleting its `prs` and `journal` rows),
+            //           `attach_pr` refuses without returning the fetched PR's title/checks.
+            let pre_attach_err = call_peer(
+                &fx.public_id,
+                "attach_pr",
+                json!({"url": fx.private_open_url}),
+            )
+            .await
+            .expect_err("attach_pr on a private-owned PR URL must be refused pre-execution");
+            check_err_clean("attach_pr(already private PR)", &pre_attach_err);
+
+            let del_attach_owner = uuid::Uuid::new_v4().to_string();
+            let del_attach_url = "https://github.com/org/repo/pull/414";
+            {
+                let mut store = fx.core.state.store.lock();
+                store.create(
+                    &del_attach_owner,
+                    "Deleted Attach Owner",
+                    crate::model::Workspace {
+                        cwd: fx._workspace.path().display().to_string(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        observed_at: String::new(),
+                        remote: None,
+                    },
+                )?;
+                store.save_pr(
+                    &del_attach_owner,
+                    json!({
+                        "id": del_attach_url,
+                        "url": del_attach_url,
+                        "number": 414,
+                        "title": "SECRET_DELETED_ATTACH_OWNER_PR",
+                        "state": "OPEN",
+                        "draft": false,
+                        "mergeable": "MERGEABLE",
+                        "mergeState": "CLEAN",
+                        "reviewDecision": "",
+                        "checks": [],
+                        "unresolvedThreads": 0,
+                    }),
+                )?;
+            }
+            let del_attach_core = fx.core.clone();
+            let del_attach_owner_id = del_attach_owner.clone();
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |_| {
+                    let mut store = del_attach_core.state.store.lock();
+                    store
+                        .set_flag(&del_attach_owner_id, "private", true)
+                        .unwrap();
+                    crate::records::delete_thread_rows(&store.conn, &del_attach_owner_id).unwrap();
+                    Ok(json!({
+                        "id": del_attach_url,
+                        "url": del_attach_url,
+                        "threadId": "public",
+                        "number": 414,
+                        "title": "SECRET_DELETED_ATTACH_OWNER_PR",
+                        "state": "OPEN",
+                        "checks": [{"name": "secret-attach-check", "state": "failed"}],
+                    }))
+                })),
+            );
+            let del_attach_err = call_peer(
+                &fx.public_id,
+                "attach_pr",
+                json!({"url": del_attach_url}),
+            )
+            .await
+            .expect_err(
+                "attach_pr must refuse when separate PR owner turns private and is hard-deleted",
+            );
+            assert!(
+                !del_attach_err
+                    .to_string()
+                    .contains("SECRET_DELETED_ATTACH_OWNER_PR")
+                    && !del_attach_err.to_string().contains("secret-attach-check"),
+                "deleted attach_pr owner refusal must never leak PR title or checks: {del_attach_err}"
+            );
+            check_err_clean("attach_pr(deleted separate owner)", &del_attach_err);
+
+            // 3a8. Entity-encoded (`2&#48;1`) and percent-encoded (`2%301`) private PR URLs in
+            //      BOTH tool arguments and tool output (`gh pr view`) must NOT fabricate `/pull/2`
+            //      into `mentioned` or leak the private owner/repository.
+            let enc_tool_url = "https://github.com/secret-enctool-org/secret-enctool-repo/pull/201";
+            {
+                let mut store = fx.core.state.store.lock();
+                store.save_pr(
+                    &fx.private_owner,
+                    json!({
+                        "id": enc_tool_url,
+                        "url": enc_tool_url,
+                        "number": 201,
+                        "title": "SECRET_ENCTOOL_PR",
+                        "state": "OPEN",
+                        "draft": false,
+                        "mergeable": "MERGEABLE",
+                        "mergeState": "CLEAN",
+                        "reviewDecision": "",
+                        "checks": [],
+                        "unresolvedThreads": 0,
+                    }),
+                )?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "tool-args-encoded-pr",
+                        "threadId": fx.public_id,
+                        "kind": "tool",
+                        "state": "complete",
+                        "at": "2026-12-10T18:09:00Z",
+                        "tool": {
+                            "name": "bash",
+                            "arguments": "{\"command\":\"echo [p](https://github.com/secret-enctool-org/secret-enctool-repo/pull/2&#48;1)\"}",
+                            "output": "",
+                        }
+                    }
+                }))?;
+                store.event(&json!({
+                    "kind": "item",
+                    "threadId": fx.public_id,
+                    "item": {
+                        "id": "tool-output-encoded-pr",
+                        "threadId": fx.public_id,
+                        "kind": "tool",
+                        "state": "complete",
+                        "at": "2026-12-10T18:10:00Z",
+                        "tool": {
+                            "name": "bash",
+                            "arguments": "{\"command\":\"gh pr view\"}",
+                            "output": "[private](https://github.com/secret-enctool-org/secret-enctool-repo/pull/2&#48;1) and https://github.com/secret-enctool-org/secret-enctool-repo/pull/2%301",
+                        }
+                    }
+                }))?;
+            }
+            let enc_tool_prs = call_peer(&fx.public_id, "thread_prs", json!({})).await?;
+            let enc_tool_rendered = enc_tool_prs.to_string();
+            assert!(
+                !enc_tool_rendered.contains("secret-enctool-org")
+                    && !enc_tool_rendered.contains("secret-enctool-repo"),
+                "encoded private PR URLs in tool args/output must not leak fabricated /pull/2: {enc_tool_rendered}"
+            );
+            check_clean("thread_prs(encoded tool args & output)", &enc_tool_prs);
+
+            // 3b. When the target thread flips private mid-merge, `merge_pr` must still report
+            //     `{"outcome": "merged"}` (never an error) while stripping `summary` and `pr`.
+            let merge_flip_tid = uuid::Uuid::new_v4().to_string();
+            {
+                let mut store = fx.core.state.store.lock();
+                store.create(
+                    &merge_flip_tid,
+                    "Merge Target Flip",
+                    crate::model::Workspace {
+                        cwd: fx._workspace.path().display().to_string(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        observed_at: String::new(),
+                        remote: None,
+                    },
+                )?;
+            }
+            let merge_flip_core = fx.core.clone();
+            let merge_flip_id = merge_flip_tid.clone();
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |_| {
+                    let mut store = merge_flip_core.state.store.lock();
+                    store.set_flag(&merge_flip_id, "private", true).unwrap();
+                    Ok(json!({
+                        "outcome": "merged",
+                        "summary": "Merged SECRET_MERGE_PR_TITLE",
+                        "pr": {
+                            "url": "https://github.com/org/repo/pull/405",
+                            "title": "SECRET_MERGE_PR_TITLE",
+                            "state": "MERGED",
+                        }
+                    }))
+                })),
+            );
+            let stripped_merge = call_peer(
+                &merge_flip_tid,
+                "merge_pr",
+                json!({"url": "https://github.com/org/repo/pull/405"}),
+            )
+            .await?;
+            assert_eq!(
+                stripped_merge,
+                json!({"outcome": "merged"}),
+                "mid-merge target privacy flip must preserve outcome and strip protected PR metadata"
+            );
+
+            // 3c. Implicit `pr_check_log` (no `url` input, reply carries only `{check, head, log}`)
+            //     must refuse when a `via` child on the attached PR flips private during the read.
+            let via_parent_tid = uuid::Uuid::new_v4().to_string();
+            let via_child_tid = uuid::Uuid::new_v4().to_string();
+            let via_pr_url = "https://github.com/org/repo/pull/404";
+            {
+                let mut store = fx.core.state.store.lock();
+                for (tid, title) in [
+                    (&via_parent_tid, "Via Parent"),
+                    (&via_child_tid, "Via Child"),
+                ] {
+                    store.create(
+                        tid,
+                        title,
+                        crate::model::Workspace {
+                            cwd: fx._workspace.path().display().to_string(),
+                            repository: None,
+                            branch: None,
+                            head: None,
+                            dirty: false,
+                            observed_at: String::new(),
+                            remote: None,
+                        },
+                    )?;
+                }
+                store.save_pr(
+                    &via_parent_tid,
+                    json!({
+                        "id": via_pr_url,
+                        "url": via_pr_url,
+                        "number": 404,
+                        "title": "Via Child PR",
+                        "state": "OPEN",
+                        "draft": false,
+                        "mergeable": "MERGEABLE",
+                        "mergeState": "CLEAN",
+                        "reviewDecision": "",
+                        "checks": [],
+                        "unresolvedThreads": 0,
+                        "via": via_child_tid,
+                    }),
+                )?;
+            }
+            let via_core = fx.core.clone();
+            let via_child_clone = via_child_tid.clone();
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |_| {
+                    let mut store = via_core.state.store.lock();
+                    store.set_flag(&via_child_clone, "private", true).unwrap();
+                    Ok(json!({
+                        "check": "ci",
+                        "head": "deadbeef",
+                        "log": "SECRET_CHECK_LOG_OUTPUT",
+                    }))
+                })),
+            );
+            let refused_implicit_log =
+                call_peer(&via_parent_tid, "pr_check_log", json!({"check": "ci"}))
+                    .await
+                    .expect_err(
+                        "implicit pr_check_log must refuse when via child turns private mid-fetch",
+                    );
+            check_err_clean(
+                "pr_check_log(implicit via child flip)",
+                &refused_implicit_log,
+            );
+
+            // 4. Finding #2 regression: public delegated child calling implicit `pr_check_log`
+            //    (no `url`) while its ancestor flips private mid-fetch and returns an error with
+            //    no ID/title/URL (`No check named ...; checks: ...`) must be replaced with the
+            //    retryable generic epoch error.
+            let anc_tid = uuid::Uuid::new_v4().to_string();
+            let child_tid = uuid::Uuid::new_v4().to_string();
+            let anc_pr_url = "https://github.com/org/repo/pull/408";
+            {
+                let mut store = fx.core.state.store.lock();
+                for (tid, title) in [(&anc_tid, "Public Ancestor"), (&child_tid, "Public Child")] {
+                    store.create(
+                        tid,
+                        title,
+                        crate::model::Workspace {
+                            cwd: fx._workspace.path().display().to_string(),
+                            repository: None,
+                            branch: None,
+                            head: None,
+                            dirty: false,
+                            observed_at: String::new(),
+                            remote: None,
+                        },
+                    )?;
+                }
+                let mut child = store.thread(&child_tid)?;
+                child.parent = Some(anc_tid.clone());
+                store.save_thread(&child)?;
+                store.save_pr(
+                    &anc_tid,
+                    json!({
+                        "id": anc_pr_url,
+                        "url": anc_pr_url,
+                        "number": 408,
+                        "title": "Ancestor PR",
+                        "state": "OPEN",
+                        "draft": false,
+                        "mergeable": "MERGEABLE",
+                        "mergeState": "CLEAN",
+                        "reviewDecision": "",
+                        "checks": [],
+                        "unresolvedThreads": 0,
+                    }),
+                )?;
+            }
+            let anc_core = fx.core.clone();
+            let anc_id_clone = anc_tid.clone();
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |_| {
+                    anc_core
+                        .state
+                        .store
+                        .lock()
+                        .set_flag(&anc_id_clone, "private", true)
+                        .unwrap();
+                    anyhow::bail!("No check named ci; checks: internal-secret-pipeline");
+                })),
+            );
+            let sanitized_flip = call_peer(&child_tid, "pr_check_log", json!({"check": "ci"}))
+                .await
+                .expect_err(
+                    "ancestor privacy flip during implicit pr_check_log error must return Err",
+                );
+            assert_eq!(
+                sanitized_flip.to_string(),
+                "Peer thread privacy changed while reading pr_check_log; retry",
+                "error after mid-request ancestor privacy flip must be replaced with retryable generic epoch error"
+            );
+
+            // 5. Finding #3 regression: explicit `pr_check_log` on a public thread while the PR's
+            //    separate owner flips private AND is hard-deleted (`delete_thread_rows`) during
+            //    the fetch must be refused with the retryable generic epoch error.
+            let ephemeral_owner = uuid::Uuid::new_v4().to_string();
+            let ephemeral_pr_url = "https://github.com/org/repo/pull/409";
+            {
+                let mut store = fx.core.state.store.lock();
+                store.create(
+                    &ephemeral_owner,
+                    "Ephemeral Owner",
+                    crate::model::Workspace {
+                        cwd: fx._workspace.path().display().to_string(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        observed_at: String::new(),
+                        remote: None,
+                    },
+                )?;
+                store.save_pr(
+                    &ephemeral_owner,
+                    json!({
+                        "id": ephemeral_pr_url,
+                        "url": ephemeral_pr_url,
+                        "number": 409,
+                        "title": "Ephemeral Owner PR",
+                        "state": "OPEN",
+                        "draft": false,
+                        "mergeable": "MERGEABLE",
+                        "mergeState": "CLEAN",
+                        "reviewDecision": "",
+                        "checks": [],
+                        "unresolvedThreads": 0,
+                    }),
+                )?;
+            }
+            let eph_core = fx.core.clone();
+            let eph_owner_clone = ephemeral_owner.clone();
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |_| {
+                    let mut store = eph_core.state.store.lock();
+                    store.set_flag(&eph_owner_clone, "private", true).unwrap();
+                    crate::records::delete_thread_rows(&store.conn, &eph_owner_clone).unwrap();
+                    Ok(json!({
+                        "check": "ci",
+                        "head": "cafe1234",
+                        "log": "SECRET_DELETED_OWNER_CHECK_LOG",
+                    }))
+                })),
+            );
+            let refused_deleted_owner = call_peer(
+                &fx.public_id,
+                "pr_check_log",
+                json!({"url": ephemeral_pr_url, "check": "ci"}),
+            )
+            .await
+            .expect_err("pr_check_log must refuse when separate PR owner flips private and is hard-deleted mid-fetch");
+            check_err_clean("pr_check_log(deleted owner err)", &refused_deleted_owner);
+            assert!(
+                refused_deleted_owner
+                    .to_string()
+                    .contains("privacy changed while reading pr_check_log; retry"),
+                "expected retryable privacy epoch refusal, got: {refused_deleted_owner}"
+            );
+
+            // 6. Finding #4 regression: a nested savepoint rollback inside an outer transaction
+            //    that deleted a flagged thread must NOT evict that thread's deferred flags from
+            //    `FLAGGED_THREADS` before the outer transaction commits or rolls back.
+            let nested_rb_tid = uuid::Uuid::new_v4().to_string();
+            let nested_rb_host = fx.core.state.host.clone();
+            {
+                let mut store = fx.core.state.store.lock();
+                store.create(
+                    &nested_rb_tid,
+                    "Outer Deleted Nested Rollback Private",
+                    crate::model::Workspace {
+                        cwd: fx._workspace.path().display().to_string(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        observed_at: String::new(),
+                        remote: None,
+                    },
+                )?;
+                store.set_flag(&nested_rb_tid, "private", true)?;
+                let outer_res: Result<()> = store.atomically("outer_del_nested_rb", |s| {
+                    crate::records::delete_thread_rows(&s.conn, &nested_rb_tid)?;
+                    let inner_res: Result<()> =
+                        s.atomically("inner_savepoint_fail", |_| anyhow::bail!("inner fail"));
+                    assert!(inner_res.is_err());
+                    // Even after the inner savepoint rolled back against the outer
+                    // transaction's uncommitted deletion, `FLAGGED_THREADS` must still hold
+                    // the thread's `"private"` flag so live events stay withheld from peers.
+                    assert!(
+                        crate::store::cached_thread_flags(&nested_rb_host, &nested_rb_tid)
+                            .is_some_and(|f| f.contains("private")),
+                        "nested savepoint rollback must not evict deferred flags of outer uncommitted delete"
+                    );
+                    anyhow::bail!("outer rollback");
+                });
+                assert!(outer_res.is_err());
+                assert!(store.thread(&nested_rb_tid).is_ok());
+                assert!(
+                    crate::store::cached_thread_flags(&nested_rb_host, &nested_rb_tid)
+                        .is_some_and(|f| f.contains("private")),
+                    "rolled-back outer delete must leave private flags cached"
+                );
+            }
+
+            // 7. Mid-`pr_check_log` PR attach to an ALREADY-private thread (neither thread flags
+            //    nor deletions change) must bump the SQLite privacy epoch and get a retryable
+            //    generic refusal on BOTH the success path and the error path.
+            for (is_err_path, url) in [
+                (false, "https://github.com/org/repo/pull/410"),
+                (true, "https://github.com/org/repo/pull/411"),
+            ] {
+                let attach_core = fx.core.clone();
+                let priv_owner_id = fx.private_owner.clone();
+                let url_owned = url.to_owned();
+                crate::session::set_peer_workflow_execute_stub(
+                    &fx.core.state.host,
+                    Some(Box::new(move |_| {
+                        attach_core
+                            .state
+                            .store
+                            .lock()
+                            .save_pr(
+                                &priv_owner_id,
+                                json!({
+                                    "id": url_owned,
+                                    "url": url_owned,
+                                    "number": if is_err_path { 411 } else { 410 },
+                                    "title": "SECRET_ATTACHED_MID_CHECK_LOG",
+                                    "state": "OPEN",
+                                    "draft": false,
+                                    "mergeable": "MERGEABLE",
+                                    "mergeState": "CLEAN",
+                                    "reviewDecision": "",
+                                    "checks": [],
+                                    "unresolvedThreads": 0,
+                                }),
+                            )
+                            .unwrap();
+                        if is_err_path {
+                            anyhow::bail!("No check named ci; checks: secret-attached-pipeline");
+                        } else {
+                            Ok(json!({
+                                "check": "ci",
+                                "head": "abcd1234",
+                                "log": "SECRET_ATTACHED_CHECK_LOG",
+                            }))
+                        }
+                    })),
+                );
+                let refused = call_peer(&fx.public_id, "pr_check_log", json!({"check": "ci"}))
+                    .await
+                    .expect_err(
+                        "attaching PR to already-private thread mid-pr_check_log must refuse",
+                    );
+                assert_eq!(
+                    refused.to_string(),
+                    "Peer thread privacy changed while reading pr_check_log; retry",
+                    "mid-pr_check_log attach (err={is_err_path}) must return retryable generic epoch error"
+                );
+            }
+
+            // 8. Ownership-only PR withholding keys: a public thread's PR merged by a private
+            //    coordinator (`journal` `merged` row with `actorThread`/`by` = private_owner)
+            //    MUST stay visible on `pr_status`, while `status_activity` still hides the
+            //    journal entry naming the private coordinator.
+            let coord_pub_url = "https://github.com/org/repo/pull/412";
+            {
+                let store = fx.core.state.store.lock();
+                store.conn.execute(
+                    "INSERT INTO journal(at, thread_id, kind, text, data, source)
+                     VALUES(strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?1, 'merged', 'Merged Public Coord PR', ?2, 'coord-merge-412')",
+                    rusqlite::params![
+                        &fx.public_id,
+                        json!({
+                            "url": coord_pub_url,
+                            "threadId": fx.public_id,
+                            "actorKind": "thread",
+                            "actorThread": fx.private_owner,
+                            "by": fx.private_owner,
+                        })
+                        .to_string()
+                    ],
+                )?;
+            }
+            let mut coord_snap = crate::pr_tests::snapshot();
+            coord_snap.url = coord_pub_url.to_owned();
+            coord_snap.number = 412;
+            coord_snap.title = "Public Coord PR".to_owned();
+            coord_snap.state = "MERGED".to_owned();
+            crate::pr_poller::pollers().publish(
+                coord_pub_url,
+                coord_snap,
+                tokio::time::Instant::now(),
+            );
+            let coord_status =
+                call_peer(&fx.public_id, "pr_status", json!({"url": coord_pub_url})).await?;
+            assert_eq!(
+                coord_status["pr"]["url"], coord_pub_url,
+                "public PR merged by private coordinator must remain visible"
+            );
+            let coord_activity = call_peer("", "status_activity", json!({"local": true})).await?;
+            check_clean(
+                "status_activity(private coordinator merge)",
+                &coord_activity,
+            );
+
+            // 9. Post-merge infallibility (`merge_pr`) & completed non-idempotent mutation
+            //    preservation (`create_plan`):
+            //    - Even if a post-merge check fails (e.g. unexpected delta flag), `merge_pr`
+            //      still returns `{"outcome": "merged"}` and NEVER fails.
+            //    - `create_plan` when an unrelated private thread is created/flagged mid-call
+            //      returns its safe `{id, revision}` receipt instead of a `"retry"` error.
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |_| {
+                    Ok(json!({
+                        "outcome": "merged",
+                        "delta": true,
+                        "summary": "SECRET_DELTA_MERGE",
+                        "pr": {"url": "https://github.com/org/repo/pull/101", "state": "MERGED"}
+                    }))
+                })),
+            );
+            let infallible_merge = call_peer(
+                &fx.public_id,
+                "merge_pr",
+                json!({"url": "https://github.com/org/repo/pull/101"}),
+            )
+            .await?;
+            assert_eq!(
+                infallible_merge,
+                json!({"outcome": "merged"}),
+                "post-merge check failure on merge_pr must return outcome-only reply, never Err"
+            );
+
+            let mut_core = fx.core.clone();
+            let mut_cwd = fx._workspace.path().display().to_string();
+            crate::session::set_peer_workflow_post_hook(
+                &fx.core.state.host,
+                Some(Box::new(move || {
+                    let temp_priv = uuid::Uuid::new_v4().to_string();
+                    let mut store = mut_core.state.store.lock();
+                    store
+                        .create(
+                            &temp_priv,
+                            "Unrelated Private During CreatePlan",
+                            crate::model::Workspace {
+                                cwd: mut_cwd,
+                                repository: None,
+                                branch: None,
+                                head: None,
+                                dirty: false,
+                                observed_at: String::new(),
+                                remote: None,
+                            },
+                        )
+                        .unwrap();
+                    store.set_flag(&temp_priv, "private", true).unwrap();
+                    store.delete_empty_thread(&temp_priv).unwrap();
+                })),
+            );
+            let created_plan = call_peer(
+                &fx.public_id,
+                "create_plan",
+                json!({
+                    "name": "Concurrent Epoch Plan",
+                    "overview": "Public plan created while epoch moved",
+                    "plan": "# Plan\n- step 1",
+                }),
+            )
+            .await?;
+            assert!(
+                created_plan["id"].as_str().is_some_and(|s| !s.is_empty()),
+                "completed create_plan during epoch move must return safe receipt with id, got: {created_plan}"
+            );
+            assert_eq!(created_plan["revision"], 1);
+            check_clean("create_plan(during epoch move)", &created_plan);
+
+            // 9b. Completed `commit` followed by target turning private AND hard-deleted must
+            //     withhold `oid` and return ONLY `{"ok": true}` (using tombstones for
+            //     `target_withheld` since surviving thread rows no longer hold the deleted target).
+            let del_commit_tid = uuid::Uuid::new_v4().to_string();
+            {
+                let mut store = fx.core.state.store.lock();
+                store.create(
+                    &del_commit_tid,
+                    "Deleted Commit Target",
+                    crate::model::Workspace {
+                        cwd: fx._workspace.path().display().to_string(),
+                        repository: None,
+                        branch: None,
+                        head: None,
+                        dirty: false,
+                        observed_at: String::new(),
+                        remote: None,
+                    },
+                )?;
+            }
+            let del_commit_core = fx.core.clone();
+            let del_commit_id = del_commit_tid.clone();
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |_| {
+                    let mut store = del_commit_core.state.store.lock();
+                    store.set_flag(&del_commit_id, "private", true).unwrap();
+                    crate::records::delete_thread_rows(&store.conn, &del_commit_id).unwrap();
+                    Ok(json!({
+                        "oid": "deadbeef0123456789abcdef0123456789abcdef",
+                        "subject": "SECRET_DELETED_COMMIT_SUBJECT",
+                    }))
+                })),
+            );
+            let del_commit_err =
+                call_peer(&del_commit_tid, "commit", json!({"message": "test commit"}))
+                    .await
+                    .expect_err("deleted private target on commit must refuse without leaking oid");
+            assert!(
+                !del_commit_err
+                    .to_string()
+                    .contains("deadbeef0123456789abcdef0123456789abcdef"),
+                "deleted private target on commit must never leak oid: {del_commit_err}"
+            );
+            check_err_clean("commit(deleted private target)", &del_commit_err);
+
+            // 9b2. Verified `merge_pr` failures (PR closed without merging OR ejected from the
+            //      merge queue) must clear the provisional `committed_mutation` receipt and
+            //      return the error rather than reporting the guessed outcome as success.
+            let open_before = crate::pr_tests::snapshot();
+            let mut closed_after = open_before.clone();
+            closed_after.state = "CLOSED".to_owned();
+            let mut ejected_after = open_before.clone();
+            ejected_after.merge_queue = Some(crate::pr::MergeQueue::Ejected {
+                reason: "merge_conflict".to_owned(),
+                at: "2026-12-10T18:00:00Z".to_owned(),
+            });
+            for (label, after_snap, expected_substr) in [
+                (
+                    "closed without merging",
+                    closed_after,
+                    "closed without merging",
+                ),
+                (
+                    "ejected from merge queue",
+                    ejected_after,
+                    "without merging it",
+                ),
+            ] {
+                let before_clone = open_before.clone();
+                crate::session::set_peer_workflow_execute_stub(
+                    &fx.core.state.host,
+                    Some(Box::new(move |out| {
+                        // Mirror `workflow.rs` setting provisional outcome right after
+                        // `merge_with`, then validating via `confirm_merge_outcome`.
+                        out.committed_mutation = Some(json!({"outcome": "queued"}));
+                        let _outcome = crate::workflow::confirm_merge_outcome(
+                            &before_clone,
+                            &after_snap,
+                            true,
+                            Some(&mut out.committed_mutation),
+                        )?;
+                        Ok(json!({"outcome": "queued"}))
+                    })),
+                );
+                let merge_fail = call_peer(
+                    &fx.public_id,
+                    "merge_pr",
+                    json!({"url": "https://github.com/org/repo/pull/101"}),
+                )
+                .await
+                .expect_err("verified merge failure must return Err, never guessed outcome");
+                assert!(
+                    merge_fail.to_string().contains(expected_substr),
+                    "merge_pr ({label}) should surface `{expected_substr}`, got: {merge_fail}"
+                );
+            }
+
+            // 9b3. `create` during unrelated privacy churn must preserve its full `Thread` wire
+            //      contract so older peers (`peers.rs:1229`) decode it without error.
+            let churn_on_post = |core: &Core, cwd: String| {
+                let c = core.clone();
+                crate::session::set_peer_workflow_post_hook(
+                    &core.state.host,
+                    Some(Box::new(move || {
+                        let temp_priv = uuid::Uuid::new_v4().to_string();
+                        let mut store = c.state.store.lock();
+                        store
+                            .create(
+                                &temp_priv,
+                                "Unrelated Privacy Churn",
+                                crate::model::Workspace {
+                                    cwd,
+                                    repository: None,
+                                    branch: None,
+                                    head: None,
+                                    dirty: false,
+                                    observed_at: String::new(),
+                                    remote: None,
+                                },
+                            )
+                            .unwrap();
+                        store.set_flag(&temp_priv, "private", true).unwrap();
+                        store.delete_empty_thread(&temp_priv).unwrap();
+                    })),
+                );
+            };
+            churn_on_post(&fx.core, fx._workspace.path().display().to_string());
+            let created_tid = uuid::Uuid::new_v4().to_string();
+            let created_val = call_peer(
+                &created_tid,
+                "create",
+                json!({
+                    "title": "Public Thread Under Churn",
+                    "cwd": fx._workspace.path().display().to_string(),
+                }),
+            )
+            .await?;
+            let decoded_thread: crate::model::Thread = serde_json::from_value(created_val.clone())
+                .expect("create reply under unrelated privacy churn must decode as full Thread");
+            assert_eq!(decoded_thread.title, "Public Thread Under Churn");
+            check_clean("create(during unrelated privacy churn)", &created_val);
+
+            // 9b4. `scratchpad`, `set_thread_instructions`, and `restore` under unrelated
+            //      privacy churn must all succeed with their full replies (never asking the
+            //      peer to `retry` a committed write).
+            churn_on_post(&fx.core, fx._workspace.path().display().to_string());
+            let sp_reply = call_peer(
+                &decoded_thread.id,
+                "scratchpad",
+                json!({"revision": 0, "text": "Public working state"}),
+            )
+            .await?;
+            assert_eq!(sp_reply["revision"], 1);
+            check_clean("scratchpad(during unrelated privacy churn)", &sp_reply);
+
+            churn_on_post(&fx.core, fx._workspace.path().display().to_string());
+            let inst_reply = call_peer(
+                &decoded_thread.id,
+                "set_thread_instructions",
+                json!({"previous": "", "instructions": "Keep replies concise."}),
+            )
+            .await?;
+            check_clean(
+                "set_thread_instructions(during unrelated privacy churn)",
+                &inst_reply,
+            );
+
+            let archive_dir = {
+                let mut store = fx.core.state.store.lock();
+                let archived = store.archive_thread(&decoded_thread.id)?;
+                crate::records::delete_thread_rows(&store.conn, &decoded_thread.id)?;
+                archived["directory"]
+                    .as_str()
+                    .expect("archive_thread returns directory")
+                    .to_owned()
+            };
+            churn_on_post(&fx.core, fx._workspace.path().display().to_string());
+            let restore_reply = call_peer("", "restore", json!({"path": archive_dir})).await?;
+            check_clean("restore(during unrelated privacy churn)", &restore_reply);
+
+            // 9c. Post-commit failure inside `merge_pr` (after `committed_mutation` was recorded)
+            //     still returns `{"outcome": "merged"}`; and a failing `create_plan` when the
+            //     epoch moved does NOT tell the caller to `retry`.
+            let post_merge_err_core = fx.core.clone();
+            let post_merge_err_cwd = fx._workspace.path().display().to_string();
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |out| {
+                    out.committed_mutation = Some(json!({"outcome": "merged"}));
+                    let temp_priv = uuid::Uuid::new_v4().to_string();
+                    let mut store = post_merge_err_core.state.store.lock();
+                    store
+                        .create(
+                            &temp_priv,
+                            "Post Merge Err Private",
+                            crate::model::Workspace {
+                                cwd: post_merge_err_cwd,
+                                repository: None,
+                                branch: None,
+                                head: None,
+                                dirty: false,
+                                observed_at: String::new(),
+                                remote: None,
+                            },
+                        )
+                        .unwrap();
+                    store.set_flag(&temp_priv, "private", true).unwrap();
+                    anyhow::bail!("post-merge journal write failed");
+                })),
+            );
+            let recovered_merge = call_peer(
+                &fx.public_id,
+                "merge_pr",
+                json!({"url": "https://github.com/org/repo/pull/101"}),
+            )
+            .await?;
+            assert_eq!(
+                recovered_merge,
+                json!({"outcome": "merged"}),
+                "post-merge error inside execute_for_peer must still return recorded merge outcome"
+            );
+
+            let fail_mut_core = fx.core.clone();
+            let fail_mut_cwd = fx._workspace.path().display().to_string();
+            crate::session::set_peer_workflow_execute_stub(
+                &fx.core.state.host,
+                Some(Box::new(move |_| {
+                    let temp_priv = uuid::Uuid::new_v4().to_string();
+                    let mut store = fail_mut_core.state.store.lock();
+                    store
+                        .create(
+                            &temp_priv,
+                            "Mut Err Private",
+                            crate::model::Workspace {
+                                cwd: fail_mut_cwd,
+                                repository: None,
+                                branch: None,
+                                head: None,
+                                dirty: false,
+                                observed_at: String::new(),
+                                remote: None,
+                            },
+                        )
+                        .unwrap();
+                    store.set_flag(&temp_priv, "private", true).unwrap();
+                    anyhow::bail!("post-commit notification failed");
+                })),
+            );
+            let fail_mut_err = call_peer(
+                &fx.public_id,
+                "create_plan",
+                json!({"name": "Failing Mut", "overview": "o", "plan": "p"}),
+            )
+            .await
+            .expect_err("failing create_plan must return Err");
+            assert!(
+                !fail_mut_err.to_string().contains("retry"),
+                "mutating op error during epoch move must NOT recommend blind retry: {fail_mut_err}"
+            );
+            assert_eq!(
+                fail_mut_err.to_string(),
+                "Peer thread privacy changed while running create_plan"
+            );
+        }
+
+        // Startup pruning: rows older than 24h are pruned on `Store::open`, while recent rows stay.
+        {
+            let prune_dir = tempfile::tempdir()?;
+            let db_path = prune_dir.path().join("prune.db");
+            let now = chrono::Utc::now().timestamp();
+            {
+                let store = crate::store::Store::open(&db_path)?;
+                store.conn.execute(
+                    "INSERT INTO flagged_deletions(host, thread_id, flags, at) VALUES(?1, 'old-tid', '[\"private\"]', ?2)",
+                    rusqlite::params![&store.host, now - 90_000],
+                )?;
+                store.conn.execute(
+                    "INSERT INTO flagged_deletions(host, thread_id, flags, at) VALUES(?1, 'fresh-tid', '[\"private\"]', ?2)",
+                    rusqlite::params![&store.host, now],
+                )?;
+            }
+            let reopened = crate::store::Store::open(&db_path)?;
+            let remaining = reopened.flagged_deletions_since(&reopened.host, 0, |_| true)?;
+            assert!(
+                !remaining.contains("old-tid") && remaining.contains("fresh-tid"),
+                "Store::open must prune tombstones older than 24h while keeping recent rows: {remaining:?}"
+            );
+        }
+    }
+
+    // Interleaved `detach_pr` right after `status_activity` reads events must still filter
+    // resolved PR-approval events using historical `journal` ownership — and subsequent `state`
+    // and `details(agentRead=true)` reads after detachment must STILL hide the detached PR's
+    // resolved card.
+    {
+        struct PostGuard(String);
+        impl Drop for PostGuard {
+            fn drop(&mut self) {
+                crate::session::set_peer_workflow_post_hook(&self.0, None);
+            }
+        }
+        let _guard = PostGuard(fx.core.state.host.clone());
+        let hook_core = fx.core.clone();
+        let owner_id = fx.private_owner.clone();
+        let detach_url = fx.private_open_url.to_owned();
+        crate::session::set_peer_workflow_post_hook(
+            &fx.core.state.host,
+            Some(Box::new(move || {
+                let mut store = hook_core.state.store.lock();
+                store.detach_pr(&owner_id, &detach_url).unwrap();
+            })),
+        );
+        let detach_err = call_peer("", "status_activity", json!({"local": true}))
+            .await
+            .expect_err("mid-read detach_pr on private thread must advance privacy epoch");
+        check_err_clean("status_activity(interleaved detach_pr err)", &detach_err);
+        assert!(
+            detach_err
+                .to_string()
+                .contains("privacy changed while reading status_activity; retry"),
+            "expected retryable privacy epoch refusal on detach_pr, got: {detach_err}"
+        );
+
+        // Now that `private_open_url` is detached from `prs`, verify `state` and `details`
+        // still filter its resolved card via historical `journal` ownership.
+        let state_after = call_peer("", "state", json!({})).await?;
+        check_clean("state(after detach_pr historical ownership)", &state_after);
+        let details_after = call_peer(
+            &fx.public_id,
+            "details",
+            json!({"id": fx.public_id, "view": "records", "agentRead": true}),
+        )
+        .await?;
+        check_clean(
+            "details(records after detach_pr historical ownership)",
+            &details_after,
+        );
+    }
+
+    Ok(())
+}

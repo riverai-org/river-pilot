@@ -101,6 +101,8 @@ pub const LOCAL: &[&str] = &[
     // far each thread's were considered (`crate::events_archive`).
     "events_archive_segments",
     "events_archive_threads",
+    // Per-host privacy tombstones for hard-deleted flagged threads; never replicated.
+    "flagged_deletions",
     // Receipts of `kill_request`s this host ran, so a repeat runs no kill.
     "kill_receipts",
     "maintenance",

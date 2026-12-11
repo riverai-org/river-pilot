@@ -38,7 +38,31 @@ if [ -z "$apksigner" ]; then
     exit 1
 fi
 
-./gradlew --console=plain :app:assembleRelease "-PriverPilot.android.version.code=$version_code"
+args=("-PriverPilot.android.version.code=$version_code")
+# In CI, reuse the native libraries and Kotlin binding already built by the
+# native and test jobs so the release job builds no Rust.
+for spec in \
+    RIVER_PILOT_RUST_LIBRARIES:rustLibrariesDir \
+    RIVER_PILOT_KOTLIN_BINDING:kotlinBindingDir; do
+    var=${spec%%:*}
+    prop=${spec#*:}
+    val=${!var:-}
+    [ -n "$val" ] || continue
+    case "$val" in
+        /*) ;;
+        *)
+            echo "$var must be an absolute path" >&2
+            exit 1
+            ;;
+    esac
+    if [ ! -d "$val" ]; then
+        echo "$var names no directory: $val" >&2
+        exit 1
+    fi
+    args+=("-PriverPilot.$prop=$val")
+done
+
+./gradlew --console=plain "${args[@]}" :app:assembleRelease
 
 built=app/build/outputs/apk/release/app-release.apk
 scripts/check-notices.sh "$built"

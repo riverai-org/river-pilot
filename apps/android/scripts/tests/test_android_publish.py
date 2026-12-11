@@ -76,6 +76,8 @@ FAKE_GH = textwrap.dedent(
         releases[tag] = {
             "tag_name": tag,
             "draft": False,
+            "prerelease": "--prerelease" in rest,
+            "latest": "--latest=false" not in rest,
             "target_commitish": option("--target"),
             "body": body,
             "assets": assets,
@@ -94,6 +96,8 @@ FAKE_GH = textwrap.dedent(
         with open(os.path.join(target_dir, pattern), "wb") as handle:
             handle.write(raw)
     elif action == "edit":
+        if "--latest" in rest or "--latest=true" in rest:
+            releases[tag]["latest"] = True
         with open(option("--notes-file")) as handle:
             releases[tag]["body"] = handle.read()
     elif action == "delete":
@@ -173,12 +177,19 @@ class AndroidPublishTest(unittest.TestCase):
         assert result.returncode == 0, result.stderr
         assert self.pointed_at() == self.apk_address(7)
         assert self.state()["releases"]["river-pilot-android/latest"]["assets"] == []
+        # Neither the numbered Android release nor the Android pointer may steal
+        # GitHub's repository Latest release badge from the desktop release.
+        assert self.state()["releases"]["river-pilot-android/7"]["latest"] is False
+        assert self.state()["releases"]["river-pilot-android/latest"]["latest"] is False
+        assert self.state()["releases"]["river-pilot-android/latest"]["prerelease"] is True
 
     def test_newer_release_moves_latest(self):
         self.publish(7)
         result = self.publish(8)
         assert result.returncode == 0, result.stderr
         assert self.pointed_at() == self.apk_address(8)
+        assert self.state()["releases"]["river-pilot-android/8"]["latest"] is False
+        assert self.state()["releases"]["river-pilot-android/latest"]["latest"] is False
 
     def test_older_release_is_published_without_moving_latest_back(self):
         self.publish(8)

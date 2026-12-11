@@ -585,7 +585,7 @@
 .theme-tile svg {
   width: 100%;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 8px;
 }
 /* The ring is the window's accent, not the swatch's: it belongs to Settings. */
 .theme-tile[aria-checked='true'] svg {

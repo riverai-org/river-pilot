@@ -92,6 +92,21 @@ impl Store {
         restricted_remote: bool,
         input: ReadThread,
     ) -> Result<Value> {
+        self.read_thread_with_scope_filtered(
+            caller,
+            restricted_remote,
+            input,
+            &std::collections::HashSet::new(),
+        )
+    }
+
+    pub(crate) fn read_thread_with_scope_filtered(
+        &self,
+        caller: &str,
+        restricted_remote: bool,
+        input: ReadThread,
+        withheld: &std::collections::HashSet<String>,
+    ) -> Result<Value> {
         let _snapshot = self
             .conn
             .is_autocommit()
@@ -137,7 +152,7 @@ impl Store {
         };
         let mut result = match view {
             ThreadView::Records => {
-                let mut details = self.recorded(id, RecordScope::Agent)?;
+                let mut details = self.recorded_filtered(id, RecordScope::Agent, withheld)?;
                 if scoped {
                     if let Some(plans) = details["delegatedPlans"].as_array_mut() {
                         plans.retain(|plan| plan["threadId"].as_str().is_none_or(&can_read));
@@ -204,6 +219,43 @@ impl Store {
                 can_read(&need.thread_id) && need.url.strip_prefix("thread:").is_none_or(&can_read)
             });
             resolved.retain(&decision_ok);
+        }
+        if !withheld.is_empty() {
+            let withheld_pr_keys = self.withheld_pr_url_keys(withheld)?;
+            needs.retain(|need| {
+                !(withheld.contains(&need.thread_id)
+                    || need
+                        .url
+                        .strip_prefix("thread:")
+                        .is_some_and(|tid| withheld.contains(tid))
+                    || (!need.url.is_empty()
+                        && crate::pr_mentions::pr_url_is_withheld_in_keys(
+                            &need.url,
+                            &withheld_pr_keys,
+                        ))
+                    || need.pr.as_ref().is_some_and(|pr| {
+                        pr["threadId"]
+                            .as_str()
+                            .is_some_and(|tid| withheld.contains(tid))
+                            || pr["via"].as_str().is_some_and(|tid| withheld.contains(tid))
+                    }))
+            });
+            resolved.retain(|entry| {
+                !(entry["threadId"]
+                    .as_str()
+                    .is_some_and(|tid| withheld.contains(tid))
+                    || entry["url"]
+                        .as_str()
+                        .and_then(|u| u.strip_prefix("thread:"))
+                        .is_some_and(|tid| withheld.contains(tid))
+                    || entry["url"]
+                        .as_str()
+                        .or_else(|| entry["prUrl"].as_str())
+                        .or_else(|| entry["declaration"]["url"].as_str())
+                        .is_some_and(|u| {
+                            crate::pr_mentions::pr_url_is_withheld_in_keys(u, &withheld_pr_keys)
+                        }))
+            });
         }
         result["needsHuman"] = json!(needs);
         result["resolvedNeeds"] = json!(resolved);
@@ -296,7 +348,15 @@ impl Store {
 
     /// Everything recorded about a thread, for exports and archives.
     pub fn details(&self, id: &str) -> Result<Value> {
-        self.recorded(id, RecordScope::Archive)
+        self.details_filtered(id, &std::collections::HashSet::new())
+    }
+
+    pub(crate) fn details_filtered(
+        &self,
+        id: &str,
+        withheld: &std::collections::HashSet<String>,
+    ) -> Result<Value> {
+        self.recorded_filtered(id, RecordScope::Archive, withheld)
     }
 
     /// What is recorded about a thread, scoped to either full archive export
@@ -305,8 +365,13 @@ impl Store {
     /// keeps every active/open record, bounds historical completed/resolved
     /// lists, trims PR `checkDetails` to failing/pending via `pr::lean`, and
     /// leaves out already-delivered peer events that `view=transcript` shows.
-    fn recorded(&self, id: &str, scope: RecordScope) -> Result<Value> {
-        let mut details = self.header_details(id, false, None)?;
+    fn recorded_filtered(
+        &self,
+        id: &str,
+        scope: RecordScope,
+        withheld: &std::collections::HashSet<String>,
+    ) -> Result<Value> {
+        let mut details = self.header_details_filtered(id, false, None, withheld)?;
         details["workspaces"] = json!(rows(
             &self.conn,
             "SELECT body FROM workspaces WHERE thread_id=?1 ORDER BY id DESC",
@@ -338,11 +403,29 @@ impl Store {
             RecordScope::Archive => 200_i64,
             RecordScope::Agent => READ_THREAD_JOURNAL_LIMIT as i64,
         };
-        details["journal"] = json!(rows(
+        let mut journal: Vec<Value> = rows(
             &self.conn,
             "SELECT json_object('id',id,'at',at,'kind',kind,'text',text,'data',json(data)) FROM journal WHERE thread_id=?1 ORDER BY id DESC LIMIT ?2",
-            params![id, journal_limit]
-        )?);
+            params![id, journal_limit],
+        )?;
+        let withheld_pr_keys = if withheld.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            self.withheld_pr_url_keys(withheld)?
+        };
+        if !withheld_pr_keys.is_empty() {
+            journal.retain(|entry| {
+                let data = &entry["data"];
+                !data["url"]
+                    .as_str()
+                    .or_else(|| data["prUrl"].as_str())
+                    .or_else(|| data["declaration"]["url"].as_str())
+                    .is_some_and(|u| {
+                        crate::pr_mentions::pr_url_is_withheld_in_keys(u, &withheld_pr_keys)
+                    })
+            });
+        }
+        details["journal"] = json!(journal);
         details["queued"] = json!(
             self.queued(Some(id))?
                 .into_iter()
@@ -368,16 +451,16 @@ impl Store {
                 RecordScope::Agent => PeerEvents::Outstanding,
             },
         )?);
-        details["humanDecisions"] = json!(match scope {
+        let mut human_decisions: Vec<Value> = match scope {
             RecordScope::Archive => rows(
                 &self.conn,
                 "SELECT body FROM human_decisions WHERE thread_id=?1 ORDER BY rowid",
-                [id]
+                [id],
             )?,
             RecordScope::Agent => rows(
                 &self.conn,
                 "SELECT body FROM human_decisions WHERE thread_id=?1 AND (json_extract(body,'$.resolved') IS NOT 1 OR id IN (SELECT id FROM human_decisions WHERE thread_id=?1 AND json_extract(body,'$.resolved')=1 ORDER BY json_extract(body,'$.resolvedAt') DESC, rowid DESC LIMIT ?2)) ORDER BY rowid",
-                params![id, crate::needs_human::RESOLVED_NEEDS_LIMIT as i64]
+                params![id, crate::needs_human::RESOLVED_NEEDS_LIMIT as i64],
             )?
             .into_iter()
             .map(|row| {
@@ -388,14 +471,35 @@ impl Store {
                 }
             })
             .collect::<Result<Vec<_>>>()?,
-        });
+        };
         // The user's Done on the thread's cards travels with them, so a
         // restore keeps a completed card done through a re-declaration.
-        details["completedNeeds"] = json!(rows(
+        let mut completed_needs: Vec<Value> = rows(
             &self.conn,
             "SELECT json_object('id', c.id, 'declaration', json(c.declaration)) FROM completed_needs c JOIN human_decisions d ON d.id=c.id WHERE d.thread_id=?1 ORDER BY c.id",
-            [id]
-        )?);
+            [id],
+        )?;
+        if !withheld_pr_keys.is_empty() {
+            human_decisions.retain(|entry| {
+                !entry["url"]
+                    .as_str()
+                    .or_else(|| entry["prUrl"].as_str())
+                    .or_else(|| entry["declaration"]["url"].as_str())
+                    .is_some_and(|u| {
+                        crate::pr_mentions::pr_url_is_withheld_in_keys(u, &withheld_pr_keys)
+                    })
+            });
+            completed_needs.retain(|entry| {
+                !entry["declaration"]["url"]
+                    .as_str()
+                    .or_else(|| entry["url"].as_str())
+                    .is_some_and(|u| {
+                        crate::pr_mentions::pr_url_is_withheld_in_keys(u, &withheld_pr_keys)
+                    })
+            });
+        }
+        details["humanDecisions"] = json!(human_decisions);
+        details["completedNeeds"] = json!(completed_needs);
         details["questions"] = json!(match scope {
             RecordScope::Archive => rows(
                 &self.conn,
@@ -441,6 +545,16 @@ impl Store {
     /// commits, and lean PR rows. A window that asks for `newest`
     /// milestones gets the newest 20 and `milestone`; an older one gets all.
     pub fn header_details(&self, id: &str, newest: bool, milestone: Option<&str>) -> Result<Value> {
+        self.header_details_filtered(id, newest, milestone, &std::collections::HashSet::new())
+    }
+
+    pub(crate) fn header_details_filtered(
+        &self,
+        id: &str,
+        newest: bool,
+        milestone: Option<&str>,
+        withheld: &std::collections::HashSet<String>,
+    ) -> Result<Value> {
         let prs: Vec<Value> = rows(
             &self.conn,
             "SELECT body FROM prs WHERE thread_id=?1 ORDER BY rowid DESC",
@@ -449,6 +563,11 @@ impl Store {
         .into_iter()
         .map(crate::pr::lean)
         .collect();
+        let reference_prs = if self.has_withheld_pr_context(id, withheld)? {
+            crate::pr_report::PrContext::Unknown
+        } else {
+            self.pr_context(id)?
+        };
         Ok(json!({
             "thread":self.thread(id)?,
             "localTime":crate::sleep::local_time(),
@@ -456,8 +575,9 @@ impl Store {
             "milestones":rows(&self.conn,"SELECT body FROM milestones WHERE thread_id=?1 AND (NOT ?3 OR rowid IN (SELECT rowid FROM milestones WHERE thread_id=?1 ORDER BY rowid DESC LIMIT 20) OR id=?2) ORDER BY rowid DESC",params![id, milestone, newest])?,
             "prs":prs,
             // What its chat resolves references against (`PrContext`): every
-            // PR it attached, `via` its ancestor too, or `null` from a replica.
-            "referencePrs":self.pr_context(id)?.to_json(),
+            // PR it attached, `via` its ancestor too, or `null` from a replica
+            // or when any attachment involves a withheld thread.
+            "referencePrs":reference_prs.to_json(),
             "journal":rows(&self.conn,"SELECT json_object('id',id,'at',at,'kind',kind,'text',text,'data',json(data)) FROM journal WHERE thread_id=?1 AND kind='commit' ORDER BY id DESC LIMIT 20",[id])?,
             "stats":self.stats(id)?,
         }))
@@ -3867,105 +3987,130 @@ fn forked_manifest(archive: &Value, id: &str) -> Result<Value> {
 }
 
 pub(crate) fn delete_thread_rows(conn: &rusqlite::Connection, id: &str) -> Result<()> {
-    crate::store::atomically_conn(conn, "delete_thread_rows", |conn| {
-        // A store from before completions, restored before its schema is
-        // brought up, has no such table yet and nothing in it to delete.
-        let has_completions: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='completed_needs')",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_completions {
-            conn.execute(
-                "DELETE FROM completed_needs WHERE id IN (SELECT id FROM human_decisions WHERE thread_id=?1)",
-                [id],
-            )?;
-        }
-        // Likewise where a memory agent's dreams had read to.
-        let has_dream_read: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_dream_read')",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_dream_read {
-            conn.execute("DELETE FROM memory_dream_read WHERE thread_id=?1", [id])?;
-        }
-        let was_flagged = crate::store::row_has_flags(conn, id)?;
-        let owner_host: Option<String> = conn
-            .query_row(
-                "SELECT json_extract(body,'$.host') FROM threads WHERE id=?1",
-                [id],
+    let outer = conn.is_autocommit();
+    let (was_flagged, owner_host, local_host) = crate::store::atomically_conn(
+        conn,
+        "delete_thread_rows",
+        |conn| {
+            // A store from before completions, restored before its schema is
+            // brought up, has no such table yet and nothing in it to delete.
+            let has_completions: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='completed_needs')",
+                [],
                 |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
-        let local_host: Option<String> = conn
-            .query_row("SELECT host FROM log_self LIMIT 1", [], |row| row.get(0))
-            .optional()?;
-        for sql in [
-            "DELETE FROM artifact_revisions WHERE id IN (SELECT id FROM artifacts WHERE thread_id=?1)",
-            "DELETE FROM milestone_revisions WHERE id IN (SELECT id FROM milestones WHERE thread_id=?1)",
-            "DELETE FROM artifacts WHERE thread_id=?1",
-            "DELETE FROM milestones WHERE thread_id=?1",
-            "DELETE FROM prs WHERE thread_id=?1",
-            "DELETE FROM human_decisions WHERE thread_id=?1",
-            "DELETE FROM queued_messages WHERE thread_id=?1",
-            "DELETE FROM requests WHERE thread_id=?1",
-            "DELETE FROM peer_inbox WHERE recipient=?1",
-            "DELETE FROM items WHERE thread_id=?1",
-            "DELETE FROM events WHERE thread_id=?1",
-            "DELETE FROM journal WHERE thread_id=?1",
-            "DELETE FROM workspaces WHERE thread_id=?1",
-            "DELETE FROM threads WHERE id=?1",
-        ] {
-            conn.execute(sql, [id])?;
-        }
-        let has_thread_stats: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_stats')",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_thread_stats {
-            conn.execute("DELETE FROM thread_edit_files WHERE thread_id=?1", [id])?;
-            conn.execute("DELETE FROM thread_skills WHERE thread_id=?1", [id])?;
-            conn.execute("DELETE FROM thread_stats WHERE thread_id=?1", [id])?;
-        }
-        let has_thread_latest_items: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_latest_items')",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_thread_latest_items {
-            conn.execute("DELETE FROM thread_latest_items WHERE thread_id=?1", [id])?;
-        }
-        // Its archived events (`crate::events_archive`) are no longer its
-        // history: a thread imported under the same id starts without them,
-        // and the files go at the archive's next garbage collection.
-        let has_events_archive: bool = conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='events_archive_segments')",
-            [],
-            |row| row.get(0),
-        )?;
-        if has_events_archive
-            && conn.execute(
-                "DELETE FROM events_archive_segments WHERE thread_id=?1",
-                [id],
-            )? + conn.execute(
-                "DELETE FROM events_archive_threads WHERE thread_id=?1",
-                [id],
-            )? > 0
-        {
-            crate::store::sync_flag_schema_version_conn(conn)?;
-        }
-        crate::store::sync_flag_schema_version_for_change(conn, was_flagged, false)?;
+            )?;
+            if has_completions {
+                conn.execute(
+                    "DELETE FROM completed_needs WHERE id IN (SELECT id FROM human_decisions WHERE thread_id=?1)",
+                    [id],
+                )?;
+            }
+            // Likewise where a memory agent's dreams had read to.
+            let has_dream_read: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_dream_read')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_dream_read {
+                conn.execute("DELETE FROM memory_dream_read WHERE thread_id=?1", [id])?;
+            }
+            let flags = crate::store::row_flags_for_delete(conn, id)?;
+            let was_flagged = !flags.is_empty();
+            let owner_host: Option<String> = conn
+                .query_row(
+                    "SELECT json_extract(body,'$.host') FROM threads WHERE id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            let local_host: Option<String> = conn
+                .query_row("SELECT host FROM log_self LIMIT 1", [], |row| row.get(0))
+                .optional()?;
+            for sql in [
+                "DELETE FROM artifact_revisions WHERE id IN (SELECT id FROM artifacts WHERE thread_id=?1)",
+                "DELETE FROM milestone_revisions WHERE id IN (SELECT id FROM milestones WHERE thread_id=?1)",
+                "DELETE FROM artifacts WHERE thread_id=?1",
+                "DELETE FROM milestones WHERE thread_id=?1",
+                "DELETE FROM prs WHERE thread_id=?1",
+                "DELETE FROM human_decisions WHERE thread_id=?1",
+                "DELETE FROM queued_messages WHERE thread_id=?1",
+                "DELETE FROM requests WHERE thread_id=?1",
+                "DELETE FROM peer_inbox WHERE recipient=?1",
+                "DELETE FROM items WHERE thread_id=?1",
+                "DELETE FROM events WHERE thread_id=?1",
+                "DELETE FROM journal WHERE thread_id=?1",
+                "DELETE FROM workspaces WHERE thread_id=?1",
+                "DELETE FROM threads WHERE id=?1",
+            ] {
+                conn.execute(sql, [id])?;
+            }
+            let has_thread_stats: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_stats')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_thread_stats {
+                conn.execute("DELETE FROM thread_edit_files WHERE thread_id=?1", [id])?;
+                conn.execute("DELETE FROM thread_skills WHERE thread_id=?1", [id])?;
+                conn.execute("DELETE FROM thread_stats WHERE thread_id=?1", [id])?;
+            }
+            let has_thread_latest_items: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_latest_items')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_thread_latest_items {
+                conn.execute("DELETE FROM thread_latest_items WHERE thread_id=?1", [id])?;
+            }
+            // Its archived events (`crate::events_archive`) are no longer its
+            // history: a thread imported under the same id starts without them,
+            // and the files go at the archive's next garbage collection.
+            let has_events_archive: bool = conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='events_archive_segments')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_events_archive
+                && conn.execute(
+                    "DELETE FROM events_archive_segments WHERE thread_id=?1",
+                    [id],
+                )? + conn.execute(
+                    "DELETE FROM events_archive_threads WHERE thread_id=?1",
+                    [id],
+                )? > 0
+            {
+                crate::store::sync_flag_schema_version_conn(conn)?;
+            }
+            crate::store::sync_flag_schema_version_for_change(conn, was_flagged, false)?;
+            if was_flagged {
+                if let Some(ref host) = local_host {
+                    crate::store::record_flagged_deletion_conn(conn, host, id, &flags)?;
+                }
+                if let Some(ref host) = owner_host
+                    && local_host.as_deref() != Some(host.as_str())
+                {
+                    crate::store::record_flagged_deletion_conn(conn, host, id, &flags)?;
+                }
+            }
+            Ok((was_flagged, owner_host, local_host))
+        },
+    )?;
+    // Only clear the in-memory flag cache after an outermost commit; inside an enclosing
+    // transaction or savepoint a rollback must leave the thread's flags cached so live events
+    // stay withheld from incompatible peers. Mark a deferred clear so the outermost commit reloads
+    // the cache without adding cost to ordinary event transactions.
+    if outer {
         if let Some(host) = owner_host {
             crate::store::clear_flagged_thread(&host, id);
         }
         if let Some(host) = local_host {
             crate::store::clear_flagged_thread(&host, id);
         }
-        Ok(())
-    })
+    } else if was_flagged {
+        crate::store::mark_deferred_flag_clear_conn(conn);
+    }
+    Ok(())
 }
 
 const ARCHIVE_NEED_OWNERS: &str = "WITH owned_needs(kind,id) AS (

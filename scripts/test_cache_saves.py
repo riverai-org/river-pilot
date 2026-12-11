@@ -33,6 +33,7 @@ FLAGS = {
     "river-pilot-ios.yml": "${{ github.ref == 'refs/heads/main' }}",
     "river-pilot-ios-e2e.yml": "${{ github.ref == 'refs/heads/main' }}",
     "river-pilot-ios-perf.yml": "${{ github.ref == 'refs/heads/main' }}",
+    # A push to main or a dispatch on main: runs of a release-* tag restore what it saved.
     "river-pilot-android.yml": "${{ github.ref == 'refs/heads/main' }}",
 }
 SAVE = "${{ env.CACHE_SAVE == 'true' }}"

@@ -1,9 +1,10 @@
 name: River Pilot Android
 
 on:
-  # Android builds on a hosted Linux runner; it runs with the other
-  # platforms' release builds: a release-* tag or a dispatch.
+  # Android builds on hosted Linux runners; it publishes alongside desktop
+  # releases on every push to main, a release-* tag, or a release dispatch.
   push:
+    branches: [main]
     tags: ['release-*']
   workflow_dispatch:
     inputs:
@@ -16,9 +17,9 @@ permissions:
   contents: read
 
 env:
-  # Whether this run saves the caches (the pinned cargo-about the native
-  # library's notices read): a run on main. These runs come from a dispatch
-  # or a release-* tag; a dispatch on main seeds the caches a tag restores
+  # Whether this run saves the caches (Cargo caches and the pinned
+  # cargo-about the native library's notices read): a run on main. Pushes
+  # to main and dispatches on main seed the caches a release-* tag restores
   # (scripts/test_cache_saves.py).
   CACHE_SAVE: ${{ github.ref == 'refs/heads/main' }}
 
@@ -102,8 +103,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      # A dispatch releases only when asked, and from main; otherwise only a
-      # push of a release-* tag does (scripts/release-mode.sh).
+      # A dispatch releases only when asked, and from main; otherwise a push
+      # to main or of a release-* tag does (scripts/release-mode.sh).
       - name: Decide whether to release
         id: release
         env:
@@ -236,7 +237,7 @@ jobs:
     name: River Pilot Android release APK (advisory)
     # The release key signs reviewed code only.
     if: needs.test.outputs.release == 'release'
-    needs: [test, apk]
+    needs: [test, native, apk]
     # The signing secrets live in the `mobile-release` environment
     # (docs/releasing.md).
     environment: mobile-release
@@ -252,6 +253,25 @@ jobs:
       group: river-pilot-android-release
       cancel-in-progress: false
     steps:
+      # Signing is mandatory: fail closed if any signing secret is missing
+      # instead of skipping or falling back to an unsigned or debug APK.
+      - name: Check the signing secrets
+        env:
+          RIVER_PILOT_ANDROID_KEYSTORE_BASE64: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_BASE64 }}
+          RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD }}
+          RIVER_PILOT_ANDROID_KEY_ALIAS: ${{ secrets.RIVER_PILOT_ANDROID_KEY_ALIAS }}
+          RIVER_PILOT_ANDROID_KEY_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in RIVER_PILOT_ANDROID_KEYSTORE_BASE64 RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD RIVER_PILOT_ANDROID_KEY_ALIAS RIVER_PILOT_ANDROID_KEY_PASSWORD; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error title=Android signing secrets missing::Missing secrets: ${missing[*]}. apps/android/README.md says how to create them."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -265,45 +285,48 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6
 
-      - uses: ./.github/actions/android-native-library
+      # Packaging takes the libraries as the native jobs built them and the
+      # Kotlin binding from the test job, so this needs no NDK and builds no
+      # Rust; the release APK's notices read the workspace's crates (cargo
+      # metadata, no build) with the pinned cargo-about.
+      - name: Rust toolchain
+        run: rustup show active-toolchain
 
-      - name: Check the signing secrets
-        id: secrets
-        env:
-          RIVER_PILOT_ANDROID_KEYSTORE_BASE64: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_BASE64 }}
-          RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD }}
-          RIVER_PILOT_ANDROID_KEY_ALIAS: ${{ secrets.RIVER_PILOT_ANDROID_KEY_ALIAS }}
-          RIVER_PILOT_ANDROID_KEY_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEY_PASSWORD }}
-        run: |
-          missing=()
-          for name in RIVER_PILOT_ANDROID_KEYSTORE_BASE64 RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD RIVER_PILOT_ANDROID_KEY_ALIAS RIVER_PILOT_ANDROID_KEY_PASSWORD; do
-            [ -n "${!name}" ] || missing+=("$name")
-          done
-          if [ "${#missing[@]}" -gt 0 ]; then
-            echo "::notice title=Android release skipped::Missing secrets: ${missing[*]}. apps/android/README.md says how to create them."
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          fi
+      - uses: ./.github/actions/cargo-about
+
+      - name: Download the native libraries
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: river-pilot-mobile-ffi-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/rust-libraries
+
+      - name: Download the Kotlin binding
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: river-pilot-android-kotlin-binding
+          path: ${{ runner.temp }}/kotlin-binding
 
       - name: Decode the signing keystore
-        if: steps.secrets.outputs.ready == 'true'
         env:
           RIVER_PILOT_ANDROID_KEYSTORE_BASE64: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
+          umask 077
           keystore="$RUNNER_TEMP/river-pilot-android-release.jks"
           printf '%s' "$RIVER_PILOT_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          [ -s "$keystore" ] || { echo "Decoded signing keystore is empty" >&2; exit 1; }
           echo "RIVER_PILOT_ANDROID_KEYSTORE_PATH=$keystore" >> "$GITHUB_ENV"
 
       # The run number only rises, and Android installs an update only over a lower version code.
       - name: Build and sign
         id: build
-        if: steps.secrets.outputs.ready == 'true'
         env:
           RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEYSTORE_PASSWORD }}
           RIVER_PILOT_ANDROID_KEY_ALIAS: ${{ secrets.RIVER_PILOT_ANDROID_KEY_ALIAS }}
           RIVER_PILOT_ANDROID_KEY_PASSWORD: ${{ secrets.RIVER_PILOT_ANDROID_KEY_PASSWORD }}
+          RIVER_PILOT_RUST_LIBRARIES: ${{ runner.temp }}/rust-libraries
+          RIVER_PILOT_KOTLIN_BINDING: ${{ runner.temp }}/kotlin-binding
         run: |
           set -euo pipefail
           apps/android/scripts/android-release.sh "$GITHUB_RUN_NUMBER" | tee "$RUNNER_TEMP/release.log"
@@ -314,7 +337,6 @@ jobs:
         run: rm -f "$RUNNER_TEMP/river-pilot-android-release.jks"
 
       - name: Publish
-        if: steps.secrets.outputs.ready == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           APK: ${{ steps.build.outputs.apk }}
@@ -328,7 +350,6 @@ jobs:
             | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Attest build provenance
-        if: steps.secrets.outputs.ready == 'true'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: ${{ runner.temp }}/android-SHA256SUMS
